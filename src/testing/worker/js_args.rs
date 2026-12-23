@@ -24,6 +24,24 @@ pub(super) fn js_cmd<S: AsRef<std::ffi::OsStr>>(root: &Path, runner: &str, args:
     js_cmd_for(root, runner, args, crate::node::dir().as_deref())
 }
 
+/// Build a piped Node/JS tool command rooted at `root`, placing `node` ahead
+/// of `PATH` and setting `NO_COLOR=1` and `CI=1`.
+pub(super) fn node_env_cmd<P: AsRef<std::ffi::OsStr>>(
+    root: &Path,
+    program: P,
+    node: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(program);
+    crate::node::put(&mut cmd, node);
+    cmd.current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("CI", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 /// [`js_cmd`] under the node in `node`, the folder [`crate::node::dir`]
 /// found off croft's `PATH`: the runner's script starts with
 /// `#!/usr/bin/env node`, so that folder goes first on its `PATH` (#2809).
@@ -33,15 +51,8 @@ pub(super) fn js_cmd_for<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     node: Option<&Path>,
 ) -> Command {
-    let mut cmd = Command::new(js_binary(root, runner));
-    crate::node::put(&mut cmd, node);
-    cmd.args(args)
-        .current_dir(root)
-        .env("NO_COLOR", "1")
-        .env("CI", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = node_env_cmd(root, js_binary(root, runner), node);
+    cmd.args(args);
     cmd
 }
 
@@ -123,10 +134,38 @@ pub(super) fn run_vitest(tx: &EpochTx, root: &Path, args: &[String]) -> Option<b
     let ok = run_streaming(tx, js_cmd(root, "vitest", &args), |_| Vec::new());
     let text = std::fs::read_to_string(&report).unwrap_or_default();
     let _ = std::fs::remove_file(&report);
-    for case in parse_jest_json(root, &text) {
-        tx.send(TestResponse::Case(case));
-    }
+    report_js(tx, root, &text);
     ok
+}
+
+/// A JSON report supplies the exact failure and frames for each test,
+/// including duplicate titles in different files or describe blocks.
+fn report_js(tx: &EpochTx, root: &Path, report: &str) {
+    for (case, message) in parse_jest_json(root, report) {
+        report_js_case(tx, root, case, message.as_deref());
+    }
+}
+
+/// All JS reporters use the same path validation and per-run diagnostics.
+pub(super) fn report_js_case(tx: &EpochTx, root: &Path, case: TestCase, message: Option<&str>) {
+    let detail = if case.status == TestStatus::Failed {
+        message
+            .and_then(|text| crate::testing::failure_site::Failure::javascript(root, text))
+            .map(|failure| TestResponse::Failure(case.name.clone(), failure))
+    } else {
+        None
+    };
+    tx.send(TestResponse::Case(case));
+    if let Some(detail) = detail {
+        tx.send(detail);
+    }
+}
+
+pub(super) fn run_jest(tx: &EpochTx, root: &Path, cmd: Command) -> Option<bool> {
+    run_streaming(tx, cmd, |line| {
+        report_js(tx, root, line);
+        Vec::new()
+    })
 }
 
 /// vitest argv for one exact test: the file scopes the run and `-t` narrows

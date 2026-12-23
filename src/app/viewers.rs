@@ -1,4 +1,4 @@
-//! Read-only viewers: the spreadsheet, CSV and SQLite grid, PDF, archives, hex, rendered
+//! Viewer controls for the spreadsheet, CSV and SQLite grid, PDF, archives, hex, rendered
 //! logs, and the Markdown preview with its scroll sync.
 
 use super::*;
@@ -252,6 +252,7 @@ impl App {
         let Some(md) = self.editor.markdown_preview.as_mut() else {
             return false;
         };
+        md.links.focused = None;
         if !rect_contains(md.last_area, col, row) {
             // A press elsewhere drops the selection, like the editor's.
             if md.has_selection() {
@@ -278,6 +279,35 @@ impl App {
         }
         let visual = (row - md.last_area.y) as usize + md.scroll as usize;
         md.run_rows.iter().position(|r| *r == visual)
+    }
+
+    /// The keyboard uses the click handler's targets and scheme checks.
+    pub(super) fn preview_link_key(&mut self, key: KeyEvent) -> bool {
+        let Some(md) = self.editor.markdown_preview.as_mut() else {
+            return false;
+        };
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab
+                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) =>
+            {
+                self.status = match md.focus_link(shift || key.code == KeyCode::BackTab) {
+                    Some(dest) => format!("{dest} (Enter to follow, Esc to clear)"),
+                    None => "No links in this preview".into(),
+                };
+            }
+            KeyCode::Enter if key.modifiers.is_empty() => {
+                let Some(index) = md.links.focused.take() else {
+                    return false;
+                };
+                self.follow_preview_link(index);
+            }
+            KeyCode::Esc if md.links.focused.take().is_some() => {
+                self.status = "Link selection cleared".into();
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Follow link `idx` of the open preview (#931), as VS Code's preview
@@ -799,33 +829,38 @@ impl App {
             .filter(|h| !h.is_empty())
             .cloned()
             .unwrap_or_else(|| format!("column {}", col + 1));
-        let ascending = data.sort_by_column(col);
-        sheet.dirty = true;
-        self.editor.mark_dirty();
+        sheet.commit_edit();
+        let ascending = sheet.sort_rows(col);
+        let dirty = sheet.dirty;
+        self.editor.set_dirty(dirty);
         self.status = format!(
             "Sorted by {name}, {}",
             if ascending { "ascending" } else { "descending" }
         );
     }
 
-    /// Keyboard navigation for spreadsheet preview tabs. All gestures are
-    /// scroll-only: arrows pan one row/column, PageUp/PageDown jump by a
-    /// full viewport, Home/End jump to the first/last row, Tab/Shift+Tab
-    /// switch worksheets. Anything else is swallowed so a stray keystroke
-    /// can't insert characters into a buffer the user can't see.
+    /// Navigate and edit sheets. Undo and redo share their command palette
+    /// routes, including while the grid has an unfinished entry.
     pub(super) fn handle_sheet_key(&mut self, key: KeyEvent) {
         let visible = sheet_visible_rows(self.editor.last_inner);
         let Some(sheet) = self.editor.sheet.as_mut() else {
             return;
         };
-        // Cell editing covers CSV/TSV and (via the umya write path,
-        // #178) xlsx; the legacy binary kinds stay read-only.
-        let editable = matches!(
-            sheet.kind,
-            crate::sheet::SheetKind::Csv
-                | crate::sheet::SheetKind::Tsv
-                | crate::sheet::SheetKind::Xlsx
-        );
+        let editable = sheet.editable();
+        if editable && !key.modifiers.contains(KeyModifiers::ALT) {
+            use crate::widgets::command_palette::Command;
+            if is_editor_undo_key(key) {
+                self.run_command(Command::Undo);
+                return;
+            }
+            if is_editor_redo_key(key)
+                || (key.modifiers == KeyModifiers::CONTROL
+                    && matches!(key.code, KeyCode::Char('y' | 'Y')))
+            {
+                self.run_command(Command::Redo);
+                return;
+            }
+        }
         let total_sheets = sheet.sheets.len();
         let current = sheet.current_sheet;
         let plain = !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -990,12 +1025,13 @@ impl App {
                 return;
             }
             KeyCode::Delete if editable && row_count > 0 => {
-                let (r, c) = (data.cur_row, data.cur_col);
-                data.set_cell(r, c, String::new());
-                if !sheet.cell_edits.contains(&(current, r, c)) {
-                    sheet.cell_edits.push((current, r, c));
-                }
-                sheet.dirty = true;
+                // Clearing a cell changes the edit set too. Discard consent
+                // for an earlier save just as typing a replacement does.
+                sheet.editing = Some(crate::sheet::CellEdit {
+                    value: String::new(),
+                    cursor: 0,
+                });
+                sheet.commit_edit();
                 self.editor.mark_dirty();
                 return;
             }
@@ -1318,44 +1354,17 @@ impl App {
             );
             return;
         }
-        view.editing = None;
+        use crate::sheet::StructureEdit;
+        let action = match cmd {
+            Cmd::SheetInsertRowBelow => StructureEdit::InsertRow,
+            Cmd::SheetDeleteRow => StructureEdit::DeleteRow,
+            Cmd::SheetInsertColRight => StructureEdit::InsertCol,
+            Cmd::SheetDeleteCol => StructureEdit::DeleteCol,
+            _ => return,
+        };
         let current = view.current_sheet;
-        let Some(data) = view.sheets.get_mut(current) else {
-            return;
-        };
-        let (r, c) = (data.cur_row, data.cur_col);
-        let changed = match cmd {
-            Cmd::SheetInsertRowBelow => {
-                let at = if data.row_count() == 0 { 0 } else { r + 1 };
-                data.insert_row(at);
-                data.cur_row = at;
-                true
-            }
-            Cmd::SheetDeleteRow => {
-                let did = data.delete_row(r);
-                data.cur_row = r.min(data.row_count().saturating_sub(1));
-                did
-            }
-            Cmd::SheetInsertColRight => {
-                let at = if data.col_count() == 0 { 0 } else { c + 1 };
-                data.insert_col(at);
-                data.cur_col = at;
-                true
-            }
-            Cmd::SheetDeleteCol => {
-                let did = data.delete_col(c);
-                data.cur_col = c.min(data.col_count().saturating_sub(1));
-                did
-            }
-            _ => false,
-        };
-        // Removing the only row that reached the last column shrinks the
-        // sheet's width too, so the caret column can be past the end (#1137).
-        let last_col = data.col_count().saturating_sub(1);
-        data.cur_col = data.cur_col.min(last_col);
-        data.scroll_col = data.scroll_col.min(data.cur_col);
-        if changed {
-            view.dirty = true;
+        let typed = view.commit_edit().is_some();
+        if view.change_structure(action) || typed {
             let visible = sheet_visible_rows(self.editor.last_inner);
             if let Some(view) = self.editor.sheet.as_mut() {
                 sheet_follow_cursor(view, current, visible);
@@ -1555,31 +1564,7 @@ pub(super) fn ceil_char(s: &str, i: usize) -> usize {
 /// `scroll_col` until the cumulative widths place `cur_col` inside the
 /// last painted body width (frame truth from the render).
 pub(super) fn sheet_follow_cursor(view: &mut crate::sheet::SheetView, idx: usize, visible: usize) {
-    let body_w = view.grid.body_w.max(8) as usize;
-    let Some(data) = view.sheets.get_mut(idx) else {
-        return;
-    };
-    if data.cur_row < data.scroll_row {
-        data.scroll_row = data.cur_row;
-    } else if visible > 0 && data.cur_row >= data.scroll_row + visible {
-        data.scroll_row = data.cur_row + 1 - visible;
-    }
-    if data.cur_col < data.scroll_col {
-        data.scroll_col = data.cur_col;
-    } else {
-        // Advance until the cursor column's right edge fits. `get`, since a
-        // caller that shrank the sheet may not have clamped the caret yet.
-        while data.scroll_col < data.cur_col {
-            let Some(span) = data.col_widths.get(data.scroll_col..=data.cur_col) else {
-                break;
-            };
-            let used: usize = span.iter().map(|&w| w as usize + 1).sum();
-            if used <= body_w {
-                break;
-            }
-            data.scroll_col += 1;
-        }
-    }
+    view.follow_cursor(idx, visible);
 }
 
 pub(super) fn sheet_visible_rows(inner: Rect) -> usize {
@@ -1674,6 +1659,7 @@ pub(super) fn seed_log_highlight_default_at_startup(on: bool) {
 pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenTabState> {
     let path = ed.path.clone()?;
     let (unsaved_text, sheet_cells) = ed.sheet_backup()?;
+    let sheet_formulas = ed.sheet_formula_backup();
     Some(crate::session_state::OpenTabState {
         path: Some(path),
         cursor_row: 0,
@@ -1684,5 +1670,6 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         unsaved_text,
         workbook_coordinates: !sheet_cells.is_empty(),
         sheet_cells,
+        sheet_formulas,
     })
 }

@@ -204,7 +204,7 @@ const COUNTED: &[&str] = &[
     "Cmd+g N g",
     "Cmd+N Cmd+g g",
     "Cmd+N Cmd+d d",
-    "Cmd+N Cmd+y y",
+    "Super+N Super+y y",
 ];
 
 /// The keys Linux presses for each key sequence `hint` names, or why one
@@ -2167,6 +2167,23 @@ const PROOF_PLACES: &[ProofPlace] = &[
             },
         },
         commands: &[Command::GitInitializeRepository],
+    },
+    ProofPlace {
+        context: Context {
+            name: "an HTTP request in flight",
+            repo: false,
+            setup: |app| {
+                open_new(app, "req.http", "GET https://example.com\n", (0, 0));
+                let (_tx, rx) = std::sync::mpsc::channel();
+                app.http_run = Some(HttpRun {
+                    rx,
+                    raw_line: String::from("GET https://example.com"),
+                    started: std::time::Instant::now(),
+                    cancel: crate::net::RequestCancel::default(),
+                });
+            },
+        },
+        commands: &[Command::CancelHttpRequest],
     },
 ];
 

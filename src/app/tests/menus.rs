@@ -38,6 +38,7 @@ fn context_menu_clamps_to_frame_and_hit_tests_clipped_rows() {
         expanded: false,
         loaded: true,
         folded: 0,
+        symlink: None,
     };
     let target = f.parent().unwrap().to_path_buf();
     let items = build_tree_context_menu_items(
@@ -317,13 +318,13 @@ fn editor_context_menu_clipboard_and_palette_actions() {
     let tail: Vec<&str> = labels
         .iter()
         .rev()
-        .take(4)
+        .take(5)
         .rev()
         .map(String::as_str)
         .collect();
     assert_eq!(
         tail,
-        ["Copy", "Paste", "---", "Command Palette"],
+        ["Copy", "Paste", "Select All", "---", "Command Palette"],
         "{labels:?}"
     );
     assert!(labels.contains(&String::from("Cut")), "{labels:?}");
@@ -352,6 +353,15 @@ fn editor_context_menu_clipboard_and_palette_actions() {
     );
     run_menu_item_1117(&mut app, "Command Palette");
     assert!(app.command_palette.is_some());
+
+    let (_tmp, mut selected) = editor_menu_1117(false);
+    run_menu_item_1117(&mut selected, "Select All");
+    assert!(
+        selected
+            .editor
+            .selection_text()
+            .starts_with("let name = value;")
+    );
 
     // 3) Rendered Markdown preview: source selection yields no clipboard items;
     // dragging over rendered text offers only Copy and leaves source untouched.

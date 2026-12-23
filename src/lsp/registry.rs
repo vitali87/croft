@@ -93,6 +93,28 @@ impl ServerRegistry {
         self.by_language.entry(language).or_default().push(config);
     }
 
+    /// Languages in a family share a process only when the entire ordered
+    /// configuration agrees. A TSX-only extension or different server args
+    /// must leave TypeScript's clients and capabilities alone (#1061).
+    pub(super) fn server_language(&self, lang: Language) -> Language {
+        let family = lang.server_family();
+        if lang != family
+            && !self.for_language(lang).is_empty()
+            && self.for_language(lang) == self.for_language(family)
+        {
+            family
+        } else {
+            lang
+        }
+    }
+
+    /// Snapshot the worker's keys for cheap UI-side capability lookups.
+    pub(super) fn server_languages(&self) -> HashMap<Language, Language> {
+        self.languages()
+            .map(|lang| (lang, self.server_language(lang)))
+            .collect()
+    }
+
     pub fn for_language(&self, language: Language) -> &[ServerConfig] {
         self.by_language
             .get(&language)
@@ -128,6 +150,28 @@ mod tests {
 
     const CODEQL: &str = crate::mcp::registry_index::CODEQL_MANIFEST;
 
+    #[test]
+    fn only_identical_server_configurations_share_a_family() {
+        let mut registry = ServerRegistry::with_defaults();
+        assert_eq!(
+            registry.server_language(Language::TSX),
+            Language::TYPESCRIPT
+        );
+        registry.register(Language::TSX, ServerConfig::ruff());
+        assert_eq!(registry.server_language(Language::TSX), Language::TSX);
+        assert_eq!(
+            registry.server_language(Language::JSX),
+            Language::TYPESCRIPT
+        );
+
+        let mut registry = ServerRegistry::new();
+        let mut custom = ServerConfig::vtsls();
+        custom.args.push("--custom".to_owned());
+        registry.register(Language::TYPESCRIPT, ServerConfig::vtsls());
+        registry.register(Language::TSX, custom);
+        assert_eq!(registry.server_languages()[&Language::TSX], Language::TSX);
+    }
+
     /// Empty registry, manual `register` appending, and extension lookup on
     /// default bundled servers (including unknown/empty extensions).
     #[test]
@@ -143,7 +187,7 @@ mod tests {
         let r = ServerRegistry::with_defaults();
         let py_names: Vec<_> = r.for_extension("py").iter().map(|s| s.name).collect();
         assert_eq!(py_names, ["ty", "basedpyright", "ruff"]);
-        assert_eq!(r.for_extension("tsx").len(), 1);
+        assert_eq!(r.for_extension("tsx").len(), 2);
         assert_eq!(r.for_extension("tsx")[0].name, "vtsls");
         assert_eq!(r.for_extension("rs")[0].name, "rust-analyzer");
         assert_eq!(r.for_extension("go")[0].name, "gopls");
@@ -170,7 +214,21 @@ mod tests {
             Language::JAVASCRIPT,
             Language::JSX,
         ] {
-            assert_eq!(r.for_language(lang), &[ServerConfig::vtsls()]);
+            let servers = r.for_language(lang);
+            assert_eq!(servers.len(), 2);
+            assert_eq!(servers[0], ServerConfig::vtsls());
+            let eslint = &servers[1];
+            assert_eq!(eslint.name, "vscode-eslint-language-server");
+            assert_eq!(eslint.command, eslint.name);
+            assert_eq!(eslint.args, ["--stdio"]);
+            assert!(matches!(
+                &eslint.provision,
+                Some(Provision::Npm {
+                    package: "@t1ckbase/vscode-langservers-extracted",
+                    version: Some("2.0.1"),
+                    bin: "vscode-eslint-language-server"
+                })
+            ));
         }
         assert_eq!(
             r.for_language(Language::RUST),

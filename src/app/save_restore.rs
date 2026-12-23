@@ -275,6 +275,10 @@ impl App {
                 if new {
                     self.status =
                         format!("New file {}: saving creates it", self.status_path(&path));
+                } else if let Some(status) =
+                    self.editor.fallback_open_status(self.status_path(&path))
+                {
+                    self.status = status;
                 }
                 // Launch is not a user focus gesture: collapsing here would
                 // hide the sidebar before the user has interacted at all
@@ -366,6 +370,7 @@ impl App {
                 dirty,
                 unsaved_text,
                 sheet_cells: Vec::new(),
+                sheet_formulas: Vec::new(),
                 workbook_coordinates: false,
             });
         }
@@ -414,6 +419,7 @@ impl App {
                     dirty: true,
                     unsaved_text: unsaved,
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 });
             }
@@ -462,6 +468,11 @@ impl App {
             if has_cells && !unapplied.is_empty() {
                 let mut kept = tab.clone();
                 kept.sheet_cells = unapplied;
+                kept.sheet_formulas.retain(|(sheet, row, col, _)| {
+                    kept.sheet_cells
+                        .iter()
+                        .any(|(s, r, c, _)| s == sheet && r == row && c == col)
+                });
                 left.push(kept);
             }
         }
@@ -692,8 +703,12 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied =
-                ed.restore_sheet_edits(unsaved, &tab.sheet_cells, tab.workbook_coordinates);
+            let unapplied = ed.restore_sheet_edits_with_formulas(
+                unsaved,
+                &tab.sheet_cells,
+                &tab.sheet_formulas,
+                tab.workbook_coordinates,
+            );
             return Some((ed, unapplied));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
@@ -828,7 +843,7 @@ impl App {
         automatic: bool,
     ) {
         self.auto_format_save_queue
-            .retain(|(id, p)| match buffer_id {
+            .retain(|(id, p, _)| match buffer_id {
                 Some(bid) => *id != bid,
                 None => p != &path,
             });
@@ -883,12 +898,12 @@ impl App {
         }
     }
 
-    /// Start the next queued focus-change auto-format-save, writing directly
+    /// Start the next queued focus-change save or Save All action, writing directly
     /// if its formatter is no longer available so no dirty buffer is dropped
     /// (#1089). Returns true when any format request or fallback write ran.
     pub(super) fn start_next_auto_format_save(&mut self) -> bool {
         let mut progressed = false;
-        while let Some((buffer_id, path)) = self.auto_format_save_queue.pop_front() {
+        while let Some((buffer_id, path, automatic)) = self.auto_format_save_queue.pop_front() {
             let eligible = self
                 .find_open_tab_for_format(&path, Some(buffer_id))
                 .is_some_and(|e| {
@@ -905,8 +920,19 @@ impl App {
             if !eligible {
                 continue;
             }
-            self.arm_deferred_save_for(path.clone(), Some(buffer_id), true);
-            if self.start_format_document_for(path.clone(), Some(buffer_id)) {
+            self.arm_deferred_save_for(path.clone(), Some(buffer_id), automatic);
+            let prettier = crate::prettier::for_file(&path).is_some();
+            let format = self
+                .find_open_tab_for_format(&path, Some(buffer_id))
+                .is_some_and(|tab| {
+                    self.tab_format_on_save_eligible(
+                        tab,
+                        prettier || self.path_language_supports_formatting(&path),
+                    ) && self.foreign_formatter_for_path(&path, prettier).is_none()
+                });
+            if self.start_save_actions(&path, buffer_id, automatic, format)
+                || (format && self.start_format_document_for(path.clone(), Some(buffer_id)))
+            {
                 return true;
             }
             // Formatter stopped between queueing and starting: flush now so
@@ -915,7 +941,7 @@ impl App {
             self.save_after_format = None;
             self.save_after_format_buffer = None;
             self.save_after_format_auto = false;
-            self.write_tab_to_disk_for(&path, Some(buffer_id), true);
+            self.write_tab_to_disk_for(&path, Some(buffer_id), automatic);
             self.sync_symbol_views();
             progressed = true;
         }
@@ -938,7 +964,11 @@ impl App {
         if self.auto_save_on_focus_change && focus_changed {
             changed = self.sweep_auto_save(false);
         }
-        if self.auto_save {
+        if self.auto_save
+            && !self
+                .auto_save_retry_at
+                .is_some_and(|at| std::time::Instant::now() < at)
+        {
             changed |= self.sweep_auto_save(true);
         }
         changed
@@ -1035,7 +1065,7 @@ impl App {
         // reports a disk conflict, as two split panes of a live file do.
         let settled = self.sync_symbol_views();
         let mirrored: Vec<PathBuf> = self
-            .symbol_view_paths()
+            .shared_buffer_paths()
             .into_iter()
             .filter(|p| !self.symbol_path_is_live(p))
             .collect();
@@ -1090,7 +1120,7 @@ impl App {
                 // croft caused itself.
                 && !(pending_format.as_deref() == e.path.as_deref()
                     && (automatic || pending_format_buf.is_none_or(|id| id == e.tab_id)))
-                && !queued_format.iter().any(|(id, p)| {
+                && !queued_format.iter().any(|(id, p, _)| {
                     *id == e.tab_id || (automatic && e.path.as_ref() == Some(p))
                 })
                 && (!require_delay
@@ -1102,7 +1132,7 @@ impl App {
         // `afterDelay` (`require_delay == true`) deliberately skips formatting.
         let mut to_format: Vec<(u64, PathBuf)> = Vec::new();
         let mut foreign_notes: Vec<(PathBuf, String)> = Vec::new();
-        if automatic && !require_delay {
+        if !require_delay {
             let mut collect = |editors: &[crate::widgets::editor::Editor], skip: Option<usize>| {
                 for (i, e) in editors.iter().enumerate() {
                     if Some(i) == skip || !due(e) {
@@ -1118,12 +1148,18 @@ impl App {
                     {
                         continue;
                     }
-                    let prettier = crate::prettier::for_file(path).is_some();
-                    let supports = prettier || self.path_language_supports_formatting(path);
-                    if !self.tab_format_on_save_eligible(e, supports) {
+                    let actions = !self.save_action_kinds(e, automatic).is_empty();
+                    if !automatic && !actions {
                         continue;
                     }
-                    if let Some(formatter) = self.foreign_formatter_for_path(path, prettier) {
+                    let prettier = crate::prettier::for_file(path).is_some();
+                    let supports = prettier || self.path_language_supports_formatting(path);
+                    if !actions && !self.tab_format_on_save_eligible(e, supports) {
+                        continue;
+                    }
+                    if !actions
+                        && let Some(formatter) = self.foreign_formatter_for_path(path, prettier)
+                    {
                         if !foreign_notes.iter().any(|(p, _)| p == path) {
                             foreign_notes.push((path.clone(), formatter));
                         }
@@ -1142,6 +1178,7 @@ impl App {
         // tab's OWN encoding, which need not be the active tab's.
         let mut lossy: Vec<String> = Vec::new();
         let mut lossy_paths: Vec<PathBuf> = Vec::new();
+        let mut had_error = false;
         let cleanup = self.save_cleanup;
         let mut sweep = |editors: &mut [crate::widgets::editor::Editor], skip: Option<usize>| {
             for (i, e) in editors
@@ -1214,13 +1251,22 @@ impl App {
                             ));
                         }
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        had_error = true;
+                    }
                 }
             }
         };
         sweep(&mut self.editor.editors, keep_focused);
         for group in self.editor_layout.inactive_groups_mut() {
             sweep(&mut group.editors, None);
+        }
+        if automatic {
+            if had_error {
+                self.auto_save_retry_at = Some(std::time::Instant::now() + Self::AUTO_SAVE_DELAY);
+            } else if !skip_active {
+                self.auto_save_retry_at = None;
+            }
         }
         if !saved_paths.is_empty() {
             self.sync_symbol_views();
@@ -1256,9 +1302,10 @@ impl App {
                     && !self
                         .auto_format_save_queue
                         .iter()
-                        .any(|(id, _)| *id == buf_id)
+                        .any(|(id, _, _)| *id == buf_id)
                 {
-                    self.auto_format_save_queue.push_back((buf_id, path));
+                    self.auto_format_save_queue
+                        .push_back((buf_id, path, automatic));
                 }
             }
             if self.save_after_format.is_none() {
@@ -1319,6 +1366,19 @@ impl App {
         let left = self
             .unsaved_count()
             .saturating_sub(usize::from(pending.is_some()));
+        if self.source_save.is_some() {
+            let queued = self.auto_format_save_queue.len().min(left);
+            let skipped = left - queued;
+            self.status = if skipped == 0 {
+                format!(
+                    "Save All: running source actions for {} of {before} editors",
+                    queued + 1
+                )
+            } else {
+                format!("Save All: running source actions, {skipped} still need a manual save")
+            };
+            return;
+        }
         let active_refusal = if self.editor.dirty && !self.editor.scratch {
             active_status
         } else {
@@ -1442,7 +1502,12 @@ impl App {
                         "{name} changed on disk since you opened it - press {save} again to overwrite"
                     );
                 }
-                Ok(_) => unreachable!("sheet_save reports Saved or DiskConflict"),
+                Ok(SaveOutcome::WriteProtected) if direct_save => self.prompt_write_protected(),
+                Ok(SaveOutcome::WriteProtected) => {
+                    self.status =
+                        String::from("Workbook is write-protected. Save it separately to confirm.");
+                }
+                Ok(SaveOutcome::EncodingLoss) => unreachable!("sheet saves do not transcode text"),
                 Err(e) => self.status = format!("Save failed: {e}"),
             }
             return;
@@ -1581,6 +1646,22 @@ impl App {
             .as_deref()
             .and_then(crate::prettier::for_file)
             .is_some();
+        if !self.save_action_kinds(&self.editor, false).is_empty()
+            && let Some(path) = self.editor.path.clone()
+        {
+            let format = self.format_on_save_eligible(prettier || supports_formatting)
+                && self.foreign_formatter(prettier).is_none();
+            self.arm_deferred_save();
+            if self.start_save_actions(&path, self.editor.tab_id, false, format) {
+                return;
+            }
+            if format {
+                self.start_format_document();
+            } else {
+                self.complete_pending_save();
+            }
+            return;
+        }
         if self.format_on_save_eligible(prettier || supports_formatting) {
             if let Some(formatter) = self.foreign_formatter(prettier) {
                 self.save_for_foreign_formatter(formatter);
@@ -1718,7 +1799,7 @@ impl App {
                 if let Some(path) = self.editor.path.clone() {
                     let active_buf = self.editor.tab_id;
                     self.auto_format_save_queue
-                        .retain(|(id, _)| *id != active_buf);
+                        .retain(|(id, _, _)| *id != active_buf);
                     let seats = self.editor.provenance_to_record();
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);
@@ -1760,6 +1841,15 @@ impl App {
             .as_deref()
             .map(|p| self.status_path(p))
             .unwrap_or_default();
+        if self.editor.sheet.is_some() {
+            // Save As is text-only. The workbook writer preserves the mode
+            // on its replacement without making the source writable.
+            let save = Self::save_chord_label();
+            self.status = format!(
+                "{name} is write-protected - press {save} again to overwrite and keep it read-only"
+            );
+            return;
+        }
         self.status = format!(
             "{name} is write-protected - press Cmd+S again to overwrite it (its permissions are put back after), or use File: Save As…"
         );
@@ -2033,8 +2123,10 @@ impl App {
     }
 
     /// Close the focused group's tab at `idx`: at once when it holds nothing
-    /// unsaved, through the prompt when it does.
+    /// unsaved (or another open view mirrors the same unsaved edits, #1020),
+    /// through the prompt when it does.
     pub(super) fn request_close_tab(&mut self, idx: usize) {
+        self.sync_symbol_views();
         let path = self.editor.tab_path(idx);
         self.guard_unsaved(UnsavedExit::CloseTab { idx, path });
     }
@@ -2169,7 +2261,7 @@ impl App {
                     && other.dirty
                     && other.path.is_some()
                     && other.path == ed.path
-                    && other.lines == ed.lines
+                    && other.same_document(ed)
             })
     }
 
@@ -2271,6 +2363,68 @@ impl App {
             .filter(|e| holds_unsaved(e))
             .filter_map(|e| e.last_edit_at)
             .max()
+    }
+
+    /// Earliest instant at which `afterDelay` auto-save becomes due for any
+    /// eligible dirty buffer across every split, or `None` when none is armed.
+    pub(super) fn next_auto_save_deadline(&self) -> Option<std::time::Instant> {
+        if !self.auto_save {
+            return None;
+        }
+        let guest = self.is_collab_guest();
+        let root = &self.tree.root;
+        let pending_format = self.save_after_format.as_deref();
+        let queued_format = &self.auto_format_save_queue;
+        let earliest = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .filter(|e| {
+                e.dirty
+                    && e.path.is_some()
+                    && !e.scratch
+                    && !e.has_non_text_view()
+                    && !e.disk_conflict
+                    && !e.deleted_on_disk()
+                    && !e.encoding_loss
+                    && !e.write_protected
+                    && !e.merge.as_ref().is_some_and(|m| m.unresolved_count() > 0)
+                    && !(guest
+                        && e.path
+                            .as_ref()
+                            .is_some_and(|p| collab_file_key(root, p).is_some()))
+                    && pending_format != e.path.as_deref()
+                    && !queued_format
+                        .iter()
+                        .any(|(id, p, _)| *id == e.tab_id || e.path.as_ref() == Some(p))
+            })
+            .filter_map(|e| e.last_edit_at.map(|t| t + Self::AUTO_SAVE_DELAY))
+            .min()?;
+        Some(
+            self.auto_save_retry_at
+                .map_or(earliest, |retry| earliest.max(retry)),
+        )
+    }
+
+    /// Instant at which [`Self::tick_hot_exit`] next needs to run to write,
+    /// retry, or clean up a crash-recovery backup, or `None` when backups are
+    /// disabled or already up to date.
+    pub(super) fn next_hot_exit_deadline(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        self.hot_exit_dir.as_ref()?;
+        let stamp = self.unsaved_stamp();
+        if stamp == self.hot_exit_written && self.hot_exit_consumed.is_empty() {
+            return None;
+        }
+        // The backup waits for both the newest edit and any retry delay.
+        Some(
+            self.newest_unsaved_edit()
+                .map(|edit| edit + Self::HOT_EXIT_DELAY)
+                .max(self.hot_exit_retry_at)
+                .unwrap_or(now),
+        )
     }
 
     /// This croft's hot-exit backup file for its workspace, when it keeps
@@ -2523,6 +2677,12 @@ impl App {
                     let all = unapplied.len() == buffer.tab.sheet_cells.len();
                     let mut kept = buffer.clone();
                     kept.tab.sheet_cells = unapplied;
+                    kept.tab.sheet_formulas.retain(|(sheet, row, col, _)| {
+                        kept.tab
+                            .sheet_cells
+                            .iter()
+                            .any(|(s, r, c, _)| s == sheet && r == row && c == col)
+                    });
                     held.push(kept);
                     if all {
                         continue;
@@ -2816,6 +2976,7 @@ impl App {
         }
         match self.editor.revert_as_undo_step() {
             Ok(()) => {
+                self.sync_symbol_views();
                 self.sync_open_file_poll_mtime();
                 self.status = format!("Reverted {name}");
             }
@@ -2864,6 +3025,7 @@ impl App {
             label: String::from("Save As"),
             buffer,
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::SaveAs,
             target_dir,
             error: None,

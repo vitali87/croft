@@ -89,6 +89,7 @@ impl App {
         // expression, watch it, or copy the call stack (#1546).
         if in_tree
             && self.sidebar_view == SidebarView::RunDebug
+            && !rect_contains(self.run_debug.last_scrollbar, col, row)
             && let Some(idx) = self.run_debug.debug_row_at(row)
         {
             return Some(MenuTarget::DebugRow(idx));
@@ -808,6 +809,10 @@ impl App {
         }
         if editable {
             clipboard.push(MenuEntry::item("Paste", MenuAction::EditorPaste));
+            clipboard.push(MenuEntry::item(
+                "Select All",
+                MenuAction::RunCommand(crate::command_registry::Command::SelectAll),
+            ));
         }
         if !clipboard.is_empty() {
             menu.items.push(MenuEntry::Separator);

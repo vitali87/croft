@@ -1073,4 +1073,21 @@ mod tests {
             "{got:?}"
         );
     }
+
+    /// #1044: the browser page includes the read-only indicator and Request
+    /// Control UI, and handles `self_role`, `input_rejected`,
+    /// `control_request_pending`, and `control_denied` control frames.
+    #[test]
+    fn browser_assets_expose_readonly_banner_and_control_request() {
+        let html = std::str::from_utf8(page("/").unwrap().1).unwrap();
+        let js = std::str::from_utf8(page("/app.js").unwrap().1).unwrap();
+        assert!(html.contains("id=\"ro-bar\""));
+        assert!(html.contains("id=\"ro-btn\""));
+        assert!(html.contains("id=\"ro-detach\""));
+        assert!(js.contains("self_role"));
+        assert!(js.contains("request_control"));
+        assert!(js.contains("input_rejected"));
+        assert!(js.contains("control_request_pending"));
+        assert!(js.contains("control_denied"));
+    }
 }

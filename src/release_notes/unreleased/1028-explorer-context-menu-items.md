@@ -1,1 +1,0 @@
-feature: Add Copy Path, Copy Relative Path (including multi-selection and Explorer keyboard chords), Find in Folder…, Open in Integrated Terminal, Open to the Side, and local Linux Open Containing Folder to the Explorer context menu (#1028).

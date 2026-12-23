@@ -993,32 +993,44 @@ mod tests {
         f.run(input, output)
     }
 
-    #[tokio::test]
-    async fn closed_client_socket() {
-        let socket = ClientSocket::new_closed();
-        assert!(matches!(
-            socket.notify::<lsp_types::notification::Exit>(()),
-            Err(Error::ServiceStopped)
-        ));
-        assert!(matches!(
-            socket.request::<lsp_types::request::Shutdown>(()).await,
-            Err(Error::ServiceStopped)
-        ));
-        assert!(matches!(socket.emit(42i32), Err(Error::ServiceStopped)));
+    fn block_on_test<F: std::future::Future<Output = ()>>(fut: F) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio test runtime")
+            .block_on(fut);
     }
 
-    #[tokio::test]
-    async fn closed_server_socket() {
-        let socket = ServerSocket::new_closed();
-        assert!(matches!(
-            socket.notify::<lsp_types::notification::Exit>(()),
-            Err(Error::ServiceStopped)
-        ));
-        assert!(matches!(
-            socket.request::<lsp_types::request::Shutdown>(()).await,
-            Err(Error::ServiceStopped)
-        ));
-        assert!(matches!(socket.emit(42i32), Err(Error::ServiceStopped)));
+    #[test]
+    fn closed_client_socket() {
+        block_on_test(async {
+            let socket = ClientSocket::new_closed();
+            assert!(matches!(
+                socket.notify::<lsp_types::notification::Exit>(()),
+                Err(Error::ServiceStopped)
+            ));
+            assert!(matches!(
+                socket.request::<lsp_types::request::Shutdown>(()).await,
+                Err(Error::ServiceStopped)
+            ));
+            assert!(matches!(socket.emit(42i32), Err(Error::ServiceStopped)));
+        });
+    }
+
+    #[test]
+    fn closed_server_socket() {
+        block_on_test(async {
+            let socket = ServerSocket::new_closed();
+            assert!(matches!(
+                socket.notify::<lsp_types::notification::Exit>(()),
+                Err(Error::ServiceStopped)
+            ));
+            assert!(matches!(
+                socket.request::<lsp_types::request::Shutdown>(()).await,
+                Err(Error::ServiceStopped)
+            ));
+            assert!(matches!(socket.emit(42i32), Err(Error::ServiceStopped)));
+        });
     }
 
     // Patched for croft (PATCHED.md): `IncomingMessage` tells messages apart
@@ -1108,96 +1120,104 @@ mod tests {
         assert_eq!(inner.0, "hello world");
     }
 
-    #[tokio::test]
-    async fn dropped_outgoing_request_emits_cancel_and_clears_outgoing() {
-        use futures::io::{AsyncBufRead, AsyncRead, AsyncWrite};
-        use std::sync::{Arc, Mutex};
+    #[test]
+    fn dropped_outgoing_request_emits_cancel_and_clears_outgoing() {
+        block_on_test(async {
+            use futures::io::{AsyncBufRead, AsyncRead, AsyncWrite};
+            use std::sync::{Arc, Mutex};
 
-        struct PendingRead;
-        impl AsyncRead for PendingRead {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                _buf: &mut [u8],
-            ) -> Poll<std::io::Result<usize>> {
-                Poll::Pending
+            struct PendingRead;
+            impl AsyncRead for PendingRead {
+                fn poll_read(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    _buf: &mut [u8],
+                ) -> Poll<std::io::Result<usize>> {
+                    Poll::Pending
+                }
             }
-        }
-        impl AsyncBufRead for PendingRead {
-            fn poll_fill_buf(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::io::Result<&[u8]>> {
-                Poll::Pending
+            impl AsyncBufRead for PendingRead {
+                fn poll_fill_buf(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<std::io::Result<&[u8]>> {
+                    Poll::Pending
+                }
+                fn consume(self: Pin<&mut Self>, _amt: usize) {}
             }
-            fn consume(self: Pin<&mut Self>, _amt: usize) {}
-        }
 
-        struct SinkWrite {
-            buf: Arc<Mutex<Vec<u8>>>,
-            notify: mpsc::UnboundedSender<()>,
-        }
-        impl AsyncWrite for SinkWrite {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-                data: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                self.buf.lock().unwrap().extend_from_slice(data);
-                let _ = self.notify.unbounded_send(());
-                Poll::Ready(Ok(data.len()))
+            struct SinkWrite {
+                buf: Arc<Mutex<Vec<u8>>>,
+                notify: mpsc::UnboundedSender<()>,
             }
-            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
+            impl AsyncWrite for SinkWrite {
+                fn poll_write(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    data: &[u8],
+                ) -> Poll<std::io::Result<usize>> {
+                    self.buf.lock().unwrap().extend_from_slice(data);
+                    let _ = self.notify.unbounded_send(());
+                    Poll::Ready(Ok(data.len()))
+                }
+                fn poll_flush(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+                fn poll_close(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
             }
-            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
 
-        let (mainloop, socket) = MainLoop::new_client(|_| crate::router::Router::new(()));
-        let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let (notify_tx, mut notify_rx) = mpsc::unbounded();
-        let writer = SinkWrite {
-            buf: Arc::clone(&wire),
-            notify: notify_tx,
-        };
-        let loop_task = tokio::spawn(mainloop.run(PendingRead, writer));
+            let (mainloop, socket) = MainLoop::new_client(|_| crate::router::Router::new(()));
+            let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let (notify_tx, mut notify_rx) = mpsc::unbounded();
+            let writer = SinkWrite {
+                buf: Arc::clone(&wire),
+                notify: notify_tx,
+            };
+            let loop_task = tokio::spawn(mainloop.run(PendingRead, writer));
 
-        // Spawn a request task (mirroring WorkerState::spawn_latest_decoration),
-        // wait for the framed JSON-RPC request to hit the wire, then abort it.
-        let req_task = tokio::spawn({
-            let socket = socket.clone();
-            async move { socket.request::<lsp_types::request::Shutdown>(()).await }
+            // Spawn a request task (mirroring WorkerState::spawn_latest_decoration),
+            // wait for the framed JSON-RPC request to hit the wire, then abort it.
+            let req_task = tokio::spawn({
+                let socket = socket.clone();
+                async move { socket.request::<lsp_types::request::Shutdown>(()).await }
+            });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let text = String::from_utf8_lossy(&wire.lock().unwrap()).into_owned();
+                if text.contains("\"method\":\"shutdown\"") {
+                    break;
+                }
+                tokio::time::timeout_at(deadline, notify_rx.next())
+                    .await
+                    .expect("timed out waiting for shutdown request");
+            }
+            req_task.abort();
+            let _ = req_task.await;
+
+            // Dropping the in-flight future must emit `$/cancelRequest` for id 0.
+            loop {
+                let text = String::from_utf8_lossy(&wire.lock().unwrap()).into_owned();
+                if text.contains("\"method\":\"$/cancelRequest\"") {
+                    assert!(
+                        text.contains("\"params\":{\"id\":0}"),
+                        "expected cancelRequest for id 0, got: {text}"
+                    );
+                    break;
+                }
+                tokio::time::timeout_at(deadline, notify_rx.next())
+                    .await
+                    .expect("timed out waiting for $/cancelRequest");
+            }
+
+            loop_task.abort();
         });
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            let text = String::from_utf8_lossy(&wire.lock().unwrap()).into_owned();
-            if text.contains("\"method\":\"shutdown\"") {
-                break;
-            }
-            tokio::time::timeout_at(deadline, notify_rx.next())
-                .await
-                .expect("timed out waiting for shutdown request");
-        }
-        req_task.abort();
-        let _ = req_task.await;
-
-        // Dropping the in-flight future must emit `$/cancelRequest` for id 0.
-        loop {
-            let text = String::from_utf8_lossy(&wire.lock().unwrap()).into_owned();
-            if text.contains("\"method\":\"$/cancelRequest\"") {
-                assert!(
-                    text.contains("\"params\":{\"id\":0}"),
-                    "expected cancelRequest for id 0, got: {text}"
-                );
-                break;
-            }
-            tokio::time::timeout_at(deadline, notify_rx.next())
-                .await
-                .expect("timed out waiting for $/cancelRequest");
-        }
-
-        loop_task.abort();
     }
 }

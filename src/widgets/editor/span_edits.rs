@@ -219,9 +219,13 @@ impl Editor {
         // completion's server resolved after it expanded (#928) would
         // otherwise send the next Tab into the import block.
         if let Some(session) = self.snippet.as_mut() {
-            session.anchor = map(session.anchor);
-            for stop in &mut session.stops {
-                (stop.0, stop.1) = map((stop.0, stop.1));
+            for span in session
+                .current
+                .iter_mut()
+                .chain(session.stops.iter_mut().flatten())
+            {
+                span.anchor = map(span.anchor);
+                span.head = map(span.head);
             }
         }
         self.clamp_cursor();
@@ -238,7 +242,7 @@ impl Editor {
         if self
             .undo_stack
             .last()
-            .is_some_and(|s| s.lines == self.lines[..])
+            .is_some_and(|s| *s.lines == self.lines[..])
         {
             self.undo_stack.pop();
         }

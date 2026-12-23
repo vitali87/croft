@@ -210,6 +210,7 @@ fn parse_js(line: &str) -> Option<FailureSite> {
         },
     };
     let inner = inner.trim();
+    let inner = inner.strip_prefix("file://").unwrap_or(inner);
     // Both a line AND a column: a frame always carries both, and requiring
     // the pair is what stops a bare `file:line` elsewhere being read here.
     let mut parts = inner.rsplitn(3, ':');
@@ -250,7 +251,7 @@ pub fn is_failure_banner(line: &str, name: &str) -> bool {
         // the caller passed: `adds` must match `---- tests::adds ----`
         // but never `---- tests::adds_two ----`.
         let named_leaf = super::leaf_name(named);
-        return named == name || named_leaf == leaf;
+        return named == name || (name == leaf && named_leaf == leaf);
     }
     // pytest: `___ test_adds ___` / `=== FAILURES ===` sections name the
     // test between underscore runs.
@@ -285,7 +286,267 @@ pub fn is_failure_banner(line: &str, name: &str) -> bool {
             return named == name || named == leaf;
         }
     }
+    // `go test` prints `--- FAIL: TestName (0.00s)`.
+    if let Some(rest) = t.strip_prefix("--- FAIL:")
+        && let Some(named) = rest.split_whitespace().next()
+    {
+        return named == name || named == leaf;
+    }
     false
+}
+
+/// Details of a failure in this invocation. Resolve paths on the worker,
+/// once, before publishing them to the editor or the Problems panel.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub reason: String,
+    pub site: Option<(PathBuf, u32)>,
+}
+
+impl Failure {
+    /// A structured Jest or Vitest report can contain free-form error
+    /// messages in addition to the familiar assertion formats.
+    pub fn javascript(root: &Path, text: &str) -> Option<Self> {
+        let text = &text[..text.floor_char_boundary(16 * 1024)];
+        let detail = Self::read(root, text);
+        if detail.as_ref().is_some_and(|d| d.reason != "Test failed") {
+            return detail;
+        }
+        let clean = strip_ansi(text);
+        let first = clean.lines().map(str::trim).find(|l| !l.is_empty())?;
+        Some(Self {
+            reason: first[..first.floor_char_boundary(240)].to_string(),
+            site: detail.and_then(|d| d.site),
+        })
+    }
+
+    pub fn read(root: &Path, text: &str) -> Option<Self> {
+        let clean = strip_ansi(text);
+        let site = failure_site(&clean)
+            .and_then(|site| site.resolve(root))
+            .filter(|(path, _)| {
+                // A test controls its output. Never follow a printed absolute
+                // path or a symlink outside the project when opening a failure.
+                path.canonicalize()
+                    .ok()
+                    .zip(root.canonicalize().ok())
+                    .is_some_and(|(file, base)| file.starts_with(base))
+            });
+        let reason = failure_reason(&clean)
+            .or_else(|| site.as_ref().map(|_| String::from("Test failed")))?;
+        Some(Self { reason, site })
+    }
+}
+
+/// Cargo and pytest print failures in a section after the verdicts.
+/// Vitest prints a TAP diagnostic block immediately after each failed row.
+/// Keep only the current block, bounded even for very verbose assertions.
+#[derive(Default)]
+pub struct FailureLog {
+    names: std::collections::HashMap<String, Option<String>>,
+    current: Option<(String, String)>,
+}
+
+impl FailureLog {
+    pub fn failed(&mut self, name: &str, tap: bool) {
+        if tap {
+            self.current = Some((name.to_owned(), String::new()));
+            return;
+        }
+        // pytest's banner omits the file and uses dots for classes.
+        // Decline ambiguous matches instead of assigning the same traceback
+        // to two same-named tests from different files.
+        let key = match name.split_once("::") {
+            Some((file, rest)) if file.ends_with(".py") => {
+                let (head, params) = rest.split_at(rest.find('[').unwrap_or(rest.len()));
+                format!("{}{params}", head.replace("::", "."))
+            }
+            _ => name.to_owned(),
+        };
+        self.names
+            .entry(key)
+            .and_modify(|existing| {
+                if existing.as_deref() != Some(name) {
+                    *existing = None;
+                }
+            })
+            .or_insert_with(|| Some(name.to_owned()));
+    }
+
+    pub fn line(&mut self, root: &Path, line: &str) -> Option<(String, Failure)> {
+        if self.current.is_none() && self.names.is_empty() {
+            return None;
+        }
+        let t = line.trim();
+        let banner = t
+            .strip_prefix("---- ")
+            .and_then(|s| s.strip_suffix(" stdout ----"))
+            .or_else(|| t.starts_with("___").then(|| t.trim_matches('_').trim()));
+        if banner.is_some()
+            || matches!(t, "failures:" | "...")
+            || t.starts_with("test result:")
+            || t.starts_with("===")
+            || t.starts_with("ok ")
+            || t.starts_with("not ok ")
+        {
+            let done = self.finish(root);
+            if let Some(Some(name)) = banner.and_then(|key| self.names.get(key)) {
+                self.current = Some((name.clone(), String::new()));
+            }
+            return done;
+        }
+        if let Some((_, block)) = &mut self.current {
+            let remaining = (16 * 1024usize).saturating_sub(block.len());
+            if remaining > 1 {
+                block.push_str(&line[..line.floor_char_boundary(remaining - 1)]);
+                block.push('\n');
+            }
+        }
+        None
+    }
+
+    pub fn finish(&mut self, root: &Path) -> Option<(String, Failure)> {
+        let (name, block) = self.current.take()?;
+        Failure::read(root, &block).map(|failure| (name, failure))
+    }
+}
+
+/// Strip ANSI CSI SGR sequences (e.g. `\x1b[31m`) so runner colors do not
+/// leak into diagnostics, status lines, or tree summaries (#982).
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+        } else if c == '\x1b' && chars.peek() == Some(&']') {
+            chars.next();
+            while let Some(ch) = chars.next() {
+                if ch == '\x07' || (ch == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                    break;
+                }
+            }
+        } else if !c.is_control() || matches!(c, '\n' | '\t') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Extract a concise, human-readable failure reason from a single failing
+/// test's runner output block (#982): Cargo/libtest panic messages, pytest `E`
+/// assertion lines, Jest/Vitest `AssertionError`/`Expected`/`Received` lines,
+/// or `go test` failure lines.
+fn failure_reason(block: &str) -> Option<String> {
+    let lines: Vec<&str> = block.lines().collect();
+    let mut parts: Vec<String> = Vec::new();
+
+    // 1. Cargo / libtest panic block.
+    if let Some(pidx) = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("thread '") && l.contains(" panicked at "))
+    {
+        let pline = lines[pidx];
+        if let Some((_, rest)) = pline.split_once(" panicked at ")
+            && let Some(quoted) = rest.strip_prefix('\'')
+            && let Some((msg, _)) = quoted.rsplit_once("', ")
+        {
+            let m = msg.trim();
+            if !m.is_empty() {
+                parts.push(m.to_string());
+            }
+        }
+        for line in lines.iter().skip(pidx + 1) {
+            let t = line.trim();
+            if t.is_empty() {
+                if !parts.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if t.starts_with("note: run with")
+                || t.starts_with("stack backtrace:")
+                || t == "failures:"
+                || t.starts_with("test result:")
+            {
+                break;
+            }
+            parts.push(t.to_string());
+            if parts.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    // 2. pytest `E   ...` assertion lines.
+    if parts.is_empty() {
+        for line in &lines {
+            if let Some(rest) = line
+                .strip_prefix("E   ")
+                .or_else(|| line.strip_prefix("E\t"))
+            {
+                let t = rest.trim();
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                    if parts.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Jest / Vitest error / assertion lines.
+    if parts.is_empty() {
+        for line in &lines {
+            let t = line.trim();
+            if t.starts_with("AssertionError:")
+                || t.starts_with("Error:")
+                || t.starts_with("TypeError:")
+                || t.starts_with("ReferenceError:")
+                || t.starts_with("Expected:")
+                || t.starts_with("Received:")
+                || t.starts_with("expect(")
+            {
+                parts.push(t.to_string());
+                if parts.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Go test and Vitest TAP output, plus unstructured Jest assertions.
+    if parts.is_empty() {
+        for line in &lines {
+            let t = line.trim();
+            if let Some((_, message)) = go_frame(t) {
+                parts.push(message.to_owned());
+            } else if let Some(message) = t.strip_prefix("message:") {
+                parts.push(message.trim().trim_matches(['\'', '"']).to_owned());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut joined = parts.join(" | ").replace('\t', " ");
+    joined.truncate(joined.floor_char_boundary(240));
+    Some(joined)
+}
+
+fn go_frame(line: &str) -> Option<(FailureSite, &str)> {
+    let (location, msg) = line.trim().split_once(": ")?;
+    let (file, number) = location.rsplit_once(':')?;
+    if !file.ends_with(".go") || msg.is_empty() {
+        return None;
+    }
+    Some((site_from(file, number)?, msg))
 }
 
 /// The failure location from a runner's output, or `None` when it named
@@ -304,7 +565,10 @@ pub fn failure_site(output: &str) -> Option<FailureSite> {
         if let Some(site) = parse_rust(line) {
             return Some(site);
         }
-        if let Some(site) = parse_pytest(line).or_else(|| parse_js(line)) {
+        if let Some(site) = parse_pytest(line)
+            .or_else(|| parse_js(line))
+            .or_else(|| go_frame(line).map(|(s, _)| s))
+        {
             frame = Some(site);
         }
     }
@@ -592,5 +856,103 @@ thread 'tests::formats' panicked at src/render.rs:88:9:
             line: 3,
         };
         assert_eq!(abs.resolve(Path::new("/elsewhere")), Some((f, 3)));
+    }
+
+    #[test]
+    fn failure_log_keeps_suites_separate_and_refuses_ambiguous_pytest_banners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut log = FailureLog::default();
+        for name in ["a::adds", "b::adds", "one.py::test_x", "two.py::test_x"] {
+            log.failed(name, false);
+        }
+        log.line(root, "---- a::adds stdout ----");
+        log.line(root, "thread 'a::adds' panicked at src/lib.rs:10:1:");
+        log.line(root, "\x1b[31mmismatch α\x1b[0m");
+        let (name, a) = log.line(root, "---- b::adds stdout ----").unwrap();
+        assert_eq!(name, "a::adds");
+        assert_eq!(a.reason, "mismatch α");
+        log.line(root, "thread 'b::adds' panicked at src/lib.rs:30:1:");
+        log.line(root, "different failure");
+        assert_eq!(
+            log.line(root, "failures:").unwrap().1.reason,
+            "different failure"
+        );
+        log.line(root, "___ test_x ___");
+        log.line(root, "E   assert wrong");
+        assert!(log.finish(root).is_none());
+
+        log.failed("src/a.test.ts::passes", true);
+        log.line(root, "    message: 'expected 4 to equal 5'");
+        assert_eq!(
+            log.line(root, "  ...").unwrap().1.reason,
+            "expected 4 to equal 5"
+        );
+    }
+
+    #[test]
+    fn failure_details_never_open_files_outside_the_test_root() {
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let file = other.path().join("foreign.rs");
+        std::fs::write(&file, "foreign").unwrap();
+        let failure = Failure::read(
+            project.path(),
+            &format!("thread 'x' panicked at {}:4:1:\nno", file.display()),
+        )
+        .unwrap();
+        assert!(failure.site.is_none());
+        assert_eq!(failure.reason, "no");
+    }
+
+    /// Reasons come from the matching assertion, without terminal escapes.
+    #[test]
+    fn failure_reason_extracts_messages_across_runners() {
+        let cargo_lines = [
+            "---- tests::adds_wrong stdout ----",
+            "thread 'tests::adds_wrong' panicked at src/lib.rs:20:9:",
+            "assertion `left == right` failed: math is broken",
+            "  left: 4",
+            " right: 5",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+            "",
+            "failures:",
+            "    tests::adds_wrong",
+        ];
+        let block = cargo_lines.join("\n");
+        assert_eq!(
+            failure_reason(&block).as_deref(),
+            Some("assertion `left == right` failed: math is broken | left: 4 | right: 5")
+        );
+        assert_eq!(failure_site(&block), site("src/lib.rs", 20));
+
+        let pytest_lines = [
+            "_____________ test_adds _____________",
+            "    def test_adds():",
+            ">       assert 2 + 2 == 5",
+            "E       assert 4 == 5",
+            "tests/test_math.py:4: AssertionError",
+        ];
+        let pblock = pytest_lines.join("\n");
+        assert_eq!(failure_reason(&pblock).as_deref(), Some("assert 4 == 5"));
+
+        let js_lines = [
+            "● math › adds",
+            "    AssertionError: expected 4 to deeply equal 5",
+            "    Expected: 5",
+            "    Received: 4",
+        ];
+        let jblock = js_lines.join("\n");
+        assert_eq!(
+            failure_reason(&jblock).as_deref(),
+            Some("AssertionError: expected 4 to deeply equal 5 | Expected: 5 | Received: 4")
+        );
+
+        let go_lines = [
+            "--- FAIL: TestAdds (0.00s)",
+            "    math_test.go:14: got 4, want 5",
+        ];
+        let gblock = go_lines.join("\n");
+        assert_eq!(failure_reason(&gblock).as_deref(), Some("got 4, want 5"));
     }
 }

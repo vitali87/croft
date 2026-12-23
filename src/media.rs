@@ -1,12 +1,10 @@
-//! Audio/video info view (#183): pure-Rust HEADER parsers for the
-//! common containers - WAV (RIFF fmt), FLAC (STREAMINFO), MP3 (ID3v2
-//! text tags + first MPEG frame), MP4/M4A/MOV (mvhd + tkhd) - reading
-//! bounded byte windows, never decoding streams. The view renders as
-//! markdown through the preview machinery, with an optional poster
-//! frame via ffmpeg when it exists on PATH (the pdftoppm pattern).
+//! Audio/video info view (#183, #1590). Rust reads bounded header windows
+//! for an immediate card. The post-frame worker can add stream metadata
+//! from ffprobe and a poster frame from ffmpeg, both optional.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bytes read from the head (and tail for some formats): headers only.
 const HEAD_BYTES: usize = 512 * 1024;
@@ -22,18 +20,117 @@ pub struct MediaInfo {
     pub height: Option<u32>,
     pub bitrate_kbps: Option<u32>,
     pub tags: Vec<(String, String)>,
+    pub streams: Vec<(String, String)>,
+    pub poster: Option<std::path::PathBuf>,
 }
 
 pub fn extension_is_media(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "mp3" | "wav" | "flac" | "m4a" | "mp4" | "mov" | "m4v"
+        "mp3"
+            | "wav"
+            | "flac"
+            | "m4a"
+            | "mp4"
+            | "mov"
+            | "m4v"
+            | "m4b"
+            | "3gp"
+            | "mkv"
+            | "webm"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "avi"
+            | "aac"
+            | "aiff"
+            | "aif"
+            | "ts"
+            | "mts"
+            | "m2ts"
     )
+}
+
+/// Use this on bytes the editor has already read. A `.ts` extension alone
+/// is ambiguous, and a file called `recording.bin` can be a real video.
+pub fn has_media_magic(head: &[u8]) -> bool {
+    other_container(head).is_some()
+        || head.starts_with(b"fLaC")
+        || (head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE"))
+        || is_movie(head)
+}
+
+fn is_movie(head: &[u8]) -> bool {
+    // AVIF and HEIF images also have an ISO file type box.
+    head.get(4..8) == Some(b"ftyp")
+        && matches!(be32(head, 0), Some(1 | 12..=65536))
+        && !matches!(
+            head.get(8..12),
+            Some(b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"msf1")
+        )
+}
+
+/// Formats for which the fallback can show at least the container. Check
+/// signatures, including the subtype of RIFF/FORM, before calling any tool.
+fn other_container(head: &[u8]) -> Option<(&'static str, Option<&'static str>)> {
+    let prefix = &head[..head.len().min(4096)];
+    let contains = |needle: &[u8]| prefix.windows(needle.len()).any(|s| s == needle);
+    if head.starts_with(b"\x1a\x45\xdf\xa3") {
+        return Some((
+            if contains(b"webm") {
+                "WebM"
+            } else {
+                "Matroska"
+            },
+            None,
+        ));
+    }
+    if head.starts_with(b"OggS\0") {
+        let codec = if contains(b"OpusHead") {
+            Some("Opus")
+        } else if contains(b"\x01vorbis") {
+            Some("Vorbis")
+        } else {
+            None
+        };
+        return Some(("Ogg", codec));
+    }
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"AVI ") {
+        return Some(("AVI", None));
+    }
+    if head.starts_with(b"FORM") && matches!(head.get(8..12), Some(b"AIFF" | b"AIFC")) {
+        return Some(("AIFF", None));
+    }
+    if head.len() >= 7 && head[0] == 0xff && head[1] & 0xf6 == 0xf0 && (head[2] >> 2) & 0x0f < 13 {
+        return Some(("ADTS", Some("AAC")));
+    }
+    // Three sync bytes one packet apart. M2TS prepends a 4-byte timestamp.
+    if [(0, 188), (4, 192)].into_iter().any(|(start, stride)| {
+        (0..3).all(|i| {
+            let at = start + i * stride;
+            head.get(at) == Some(&0x47) && head.get(at + 3).is_some_and(|b| b & 0x30 != 0)
+        })
+    }) && head[..head.len().min(576)].contains(&0)
+    {
+        return Some(("MPEG transport stream", None));
+    }
+    None
 }
 
 /// Parse what the head declares. `None` when nothing recognisable.
 pub fn probe(path: &Path) -> Option<MediaInfo> {
     probe_deferred(path, false).map(|(info, _)| info)
+}
+
+/// Build an initial media card purely from bytes the caller has already read,
+/// doing zero disk I/O before croft's first frame (#1590). Returns
+/// `(info, needs_full_probe)` where `needs_full_probe` asks the post-frame
+/// worker to run [`probe`] when the provided slice is shorter than the full
+/// header window or a container deferred extra seeks.
+pub fn probe_bytes(head: &[u8], file_len: u64) -> Option<(MediaInfo, bool)> {
+    let truncated = (head.len() as u64) < file_len.min(HEAD_BYTES as u64);
+    let (info, deferred) = probe_head(head, None, file_len, true)?;
+    Some((info, deferred || truncated))
 }
 
 /// Like [`probe`], optionally deferring any extra seek/read beyond `HEAD_BYTES`
@@ -42,23 +139,56 @@ pub fn probe(path: &Path) -> Option<MediaInfo> {
 /// croft's first frame (#1111). Returns `(info, needs_full_probe)`.
 pub fn probe_deferred(path: &Path, defer_extra_io: bool) -> Option<(MediaInfo, bool)> {
     let len = std::fs::metadata(path).ok()?.len();
-    let mut head = vec![0u8; HEAD_BYTES.min(len as usize)];
+    let mut head = vec![0u8; len.min(HEAD_BYTES as u64) as usize];
     let mut f = std::fs::File::open(path).ok()?;
     f.read_exact(&mut head).ok()?;
+    probe_head(&head, Some(&mut f), len, defer_extra_io)
+}
+
+fn probe_head(
+    head: &[u8],
+    file: Option<&mut std::fs::File>,
+    len: u64,
+    defer_extra_io: bool,
+) -> Option<(MediaInfo, bool)> {
     if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
-        return parse_wav(&head, len).map(|info| (info, false));
+        return parse_wav(head, len).map(|info| (info, false));
     }
     if head.starts_with(b"fLaC") {
-        return parse_flac(&head).map(|info| (info, false));
+        return parse_flac(head).map(|info| (info, false));
     }
-    if head.starts_with(b"ID3") || parse_mpeg_frame_header(&head, 0).is_some() {
-        return parse_mp3(&head, &mut f, len, defer_extra_io);
+    if let Some((format, codec)) = other_container(head) {
+        return Some((
+            MediaInfo {
+                format: format.into(),
+                codec: codec.map(String::from),
+                ..Default::default()
+            },
+            false,
+        ));
     }
-    if head.get(4..8) == Some(b"ftyp") {
-        let brand = head
-            .get(8..12)
-            .map(|b| String::from_utf8_lossy(b).trim().to_string());
-        return parse_mp4(&head, brand).map(|info| (info, false));
+    if head.starts_with(b"ID3") || parse_mpeg_frame_header(head, 0).is_some() {
+        return parse_mp3(head, file, len, defer_extra_io);
+    }
+    if is_movie(head) {
+        let mut info = MediaInfo {
+            format: match head.get(8..12) {
+                Some(b"qt  ") => "QuickTime (MOV)",
+                Some(b"M4A " | b"M4B ") => "MPEG-4 audio",
+                Some(b) if b.starts_with(b"3gp") => "3GP",
+                _ => "MP4/MOV container",
+            }
+            .into(),
+            ..Default::default()
+        };
+        let mut reader = Mp4Reader {
+            head,
+            file: if defer_extra_io { None } else { file },
+            deferred: false,
+            seeks_left: 256,
+        };
+        reader.walk(0, len, &mut info, 0);
+        return Some((info, reader.deferred));
     }
     None
 }
@@ -295,7 +425,7 @@ fn synchsafe32(b: &[u8], i: usize) -> Option<u32> {
 
 fn parse_mp3(
     head: &[u8],
-    file: &mut std::fs::File,
+    file: Option<&mut std::fs::File>,
     file_len: u64,
     defer_extra_io: bool,
 ) -> Option<(MediaInfo, bool)> {
@@ -371,10 +501,7 @@ fn parse_mp3(
     let (scan_buf, scan_base): (&[u8], u64) = if (id3_end as usize) < head.len() {
         (&head[id3_end as usize..], id3_end)
     } else if id3_end < file_len {
-        if defer_extra_io {
-            deferred = true;
-            (&[], id3_end)
-        } else {
+        if let Some(file) = file.filter(|_| !defer_extra_io) {
             let want = AUDIO_WINDOW.min((file_len - id3_end) as usize);
             sought_buf.resize(want, 0);
             if file.seek(SeekFrom::Start(id3_end)).is_ok()
@@ -384,6 +511,9 @@ fn parse_mp3(
             } else {
                 (&[], id3_end)
             }
+        } else {
+            deferred = true;
+            (&[], id3_end)
         }
     } else {
         (&[], id3_end)
@@ -457,50 +587,149 @@ fn parse_mp3(
     Some((info, deferred))
 }
 
-fn parse_mp4(head: &[u8], brand: Option<String>) -> Option<MediaInfo> {
-    let mut info = MediaInfo {
-        format: String::from("MP4/MOV container"),
-        codec: brand.map(|b| format!("brand {b}")),
-        ..Default::default()
-    };
-    // Box walk: find moov/mvhd (timescale+duration) and any tkhd dims.
-    fn walk(b: &[u8], info: &mut MediaInfo, depth: usize) {
+/// Read movie headers by absolute offset. On a normal fast-start file all
+/// reads hit the initial window. For a trailing `moov`, skip `mdat` without
+/// reading it, even for a 64-bit box. Never allocate from a box length.
+struct Mp4Reader<'a> {
+    head: &'a [u8],
+    /// Absent on the launch path. Request a post-frame job on the first miss.
+    file: Option<&'a mut std::fs::File>,
+    deferred: bool,
+    /// Bound extra I/O even for an input with millions of tiny boxes.
+    seeks_left: usize,
+}
+
+impl Mp4Reader<'_> {
+    fn read<const N: usize>(&mut self, offset: u64) -> Option<[u8; N]> {
+        if let Ok(start) = usize::try_from(offset)
+            && let Some(bytes) = self.head.get(start..).and_then(|tail| tail.get(..N))
+        {
+            return bytes.try_into().ok();
+        }
+        let Some(file) = self.file.as_mut() else {
+            self.deferred = true;
+            return None;
+        };
+        self.seeks_left = self.seeks_left.checked_sub(1)?;
+        let mut bytes = [0; N];
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// A sample description starts with version/flags and an entry count.
+    /// Keep each distinct sample type, including unfamiliar FourCCs. A
+    /// container brand (e.g. `isom`) says nothing about the codecs inside.
+    fn sample_entries(&mut self, body: u64, end: u64, info: &mut MediaInfo) {
+        if end - body < 8 {
+            return;
+        }
+        let Some(count) = self.read(body + 4) else {
+            return;
+        };
+        let mut pos = body + 8;
+        for _ in 0..u32::from_be_bytes(count).min(32) {
+            if end - pos < 8 {
+                break;
+            }
+            let Some(header) = self.read::<8>(pos) else {
+                break;
+            };
+            let size = u64::from(be32(&header, 0).unwrap());
+            if size < 8 || size > end - pos {
+                break;
+            }
+            let fourcc = &header[4..];
+            if fourcc
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b' ')
+            {
+                let codec = match fourcc {
+                    b"avc1" => "H.264 (avc1)",
+                    b"avc3" => "H.264 (avc3)",
+                    b"hvc1" => "HEVC (hvc1)",
+                    b"hev1" => "HEVC (hev1)",
+                    b"av01" => "AV1 (av01)",
+                    b"mp4a" => "mp4a",
+                    _ => std::str::from_utf8(fourcc).unwrap().trim(),
+                };
+                if !codec.is_empty() {
+                    let list = info.codec.get_or_insert_with(String::new);
+                    if !list.split(", ").any(|s| s == codec) {
+                        if !list.is_empty() {
+                            list.push_str(", ");
+                        }
+                        list.push_str(codec);
+                    }
+                }
+            }
+            pos += size;
+        }
+    }
+
+    /// Box sizes include their own header. Validate against the enclosing
+    /// box before doing arithmetic on a declared length or descending.
+    fn walk(&mut self, mut pos: u64, end: u64, info: &mut MediaInfo, depth: u8) {
         if depth > 6 {
             return;
         }
-        let mut i = 0usize;
-        while i + 8 <= b.len() {
-            let sz = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
-            let typ = &b[i + 4..i + 8];
-            if sz < 8 || i + sz > b.len() {
+        while end - pos >= 8 && !self.deferred {
+            let Some(header) = self.read::<8>(pos) else {
+                break;
+            };
+            let (size, header_len) = match be32(&header, 0).unwrap() {
+                0 => (end - pos, 8),
+                1 if end - pos >= 16 => {
+                    let Some(large) = self.read(pos + 8) else {
+                        break;
+                    };
+                    (u64::from_be_bytes(large), 16)
+                }
+                n => (u64::from(n), 8),
+            };
+            if size < header_len || size > end - pos {
                 break;
             }
-            let body = &b[i + 8..i + sz];
-            match typ {
-                b"moov" | b"trak" => walk(body, info, depth + 1),
-                // Version 1 reads up to byte 32, version 0 up to 20: one
-                // shared `>= 20` guard let a short version-1 box crash croft.
-                b"mvhd" if body.len() >= if body.first() == Some(&1) { 32 } else { 20 } => {
-                    let (ts, dur) = if body[0] == 1 {
-                        (
-                            u32::from_be_bytes(body[20..24].try_into().unwrap()),
-                            u64::from_be_bytes(body[24..32].try_into().unwrap()),
-                        )
-                    } else {
-                        (
-                            u32::from_be_bytes(body[12..16].try_into().unwrap()),
-                            u32::from_be_bytes(body[16..20].try_into().unwrap()) as u64,
-                        )
+            let body = pos + header_len;
+            let next = pos + size;
+            match &header[4..] {
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                    self.walk(body, next, info, depth + 1)
+                }
+                b"stsd" => self.sample_entries(body, next, info),
+                b"mvhd" if next - body >= 20 => {
+                    let Some(mvhd) = self.read::<20>(body) else {
+                        break;
                     };
-                    if ts > 0 {
-                        info.duration_s = Some(dur as f64 / ts as f64);
+                    let (scale, duration) = match mvhd[0] {
+                        0 => (
+                            be32(&mvhd, 12).unwrap(),
+                            u64::from(be32(&mvhd, 16).unwrap()),
+                        ),
+                        1 if next - body >= 32 => {
+                            let Some(times) = self.read::<12>(body + 20) else {
+                                break;
+                            };
+                            (
+                                be32(&times, 0).unwrap(),
+                                u64::from_be_bytes(times[4..].try_into().unwrap()),
+                            )
+                        }
+                        _ => {
+                            pos = next;
+                            continue;
+                        }
+                    };
+                    if scale != 0 {
+                        info.duration_s = Some(duration as f64 / f64::from(scale));
                     }
                 }
-                b"tkhd" if body.len() >= 84 => {
-                    let w = u32::from_be_bytes(
-                        body[body.len() - 8..body.len() - 4].try_into().unwrap(),
-                    ) >> 16;
-                    let h = u32::from_be_bytes(body[body.len() - 4..].try_into().unwrap()) >> 16;
+                b"tkhd" if next - body >= 84 => {
+                    let Some(dims) = self.read::<8>(next - 8) else {
+                        break;
+                    };
+                    let w = be32(&dims, 0).unwrap() >> 16;
+                    let h = be32(&dims, 4).unwrap() >> 16;
                     if w > 0 && h > 0 {
                         info.width = Some(w);
                         info.height = Some(h);
@@ -508,17 +737,177 @@ fn parse_mp4(head: &[u8], brand: Option<String>) -> Option<MediaInfo> {
                 }
                 _ => {}
             }
-            i += sz;
+            pos = next;
         }
     }
-    walk(head, &mut info, 0);
+}
+
+/// Only let the optional tools open local media, never playlists, network
+/// protocols or arbitrary demuxers selected by misleading file contents.
+const INPUT_FORMATS: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,ogg,avi,mp3,flac,wav,aiff,mpegts,aac";
+
+/// Runs after the first frame. Keep the header card if the tools are absent,
+/// a timeout fires, or the probe produces unusable output.
+pub fn details(
+    path: &Path,
+    mut info: MediaInfo,
+    more: bool,
+    unwanted: &AtomicBool,
+) -> Option<MediaInfo> {
+    if unwanted.load(Ordering::Relaxed) {
+        return None;
+    }
+    if more {
+        info = probe(path)?;
+    }
+    let path = std::path::absolute(path).ok()?;
+    if let Some(bytes) = stream_metadata(&path, unwanted) {
+        apply_stream_metadata(&mut info, &bytes);
+    }
+    if unwanted.load(Ordering::Relaxed) {
+        return None;
+    }
+    if info.width.is_some()
+        && let Ok(scratch) = crate::paths::media_scratch_dir()
+    {
+        info.poster = poster_frame(&path, &scratch, unwanted);
+    }
     Some(info)
 }
 
-/// Render the info card as markdown, with a poster frame extracted via
-/// ffmpeg when it exists on PATH (optional external tool, the pdftoppm
-/// pattern; graceful absence).
-pub fn to_markdown(path: &Path, info: &MediaInfo, scratch: &Path) -> String {
+fn stream_metadata(path: &Path, unwanted: &AtomicBool) -> Option<Vec<u8>> {
+    let ran = crate::proc::Bounded {
+        stdout: crate::proc::Keep::All { cap: 256 * 1024 },
+        stderr: crate::proc::Keep::Nothing,
+        apart: crate::proc::Apart::No,
+        limit: std::time::Duration::from_secs(2),
+        retry_busy: false,
+    }
+    .run_unless(
+        crate::proc::command("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                INPUT_FORMATS,
+                "-of",
+                "json",
+                "-show_entries",
+                "format=duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels:stream_tags=language:stream_disposition=attached_pic",
+                "-i",
+            ])
+            .arg(path),
+        unwanted,
+    )?.ok()?;
+    ran.status.success().then(|| ran.stdout.into_bytes())
+}
+
+/// ffprobe returns some numbers as JSON strings and others as numbers.
+/// Treat malformed and "N/A" fields as missing, retaining the header value.
+fn number(v: &serde_json::Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|n| n.try_into().ok())
+        .or_else(|| v.as_str()?.parse().ok())
+        .filter(|n| *n > 0)
+}
+
+fn rate(value: &str) -> Option<f64> {
+    let (n, d) = value.split_once('/')?;
+    let fps = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
+    (fps.is_finite() && fps > 0.).then_some(fps)
+}
+
+/// Only copy identifiers into synthesized Markdown, never arbitrary metadata
+/// from the container (such as a stream title or a path).
+fn identifier(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+fn apply_stream_metadata(info: &mut MediaInfo, bytes: &[u8]) {
+    let Ok(data) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return;
+    };
+    let format = &data["format"];
+    let duration = &format["duration"];
+    if let Some(d) = duration
+        .as_f64()
+        .or_else(|| duration.as_str()?.parse().ok())
+        && d.is_finite()
+        && d > 0.0
+    {
+        info.duration_s = Some(d);
+    }
+    if let Some(bits) = number(&format["bit_rate"]) {
+        info.bitrate_kbps = Some(bits.div_ceil(1000));
+    }
+    let Some(streams) = data["streams"].as_array() else {
+        return;
+    };
+    let mut codecs = Vec::new();
+    let mut rows = Vec::new();
+    for (index, stream) in streams.iter().enumerate() {
+        let Some(kind) = identifier(&stream["codec_type"]) else {
+            continue;
+        };
+        let codec = identifier(&stream["codec_name"]).unwrap_or("unknown");
+        let mut fields = vec![codec.to_owned()];
+        let cover = stream["disposition"]["attached_pic"] == 1;
+        if !cover
+            && matches!(kind, "video" | "audio")
+            && codec != "unknown"
+            && !codecs.contains(&codec)
+        {
+            codecs.push(codec);
+        }
+        if kind == "video" {
+            if let (Some(w), Some(h)) = (number(&stream["width"]), number(&stream["height"])) {
+                fields.push(format!("{w} x {h}"));
+                if !cover {
+                    info.width.get_or_insert(w);
+                    info.height.get_or_insert(h);
+                }
+            }
+            if !cover && let Some(fps) = stream["avg_frame_rate"].as_str().and_then(rate) {
+                fields.push(format!(
+                    "{} fps",
+                    format!("{fps:.3}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                ));
+            }
+        } else if kind == "audio" {
+            if let Some(hz) = number(&stream["sample_rate"]) {
+                info.sample_rate.get_or_insert(hz);
+                fields.push(format!("{hz} Hz"));
+            }
+            if let Some(ch) = number(&stream["channels"]).and_then(|n| u16::try_from(n).ok()) {
+                info.channels.get_or_insert(ch);
+                fields.push(format!("{ch} ch"));
+            }
+        }
+        if let Some(lang) = identifier(&stream["tags"]["language"]).filter(|s| *s != "und") {
+            fields.push(lang.to_owned());
+        }
+        let label = if cover { "cover" } else { kind };
+        rows.push((format!("{label} {}", index + 1), fields.join(" · ")));
+    }
+    if !codecs.is_empty() {
+        info.codec = Some(codecs.join(", "));
+    }
+    info.streams = rows;
+}
+
+/// Render a header-only or enriched info card. All subprocesses run on the
+/// worker, so opening or repainting the card never waits for ffmpeg.
+pub fn to_markdown(path: &Path, info: &MediaInfo) -> String {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -585,7 +974,7 @@ pub fn to_markdown(path: &Path, info: &MediaInfo, scratch: &Path) -> String {
             meta.len()
         ));
     }
-    for (k, v) in &info.tags {
+    for (k, v) in info.streams.iter().chain(&info.tags) {
         // Escape pipes/backslashes (#202 review): tag text is arbitrary
         // and must not restructure the synthesised table.
         md.push_str(&format!(
@@ -597,9 +986,7 @@ pub fn to_markdown(path: &Path, info: &MediaInfo, scratch: &Path) -> String {
     }
     md.push('\n');
     // Poster frame for video files, when ffmpeg exists.
-    if info.width.is_some()
-        && let Some(poster) = poster_frame(path, scratch)
-    {
+    if let Some(poster) = &info.poster {
         md.push_str(&format!(
             "![poster]({})
 
@@ -619,7 +1006,7 @@ const POSTER_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Maximum encoded PNG bytes accepted from ffmpeg on stdout for a poster frame.
 const MAX_POSTER_BYTES: usize = 32 * 1024 * 1024;
 
-fn poster_frame(path: &Path, scratch: &Path) -> Option<std::path::PathBuf> {
+fn poster_frame(path: &Path, scratch: &Path, unwanted: &AtomicBool) -> Option<std::path::PathBuf> {
     use std::hash::{Hash as _, Hasher as _};
     crate::paths::ensure_private_dir(scratch).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -659,34 +1046,51 @@ fn poster_frame(path: &Path, scratch: &Path) -> Option<std::path::PathBuf> {
     // opening a path on disk (`-y <path>` follows symlinks), and croft writes
     // the file itself with O_CREAT|O_EXCL (mode 0600) inside the verified
     // 0700 scratch directory.
-    let ran = crate::proc::Bounded {
-        stdout: crate::proc::Keep::All {
-            cap: MAX_POSTER_BYTES,
-        },
-        stderr: crate::proc::Keep::Nothing,
-        apart: crate::proc::Apart::No,
-        limit: POSTER_LIMIT,
-        retry_busy: false,
+    let mut png = Vec::new();
+    for seek in ["1", "0"] {
+        let ran = crate::proc::Bounded {
+            stdout: crate::proc::Keep::All {
+                cap: MAX_POSTER_BYTES,
+            },
+            stderr: crate::proc::Keep::Nothing,
+            apart: crate::proc::Apart::No,
+            limit: POSTER_LIMIT,
+            retry_busy: false,
+        }
+        .run_unless(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-loglevel",
+                    "quiet",
+                    "-protocol_whitelist",
+                    "file",
+                    "-format_whitelist",
+                    INPUT_FORMATS,
+                    "-ss",
+                    seek,
+                    "-i",
+                ])
+                .arg(path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "pipe:1",
+                ]),
+            unwanted,
+        )?
+        .ok()?;
+        if !ran.status.success() {
+            return None;
+        }
+        png = ran.stdout.into_bytes();
+        if png.starts_with(b"\x89PNG\r\n\x1a\n") {
+            break;
+        }
     }
-    .run(
-        std::process::Command::new("ffmpeg")
-            .args(["-loglevel", "quiet", "-ss", "1", "-i"])
-            .arg(path)
-            .args([
-                "-frames:v",
-                "1",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "pipe:1",
-            ]),
-    )
-    .ok()?;
-    if !ran.status.success() {
-        return None;
-    }
-    let png = ran.stdout.into_bytes();
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
@@ -814,11 +1218,8 @@ mod tests {
         assert!((info.duration_s.unwrap() - 2.0).abs() < 0.1);
     }
 
-    #[test]
-    fn mp4_mvhd_and_tkhd_parse() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("a.mp4");
-        let mut mvhd = vec![0u8; 100];
+    fn mp4_movie() -> Vec<u8> {
+        let mut mvhd = vec![0u8; 108];
         mvhd[..4].copy_from_slice(&108u32.to_be_bytes());
         mvhd[4..8].copy_from_slice(b"mvhd");
         // version 0: timescale at body[12..16], duration at [16..20]
@@ -830,24 +1231,194 @@ mod tests {
         let bl = 100 - 8;
         tkhd[8 + bl - 8..8 + bl - 4].copy_from_slice(&(640u32 << 16).to_be_bytes());
         tkhd[8 + bl - 4..].copy_from_slice(&(480u32 << 16).to_be_bytes());
-        mvhd.truncate(108);
         let trak_len = 8 + tkhd.len();
         let moov_len = 8 + mvhd.len() + trak_len;
         let mut b = Vec::new();
-        b.extend_from_slice(&16u32.to_be_bytes());
-        b.extend_from_slice(b"ftypisom");
-        b.extend_from_slice(&[0u8; 4]);
         b.extend_from_slice(&(moov_len as u32).to_be_bytes());
         b.extend_from_slice(b"moov");
         b.extend_from_slice(&mvhd);
         b.extend_from_slice(&(trak_len as u32).to_be_bytes());
         b.extend_from_slice(b"trak");
         b.extend_from_slice(&tkhd);
+        b
+    }
+
+    const FTYP: &[u8] = b"\0\0\0\x10ftypisom\0\0\0\0";
+
+    #[test]
+    fn mp4_mvhd_and_tkhd_parse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("a.mp4");
+        let b = [FTYP, &mp4_movie()].concat();
         std::fs::write(&p, &b).unwrap();
         let info = probe(&p).unwrap();
         assert!((info.duration_s.unwrap() - 5.0).abs() < 0.001);
         assert_eq!(info.width, Some(640));
         assert_eq!(info.height, Some(480));
+    }
+
+    #[test]
+    fn mp4_skips_media_data_and_defers_only_out_of_window_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("video.mov");
+        for large in [false, true] {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(FTYP).unwrap();
+            let len = 1u32 << 20;
+            f.write_all(&if large { 1u32 } else { len }.to_be_bytes())
+                .unwrap();
+            f.write_all(b"mdat").unwrap();
+            if large {
+                f.write_all(&u64::from(len).to_be_bytes()).unwrap();
+            }
+            f.seek(SeekFrom::Start(FTYP.len() as u64 + u64::from(len)))
+                .unwrap();
+            f.write_all(b"\0\0\0\x08free").unwrap();
+            f.write_all(&mp4_movie()).unwrap();
+            let (partial, needs_followup) = probe_deferred(&path, true).unwrap();
+            assert!(needs_followup && partial.duration_s.is_none());
+            let (complete, pending) = probe_deferred(&path, false).unwrap();
+            assert!(!pending);
+            assert_eq!(complete.duration_s, Some(5.0));
+            assert_eq!((complete.width, complete.height), (Some(640), Some(480)));
+        }
+        // A fast-start movie followed by a to-EOF mdat needs no tail read.
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(FTYP).unwrap();
+        f.write_all(&mp4_movie()).unwrap();
+        f.write_all(b"\0\0\0\0mdat").unwrap();
+        f.set_len(1 << 20).unwrap();
+        let (info, pending) = probe_deferred(&path, true).unwrap();
+        assert_eq!(info.duration_s, Some(5.0));
+        assert!(!pending);
+    }
+
+    #[test]
+    fn mp4_honours_extended_and_to_end_boxes_and_rejects_invalid_lengths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sound.m4a");
+        let movie = mp4_movie();
+        let mut large = b"\0\0\0\x01moov".to_vec();
+        large.extend_from_slice(&(movie.len() as u64 + 8).to_be_bytes());
+        for header in [b"\0\0\0\0moov".as_slice(), &large] {
+            std::fs::write(&path, [FTYP, header, &movie[8..]].concat()).unwrap();
+            assert_eq!(probe(&path).unwrap().duration_s, Some(5.0));
+        }
+        for bad in [
+            b"\0\0\0\0mdat".as_slice(),
+            b"\0\0\0\x07mdat",
+            b"\0\0\0\x01mdat\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"\0\0\0\x01mdat\0\0\0\0\0\0\0\x08",
+        ] {
+            std::fs::write(&path, [FTYP, bad, &movie].concat()).unwrap();
+            assert_eq!(probe(&path).unwrap().duration_s, None);
+        }
+    }
+
+    #[test]
+    fn mp4_checks_parent_extent_and_reads_version_one_duration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("movie.mp4");
+        let mut bytes = [FTYP, b"\0\0\0\x30moov\0\0\0\x28mvhd"].concat();
+        bytes.push(1);
+        bytes.extend_from_slice(&[0; 19]);
+        bytes.extend_from_slice(&1_000_000u32.to_be_bytes());
+        bytes.extend_from_slice(&5_000_000_000u64.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(probe(&path).unwrap().duration_s, Some(5000.0));
+        // The same mvhd now crosses its parent's boundary by a single byte.
+        bytes[FTYP.len() + 3] -= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(probe(&path).unwrap().duration_s, None);
+    }
+
+    #[test]
+    fn sniffed_containers_keep_a_useful_card_without_ffprobe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("recording.bin");
+        for (bytes, format, codec) in [
+            (b"\x1a\x45\xdf\xa3\x87matroska".as_slice(), "Matroska", None),
+            (b"\x1a\x45\xdf\xa3\x84webm", "WebM", None),
+            (b"OggS\0\0\x01vorbis", "Ogg", Some("Vorbis")),
+            (b"OggS\0\0OpusHead", "Ogg", Some("Opus")),
+            (b"RIFF\0\0\0\0AVI ", "AVI", None),
+            (b"FORM\0\0\0\0AIFC", "AIFF", None),
+            (b"\xff\xf1\x50\x40\0\x80\xfc", "ADTS", Some("AAC")),
+        ] {
+            assert!(has_media_magic(bytes));
+            std::fs::write(&p, bytes).unwrap();
+            let info = probe(&p).unwrap();
+            assert_eq!(info.format, format);
+            assert_eq!(info.codec.as_deref(), codec);
+        }
+        assert!(!has_media_magic(b"RIFF\0\0\0\0WEBP"));
+        assert!(!has_media_magic(b"\0\0\0\x20ftypavif"));
+        assert!(!has_media_magic(b"let ftype = 'audio';"));
+        assert!(extension_is_media("OpUs") && extension_is_media("M4B"));
+    }
+
+    #[test]
+    fn mp4_codec_comes_from_each_sample_description_and_never_from_the_brand() {
+        fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat()
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("clip.mp4");
+        std::fs::write(&path, [FTYP, &mp4_movie()].concat()).unwrap();
+        assert!(probe(&path).unwrap().codec.is_none());
+        let mut tracks = Vec::new();
+        for fourcc in [b"avc1", b"mp4a", b"avc1", b"ABCD"] {
+            let mut bytes = b"\0\0\0\0\0\0\0\x01".to_vec();
+            bytes.extend(boxed(fourcc, &[0; 8]));
+            for kind in [b"stsd", b"stbl", b"minf", b"mdia", b"trak"] {
+                bytes = boxed(kind, &bytes);
+            }
+            tracks.extend(bytes);
+        }
+        std::fs::write(&path, [FTYP, &boxed(b"moov", &tracks)].concat()).unwrap();
+        let info = probe(&path).unwrap();
+        assert_eq!(info.codec.as_deref(), Some("H.264 (avc1), mp4a, ABCD"));
+    }
+
+    #[test]
+    fn ffprobe_reports_streams_and_ignores_invalid_fields_and_cover_art() {
+        let mut info = MediaInfo {
+            duration_s: Some(45.),
+            ..Default::default()
+        };
+        apply_stream_metadata(&mut info, b"not JSON");
+        apply_stream_metadata(
+            &mut info,
+            br#"{
+          "format":{"duration":"N/A","bit_rate":"512000"},
+          "streams":[
+            {"codec_type":"video","codec_name":"mjpeg","width":32,"height":32,
+                "disposition":{"attached_pic":1}},
+            {"codec_type":"video","codec_name":"h264","width":1280,"height":720,
+                "avg_frame_rate":"30000/1001","tags":{"language":"und"}},
+            {"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2,
+                "tags":{"language":"eng"}},
+            {"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"bad|row"}},
+            {"codec_type":"audio","codec_name":"aac"}
+          ]
+        }"#,
+        );
+        assert_eq!(info.codec.as_deref(), Some("h264, aac"));
+        assert_eq!((info.width, info.height), (Some(1280), Some(720)));
+        assert_eq!(info.duration_s, Some(45.));
+        assert_eq!(info.bitrate_kbps, Some(512));
+        let md = to_markdown(Path::new("clip.mkv"), &info);
+        assert!(
+            md.contains("|video 2|h264 · 1280 x 720 · 29.97 fps|"),
+            "{md}"
+        );
+        assert!(md.contains("|audio 3|aac · 48000 Hz · 2 ch · eng|"), "{md}");
+        assert!(
+            md.contains("|subtitle 4|subrip|") && !md.contains("bad|row"),
+            "{md}"
+        );
+        assert!(rate("0/0").is_none() && rate("1/0").is_none());
+        assert!(details(Path::new("unused"), info, false, &AtomicBool::new(true)).is_none());
     }
 
     #[test]
@@ -1038,7 +1609,7 @@ mod tests {
         let poster_link = scratch.join(format!("poster-{key:016x}.png"));
         std::os::unix::fs::symlink(&victim, &poster_link).unwrap();
         assert!(
-            poster_frame(&clip, &scratch).is_none(),
+            poster_frame(&clip, &scratch, &AtomicBool::new(false)).is_none(),
             "planted poster symlink must not redirect reads"
         );
         assert_eq!(
@@ -1051,6 +1622,28 @@ mod tests {
         std::fs::create_dir(&real_dir).unwrap();
         let sym_scratch = tmp.path().join("sym-scratch");
         std::os::unix::fs::symlink(&real_dir, &sym_scratch).unwrap();
-        assert!(poster_frame(&clip, &sym_scratch).is_none());
+        assert!(poster_frame(&clip, &sym_scratch, &AtomicBool::new(false)).is_none());
+    }
+
+    #[test]
+    fn probe_bytes_uses_already_read_slice_and_defers_full_probe_when_truncated() {
+        let avi_head = b"RIFF\0\0\0\0AVI ";
+        let (info, more) = probe_bytes(avi_head, 64 << 20).expect("large AVI head");
+        assert_eq!(info.format, "AVI");
+        assert!(more, "truncated head of a large file must defer full probe");
+
+        let (info, more) = probe_bytes(avi_head, avi_head.len() as u64).expect("complete AVI");
+        assert_eq!(info.format, "AVI");
+        assert!(!more, "complete bytes need no reread before ffprobe/poster");
+
+        let mp4 = [FTYP, &mp4_movie()].concat();
+        let (info, more) = probe_bytes(&mp4, mp4.len() as u64).expect("complete MP4");
+        assert_eq!(info.width, Some(640));
+        assert_eq!(info.height, Some(480));
+        assert!(!more);
+
+        let (info, more) = probe_bytes(FTYP, 1024 * 1024).expect("truncated MP4 head");
+        assert_eq!(info.format, "MP4/MOV container");
+        assert!(more, "truncated MP4 head must defer full probe");
     }
 }

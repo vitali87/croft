@@ -710,6 +710,7 @@ pub(super) enum Bar {
     Remote,
     Search,
     SourceControl,
+    RunDebug,
     Testing,
     CommitGraph,
     Problems,
@@ -1764,6 +1765,9 @@ impl App {
     }
 
     pub(super) fn set_sidebar_view(&mut self, view: SidebarView) {
+        if view != SidebarView::RunDebug {
+            self.run_debug.dismiss_repl_completions();
+        }
         // Choosing a sidebar view is a deliberate sidebar action, so it must
         // reveal under auto-hide (#260). No pin is needed: every arm below
         // focuses Pane::Tree, and auto-hide only collapses on a move to the
