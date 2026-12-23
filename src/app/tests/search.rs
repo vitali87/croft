@@ -46,6 +46,25 @@ fn opening_a_search_hit_focuses_editor_marks_active_match_and_scrolls_into_view(
     );
 }
 
+#[test]
+fn ctrl_enter_in_search_matches_across_lines_and_jumps_to_the_exact_occurrence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("repeat.txt");
+    std::fs::write(&path, "header\né cat cat\ndog\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.insert_str("cat");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    app.search.insert_str("dog");
+    assert_eq!(app.search.query, "cat\ndog");
+    app.search.run_query();
+    let hit = app.search.selected_hit().cloned().unwrap();
+    app.open_search_hit(&hit);
+    assert_eq!(app.editor.active_search_match, Some((1, 6, 3)));
+    assert_eq!(app.editor.cursor_col, 6);
+}
+
 /// Key predicates for jumping to Search (`Ctrl/Cmd+Shift+F`) and pasting into
 /// Search (`Cmd+V`, `Ctrl+V`, `^V`).
 #[test]
@@ -353,6 +372,7 @@ fn search_panel_scrollbar_wheel_and_paste_button_click() {
     app.show_tree = true;
     app.search.hits = (0..500)
         .map(|i| crate::search::SearchHit {
+            multiline: None,
             path: tmp.path().join("a.txt"),
             line_no: i + 1,
             line_text: format!("line {i}"),
@@ -535,6 +555,7 @@ fn search_result_tooltip_shows_full_path_and_follows_moving_rows() {
     // Now test moving rows under a resting pointer: wheel scroll, streamed hit,
     // clear, and refill.
     let hit = |name: &str| SearchHit {
+        multiline: None,
         path: tmp.path().join(name).join("mod.rs"),
         line_no: 1,
         line_text: String::from("needle"),
@@ -615,6 +636,7 @@ fn search_a11y_announces_match_count_file_count_and_selected_item() {
         "no results, nothing selected"
     );
     let hit = |file: &str, line_no: usize, text: &str, matches: usize| crate::search::SearchHit {
+        multiline: None,
         path: tmp.path().join(file),
         line_no,
         line_text: text.into(),
@@ -2519,6 +2541,7 @@ fn search_run_generation_drops_stale_events_and_respects_preserve_case() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.search_results_rx = rx;
     let hit = SearchHit {
+        multiline: None,
         path: tmp.path().join("a.txt"),
         line_no: 1,
         line_text: String::from("user"),
@@ -2629,6 +2652,23 @@ fn search_cancel_on_leave_reopen_race_and_crash_recovery() {
     app.submit_search_query();
     assert!(app.search.run > run4);
     assert_eq!(app.search.progress, SearchProgress::Running);
+
+    // Truncated scan keeps partial hits visible, refuses Replace All, and does
+    // not auto-rerun on sidebar revisit.
+    let run5 = app.search.run;
+    tx.send(SearchEvent::Truncated(run5)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Truncated);
+    app.run_search_replace_all();
+    assert!(app.pending_replace_all.is_none());
+    assert!(app.status.contains("too many matches"), "{}", app.status);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = screen_text(&term);
+    assert!(
+        screen.contains("0+ results"),
+        "truncated caption missing:\n{screen}"
+    );
 }
 
 /// #2608 & #2612: changing the workspace root retargets Search, clears prior
@@ -2645,6 +2685,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     }
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let stale_hit = SearchHit {
+        multiline: None,
         path: tmp.path().join("stale.txt"),
         line_no: 1,
         line_text: String::from("stale"),
@@ -2707,6 +2748,7 @@ fn a_finished_search_is_not_replaced_after_the_folders_change() {
     tx.send(SearchEvent::Hits(
         run,
         vec![SearchHit {
+            multiline: None,
             path: tmp.path().join("a.txt"),
             line_no: 1,
             line_text: String::from("needle"),

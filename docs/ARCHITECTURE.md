@@ -155,11 +155,11 @@ src/
 ├── search.rs             the workspace search engine behind the Search view, the search editor, the log view and the find bars: `SearchHit`, `SearchOpts` and the parts below; nothing here draws (the view is `widgets/search.rs`)
 ├── search/               the search engine's parts, beside search.rs; each file's `//!` doc says what it holds
 │   ├── highlight.rs      splitting a hit's line around its matches, for highlighting
-│   ├── matcher.rs        the query's matcher and its toggles, the pattern the Find bar shares, an invalid query's error
+│   ├── matcher.rs        query scope, UTF-8 match spans shared by Search and Replace All, Find patterns and invalid query errors
 │   ├── path_filter.rs    the files to include / exclude globs, exact folder scopes and the test a path must pass
 │   ├── replace.rs        replacement text with $1, ${name} and Preserve Case; replacing in a line, a text or a file
 │   ├── tests.rs          the search engine's own tests
-│   ├── walk.rs           following workspace links with cycle checks, skipping VCS stores, and searching unsaved buffers before disk aliases
+│   ├── walk.rs           following workspace links with cycle checks, skipping VCS stores and dirty aliases, streaming lines or scanning bounded whole files for explicit multi-line queries
 │   ├── worker.rs         the background search worker, its requests and events, and the typing pause; each search run is numbered and its events carry the number, so the view keeps only the run it shows, and a run stopped part-way ends `Cancelled`, never `Done` (#2608); each scan is a `search-scan` job the worker watches while it waits, so a run whose scan crashed ends `Crashed` (#2611)
 ├── session.rs            the files behind local persistent sessions: per-workspace socket paths (mux, legacy dtach, collab relay, hook, pair records), the start-time sidecar, the liveness probe (a probe that fails because the machine is out of file descriptors or memory counts as alive, so nothing respawns over a live server) and the owner-only socket bind; shared by the session host, collab relay, web view and agent hooks, so it sits below all of them
 ├── session_cli.rs        local session persistence: `croft attach` / `croft ls` run croft under the session host so terminals/LSP/DAP survive closing the window; legacy dtach sessions keep reattaching, and `ls` lists only session sockets, never the relay, hook or pane-host sockets beside them

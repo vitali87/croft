@@ -1523,6 +1523,15 @@ struct RunningStatus {
 /// `(path, Some(is_dir))` for live links and `(path, None)` for broken ones.
 type TreeSymlinkRx = std::sync::mpsc::Receiver<Vec<(PathBuf, Option<bool>)>>;
 
+/// Finished Search Editor rerun payload: `(hits, truncated_at_limit)`.
+type SearchEditorRerun = (Vec<crate::search::SearchHit>, bool);
+/// In-flight Search Editor rerun state: `(tab_label, header, rx)`.
+type SearchEditorJob = (
+    PathBuf,
+    crate::search_editor::Header,
+    std::sync::mpsc::Receiver<SearchEditorRerun>,
+);
+
 pub struct App {
     pub tree: FileTree,
     /// Off-thread `fs::metadata` probe for Explorer symlinks (#985) so a link
@@ -2747,12 +2756,8 @@ pub struct App {
     /// or under test a scratch file, so a test run never edits the real one.
     keybindings_file: PathBuf,
     /// A Search Editor rerun in flight (#615): the tab it lands in, the
-    /// header it ran, and where its hits arrive.
-    search_editor_job: Option<(
-        PathBuf,
-        crate::search_editor::Header,
-        std::sync::mpsc::Receiver<Vec<crate::search::SearchHit>>,
-    )>,
+    /// header it ran, and where its hits (plus hit-limit truncation flag) arrive.
+    search_editor_job: Option<SearchEditorJob>,
     /// The open SARIF logs (path, disk stamp) the published diagnostics were
     /// built from (#577); a different set means publish again.
     sarif_diag_signature: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,

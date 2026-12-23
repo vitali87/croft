@@ -13,7 +13,7 @@ use ignore::{WalkBuilder, WalkState};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use unicode_width::UnicodeWidthStr;
 
@@ -55,13 +55,26 @@ pub struct SearchHit {
     pub path: PathBuf,
     /// 1-indexed line number, the way humans / editors talk about lines.
     pub line_no: usize,
-    /// The matched line without its line break, length capped, and with
+    /// The matched line (through the match for multi-line hits), capped, with
     /// any indent before the first match trimmed.
     pub line_text: String,
+    /// Multi-line searches keep the actual match rather than guessing a
+    /// prefix of the regex against the first line of a hit.
+    pub multiline: Option<Box<MultilineSpan>>,
     /// How many times the query matches on this line, counted as Replace All
     /// replaces them. The header counts these, as VS Code does, not lines
     /// (#860).
     pub matches: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultilineSpan {
+    /// Character column on the original start line, before trimming.
+    pub column: usize,
+    /// One-based last line and byte range in the capped preview.
+    pub end_line: usize,
+    pub preview: std::ops::Range<usize>,
+    pub clipped: bool,
 }
 
 /// Mode toggles that drive `search_workspace`. Mirror VS Code's three

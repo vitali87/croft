@@ -1338,7 +1338,7 @@ search | ctrl+d d | status="Search: unhandled Ctrl+d" search="totald" @Query:6 h
 search | ctrl+delete | -
 search | ctrl+e | status="Search: unhandled Ctrl+e"
 search | ctrl+end | -
-search | ctrl+enter | focus=editor caret=1:35 status="Opened main.rs at line 2" search="total" hits=4@0
+search | ctrl+enter | search="total\n" @Query:6 hits=0@0
 search | ctrl+f | status="Search: unhandled Ctrl+f"
 search | ctrl+f10 | status="Run to Cursor: no debug session"
 search | ctrl+f12 | -
