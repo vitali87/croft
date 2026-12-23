@@ -247,6 +247,8 @@ struct StatusHitAreas {
     diagnostics: Rect,
     /// The running CodeQL query's chip; a click cancels it (#578).
     codeql: Rect,
+    /// The in-flight `.http` request's chip; a click cancels it (#1086).
+    http: Rect,
     /// The croft update pills ("Update ready", the drift rebuild hint); a
     /// click does what the updater chord does (#865).
     update: Rect,
@@ -1821,6 +1823,8 @@ pub struct App {
     indent_guides_enabled: bool,
     /// Home walks back one wrapped row per press (`home_walks_wrapped_rows`).
     home_walks_rows: bool,
+    /// Global soft-wrap default, before language and tab overrides.
+    word_wrap: crate::prefs::WordWrap,
     /// Bracket-pair colorization (#131): on by default, copied to every
     /// open tab by `apply_view_prefs` like the indent guides.
     bracket_colors_enabled: bool,
@@ -2781,6 +2785,8 @@ pub struct App {
     /// Last Problems row-hint state (`hint_state`, Problems tab visible) read
     /// by [`Self::reread_ui_tooltip`] (#1104).
     problems_hint_view: ((u64, usize, usize, u16, u16), bool),
+    /// Last painted debugger rows used to validate a value tooltip.
+    debug_hint_view: (u64, usize, usize, u16, bool),
     /// The chrome tooltip's final on-screen rect from the most recent render
     /// (after the activity-bar shift / viewport clamp), or `None` when no
     /// tooltip is showing. Read by the post-draw flush so the box can be
@@ -2978,10 +2984,13 @@ pub struct App {
     /// its PROBLEMS-row spinner runs on, and the flag that keeps the main
     /// loop repainting while it runs. `None` when no fix is streaming.
     problems_fix_started: Option<std::time::Instant>,
-    /// The in-flight `.http` request's channel (#370). One at a time: the
-    /// worker owns the socket, the drain owns the tab, and a second send
+    /// The in-flight `.http` request's handle (#370, #1086). One at a time:
+    /// the worker owns the socket, the drain owns the tab, and a second send
     /// while one runs is refused rather than queued.
-    http_run: Option<std::sync::mpsc::Receiver<HttpRunOutcome>>,
+    http_run: Option<HttpRun>,
+    /// Default timeout in seconds for `.http`/`.rest` requests (#1086):
+    /// `None` uses the 30 s built-in default, `Some(0)` disables the timeout.
+    http_request_timeout_secs: Option<u64>,
     /// The `.http` env files' named environment whose values requests use
     /// (#924), picked with HTTP: Switch Environment; `None` uses only
     /// `$shared` and flat values, as REST Client's "No Environment" does.
@@ -3324,6 +3333,13 @@ pub struct App {
     pub watch_exprs: Vec<String>,
     /// Latest evaluate result per expression: `(value, success)`.
     pub watch_vals: std::collections::HashMap<String, (String, bool)>,
+    /// Non-zero `variablesReference` returned by the latest `evaluate` for
+    /// structured watch results (#1405). Frame/stop-scoped.
+    pub watch_refs: std::collections::HashMap<String, i64>,
+    /// Watch expressions the user has expanded (#1405), keyed by expression so
+    /// an expanded watch stays open and re-fetches children across stops even
+    /// when the adapter mints a fresh `variablesReference`.
+    pub watch_expanded: std::collections::HashSet<String>,
     /// The previous stop's values, for the changed-value highlight.
     watch_prev: std::collections::HashMap<String, String>,
     /// Armed by every `Stopped` event, consumed by the first
@@ -4132,6 +4148,7 @@ impl App {
             provenance_overlay: false,
             indent_guides_enabled: !built.disable_indent_guides,
             home_walks_rows: built.home_walks_wrapped_rows,
+            word_wrap: built.word_wrap,
             bracket_colors_enabled: !built.disable_bracket_colors,
             whitespace_mode: crate::widgets::editor::WhitespaceMode::from_pref(
                 &built.render_whitespace,
@@ -4593,6 +4610,8 @@ impl App {
             pending_cargo_launches: Vec::new(),
             watch_exprs: Vec::new(),
             watch_vals: std::collections::HashMap::new(),
+            watch_refs: std::collections::HashMap::new(),
+            watch_expanded: std::collections::HashSet::new(),
             watch_prev: std::collections::HashMap::new(),
             watch_baseline_pending: false,
             zoxide_jump: None,
@@ -4698,6 +4717,7 @@ impl App {
             pending_bookmarks: Vec::new(),
             problems_fix_started: None,
             http_run: None,
+            http_request_timeout_secs: built.http_request_timeout_secs,
             http_environment: None,
             pending_color_presentations: Vec::new(),
             pending_color_context: None,
@@ -4712,6 +4732,7 @@ impl App {
             ui_tooltip_label: None,
             search_hint_view: (0, 0, false),
             problems_hint_view: ((0, 0, 0, 0, 0), false),
+            debug_hint_view: (0, 0, 0, 0, false),
             ui_tooltip_area: None,
             update_card_rect: None,
             definition_request_id: None,
@@ -5150,7 +5171,14 @@ impl App {
             for ed in &mut group.editors {
                 ed.show_indent_guides = self.indent_guides_enabled;
                 ed.show_bracket_colors = self.bracket_colors_enabled;
-                ed.whitespace_mode = whitespace_mode_in(langs, ws_global, editor_scope_id(ed));
+                let scope = editor_scope_id(ed);
+                ed.whitespace_mode = whitespace_mode_in(langs, ws_global, scope);
+                ed.set_wrap_default(
+                    langs
+                        .get(scope)
+                        .and_then(|p| p.word_wrap)
+                        .unwrap_or(self.word_wrap),
+                );
                 ed.home_walks_rows = self.home_walks_rows;
                 ed.rulers.clone_from(&self.rulers);
                 ed.line_numbers = self.line_numbers;
@@ -5571,6 +5599,20 @@ pub struct RunSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+}
+
+/// Handle for an in-flight `.http`/`.rest` request (#370, #1086).
+struct HttpRun {
+    rx: std::sync::mpsc::Receiver<HttpRunOutcome>,
+    raw_line: String,
+    started: std::time::Instant,
+    cancel: crate::net::RequestCancel,
+}
+
+impl Drop for HttpRun {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// What the `.http` worker hands back (#370): the file it ran from, the

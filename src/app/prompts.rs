@@ -798,6 +798,18 @@ impl App {
                     move |root| crate::git::delete_remote_tag(root, &remote, &name),
                 );
             }
+            InputPurpose::ForceDeleteBranch { root, name, tip } => {
+                self.close_input_prompt();
+                if self.scm_root() != root {
+                    self.status = format!("Repository changed. Kept branch '{name}'");
+                    return;
+                }
+                if self.repo_git_busy() {
+                    return;
+                }
+                let r = crate::git::force_delete_branch(&root, &name, &tip);
+                self.run_scm_op("branch -D", r, "Deleted branch", "Delete branch");
+            }
             InputPurpose::ViewerConsent { key, path } => {
                 // The user allowed the viewer's extension; record it and
                 // resume the open that asked. The viewer is looked up first:
@@ -1430,6 +1442,8 @@ impl App {
                         "toggle:inline_blame" => self.toggle_inline_blame(),
                         "toggle:indent_guides" => self.toggle_indent_guides(),
                         "toggle:bracket_colors" => self.toggle_bracket_colors(),
+                        "toggle:word_wrap" => self.cycle_word_wrap_default(),
+                        "toggle:minimap" => self.toggle_minimap(),
                         "toggle:render_whitespace" => self.toggle_render_whitespace(),
                         "toggle:line_numbers" => self.cycle_line_numbers(),
                         "toggle:vim_mode" => self.toggle_vim_mode(),

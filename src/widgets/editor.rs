@@ -245,7 +245,8 @@ enum EditKind {
 struct Snapshot {
     /// Packed (#1707): a step held as a `Vec<String>` cost twice its text.
     /// Shared via `Arc` so taking a snapshot right before an edit reuses the
-    /// highlighter's packed copy with zero bytes copied.
+    /// highlighter's packed copy with zero bytes copied, and splits share this
+    /// allocation until a peer rebases a step.
     lines: std::sync::Arc<PackedLines>,
     /// Whether that text ended in a newline: a language server's edit can
     /// add or remove it (#911), and an undo brings it back with the text.
@@ -338,6 +339,9 @@ pub struct Editor {
     /// reach no fresh status line clear it too - `open_hex`'s same-path
     /// refresh, and a listing that succeeds and thereby disproves it.
     route_note: Option<(std::path::PathBuf, String)>,
+    /// Reason for opening this file as text (e.g. the CSV grid size cap).
+    /// Kept apart from transient save and navigation messages (#1003).
+    text_refusal: Option<String>,
     /// The `edit_seq` at which `App::sync_provenance` last considered THIS
     /// buffer for a persisted map (#349), so the history read happens once
     /// per buffer generation rather than per tick. Per tab, because
@@ -814,6 +818,9 @@ pub struct Editor {
     /// symbol-tab siblings. `None` = not (yet) mirrored with them, so this
     /// buffer is a copy that may predate them and never a mirror source.
     pub mirror_seq: Option<u64>,
+    /// Last revision this plain text view shared with another group.
+    /// Unlike a selection or scroll change, a line-ending change counts.
+    split_revision: Option<symbol_tabs::SplitRevision>,
     /// Id of this buffer's latest undo step (or undo/redo), 0 before any.
     /// A mirrored sibling takes one step per source step, so undo walks it
     /// back as far as the source's own undo would.
@@ -952,9 +959,11 @@ pub struct Editor {
     /// trailers and line coverage, set by the app when a run lands. Each
     /// line paints only while it still matches the text that ran.
     pub live_run: Option<crate::live_run::View>,
+    /// User or language default, kept separate from a tab's Alt+Z override.
+    wrap_default: crate::prefs::WordWrap,
     /// Per-tab override for soft-wrap (VS Code "View: Toggle Word Wrap",
     /// Alt+Z). `None` means follow the language default (`wrap_enabled`
-    /// wraps Markdown only); `Some(true)`/`Some(false)` force it on/off for
+    /// wraps Markdown only in auto mode); `Some(true)`/`Some(false)` force it on/off for
     /// this buffer. Reset to `None` on every `open` so each file starts at
     /// its language default.
     wrap_override: Option<bool>,
@@ -1266,6 +1275,7 @@ impl Editor {
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
             route_note: None,
+            text_refusal: None,
             provenance_synced_seq: None,
             breakpoints: std::collections::HashMap::new(),
             stop_line: None,
@@ -1279,6 +1289,7 @@ impl Editor {
             edit_seq: 0,
             symbol_view: None,
             mirror_seq: None,
+            split_revision: None,
             undo_step_id: 0,
             mirrored_step: None,
             mirror_caret: None,
@@ -1416,6 +1427,7 @@ impl Editor {
             diff_ws_default: crate::widgets::diff::DiffWhitespace::default(),
             inline_values: std::collections::BTreeMap::new(),
             live_run: None,
+            wrap_default: crate::prefs::WordWrap::Auto,
             wrap_override: None,
             highlights: Vec::new(),
             log_spans: std::collections::HashMap::new(),
