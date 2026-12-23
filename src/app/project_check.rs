@@ -128,7 +128,13 @@ impl App {
             for (name, args) in [
                 (
                     "ruff",
-                    &["check", "--no-fix", "--output-format=concise", "."][..],
+                    &[
+                        "check",
+                        "--no-fix",
+                        "--no-fix-only",
+                        "--output-format=concise",
+                        ".",
+                    ][..],
                 ),
                 ("ty", &["check", "--output-format", "concise", "."][..]),
             ] {
@@ -140,7 +146,13 @@ impl App {
                 tools.push(ProjectCheckTool::single(
                     "ruff",
                     "ruff".into(),
-                    &["check", "--no-fix", "--output-format=concise", "."],
+                    &[
+                        "check",
+                        "--no-fix",
+                        "--no-fix-only",
+                        "--output-format=concise",
+                        ".",
+                    ],
                     Vec::new(),
                 ));
             }

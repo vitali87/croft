@@ -6289,3 +6289,52 @@ fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold()
     assert!(!manager.has_pending_doc_sync(&path, 5));
     assert!(manager.document_version_matches(&path, 3, 5));
 }
+
+#[test]
+fn restart_key_notifies_restarted_when_respawn_is_empty() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let file = root.join("app.py");
+    std::fs::write(&file, "x = 1\n").unwrap();
+    let script = root.join("fake_ty.py");
+    std::fs::write(&script, recorder_script("")).unwrap();
+    let log_path = root.join("ty.log");
+
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "ty",
+            command: python.display().to_string(),
+            args: vec![script.display().to_string(), log_path.display().to_string()],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = late_install_worker(&root, registry);
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    let key = (Language::PYTHON, root.clone());
+    handle.block_on(state.open_doc(file.clone(), String::from("x = 1\n")));
+    assert!(state.docs.contains_key(&file));
+    assert_eq!(state.clients.get(&key).map(Vec::len), Some(1));
+    state.restarts.restarted.store(false, Ordering::Relaxed);
+
+    // Make the replacement spawn fail (script removed -> exit before initialize).
+    std::fs::remove_file(&script).unwrap();
+    handle.block_on(state.restart_key(key.clone()));
+    assert!(!state.docs.contains_key(&file));
+    assert!(
+        state.clients.get(&key).is_some_and(Vec::is_empty),
+        "replacement client list should be empty when spawn fails"
+    );
+    assert!(
+        state.restarts.restarted.load(Ordering::Relaxed),
+        "restart_key must notify the app to resend opens even when respawn is empty"
+    );
+}

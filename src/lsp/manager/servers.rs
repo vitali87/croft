@@ -362,10 +362,17 @@ impl WorkerState {
                 self.report_gave_up(&msg);
                 // Keep the survivors; `gave_up` stops both this pass and the
                 // empty-list re-probe from spawning the dead ones again.
-                let alive: Vec<ManagedClient> = clients
-                    .into_iter()
-                    .filter(|m| m.client.try_lock().map_or(true, |c| !c.has_exited()))
-                    .collect();
+                let mut alive = Vec::new();
+                for managed in clients {
+                    if managed.client.try_lock().map_or(true, |c| !c.has_exited()) {
+                        alive.push(managed);
+                    } else {
+                        managed.withdraw_workspace_diagnostics(
+                            &self.diagnostics_tx,
+                            &self.workspace_report_tx,
+                        );
+                    }
+                }
                 // The dead ones report on nothing any more.
                 if let Ok(mut support) = self.capability_support.lock() {
                     for (path, doc) in &self.docs {
@@ -392,6 +399,10 @@ impl WorkerState {
             // opened as a set, and a half-restarted set would hold documents
             // the new server never saw.
             for managed in clients {
+                managed.withdraw_workspace_diagnostics(
+                    &self.diagnostics_tx,
+                    &self.workspace_report_tx,
+                );
                 let mut client = managed.client.lock().await;
                 if !client.has_exited() {
                     let _ =
@@ -466,6 +477,10 @@ impl WorkerState {
             self.restarts.respawn = Some(expected.clone());
         }
         self.ensure_clients(key.0, &key.1).await;
+        // `retire_key` forgot this group's documents; notify the app to send
+        // fresh opens even when the replacement client list came back empty so
+        // open tabs recover once a server starts later (#1013).
+        self.restarts.restarted.store(true, Ordering::Relaxed);
         let msg = if expected.is_empty() {
             format!("Started the language servers for {}", key.1.display())
         } else {

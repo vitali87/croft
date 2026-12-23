@@ -2410,7 +2410,7 @@ fn whole_project_check_supports_python_rust_go_eslint_and_multi_tool_reporting()
     std::fs::create_dir_all(&venv_bin).unwrap();
     std::fs::write(
         venv_bin.join("ruff"),
-        "#!/bin/sh\ncase \" $* \" in *\" --no-fix \"*) ;; *) echo \"missing --no-fix\" >&2; exit 2;; esac\necho \"app.py:1:8: F401 [*] 'os' imported but unused\"\necho \"broken.py:2:1: invalid-syntax: unexpected EOF while parsing\"\nexit 1\n",
+        "#!/bin/sh\ncase \" $* \" in *\" --no-fix \"*) ;; *) echo \"missing --no-fix\" >&2; exit 2;; esac\ncase \" $* \" in *\" --no-fix-only \"*) ;; *) echo \"missing --no-fix-only\" >&2; exit 2;; esac\necho \"app.py:1:8: F401 [*] 'os' imported but unused\"\necho \"broken.py:2:1: invalid-syntax: unexpected EOF while parsing\"\nexit 1\n",
     )
     .unwrap();
     std::fs::set_permissions(
