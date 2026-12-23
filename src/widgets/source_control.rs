@@ -162,6 +162,9 @@ pub struct SourceControlPanel {
     /// selected row is already staged. Cleared at the top of each render
     /// and re-populated for the visible selected row.
     pub last_row_actions: Option<RowActionAreas>,
+    /// Entries whose row the last frame cut short with `…`; their hover
+    /// shows the full path.
+    clipped: Vec<usize>,
     /// Hit-test rect for the refresh pill at the right of the SOURCE CONTROL
     /// header row, mirroring the Remote Explorer refresh affordance. Clicking
     /// it forces an immediate, un-debounced git re-scan. Empty when the panel
@@ -211,6 +214,7 @@ impl SourceControlPanel {
             commit_feedback: None,
             commit_feedback_is_error: false,
             last_row_actions: None,
+            clipped: Vec::new(),
             header_refresh_btn: Rect::default(),
             last_branch_area: Rect::default(),
             header_more_btn: Rect::default(),

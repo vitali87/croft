@@ -407,7 +407,10 @@ impl App {
     /// promotion), so a sixel host is correctly treated as supported. No-op
     /// when the user has already silenced the nudge in their prefs.
     pub(super) fn arm_terminal_warning(&mut self) {
-        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning {
+        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning
+            || std::env::var_os(crate::devcontainer::config::DISMISS_ENV).as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
             return;
         }
         self.pending_terminal_warning = crate::iterm2_inline::terminal_warrants_switch_warning(
@@ -1198,10 +1201,8 @@ impl App {
                 self.sync_open_file_poll_mtime();
                 self.status = if crate::rebase_todo::is_todo(path) {
                     String::from(crate::rebase_todo::HINT)
-                } else if let Some(why) = self.editor.hex_routed_because() {
-                    // Its own viewer declined the file: say why, as the
-                    // Explorer does (#2711).
-                    format!("Opened {} in the hex viewer: {why}", path.display())
+                } else if let Some(status) = self.editor.fallback_open_status(path.display()) {
+                    status
                 } else {
                     format!("Opened {}", path.display())
                 };

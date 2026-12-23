@@ -141,6 +141,18 @@ fn default_true() -> bool {
     true
 }
 
+/// A boolean that defaults to true both for `Prefs::default()` and for a
+/// missing key in a saved config. An explicit false survives a round trip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DefaultOn(pub bool);
+
+impl Default for DefaultOn {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 impl Default for ExplorerViewsPrefs {
     fn default() -> Self {
         Self {
@@ -212,17 +224,60 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
 /// Unknown kinds or policies are inert, so other extensions can coexist.
 pub type CodeActionsOnSave = BTreeMap<String, serde_json::Value>;
 
+/// Default for soft wrapping. Auto preserves the original Markdown-only
+/// behaviour for old configs and languages without a specific preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WordWrap {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl WordWrap {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::On,
+            Self::On => Self::Off,
+            Self::Off => Self::Auto,
+        }
+    }
+}
+
 /// The settings one language may override (#1440). Each is unset unless a
 /// `languages.<id>` block names it, and an unset one falls back to the
 /// global setting of the same name. Any other key in a block is ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LanguagePrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_spaces: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_indentation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_final_newline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_trailing_whitespace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_final_newlines: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_save: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub code_actions_on_save: CodeActionsOnSave,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_type: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_wrap: Option<WordWrap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_whitespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,9 +288,16 @@ pub struct LanguagePrefs {
 
 /// The [`LanguagePrefs`] keys: the settings a language block may set.
 pub const LANGUAGE_KEYS: &[&str] = &[
+    "tab_size",
+    "insert_spaces",
+    "detect_indentation",
+    "insert_final_newline",
+    "trim_trailing_whitespace",
+    "trim_final_newlines",
     "format_on_save",
     "code_actions_on_save",
     "format_on_type",
+    "word_wrap",
     "render_whitespace",
     "disable_inlay_hints",
     "disable_auto_close_pairs",
@@ -251,6 +313,41 @@ pub struct LspServerPrefs {
     /// LSP configuration sections sent only to this server (#1026).
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub settings: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Default indentation before language, detection and EditorConfig overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndentPrefs {
+    /// Default indentation width in spaces (VS Code's `editor.tabSize`, #1553).
+    /// Unset (`None`) keeps croft's language default (2 for YAML, 4 otherwise).
+    /// Overridden by a per-language `languages.<id>.tab_size`, detected file
+    /// indentation (when `detect_indentation` is true), `.editorconfig`, and
+    /// the status-bar indent picker.
+    #[serde(default)]
+    pub tab_size: Option<u32>,
+    /// Whether Tab inserts spaces (`true`, default) or a literal tab (`false`)
+    /// (VS Code's `editor.insertSpaces`, #1553). Overridden by per-language
+    /// overrides, detected file indentation (when `detect_indentation` is
+    /// true), `.editorconfig`, and the status-bar indent picker.
+    #[serde(default = "default_true")]
+    pub insert_spaces: bool,
+    /// Whether opening a file sniffs its existing indentation style and width
+    /// before falling back to `tab_size` / `insert_spaces` (VS Code's
+    /// `editor.detectIndentation`, #1553). On by default. Turning it off lets
+    /// `tab_size` and `insert_spaces` apply even to files that already have
+    /// indentation. `.editorconfig` still wins either way.
+    #[serde(default = "default_true")]
+    pub detect_indentation: bool,
+}
+
+impl Default for IndentPrefs {
+    fn default() -> Self {
+        Self {
+            tab_size: None,
+            insert_spaces: true,
+            detect_indentation: true,
+        }
+    }
 }
 
 /// The on-disk preferences document. New fields must default so an older
@@ -345,6 +442,9 @@ pub struct Prefs {
     /// #1499). Wins over `default_formatter` for that language.
     #[serde(default)]
     pub language_formatters: BTreeMap<String, String>,
+    /// Indentation defaults share the top-level JSON keys with the save settings.
+    #[serde(flatten)]
+    pub indentation: IndentPrefs,
     /// When true, every save ends the file with a newline (VS Code's
     /// `files.insertFinalNewline`, #1657). Off by default, matching VS Code;
     /// a `.editorconfig` `insert_final_newline` wins for its file.
@@ -416,13 +516,13 @@ pub struct Prefs {
     /// only while the `vim` extension is enabled.
     #[serde(default)]
     pub vim_mode: bool,
-    /// Keep every caret through ordinary movement (arrows, Home/End,
-    /// word-wise moves, Enter), as VS Code does, instead of collapsing to
-    /// one caret on the first move. Off by default, so croft's own
-    /// collapse-on-move behaviour is what people get unless they ask for
-    /// this; Esc and a mouse click still collapse either way.
+    /// Keep every caret through movement and Enter. Turn this off for
+    /// collapse-on-move. Esc and a plain click always collapse the carets.
     #[serde(default)]
-    pub multi_cursor_persist: bool,
+    pub multi_cursor_persist: DefaultOn,
+    /// Default soft wrapping, overridden by languages and per-tab Alt+Z.
+    #[serde(default)]
+    pub word_wrap: WordWrap,
     /// Whitespace rendering mode (#133): "selection" (VS Code's default,
     /// also what the empty string an older config deserializes to means),
     /// "all", or "none". Parsed by `WhitespaceMode::from_pref`.
@@ -584,6 +684,11 @@ pub struct Prefs {
     /// read by scanning down the list.
     #[serde(default)]
     pub fleet_groups: std::collections::BTreeMap<String, Vec<String>>,
+    /// Per-host timeout in seconds for "Terminal: Fleet Run" (#1040).
+    /// Unset uses croft's default (30 s); `0` removes the deadline (cancel with
+    /// `c` in the Fleet tab). User layers only.
+    #[serde(default)]
+    pub fleet_timeout_secs: Option<u64>,
     /// Whether GitHub code scanning results load by themselves (#577):
     /// `"off"` (default), `"on"` for the current branch and again on every
     /// branch change, or `"prompt"` to say so and wait. User layers only:
@@ -661,6 +766,10 @@ pub struct Prefs {
     /// make croft run a command or post to a URL.
     #[serde(default)]
     pub notifications: Vec<NotificationSink>,
+    /// Timeout in seconds for `.http`/`.rest` requests (#1086). Unset (`None`)
+    /// uses the 30 s built-in default; `Some(0)` disables the timeout.
+    #[serde(default)]
+    pub http_request_timeout_secs: Option<u64>,
     /// The file as it was read, kept so a save rewrites only what changed.
     #[serde(skip)]
     pub(crate) source: SourceDoc,
@@ -1595,7 +1704,15 @@ pub fn save_vim_mode_in(config_dir: &Path, enabled: bool) -> Result<()> {
 pub fn save_multi_cursor_persist_in(config_dir: &Path, enabled: bool) -> Result<()> {
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
-    prefs.multi_cursor_persist = enabled;
+    prefs.multi_cursor_persist = DefaultOn(enabled);
+    prefs.save(&path)
+}
+
+/// Persist the default in the active profile. Alt+Z is local to a tab.
+pub fn save_word_wrap_in(config_dir: &Path, mode: WordWrap) -> Result<()> {
+    let path = prefs_file_in(config_dir);
+    let mut prefs = Prefs::load_for_update(&path)?;
+    prefs.word_wrap = mode;
     prefs.save(&path)
 }
 
@@ -1969,7 +2086,7 @@ mod tests {
             auto_save: true,
             copy_on_select: true,
             terminal_scrollback: 20_000,
-            multi_cursor_persist: true,
+            multi_cursor_persist: DefaultOn(false),
             column_select_mode: ColumnSelectMode::ShiftAlt,
             explorer_views: ExplorerViewsPrefs {
                 open_editors: true,
@@ -2008,7 +2125,8 @@ mod tests {
         assert!(!old.auto_save);
         assert!(!old.copy_on_select);
         assert_eq!(old.terminal_scrollback, 0);
-        assert!(!old.multi_cursor_persist);
+        assert!(old.multi_cursor_persist.0);
+        assert!(Prefs::default().multi_cursor_persist.0);
         assert_eq!(old.column_select_mode, ColumnSelectMode::VsCode);
 
         assert_eq!(old.explorer_views, ExplorerViewsPrefs::default());

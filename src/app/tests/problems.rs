@@ -198,14 +198,17 @@ fn sync_markdown_lint_handles_split_panes_equal_seq_and_inactive_groups() {
     );
     assert!(!app.sync_markdown_lint(), "and it stays settled");
 
-    // Bring the left pane to the exact same edit_seq with harmless text.
+    // Make an independent edit before the next sync (#1020). Ordinary
+    // typing now mirrors, but divergent edits with matching counters are
+    // still possible when two updates arrive between ticks.
     let seq_bad = app.editor.edit_seq;
-    app.focus_editor_group(true);
-    app.editor.cursor_row = 2;
-    app.editor.cursor_col = 5;
-    while app.editor.edit_seq < seq_bad {
-        app.editor.insert_char('!');
+    let left = app.editor_layout.inactive_groups_mut().next().unwrap();
+    left.cursor_row = 2;
+    left.cursor_col = 5;
+    while left.edit_seq < seq_bad {
+        left.insert_char('!');
     }
+    app.focus_editor_group(true);
     assert_eq!(app.editor.edit_seq, seq_bad, "same seq, different text");
     assert!(!app.editor.lines.iter().any(|l| l.starts_with("#B")));
 
@@ -2498,11 +2501,12 @@ fn whole_project_check_supports_python_rust_go_eslint_and_multi_tool_reporting()
     )
     .unwrap();
     std::fs::write(py_dir.path().join("app.py"), "import os\nx: int = 'bad'\n").unwrap();
+    std::fs::write(py_dir.path().join("broken.py"), "def f(\n").unwrap();
     let venv_bin = py_dir.path().join(".venv/bin");
     std::fs::create_dir_all(&venv_bin).unwrap();
     std::fs::write(
         venv_bin.join("ruff"),
-        "#!/bin/sh\necho \"app.py:1:8: F401 [*] 'os' imported but unused\"\nexit 1\n",
+        "#!/bin/sh\ncase \" $* \" in *\" --no-fix \"*) ;; *) echo \"missing --no-fix\" >&2; exit 2;; esac\ncase \" $* \" in *\" --no-fix-only \"*) ;; *) echo \"missing --no-fix-only\" >&2; exit 2;; esac\necho \"app.py:1:8: F401 [*] 'os' imported but unused\"\necho \"broken.py:2:1: invalid-syntax: unexpected EOF while parsing\"\nexit 1\n",
     )
     .unwrap();
     std::fs::set_permissions(
@@ -2529,10 +2533,10 @@ fn whole_project_check_supports_python_rust_go_eslint_and_multi_tool_reporting()
     );
     assert_eq!(
         app.status,
-        "Whole-project check: 2 problems (ruff: 1, ty: 1)"
+        "Whole-project check: 3 problems (ruff: 2, ty: 1)"
     );
-    assert_eq!(app.project_check_count(), 2);
-    assert_eq!(app.problems.total_count(), 2);
+    assert_eq!(app.project_check_count(), 3);
+    assert_eq!(app.problems.total_count(), 3);
 
     // 3. Stderr diagnostics (`cargo check --message-format=short` and `go vet`)
     // are scanned and merged cleanly, and a failing companion tool never reads clean.

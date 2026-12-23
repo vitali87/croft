@@ -305,10 +305,11 @@ static NO_COLUMN: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:vet: )?(.+?\.go):(\d+):(\d+): (.+)$").unwrap());
-static LINT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.+?):(\d+):(\d+): ([A-Z]+\d+):? (?:\[\*\] )?(.+)$").unwrap());
+static LINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(.+?):(\d+):(\d+): ([A-Z]+\d+|invalid-syntax):? (?:\[\*\] )?(.+)$").unwrap()
+});
 static RUFF_HEAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([A-Z]+\d+) (?:\[\*\] )?(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^([A-Z]+\d+|invalid-syntax):? (?:\[\*\] )?(.+)$").unwrap());
 static ESLINT_COMPACT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(.+?): line (\d+), col (\d+), (Error|Warning) - (.+)$").unwrap()
 });
@@ -342,7 +343,7 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
     let mut eslint_file: Option<String> = None;
     // ruff: a `CODE msg` line, which counts only when the very next line
     // is its ` --> file:line:col` arrow.
-    let mut ruff_pending: Option<(usize, String)> = None;
+    let mut ruff_pending: Option<(usize, DiagnosticSeverity, String)> = None;
 
     let zero = |n: &str| n.parse::<u32>().unwrap_or(1).saturating_sub(1);
     for (i, line) in output.lines().enumerate() {
@@ -351,14 +352,14 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = RUSTC_ARROW.captures(line) {
-            if let Some((at, msg)) = ruff_pending.take()
+            if let Some((at, sev, msg)) = ruff_pending.take()
                 && at + 1 == i
             {
                 out.push(BuildDiag {
                     file: c[1].to_string(),
                     line: zero(&c[2]),
                     col: zero(&c[3]),
-                    severity: DiagnosticSeverity::Warning,
+                    severity: sev,
                     message: msg,
                     source: String::from("ruff"),
                     needs_file: false,
@@ -498,11 +499,16 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = LINT.captures(line) {
+            let sev = if &c[4] == "invalid-syntax" {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warning
+            };
             out.push(BuildDiag {
                 file: c[1].to_string(),
                 line: zero(&c[2]),
                 col: zero(&c[3]),
-                severity: DiagnosticSeverity::Warning,
+                severity: sev,
                 message: format!("{} {}", &c[4], &c[5]),
                 source: String::from("lint"),
                 needs_file: true,
@@ -522,7 +528,12 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = RUFF_HEAD.captures(line) {
-            ruff_pending = Some((i, format!("{} {}", &c[1], &c[2])));
+            let sev = if &c[1] == "invalid-syntax" {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warning
+            };
+            ruff_pending = Some((i, sev, format!("{} {}", &c[1], &c[2])));
             continue;
         }
         if line.trim().is_empty() {
@@ -1001,6 +1012,42 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
         );
         assert_eq!(out[0].message, "F401 `os` imported but unused");
         assert_eq!(out[0].source, "ruff");
+    }
+
+    #[test]
+    fn ruff_invalid_syntax_rows_match_as_errors() {
+        let concise = scan("broken.py:2:1: invalid-syntax: unexpected EOF while parsing\n");
+        assert_eq!(concise.len(), 1, "{concise:?}");
+        assert_eq!(
+            (
+                concise[0].file.as_str(),
+                concise[0].line,
+                concise[0].col,
+                concise[0].severity,
+                concise[0].source.as_str(),
+            ),
+            ("broken.py", 1, 0, DiagnosticSeverity::Error, "lint")
+        );
+        assert_eq!(
+            concise[0].message,
+            "invalid-syntax unexpected EOF while parsing"
+        );
+
+        let default = scan(
+            "invalid-syntax: unexpected EOF while parsing\n\
+             \x20--> broken.py:2:1\n",
+        );
+        assert_eq!(default.len(), 1, "{default:?}");
+        assert_eq!(
+            (
+                default[0].file.as_str(),
+                default[0].line,
+                default[0].col,
+                default[0].severity,
+                default[0].source.as_str(),
+            ),
+            ("broken.py", 1, 0, DiagnosticSeverity::Error, "ruff")
+        );
     }
 
     /// #1013: cargo `--message-format=short`, ty `--output-format concise`,
