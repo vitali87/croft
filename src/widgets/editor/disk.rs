@@ -1423,6 +1423,17 @@ impl Editor {
     }
 
     pub(super) fn save_to_disk_for(&mut self, reason: SaveReason) -> Result<SaveOutcome> {
+        let _sync_lock = self
+            .path
+            .as_deref()
+            .filter(|p| crate::config_sync::is_syncable_config_path(p))
+            .map(|p| {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                crate::config_sync::lock_file(p)
+            })
+            .transpose()?;
         if self.disk_changed_externally() {
             // A file deleted on disk holds no external edit to clobber, so an
             // explicit save puts it back, as VS Code does (#900). Auto save
@@ -1447,6 +1458,17 @@ impl Editor {
     /// buffer with both problems still reports `EncodingLoss` here and needs
     /// `lossy_save_armed` on top.
     pub fn save_to_disk_force(&mut self) -> Result<SaveOutcome> {
+        let _sync_lock = self
+            .path
+            .as_deref()
+            .filter(|p| crate::config_sync::is_syncable_config_path(p))
+            .map(|p| {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                crate::config_sync::lock_file(p)
+            })
+            .transpose()?;
         self.write_buffer_to_disk(SaveReason::Explicit)
     }
 
