@@ -1792,6 +1792,58 @@ fn editor_find_in_diff_counts_highlights_and_cycles_columns() {
 }
 
 #[test]
+fn diff_find_keeps_active_match_and_bar_index_in_sync_across_whitespace_toggle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let f1 = tmp.path().join("a.txt");
+    let f2 = tmp.path().join("b.txt");
+    // Wrapping the body in an `if` shifts indentation so Ignore Whitespace
+    // realigns display rows and changes where occurrences land.
+    std::fs::write(&f1, "needle top\nwork()\nneedle bottom\n").unwrap();
+    std::fs::write(
+        &f2,
+        "needle top\nif ready {\n    work()\n    needle bottom\n}\n",
+    )
+    .unwrap();
+    app.editor.open_diff(&f1, &f2).unwrap();
+    app.focus = Pane::Editor;
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    app.open_editor_find();
+    app.editor_find_set_query(String::from("needle"));
+    // Advance to the last occurrence ("needle bottom" on the right side).
+    let total = app.editor_find.as_ref().unwrap().match_count;
+    assert!(total >= 4, "expected >=4 matches, got {total}");
+    for _ in 1..total {
+        app.editor_find_jump_next();
+    }
+    let before = app.editor.diff.as_ref().unwrap().find.active.unwrap();
+    assert_eq!(before.side, crate::widgets::diff::DiffSide::Right);
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(total));
+
+    // Toggle Ignore Whitespace (Off -> Leading): active highlight and find bar
+    // match_index must agree on the same realigned occurrence.
+    app.diff_cycle_whitespace_mode();
+    let diff = app.editor.diff.as_ref().unwrap();
+    let after = diff.find.active.expect("active match preserved");
+    let hits = diff.find_matches("needle", diff.find.opts);
+    let expected_pos = hits.iter().position(|&m| m == after).unwrap();
+    assert_eq!(after.side, before.side);
+    assert_eq!(
+        app.editor_find.as_ref().unwrap().match_index,
+        Some(expected_pos + 1),
+        "find bar match_index must agree with active highlight after realignment"
+    );
+    assert_eq!(app.diff_find_current_pos(), expected_pos);
+
+    // Find Next wraps cleanly from the synchronized position to match 1.
+    app.editor_find_jump_next();
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(1));
+}
+
+#[test]
 fn a_rebuild_recomputes_the_find_match_against_the_new_rows() {
     // The active find match names a row of the OLD rows. After a rebuild it
     // is dropped and, with the find bar open, recomputed: gone when the new
