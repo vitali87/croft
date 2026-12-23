@@ -737,10 +737,10 @@ pub struct Editor {
     /// `App` can map a click on a pinned header to a jump.
     sticky_click_rows: Vec<(u16, u32)>,
     /// Anchor of an in-progress column (box) selection (VS Code's Shift+Alt+drag),
-    /// as a `(row, visual_col)` display-column position (#1118). `Some` while the
-    /// box drag is live; each drag rebuilds `carets` from the rectangle between
-    /// it and the pointer.
-    box_anchor: Option<(usize, usize)>,
+    /// as `(row, visual_col, scroll_col)` (#1118). `Some` while the box drag is
+    /// live; storing the starting `scroll_col` keeps the anchor anchored to its
+    /// original column if horizontal scrolling changes mid-drag.
+    box_anchor: Option<(usize, usize, usize)>,
     /// The keyboard column selection (#1560) the carets were last built
     /// from: the box's anchor and head, and the primary caret and caret
     /// count it left. The next column-select key grows this box while the

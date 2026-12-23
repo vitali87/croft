@@ -1149,9 +1149,10 @@ impl Editor {
         let Some((r, vcol)) = self.box_pos_at(col, row) else {
             return false;
         };
-        self.box_anchor = Some((r, vcol));
+        let scroll = self.scroll_col;
+        self.box_anchor = Some((r, vcol, scroll));
         self.column_box = None;
-        self.box_select_to((r, vcol), (r, vcol));
+        self.box_select_to((r, vcol), (r, vcol), Some(scroll));
         true
     }
 
@@ -1163,39 +1164,65 @@ impl Editor {
     /// Extend the live column selection to the screen cell `(col, row)`,
     /// rebuilding one caret per spanned row. No-op if no box drag is active.
     pub fn box_drag_to_screen(&mut self, col: u16, row: u16) {
-        if let Some(anchor) = self.box_anchor
+        if let Some((ar, ac, anchor_scroll)) = self.box_anchor
             && let Some(head) = self.box_pos_at(col, row)
         {
-            self.box_select_to(anchor, head);
+            self.box_select_to((ar, ac), head, Some(anchor_scroll));
         }
     }
 
     /// Each line maps the same pair of cells to its own character range.
     /// A mouse rectangle starts at the viewport left edge, so account for
-    /// each row's hidden prefix and painted hints. Keyboard rectangles use
-    /// columns in the underlying text, independent of horizontal scrolling.
-    fn box_select_to(&mut self, (ar, ac): (usize, usize), (head_row, hc): (usize, usize)) {
+    /// each row's hidden prefix and painted hints (using the anchor's own
+    /// starting `scroll_col` if horizontal scrolling changed mid-drag).
+    /// Keyboard rectangles use columns in the underlying text, independent
+    /// of horizontal scrolling.
+    fn box_select_to(
+        &mut self,
+        (ar, ac): (usize, usize),
+        (head_row, hc): (usize, usize),
+        anchor_scroll: Option<usize>,
+    ) {
         self.multi_typing = None;
         self.sync_tab_cells();
         let (left, right) = (ac.min(hc), ac.max(hc));
         let mut map = RowCells::default();
-        let mouse = self.box_selecting() && !self.wrap_enabled();
+        let mut head_map = RowCells::default();
+        let mouse_scroll = anchor_scroll.filter(|_| !self.wrap_enabled());
         self.carets.clear();
         self.selection = None;
         for r in ar.min(head_row)..=ar.max(head_row) {
             let text = self.lines.get(r).map_or("", String::as_str);
             let len = self.line_char_len(r);
-            if mouse {
-                let start = floor_grapheme_col(text, self.scroll_col.min(len));
-                self.fill_mouse_row(&mut map, r, start);
+            let (s, e) = if let Some(anchor_scroll_col) = mouse_scroll {
+                if anchor_scroll_col == self.scroll_col {
+                    let start = floor_grapheme_col(text, self.scroll_col.min(len));
+                    self.fill_mouse_row(&mut map, r, start);
+                    let s = map.nearest_col(left, len);
+                    let e = if left == right {
+                        s
+                    } else {
+                        map.nearest_col(right, len)
+                    };
+                    (s, e)
+                } else {
+                    let anchor_start = floor_grapheme_col(text, anchor_scroll_col.min(len));
+                    self.fill_mouse_row(&mut map, r, anchor_start);
+                    let anchor_col = map.nearest_col(ac, len);
+                    let head_start = floor_grapheme_col(text, self.scroll_col.min(len));
+                    self.fill_mouse_row(&mut head_map, r, head_start);
+                    let head_col = head_map.nearest_col(hc, len);
+                    (anchor_col.min(head_col), anchor_col.max(head_col))
+                }
             } else {
                 map.fill(text, 0, 0, []);
-            }
-            let s = map.nearest_col(left, len);
-            let e = if left == right {
-                s
-            } else {
-                map.nearest_col(right, len)
+                let s = map.nearest_col(left, len);
+                let e = if left == right {
+                    s
+                } else {
+                    map.nearest_col(right, len)
+                };
+                (s, e)
             };
             let sel = EditorSelection {
                 anchor: (r, s),
@@ -1209,7 +1236,9 @@ impl Editor {
                 self.carets.push(sel);
             }
         }
-        self.ensure_cursor_col_visible();
+        if mouse_scroll.is_none() {
+            self.ensure_cursor_col_visible();
+        }
     }
 
     /// End the column-selection drag, keeping the carets it produced.
@@ -1260,7 +1289,7 @@ impl Editor {
         }
         let col = wanted.min(widest);
         self.box_anchor = None;
-        self.box_select_to(anchor, (row, col));
+        self.box_select_to(anchor, (row, col), None);
         self.column_box = Some(ColumnBox {
             anchor,
             head: (row, col),

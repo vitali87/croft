@@ -16739,6 +16739,43 @@ fn box_anchor_can_start_beyond_eol_and_on_a_wrapped_continuation() {
     assert_eq!(selection, ((0, segments[1].0 + 2), (0, segments[1].0 + 5)));
 }
 
+#[test]
+fn box_select_preserves_horizontal_origin_across_short_rows_and_scroll_changes() {
+    let mut e = editor_with("0123456789abcdefghij\nx\n0123456789ABCDEFGHIJ");
+    e.last_inner = Rect::new(0, 0, 80, 25);
+    e.last_gutter_width = 2;
+    e.scroll_col = 10;
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    // Start at visible cell 5 -> buffer col 15 on row 0.
+    assert!(e.begin_box_select(text_x + 5, 0));
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 15));
+    // Drag across a short middle line: horizontal scroll must not snap left.
+    e.box_drag_to_screen(text_x + 5, 1);
+    assert_eq!(e.scroll_col, 10);
+    // Continue onto another long line at visible cell 5 -> col 15 on both rows.
+    e.box_drag_to_screen(text_x + 5, 2);
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 15));
+    assert_eq!(
+        e.carets
+            .iter()
+            .map(EditorSelection::normalised)
+            .collect::<Vec<_>>(),
+        [((0, 15), (0, 15)), ((1, 1), (1, 1))]
+    );
+    // Even if horizontal scroll changes mid-drag, anchor stays pinned to col 15.
+    e.scroll_col = 2;
+    e.box_drag_to_screen(text_x + 5, 2);
+    assert_eq!(e.selection.unwrap().normalised(), ((2, 7), (2, 15)));
+    assert_eq!(
+        e.carets
+            .iter()
+            .map(EditorSelection::normalised)
+            .collect::<Vec<_>>(),
+        [((0, 7), (0, 15)), ((1, 1), (1, 1))]
+    );
+    e.end_box_select();
+}
+
 /// #1560: mouse box select and keyboard column select handle short lines,
 /// widest-line/last-row clamping, growing from a one-line selection, and
 /// resetting the box after cursor movement or typing over it.
