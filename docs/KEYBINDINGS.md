@@ -719,7 +719,8 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Cmd+K` `Cmd+Q` | Go to Last Edit Location: jump to the most recent edit across the open editors |
 | `Alt`+`F12` | Peek Definition: an excerpt popup at the caret; `Enter` jumps to the definition, `Esc` closes (palette: "Peek Definition") |
 | `Alt`+`Shift`+`F12` | Peek References: the same popup for each reference to the symbol at the caret; `Up` / `Down` step, `Enter` jumps, `Esc` closes |
-| `Ctrl`+`F10` | Debug: Run to Cursor. With the debugger paused, resume and stop once at the caret line, without leaving a breakpoint behind |
+| `Ctrl`+`F10` | Debug: Run to Cursor. With the debugger paused, resume and stop once at the caret line, without leaving a breakpoint behind (also on the editor right-click menu while paused) |
+| `Ctrl`+`Shift`+`F10` | Debug: Jump to Cursor. Move the paused execution point to the caret line without running the code in between (Set Next Statement), when the adapter supports `gotoTargets` (also on the editor right-click menu while paused) |
 | `Shift`+`F12` | Go to References (project-wide; one use jumps, several open a picker). Command id: `go_to_references` |
 | `Ctrl`+`Shift`+`F12` | Go to Declaration (where the server implements it; hidden for TypeScript). Command id: `go_to_declaration` |
 | `Ctrl`+`F12` | Go to Type Definition. Command id: `go_to_type_definition` |

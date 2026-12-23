@@ -67,8 +67,11 @@ pub enum ListPurpose {
     /// Second step: `id` is `launch` or `attach`.
     DebugConfigRequest,
     /// Debug: Step Into Target (#1543): the calls on the paused line, `id`
-    /// the adapter's `targetId`.
-    StepInTarget,
+    /// the adapter's `targetId`, bound to `inspection` so a stale picker
+    /// cannot step a newer stop.
+    StepInTarget {
+        inspection: u64,
+    },
     /// The searchable Settings hub (Preferences: Open Settings). Rows toggle a
     /// boolean setting (`id` = `toggle:<field>`), open a typed setting
     /// (`setting:<key>`), or run a follow-up command

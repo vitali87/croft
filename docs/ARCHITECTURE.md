@@ -371,7 +371,7 @@ src/
 │   │   ├── running_set.rs       the sessions in flight: their names, console streams and backlogs, and which one is focused
 │   │   ├── session_set_tests.rs the tests of the set of debug sessions in flight
 │   │   ├── start_requests.rs    `initialize`, each adapter family's `launch`, `configurationDone` and `disconnect`
-│   │   ├── stepping.rs          pause, continue, step over, into and out, and Step Into Target
+│   │   ├── stepping.rs          pause, continue, step over, into and out, Step Into Target, and Jump to Cursor
 │   │   ├── tests.rs             the debug session's own tests
 │   ├── configs.rs            launch.json, `.croft` over `.vscode`: its configurations and compounds, `inputs`, `presentation`, `${...}` variables and `envFile`, each entry resolved into its adapter's DAP request, and the entry Debug: Add Configuration… writes: what its parts share (`DebugConfig`, its `RequestKind` and its `preLaunchTask`); each part is in a file in `configs/` below
 │   ├── configs/         launch.json's feature files, beside configs.rs; each file's `//!` doc says what it holds
@@ -1190,6 +1190,8 @@ The panel group's PROBLEMS tab: aggregated workspace diagnostics projected from 
 **Workspace reports.** The empty state distinguishes an unanswered workspace request from an empty report. A successful workspace pull, including an empty one, reaches the UI separately from file updates. An explicit project check can also establish the result. In Whole Project scope the default for `ty.diagnosticMode` is `workspace`. The setting is applied when the server first requests configuration. Changing the effective mode restarts the server groups that run ty and sends open documents again. On retirement the worker also withdraws the old server’s findings for unopened files, even if it never supplied result ids.
 
 **Build problem matchers.** Every finished command's output — captured escape-free at the `133;D` mark into `FinishedCommand::output`, with a clock-rebased span from the C mark's row and a tail cap of 5000 lines. Once a wipe erases that row, the span starts at the top of the screen the wipe left; the reader stops the parser at each wipe, as at each mark, so the scroll clock still counts the rows that scroll after it — runs through `build_matchers::scan`. That covers rustc two-line pairs, tsc (both shapes), gcc/clang generic, python tracebacks (deepest frame), and eslint stylish. The hits land beside the LSP entries under their tool's source badge, with paths resolved lexically against the command's cwd.
+
+**Column units.** Each `BuildDiag` keeps its matcher's units across path resolution and project checks. Rust counts characters, TypeScript and ESLint use UTF-16, Go and Clang count UTF-8 bytes, and modern GCC uses display cells. For a generic compiler row we use `-fdiagnostics-column-unit` first, then `build_column_unit` or detection from the command. A hidden compiler defaults to display cells. A pattern in `matchers.json` can set `"columnUnit"` to `"char"` (default), `"utf16"`, `"byte"` or `"display"`. At installation we convert a file's rows together, grouped by line and unit, within the existing 8 MiB per file and 32 MiB per batch limits. Unresolved UTF-16 columns take the same path as LSP positions when opened.
 
 **Replacement, not accumulation.** A pane's next scanned command replaces its previous contribution, so a clean rebuild clears its errors. "Problems: Clear Build Diagnostics" wipes them all.
 

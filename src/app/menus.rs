@@ -70,6 +70,8 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::GoToTypeDefinitionAt { .. } => Some("⌃F12"),
         MenuAction::GoToImplementationAt { .. } => Some("⌘F12"),
         MenuAction::ToggleBreakpointAt { .. } => Some("F9"),
+        MenuAction::DebugCursorAt { jump: false, .. } => Some("⌃F10"),
+        MenuAction::DebugCursorAt { jump: true, .. } => Some("⌃⇧F10"),
         MenuAction::EditBreakpointConditionAt { .. } => Some("⇧F9"),
         MenuAction::EditLogpointAt { .. } => Some("⇧⌥F9"),
         MenuAction::ToggleBookmarkAt { .. } => Some("⌃⌥⇧K"),
@@ -1448,6 +1450,30 @@ impl App {
             MenuAction::ToggleBreakpointAt { line } => {
                 self.focus_pane(Pane::Editor);
                 self.debug_toggle_breakpoint_line(line);
+            }
+            MenuAction::DebugCursorAt {
+                path,
+                line,
+                inspection,
+                jump,
+            } => {
+                if self.editor.path.as_ref() != Some(&path)
+                    || self
+                        .debug
+                        .sessions
+                        .focused()
+                        .and_then(|s| s.paused_inspection())
+                        != Some(inspection)
+                {
+                    self.status = "The file or paused frame changed. Reopen the menu.".into();
+                    return;
+                }
+                self.focus_pane(Pane::Editor);
+                if jump {
+                    self.debug_jump_to_cursor_at(line as u32);
+                } else {
+                    self.debug_run_to_cursor_at(line as u32);
+                }
             }
             MenuAction::EditBreakpointConditionAt { line } => {
                 self.focus_pane(Pane::Editor);

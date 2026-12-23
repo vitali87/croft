@@ -376,6 +376,8 @@ struct Pane {
     /// Per-spawn OSC 133 authentication token armed on the hosted shell,
     /// returned to reattaching clients in [`Control::PaneInfo`].
     osc_token: Option<String>,
+    /// Signals host teardown to background watcher and kill-escalation threads.
+    shutdown: crate::session_host::ShutdownSignal,
 }
 
 impl Pane {
@@ -447,8 +449,11 @@ impl Pane {
         unsafe {
             libc::kill(pid, libc::SIGHUP);
         }
+        let shutdown = self.shutdown.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
+            if shutdown.wait_timeout(Duration::from_secs(2)) {
+                return;
+            }
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
@@ -505,7 +510,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
 
     let (model_tx, model_rx) = std::sync::mpsc::sync_channel::<ModelMsg>(MODEL_QUEUE_CAPACITY);
     let (init_cols, init_rows) = (spec.cols, spec.rows);
-    std::thread::spawn(move || {
+    let model_thread = std::thread::spawn(move || {
         let mut model = Model::new(init_cols, init_rows);
         while let Ok(msg) = model_rx.recv() {
             match msg {
@@ -534,6 +539,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         }
     });
 
+    let shutdown = crate::session_host::ShutdownSignal::new();
     let pane = Arc::new(Pane {
         model_tx: Mutex::new(Some(model_tx)),
         client: Mutex::new(None),
@@ -543,6 +549,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         input: Mutex::new(input),
         pid,
         osc_token,
+        shutdown: shutdown.clone(),
     });
 
     // Shell output: forward to the attached client's non-blocking outbox FIRST
@@ -572,15 +579,17 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         });
     }
 
-    {
+    let (accept_wake_r, accept_wake_w) =
+        std::io::pipe().context("creating pane-host accept wake pipe")?;
+    let accept_thread = {
         let pane = Arc::clone(&pane);
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            crate::session_host::accept_loop(listener, accept_wake_r, move |stream| {
                 let pane = Arc::clone(&pane);
                 std::thread::spawn(move || client_thread(&pane, stream));
-            }
-        });
-    }
+            });
+        })
+    };
 
     // Socket is bound, shell is running, and accept loop is spawned: wake the
     // parent's `spawn()` immediately.
@@ -588,47 +597,54 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         let _ = ready.write_all(b"R");
     }
 
-    {
+    let idle_thread = {
         let pane = Arc::clone(&pane);
+        let shutdown = shutdown.clone();
         std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_secs(60));
+            while !shutdown.wait_timeout(Duration::from_secs(60)) {
                 let alone = *pane.alone_since.lock().unwrap();
                 if alone.is_some_and(|t| t.elapsed() >= IDLE_LIMIT) {
                     pane.kill();
                     return;
                 }
             }
-        });
-    }
-
-    let status = child.wait().context("waiting on the pane's shell")?;
-    let code = status.exit_code() as i32;
-    // Let the last output reach the client before the exit notice. A job
-    // the shell left running can hold the terminal open, so the wait is
-    // bounded: the output thread ends when it drops its sender.
-    let _ = output_finished.recv_timeout(Duration::from_secs(1));
-    let exit_wait = {
-        let client = pane.client.lock().unwrap();
-        client.as_ref().and_then(|c| {
-            let seq = c
-                .outbox
-                .push_owned_seq(encode_control_frame(&Control::Exit { code }))?;
-            c.outbox.close_when_drained();
-            Some((Arc::clone(&c.outbox), seq))
         })
     };
-    if let Some((outbox, seq)) = exit_wait {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !outbox.delivered_through(seq) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+
+    let wait_result = child.wait().context("waiting on the pane's shell");
+    shutdown.trigger();
+    drop(accept_wake_w);
+    let code_result = wait_result.map(|status| status.exit_code() as i32);
+    if let Ok(code) = code_result {
+        // Let the last output reach the client before the exit notice. A job
+        // the shell left running can hold the terminal open, so the wait is
+        // bounded: the output thread ends when it drops its sender.
+        let _ = output_finished.recv_timeout(Duration::from_secs(1));
+        let exit_wait = {
+            let client = pane.client.lock().unwrap();
+            client.as_ref().and_then(|c| {
+                let seq = c
+                    .outbox
+                    .push_owned_seq(encode_control_frame(&Control::Exit { code }))?;
+                c.outbox.close_when_drained();
+                Some((Arc::clone(&c.outbox), seq))
+            })
+        };
+        if let Some((outbox, seq)) = exit_wait {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !outbox.delivered_through(seq) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            outbox.kill();
         }
-        outbox.kill();
     }
     // Release the model channel so the model-updater thread exits cleanly.
     pane.model_tx.lock().unwrap().take();
     let _ = std::fs::remove_file(&spec.socket);
-    Ok(code)
+    let _ = accept_thread.join();
+    let _ = idle_thread.join();
+    let _ = model_thread.join();
+    code_result
 }
 
 /// One client: its Hello attaches it (replacing any other), then its bytes

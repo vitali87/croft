@@ -3020,6 +3020,13 @@ commands! {
         title: "Notebook: Clear All Outputs",
         hint: "Shift+C in notebook",
     }
+    /// Move the paused debugger's execution point to the caret line without
+    /// running the code in between (Set Next Statement, #1403).
+    DebugJumpToCursor {
+        id: "debug_jump_to_cursor",
+        title: "Debug: Jump to Cursor",
+        hint: "Ctrl+Shift+F10",
+    }
     /// Restore the files rewritten by the most recent Search Replace All (#983).
     SearchUndoReplaceAll {
         id: "search_undo_replace_all",
@@ -3076,6 +3083,8 @@ impl Command {
             Command::GitOpenLineCommit | Command::GitCopyLineCommitHash
         ) {
             "blame"
+        } else if self == Command::DebugJumpToCursor {
+            "set next statement"
         } else {
             ""
         }

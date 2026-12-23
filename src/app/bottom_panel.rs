@@ -914,12 +914,13 @@ impl App {
         // model), and the whole-project checker owns its own synthetic pane;
         // both replace their pane's batch wholesale.
         if self.task_matcher_by_pane.contains_key(&pane) || pane == Self::PROJECT_CHECK_ID {
-            let batch = match self.task_matcher_by_pane.get(&pane) {
+            let mut batch = match self.task_matcher_by_pane.get(&pane) {
                 Some(m) => m.scan(output),
                 None => crate::problem_matchers::ScannedBatch::resolved(
                     self.matchers.scan_batch(output, cmd),
                 ),
             };
+            batch.identify_columns(cmd, self.build_column_unit);
             let tabstop = crate::build_matchers::tabstop_from_command(cmd);
             return self.install_scanned_diags(pane, cwd, batch, tabstop);
         }
@@ -929,7 +930,8 @@ impl App {
         // diagnostics for or actually claims (via `applies_to`, built-in tool
         // family, or rerunning the same producer command). Unrelated commands
         // (`ls`, `git status`, `cd`) leave existing PROBLEMS intact.
-        let diags = self.matchers.scan_batch(output, cmd);
+        let mut diags = self.matchers.scan_batch(output, cmd);
+        crate::build_matchers::identify_columns(diags.iter_mut(), cmd, self.build_column_unit);
         let tabstop = crate::build_matchers::tabstop_from_command(cmd);
         let cleared_sources = self.build_sources_cleared_by_command(pane, cmd, &diags);
         self.install_build_diags_scoped(pane, cwd, diags, tabstop, Some((cmd, &cleared_sources)))
@@ -1073,7 +1075,7 @@ impl App {
     }
 
     /// Install `diags` as pane `pane`'s PROBLEMS contribution (#119/#252).
-    /// The gcc/clang columns are converted here (`build_column_unit`, with
+    /// Per-tool columns are converted here (`build_column_unit` for compilers, with
     /// `tabstop` for a tab), so a watch task's batches get the same
     /// conversion as a finished command's scan, and each row gets it once.
     /// A batch for the pane still resolving its paths is stale from here on.
@@ -1105,7 +1107,7 @@ impl App {
         crate::build_matchers::convert_columns(
             &mut diags,
             cwd.unwrap_or(self.workspace_root()),
-            self.build_column_unit,
+            self.build_column_unit.unwrap_or_default(),
             tabstop,
         );
         let had_old = self
@@ -1215,9 +1217,9 @@ impl App {
                 crate::widgets::problems::ProblemItem {
                     line: d.line,
                     col: d.col,
-                    // Build tools report characters (rustc counts code
-                    // points), not the UTF-16 units an LSP position carries.
-                    col_utf16: false,
+                    // Skip a second conversion for rows already placed on disk.
+                    // For files past the read budget, translate at open time.
+                    col_utf16: d.column_unit == Some(crate::build_matchers::ColumnUnit::Utf16),
                     severity: d.severity,
                     message: d.message,
                     source: d.source.to_string(),

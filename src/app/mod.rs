@@ -903,6 +903,14 @@ enum MenuAction {
     ToggleBreakpointAt {
         line: usize,
     },
+    /// The clicked source line and the inspection that offered it. A jump
+    /// skips intervening statements while Run to Cursor executes them.
+    DebugCursorAt {
+        path: PathBuf,
+        line: usize,
+        inspection: u64,
+        jump: bool,
+    },
     /// Editor gutter: open the breakpoint-condition editor for 1-based `line`,
     /// creating the breakpoint if absent. VS Code's "Add Conditional
     /// Breakpoint" / "Edit Condition".
@@ -1945,9 +1953,9 @@ pub struct App {
     /// Whether the sweep may run unasked (#256): `auto`, `on` or `off`.
     /// Only an explicit user setting enables automatic execution.
     problems_project_scope: String,
-    /// What gcc/clang-shaped build messages count their column in
-    /// (`build_column_unit`), applied when a scan installs its rows.
-    build_column_unit: crate::build_matchers::ColumnUnit,
+    /// Optional compiler column override (`build_column_unit`).
+    /// Without it, infer the compiler from the finished command.
+    build_column_unit: Option<crate::build_matchers::ColumnUnit>,
     /// The PROBLEMS entry Go to Next/Previous Problem last opened, as (its
     /// file, line, column, place in the walked list) plus where that left
     /// the caret (row, column). Repeating the command from that caret steps
