@@ -206,8 +206,45 @@ pub fn fleet_ssh_args(host: &str, command: &str) -> Vec<String> {
         String::from("StrictHostKeyChecking=yes"),
         String::from(host),
         String::from("--"),
-        format!("exec </dev/null; {command}"),
+        format!(
+            "exec /bin/sh -c {} </dev/null",
+            quote_posix_and_fish(command)
+        ),
     ]
+}
+
+/// Quote `s` as one argument decoded identically by POSIX shells (`sh`,
+/// `bash`, `zsh`) and `fish` (where `\` escapes inside single quotes): keep
+/// runs without `'` or `\` single-quoted and emit `\'` / `\\` outside quotes.
+fn quote_posix_and_fish(s: &str) -> String {
+    if s.is_empty() {
+        return String::from("''");
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    let mut rest = s;
+    while !rest.is_empty() {
+        match rest.find(['\'', '\\']) {
+            Some(0) => {
+                let ch = rest.as_bytes()[0] as char;
+                out.push('\\');
+                out.push(ch);
+                rest = &rest[1..];
+            }
+            Some(idx) => {
+                out.push('\'');
+                out.push_str(&rest[..idx]);
+                out.push('\'');
+                rest = &rest[idx..];
+            }
+            None => {
+                out.push('\'');
+                out.push_str(rest);
+                out.push('\'');
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Split a fleet request into the hosts it names and the command to run.
@@ -934,9 +971,12 @@ mod tests {
         // spaces or a host-looking word cannot be read as another option.
         let tail: Vec<&String> = args.iter().skip_while(|a| *a != "--").collect();
         assert_eq!(tail.len(), 2, "exactly one command argument: {args:?}");
-        assert_eq!(tail[1], "exec </dev/null; uname -r");
+        assert_eq!(tail[1], "exec /bin/sh -c 'uname -r' </dev/null");
         assert!(args.iter().any(|a| a == "-tt"));
         assert!(args.iter().any(|a| a == "LogLevel=ERROR"));
+        assert_eq!(quote_posix_and_fish(""), "''");
+        assert_eq!(quote_posix_and_fish("echo '$HOME'"), r"'echo '\''$HOME'\'");
+        assert_eq!(quote_posix_and_fish(r"a\b\"), r"'a'\\'b'\\");
     }
 
     /// The fleet must be explicitly named, `*` targets only ssh hosts, duplicates collapse, and bad requests refuse (#363).
