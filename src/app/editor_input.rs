@@ -3305,6 +3305,9 @@ pub(super) fn read_system_clipboard() -> Option<String> {
 /// or the absolute `path` when it lives outside the root (never a `../` walk).
 /// Pure so the relativization is unit-tested without touching the clipboard.
 pub(super) fn relative_clipboard_text(path: &Path, root: &Path) -> String {
+    if path == root {
+        return ".".to_owned();
+    }
     path.strip_prefix(root)
         .unwrap_or(path)
         .display()

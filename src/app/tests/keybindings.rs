@@ -535,6 +535,8 @@ fn off_macos_menu_shortcuts_use_linux_chords_without_mac_glyphs() {
             MenuAction::CopyTabRelativePath(p.clone()),
             "Ctrl+Alt+Shift+C",
         ),
+        (MenuAction::OpenToSide(p.clone()), "Ctrl+Enter"),
+        (MenuAction::FindInFolder(p.clone()), "Alt+Shift+F"),
         (MenuAction::KeepTabOpen(0), "Ctrl+K Shift+P"),
         (MenuAction::Delete { paths: vec![p] }, "Delete"),
         (MenuAction::SplitEditor, "Super+\\"),
