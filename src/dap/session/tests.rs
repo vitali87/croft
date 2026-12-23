@@ -1472,6 +1472,32 @@ fn an_older_stops_exception_reply_does_not_overwrite_the_newer_ones() {
     assert_eq!(seen, ["ValueError: new"]);
 }
 
+/// Write a customized fake DAP script into `dir`, launch it, and poll until
+/// it pauses with at least one stack frame.
+fn launch_fake_dap_paused(dir: &std::path::Path, script: &str) -> (PathBuf, DapSession) {
+    let path = dir.join("fake_dap.py");
+    std::fs::write(&path, script).unwrap();
+    let log = dir.join("requests.jsonl");
+    let mut session = DapSession::launch_with(
+        "python3",
+        &[path.display().to_string(), log.display().to_string()],
+        dir,
+        json!({"type": "request", "command": "launch", "arguments": {}}),
+        BTreeMap::new(),
+    )
+    .expect("fake adapter spawns");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fake never paused"
+        );
+        session.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    (log, session)
+}
+
 /// A fake adapter paused at frame 7 of thread 1 on a line with three
 /// calls (#1543), advertising `supportsStepInTargetsRequest` or not.
 fn step_in_targets_session(supported: bool) -> (tempfile::TempDir, PathBuf, DapSession) {
@@ -1490,26 +1516,7 @@ fn step_in_targets_session(supported: bool) -> (tempfile::TempDir, PathBuf, DapS
         );
     }
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("fake_dap.py");
-    std::fs::write(&path, script).unwrap();
-    let log = tmp.path().join("requests.jsonl");
-    let mut session = DapSession::launch_with(
-        "python3",
-        &[path.display().to_string(), log.display().to_string()],
-        tmp.path(),
-        json!({"type": "request", "command": "launch", "arguments": {}}),
-        BTreeMap::new(),
-    )
-    .expect("fake adapter spawns");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the fake never paused"
-        );
-        session.poll();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let (log, session) = launch_fake_dap_paused(tmp.path(), &script);
     (tmp, log, session)
 }
 
@@ -2463,23 +2470,7 @@ pub(crate) fn goto_targets_session(
             r#""supportsHitConditionalBreakpoints": True, "supportsGotoTargetsRequest": True"#,
         );
     }
-    let path = tmp.path().join("fake_dap.py");
-    std::fs::write(&path, script).unwrap();
-    let log = tmp.path().join("requests.jsonl");
-    let mut session = DapSession::launch_with(
-        "python3",
-        &[path.display().to_string(), log.display().to_string()],
-        tmp.path(),
-        json!({"type": "request", "command": "launch", "arguments": {}}),
-        BTreeMap::new(),
-    )
-    .expect("fake adapter spawns");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
-        assert!(std::time::Instant::now() < deadline, "fake never paused");
-        session.poll();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let (log, session) = launch_fake_dap_paused(tmp.path(), &script);
     (tmp, src, log, session)
 }
 

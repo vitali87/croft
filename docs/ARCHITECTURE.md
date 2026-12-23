@@ -332,7 +332,7 @@ src/
 │   ├── mouse_input.rs   all mouse handling (`handle_mouse_inner`), Explorer click and double-click focus, hover popups and tooltips, and closing stale popups on a click
 │   ├── nav.rs           editor back / forward navigation history
 │   ├── overlay.rs       inline-image overlay state + clear-on-hide latches (iTerm2 cell eviction; the Kitty path adds a delete-all on the same clear frames)
-│   ├── perf_hud.rs      F8 performance HUD
+│   ├── perf_hud.rs      performance HUD (Developer: Toggle Performance HUD)
 │   ├── popups.rs        every pop-up drawn over the middle of the screen, in one list, and whether pictures are held back while one is open; and, from what each frame drew, which pictures any other pop-up landed on
 │   ├── project_check.rs decides which project tools to run, executes each checker, and combines diagnostics and per-tool outcomes
 │   ├── prompts.rs       the input popup and the list picker (opening, keys, clicks, drawing), `submit_input_prompt` and `confirm_list_picker`, and caret movement, selection and replacement in the small inline prompt
@@ -342,7 +342,7 @@ src/
 │   ├── runners.rs       the Testing view, Tasks (Run Task, the build task, task inputs, problem matchers), runnable Markdown blocks, notebooks and kernels, Fleet, Live Run and .http requests
 │   ├── save_restore.rs  saving (save all, auto save, format on save, sudo save, encoding loss, explicit confirmation for protected workbooks), unsaved prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the launch file
 │   ├── scm.rs           Source Control: the panel and its keys, background git and its log, commits, push, pull and sync, stash, branches and pickers, hunks, mapping selected diff lines to Git, permalinks, the commit graph, its dialogs, change gutters and inline blame
-│   ├── screencast.rs    Screencast Mode (Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
+│   ├── screencast.rs    Screencast Mode (Ctrl+Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
 │   ├── search.rs        the Search view and Replace All, Search Editor tabs, the find/replace bar (including patch gutters, diffs and logs), Quick Open, and Switch Header/Source
 │   ├── settings.rs      the Settings editor and hub, live and per-language settings, watching config files, snippets, file associations and encodings, the Keyboard Shortcuts editor and the F1 overlay, the theme picker and profiles
 │   ├── shortcut_capture.rs    Keyboard Shortcuts recording, conflict preview, confirmation and reset
@@ -1004,7 +1004,7 @@ On-screen keyboard for Termux, needed because mouse tracking blocks the native s
 
 ### app/screencast.rs
 
-Developer: Toggle Screencast Mode, VS Code's keystroke overlay, on `Shift+F8`. A terminal recording shows what happened but not what was pressed: the palette closes before anyone reads it, and there is no mouse pointer in it. While the mode is on, `handle_key` hands each press to `Screencast::press` before dispatching it, and the keys show as key caps in a box at the bottom of the workspace for `LINGER` after the last one.
+Developer: Toggle Screencast Mode, VS Code's keystroke overlay, on `Ctrl+Shift+F8`. A terminal recording shows what happened but not what was pressed: the palette closes before anyone reads it, and there is no mouse pointer in it. While the mode is on, `handle_key` hands each press to `Screencast::press` before dispatching it, and the keys show as key caps in a box at the bottom of the workspace for `LINGER` after the last one.
 
 **Chips.** A run of typed characters is one chip, a held key is one chip with a count (`↓ ×12`), and a `Cmd+K` chord's second key joins the leader's chip (`Ctrl+K Z`). A key that answers an armed `cmd_k_leader` is recorded after dispatch instead, as a chord step (`note_chord_step`), whether `handle_cmd_k_chord` ran a chord for it or it completed none, which, as in VS Code, only ends the wait. A character that completed none where typing is left out (a masked prompt, the shell) stays out all the same: it reached neither, but it may be the first character of a secret typed after a stray `Cmd+K`. `run_command` names its command on the chip of the key being dispatched, so a palette Enter or a `keybindings.json` chord reads `Enter  View: Toggle Zen Mode`. The hard-wired chords call their methods directly, and the overlay does not guess a title for them from the keybinding hints: `Ctrl+C` is Copy in the editor and SIGINT in the terminal, and a guessed name would be wrong there.
 
@@ -1180,6 +1180,8 @@ The pipe is non-blocking now and drained by the same loop that waits for the exi
 ### problems.rs
 
 The panel group's PROBLEMS tab: aggregated workspace diagnostics projected from the App's per-file store.
+
+**Keyboard navigation.** F8 and Shift+F8 walk matching diagnostics in panel order. Alt restricts the walk to the current file. The walk respects text and severity filters and expands a folded group when it reaches that file. The panel uses its live layout for selection, related locations and Enter. A refresh preserves the selected diagnostic by path and content. Mouse hits still use the frame the user saw.
 
 **Toolbar.** A severity filter cycling All / Errors / Errors & Warnings; a free-text filter typed while the tab is focused that substring-matches message or path and composes with the severity cycle; and a group-by-file toggle between collapsible per-file headers and a flat file-annotated list. Click a diagnostic to jump, a header to collapse. Under a diagnostic, each related location its server sent (`relatedInformation`: "immutable borrow occurs here") is an indented row of its own that jumps there. croft's `Diagnostic` stores no copy of them; `Diagnostic::related` builds them on demand from the server's own diagnostic, which it already keeps. The editor's hover lists them too. The filter drops files with no matching diagnostic, but the tab badge counts stay unfiltered.
 

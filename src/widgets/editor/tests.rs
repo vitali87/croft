@@ -21581,3 +21581,76 @@ fn wave2_inlay_range_merge_shared_ast_outline_and_theme_restyle() {
         "theme restyle must reuse cached AST without reparsing"
     );
 }
+
+#[test]
+fn editor_single_line_patch_tracks_same_row_edits_and_invalidates_on_structural_changes() {
+    let mut ed = Editor::new();
+    ed.lines = vec!["fn main() {".into(), "    let x = 1;".into(), "}".into()];
+    let seq0 = ed.edit_seq;
+    ed.cursor_row = 1;
+    ed.cursor_col = 13;
+
+    // Typing two characters on row 1 stays eligible from seq0.
+    ed.insert_char('2');
+    let seq1 = ed.edit_seq;
+    assert_eq!(
+        ed.lsp_single_line_patch(seq0),
+        Some((1, String::from("    let x = 12;")))
+    );
+    ed.insert_char('3');
+    assert_eq!(
+        ed.lsp_single_line_patch(seq0),
+        Some((1, String::from("    let x = 123;")))
+    );
+    assert_eq!(
+        ed.lsp_single_line_patch(seq1),
+        Some((1, String::from("    let x = 123;")))
+    );
+    // Unknown/stale baseline (e.g. u64::MAX after approval hold) forces full sync.
+    assert_eq!(ed.lsp_single_line_patch(u64::MAX), None);
+
+    // Moving to another row and typing invalidates seq0/seq1, only valid from seq_before_row0.
+    let seq_before_row0 = ed.edit_seq;
+    ed.cursor_row = 0;
+    ed.cursor_col = 0;
+    ed.insert_char(' ');
+    assert_eq!(ed.lsp_single_line_patch(seq0), None);
+    assert_eq!(
+        ed.lsp_single_line_patch(seq_before_row0),
+        Some((0, String::from(" fn main() {")))
+    );
+
+    // Structural edit (newline) invalidates single-line fast path.
+    let seq_before_nl = ed.edit_seq;
+    ed.multi_newline();
+    assert_eq!(ed.lsp_single_line_patch(seq_before_nl), None);
+
+    // Undo invalidates single-line fast path.
+    let seq_before_undo = ed.edit_seq;
+    assert!(ed.undo());
+    assert_eq!(ed.lsp_single_line_patch(seq_before_undo), None);
+
+    // Single-row selection replacement stays eligible for single-line patch.
+    ed.lines = vec!["alpha".into(), "bravo".into(), "charlie".into()];
+    let seq_single_sel = ed.edit_seq;
+    ed.selection = Some(EditorSelection {
+        anchor: (0, 1),
+        head: (0, 4),
+    });
+    ed.insert_char('X');
+    assert_eq!(
+        ed.lsp_single_line_patch(seq_single_sel),
+        Some((0, String::from("aXa")))
+    );
+
+    // Multiline selection replacement MUST invalidate single-line patch even
+    // when more than one line remains in the buffer.
+    let seq_multi_sel = ed.edit_seq;
+    ed.selection = Some(EditorSelection {
+        anchor: (0, 1),
+        head: (1, 2),
+    });
+    ed.insert_char('Y');
+    assert_eq!(ed.lines, vec!["aYavo", "charlie"]);
+    assert_eq!(ed.lsp_single_line_patch(seq_multi_sel), None);
+}

@@ -504,6 +504,7 @@ impl App {
                 // diagnostics are kept: they are still the best answer until
                 // the restarted servers publish fresh ones.
                 self.lsp.last_seen.clear();
+                self.lsp.last_seen_tab.clear();
                 self.lsp.progress.clear();
                 let msg = "Language servers stopped while croft builds its update on this host";
                 crate::output::push("Language Servers", crate::output::OutputLevel::Info, msg);
@@ -538,6 +539,7 @@ impl App {
                         }
                     };
                 self.lsp.last_seen.clear();
+                self.lsp.last_seen_tab.clear();
                 self.lsp.progress.clear();
                 // The new manager numbers semantic replies from 0 again; the
                 // old high-water marks would reject every reply for a file

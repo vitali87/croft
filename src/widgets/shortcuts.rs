@@ -362,7 +362,17 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "Shift+F8",
+                keys: "F8 / Shift+F8",
+                description: "Go to the next or previous problem across files",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Alt+F8 / Alt+Shift+F8",
+                description: "Go to the next or previous problem in the current file",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+Shift+F8",
                 description: "Screencast Mode: show the keys you press and what they ran, for a recording",
                 handler: "",
             },

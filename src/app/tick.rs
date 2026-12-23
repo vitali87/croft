@@ -462,7 +462,7 @@ impl App {
     /// - active terminal asciicast recordings (`M:SS` elapsed clock)
     /// - agent auto-approval countdowns (`M:SS` remaining)
     /// - elapsed time for an in-flight HTTP request (one second)
-    /// - visible F8 performance HUD 1-second samples
+    /// - visible performance HUD 1-second samples
     /// - unanswered manual approval checks crossing `CHECK_PATIENCE` (one-shot)
     /// - active SSH workspace offers crossing `SSH_OFFER_TTL` (one-shot)
     /// - collaborator caret name fadeouts (`CARET_LABEL_FADE`, one-shot)
