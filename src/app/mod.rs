@@ -3023,6 +3023,11 @@ pub struct App {
     /// sends the same control byte for both, never a `Shift`. False until
     /// `run` asks.
     kitty_keys: bool,
+    /// Whether the host terminal confirmed kitty keyboard protocol support in
+    /// the startup probe AND pushing enhancement flags succeeded. Unlike
+    /// `kitty_keys`, this stays false on legacy terminals that ignore
+    /// `PushKeyboardEnhancementFlags`.
+    kitty_keyboard_supported: bool,
     /// The terminal answered the startup probe but not its kitty keyboard
     /// query, so Ctrl+\, Ctrl+] and Ctrl+/ arrive as the bytes crossterm
     /// reads as Ctrl+4, Ctrl+5 and Ctrl+7 (#1007): see `legacy_ctrl_punct`.
@@ -4476,6 +4481,7 @@ impl App {
             cmd_k_leader: None,
             cmd_k_miss_note: None,
             kitty_keys: false,
+            kitty_keyboard_supported: false,
             legacy_ctrl_punct: false,
             vim: crate::vim::VimState::new(),
             vim_last_find: None,
@@ -5951,9 +5957,9 @@ pub fn run(
     // startup. Finish reading before showing the first interactive frame:
     // once the file is visible the next byte may be the user's first key.
     #[cfg(not(unix))]
-    let host_declrmm = false;
+    let (host_declrmm, host_kitty_keyboard) = (false, false);
     #[cfg(unix)]
-    let host_declrmm = {
+    let (host_declrmm, host_kitty_keyboard) = {
         let host = host_probe
             .try_answer_nonblocking()
             .unwrap_or_else(|| host_probe.answer());
@@ -5963,7 +5969,7 @@ pub fn run(
                 .store(app.sixel_supported, std::sync::atomic::Ordering::Relaxed);
         }
         app.legacy_ctrl_punct = host.answered && !host.kitty_keyboard;
-        host.declrmm
+        (host.declrmm, host.kitty_keyboard)
     };
     crate::startup_trace::mark("host terminal answered");
     let mut out = stdout();
@@ -5994,6 +6000,7 @@ pub fn run(
     )
     .is_ok();
     app.kitty_keys = kbd_enhanced;
+    app.kitty_keyboard_supported = kbd_enhanced && host_kitty_keyboard;
     {
         use std::io::Write;
         out.write_all(&set_title_seq(&title)).ok();

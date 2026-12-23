@@ -589,9 +589,30 @@ fn editor_platform_shortcuts_route_without_mutating_the_buffer() {
     assert!(app.file_finder.is_some());
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
-    app.kitty_keys = true;
+    app.kitty_keyboard_supported = true;
     app.handle_key(ctrl('h')).unwrap();
     assert!(app.editor_find.as_ref().unwrap().replace_visible);
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), false, Some(0x08)).code,
+        KeyCode::Backspace
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), true, Some(0x08)),
+        ctrl('h')
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), false, Some(0x7f)),
+        ctrl('h')
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(
+            key(KeyCode::Backspace, KeyModifiers::NONE),
+            false,
+            Some(0x08)
+        )
+        .code,
+        KeyCode::Backspace
+    );
     assert!(!is_editor_replace_key(key(
         KeyCode::Backspace,
         KeyModifiers::NONE

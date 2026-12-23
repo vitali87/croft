@@ -2,8 +2,8 @@
 # `context | chord | effects`. Rewrite with CROFT_BLESS=1 after a change meant to move one.
 # not pressed | F1 Editor: vim chords | Cmd+N Cmd+d d | N stands for a count
 # not pressed | F1 Editor: vim chords | Cmd+N Cmd+g g | N stands for a count
-# not pressed | F1 Editor: vim chords | Super+N Super+y y | N stands for a count
 # not pressed | F1 Editor: vim chords | Cmd+g N g | N stands for a count
+# not pressed | F1 Editor: vim chords | Super+N Super+y y | N stands for a count
 # not pressed | F1 Editor: vim mode (Cmd+E) | / or ? then Enter, n / N | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | 0 / ^ / $ | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | :w / :q / :wq / :x / :q! / :qa / :N | vim mode's keys (a capital means Shift there); the ledger has no vim context
@@ -868,7 +868,7 @@ explorer | ctrl+v | status="Explorer clipboard is empty"
 explorer | ctrl+w | -
 explorer | ctrl+x | status="Cut 1 item"
 explorer | ctrl+y | -
-explorer | d | -
+explorer | d | tree=./+,.vscode/,docs/,main.rs > docs
 explorer | delete | +input("Move 'main.rs' to Trash?" "" @0)
 explorer | down | -
 explorer | down enter | focus=editor status="Opened <root>/main.rs"
@@ -1803,7 +1803,7 @@ scm | u | scm="Ship itu"@8 +focus StagedModified:docs/notes.md Untracked:todo.tx
 scm | up | -
 palette | alt+a | ~palette("a" @1 > "Fold All")
 palette | alt+backspace | -
-palette | alt+c | ~palette("c" @1 > "Git: Commit")
+palette | alt+c | ~palette("c" @1 > "Cut")
 palette | alt+cmd+\ | -
 palette | alt+cmd+f | -
 palette | alt+cmd+left | -
@@ -1817,7 +1817,7 @@ palette | alt+f9 | -
 palette | alt+l | ~palette("l" @1 > "View: Toggle Primary Side Bar")
 palette | alt+left | -
 palette | alt+o | ~palette("o" @1 > "View: Keep Editor")
-palette | alt+p | ~palette("p" @1 > "Git: Push")
+palette | alt+p | ~palette("p" @1 > "Paste")
 palette | alt+r | ~palette("r" @1 > "Redo")
 palette | alt+right | -
 palette | alt+shift+a | ~palette("A" @1 > "Fold All")
@@ -1921,7 +1921,7 @@ palette | ctrl+k a | ~palette("a" @1 > "Fold All")
 palette | ctrl+k alt+down | ~palette("" @0 > "Move Line Down")
 palette | ctrl+k alt+left | -
 palette | ctrl+k b | ~palette("b" @1 > "Git: Open Commit for Line")
-palette | ctrl+k c | ~palette("c" @1 > "Git: Commit")
+palette | ctrl+k c | ~palette("c" @1 > "Cut")
 palette | ctrl+k ctrl+/ | -
 palette | ctrl+k ctrl+0 | -
 palette | ctrl+k ctrl+1 | -
@@ -1955,7 +1955,7 @@ palette | ctrl+k l | ~palette("l" @1 > "View: Toggle Primary Side Bar")
 palette | ctrl+k m | ~palette("m" @1 > "Move Line Up")
 palette | ctrl+k n | ~palette("n" @1 > "Go to Next Change")
 palette | ctrl+k o | ~palette("o" @1 > "View: Keep Editor")
-palette | ctrl+k p | ~palette("p" @1 > "Git: Push")
+palette | ctrl+k p | ~palette("p" @1 > "Paste")
 palette | ctrl+k q | ~palette("q" @1 > "Quick Fix")
 palette | ctrl+k r | ~palette("r" @1 > "Redo")
 palette | ctrl+k right | -
@@ -1963,7 +1963,7 @@ palette | ctrl+k s | ~palette("s" @1 > "File: Save")
 palette | ctrl+k shift+\ | ~palette("\\" @1 > "")
 palette | ctrl+k shift+a | ~palette("A" @1 > "Fold All")
 palette | ctrl+k shift+b | ~palette("B" @1 > "Git: Open Commit for Line")
-palette | ctrl+k shift+c | ~palette("C" @1 > "Git: Commit")
+palette | ctrl+k shift+c | ~palette("C" @1 > "Cut")
 palette | ctrl+k shift+d | ~palette("D" @1 > "Delete Line")
 palette | ctrl+k shift+down | ~palette("" @0 > "Move Line Down")
 palette | ctrl+k shift+e | ~palette("E" @1 > "Kill to End of Line")
@@ -1979,7 +1979,7 @@ palette | ctrl+k shift+left | -
 palette | ctrl+k shift+m | ~palette("M" @1 > "Move Line Up")
 palette | ctrl+k shift+n | ~palette("N" @1 > "Go to Next Change")
 palette | ctrl+k shift+o | ~palette("O" @1 > "View: Keep Editor")
-palette | ctrl+k shift+p | ~palette("P" @1 > "Git: Push")
+palette | ctrl+k shift+p | ~palette("P" @1 > "Paste")
 palette | ctrl+k shift+q | ~palette("Q" @1 > "Quick Fix")
 palette | ctrl+k shift+r | ~palette("R" @1 > "Redo")
 palette | ctrl+k shift+right | -

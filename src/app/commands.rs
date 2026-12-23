@@ -1520,11 +1520,13 @@ impl App {
             Cmd::EditorCopy => self.copy_editor_selection(),
             Cmd::EditorCut | Cmd::EditorPaste => {
                 if self.editor_is_text() {
-                    if cmd == Cmd::EditorCut {
-                        self.cut_editor_selection();
-                    } else {
-                        let text = self.clipboard_text();
-                        self.paste_clipboard_into_editor(text.as_deref());
+                    if !self.editor_blocked_by_collab() {
+                        if cmd == Cmd::EditorCut {
+                            self.cut_editor_selection();
+                        } else {
+                            let text = self.clipboard_text();
+                            self.paste_clipboard_into_editor(text.as_deref());
+                        }
                     }
                 } else {
                     self.status = String::from("Open a text editor to cut or paste");

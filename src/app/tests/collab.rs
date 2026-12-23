@@ -574,6 +574,43 @@ fn a_guest_without_an_owner_degrades_to_local_editing_and_saves() {
     );
 }
 
+#[test]
+fn palette_cut_and_paste_wait_for_collab_bootstrap_and_attachment() {
+    use crate::command_registry::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("f.txt");
+    std::fs::write(&file, "shared").unwrap();
+    let socket = spawn_relay(tmp.path());
+
+    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
+    guest.collab.config = Some((socket, crate::collab::CollabRole::Guest));
+    guest.open_file_at_launch(&file);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        guest.poll_collab();
+        if guest
+            .collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_bootstrapping("f.txt"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "guest never entered bootstrap");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    guest.run_command(Command::SelectAll);
+    guest.clipboard_reader = || Some(String::from("injected"));
+    guest.run_command(Command::EditorCut);
+    assert_eq!(guest.editor.lines, ["shared"]);
+    assert!(guest.status.contains("joining the shared session"));
+
+    guest.run_command(Command::EditorPaste);
+    assert_eq!(guest.editor.lines, ["shared"]);
+    assert!(guest.status.contains("joining the shared session"));
+}
+
 /// While the relay link is down, a disconnected guest can save its shared file
 /// to disk, and reconnecting replays its offline edits three-way against the
 /// last shared base so both guest and owner edits made during the outage

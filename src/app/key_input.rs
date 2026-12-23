@@ -1709,25 +1709,8 @@ impl App {
                 // lands (a keystroke now would race the owner's canonical
                 // text). One gate at the dispatch covers every editor edit
                 // path; the window is the bootstrap round-trip.
-                if let Some(session) = self.collab.session.as_ref()
-                    && let Some(file) = self
-                        .editor
-                        .path
-                        .as_ref()
-                        .and_then(|p| collab_file_key(&self.tree.root, p))
-                {
-                    if session.is_bootstrapping(&file) {
-                        self.status = format!("{file}: joining the shared session, one moment");
-                        return Ok(());
-                    }
-                    // Same gate for a not-yet-attached pane of a LIVE file
-                    // (a fresh split or reopen holding stale disk text): a
-                    // keystroke absorbed now would be silently wiped when
-                    // the attach pass seeds the pane one tick later.
-                    if session.is_live(&file) && self.editor.collab_doc_gen == 0 {
-                        self.status = format!("{file}: syncing this pane, one moment");
-                        return Ok(());
-                    }
+                if self.editor_blocked_by_collab() {
+                    return Ok(());
                 }
                 // Settle edits that landed since the last pass first (an
                 // LSP rename or quick fix applied to the file's tab): with
@@ -1755,6 +1738,33 @@ impl App {
             },
         }
         Ok(())
+    }
+
+    /// True while the active editor holds a shared file whose collaboration
+    /// bootstrap or pane attachment has not completed yet. Updates
+    /// `self.status` so keyboard, menu and palette edits refuse uniformly.
+    pub(super) fn editor_blocked_by_collab(&mut self) -> bool {
+        if let Some(session) = self.collab.session.as_ref()
+            && let Some(file) = self
+                .editor
+                .path
+                .as_ref()
+                .and_then(|p| collab_file_key(&self.tree.root, p))
+        {
+            if session.is_bootstrapping(&file) {
+                self.status = format!("{file}: joining the shared session, one moment");
+                return true;
+            }
+            // Same gate for a not-yet-attached pane of a LIVE file
+            // (a fresh split or reopen holding stale disk text): a
+            // keystroke absorbed now would be silently wiped when
+            // the attach pass seeds the pane one tick later.
+            if session.is_live(&file) && self.editor.collab_doc_gen == 0 {
+                self.status = format!("{file}: syncing this pane, one moment");
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2798,18 +2808,28 @@ pub(super) fn editor_erase_key(key: KeyEvent, enhanced: bool) -> KeyEvent {
         return key;
     }
     #[cfg(unix)]
-    {
+    let verase = {
         let mut tty = std::mem::MaybeUninit::<libc::termios>::uninit();
         // SAFETY: tcgetattr initializes tty on success. Only read it then.
-        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, tty.as_mut_ptr()) } == 0
-            && unsafe { tty.assume_init() }.c_cc[libc::VERASE] == 0x08
-        {
-            return KeyEvent {
-                code: KeyCode::Backspace,
-                modifiers: KeyModifiers::NONE,
-                ..key
-            };
-        }
+        (unsafe { libc::tcgetattr(libc::STDIN_FILENO, tty.as_mut_ptr()) } == 0)
+            .then(|| unsafe { tty.assume_init() }.c_cc[libc::VERASE])
+    };
+    #[cfg(not(unix))]
+    let verase = None;
+    editor_erase_key_for_verase(key, enhanced, verase)
+}
+
+pub(super) fn editor_erase_key_for_verase(
+    key: KeyEvent,
+    enhanced: bool,
+    verase: Option<u8>,
+) -> KeyEvent {
+    if !cfg!(target_os = "macos") && !enhanced && editor_ctrl(key, 'h') && verase == Some(0x08) {
+        return KeyEvent {
+            code: KeyCode::Backspace,
+            modifiers: KeyModifiers::NONE,
+            ..key
+        };
     }
     key
 }

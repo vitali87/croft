@@ -342,7 +342,7 @@ impl App {
     }
 
     pub(super) fn handle_editor_key(&mut self, key: KeyEvent) {
-        let key = editor_erase_key(key, self.kitty_keys);
+        let key = editor_erase_key(key, self.kitty_keyboard_supported);
         // Inline find bar (Cmd+F / Ctrl+F) eats every key while open.
         if self.editor_find.is_some() {
             self.handle_editor_find_key(key);
@@ -2575,6 +2575,9 @@ impl App {
     }
 
     pub(super) fn cut_editor_selection(&mut self) {
+        if self.editor_blocked_by_collab() {
+            return;
+        }
         let Some(sel) = self.editor.selection else {
             return;
         };
@@ -2623,6 +2626,9 @@ impl App {
     }
 
     pub(super) fn paste_clipboard_into_editor(&mut self, text: Option<&str>) {
+        if self.editor_blocked_by_collab() {
+            return;
+        }
         let Some(s) = text else {
             self.status = String::from("Cmd+V: clipboard read failed");
             return;
