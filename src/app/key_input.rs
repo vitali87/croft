@@ -1766,6 +1766,18 @@ impl App {
         }
         false
     }
+
+    /// True while a history scrubber view is on screen so palette, menu and
+    /// shortcut edits refuse to mutate the hidden live buffer.
+    pub(super) fn editor_blocked_by_history(&mut self) -> bool {
+        if self.scrub.view.is_some() {
+            self.status = String::from(
+                "Looking at history - Esc returns to your working tree before editing",
+            );
+            return true;
+        }
+        false
+    }
 }
 
 impl App {

@@ -1519,7 +1519,9 @@ impl App {
             }
             Cmd::EditorCopy => self.copy_editor_selection(),
             Cmd::EditorCut | Cmd::EditorPaste => {
-                if self.editor_is_text() {
+                if self.editor_blocked_by_history() {
+                    // Status already explains how to return to the working tree.
+                } else if self.editor_is_text() {
                     if !self.editor_blocked_by_collab() {
                         if cmd == Cmd::EditorCut {
                             self.cut_editor_selection();

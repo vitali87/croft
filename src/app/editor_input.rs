@@ -2575,7 +2575,7 @@ impl App {
     }
 
     pub(super) fn cut_editor_selection(&mut self) {
-        if self.editor_blocked_by_collab() {
+        if self.editor_blocked_by_history() || self.editor_blocked_by_collab() {
             return;
         }
         let Some(sel) = self.editor.selection else {
@@ -2626,7 +2626,7 @@ impl App {
     }
 
     pub(super) fn paste_clipboard_into_editor(&mut self, text: Option<&str>) {
-        if self.editor_blocked_by_collab() {
+        if self.editor_blocked_by_history() || self.editor_blocked_by_collab() {
             return;
         }
         let Some(s) = text else {

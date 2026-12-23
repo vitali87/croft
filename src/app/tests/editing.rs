@@ -639,6 +639,17 @@ fn editor_clipboard_palette_commands_act_on_the_current_selection() {
     app.clipboard_reader = || Some(String::from("final"));
     app.run_command(Command::EditorPaste);
     assert_eq!(app.editor.lines, ["final"]);
+
+    // Palette Cut and Paste must refuse edits while a history view is open.
+    app.scrub.view = Some(crate::widgets::editor::Editor::new());
+    app.editor.select_all();
+    app.run_command(Command::EditorCut);
+    assert_eq!(app.editor.lines, ["final"]);
+    assert!(app.status.contains("working tree"), "{}", app.status);
+    app.run_command(Command::EditorPaste);
+    assert_eq!(app.editor.lines, ["final"]);
+    assert!(app.status.contains("working tree"), "{}", app.status);
+    app.scrub.view = None;
 }
 
 /// #909: `Alt`/`Ctrl` arrows step and select by word, and `Ctrl`/`Alt`
