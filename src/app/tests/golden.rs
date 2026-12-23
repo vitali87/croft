@@ -1193,8 +1193,10 @@ fn quick_open_with_a_typed_query() {
     let (_fixture, mut app) = workbench(crate::theme::Theme::default());
     // The index is walked on a background thread; take it once it lands so
     // the finder never opens on the synchronous fallback walk instead.
+    // 1250 ms reproduces the 5 s index wait other app tests use at the floor
+    // (`BASE_CALIBRATION * MIN_SCALE = 4`) and scales up under load.
     crate::test_budget::await_spawned(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(1250),
         "the Go to File index to be built",
         || {
             app.poll_file_finder_index();
@@ -1244,11 +1246,24 @@ fn search_view_with_results() {
     let (_fixture, mut app) = workbench(crate::theme::Theme::default());
     app.run_command(crate::widgets::command_palette::Command::ShowSearch);
     type_text(&mut app, "greet");
+    // The worker debounces 200 ms before spawning a parallel walker, and
+    // `every_core_scene_matches_its_local_golden_in_remote_mode` runs beside
+    // other golden tests spawning dozens of `App` instances at once. 2500 ms
+    // reproduces the 10 s search wait other app tests use at the floor
+    // (`BASE_CALIBRATION * MIN_SCALE = 4`) and scales up under load.
     crate::test_budget::await_spawned(
-        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(2500),
         "the search to finish",
         || {
             app.drain_search_results();
+            assert!(
+                matches!(
+                    app.search.progress,
+                    SearchProgress::Running | SearchProgress::Finished
+                ),
+                "search ended unexpectedly while waiting for results: {:?}",
+                app.search.progress
+            );
             app.search.progress == SearchProgress::Finished
         },
     );
