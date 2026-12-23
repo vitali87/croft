@@ -116,6 +116,7 @@ pub use wrap::CommentBox;
 pub use wrap::CommentFocus;
 pub use wrap::CommentHit;
 pub(crate) use wrap::NAVIGATOR_ACCENT;
+pub(super) use wrap::wrap_segments;
 use wrap::*;
 
 /// An image drawn with half blocks (#1591): `rows` × `cols` cells, each a
@@ -1149,9 +1150,8 @@ pub struct Editor {
     /// The PDF preview's work running off the UI thread (#2824): a page
     /// being rendered, the page count, a page's links for a waiting click.
     pub pdf_jobs: PdfJobs,
-    /// Deferred media header probe spawned after the first frame when launch
-    /// opened a file whose audio metadata sits past the initial 512 KiB head
-    /// window (#1111).
+    /// Cancellable post-frame job for extra header reads, optional stream
+    /// metadata and the video poster (#1111, #1590).
     pub(super) media_probe: Option<crate::jobs::Job<(PathBuf, Option<crate::media::MediaInfo>)>>,
     /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
     /// Mutually exclusive with `image` and the text path; none of the

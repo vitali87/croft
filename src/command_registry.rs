@@ -2922,6 +2922,16 @@ commands! {
         title: "HTTP: Cancel Request",
         hint: "Esc",
     }
+    SourceAction {
+        id: "source_action",
+        title: "Source Action…",
+        hint: "Shift+Alt+S",
+    }
+    OrganizeImports {
+        id: "organize_imports",
+        title: "Organize Imports",
+        hint: "Shift+Alt+O",
+    }
     EditorCut {
         id: "cut",
         title: "Cut",

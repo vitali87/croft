@@ -152,7 +152,10 @@ impl App {
             return;
         }
         match self.debug.sessions.focused_mut() {
-            Some(session) => session.evaluate(&expr, "repl"),
+            Some(session) => {
+                self.run_debug.remember_repl(&self.tree.root, &expr);
+                session.evaluate(&expr, "repl");
+            }
             None => self.debug_console_push(String::from("(no debug session)")),
         }
     }

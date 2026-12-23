@@ -412,6 +412,26 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Ctrl+Enter",
+                description: "Open the selected file to the side",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Shift+Alt+F",
+                description: "Find in the selected folder",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Shift+Alt+C",
+                description: "Copy selected paths to the system clipboard",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K Cmd+Shift+C",
+                description: "Copy selected paths relative to their workspace roots",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+F",
                 description: "New file in selected folder",
                 handler: "is_tree_new_file_key",
@@ -453,7 +473,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             },
             ShortcutEntry {
                 keys: "Cmd/Ctrl+Opt+R",
-                description: "Reveal the selected entry or active file in Finder (macOS)",
+                description: "Reveal the selected entry in Finder (macOS) or Open Containing Folder (Linux)",
                 handler: "is_reveal_in_finder_key",
             },
             ShortcutEntry {
@@ -616,6 +636,16 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 keys: "Cmd/Ctrl+.",
                 description: "Quick Fix: code actions at the cursor (auto-import, fixes, refactors)",
                 handler: "is_quick_fix_key",
+            },
+            ShortcutEntry {
+                keys: "Shift+Alt+S",
+                description: "Source Action…: choose a file-wide language server action",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Shift+Alt+O",
+                description: "Organize Imports in the active file",
+                handler: "",
             },
             ShortcutEntry {
                 keys: "Cmd/Ctrl+C / Ctrl+Insert",

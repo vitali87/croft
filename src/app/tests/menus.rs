@@ -21,14 +21,13 @@ fn context_menu_clamps_to_frame_and_hit_tests_clipped_rows() {
         assert!(r.width <= w && r.height <= h, "{r:?} in {w}x{h}");
     }
 
-    // Frame is 60 wide, 12 tall. Menu has 7 items + 2 borders = 9 rows. Origin
-    // at y=6 would run off-screen (rows 6..14), so renderer and hit-test clamp
-    // y to 12 - 9 = 3.
+    // The 11 actions and two borders won't fit at y=6. Both drawing
+    // and hit-testing should shift the menu up to y=3.
     app.last_frame_area = Rect {
         x: 0,
         y: 0,
         width: 60,
-        height: 12,
+        height: 16,
     };
     let f = tmp.path().join("file.txt");
     std::fs::write(&f, "x").unwrap();
@@ -50,15 +49,15 @@ fn context_menu_clamps_to_frame_and_hit_tests_clipped_rows() {
         None,
         None,
     );
-    assert!(matches!(&items[5].1, MenuAction::SelectForCompare(_)));
+    assert!(matches!(&items[9].1, MenuAction::SelectForCompare(_)));
     app.context_menu = Some(ContextMenu::flat((10, 6), items, target));
-    // Visible "Select for Compare" row: clipped.y (3) + top border (1) + idx (5) = 9.
+    // Visible "Select for Compare" row: clipped.y (3) + top border (1) + idx (9) = 13.
     let idx = app
-        .menu_item_at(11, 9)
+        .menu_item_at(11, 13)
         .expect("hit must land inside the menu");
     assert_eq!(
-        idx, 5,
-        "click on visible row 9 must map to item 5 (Select for Compare)"
+        idx, 9,
+        "click on visible row 13 must map to item 9 (Select for Compare)"
     );
 }
 

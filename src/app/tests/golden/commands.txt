@@ -501,9 +501,11 @@
 498 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
 499 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
 500 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
-501 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
-502 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
-503 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
+501 | SourceAction | source_action | Source Action… |  | Shift+Alt+S | Shift+Alt+S |
+502 | OrganizeImports | organize_imports | Organize Imports |  | Shift+Alt+O | Shift+Alt+O |
+503 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
+504 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
+505 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

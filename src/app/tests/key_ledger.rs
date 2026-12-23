@@ -1346,6 +1346,11 @@ const MACHINE_BOUND: &[(&[&str], &str, &str)] = &[
         "ctrl+z",
         "jumps with zoxide, installed or not",
     ),
+    (
+        &["explorer"],
+        "ctrl+alt+r",
+        "opens the containing folder with xdg-open, installed or not",
+    ),
 ];
 
 /// Why `chord` is not pressed in `context`, when it is machine-bound there.

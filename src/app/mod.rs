@@ -727,6 +727,20 @@ enum MenuAction {
     /// (VS Code's "Copy Relative Path"). Falls back to the absolute path when
     /// the file lives outside the workspace root. Local or remote.
     CopyTabRelativePath(PathBuf),
+    /// Copy multiple Explorer-selected paths (newline-joined), absolute or
+    /// relative to their workspace root (#1028).
+    CopyExplorerPaths {
+        paths: Vec<PathBuf>,
+        relative: bool,
+    },
+    /// Open Search scoped to the clicked Explorer folder (#1028).
+    FindInFolder(PathBuf),
+    /// Open a new integrated terminal pane whose cwd is the clicked folder
+    /// (or the clicked file's parent folder, #1028).
+    OpenInTerminal(PathBuf),
+    /// Open the clicked Explorer file in an adjacent editor group, creating a
+    /// horizontal split if needed (#1028).
+    OpenToSide(PathBuf),
     /// Reveal the right-clicked editor tab's file in the Explorer tree:
     /// expand its parent folders, select its row, and focus the Explorer.
     /// Mirrors VS Code's "Reveal in Explorer View". Works local and remote.
@@ -1665,6 +1679,7 @@ pub struct App {
     /// server to format the buffer, then writes once the reply lands. Loaded
     /// from prefs at startup, toggled from the palette / `Cmd+K F`.
     format_on_save: bool,
+    code_actions_on_save: crate::prefs::CodeActionsOnSave,
     /// The formatter the settings name for every file and per language
     /// (VS Code's `editor.defaultFormatter`, #1499). Format on save skips a
     /// file whose named formatter croft does not run.
@@ -1730,10 +1745,9 @@ pub struct App {
     /// than an explicit Cmd+S, so completing it uses auto-save semantics
     /// (#1089, #1455).
     save_after_format_auto: bool,
-    /// Additional dirty tabs `(buffer_id, path)` queued for format-then-save
-    /// by focus-change auto-save when multiple eligible tabs lose focus
-    /// together (#1089).
-    auto_format_save_queue: std::collections::VecDeque<(u64, PathBuf)>,
+    /// Additional dirty tabs (buffer, path, automatic) waiting for source
+    /// actions and formatting before a focus save or Save All.
+    auto_format_save_queue: std::collections::VecDeque<(u64, PathBuf, bool)>,
     /// The project's Prettier formatting the target tab (#1255), whose
     /// reply completes a deferred save like an LSP format reply does.
     prettier_job: Option<crate::prettier::Job>,
@@ -2259,6 +2273,9 @@ pub struct App {
     /// `fleet_groups` from prefs (#363): named host sets a fleet run can
     /// expand, so a fleet is named once rather than retyped per run.
     fleet_groups: std::collections::BTreeMap<String, Vec<String>>,
+    /// `fleet_timeout_secs` from prefs (#1040): unset uses the 30 s default;
+    /// `Some(0)` disables the per-host timeout.
+    fleet_timeout_secs: Option<u64>,
     /// The `code_scanning` setting (#577).
     code_scanning: crate::sarif::github::CodeScanningMode,
     /// The branch (or detached HEAD) code scanning last looked at, so a
@@ -2591,7 +2608,7 @@ pub struct App {
     /// one whose thread crashed is no longer running (#2568).
     port_poll: Option<crate::jobs::Job<PortPoll>>,
     /// The fleet command in flight (#363), if one is, run off the event
-    /// loop. A fleet run waits on the network for up to `FLEET_TIMEOUT`, and
+    /// loop. A fleet run waits until its deadline or explicit cancellation, and
     /// blocking the loop for that would freeze the editor — the user could
     /// not scroll, type, or cancel while their fleet answered. While it
     /// runs, a second invocation says so rather than starting a competing
@@ -2600,6 +2617,11 @@ pub struct App {
     fleet_run: Option<crate::jobs::Job<Vec<crate::fleet::HostResult>>>,
     /// The command the fleet run in flight is running, for its tab (#363).
     fleet_command: String,
+    /// Hosts targeted by the fleet run in flight, so reopening a closed
+    /// running tab preserves its grid and cancellation path (#1040).
+    fleet_hosts: Vec<String>,
+    /// Per-host timeout of the fleet run in flight (`None` = no limit).
+    fleet_timeout: Option<std::time::Duration>,
     /// When the terminal panes' labels were last looked up.
     last_label_refresh: std::time::Instant,
     /// The pane-label lookup in flight, if one is: each pane's foreground
@@ -2905,6 +2927,8 @@ pub struct App {
     /// Resolve and execute on the document that offered the action, even
     /// if a tab switch happened while the server was working (#1001).
     code_action_path: Option<PathBuf>,
+    action_menu: ActionMenu,
+    source_save: Option<SourceSave>,
     /// True when the in-flight code-action request is a `codeAction/resolve`
     /// (the reply is one resolved action to apply directly) rather than the
     /// initial `textDocument/codeAction` (whose reply opens the picker).
@@ -4065,12 +4089,13 @@ impl App {
                 load_all_snippets([root.as_path()]),
             ),
             format_on_save: built.format_on_save,
+            code_actions_on_save: built.code_actions_on_save.clone(),
             default_formatter: built.default_formatter.clone(),
             language_formatters: built.language_formatters.clone(),
             foreign_formatters_noted: std::collections::BTreeSet::new(),
             language_prefs: built.languages.clone(),
             copy_on_select: built.copy_on_select,
-            multi_cursor_persist: built.multi_cursor_persist,
+            multi_cursor_persist: built.multi_cursor_persist.0,
             files_exclude: Vec::new(),
             files_associations: std::collections::BTreeMap::new(),
             files_associations_roots: Vec::new(),
@@ -4300,6 +4325,7 @@ impl App {
             remote_offer_disabled: built.disable_remote_offer,
             remote_offer_excluded: built.remote_offer_excluded_hosts.clone(),
             fleet_groups: built.fleet_groups.clone(),
+            fleet_timeout_secs: built.fleet_timeout_secs,
             code_scanning: built.code_scanning,
             code_scan_seen: None,
             code_scan_list: None,
@@ -4408,6 +4434,8 @@ impl App {
             port_poll: None,
             fleet_run: None,
             fleet_command: String::new(),
+            fleet_hosts: Vec::new(),
+            fleet_timeout: None,
             last_label_refresh: std::time::Instant::now(),
             label_pass: None,
             panel_hits: PanelHitAreas::default(),
@@ -4682,6 +4710,8 @@ impl App {
             on_type_request: None,
             code_action_request_id: None,
             code_action_path: None,
+            action_menu: ActionMenu::QuickFix,
+            source_save: None,
             code_action_pending_resolve: false,
             code_action_baseline: Vec::new(),
             pending_code_actions: Vec::new(),
@@ -5122,6 +5152,7 @@ impl App {
         // Moving focus to another pane dismisses any open context menu or
         // location list so it never keeps swallowing keys elsewhere (#1025).
         if p != self.focus {
+            self.run_debug.dismiss_repl_completions();
             self.dismiss_context_menu();
         }
         // Leaving the terminal closes its find bar so a stale match highlight

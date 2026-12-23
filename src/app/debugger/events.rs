@@ -180,7 +180,10 @@ impl App {
                     success,
                     variables_ref,
                 } if context == "repl" => {
-                    self.debug_console_push(format!("❯ {expression}"));
+                    for (i, line) in expression.lines().enumerate() {
+                        let prefix = if i == 0 { "❯ " } else { "  " };
+                        self.debug_console_push(format!("{prefix}{}", line.replace('\t', "    ")));
+                    }
                     // A console line each (#932): a traceback is many lines,
                     // and as one entry only its first was ever visible.
                     for line in result.lines() {
@@ -208,6 +211,12 @@ impl App {
                     // (`total = 100`, `items.append(x)`). Re-fetch paused
                     // variables, watches, and inline values so UI stays live.
                     self.refresh_paused_inspection();
+                }
+                DapEvent::Completions { request_seq, items } => {
+                    let empty = items.is_empty();
+                    if self.run_debug.receive_repl_completions(request_seq, items) && empty {
+                        self.status = "No Debug Console completions".into();
+                    }
                 }
                 DapEvent::VariableSet { name, value, error } => {
                     match error {
