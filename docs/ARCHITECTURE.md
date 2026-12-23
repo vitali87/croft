@@ -203,6 +203,8 @@ src/
 ├── settings_table.rs     one row per setting: who may set it (a workspace layer, or the user's alone), when a change applies (on save, in the next terminal pane, at the next start) and the values Settings (UI) offers; `Prefs` keeps the names, types and defaults, and a test fails when the two disagree
 ├── sheet.rs             CSV / TSV / XLSX / XLS / XLSB / ODS parsing via the csv and calamine crates, delimiter detection and preservation of CSV records, BOM and Excel separator headers
 ├── shell_integration.rs  OSC 133 / 7 / 9 shell integration: `OscSniffer` intercepts the marks alacritty drops (and OSC 7501 status reports), plus the per-shell rc shims that emit them
+├── sheet/
+│   └── history.rs       per-tab undo and redo for grid edits and sorting, with per-cell save tracking in xlsx
 ├── word_suggest.rs       word-based completion (#1566, VS Code's `editor.wordBasedSuggestions`): the words of the open documents, nearest the caret first, offered on Ctrl+Space when no language server reports on the file (at once) or a server answers with nothing; `word_based_suggestions` picks the documents (current, same language, all, or off), and a `.` typed never opens them
 ├── snippets.rs           user snippets from `~/.config/croft/snippets.json` (VS Code format); `parse_body` resolves variables and repeated placeholders into insert text and ordered stop groups, and matches are injected into the completion popup; reloads on save
 ├── sqlite_view.rs        read-only SQLite browser: each table and view becomes a worksheet in the existing sheet grid, rows capped at 500 with the true count in the name, opened `SQLITE_OPEN_READONLY` over bundled sqlite3 so a live database is never locked or mutated
@@ -341,7 +343,7 @@ src/
 │   ├── terminal_panes.rs terminal panes: split, layout, collapse, maximize and rail, reorder, profiles, rename, notes, close and undo, saving and restoring the panel, redraw tracking, recordings, bells and exits, labels and pane buttons
 │   ├── terminal_tools.rs typing into terminals (key encoding, broadcast, paste confirm, redaction, timestamps), find, quick select, copy mode, command history and decorations, CAPTURES, links and inline suggestions
 │   ├── tick.rs          the main loop's background pass: every poll and drain, in a fixed order of named steps, before anything is drawn, and whether the screen needs drawing; a test calls it to run one real pass
-│   ├── viewers.rs       viewer controls, including spreadsheet edits and consent resets, the CSV and SQLite grid, PDF, archives, hex, rendered logs, and the Markdown preview with its scroll sync
+│   ├── viewers.rs       viewer controls, including spreadsheet edits, undo and redo shortcuts and consent resets, the CSV and SQLite grid, PDF, archives, hex, rendered logs, and the Markdown preview with its scroll sync
 │   ├── welcome.rs       welcome-screen state: the "IN THIS RELEASE" highlights, read synchronously from `release_notes::release_notes()` (no thread, no network)
 │   ├── welcome_screen.rs the welcome page (logo picture and its bake, wordmark, Start list, release-note card, Loch layout) and the guided tour
 │   ├── workbench.rs     screen layout and Customize Layout, the activity bar and its badges, the Manage menu, side-bar auto-hide, splitter drags and screencast mode
@@ -487,8 +489,8 @@ src/
     │   ├── tests.rs         the editor's own tests
     │   ├── transforms.rs    text transforms: changing case, bumping the number at the caret, and transposing characters
     │   ├── typing.rs        typing and deleting: inserting and pasting text, overwrite mode, auto-closed pairs, quotes and tags, and what completion needs to know about the caret
-    │   ├── undo.rs          undo and redo: snapshots with shared text, undo groups and coalescing, the stack limits, and the history a closed tab keeps for when its file is opened again
-    │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet and SQLite grids (including edits, saves and the xlsx write-protection check), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
+    │   ├── undo.rs          undo and redo for text and spreadsheets: grid history, snapshots with shared text, undo groups and coalescing, the stack limits, and the history a closed tab keeps for when its file is opened again
+    │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet and SQLite grids (including edits, history across saves and the xlsx write-protection check), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
     │   ├── wrap.rs          soft wrap and comment boxes: global and per-language defaults, the Alt+Z tab override, the rows each line takes on screen, and drawing and clicking the comment boxes shown between lines
     ├── editor_find.rs        VS Code-style inline Find bar (`Cmd+F`) with match highlight, Enter/Shift+Enter walk, independent case/whole-word/regex controls, regex error messages and a Replace row (`Cmd+Opt+F`); Replace All runs through the same `split_for_highlight` as count and paint; the matching itself is `src/find.rs`
     ├── extensions.rs         Extensions sidebar widget: projects bundled and user manifests into a theme-aware list grouped under BUILT-IN/INSTALLED/AVAILABLE, with pill toggles, +Add, trash, a local filter box and clear/refresh; reports clicks back to App, which owns the state

@@ -2065,7 +2065,6 @@ impl Editor {
                 );
                 std::fs::write(&path, &bytes)
                     .map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
-                view.dirty = false;
                 view.cell_edits.clear();
                 self.status = format!("Saved {}", path.display());
             }
@@ -2141,7 +2140,6 @@ impl Editor {
                 view.warning_revision = view.confirm_formulas.then_some(report.revision);
                 if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
                     view.cell_edits.clear();
-                    view.dirty = false;
                     self.status = format!(
                         "Saved {} ({} cell{})",
                         path.display(),
@@ -2163,7 +2161,6 @@ impl Editor {
                                 || report.array_blocked.contains(&address)
                         })
                     });
-                    view.dirty = true;
                     self.status = format!(
                         "Saved {} cell{}; {} formula cell{} kept ({}) - Cmd+S again overwrites the formulas",
                         report.written,
@@ -2205,6 +2202,7 @@ impl Editor {
                     .map(|(si, s)| (s.name.as_str(), si))
                     .collect();
                 let mut shown: std::collections::BTreeMap<usize, Vec<_>> = Default::default();
+                let mut skipped = Vec::new();
                 for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
                     let Some(&si) = index.get(sheet_name.as_str()) else {
                         continue;
@@ -2218,17 +2216,41 @@ impl Editor {
                         continue;
                     };
                     let row = r.checked_sub(1);
-                    if row.is_some_and(|r| view.cell_edits.contains(&(si, r, c))) {
+                    if let Some(r) = row
+                        && view.cell_edits.contains(&(si, r, c))
+                    {
+                        skipped.push(((si, r, c), formula));
                         continue;
                     }
                     let display = crate::sheet::formula_display(formula);
                     shown.entry(si).or_default().push((row, c, display));
+                }
+                let mut overwritten = Vec::new();
+                for (sheet_name, row_1based, col_1based, formula) in report.overwritten_formulas {
+                    let Some(&si) = index.get(sheet_name.as_str()) else {
+                        continue;
+                    };
+                    let (top, left) = view.sheets[si].origin;
+                    let (Some(r), Some(c)) = (
+                        row_1based.checked_sub(top + 2).map(|v| v as usize),
+                        col_1based.checked_sub(left + 1).map(|v| v as usize),
+                    ) else {
+                        continue;
+                    };
+                    overwritten.push(((si, r, c), formula));
+                }
+                for (cell, formula) in skipped {
+                    view.refresh_undo_formula(cell, formula);
+                }
+                for (cell, formula) in overwritten {
+                    view.record_overwritten_formula(cell, formula);
                 }
                 for (si, cells) in shown {
                     view.sheets[si].set_cells(cells);
                 }
             }
         }
+        view.saved_grid();
         self.overwrite_protected_armed = false;
         let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);
         self.disk_stamp = Self::disk_stamp_of(&path);
@@ -2245,7 +2267,12 @@ impl Editor {
         let edit = view.editing.as_ref()?;
         let data = view.sheets.get(view.current_sheet)?;
         let (r, c) = (data.cur_row, data.cur_col);
-        (data.cell(r, c) != edit.value).then_some((view.current_sheet, r, c, edit.value.as_str()))
+        (data.cell_value(r, c) != edit.value).then_some((
+            view.current_sheet,
+            r,
+            c,
+            edit.value.as_str(),
+        ))
     }
 
     /// What hot exit and the update relaunch keep of a grid's unsaved
@@ -2317,6 +2344,33 @@ impl Editor {
         }
     }
 
+    /// Restored xlsx formulas queued for save alongside [`Self::sheet_backup`],
+    /// so hot exit and update relaunch keep formula definitions and attributes
+    /// instead of saving them back as literal strings.
+    pub fn sheet_formula_backup(&self) -> Vec<crate::sheet::SheetFormulaEdit> {
+        let Some(view) = self.sheet.as_ref() else {
+            return Vec::new();
+        };
+        if view.kind != crate::sheet::SheetKind::Xlsx {
+            return Vec::new();
+        }
+        let pending = self.sheet_pending_cell();
+        view.cell_edits
+            .iter()
+            .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
+            .filter_map(|&(s, r, c)| {
+                let data = view.sheets.get(s)?;
+                let formula = data.formulas.get(&(r, c))?;
+                Some((
+                    data.name.clone(),
+                    r + data.origin.0 as usize,
+                    c + data.origin.1 as usize,
+                    formula.clone(),
+                ))
+            })
+            .collect()
+    }
+
     /// Put a grid's backed-up edits (#1593) over the file just opened in
     /// it, as unsaved edits: a CSV/TSV's text re-read into the grid, an
     /// xlsx's cells set again and queued for its save. Returns the xlsx
@@ -2327,6 +2381,18 @@ impl Editor {
         &mut self,
         text: Option<&str>,
         cells: &[SheetCellEdit],
+        workbook_coordinates: bool,
+    ) -> Vec<SheetCellEdit> {
+        self.restore_sheet_edits_with_formulas(text, cells, &[], workbook_coordinates)
+    }
+
+    /// Like [`Self::restore_sheet_edits`], also restoring any queued xlsx
+    /// [`crate::sheet::SavedFormula`] metadata attached to recovered cells.
+    pub fn restore_sheet_edits_with_formulas(
+        &mut self,
+        text: Option<&str>,
+        cells: &[SheetCellEdit],
+        formulas: &[crate::sheet::SheetFormulaEdit],
         workbook_coordinates: bool,
     ) -> Vec<SheetCellEdit> {
         let Some(view) = self.sheet.as_mut() else {
@@ -2357,7 +2423,7 @@ impl Editor {
             }
             (crate::sheet::SheetKind::Xlsx, _) if !cells.is_empty() => {
                 for cell in cells {
-                    let (name, r, c, value) = cell;
+                    let (name, orig_r, orig_c, value) = cell;
                     let Some((s, r, c)) = view.sheets.iter().enumerate().find_map(|(s, data)| {
                         if data.name != *name {
                             return None;
@@ -2367,10 +2433,10 @@ impl Editor {
                         } else {
                             data.value_origin?
                         };
-                        let r = r
+                        let r = orig_r
                             .checked_add(old.0 as usize)?
                             .checked_sub(data.origin.0 as usize)?;
-                        let c = c
+                        let c = orig_c
                             .checked_add(old.1 as usize)?
                             .checked_sub(data.origin.1 as usize)?;
                         (r < data.rows.len() && c < data.col_widths.len()).then_some((s, r, c))
@@ -2379,6 +2445,12 @@ impl Editor {
                         continue;
                     };
                     view.sheets[s].set_cell(r, c, value.clone());
+                    if let Some((_, _, _, saved)) = formulas
+                        .iter()
+                        .find(|(fnm, fr, fc, _)| fnm == name && fr == orig_r && fc == orig_c)
+                    {
+                        view.sheets[s].formulas.insert((r, c), saved.clone());
+                    }
                     if !view.cell_edits.contains(&(s, r, c)) {
                         view.cell_edits.push((s, r, c));
                     }

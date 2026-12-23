@@ -370,6 +370,7 @@ impl App {
                 dirty,
                 unsaved_text,
                 sheet_cells: Vec::new(),
+                sheet_formulas: Vec::new(),
                 workbook_coordinates: false,
             });
         }
@@ -418,6 +419,7 @@ impl App {
                     dirty: true,
                     unsaved_text: unsaved,
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 });
             }
@@ -466,6 +468,11 @@ impl App {
             if has_cells && !unapplied.is_empty() {
                 let mut kept = tab.clone();
                 kept.sheet_cells = unapplied;
+                kept.sheet_formulas.retain(|(sheet, row, col, _)| {
+                    kept.sheet_cells
+                        .iter()
+                        .any(|(s, r, c, _)| s == sheet && r == row && c == col)
+                });
                 left.push(kept);
             }
         }
@@ -696,8 +703,12 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied =
-                ed.restore_sheet_edits(unsaved, &tab.sheet_cells, tab.workbook_coordinates);
+            let unapplied = ed.restore_sheet_edits_with_formulas(
+                unsaved,
+                &tab.sheet_cells,
+                &tab.sheet_formulas,
+                tab.workbook_coordinates,
+            );
             return Some((ed, unapplied));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
@@ -2619,6 +2630,12 @@ impl App {
                     let all = unapplied.len() == buffer.tab.sheet_cells.len();
                     let mut kept = buffer.clone();
                     kept.tab.sheet_cells = unapplied;
+                    kept.tab.sheet_formulas.retain(|(sheet, row, col, _)| {
+                        kept.tab
+                            .sheet_cells
+                            .iter()
+                            .any(|(s, r, c, _)| s == sheet && r == row && c == col)
+                    });
                     held.push(kept);
                     if all {
                         continue;
