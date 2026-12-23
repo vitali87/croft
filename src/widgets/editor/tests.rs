@@ -16599,6 +16599,183 @@ fn document_colors_splice_a_swatch_cell_and_answer_color_at() {
     assert!(e.row_inlay_spans(0).is_empty() && e.color_at(0, 0).is_none());
 }
 
+/// #1118: column (box) selection uses screen columns, not char indexes, so
+/// dragging down before `value` across ASCII, CJK, emoji, and tab-indented
+/// lines places every caret right before `v` and keeps typing aligned.
+#[test]
+fn box_select_aligns_by_screen_column_across_wide_chars_and_tabs() {
+    let mut e = editor_with("key1      value\n鍵3       value\nab🎉cd    value\nkey4      value");
+    e.last_inner = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 25,
+    };
+    e.last_gutter_width = 2; // text_x = 3
+    // `value` starts at display cell 10 on all four lines (screen col 13).
+    assert!(e.begin_box_select(13, 0));
+    e.box_drag_to_screen(13, 3);
+    e.end_box_select();
+    e.multi_insert_char('|');
+    assert_eq!(
+        e.lines,
+        vec![
+            "key1      |value",
+            "鍵3       |value",
+            "ab🎉cd    |value",
+            "key4      |value",
+        ]
+    );
+
+    // Tab-indented vs space-indented lines also line up on the same screen column.
+    let mut tab_ed = editor_with("    value\n\tvalue\n鍵  value");
+    tab_ed.set_indent_style(IndentStyle {
+        width: 4,
+        use_spaces: false,
+    });
+    tab_ed.last_inner = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 25,
+    };
+    tab_ed.last_gutter_width = 2; // text_x = 3; display col 4 is screen col 7
+    assert!(tab_ed.begin_box_select(7, 0));
+    tab_ed.box_drag_to_screen(7, 2);
+    tab_ed.end_box_select();
+    tab_ed.multi_insert_char('|');
+    assert_eq!(tab_ed.lines, vec!["    |value", "\t|value", "鍵  |value"]);
+
+    // Non-zero-width box selection over a 2-cell wide char includes it whole
+    // alongside two ASCII chars on the next row, and keyboard column_select
+    // stays aligned by screen column too.
+    let mut wide_box = editor_with("鍵abc\nxyabc");
+    wide_box.cursor_row = 0;
+    wide_box.cursor_col = 0;
+    wide_box.column_select(1, 2);
+    wide_box.multi_insert_char('Z');
+    assert_eq!(wide_box.lines, vec!["Zabc", "Zabc"]);
+
+    // Dragging vertically through a short middle line keeps the dragged screen
+    // column intact on the lines above and below.
+    let mut short_mid = editor_with("key1      value\n鍵3\nab🎉cd    value");
+    short_mid.last_inner = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 25,
+    };
+    short_mid.last_gutter_width = 2; // text_x = 3; cell 10 is screen col 13
+    assert!(short_mid.begin_box_select(13, 0));
+    short_mid.box_drag_to_screen(13, 1);
+    short_mid.box_drag_to_screen(13, 2);
+    short_mid.end_box_select();
+    short_mid.multi_insert_char('|');
+    assert_eq!(
+        short_mid.lines,
+        vec!["key1      |value", "鍵3|", "ab🎉cd    |value"]
+    );
+}
+
+#[test]
+fn column_selection_keeps_graphemes_whole_and_rounds_tabs_to_the_nearer_edge() {
+    let mut e = editor_with("👍🏽ok\ne\u{301} ok\nabok\n\tok");
+    e.set_indent_style(IndentStyle {
+        width: 4,
+        use_spaces: false,
+    });
+    e.column_select(3, 1);
+    // One cell crosses the midpoint of the emoji but not the tab.
+    assert_eq!(e.carets[0].head, (0, 2));
+    assert_eq!(e.carets[1].head, (1, 2));
+    assert_eq!(e.carets[2].head, (2, 1));
+    assert_eq!(e.cursor_col, 0);
+    e.column_select(0, 1);
+    assert_eq!(e.cursor_col, 1);
+    e.multi_insert_char('!');
+    assert_eq!(e.lines, ["!ok", "!ok", "!ok", "!ok"]);
+}
+
+#[test]
+fn box_edges_follow_visible_cells_after_horizontal_scroll_and_inlay_hints() {
+    let mut e = editor_with("鍵a=x\nba=x\nz=x");
+    e.last_inner = Rect::new(0, 0, 80, 25);
+    e.last_gutter_width = 2;
+    e.scroll_col = 1;
+    let path = std::path::PathBuf::from("/tmp/box.rs");
+    e.path = Some(path.clone());
+    e.apply_inlay_hints(path, vec![inlay(2, 1, "a")]);
+    // All three visible rows read a=x after their first character scrolls off.
+    assert!(e.begin_box_select(5, 2));
+    e.box_drag_to_screen(5, 0);
+    e.end_box_select();
+    e.multi_insert_char('|');
+    assert_eq!(e.lines, ["鍵a=|x", "ba=|x", "z=|x"]);
+}
+
+#[test]
+fn box_anchor_can_start_beyond_eol_and_on_a_wrapped_continuation() {
+    let mut e = editor_with("x\n鍵  value\n    value");
+    e.last_inner = Rect::new(0, 0, 80, 25);
+    e.last_gutter_width = 2;
+    assert!(e.begin_box_select(7, 0));
+    assert_eq!(e.cursor_col, 1);
+    e.box_drag_to_screen(7, 2);
+    e.end_box_select();
+    e.multi_insert_char('|');
+    assert_eq!(e.lines, ["x|", "鍵  |value", "    |value"]);
+
+    let (mut wrapped, segments) = wrapped_paragraph(true);
+    let x = wrapped.last_inner.x + wrapped.last_gutter_width + 1;
+    let y = wrapped.last_inner.y + 1;
+    assert!(wrapped.begin_box_select(x + 2, y));
+    assert_eq!(
+        (wrapped.cursor_row, wrapped.cursor_col),
+        (0, segments[1].0 + 2)
+    );
+    wrapped.box_drag_to_screen(x + 5, y);
+    wrapped.end_box_select();
+    let selection = wrapped.selection.unwrap().normalised();
+    assert_eq!(selection, ((0, segments[1].0 + 2), (0, segments[1].0 + 5)));
+}
+
+#[test]
+fn box_select_preserves_horizontal_origin_across_short_rows_and_scroll_changes() {
+    let mut e = editor_with("0123456789abcdefghij\nx\n0123456789ABCDEFGHIJ");
+    e.last_inner = Rect::new(0, 0, 80, 25);
+    e.last_gutter_width = 2;
+    e.scroll_col = 10;
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    // Start at visible cell 5 -> buffer col 15 on row 0.
+    assert!(e.begin_box_select(text_x + 5, 0));
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 15));
+    // Drag across a short middle line: horizontal scroll must not snap left.
+    e.box_drag_to_screen(text_x + 5, 1);
+    assert_eq!(e.scroll_col, 10);
+    // Continue onto another long line at visible cell 5 -> col 15 on both rows.
+    e.box_drag_to_screen(text_x + 5, 2);
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 15));
+    assert_eq!(
+        e.carets
+            .iter()
+            .map(EditorSelection::normalised)
+            .collect::<Vec<_>>(),
+        [((0, 15), (0, 15)), ((1, 1), (1, 1))]
+    );
+    // Even if horizontal scroll changes mid-drag, anchor stays pinned to col 15.
+    e.scroll_col = 2;
+    e.box_drag_to_screen(text_x + 5, 2);
+    assert_eq!(e.selection.unwrap().normalised(), ((2, 7), (2, 15)));
+    assert_eq!(
+        e.carets
+            .iter()
+            .map(EditorSelection::normalised)
+            .collect::<Vec<_>>(),
+        [((0, 7), (0, 15)), ((1, 1), (1, 1))]
+    );
+    e.end_box_select();
+}
+
 /// #1560: mouse box select and keyboard column select handle short lines,
 /// widest-line/last-row clamping, growing from a one-line selection, and
 /// resetting the box after cursor movement or typing over it.
