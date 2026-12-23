@@ -19,6 +19,12 @@ pub(super) fn registered_servers_of(
 }
 
 impl LspManager {
+    /// Send the merged preferences through the worker queue so a server
+    /// started after the reload receives the same snapshot as a live one.
+    pub fn configure(&self, settings: &crate::lsp::settings::Settings) {
+        let _ = self.cmd_tx.send(Cmd::Configure(settings.clone()));
+    }
+
     /// Pre-warm the workspace's evident language servers (VS Code's
     /// `workspaceContains` activation). Inert under test: the suite builds
     /// hundreds of Apps in marker-bearing tempdirs and must never spawn a
@@ -451,8 +457,10 @@ impl WorkerState {
     /// Shut the servers of `key` down and start them again, forgetting its
     /// documents, which the new servers never saw.
     pub(super) async fn restart_key(&mut self, key: ClientKey) {
+        self.reconcile_eslint().await;
         let names = self.retire_key(&key).await;
-        let expected = self.restarts.incomplete.remove(&key).unwrap_or(names);
+        let mut expected = self.restarts.incomplete.remove(&key).unwrap_or(names);
+        expected.retain(|name| self.eslint_allowed(name, &key.1));
         self.clients.insert(key.clone(), Vec::new());
         if !expected.is_empty() {
             self.restarts.respawn = Some(expected.clone());
@@ -599,6 +607,8 @@ impl WorkerState {
                         &config,
                         root,
                         caps,
+                        self.settings.get(config.name),
+                        self.eslint.defaults(config.name, root),
                         &extra_path,
                         refresh,
                         inlay_refresh,
@@ -662,7 +672,7 @@ impl WorkerState {
     /// Publish per-language and per-root capability flags from `self.clients`
     /// for `key`, so adding a sibling server merges its capabilities with
     /// already-running servers instead of overwriting them.
-    fn publish_capabilities_for_key(&self, key: &ClientKey) {
+    pub(super) fn publish_capabilities_for_key(&self, key: &ClientKey) {
         let lang = key.0;
         let key_clients: &[ManagedClient] = self.clients.get(key).map(Vec::as_slice).unwrap_or(&[]);
         let lang_clients: Vec<&ManagedClient> = self
@@ -775,6 +785,7 @@ impl WorkerState {
                 .for_language(key.0)
                 .iter()
                 .filter(|c| !running_names.contains(c.name))
+                .filter(|c| self.eslint_allowed(c.name, &key.1))
                 .cloned()
                 .map(ServerConfig::with_user_args)
                 .collect();
@@ -956,6 +967,7 @@ impl WorkerState {
                 .registry
                 .for_language(server_lang)
                 .iter()
+                .filter(|c| self.eslint_allowed(c.name, root))
                 .cloned()
                 .map(ServerConfig::with_user_args)
                 .collect();
@@ -1003,7 +1015,12 @@ impl WorkerState {
             }
             // A restart that lost a server which ran before it is retried as
             // a set by the next `restart_dead_servers` pass. One that never
-            // came up is not a reason to restart the others.
+            // came up, or was intentionally excluded by ESLint approval/config
+            // gating, is not a reason to restart the others.
+            let respawn = respawn.map(|mut expected| {
+                expected.retain(|name| self.eslint_allowed(name, root));
+                expected
+            });
             match respawn {
                 Some(expected)
                     if !spawned.is_empty()

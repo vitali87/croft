@@ -358,6 +358,72 @@ fn start_debugging_and_reverse_request_protocol() {
     assert!(ok["message"].is_null());
 }
 
+/// DAP counts columns and replacement spans in UTF-16 units. Adapters use
+/// either zero-based or one-based `start` independently of where the
+/// replacement range ends, and omitted `start` replaces `length` units before
+/// the caret.
+#[test]
+fn repl_completions_preserve_suffixes_utf16_and_adapter_insert_text() {
+    let req = completions_request("a\n🙂.it + 1", 6, 17);
+    assert_eq!(
+        req["arguments"],
+        json!({"frameId":17,"text":"a\n🙂.it + 1","line":2,"column":6})
+    );
+    for (zero_based, start) in [(true, 3), (false, 4)] {
+        let items = parse_completions(
+            &json!({"success":true,"body":{"targets":[
+                {"label":"items(…)","text":"items()","start":start,"length":2,"selectionStart":6},
+                {"label":""},{"type":"field"}
+            ]}}),
+            zero_based,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].apply("a\n🙂.it + 1", 6),
+            Some(("a\n🙂.items() + 1".into(), 10))
+        );
+    }
+    // Mid-identifier completion extending past the caret preserves surrounding text.
+    for (zero_based, start) in [(true, 4), (false, 5)] {
+        let items = parse_completions(
+            &json!({"success":true,"body":{"targets":[
+                {"label":"items","text":"items","start":start,"length":5}
+            ]}}),
+            zero_based,
+        );
+        assert_eq!(
+            items[0].apply("sum(items)", 6),
+            Some(("sum(items)".into(), 9))
+        );
+    }
+    // Omitted start with non-zero length (e.g. lldb-dap) replaces the prefix before the caret.
+    let prefix = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"items","length":2}]}}),
+        false,
+    );
+    assert_eq!(
+        prefix[0].apply("sum(it)", 6),
+        Some(("sum(items)".into(), 9))
+    );
+    let suffix = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"ems","text":""}]}}),
+        false,
+    );
+    assert_eq!(suffix[0].apply("it+1", 2), Some(("items+1".into(), 5)));
+    let bad = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"bad","start":2,"length":1}]}}),
+        false,
+    );
+    assert_eq!(bad[0].apply("🙂", 1), None);
+    assert!(
+        parse_completions(
+            &json!({"success":false,"body":{"targets":[{"label":"ignored"}]}}),
+            false,
+        )
+        .is_empty()
+    );
+}
+
 /// Builds control, exception-filter, stack-trace, evaluate, and step-in-target
 /// messages and parses evaluate and step-in-target responses (#1543).
 #[test]

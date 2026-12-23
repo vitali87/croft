@@ -405,7 +405,7 @@ fn scm_diff_hunk_stage_unstage_and_commit_staged_hunk() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::ALT);
     let staged = git_stdout_untrimmed(tmp.path(), &["diff", "--cached"]);
     assert!(
         staged.contains("+LINE2") && !staged.contains("LINE18"),
@@ -420,7 +420,7 @@ fn scm_diff_hunk_stage_unstage_and_commit_staged_hunk() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::ALT);
     let staged = git_stdout_untrimmed(tmp.path(), &["diff", "--cached"]);
     assert!(
         !staged.contains("LINE2") && staged.contains("+LINE18"),
@@ -443,7 +443,7 @@ fn scm_diff_hunk_revert_confirms_or_cancels_on_n() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
     assert!(
         std::fs::read_to_string(tmp.path().join("f.txt"))
             .unwrap()
@@ -8305,6 +8305,44 @@ fn initialize_repository_palette_guards_existing_nested_and_parent_repos() {
     app.run_command(Command::GitInitializeRepository);
     assert!(!tmp.path().join(".git").exists(), "status: {}", app.status);
     assert!(app.status.contains("subfolders"), "{}", app.status);
+}
+
+/// A normalized match with an insertion and a deletion can add a display
+/// row. A later selection must still stage only the file line shown (#1014).
+#[test]
+fn scm_diff_selection_after_whitespace_realignment_stages_the_shown_line() {
+    use crate::widgets::diff::{DiffSide, DiffWhitespace};
+    let (tmp, f) = repo_with_seed("a\nb\nc\nkeep\nlater\nlast\n");
+    let root = tmp.path();
+    std::fs::write(&f, "wrap\n  a\n  b\nkeep\nLATER\nLAST\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(|e| e.path == "seed.txt")));
+    let idx = app
+        .source_control
+        .entries
+        .iter()
+        .position(|e| e.path == "seed.txt")
+        .unwrap();
+    app.open_source_control_entry(idx);
+    let diff = app.editor.diff.as_mut().unwrap();
+    diff.set_whitespace_mode(DiffWhitespace::Leading);
+    assert_eq!(diff.total_rows(), 7);
+    assert!(
+        diff.raw_selection(0, 0).is_err(),
+        "a split raw replacement needs an explicit choice"
+    );
+    diff.start_selection(DiffSide::Right, 5, 0);
+    diff.extend_selection_to(5, 5);
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, "Staged selected lines in seed.txt");
+    assert_eq!(
+        git_stdout_untrimmed(root, &["show", ":0:seed.txt"]),
+        "a\nb\nc\nkeep\nLATER\nlast\n"
+    );
 }
 
 /// #1090: after staging part of a hunk via Stage Selected Ranges, both `U`

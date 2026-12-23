@@ -141,6 +141,18 @@ fn default_true() -> bool {
     true
 }
 
+/// A boolean that defaults to true both for `Prefs::default()` and for a
+/// missing key in a saved config. An explicit false survives a round trip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DefaultOn(pub bool);
+
+impl Default for DefaultOn {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 impl Default for ExplorerViewsPrefs {
     fn default() -> Self {
         Self {
@@ -208,6 +220,10 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
+/// LSP source action kinds and their VS Code save policies (#1396).
+/// Unknown kinds or policies are inert, so other extensions can coexist.
+pub type CodeActionsOnSave = BTreeMap<String, serde_json::Value>;
+
 /// Default for soft wrapping. Auto preserves the original Markdown-only
 /// behaviour for old configs and languages without a specific preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +272,8 @@ pub struct LanguagePrefs {
     pub trim_final_newlines: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_save: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub code_actions_on_save: CodeActionsOnSave,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_type: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +295,7 @@ pub const LANGUAGE_KEYS: &[&str] = &[
     "trim_trailing_whitespace",
     "trim_final_newlines",
     "format_on_save",
+    "code_actions_on_save",
     "format_on_type",
     "word_wrap",
     "render_whitespace",
@@ -291,6 +310,9 @@ pub struct LspServerPrefs {
     /// Extra command-line arguments, after croft's own.
     #[serde(default)]
     pub args: Vec<String>,
+    /// LSP configuration sections sent only to this server (#1026).
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Default indentation before language, detection and EditorConfig overrides.
@@ -406,6 +428,9 @@ pub struct Prefs {
     /// an older config parses straight to disabled.
     #[serde(default)]
     pub format_on_save: bool,
+    /// Source edits to request before formatting and writing a file.
+    #[serde(default)]
+    pub code_actions_on_save: CodeActionsOnSave,
     /// The formatter a project names for every file, VS Code's
     /// `editor.defaultFormatter` (#1499), as an extension id such as
     /// `biomejs.biome`. Format on save skips a file whose named formatter
@@ -491,13 +516,10 @@ pub struct Prefs {
     /// only while the `vim` extension is enabled.
     #[serde(default)]
     pub vim_mode: bool,
-    /// Keep every caret through ordinary movement (arrows, Home/End,
-    /// word-wise moves, Enter), as VS Code does, instead of collapsing to
-    /// one caret on the first move. Off by default, so croft's own
-    /// collapse-on-move behaviour is what people get unless they ask for
-    /// this; Esc and a mouse click still collapse either way.
+    /// Keep every caret through movement and Enter. Turn this off for
+    /// collapse-on-move. Esc and a plain click always collapse the carets.
     #[serde(default)]
-    pub multi_cursor_persist: bool,
+    pub multi_cursor_persist: DefaultOn,
     /// Default soft wrapping, overridden by languages and per-tab Alt+Z.
     #[serde(default)]
     pub word_wrap: WordWrap,
@@ -575,6 +597,12 @@ pub struct Prefs {
     /// server is run with.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub lsp: std::collections::BTreeMap<String, LspServerPrefs>,
+    /// JSON schema associations, including inline schemas (VS Code `json.schemas`).
+    #[serde(default)]
+    pub json_schemas: Vec<serde_json::Value>,
+    /// YAML schema URL to glob or list of globs (`yaml.schemas`).
+    #[serde(default)]
+    pub yaml_schemas: serde_json::Map<String, serde_json::Value>,
     /// Globs kept out of Search, Replace All and Go to File, on top of
     /// `files_exclude` (VS Code's `search.exclude`, #1345).
     #[serde(default)]
@@ -656,6 +684,11 @@ pub struct Prefs {
     /// read by scanning down the list.
     #[serde(default)]
     pub fleet_groups: std::collections::BTreeMap<String, Vec<String>>,
+    /// Per-host timeout in seconds for "Terminal: Fleet Run" (#1040).
+    /// Unset uses croft's default (30 s); `0` removes the deadline (cancel with
+    /// `c` in the Fleet tab). User layers only.
+    #[serde(default)]
+    pub fleet_timeout_secs: Option<u64>,
     /// Whether GitHub code scanning results load by themselves (#577):
     /// `"off"` (default), `"on"` for the current branch and again on every
     /// branch change, or `"prompt"` to say so and wait. User layers only:
@@ -1671,7 +1704,7 @@ pub fn save_vim_mode_in(config_dir: &Path, enabled: bool) -> Result<()> {
 pub fn save_multi_cursor_persist_in(config_dir: &Path, enabled: bool) -> Result<()> {
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
-    prefs.multi_cursor_persist = enabled;
+    prefs.multi_cursor_persist = DefaultOn(enabled);
     prefs.save(&path)
 }
 
@@ -2053,7 +2086,7 @@ mod tests {
             auto_save: true,
             copy_on_select: true,
             terminal_scrollback: 20_000,
-            multi_cursor_persist: true,
+            multi_cursor_persist: DefaultOn(false),
             column_select_mode: ColumnSelectMode::ShiftAlt,
             explorer_views: ExplorerViewsPrefs {
                 open_editors: true,
@@ -2092,7 +2125,8 @@ mod tests {
         assert!(!old.auto_save);
         assert!(!old.copy_on_select);
         assert_eq!(old.terminal_scrollback, 0);
-        assert!(!old.multi_cursor_persist);
+        assert!(old.multi_cursor_persist.0);
+        assert!(Prefs::default().multi_cursor_persist.0);
         assert_eq!(old.column_select_mode, ColumnSelectMode::VsCode);
 
         assert_eq!(old.explorer_views, ExplorerViewsPrefs::default());
