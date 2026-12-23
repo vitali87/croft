@@ -42,6 +42,143 @@ pub fn script_invokes_node_test(script: &str) -> bool {
     false
 }
 
+/// A resolved `package.json` `scripts.test` entry point after following any
+/// delegated `npm run <target>` chains, together with the `pre*` / `post*`
+/// lifecycle hook names along the chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPackageScript {
+    pub leaf_script: String,
+    pub pre_hooks: Vec<String>,
+    pub post_hooks: Vec<String>,
+}
+
+/// Whether `script` invokes Mocha (`mocha ...` or `npx mocha ...`).
+pub fn script_invokes_mocha(script: &str) -> bool {
+    for segment in script.split([';', '&', '|']) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let mut idx = match tokens
+            .iter()
+            .position(|t| !t.contains('=') || t.starts_with('-'))
+        {
+            Some(i) => i,
+            None => continue,
+        };
+        let bin = Path::new(tokens[idx])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(tokens[idx]);
+        if matches!(bin, "npx" | "pnpm" | "yarn") {
+            idx += 1;
+            while tokens.get(idx).is_some_and(|t| t.starts_with('-')) {
+                idx += 1;
+            }
+            if tokens.get(idx) == Some(&"exec") {
+                idx += 1;
+            }
+        }
+        if let Some(&tok) = tokens.get(idx) {
+            let tool = Path::new(tok)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(tok);
+            if tool == "mocha" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Follow a single-command `npm run <target>` / `npm run-script <target>`
+/// delegation and return the target script name.
+fn delegated_npm_script(script: &str) -> Option<&str> {
+    if script.contains([';', '&', '|', '>', '<']) {
+        return None;
+    }
+    let tokens: Vec<&str> = script.split_whitespace().collect();
+    let idx = tokens
+        .iter()
+        .position(|t| !t.contains('=') || t.starts_with('-'))?;
+    let bin = Path::new(tokens[idx])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(tokens[idx]);
+    if bin != "npm" {
+        return None;
+    }
+    let sub = *tokens.get(idx + 1)?;
+    if matches!(sub, "run" | "run-script") {
+        let mut i = idx + 2;
+        while tokens.get(i).is_some_and(|t| t.starts_with('-')) {
+            i += 1;
+        }
+        let target = *tokens.get(i)?;
+        if tokens.get(i + 1).is_none() {
+            return Some(target);
+        }
+    }
+    None
+}
+
+fn resolve_test_script_matching(
+    root: &Path,
+    predicate: fn(&str) -> bool,
+) -> Option<ResolvedPackageScript> {
+    let text = std::fs::read_to_string(root.join("package.json")).ok()?;
+    let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let scripts = pkg.get("scripts")?.as_object()?;
+    let mut current_name = "test";
+    let mut visited = std::collections::HashSet::new();
+    let mut pre_hooks = Vec::new();
+    let mut post_hooks = Vec::new();
+    loop {
+        if !visited.insert(current_name.to_owned()) {
+            return None;
+        }
+        let script = scripts.get(current_name)?.as_str()?.trim();
+        if script.is_empty() || script.contains("Error: no test specified") {
+            return None;
+        }
+        let pre = format!("pre{current_name}");
+        if scripts
+            .get(&pre)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            pre_hooks.push(pre);
+        }
+        let post = format!("post{current_name}");
+        if scripts
+            .get(&post)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            post_hooks.push(post);
+        }
+        if predicate(script) {
+            post_hooks.reverse();
+            return Some(ResolvedPackageScript {
+                leaf_script: script.to_owned(),
+                pre_hooks,
+                post_hooks,
+            });
+        }
+        current_name = delegated_npm_script(script)?;
+    }
+}
+
+/// Resolve `package.json`'s `scripts.test` (following delegated `npm run`
+/// targets) when it reaches `node --test`.
+pub fn resolve_node_test_script(root: &Path) -> Option<ResolvedPackageScript> {
+    resolve_test_script_matching(root, script_invokes_node_test)
+}
+
+/// Resolve `package.json`'s `scripts.test` (following delegated `npm run`
+/// targets) when it invokes `mocha`.
+pub fn resolve_mocha_script(root: &Path) -> Option<ResolvedPackageScript> {
+    resolve_test_script_matching(root, script_invokes_mocha)
+}
+
 /// Whether `root` uses Node's built-in `node --test` runner (#999):
 /// - `package.json` declares a script invoking `node --test`, OR
 /// - a workspace test file imports `node:test`.
@@ -59,9 +196,10 @@ pub fn is_node_test_project(root: &Path) -> bool {
     // Detection also runs when the focused workspace package changes.
     // Bound both directory enumeration and bytes read, including on a
     // project with no matching files. Never enter a nested package.
-    test_files(root, 512).into_iter().take(32).any(|p| {
-        source(&p, 8192).is_some_and(|s| s.contains("\"node:test\"") || s.contains("'node:test'"))
-    })
+    test_files(root, 512)
+        .into_iter()
+        .take(32)
+        .any(|p| source(&p, 8192).is_some_and(|s| imports_module(&s, "node:test")))
 }
 
 fn source(path: &Path, limit: u64) -> Option<String> {
@@ -72,6 +210,44 @@ fn source(path: &Path, limit: u64) -> Option<String> {
         .read_to_end(&mut bytes)
         .ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn imports_module(src: &str, module: &str) -> bool {
+    let double = format!("\"{module}\"");
+    let single = format!("'{module}'");
+    src.contains(&double) || src.contains(&single)
+}
+
+fn package_declares_dep(root: &Path, dep: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(root.join("package.json")) else {
+        return false;
+    };
+    let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ]
+    .into_iter()
+    .any(|section| pkg.get(section).and_then(|m| m.get(dep)).is_some())
+}
+
+fn has_mocha_project(root: &Path) -> bool {
+    package_declares_dep(root, "mocha")
+        || [
+            ".mocharc.json",
+            ".mocharc.jsonc",
+            ".mocharc.yml",
+            ".mocharc.yaml",
+            ".mocharc.js",
+            ".mocharc.cjs",
+            ".mocharc.mjs",
+        ]
+        .into_iter()
+        .any(|name| root.join(name).is_file())
 }
 
 /// Node's defaults include test/*.js, even without a .test suffix.
@@ -142,13 +318,43 @@ fn test_files(root: &Path, mut budget: usize) -> Vec<PathBuf> {
 
 /// Mocha gives a single space-separated parent title. Node reports each
 /// suite separately. Both IDs begin with the project-relative filename.
+#[cfg(test)]
 pub fn discover_js_tests(root: &Path, mocha: bool) -> Vec<String> {
+    discover_js_tests_excluding(root, mocha, &std::collections::HashSet::new())
+}
+
+/// Discover static JS tests, skipping files already claimed by another JS
+/// runner (such as Vitest or Jest) or importing another framework's test API.
+pub fn discover_js_tests_excluding(
+    root: &Path,
+    mocha: bool,
+    claimed_files: &std::collections::HashSet<String>,
+) -> Vec<String> {
     let mut cases = Vec::new();
     let mut parser = tree_sitter::Parser::new();
+    let shared_with_mocha = !mocha && has_mocha_project(root);
     for file in test_files(root, 16_384).into_iter().take(512) {
+        let Ok(relative) = file.strip_prefix(root) else {
+            continue;
+        };
+        let rel = relative.to_string_lossy().replace('\\', "/");
+        if claimed_files.contains(&rel) {
+            continue;
+        }
         let Some(src) = source(&file, 512 * 1024) else {
             continue;
         };
+        // Never steal files that explicitly import another JS test runner.
+        if imports_module(&src, "vitest") || imports_module(&src, "@jest/globals") {
+            continue;
+        }
+        let uses_node_test = imports_module(&src, "node:test");
+        if mocha && uses_node_test {
+            continue;
+        }
+        if shared_with_mocha && !uses_node_test {
+            continue;
+        }
         let lang = match file.extension().and_then(|s| s.to_str()) {
             Some("ts" | "mts" | "cts") => LangKind::TypeScript,
             Some("tsx") => LangKind::Tsx,
@@ -160,10 +366,6 @@ pub fn discover_js_tests(root: &Path, mocha: bool) -> Vec<String> {
         let Some(tree) = parser.parse(&src, None) else {
             continue;
         };
-        let Ok(relative) = file.strip_prefix(root) else {
-            continue;
-        };
-        let rel = relative.to_string_lossy().replace('\\', "/");
         let mut stack = vec![(tree.root_node(), Vec::<String>::new())];
         while let Some((node, mut parents)) = stack.pop() {
             if node.kind() == "call_expression"

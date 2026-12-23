@@ -2,9 +2,15 @@
 // test and reports a failing suite again after the failing leaf.
 export default async function* report(events) {
   const parents = [];
+  const prefix = process.env.CROFT_NODE_TEST_PREFIX || "croft:node ";
+  let atLineStart = true;
   for await (const { type, data } of events) {
     if (type === "test:stdout" || type === "test:stderr") {
-      yield data.message;
+      const msg = data.message;
+      if (msg && msg.length > 0) {
+        atLineStart = msg.endsWith("\n");
+        yield msg;
+      }
     } else if (type === "test:start") {
       parents[data.nesting] = data.name;
     } else if (type === "test:pass" || type === "test:fail") {
@@ -18,7 +24,8 @@ export default async function* report(events) {
         status: data.skip || data.todo ? "skip" : failed ? "fail" : "pass",
         message,
       };
-      yield "croft:node " + JSON.stringify(row) + "\n";
+      yield (atLineStart ? "" : "\n") + prefix + JSON.stringify(row) + "\n";
+      atLineStart = true;
     }
   }
 }

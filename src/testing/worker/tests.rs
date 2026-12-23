@@ -1733,6 +1733,141 @@ exit 1"#,
     );
 }
 
+/// Regression tests for review feedback on #3151:
+/// - stdout without a trailing newline does not eat the structured node:test record
+/// - NODE_ENV + pretest + delegated `npm run` scripts stay file-scoped on single reruns
+/// - Mocha discovery skips files importing Vitest/node:test
+/// - Mocha runs preserve `--require` / globs from `scripts.test` and strip `.mocharc` `spec` on file reruns
+#[cfg(unix)]
+#[test]
+fn node_and_mocha_scope_stdout_delegation_ownership_and_config_specs() {
+    // 1. Mocha static discovery skips files owned by Vitest or node:test.
+    let mixed = tempfile::tempdir().unwrap();
+    std::fs::create_dir(mixed.path().join("test")).unwrap();
+    std::fs::write(
+        mixed.path().join("test/vitest.test.js"),
+        "import { test } from 'vitest';\ntest('adds', () => {});\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mixed.path().join("test/node.test.js"),
+        "import { test } from 'node:test';\ntest('node adds', () => {});\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mixed.path().join("test/mocha.test.js"),
+        "it('mocha adds', () => {});\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::testing::nodetest::discover_js_tests(mixed.path(), true),
+        ["test/mocha.test.js::mocha adds"]
+    );
+
+    // 2. Mocha preserves scripts.test flags/globs on Run All and strips .mocharc spec on scoped reruns.
+    let mocha_dir = tempfile::tempdir().unwrap();
+    let mroot = mocha_dir.path().canonicalize().unwrap();
+    std::fs::create_dir(mroot.join("test")).unwrap();
+    std::fs::write(mroot.join("test/a.js"), "it('same', () => {});\n").unwrap();
+    std::fs::write(mroot.join("test/b.js"), "it('same', () => {});\n").unwrap();
+    let mocha_pkg = r#"{"devDependencies":{"mocha":"^11"},"scripts":{"test":"mocha --require ./setup.cjs test/**/*.js"}}"#;
+    let log_all = mroot.join("args-all.txt");
+    fake_js_runner(
+        &mroot,
+        "mocha",
+        &format!(
+            "printf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"passes\":[],\"failures\":[],\"pending\":[]}}'\n",
+            log_all.display()
+        ),
+    );
+    std::fs::write(mroot.join("package.json"), mocha_pkg).unwrap();
+    let _ = run_raw(&mroot, None, run_all);
+    let all_args = std::fs::read_to_string(&log_all).unwrap();
+    assert!(all_args.contains("--require\n./setup.cjs"), "{all_args}");
+    assert!(all_args.contains("test/**/*.js"), "{all_args}");
+
+    std::fs::write(
+        mroot.join(".mocharc.json"),
+        r#"{"require":"./rc-setup.cjs","spec":["test/**/*.js"]}"#,
+    )
+    .unwrap();
+    let cfg_dump = mroot.join("stripped-cfg.json");
+    let log_one = mroot.join("args-one.txt");
+    fake_js_runner(
+        &mroot,
+        "mocha",
+        &format!(
+            "printf '%s\\n' \"$@\" > \"{}\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--config\" ]; then cp \"$a\" \"{}\"; fi\n  prev=\"$a\"\ndone\nprintf '%s\\n' '{{\"passes\":[{{\"file\":\"test/a.js\",\"title\":\"same\",\"fullTitle\":\"same\"}}],\"failures\":[],\"pending\":[]}}'\n",
+            log_one.display(),
+            cfg_dump.display(),
+        ),
+    );
+    std::fs::write(mroot.join("package.json"), mocha_pkg).unwrap();
+    let _ = collect_responses(&mroot, None, |r, t| run_one(r, t, "test/a.js::same"));
+    let one_args = std::fs::read_to_string(&log_one).unwrap();
+    assert!(one_args.contains("--require\n./setup.cjs"), "{one_args}");
+    assert!(one_args.contains("./test/a.js"), "{one_args}");
+    assert!(!one_args.contains("test/**/*.js"), "{one_args}");
+    let stripped: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_dump).unwrap()).unwrap();
+    assert_eq!(stripped["require"], "./rc-setup.cjs");
+    assert!(stripped.get("spec").is_none(), "{stripped}");
+
+    // 3. Node reporter newline separation, delegated `npm run`, and file-scoped NODE_ENV + pretest.
+    if crate::proc::find::on_path("npm").is_none()
+        || Command::new("node")
+            .arg("-v")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|v| {
+                v.trim_start_matches('v')
+                    .split('.')
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .is_none_or(|major| major < 20)
+    {
+        return;
+    }
+    let node_dir = tempfile::tempdir().unwrap();
+    let nroot = node_dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(nroot.join("test")).unwrap();
+    std::fs::write(
+        nroot.join("package.json"),
+        r#"{"type":"module","scripts":{"pretest":"node -e \"require('fs').writeFileSync('pretest.ran','ok')\"","test":"npm run test:unit","test:unit":"NODE_ENV=custom_env node --test test/*.mjs"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nroot.join("test/a.mjs"),
+        r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+test('same title', () => {
+    process.stdout.write('progress without newline...');
+    assert.equal(process.env.NODE_ENV, 'custom_env');
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nroot.join("test/b.mjs"),
+        r#"import { test } from 'node:test';
+test('same title', () => {
+    throw new Error('must not run file b');
+});
+"#,
+    )
+    .unwrap();
+    let (one, ok) = collect_responses(&nroot, None, |r, t| run_one(r, t, "test/a.mjs::same title"));
+    assert_eq!(ok, Some(Some(true)), "{one:?}");
+    assert_eq!(
+        one,
+        [(String::from("test/a.mjs::same title"), TestStatus::Passed)]
+    );
+    assert!(nroot.join("pretest.ran").is_file(), "pretest hook must run");
+}
+
 /// Vitest and Jest arg builders (#1506): regex-escape titles, anchor exact
 /// single-test describe chains (including titles containing `::`), anchor
 /// describe-suite clicks, keep bare titles unanchored, and scope Jest files

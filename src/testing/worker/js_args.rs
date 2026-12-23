@@ -24,6 +24,24 @@ pub(super) fn js_cmd<S: AsRef<std::ffi::OsStr>>(root: &Path, runner: &str, args:
     js_cmd_for(root, runner, args, crate::node::dir().as_deref())
 }
 
+/// Build a piped Node/JS tool command rooted at `root`, placing `node` ahead
+/// of `PATH` and setting `NO_COLOR=1` and `CI=1`.
+pub(super) fn node_env_cmd<P: AsRef<std::ffi::OsStr>>(
+    root: &Path,
+    program: P,
+    node: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new(program);
+    crate::node::put(&mut cmd, node);
+    cmd.current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("CI", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 /// [`js_cmd`] under the node in `node`, the folder [`crate::node::dir`]
 /// found off croft's `PATH`: the runner's script starts with
 /// `#!/usr/bin/env node`, so that folder goes first on its `PATH` (#2809).
@@ -33,15 +51,8 @@ pub(super) fn js_cmd_for<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     node: Option<&Path>,
 ) -> Command {
-    let mut cmd = Command::new(js_binary(root, runner));
-    crate::node::put(&mut cmd, node);
-    cmd.args(args)
-        .current_dir(root)
-        .env("NO_COLOR", "1")
-        .env("CI", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = node_env_cmd(root, js_binary(root, runner), node);
+    cmd.args(args);
     cmd
 }
 
