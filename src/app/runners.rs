@@ -2573,6 +2573,13 @@ impl App {
             }
             if ed.lines != lines {
                 ed.seed_unsaved(lines.clone(), dirty);
+                if let Some(nb) = ed
+                    .markdown_preview
+                    .as_mut()
+                    .and_then(|m| m.notebook_editing.as_mut())
+                {
+                    nb.backing_dirty = dirty;
+                }
                 if ed.markdown_preview.as_ref().is_some_and(|m| m.notebook) {
                     ed.rebuild_notebook_preview();
                 }

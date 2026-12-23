@@ -1698,4 +1698,25 @@ fn notebook_split_committed_dirty_edit_is_preserved_and_retires_positional_targe
         split_a_doc["cells"][1]["outputs"][0]["data"]["text/plain"][0],
         "A1"
     );
+
+    // Clean inline editor in Split B synced from an unsaved structural edit in
+    // Split A must update `backing_dirty` so cursor movement never clears `dirty`.
+    app.save_all();
+    app.focus_editor_group(false);
+    app.editor.open(&path).unwrap();
+    draw(&mut app, 90, 24);
+    app.notebook_start_edit(Some(0));
+    assert!(!app.editor.dirty);
+
+    app.focus_editor_group(true);
+    app.notebook_insert_cell(false, crate::notebook_edit::CellKind::Code);
+    assert!(app.editor.dirty);
+
+    app.focus_editor_group(false);
+    assert!(app.editor.dirty);
+    app.editor.refresh_notebook_edit();
+    assert!(
+        app.editor.dirty,
+        "clean inline editor synced with an unsaved split edit must remain dirty"
+    );
 }
