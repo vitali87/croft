@@ -188,7 +188,7 @@ editor | ctrl+k ctrl+shift+c | focus=side side=SourceControl scm=""@0 +focus +me
 editor | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 editor | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log"
 editor | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
-editor | ctrl+k enter | status="No test runner detected in this workspace (is its extension enabled?)"
+editor | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 editor | ctrl+k f | status="Format on Save: on"
 editor | ctrl+k h | status="Call hierarchy: no language server for this file"
 editor | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
@@ -487,7 +487,7 @@ selection | ctrl+k ctrl+shift+c | focus=side side=SourceControl scm=""@0 +focus 
 selection | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 selection | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 sel=- status="Opened 1 scrollback lines as a rendered log"
 selection | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
-selection | ctrl+k enter | status="No test runner detected in this workspace (is its extension enabled?)"
+selection | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 selection | ctrl+k f | status="Format on Save: on"
 selection | ctrl+k h | status="Call hierarchy: no language server for this file"
 selection | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
@@ -785,7 +785,7 @@ explorer | ctrl+k ctrl+shift+c | status="Copied relative path: main.rs" clip="ma
 explorer | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 explorer | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log"
 explorer | ctrl+k e | status="Revealed main.rs in Explorer"
-explorer | ctrl+k enter | status="No test runner detected in this workspace (is its extension enabled?)"
+explorer | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 explorer | ctrl+k f | status="Format on Save: on"
 explorer | ctrl+k h | status="Call hierarchy: no language server for this file"
 explorer | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
@@ -1382,7 +1382,7 @@ search | ctrl+k ctrl+shift+c | side=SourceControl search="total" hits=4@0 scm=""
 search | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 search | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log" search="total" hits=4@0
 search | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs search="total" hits=4@0
-search | ctrl+k enter | status="No test runner detected in this workspace (is its extension enabled?)"
+search | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 search | ctrl+k f | status="Format on Save: on"
 search | ctrl+k h | status="Call hierarchy: no language server for this file"
 search | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
@@ -1681,7 +1681,7 @@ scm | ctrl+k ctrl+shift+c | +menu("Commit & Push" > "Commit & Push")
 scm | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 scm | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.git/,.vscode/,docs/,main.rs,todo.txt > main.rs scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
-scm | ctrl+k enter | status="No test runner detected in this workspace (is its extension enabled?)"
+scm | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 scm | ctrl+k f | status="Format on Save: on"
 scm | ctrl+k h | status="Call hierarchy: no language server for this file"
 scm | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
