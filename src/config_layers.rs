@@ -585,7 +585,7 @@ fn drop_negations(merged: &mut Map<String, Value>) {
 /// Deep-merge `over` into `base`: objects merge key-wise, everything else
 /// (arrays included) replaces. The documented rule — arrays replace so a
 /// workspace can *narrow* a list rather than only ever append.
-fn deep_merge(base: &mut Value, over: &Value) {
+pub(crate) fn deep_merge(base: &mut Value, over: &Value) {
     match (base, over) {
         (Value::Object(b), Value::Object(o)) => {
             for (k, v) in o {

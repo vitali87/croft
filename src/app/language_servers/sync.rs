@@ -466,6 +466,7 @@ impl App {
         }
         self.lsp.manager = match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
             Ok(m) => {
+                m.configure(&self.lsp.settings);
                 m.set_extra_roots(self.roots.iter().skip(1).map(Path::to_path_buf).collect());
                 Some(m)
             }
