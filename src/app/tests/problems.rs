@@ -1013,6 +1013,71 @@ fn build_scan_builtin_and_custom_matchers_per_pane_lifecycle() {
     assert_eq!(g.items[0].source, "go");
 }
 
+/// #1106: the same caret target for a task, a terminal command and an
+/// unopened TypeScript file. The row and F8 both use character offsets.
+#[test]
+fn build_rows_jump_to_the_token_after_multibyte_wide_and_astral_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let code = "int main(void) { const char *s = \"日本語\"; int x = \"a\"; return x; }\n";
+    let ts = "const s = \"🎉🎉\"; const k: number = \"x\";\n";
+    std::fs::write(root.join("m.c"), code).unwrap();
+    std::fs::write(root.join("e.ts"), ts).unwrap();
+
+    for (command, output, file, col, token) in [
+        (
+            "clang -fsyntax-only m.c",
+            "m.c:1:51: error: int conversion",
+            "m.c",
+            45,
+            'x',
+        ),
+        (
+            "gcc -fsyntax-only m.c",
+            "m.c:1:52: warning: int conversion",
+            "m.c",
+            49,
+            '"',
+        ),
+        ("tsc", "e.ts(1,25): error TS2322: mismatch", "e.ts", 23, 'k'),
+        (
+            "eslint",
+            "e.ts:1:25: bad variable [Error/test]",
+            "e.ts",
+            23,
+            'k',
+        ),
+    ] {
+        let mut app = App::new(root.to_path_buf()).unwrap();
+        if command.starts_with("clang") {
+            let matcher = crate::problem_matchers::well_known("$gcc").unwrap();
+            app.assign_task_matcher(1, Some(std::sync::Arc::new(matcher)));
+        }
+        assert!(app.apply_build_scan(1, Some(root), command, output));
+        let row = &app.problems.groups()[0].items[0];
+        assert_eq!(row.col + 1, col, "{command}");
+        assert!(!row.col_utf16);
+        app.handle_key(key(KeyCode::F(8), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.path.as_ref(), Some(&root.join(file)));
+        assert_eq!(app.editor.cursor_col + 1, col as usize, "{command}");
+        let source = if file == "m.c" { code } else { ts };
+        assert_eq!(source.chars().nth(app.editor.cursor_col), Some(token));
+    }
+}
+
+#[test]
+fn unresolved_typescript_offsets_are_converted_when_the_file_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.apply_build_scan(1, Some(root), "tsc", "late.ts(1,5): error TS2322: type");
+    assert!(app.problems.groups()[0].items[0].col_utf16);
+    std::fs::write(root.join("late.ts"), "🎉🎉x\n").unwrap();
+    app.go_to_problem(true, false);
+    assert_eq!(app.editor.cursor_col, 2);
+}
+
 /// #1488: watch-task batches convert display columns on tabbed lines, and a
 /// build run after a screen-clearing watcher exits still reaches PROBLEMS
 /// instead of being swallowed by a stale one-shot skip.
@@ -1028,6 +1093,7 @@ fn watch_build_diags_convert_columns_and_recover_after_watcher_exit() {
         col: 28,
         severity: crate::lsp::manager::DiagnosticSeverity::Warning,
         message: String::from("unused"),
+        column_unit: None,
         source: String::from("build"),
         needs_file: false,
     };
@@ -1907,6 +1973,7 @@ fn workspace_switch_clears_old_problems_badge_and_pending_check() {
         col: 5,
         severity: crate::lsp::manager::DiagnosticSeverity::Warning,
         message: String::from("unused"),
+        column_unit: None,
         source: String::from("build"),
         needs_file: false,
     };
