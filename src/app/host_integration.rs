@@ -568,7 +568,7 @@ impl App {
         }
         self.drift_probe = Some(crate::update_watch::DriftProbe::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
-            String::from(env!("CROFT_GIT_HASH_FULL")),
+            String::from(crate::cli::git_hash_full()),
         ));
     }
 
@@ -686,7 +686,7 @@ impl App {
         };
         self.status = format!(
             "This croft was built at {}, but its repo is now at {current} - press {UPDATE_CROFT_CHORD} to rebuild & reinstall in the background",
-            env!("CROFT_GIT_HASH"),
+            crate::cli::git_hash(),
         );
         self.local_drift = Some(current);
         true
@@ -1200,10 +1200,8 @@ impl App {
                 self.sync_open_file_poll_mtime();
                 self.status = if crate::rebase_todo::is_todo(path) {
                     String::from(crate::rebase_todo::HINT)
-                } else if let Some(why) = self.editor.hex_routed_because() {
-                    // Its own viewer declined the file: say why, as the
-                    // Explorer does (#2711).
-                    format!("Opened {} in the hex viewer: {why}", path.display())
+                } else if let Some(status) = self.editor.fallback_open_status(path.display()) {
+                    status
                 } else {
                     format!("Opened {}", path.display())
                 };

@@ -19,9 +19,27 @@ impl FileTree {
     /// the scrubbed commit), its git decoration's colour when it changed,
     /// the plain foreground otherwise.
     pub(super) fn name_fg(&self, cx: &ViewCx, path: &Path) -> Color {
-        if self.is_ignored(path) || self.is_absent_at_scrub(path) {
+        let ignored = self.is_ignored(path);
+        let git_dec = if ignored {
+            None
+        } else {
+            self.git_decoration(path)
+        };
+        self.name_fg_with(cx, path, ignored, git_dec)
+    }
+
+    /// [`Self::name_fg`] using already-resolved `ignored` and `git_dec` flags
+    /// so row rendering does not repeat ancestor-ignore and git-map lookups.
+    pub(super) fn name_fg_with(
+        &self,
+        cx: &ViewCx,
+        path: &Path,
+        ignored: bool,
+        git_dec: Option<crate::git::GitDecoration>,
+    ) -> Color {
+        if ignored || self.is_absent_at_scrub(path) {
             cx.theme.ignored_fg()
-        } else if let Some(dec) = self.git_decoration(path) {
+        } else if let Some(dec) = git_dec {
             cx.theme.git_decoration_fg(dec)
         } else if let Some(t) = crate::theme::tones(cx.theme) {
             // Croft Loch's body ink: the named White follows the host

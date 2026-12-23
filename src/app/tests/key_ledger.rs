@@ -2163,6 +2163,23 @@ const PROOF_PLACES: &[ProofPlace] = &[
         },
         commands: &[Command::GitInitializeRepository],
     },
+    ProofPlace {
+        context: Context {
+            name: "an HTTP request in flight",
+            repo: false,
+            setup: |app| {
+                open_new(app, "req.http", "GET https://example.com\n", (0, 0));
+                let (_tx, rx) = std::sync::mpsc::channel();
+                app.http_run = Some(HttpRun {
+                    rx,
+                    raw_line: String::from("GET https://example.com"),
+                    started: std::time::Instant::now(),
+                    cancel: crate::net::RequestCancel::default(),
+                });
+            },
+        },
+        commands: &[Command::CancelHttpRequest],
+    },
 ];
 
 /// What `run` did on an app freshly set up as `ctx`.

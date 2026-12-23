@@ -14,6 +14,12 @@ croft ~/proj --open-file a.rs        # opens a folder with a file already open
 croft ~/proj --open-file a.rs --zen  # ...focused on just the file (no sidebar/terminal)
 ```
 
+A relative `--open-file` path starts in the workspace folder, or the first
+folder in a `.code-workspace` file. For example, `croft ~/proj --open-file
+src/main.rs:12:3` opens line 12, column 3 in `~/proj/src/main.rs`. Use an
+absolute path for a file elsewhere. A new file in an existing folder stays
+in memory until you save it.
+
 ## Remote hosts and dev containers
 
 ```bash

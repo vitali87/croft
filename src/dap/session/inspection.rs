@@ -60,6 +60,16 @@ pub fn parse_evaluate_result(response: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Extract an `evaluate` response's `variablesReference` (0 for leaf values or
+/// when omitted, #1405). Pure.
+pub fn parse_evaluate_variables_ref(response: &Value) -> i64 {
+    response
+        .get("body")
+        .and_then(|b| b.get("variablesReference"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+}
+
 /// Build a `scopes` request for one stack frame (locals / globals containers).
 pub fn scopes_request(frame_id: i64) -> Value {
     json!({
@@ -76,6 +86,34 @@ pub fn variables_request(variables_reference: i64) -> Value {
         "type": "request",
         "command": "variables",
         "arguments": { "variablesReference": variables_reference }
+    })
+}
+
+/// Build a `setVariable` request to change `name` inside `variables_reference`
+/// to `value` (#976).
+pub fn set_variable_request(variables_reference: i64, name: &str, value: &str) -> Value {
+    json!({
+        "type": "request",
+        "command": "setVariable",
+        "arguments": {
+            "variablesReference": variables_reference,
+            "name": name,
+            "value": value
+        }
+    })
+}
+
+/// Build a `setExpression` request to assign `value` to `expression` in
+/// `frame_id` (#976).
+pub fn set_expression_request(expression: &str, value: &str, frame_id: Option<i64>) -> Value {
+    let mut args = json!({ "expression": expression, "value": value });
+    if let Some(fid) = frame_id {
+        args["frameId"] = Value::from(fid);
+    }
+    json!({
+        "type": "request",
+        "command": "setExpression",
+        "arguments": args
     })
 }
 
@@ -173,8 +211,10 @@ impl DapSession {
     pub fn evaluate(&mut self, expression: &str, context: &str) {
         let req = evaluate_request(expression, self.selected_frame, context);
         if let Ok(seq) = self.active().send(req) {
-            self.pending_evals
-                .insert(seq, (context.to_string(), expression.to_string()));
+            self.pending_evals.insert(
+                seq,
+                (context.to_string(), expression.to_string(), self.inspection),
+            );
         }
     }
 
@@ -187,29 +227,134 @@ impl DapSession {
         self.variables.clear();
         self.selected_frame = None;
         self.pending_var_refs.clear();
+        self.pending_sets.clear();
+        self.pending_scopes = None;
+        self.watches_dirty = false;
+        self.pending_evals
+            .retain(|_, (context, _, _)| context != "watch");
+    }
+
+    /// Re-fetch scopes and any expanded children after a possible mutation.
+    /// Drop outstanding reads so a slow pre-edit reply cannot overwrite the
+    /// new value. Closed children will load afresh when they next open.
+    pub fn refresh_variables(&mut self, expanded: &std::collections::HashSet<i64>) {
+        let Some(id) = self
+            .selected_frame
+            .filter(|_| self.phase == SessionPhase::Stopped)
+        else {
+            return;
+        };
+        self.pending_var_refs.clear();
+        self.pending_evals
+            .retain(|_, (context, _, _)| context != "watch");
+        self.pending_scopes = self.active().send(scopes_request(id)).ok();
+        let open: Vec<_> = (0..self.scopes.len())
+            .filter(|&i| self.scope_open(i))
+            .map(|i| self.scopes[i].variables_ref)
+            .collect();
+        self.variables
+            .retain(|r, _| open.contains(r) || expanded.contains(r));
+        for &r in expanded {
+            if r > 0 && !open.contains(&r) {
+                self.request_variables(r);
+            }
+        }
+    }
+
+    /// Whether this selected frame still needs a first watch evaluation.
+    pub fn take_watch_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.watches_dirty)
+    }
+
+    /// Only offer Set Value for an actual variable the adapter can assign.
+    pub fn variable_target(
+        &self,
+        parent_ref: i64,
+        name: &str,
+        expression: Option<&str>,
+    ) -> Option<VariableTarget> {
+        if self.phase != SessionPhase::Stopped
+            || self.selected_frame.is_none()
+            || self.capabilities.is_null()
+        {
+            return None;
+        }
+        let expression = expression.filter(|s| !s.trim().is_empty());
+        if !(parent_ref > 0 && self.supports("supportsSetVariable")
+            || expression.is_some() && self.supports("supportsSetExpression"))
+        {
+            return None;
+        }
+        Some(VariableTarget {
+            parent_ref,
+            name: name.into(),
+            expression: expression.map(String::from),
+            inspection: self.inspection,
+        })
+    }
+
+    /// Revalidate the prompt against the current session and frame before
+    /// sending a write. Prefer the container so shadowed names remain distinct.
+    pub fn set_variable(&mut self, target: VariableTarget, value: &str) -> bool {
+        if self.phase != SessionPhase::Stopped
+            || self.inspection != target.inspection
+            || self.capabilities.is_null()
+            || !self.variables.get(&target.parent_ref).is_some_and(|vars| {
+                vars.iter().any(|v| {
+                    v.name == target.name
+                        && v.evaluate_name.as_deref().filter(|s| !s.trim().is_empty())
+                            == target.expression.as_deref()
+                })
+            })
+        {
+            return false;
+        }
+        let request = if target.parent_ref > 0 && self.supports("supportsSetVariable") {
+            set_variable_request(target.parent_ref, &target.name, value)
+        } else if let Some(expression) = &target.expression
+            && self.supports("supportsSetExpression")
+        {
+            set_expression_request(expression, value, self.selected_frame)
+        } else {
+            return false;
+        };
+        let Ok(seq) = self.active().send(request) else {
+            return false;
+        };
+        self.pending_sets.insert(seq, target);
+        true
     }
 
     /// Show another thread's stack (#264): a goroutine other than the one
     /// that hit the breakpoint. Stepping then applies to it, as in VS Code.
-    /// Only while stopped: a running thread has no stack to show.
-    pub fn select_thread(&mut self, thread_id: i64) {
+    /// Only while stopped: a running thread has no stack to show. Returns
+    /// `true` when the selected thread changed.
+    pub fn select_thread(&mut self, thread_id: i64) -> bool {
         if self.phase != SessionPhase::Stopped || self.stopped_thread == Some(thread_id) {
-            return;
+            return false;
         }
         self.stopped_thread = Some(thread_id);
         self.known_thread = Some(thread_id);
         self.clear_inspection();
         let _ = self.active().send(stack_trace_request(thread_id));
+        true
     }
 
     /// Load scopes for `frame_id` and fetch each scope's variables. Called when a
     /// stop resolves its stack (top frame) or the user selects another frame.
     pub fn load_frame(&mut self, frame_id: i64) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_INSPECTION: AtomicU64 = AtomicU64::new(1);
+        self.inspection = NEXT_INSPECTION.fetch_add(1, Ordering::Relaxed);
         self.selected_frame = Some(frame_id);
         self.scopes.clear();
         self.variables.clear();
         self.pending_var_refs.clear();
-        let _ = self.active().send(scopes_request(frame_id));
+        self.pending_sets.clear();
+        self.pending_evals
+            .retain(|_, (context, _, _)| context != "watch");
+        self.watches_dirty = true;
+        self.pending_scopes = self.active().send(scopes_request(frame_id)).ok();
     }
 
     /// Find a top-level variable by name across the selected frame's loaded
@@ -263,7 +408,13 @@ impl DapSession {
     /// Request the children of an expandable variable (its `variablesReference`)
     /// unless already loaded; the response files them under that reference.
     pub fn expand_variable(&mut self, variables_reference: i64) {
-        if variables_reference > 0 && !self.variables.contains_key(&variables_reference) {
+        if variables_reference > 0
+            && !self.variables.contains_key(&variables_reference)
+            && !self
+                .pending_var_refs
+                .values()
+                .any(|&r| r == variables_reference)
+        {
             self.request_variables(variables_reference);
         }
     }

@@ -245,16 +245,13 @@ impl OpenEditorsPanel {
         };
 
         let header_y = inner.y;
-        let chevron = format!(
-            "{} ",
-            crate::widgets::surface::chevron(cx.theme, !self.collapsed)
-        );
+        let chev = crate::widgets::surface::chevron(cx.theme, !self.collapsed);
         const TITLE: &str = "OPEN EDITORS";
         // The header's own text, measured in cells, so the Save All action
         // below clears it whatever the chevron glyph or title become.
         let title_w = {
-            use unicode_width::UnicodeWidthStr;
-            u16::try_from(chevron.width() + TITLE.width()).unwrap_or(u16::MAX)
+            use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+            u16::try_from(chev.width().unwrap_or(0) + 1 + TITLE.width()).unwrap_or(u16::MAX)
         };
         let header_row = Rect {
             x: inner.x,
@@ -268,7 +265,7 @@ impl OpenEditorsPanel {
             cx.theme,
             !self.collapsed,
             TITLE,
-            Vec::new(),
+            &[],
             crate::widgets::hover::contains(header_row, cx.pointer),
         );
         self.last_header_row = header_y;

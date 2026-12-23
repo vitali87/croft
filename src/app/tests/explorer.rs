@@ -87,11 +87,11 @@ fn poll_classifies_a_secondary_root_against_the_root_that_owns_it() {
     // after it. Without this the primary's own row is "changed" too and
     // would set `finder_relevant` on its own, hiding the secondary entirely.
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(secondary.join("a.rs"), b"fn main() {}").unwrap();
     app.fs_watch.force_poll_due();
-    let poll = app.fs_watch.poll(&mut app.tree, &[]);
+    let poll = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     assert!(
         poll.dirs_changed,
@@ -127,11 +127,11 @@ fn the_poll_splits_a_compact_row_and_the_setting_unfolds_it() {
         "a screen reader hears the row as shown"
     );
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(src.join("main/Other.java"), "").unwrap();
     app.fs_watch.force_poll_due();
-    assert!(app.fs_watch.poll(&mut app.tree, &[]).dirs_changed);
+    assert!(app.fs_watch.poll(&mut app.tree, &[], &[]).dirs_changed);
     let label = |app: &App, path: &Path| app.tree.nodes[app.tree.row_of(path).unwrap()].label();
     assert_eq!(label(&app, &src), "src/main");
     assert_eq!(label(&app, &src.join("main/java")), "java/com/acme");
@@ -152,6 +152,7 @@ fn dir_node(path: &Path) -> crate::widgets::file_tree::Node {
         expanded: false,
         loaded: false,
         folded: 0,
+        symlink: None,
     }
 }
 
@@ -3625,6 +3626,71 @@ fn the_tree_breakpoint_section_follows_changes_without_duplicating() {
     ));
 }
 
+/// #969: both prompts reveal the result and a nested rename goes through
+/// the normal open-tab and history updates, including a move up one level.
+#[test]
+fn nested_explorer_prompts_reveal_and_retarget_the_open_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    new_file_prompt(&mut app, &root);
+    type_into_prompt(&mut app, "pkg/src/app.txt");
+    app.commit_prompt();
+    let first = root.join("pkg/src/app.txt");
+    assert_eq!(app.editor.path.as_deref(), Some(first.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, first);
+    crate::history::record_in(&app.history_root, &first, b"version", 1_000).unwrap();
+
+    app.open_rename_prompt(first.clone());
+    app.prompt.as_mut().unwrap().buffer = "../../../escape.txt".into();
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+    assert!(first.exists());
+    app.prompt.as_mut().unwrap().buffer = "../lib/main.txt".into();
+    app.commit_prompt();
+    let moved = root.join("pkg/lib/main.txt");
+    assert!(!first.exists());
+    assert!(moved.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(moved.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, moved);
+    assert_eq!(
+        crate::history::entries_in(&app.history_root, &moved).len(),
+        1
+    );
+}
+
+/// #969: creating beside an open file outside the workspace uses that file's
+/// parent directory as the boundary instead of the unrelated workspace root.
+#[test]
+fn create_prompt_allows_siblings_beside_outside_workspace_file() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().canonicalize().unwrap();
+    let outside_file = outside_dir.join("note.txt");
+    std::fs::write(&outside_file, "hi\n").unwrap();
+
+    let (mut app, _hist) = app_with_history(ws.path());
+    app.editor.open_pinned(&outside_file).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    let target_dir = app.palette_create_target_dir();
+    assert_eq!(target_dir, outside_dir);
+
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "sibling.txt");
+    app.commit_prompt();
+    assert!(app.prompt.is_none());
+    let created = outside_dir.join("sibling.txt");
+    assert!(created.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(created.as_path()));
+
+    // Escaping above the outside target directory is still refused.
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "../escape.txt");
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+}
+
 /// Renaming files and moving folders preserves local history entries and
 /// updates every open background/active editor tab path along with them.
 #[test]
@@ -3778,6 +3844,96 @@ fn type_into_prompt(app: &mut App, text: &str) {
         app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
             .unwrap();
     }
+}
+
+/// #1123: Explorer Rename selects a file stem or an entire folder name.
+/// A paste with no printable text leaves the initial selection intact.
+#[test]
+fn explorer_rename_selects_the_stem_and_accepts_a_whole_name_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("api.v2")).unwrap();
+    for file in ["main.test.rs", ".env", ".env.local", "数据.txt", "LICENSE"] {
+        std::fs::write(root.join(file), "original").unwrap();
+    }
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    for (old, expected) in [
+        ("main.test.rs", "new.rs"),
+        (".env", "new"),
+        (".env.local", "new.local"),
+        ("数据.txt", "new.txt"),
+        ("LICENSE", "new"),
+        ("api.v2", "new"),
+    ] {
+        app.open_rename_prompt(root.join(old));
+        app.handle_paste("\r\n");
+        type_into_prompt(&mut app, "new");
+        assert_eq!(app.prompt.as_ref().unwrap().buffer, expected, "{old}");
+    }
+    let path = root.join("main.test.rs");
+    app.open_rename_prompt(path.clone());
+    let prompt = app.prompt.as_ref().unwrap();
+    let line = app.prompt_field_line(prompt, 36, Color::Yellow);
+    let selected: String = line
+        .spans
+        .iter()
+        .filter(|span| {
+            span.style.add_modifier.contains(Modifier::REVERSED)
+                && span.style.fg != Some(Color::Yellow)
+        })
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(selected, "main.test");
+    app.handle_paste("名\n前");
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "名前.rs");
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.clipboard_reader = || Some("next.md".into());
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "next.md");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("next.md")).unwrap(),
+        "original"
+    );
+}
+
+/// Selection uses grapheme boundaries even when its anchor is on the right.
+/// Navigation collapses to the requested edge and deletion removes only the
+/// selected text (#1123).
+#[test]
+fn small_prompt_selection_walks_copies_cuts_and_deletes_whole_clusters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let press = |app: &mut App, code, mods| app.handle_key(key(code, mods)).unwrap();
+    let value = |app: &App| app.prompt.as_ref().unwrap().buffer.clone();
+    let shift = KeyModifiers::SHIFT;
+    let ctrl = KeyModifiers::CONTROL;
+    new_file_prompt(&mut app, tmp.path());
+    app.handle_paste("Café e\u{301}👍🏽");
+    press(&mut app, KeyCode::Left, shift);
+    press(&mut app, KeyCode::Left, shift);
+    press(&mut app, KeyCode::Char('c'), ctrl);
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some("e\u{301}👍🏽"));
+    press(&mut app, KeyCode::Char('x'), ctrl);
+    assert_eq!(value(&app), "Café ");
+    press(&mut app, KeyCode::Home, shift);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    type_into_prompt(&mut app, "name");
+    assert_eq!(value(&app), "Café name");
+    press(&mut app, KeyCode::Left, shift | ctrl);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(value(&app), "Café ");
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::SUPER);
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    type_into_prompt(&mut app, "x");
+    assert_eq!(value(&app), "xCafé ");
+    press(&mut app, KeyCode::End, shift);
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(value(&app), "x");
 }
 
 /// Explorer New File prompt: caret movement/deletion, word navigation/deletion,

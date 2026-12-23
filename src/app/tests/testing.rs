@@ -908,8 +908,11 @@ fn coverage_marks_gutter_dims_on_edit_or_reload_opens_report_and_clears() {
     app.sync_coverage();
     assert!(app.status.contains("cargo-llvm-cov"), "{}", app.status);
     assert_eq!(
-        app.coverage_install.as_deref(),
-        Some("cargo install cargo-llvm-cov")
+        app.coverage_install,
+        Some((
+            "cargo-llvm-cov",
+            String::from("cargo install cargo-llvm-cov")
+        ))
     );
 
     app.run_command(Command::CoverageClear);
@@ -931,6 +934,102 @@ fn coverage_marks_gutter_dims_on_edit_or_reload_opens_report_and_clears() {
         app.editor.lines[2].ends_with(" a.rs"),
         "{:?}",
         app.editor.lines
+    );
+}
+
+/// #973: `Testing: Install Coverage Tool` tracks its terminal pane's command
+/// completion so the status bar settles to finished or failed instead of
+/// staying stuck on `"Installing: ..."`.
+#[test]
+fn coverage_install_tracks_pane_exit_and_replaces_installing_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.testing
+        .on_coverage(Err(crate::testing::worker::CoverageError::Missing {
+            tool: "demo-cov",
+            install: String::from("echo install-check"),
+        }));
+    app.sync_coverage();
+    app.install_coverage_tool();
+    assert_eq!(app.status, "Installing: echo install-check");
+    let pane_idx = app.active_terminal;
+    assert_eq!(app.terminals[pane_idx].label(), "coverage install");
+
+    // Non-zero exit replaces "Installing: ..." with a failure status.
+    app.terminals[pane_idx].finish_command_for_test(Some(1), std::time::Duration::from_millis(500));
+    app.drain_terminal_bells();
+    assert!(
+        app.status.contains("demo-cov install failed (exit 1"),
+        "expected failure status, got: {}",
+        app.status
+    );
+
+    // Zero exit replaces "Installing: ..." with a finished status.
+    app.install_coverage_tool();
+    let pane_idx2 = app.active_terminal;
+    app.terminals[pane_idx2]
+        .finish_command_for_test(Some(0), std::time::Duration::from_millis(200));
+    app.drain_terminal_bells();
+    assert!(
+        app.status.contains("demo-cov install finished (exit 0"),
+        "expected finished status, got: {}",
+        app.status
+    );
+
+    let other = tempfile::tempdir().unwrap();
+    app.reset_testing_to(other.path().to_path_buf());
+    app.install_coverage_tool();
+    assert_eq!(app.status, "No coverage tool is missing");
+}
+
+/// #973: retrying `Testing: Install Coverage Tool` recomputes the offer
+/// against the current environment so a `.venv` created during a failed first
+/// attempt is reused instead of failing at `mkdir .venv`, while an unrelated
+/// `.venv` directory without a Python binary is still never overwritten.
+#[cfg(unix)]
+#[test]
+fn coverage_install_regenerates_command_on_retry_after_venv_creation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.testing
+        .on_coverage(Err(crate::testing::worker::CoverageError::Missing {
+            tool: "pytest-cov",
+            install: String::from(
+                "mkdir .venv && uv venv .venv && uv pip install --python .venv/bin/python pytest pytest-cov",
+            ),
+        }));
+    app.sync_coverage();
+
+    // No venv yet: keeps the `mkdir .venv` guard.
+    let (_, first) = app.resolve_coverage_install().unwrap();
+    assert!(first.starts_with("mkdir .venv && "), "{first}");
+
+    // Unrelated `.venv` folder with no interpreter: still keeps `mkdir .venv`.
+    std::fs::create_dir(root.join(".venv")).unwrap();
+    let (_, unrelated) = app.resolve_coverage_install().unwrap();
+    assert!(unrelated.starts_with("mkdir .venv && "), "{unrelated}");
+
+    // Once the first attempt has created `.venv/bin/python`, retrying targets
+    // that environment directly without `mkdir .venv`.
+    let bin = root.join(".venv/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let python = bin.join("python");
+    std::fs::write(&python, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    std::fs::write(bin.join("pip"), "").unwrap();
+
+    let (_, retry) = app.resolve_coverage_install().unwrap();
+    assert!(
+        !retry.contains("mkdir .venv"),
+        "retry must not re-run mkdir .venv: {retry}"
+    );
+    assert!(
+        retry.contains(".venv/bin/python") && retry.contains("pytest pytest-cov"),
+        "retry must install pytest and pytest-cov into .venv: {retry}"
     );
 }
 
@@ -1717,4 +1816,116 @@ fn watch_mode_newly_red_names_watched_failure_over_stale_tree_failure() {
         None,
         "Go to First Failure must not open an unrelated stale failure when the watched run failed without case results"
     );
+}
+
+/// #982: failing test reasons from the test worker are surfaced as
+/// diagnostics in PROBLEMS/editor at the failure line, shown in Testing: Go to
+/// First Failure's status line, and cleared once the test passes.
+#[test]
+fn failed_test_reason_surfaces_in_problems_editor_and_go_to_first_failure() {
+    use crate::testing::model::{TestCase, TestStatus};
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let lib = tmp.path().join("src/lib.rs");
+    std::fs::write(
+        &lib,
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn adds_wrong() {\n\
+                 assert_eq!(super::add(2, 2), 5, \"math is broken\");\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&lib));
+
+    app.testing.apply_case(TestCase {
+        name: String::from("tests::adds_wrong"),
+        status: TestStatus::Failed,
+    });
+    let block = [
+        "---- tests::adds_wrong stdout ----",
+        "thread 'tests::adds_wrong' panicked at src/lib.rs:6:9:",
+        "assertion `left == right` failed: math is broken",
+        "  left: 4",
+        " right: 5",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        "",
+        "failures:",
+        "    tests::adds_wrong",
+    ]
+    .join("\n");
+    let failure = crate::testing::failure_site::Failure::read(tmp.path(), &block).unwrap();
+    app.testing.set_failure("tests::adds_wrong".into(), failure);
+    app.testing.on_finished(Some(false));
+    app.tick_test_watch();
+
+    // 1. TestingPanel caches the concise failure reason.
+    assert!(
+        app.testing
+            .failure_reason("tests::adds_wrong")
+            .is_some_and(|r| r.contains("math is broken") && r.contains("left: 4")),
+        "panel reason: {:?}",
+        app.testing.failure_reason("tests::adds_wrong")
+    );
+
+    // 2. PROBLEMS & editor diagnostics hold an Error diagnostic on line 6 (0-based 5).
+    let diags = app
+        .lsp
+        .diagnostics
+        .get(&lib)
+        .and_then(|m| m.get("Test Runner"))
+        .expect("Test Runner diagnostic published for failed test");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].start_line, 5);
+    assert!(
+        diags[0].message.contains("adds_wrong") && diags[0].message.contains("math is broken"),
+        "{}",
+        diags[0].message
+    );
+
+    app.show_tree = true;
+    app.sidebar_view = SidebarView::Testing;
+    let area = ratatui::layout::Rect::new(0, 0, 36, 14);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    app.testing
+        .draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
+    let hint = (0..area.height)
+        .find_map(|row| app.ui_tooltip_text_at(8, row))
+        .unwrap();
+    assert!(
+        hint.contains("math is broken") && hint.contains("lib.rs:6"),
+        "{hint}"
+    );
+
+    // 3. Testing: Go to First Failure jumps straight to the panic line and
+    //    names the reason in the status bar.
+    app.go_to_first_failed_test();
+    assert_eq!(app.editor.path.as_deref(), Some(lib.as_path()));
+    assert_eq!(app.editor.cursor_row, 5);
+    assert!(
+        app.status.contains("adds_wrong") && app.status.contains("math is broken"),
+        "status should explain failure: {}",
+        app.status
+    );
+
+    // 4. Once the test passes on rerun, the Test Runner diagnostic clears.
+    app.testing.apply_case(TestCase {
+        name: String::from("tests::adds_wrong"),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(true));
+    app.tick_test_watch();
+    assert!(
+        app.lsp
+            .diagnostics
+            .get(&lib)
+            .and_then(|m| m.get("Test Runner"))
+            .is_none(),
+        "passing test must clear stale Test Runner diagnostic"
+    );
+    assert_eq!(app.testing.failure_reason("tests::adds_wrong"), None);
 }
