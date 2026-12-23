@@ -492,6 +492,17 @@ impl App {
             }
             return;
         }
+        // When both popups are visible, bare arrows belong to completion.
+        // Alt+arrows still change the overload without moving a line.
+        if matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && (key.modifiers == KeyModifiers::ALT
+                || (key.modifiers.is_empty() && self.completion.popup.is_none()))
+            && let Some(popup) = self.signature_help_popup.as_mut()
+            && self.editor.path.as_ref() == Some(&popup.path)
+            && popup.cycle(key.code == KeyCode::Up)
+        {
+            return;
+        }
         // Completion popup intercepts navigation / accept / dismiss keys
         // before normal editor handling. Any other key dismisses the popup
         // and falls through so the character lands in the buffer.

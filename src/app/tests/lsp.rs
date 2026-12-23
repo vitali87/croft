@@ -1300,6 +1300,75 @@ fn optional_members_survive_the_first_typed_letter() {
     assert_eq!(app.editor.lines, ["user?.name"]);
 }
 
+/// #1531: a signature request triggered by typing precedes the next tick.
+/// At request time ty needs to see the opening parenthesis or comma.
+#[test]
+fn signature_help_sends_the_triggering_edit_before_the_next_tick() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "example.py", "max");
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_col = 3;
+    app.sync_lsp();
+    let path = app.editor.path.clone().unwrap();
+    for (ch, expected) in [('(', "max("), (',', "max(,")] {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.signature_help_request_id.is_some());
+        let current = app
+            .lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&path)
+            .unwrap();
+        assert!(current.starts_with(expected), "{current}");
+    }
+}
+
+/// #1531: overload keys don't move a line or the caret. When both
+/// popups are open, completion keeps the unmodified arrows.
+#[test]
+fn signature_help_cycles_overloads_and_shares_arrows_with_completion() {
+    use crate::lsp::manager::SignatureInfo;
+    use crate::widgets::{
+        completion_popup::CompletionPopup, signature_help_popup::SignatureHelpPopup,
+    };
+    let (_tmp, path, mut app, _tx) = completion_reply_app();
+    let before = app.editor.lines.clone();
+    let cursor = (app.editor.cursor_row, app.editor.cursor_col);
+    let sigs = ["sum(a)", "sum(a,b)"].map(|label| SignatureInfo {
+        label: label.into(),
+        ..Default::default()
+    });
+    app.signature_help_popup = Some(SignatureHelpPopup::new(
+        sigs.into(),
+        0,
+        (0, 0),
+        path.clone(),
+        1,
+    ));
+    let active = |app: &App| app.signature_help_popup.as_ref().unwrap().active_signature;
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(active(&app), 1);
+    app.completion.popup = Some(CompletionPopup::new(
+        completion_reply(2, &path, &["load", "look"]).items,
+        "lo".into(),
+        (0, 0),
+        path,
+        2,
+    ));
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.completion.popup.as_ref().unwrap().selected, 1);
+    assert_eq!(active(&app), 1);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::ALT)).unwrap();
+    assert_eq!(active(&app), 0);
+    assert_eq!(app.completion.popup.as_ref().unwrap().selected, 1);
+    assert_eq!(app.editor.lines, before);
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), cursor);
+}
+
 /// #1528: the displayed and accepted row follow the server rank. A
 /// deprecated first item in the raw reply must not win Enter or undo.
 #[test]
