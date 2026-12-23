@@ -166,6 +166,7 @@ pub(super) fn run_host(
 ) -> Result<i32> {
     let child_pid = child.process_id();
     let initial_size = master.current_size().unwrap_or((80, 24));
+    let shutdown = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let host = Arc::new(Host {
         clients: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(0),
@@ -183,11 +184,15 @@ pub(super) fn run_host(
         pending_control_requests: Mutex::new(Vec::new()),
         swapping: AtomicBool::new(false),
         farewells: Mutex::new(Vec::new()),
+        shutdown: Arc::clone(&shutdown),
     });
+    let (accept_wake_r, accept_wake_w) =
+        std::io::pipe().context("creating session-host accept wake pipe")?;
+
     // Everything a successor image needs if THIS image is replaced on disk
     // in turn. Missing pieces (no master fd on some pty backend) fall back
     // to marker-only staleness reporting inside the watcher.
-    {
+    let watcher_thread = {
         use std::os::fd::AsRawFd;
         let handoff = host
             .master
@@ -201,10 +206,12 @@ pub(super) fn run_host(
                 child_pid,
             });
         match handoff {
-            Some(handoff) => spawn_stale_image_watcher(Arc::clone(&host), handoff),
-            None => spawn_marker_only_watcher(socket.to_path_buf()),
+            Some(handoff) => {
+                spawn_stale_image_watcher(Arc::clone(&host), handoff, Arc::clone(&shutdown))
+            }
+            None => spawn_marker_only_watcher(socket.to_path_buf(), Arc::clone(&shutdown)),
         }
-    }
+    };
 
     // PTY output -> every client, verbatim (byte-transparent broadcast).
     {
@@ -224,21 +231,35 @@ pub(super) fn run_host(
 
     // Accept loop; one thread per client. The thread count equals the
     // participant count, which is single digits by construction.
-    {
+    let accept_thread = {
         let host = Arc::clone(&host);
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let host = Arc::clone(&host);
-                std::thread::spawn(move || client_thread(&host, stream));
+            use std::os::fd::AsRawFd;
+            let wake_r = accept_wake_r;
+            while poll_accept_ready(listener.as_raw_fd(), wake_r.as_raw_fd()) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let host = Arc::clone(&host);
+                        std::thread::spawn(move || client_thread(&host, stream));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    Err(_) => break,
+                }
             }
-        });
-    }
+        })
+    };
 
     // Publish the mode-0600 owner token sidecar once off the startup path.
     // Covers both fresh launches and pre-cloud HostSwap resumes without
     // blocking first-frame rendering; `exiting` guarantees cleanup never races.
     let exiting = Arc::new(AtomicBool::new(false));
-    {
+    let owner_token_thread = {
         let socket = socket.to_path_buf();
         let token = owner_token.to_string();
         let exiting = Arc::clone(&exiting);
@@ -251,12 +272,21 @@ pub(super) fn run_host(
             if exiting.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(owner_token_path(&socket));
             }
-        });
-    }
+        })
+    };
 
-    let code = child.wait_code()?;
+    let wait_result = child.wait_code();
     exiting.store(true, Ordering::SeqCst);
-    broadcast(&host, &encode_control_frame(&Control::Exit { code }));
+    {
+        let (lock, cv) = &*shutdown;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cv.notify_all();
+    }
+    drop(accept_wake_w);
+    if let Ok(code) = wait_result {
+        broadcast(&host, &encode_control_frame(&Control::Exit { code }));
+    }
     let _ = std::fs::remove_file(socket);
     let _ = std::fs::remove_file(presence_path(socket));
     let _ = std::fs::remove_file(stale_marker_path(socket));
@@ -266,7 +296,57 @@ pub(super) fn run_host(
     // Drop the meta sidecar too, or a later server for this workspace inherits
     // the dead session's created time and `croft ls` reports an inflated uptime.
     crate::session::remove_meta(socket);
-    Ok(code)
+    let _ = accept_thread.join();
+    if let Some(watcher) = watcher_thread {
+        let _ = watcher.join();
+    }
+    let _ = owner_token_thread.join();
+    wait_result
+}
+
+/// Block until `listener_fd` is ready to accept a connection (`true`) or
+/// `wake_fd` signals shutdown (`false`). Leaves `listener_fd`'s open file
+/// description flags untouched so an exec handoff never inherits `O_NONBLOCK`.
+pub(crate) fn poll_accept_ready(
+    listener_fd: std::os::fd::RawFd,
+    wake_fd: std::os::fd::RawFd,
+) -> bool {
+    let mut fds = [
+        libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        // SAFETY: `fds` is a valid two-element `pollfd` array backed by live fds.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if fds[1].revents != 0 {
+            return false;
+        }
+        if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return false;
+        }
+        if (fds[0].revents & libc::POLLIN) != 0 {
+            return true;
+        }
+        if (fds[0].revents & libc::POLLHUP) != 0 {
+            return false;
+        }
+    }
 }
 
 /// End the inner command cleanly (`SIGTERM`, escalating to `SIGKILL` after 2 s).
@@ -281,8 +361,17 @@ pub(super) fn terminate_child(host: &Host) {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
+    let shutdown = Arc::clone(&host.shutdown);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
+        let (lock, cv) = &*shutdown;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(2), |stopped| !*stopped)
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return;
+        }
+        drop(guard);
         if unsafe { libc::kill(pid, 0) } == 0 {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);

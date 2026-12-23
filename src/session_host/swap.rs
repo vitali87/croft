@@ -20,16 +20,24 @@ pub(super) fn image_identity(path: &Path) -> Option<(u64, u64)> {
 /// at spawn time — on Linux `current_exe` reads /proc/self/exe, which is
 /// still the real path here because the watcher starts before any update
 /// could land.
-pub(super) fn spawn_stale_image_watcher(host: Arc<Host>, handoff: HandoffFds) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(start) = image_identity(&exe) else {
-        return;
-    };
-    std::thread::spawn(move || {
+pub(super) fn spawn_stale_image_watcher(
+    host: Arc<Host>,
+    handoff: HandoffFds,
+    shutdown: Arc<(Mutex<bool>, std::sync::Condvar)>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let exe = std::env::current_exe().ok()?;
+    let start = image_identity(&exe)?;
+    Some(std::thread::spawn(move || {
         loop {
-            std::thread::sleep(Duration::from_secs(30));
+            let (lock, cv) = &*shutdown;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cv
+                .wait_timeout_while(guard, Duration::from_secs(30), |stopped| !*stopped)
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                return;
+            }
+            drop(guard);
             // A missing file (mid-replace) reads as "not yet": the next
             // tick sees the settled state.
             let Some(now) = image_identity(&exe) else {
@@ -43,22 +51,29 @@ pub(super) fn spawn_stale_image_watcher(host: Arc<Host>, handoff: HandoffFds) {
                 return;
             }
         }
-    });
+    }))
 }
 
 /// The #241 behavior, kept for hosts that cannot hand their session off
 /// (no raw master fd from the pty backend): watch for replacement and
 /// surface it via the marker only.
-pub(super) fn spawn_marker_only_watcher(socket: PathBuf) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(start) = image_identity(&exe) else {
-        return;
-    };
-    std::thread::spawn(move || {
+pub(super) fn spawn_marker_only_watcher(
+    socket: PathBuf,
+    shutdown: Arc<(Mutex<bool>, std::sync::Condvar)>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let exe = std::env::current_exe().ok()?;
+    let start = image_identity(&exe)?;
+    Some(std::thread::spawn(move || {
         loop {
-            std::thread::sleep(Duration::from_secs(30));
+            let (lock, cv) = &*shutdown;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cv
+                .wait_timeout_while(guard, Duration::from_secs(30), |stopped| !*stopped)
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                return;
+            }
+            drop(guard);
             let Some(now) = image_identity(&exe) else {
                 continue;
             };
@@ -67,7 +82,7 @@ pub(super) fn spawn_marker_only_watcher(socket: PathBuf) {
                 return;
             }
         }
-    });
+    }))
 }
 
 /// Environment contract between a swapping host and its successor image:

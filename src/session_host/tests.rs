@@ -146,12 +146,53 @@ fn roster(frames: &[Frame]) -> Option<Vec<Participant>> {
     })
 }
 
-fn spawn_test_server(socket: PathBuf) -> std::thread::JoinHandle<i32> {
+/// RAII guard for a test session host: if the test drops the server without
+/// explicitly ending and joining it, sends a privileged `Control::Kill` and
+/// joins the host thread so finished tests never leak live child loops or
+/// host threads into the rest of the test binary.
+struct TestServer {
+    socket: PathBuf,
+    handle: Option<std::thread::JoinHandle<i32>>,
+}
+
+impl TestServer {
+    fn join(mut self) -> std::thread::Result<i32> {
+        self.handle.take().expect("server handle").join()
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        if let Ok(mut inner) = UnixStream::connect(&self.socket) {
+            let _ = inner.write_all(&encode_control_frame(&Control::Inner {
+                token: String::from(TEST_TOKEN),
+            }));
+            let _ = inner.write_all(&encode_control_frame(&Control::Kill));
+            let _ = inner.flush();
+            drop(inner);
+            let _ = handle.join();
+        } else if !std::thread::panicking() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_test_server(socket: PathBuf) -> TestServer {
     spawn_test_server_with(socket, vec![String::from("/bin/cat")])
 }
 
-fn spawn_test_server_with(socket: PathBuf, inner: Vec<String>) -> std::thread::JoinHandle<i32> {
-    std::thread::spawn(move || serve_with_token(&socket, None, &inner, TEST_TOKEN).expect("serve"))
+fn spawn_test_server_with(socket: PathBuf, inner: Vec<String>) -> TestServer {
+    let sock = socket.clone();
+    let handle = std::thread::spawn(move || {
+        serve_with_token(&sock, None, &inner, TEST_TOKEN).expect("serve")
+    });
+    TestServer {
+        socket,
+        handle: Some(handle),
+    }
 }
 
 fn wait_alive(socket: &Path) {
@@ -239,6 +280,7 @@ fn bare_host(socket: &Path) -> Arc<Host> {
         pending_control_requests: Mutex::new(Vec::new()),
         swapping: AtomicBool::new(false),
         farewells: Mutex::new(Vec::new()),
+        shutdown: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
     })
 }
 
@@ -2529,4 +2571,65 @@ fn observer_banner_never_interrupts_a_split_glyph_or_control_sequence() {
             );
         }
     }
+}
+
+/// `poll_accept_ready` wakes for incoming connections without setting
+/// `O_NONBLOCK` on the listener, exits promptly once the wake pipe closes,
+/// and the image-replacement watcher exits promptly on shutdown instead of
+/// leaking a 30 s sleeping thread per host.
+#[test]
+fn accept_poll_and_image_watcher_exit_cleanly_on_shutdown() {
+    use std::os::fd::AsRawFd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("wake.mux.sock");
+    let listener = crate::session::bind_socket_0600(&socket).unwrap();
+    let flags_before = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags_before >= 0);
+
+    let (wake_r, wake_w) = std::io::pipe().unwrap();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_bg = Arc::clone(&accepted);
+    let accept_thread = std::thread::spawn(move || {
+        while poll_accept_ready(listener.as_raw_fd(), wake_r.as_raw_fd()) {
+            let (_stream, _) = listener.accept().unwrap();
+            accepted_bg.store(true, Ordering::SeqCst);
+        }
+        unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFL) }
+    });
+
+    let client = UnixStream::connect(&socket).unwrap();
+    crate::test_budget::await_spawned(
+        Duration::from_millis(500),
+        "poll_accept_ready to accept a client",
+        || accepted.load(Ordering::SeqCst),
+    );
+    drop(client);
+
+    let started = Instant::now();
+    drop(wake_w);
+    let flags_after = accept_thread.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "accept thread should exit promptly on wake-pipe close"
+    );
+    assert_eq!(
+        flags_after, flags_before,
+        "poll_accept_ready must preserve listener file status flags for exec handoff"
+    );
+
+    let shutdown = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let watcher = spawn_marker_only_watcher(socket, Arc::clone(&shutdown))
+        .expect("marker watcher should spawn");
+    let started = Instant::now();
+    {
+        let (lock, cv) = &*shutdown;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    watcher.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "image watcher should wake immediately on shutdown instead of sleeping 30s"
+    );
 }
