@@ -572,6 +572,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_editor_redo_key",
             },
             ShortcutEntry {
+                keys: "Cmd/Ctrl+K Cmd/Ctrl+U",
+                description: "Undo Last Refactoring: revert the last multi-file workspace edit from any tab",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+A",
                 description: "Select the entire buffer (in the editor off macOS Ctrl+A is line start: the palette's Select All)",
                 handler: "is_editor_select_all_key",
