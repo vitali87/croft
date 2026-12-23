@@ -6,9 +6,15 @@ use crate::idle_wait::SendToUi;
 #[derive(Debug)]
 pub struct RenameResult {
     pub request_id: u64,
-    /// `None` when the server declined or returned no edits. Otherwise the
-    /// per-file, char-indexed spans to apply across the workspace.
+    pub server: String,
+    /// `None` when the server declined, returned no edits, or returned a
+    /// workspace edit with resource operations (carried in `ops`). Otherwise
+    /// the per-file, char-indexed spans to apply across the workspace.
     pub edits: Option<Vec<(PathBuf, Vec<TextSpanEdit>)>>,
+    /// Full workspace edit operations when a rename response includes resource
+    /// operations (`CreateFile` / `RenameFile` / `DeleteFile`) or fails to
+    /// parse cleanly, routed through `App::submit_server_edit` (#1001).
+    pub ops: Option<Result<Vec<WorkspaceEditOp>, String>>,
 }
 
 /// One Explorer rename or move, as the servers see it (#610).
@@ -124,7 +130,9 @@ impl WorkerState {
         let unanswerable = || {
             let _ = tx.send_to_ui(RenameResult {
                 request_id,
+                server: String::new(),
                 edits: None,
+                ops: None,
             });
         };
         let Ok((server_name, client_arc)) = self.pick_server(&path, |c| c.supports_rename).await
@@ -145,19 +153,43 @@ impl WorkerState {
             let mut client = client_arc.lock().await.requests();
             let resp = client.rename(uri, line, character, new_name).await;
             drop(client);
-            let edits = match resp {
-                Ok(Some(we)) => Some(workspace_edits(&we)),
-                Ok(None) => None,
+            let (edits, ops) = match resp {
+                Ok(Some(we)) => match parse_workspace_edit_ops(&we) {
+                    Ok(parsed)
+                        if parsed
+                            .iter()
+                            .all(|op| matches!(op, WorkspaceEditOp::TextEdits { .. })) =>
+                    {
+                        let text_edits = parsed
+                            .into_iter()
+                            .filter_map(|op| match op {
+                                WorkspaceEditOp::TextEdits { path, edits, .. } => {
+                                    Some((path, edits))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        (Some(text_edits), None)
+                    }
+                    other => (None, Some(other)),
+                },
+                Ok(None) => (None, None),
                 Err(e) => {
                     log_file::log(&format!("lsp[{server_name}] rename error: {e}"));
-                    None
+                    (None, None)
                 }
             };
             log_file::log(&format!(
-                "rename response id={request_id} server={server_name} files={}",
-                edits.as_ref().map(Vec::len).unwrap_or(0)
+                "rename response id={request_id} server={server_name} files={} resource_ops={}",
+                edits.as_ref().map(Vec::len).unwrap_or(0),
+                ops.is_some()
             ));
-            let _ = tx.send_to_ui(RenameResult { request_id, edits });
+            let _ = tx.send_to_ui(RenameResult {
+                request_id,
+                server: server_name,
+                edits,
+                ops,
+            });
         });
     }
 
@@ -257,10 +289,9 @@ impl WorkerState {
             unsupported(tx);
             return;
         };
-        let lang = doc.language;
-        let root = doc.project_root.clone();
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        let key = doc.client_key();
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             unsupported(tx);
             return;
         };

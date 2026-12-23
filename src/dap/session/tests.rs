@@ -2234,6 +2234,129 @@ fn delve_expands_evaluates_and_steps() {
     s.disconnect();
 }
 
+/// #1405: `evaluate` responses preserve `body.variablesReference` so structured
+/// Watch and Debug Console results can expand into children, while leaf values
+/// and failed evaluations carry `variables_ref: 0`.
+#[test]
+fn evaluate_response_preserves_variables_reference() {
+    let structured = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 10,
+        "success": true,
+        "body": {
+            "result": "[{'name': 'ann'}]",
+            "variablesReference": 7
+        }
+    });
+    assert_eq!(parse_evaluate_variables_ref(&structured), 7);
+
+    let leaf = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 11,
+        "success": true,
+        "body": {
+            "result": "42",
+            "variablesReference": 0
+        }
+    });
+    assert_eq!(parse_evaluate_variables_ref(&leaf), 0);
+
+    let failed = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 12,
+        "success": false,
+        "message": "NameError",
+        "body": { "variablesReference": 99 }
+    });
+    let mut session = DapSession::launch_with(
+        "sh",
+        &[String::from("-c"), String::from("sleep 10")],
+        Path::new("."),
+        json!({"type": "request", "command": "launch", "arguments": {}}),
+        BTreeMap::new(),
+    )
+    .expect("sh spawns");
+    session.selected_frame = Some(10);
+    session.pending_evals.insert(
+        10,
+        (
+            String::from("watch"),
+            String::from("data[\"users\"]"),
+            session.inspection,
+        ),
+    );
+    session.pending_evals.insert(
+        11,
+        (String::from("watch"), String::from("n"), session.inspection),
+    );
+    session.pending_evals.insert(
+        12,
+        (
+            String::from("watch"),
+            String::from("missing"),
+            session.inspection,
+        ),
+    );
+    let mut out = Vec::new();
+    session.handle_message(structured, false, &mut out);
+    session.handle_message(leaf, false, &mut out);
+    session.handle_message(failed, false, &mut out);
+    session.pending_evals.insert(
+        13,
+        (
+            String::from("repl"),
+            String::from("orders"),
+            session.inspection,
+        ),
+    );
+    session.load_frame(10);
+    session.handle_message(
+        json!({
+            "type":"response", "command":"evaluate", "success":true,
+            "request_seq":13, "body":{"result":"[1]", "variablesReference": 7}
+        }),
+        false,
+        &mut out,
+    );
+    session.disconnect();
+    assert_eq!(
+        out,
+        vec![
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("data[\"users\"]"),
+                result: String::from("[{'name': 'ann'}]"),
+                success: true,
+                variables_ref: 7,
+            },
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("n"),
+                result: String::from("42"),
+                success: true,
+                variables_ref: 0,
+            },
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("missing"),
+                result: String::from("NameError"),
+                success: false,
+                variables_ref: 0,
+            },
+            DapEvent::Evaluated {
+                context: String::from("repl"),
+                expression: String::from("orders"),
+                result: String::from("[1]"),
+                success: true,
+                variables_ref: 0,
+            },
+        ]
+    );
+}
+
 /// End to end against a real delve: stopping a session at a breakpoint,
 /// or letting the program run to its end, leaves no `__debug_bin` in the
 /// package folder (#1206). Needs Go and `dlv`; run it with `--ignored`.

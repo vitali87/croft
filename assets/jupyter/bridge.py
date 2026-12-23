@@ -6,12 +6,14 @@
 # so croft stores them in the notebook exactly as they arrive.
 #
 #   in:  {"op": "execute", "id": "<cell>", "code": "..."}
+#        {"op": "input_reply", "id": "<cell>", "value": "..."}
 #        {"op": "forget", "ids": ["<cell>", ...]}
 #        {"op": "interrupt"} | {"op": "restart"} | {"op": "shutdown"}
 #   out: {"ev": "ready", "kernel": "python3", "display": "Python 3 (ipykernel)"}
 #        {"ev": "output", "id": "<cell>", "output": {...nbformat output...}}
 #        {"ev": "clear", "id": "<cell>"}
 #        {"ev": "update", "id": "<cell>", "index": 0, "output": {...}}
+#        {"ev": "input", "id": "<cell>", "prompt": "...", "password": false}
 #        {"ev": "done", "id": "<cell>", "execution_count": 3, "status": "ok"|"error"}
 #        {"ev": "error", "message": "..."}
 #        {"ev": "missing", "kernel": "<asked for>", "specs": [...]}
@@ -103,15 +105,20 @@ requests = queue.Queue()
 # Updatable displays (#1475): cell id -> outputs it holds since its run began
 # or was cleared, and display_id -> [(cell id, output index)] of each output
 # a `display(..., display_id=...)` made, so an `update_display_data` from any
-# cell can replace them in place. croft stores one output per output event,
-# so the counts index its list.
+# cell can replace them in place. Consecutive `stream` events with the same
+# `name` coalesce into one output entry on the croft side (#971), so
+# `last_stream` tracks the trailing stream name per cell to keep `counts`
+# aligned with croft's output list.
 counts = {}
+last_stream = {}
+waiting_for_input = None
 displays = {}
 
 
 def forget_outputs(cell_ids):
     for cell_id in cell_ids:
         counts.pop(cell_id, None)
+        last_stream.pop(cell_id, None)
     for display_id in list(displays):
         spots = [s for s in displays[display_id] if s[0] not in cell_ids]
         if spots:
@@ -159,6 +166,7 @@ def on_update(c):
 
 
 def on_iopub(msg):
+    global waiting_for_input
     kind = msg["msg_type"]
     c = msg["content"]
     if kind == "update_display_data":
@@ -175,41 +183,80 @@ def on_iopub(msg):
         emit({"ev": "clear", "id": cell[0]})
     elif kind == "status" and c.get("execution_state") == "idle":
         cells.pop(parent, None)
+        if cell[0] == waiting_for_input:
+            waiting_for_input = None
         emit({"ev": "done", "id": cell[0], "execution_count": cell[1], "status": cell[2]})
     else:
         out = as_output(kind, c)
         if out is not None:
             if kind == "error":
                 cell[2] = "error"
-            index = counts.get(cell[0], 0)
-            counts[cell[0]] = index + 1
-            display_id = c.get("transient", {}).get("display_id")
-            if display_id and kind in ("display_data", "execute_result"):
-                displays.setdefault(display_id, []).append((cell[0], index))
+            if kind == "stream":
+                stream_name = c.get("name", "stdout")
+                if last_stream.get(cell[0]) != stream_name:
+                    counts[cell[0]] = counts.get(cell[0], 0) + 1
+                    last_stream[cell[0]] = stream_name
+            else:
+                last_stream.pop(cell[0], None)
+                index = counts.get(cell[0], 0)
+                counts[cell[0]] = index + 1
+                display_id = c.get("transient", {}).get("display_id")
+                if display_id and kind in ("display_data", "execute_result"):
+                    displays.setdefault(display_id, []).append((cell[0], index))
             emit({"ev": "output", "id": cell[0], "output": out})
 
 
+def on_stdin(msg):
+    global waiting_for_input
+    if msg.get("msg_type") != "input_request":
+        return
+    parent = msg.get("parent_header", {}).get("msg_id")
+    cell = cells.get(parent)
+    if cell is None:
+        return
+    waiting_for_input = cell[0]
+    c = msg.get("content", {})
+    emit(
+        {
+            "ev": "input",
+            "id": waiting_for_input,
+            "prompt": c.get("prompt", ""),
+            "password": bool(c.get("password", False)),
+        }
+    )
+
+
 def settle_lost_cells():
+    global waiting_for_input
+    waiting_for_input = None
     # The old kernel never answers what it was running or had queued, so no
     # idle status will settle those cells: settle them here, as failed, or
     # they show In [*] for good.
     lost = list(cells.values())
     cells.clear()
+    last_stream.clear()
     for cell in lost:
         emit({"ev": "done", "id": cell[0], "execution_count": cell[1], "status": "error"})
 
 
 def handle(req):
+    global waiting_for_input
     op = req.get("op")
     try:
         if op == "execute":
-            msg_id = kc.execute(req.get("code", ""), store_history=True)
+            msg_id = kc.execute(req.get("code", ""), store_history=True, allow_stdin=True)
             cells[msg_id] = [req.get("id", ""), None, "ok"]
+        elif op == "input_reply":
+            # A reply queued before an interrupt cannot answer a later cell.
+            if waiting_for_input is not None and req.get("id") == waiting_for_input:
+                kc.input(req.get("value", ""))
+                waiting_for_input = None
         elif op == "forget":
             # croft dropped these runs' outputs (the cell ran again), so an
             # update has nothing of theirs left to replace.
             forget_outputs(set(req.get("ids", [])))
         elif op == "interrupt":
+            waiting_for_input = None
             km.interrupt_kernel()
         elif op == "restart":
             try:
@@ -245,6 +292,13 @@ def kernel_loop():
         except queue.Empty:
             pass
         except Exception:  # noqa: BLE001 - channel closed on shutdown
+            return
+        # Poll stdin for `input_request` (`input()`, `getpass()`, `pdb`, #972).
+        try:
+            on_stdin(kc.get_stdin_msg(timeout=0))
+        except queue.Empty:
+            pass
+        except Exception:  # noqa: BLE001
             return
         # Execute replies are not needed (iopub carries everything), but
         # they must be read or they pile up for the kernel's lifetime.

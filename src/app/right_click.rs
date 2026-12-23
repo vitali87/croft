@@ -89,6 +89,7 @@ impl App {
         // expression, watch it, or copy the call stack (#1546).
         if in_tree
             && self.sidebar_view == SidebarView::RunDebug
+            && !rect_contains(self.run_debug.last_scrollbar, col, row)
             && let Some(idx) = self.run_debug.debug_row_at(row)
         {
             return Some(MenuTarget::DebugRow(idx));

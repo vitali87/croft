@@ -247,6 +247,8 @@ struct StatusHitAreas {
     diagnostics: Rect,
     /// The running CodeQL query's chip; a click cancels it (#578).
     codeql: Rect,
+    /// The in-flight `.http` request's chip; a click cancels it (#1086).
+    http: Rect,
     /// The croft update pills ("Update ready", the drift rebuild hint); a
     /// click does what the updater chord does (#865).
     update: Rect,
@@ -921,6 +923,11 @@ enum MenuAction {
     CopyDebugExpression(String),
     /// VARIABLES row: watch its `evaluateName`.
     AddDebugWatch(String),
+    /// VARIABLES row: edit its value via DAP `setVariable` / `setExpression` (#976).
+    SetDebugVariable {
+        target: crate::dap::session::VariableTarget,
+        value: String,
+    },
     /// WATCH row: stop watching expression `index`.
     RemoveDebugWatch(usize),
     /// CALL STACK row: copy the whole stack, a frame a line.
@@ -1293,9 +1300,11 @@ enum PromptKind {
 struct Prompt {
     label: String,
     buffer: String,
-    /// Caret as a char index into `buffer`; `usize::MAX` is the end, which is
-    /// where every prompt opens (read it through [`Prompt::caret`]).
+    /// Caret as a char index into `buffer`. `usize::MAX` is the end.
     caret: usize,
+    /// The other end of a selection, also in chars. A rename opens with
+    /// its name selected, ready for typing or pasting a replacement.
+    anchor: Option<usize>,
     kind: PromptKind,
     target_dir: PathBuf,
     error: Option<String>,
@@ -1496,8 +1505,15 @@ struct RunningStatus {
     started: std::time::Instant,
 }
 
+/// Receiver carrying off-thread Explorer symlink target probe results:
+/// `(path, Some(is_dir))` for live links and `(path, None)` for broken ones.
+type TreeSymlinkRx = std::sync::mpsc::Receiver<Vec<(PathBuf, Option<bool>)>>;
+
 pub struct App {
     pub tree: FileTree,
+    /// Off-thread `fs::metadata` probe for Explorer symlinks (#985) so a link
+    /// pointing to a slow or hung mount never stalls startup or the UI thread.
+    tree_symlink_rx: Option<TreeSymlinkRx>,
     pub search: SearchPanel,
     pub remote: RemotePanel,
     pub source_control: SourceControlPanel,
@@ -1549,6 +1565,10 @@ pub struct App {
     /// The Explorer's OUTLINE section, stacked below the file tree: the active
     /// editor's `documentSymbol` tree. See [`OutlinePanel`].
     pub outline: OutlinePanel,
+    /// Cached keys for the active editor's breadcrumbs and sticky-scroll
+    /// headers so steady-state frames skip rebuilding them (#2062).
+    breadcrumbs_cache: Option<language_servers::BreadcrumbCacheKey>,
+    sticky_cache: Option<language_servers::StickyCacheKey>,
     /// The Explorer's TIMELINE section: the active file's git history, fetched
     /// off-thread via [`crate::git::file_history`]. See [`TimelinePanel`].
     pub timeline: TimelinePanel,
@@ -1803,6 +1823,8 @@ pub struct App {
     indent_guides_enabled: bool,
     /// Home walks back one wrapped row per press (`home_walks_wrapped_rows`).
     home_walks_rows: bool,
+    /// Global soft-wrap default, before language and tab overrides.
+    word_wrap: crate::prefs::WordWrap,
     /// Bracket-pair colorization (#131): on by default, copied to every
     /// open tab by `apply_view_prefs` like the indent guides.
     bracket_colors_enabled: bool,
@@ -2352,7 +2374,8 @@ pub struct App {
     /// needs (#263).
     coverage_at: Option<std::time::SystemTime>,
     coverage_lens_path: Option<PathBuf>,
-    coverage_install: Option<String>,
+    /// The missing tool and the install command for the active test root.
+    coverage_install: Option<(&'static str, String)>,
     /// How long one frame may spend serving `croft view` clients (see
     /// `drain_view_requests`). A field so a test on a loaded machine can
     /// stretch it: the fixed 20ms is shorter than one file open there.
@@ -2407,6 +2430,14 @@ pub struct App {
     /// is retried every [`App::HOT_EXIT_DELAY`], not every frame. `None`
     /// once a write lands.
     hot_exit_retry_at: Option<std::time::Instant>,
+    /// When a failed `afterDelay` auto-save may be tried again: backs off by
+    /// [`App::AUTO_SAVE_DELAY`] so a disk error leaves `next_idle_wait` bounded
+    /// rather than spinning on an expired edit deadline.
+    auto_save_retry_at: Option<std::time::Instant>,
+    /// When a watched test rerun blocked by an unavailable runner may probe
+    /// for a runner again, keeping `next_idle_wait` off a 0 ms spin without
+    /// discarding the queued rerun.
+    test_watch_runner_retry_at: Option<std::time::Instant>,
     /// Backups of crofts that are gone whose text this croft restored
     /// (#862). Removed once its own backup holds that text, so a write that
     /// fails never leaves the text in memory only.
@@ -2754,6 +2785,8 @@ pub struct App {
     /// Last Problems row-hint state (`hint_state`, Problems tab visible) read
     /// by [`Self::reread_ui_tooltip`] (#1104).
     problems_hint_view: ((u64, usize, usize, u16, u16), bool),
+    /// Last painted debugger rows used to validate a value tooltip.
+    debug_hint_view: (u64, usize, usize, u16, bool),
     /// The chrome tooltip's final on-screen rect from the most recent render
     /// (after the activity-bar shift / viewport clamp), or `None` when no
     /// tooltip is showing. Read by the post-draw flush so the box can be
@@ -2869,12 +2902,15 @@ pub struct App {
     /// so the seq alone cannot tell tabs apart.
     on_type_request: Option<FileRequest>,
     code_action_request_id: Option<u64>,
+    /// Resolve and execute on the document that offered the action, even
+    /// if a tab switch happened while the server was working (#1001).
+    code_action_path: Option<PathBuf>,
     /// True when the in-flight code-action request is a `codeAction/resolve`
     /// (the reply is one resolved action to apply directly) rather than the
     /// initial `textDocument/codeAction` (whose reply opens the picker).
     code_action_pending_resolve: bool,
-    /// The open buffers' `edit_seq`s when the code-action (or resolve)
-    /// request whose edits are pending went out (#1151).
+    /// The open buffers' `edit_seq`s at the original code-action request.
+    /// Resolving later must not move this baseline (#1151).
     code_action_baseline: Vec<(PathBuf, u64)>,
     /// The actions from the in-flight `textDocument/codeAction` reply, indexed
     /// by the row `id` the Quick Fix [`ListPicker`] presents.
@@ -2948,10 +2984,13 @@ pub struct App {
     /// its PROBLEMS-row spinner runs on, and the flag that keeps the main
     /// loop repainting while it runs. `None` when no fix is streaming.
     problems_fix_started: Option<std::time::Instant>,
-    /// The in-flight `.http` request's channel (#370). One at a time: the
-    /// worker owns the socket, the drain owns the tab, and a second send
+    /// The in-flight `.http` request's handle (#370, #1086). One at a time:
+    /// the worker owns the socket, the drain owns the tab, and a second send
     /// while one runs is refused rather than queued.
-    http_run: Option<std::sync::mpsc::Receiver<HttpRunOutcome>>,
+    http_run: Option<HttpRun>,
+    /// Default timeout in seconds for `.http`/`.rest` requests (#1086):
+    /// `None` uses the 30 s built-in default, `Some(0)` disables the timeout.
+    http_request_timeout_secs: Option<u64>,
     /// The `.http` env files' named environment whose values requests use
     /// (#924), picked with HTTP: Switch Environment; `None` uses only
     /// `$shared` and flat values, as REST Client's "No Environment" does.
@@ -3073,10 +3112,16 @@ pub struct App {
     overlays: OverlayManager,
     /// VS Code-style Cmd+F in-editor find overlay. None when closed.
     pub editor_find: Option<crate::widgets::editor_find::EditorFind>,
+    /// Mode toggles (`Aa`, `ab`, `.*`, `AB`) owned by the editor find bar,
+    /// kept separate from the Search sidebar so workspace regex mode never
+    /// silently breaks in-file Ctrl+F (#947).
+    pub editor_find_opts: crate::search::SearchOpts,
     /// Cmd+F find-in-terminal overlay: searches the active pane's grid +
     /// scrollback (like iTerm2 / Ghostty scrollback search). Reuses the
     /// editor find widget; the replace row is never shown. None when closed.
     pub terminal_find: Option<crate::widgets::editor_find::EditorFind>,
+    /// Mode toggles (`Aa`, `ab`, `.*`) owned by the terminal find bar (#947).
+    pub terminal_find_opts: crate::search::SearchOpts,
     /// The pane index `terminal_find` opened on. Find is bound to that pane
     /// like quick-select and copy mode: a gesture that activates a sibling
     /// closes it (per-frame invariant in `sync_focus_flags`), so its
@@ -3288,6 +3333,13 @@ pub struct App {
     pub watch_exprs: Vec<String>,
     /// Latest evaluate result per expression: `(value, success)`.
     pub watch_vals: std::collections::HashMap<String, (String, bool)>,
+    /// Non-zero `variablesReference` returned by the latest `evaluate` for
+    /// structured watch results (#1405). Frame/stop-scoped.
+    pub watch_refs: std::collections::HashMap<String, i64>,
+    /// Watch expressions the user has expanded (#1405), keyed by expression so
+    /// an expanded watch stays open and re-fetches children across stops even
+    /// when the adapter mints a fresh `variablesReference`.
+    pub watch_expanded: std::collections::HashSet<String>,
     /// The previous stop's values, for the changed-value highlight.
     watch_prev: std::collections::HashMap<String, String>,
     /// Armed by every `Stopped` event, consumed by the first
@@ -3427,6 +3479,8 @@ pub struct App {
     /// Exact dirty hit files that the pending Replace All will skip (#1052),
     /// named in the confirmation modal before writing.
     pending_replace_all_skipped: Vec<PathBuf>,
+    /// Aliases that resolve outside the workspace, read-only for Replace All.
+    pending_replace_all_outside: Vec<PathBuf>,
     /// Cached workspace file index. Built lazily on first Cmd+P and
     /// shared across reopens so repeated invocations are instant.
     file_finder_index: Option<std::sync::Arc<Vec<crate::file_index::FileEntry>>>,
@@ -3696,7 +3750,7 @@ struct LspQuestion {
     server: String,
     text: String,
     actions: Vec<lsp_types::MessageActionItem>,
-    reply: tokio::sync::oneshot::Sender<Option<lsp_types::MessageActionItem>>,
+    reply: LspAnswer,
 }
 
 /// An accepted completion waiting on the auto-import its server sends only
@@ -3784,7 +3838,8 @@ impl App {
         // and is safe even while another croft session is live: only processes
         // reparented to init are touched. See `crate::dap::reaper`.
         crate::dap::reaper::reap_orphaned_js_debug_async(std::time::Duration::ZERO);
-        let tree = FileTree::new(root.clone());
+        let tree = FileTree::new_deferred_symlinks(root.clone());
+        let tree_symlink_rx = Self::spawn_tree_symlink_probe(tree.take_pending_symlinks());
         let search = SearchPanel::new(root.clone());
         let remote = RemotePanel::new();
         let source_control = SourceControlPanel::new();
@@ -3958,6 +4013,7 @@ impl App {
         let terminal_restore_respawns = session.is_remote;
         let mut app = Self {
             tree,
+            tree_symlink_rx,
             search,
             remote,
             source_control,
@@ -4092,6 +4148,7 @@ impl App {
             provenance_overlay: false,
             indent_guides_enabled: !built.disable_indent_guides,
             home_walks_rows: built.home_walks_wrapped_rows,
+            word_wrap: built.word_wrap,
             bracket_colors_enabled: !built.disable_bracket_colors,
             whitespace_mode: crate::widgets::editor::WhitespaceMode::from_pref(
                 &built.render_whitespace,
@@ -4125,6 +4182,8 @@ impl App {
             voice_ready: None,
             editor,
             editor_layout: editor_layout::EditorLayout::single(),
+            breadcrumbs_cache: None,
+            sticky_cache: None,
             force_save_armed: false,
             sudo_save_armed: None,
             pending_sudo_saves: Vec::new(),
@@ -4295,6 +4354,8 @@ impl App {
             hot_exit_dir: data_dir.as_deref().map(|dir| dir.join("hot-exit")),
             hot_exit_written: None,
             hot_exit_retry_at: None,
+            auto_save_retry_at: None,
+            test_watch_runner_retry_at: None,
             hot_exit_consumed: Vec::new(),
             hot_exit_unremoved: Vec::new(),
             exit_notes: Vec::new(),
@@ -4454,7 +4515,9 @@ impl App {
                 overlays
             },
             editor_find: None,
+            editor_find_opts: crate::search::SearchOpts::default(),
             terminal_find: None,
+            terminal_find_opts: crate::search::SearchOpts::default(),
             terminal_find_pane: 0,
             terminal_find_match: None,
             terminal_quick_select: None,
@@ -4547,6 +4610,8 @@ impl App {
             pending_cargo_launches: Vec::new(),
             watch_exprs: Vec::new(),
             watch_vals: std::collections::HashMap::new(),
+            watch_refs: std::collections::HashMap::new(),
+            watch_expanded: std::collections::HashSet::new(),
             watch_prev: std::collections::HashMap::new(),
             watch_baseline_pending: false,
             zoxide_jump: None,
@@ -4586,6 +4651,7 @@ impl App {
             edit_wait_return_pane: std::collections::HashMap::new(),
             pending_replace_all: None,
             pending_replace_all_skipped: Vec::new(),
+            pending_replace_all_outside: Vec::new(),
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
@@ -4609,6 +4675,7 @@ impl App {
             column_select_mode: built.column_select_mode,
             on_type_request: None,
             code_action_request_id: None,
+            code_action_path: None,
             code_action_pending_resolve: false,
             code_action_baseline: Vec::new(),
             pending_code_actions: Vec::new(),
@@ -4650,6 +4717,7 @@ impl App {
             pending_bookmarks: Vec::new(),
             problems_fix_started: None,
             http_run: None,
+            http_request_timeout_secs: built.http_request_timeout_secs,
             http_environment: None,
             pending_color_presentations: Vec::new(),
             pending_color_context: None,
@@ -4664,6 +4732,7 @@ impl App {
             ui_tooltip_label: None,
             search_hint_view: (0, 0, false),
             problems_hint_view: ((0, 0, 0, 0, 0), false),
+            debug_hint_view: (0, 0, 0, 0, false),
             ui_tooltip_area: None,
             update_card_rect: None,
             definition_request_id: None,
@@ -4845,9 +4914,24 @@ impl App {
     }
 
     fn sync_open_file_poll_mtime(&mut self) {
+        self.sync_open_file_poll_mtime_with_pending(crate::startup_gate::first_frame_pending());
+    }
+
+    pub(super) fn sync_open_file_poll_mtime_with_pending(&mut self, first_frame_pending: bool) {
         let paths = self.polled_open_file_paths();
         self.fs_watch.sync_open_file_mtime(&paths);
+        if !first_frame_pending {
+            let ec_paths = self.polled_editorconfig_paths();
+            self.fs_watch.ensure_editorconfig_baseline(&ec_paths);
+        }
         self.sync_run_debug_if_file_changed();
+    }
+
+    pub(super) fn sync_editorconfig_poll_mtimes(&mut self) {
+        if !crate::startup_gate::first_frame_pending() {
+            let ec_paths = self.polled_editorconfig_paths();
+            self.fs_watch.sync_editorconfig_mtimes(&ec_paths);
+        }
     }
 
     /// The repository toplevel owning the workspace, from the git worker's
@@ -5087,7 +5171,14 @@ impl App {
             for ed in &mut group.editors {
                 ed.show_indent_guides = self.indent_guides_enabled;
                 ed.show_bracket_colors = self.bracket_colors_enabled;
-                ed.whitespace_mode = whitespace_mode_in(langs, ws_global, editor_scope_id(ed));
+                let scope = editor_scope_id(ed);
+                ed.whitespace_mode = whitespace_mode_in(langs, ws_global, scope);
+                ed.set_wrap_default(
+                    langs
+                        .get(scope)
+                        .and_then(|p| p.word_wrap)
+                        .unwrap_or(self.word_wrap),
+                );
                 ed.home_walks_rows = self.home_walks_rows;
                 ed.rulers.clone_from(&self.rulers);
                 ed.line_numbers = self.line_numbers;
@@ -5508,6 +5599,20 @@ pub struct RunSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+}
+
+/// Handle for an in-flight `.http`/`.rest` request (#370, #1086).
+struct HttpRun {
+    rx: std::sync::mpsc::Receiver<HttpRunOutcome>,
+    raw_line: String,
+    started: std::time::Instant,
+    cancel: crate::net::RequestCancel,
+}
+
+impl Drop for HttpRun {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// What the `.http` worker hands back (#370): the file it ran from, the
@@ -6150,21 +6255,60 @@ impl App {
 
     /// Compute the maximum time `idle_wait::poll` may sleep before servicing
     /// periodic timers. When quiescent (no spinners, recent edits, hover dwells,
-    /// or non-notifying jobs) keep a one-second ceiling. SIGWINCH can be
-    /// queued by crossterm without making stdin or the wake pipe readable.
-    fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
+    /// armed timers, or non-notifying jobs) keep a one-second ceiling. SIGWINCH
+    /// can be queued by crossterm without making stdin or the wake pipe readable.
+    pub(super) fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
         let now = std::time::Instant::now();
-        let mut deadline = self.redaction_reveal_until;
-        if self.hot_exit_dir.is_some()
-            && (self.unsaved_stamp() != self.hot_exit_written || !self.hot_exit_consumed.is_empty())
+        let mut deadline: Option<std::time::Instant> = None;
+        let mut cap = |at: std::time::Instant| {
+            deadline = Some(deadline.map_or(at, |cur| cur.min(at)));
+        };
+        if let Some(until) = self.redaction_reveal_until {
+            cap(until);
+        }
+        if let Some(due) = self.next_hot_exit_deadline(now) {
+            cap(due);
+        }
+        if let Some(due) = self.next_auto_save_deadline() {
+            cap(due);
+        }
+        if let Some(until) = self.zen_hint_until {
+            cap(until);
+        }
+        if let Some(leader) = &self.cmd_k_leader {
+            cap(leader.at + CMD_K_LEADER_TIMEOUT);
+        }
+        if let Some((until, _)) = &self.cmd_k_miss_note {
+            cap(*until);
+        }
+        if let Some(until) = self.screencast.next_expiry() {
+            cap(until);
+        }
+        if let Some(toast) = &self.port_toast {
+            cap(toast.shown_at + PORT_TOAST_TTL);
+        }
+        if self.testing.watch.scope().is_some()
+            && !self.testing.is_busy()
+            && let Some(due) = self.testing.watch.due_at()
         {
-            // The backup waits for both the newest edit and any retry delay.
-            let backup = self
-                .newest_unsaved_edit()
-                .map(|edit| edit + Self::HOT_EXIT_DELAY)
-                .max(self.hot_exit_retry_at)
-                .unwrap_or(now);
-            deadline = Some(deadline.map_or(backup, |at| at.min(backup)));
+            cap(self
+                .test_watch_runner_retry_at
+                .map_or(due, |retry| due.max(retry)));
+        }
+        if self.agent_ledger_store.is_some()
+            && self.agent_ledger.generation() != self.agent_ledger_saved.0
+        {
+            cap(self.agent_ledger_saved.1 + Duration::from_secs(1));
+        }
+        if self.pair.proactive_navigator_enabled
+            && self.pair.host.as_ref().is_some_and(|h| !h.is_busy())
+            && self.editor.comment_focus.is_none()
+            && self.input_prompt.is_none()
+            && let (Some(edited), Some(path)) =
+                (self.editor.last_edit_at, self.editor.path.as_ref())
+            && self.pair.proactive_scanned.get(path) != Some(&self.editor.edit_seq)
+        {
+            cap(edited + PROACTIVE_PAUSE);
         }
         let remaining = deadline.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
         let fast = Duration::from_millis(64);
@@ -6178,6 +6322,17 @@ impl App {
             || self.minimap.glow_deferred
             || self.hover.dwell.is_armed()
             || self.tab_hover.is_armed()
+            || self.ui_hover.is_armed()
+            || self.sidebar_dwell.armed()
+            || self.ws_symbols_pending.is_some()
+            || self.pending_file_move.is_some()
+            || (self.occ_observed.is_some()
+                && self.occurrences_request.is_none()
+                && now.saturating_duration_since(self.occ_observed_at) < Duration::from_millis(250))
+            || (self.linked_observed.is_some()
+                && !self.linked_asked
+                && now.saturating_duration_since(self.linked_observed_at)
+                    < Duration::from_millis(250))
             || self.blame_in_flight.is_some()
             || self.blame_hover.is_some()
             || self.git_net_job.is_some()
@@ -6190,11 +6345,16 @@ impl App {
             || self.install_session.is_some()
             || self.connect_dialog.is_some()
             || self.update_watch.is_some()
+            || self.inline_job.is_some()
+            || self
+                .zoxide_jump
+                .as_ref()
+                .is_some_and(|j| j.install_state == crate::zoxide::InstallState::Running)
             || self.testing.is_busy()
             || self
                 .editor
                 .last_edit_at
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
         {
             return fast.min(remaining);
         }

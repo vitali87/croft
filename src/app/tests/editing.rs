@@ -904,6 +904,76 @@ fn auto_indent_from_enter_clears_on_move_or_tab_switch() {
     );
 }
 
+/// A Russian layout sends the Cyrillic letter even with Ctrl, Alt or Cmd
+/// held: those chords mean the US key under it, while a bare letter stays
+/// text.
+#[test]
+fn a_russian_layout_reaches_the_shortcuts_of_the_us_keys() {
+    use super::super::key_input::latin_for_layout;
+    let code = |c, m| latin_for_layout(key(KeyCode::Char(c), m), false);
+    assert_eq!(
+        code('л', KeyModifiers::CONTROL),
+        key(KeyCode::Char('k'), KeyModifiers::CONTROL)
+    );
+    assert_eq!(
+        code('Л', KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+        key(
+            KeyCode::Char('K'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )
+    );
+    assert_eq!(
+        code('х', KeyModifiers::ALT),
+        key(KeyCode::Char('['), KeyModifiers::ALT)
+    );
+    assert_eq!(
+        code('ё', KeyModifiers::SUPER),
+        key(KeyCode::Char('`'), KeyModifiers::SUPER)
+    );
+    // Text stays text; so do keys that are not on the Russian layout.
+    assert_eq!(
+        code('л', KeyModifiers::NONE),
+        key(KeyCode::Char('л'), KeyModifiers::NONE)
+    );
+    assert_eq!(
+        code('é', KeyModifiers::CONTROL),
+        key(KeyCode::Char('é'), KeyModifiers::CONTROL)
+    );
+    // The second key of a `Cmd+K` chord is a command key with no modifier.
+    assert_eq!(
+        latin_for_layout(key(KeyCode::Char('т'), KeyModifiers::NONE), true),
+        key(KeyCode::Char('n'), KeyModifiers::NONE)
+    );
+}
+
+/// `Ctrl+л` (`Cmd+л` on macOS) leads and `т` answers it as `n` does (a sticky note on the
+/// line); typing Russian without a modifier still types it.
+#[test]
+fn a_russian_layout_runs_the_cmd_k_chords() {
+    // Cmd leads on macOS; elsewhere Ctrl does.
+    let lead = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
+    let mut app = editor_app_with_lines(&["one"]);
+    app.handle_key(key(KeyCode::Char('л'), lead)).unwrap();
+    assert!(app.cmd_k_leader.is_some(), "Cmd/Ctrl+л arms the leader");
+    app.handle_key(key(KeyCode::Char('т'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_none());
+    assert!(
+        !app.status.contains("is not a command"),
+        "the chord ran: {}",
+        app.status
+    );
+
+    let mut app = editor_app_with_lines(&["one"]);
+    app.handle_key(key(KeyCode::Char('ж'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "жone");
+}
+
 /// #843: `Ctrl/Cmd+Shift+K` delete the line without arming `Cmd+K`, `Ctrl+Alt+K`
 /// never leads, `Ctrl+K` / `KillToEndOfLine` kill to EOL (no-op at EOL), and
 /// `Ctrl+U` kills to start of line.
@@ -2270,6 +2340,67 @@ fn tab_expands_user_snippets_variables_scopes_and_array_prefixes() {
     assert_eq!(tab_after("App.jsx", "clg"), "console.log()");
     assert!(!tab_after("app.js", "rfc").contains("function"));
     assert!(!tab_after("App.jsx", "ifm").contains("__main__"));
+}
+
+/// #914: end-to-end snippet expansion with `$TM_FILENAME` and repeated `$1`
+/// mirrors typing, Backspace, and paste across both occurrences, and Tab / Esc
+/// collapses the mirror carets cleanly.
+#[test]
+fn snippet_with_variables_and_repeated_stop_mirrors_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "t.py", "");
+    app.snippets = crate::snippets::SnippetSet::from_json(
+        r#"{ "Mirror": { "prefix": "mirror", "body": "${1:x} = ${1:x} + 1  # $TM_FILENAME", "scope": "python" } }"#,
+    );
+    for c in "mirror".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "x = x + 1  # t.py");
+    assert!(app.editor.snippet_active());
+    assert!(app.editor.has_multi_cursor());
+
+    // Type `countx`, then Backspace the `x` — both occurrences mirror live.
+    for c in "countx".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "count = count + 1  # t.py");
+
+    // Tab advances to the implicit `$0` at the end and collapses mirror carets.
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.snippet_active());
+    assert!(!app.editor.has_multi_cursor());
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 25));
+
+    app.editor.lines = vec![String::new()];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    app.expand_snippet("$1 = $1 + 1", 0);
+    app.handle_paste("stock");
+    assert_eq!(app.editor.lines[0], "stock = stock + 1");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.has_multi_cursor());
+
+    // Esc mid-snippet cancels the session and collapses the mirror carets too.
+    app.editor.lines = vec![String::new()];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    for c in "mirror".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.has_multi_cursor());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.snippet_active());
+    assert!(!app.editor.has_multi_cursor());
 }
 
 /// #1484: repo snippets load from `.vscode/*.code-snippets` and

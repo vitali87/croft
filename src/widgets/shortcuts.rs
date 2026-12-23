@@ -295,7 +295,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             },
             ShortcutEntry {
                 keys: "Esc",
-                description: "Close this panel (or clear selection / dismiss menus)",
+                description: "Close this panel, clear selection, dismiss menus or cancel a pending HTTP request",
                 handler: "",
             },
         ],

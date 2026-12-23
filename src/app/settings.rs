@@ -298,6 +298,22 @@ impl App {
                 ),
             },
             ListRow {
+                id: String::from("toggle:word_wrap"),
+                label: format!(
+                    "Editor: Word Wrap: {}{}",
+                    self.word_wrap.label(),
+                    prov("word_wrap")
+                ),
+            },
+            ListRow {
+                id: String::from("toggle:minimap"),
+                label: format!(
+                    "Editor: Minimap: {}{}",
+                    on_off(self.minimap.visible),
+                    prov("layout")
+                ),
+            },
+            ListRow {
                 id: String::from("toggle:render_whitespace"),
                 label: format!(
                     "Editor: Render Whitespace: {}{}",
@@ -437,6 +453,20 @@ impl App {
         );
     }
 
+    /// Change the saved default from the Settings hub. The palette's
+    /// Toggle Word Wrap command still applies to the active tab alone.
+    pub(super) fn cycle_word_wrap_default(&mut self) {
+        self.word_wrap = self.word_wrap.next();
+        self.apply_view_prefs();
+        self.status = format!("Word wrap default: {}", self.word_wrap.label());
+        if !cfg!(test) || self.config_dir != crate::paths::config_dir() {
+            self.report_unsaved_setting(crate::prefs::save_word_wrap_in(
+                &self.config_dir,
+                self.word_wrap,
+            ));
+        }
+    }
+
     /// Backing `Prefs` key, human label, next JSON value, and next display
     /// string for every persisted toggle row in [`Self::open_settings_view`]
     /// (#1055). Session-only toggles (`code_lens`, `terminal_suggestions`)
@@ -508,6 +538,27 @@ impl App {
                     "Bracket Pair Colorization",
                     serde_json::Value::Bool(!next),
                     on_off(next),
+                ))
+            }
+            "toggle:word_wrap" => {
+                let next = self.word_wrap.next().label();
+                Some(("word_wrap", "Word Wrap", next.into(), next.to_string()))
+            }
+            "toggle:minimap" => {
+                if crate::config_layers::layer_of(&self.settings_provenance, "layout")
+                    <= crate::config_layers::LayerKind::User
+                {
+                    return None; // Use the normal Customize Layout toggle.
+                }
+                // An override of layout replaces the whole object. Keep
+                // the rest of the winning layer's chrome choices intact.
+                let mut layout = self.merged_settings_for_hub().prefs.layout;
+                layout.minimap = !self.minimap.visible;
+                Some((
+                    "layout",
+                    "Minimap",
+                    serde_json::to_value(layout).ok()?,
+                    on_off(layout.minimap),
                 ))
             }
             "toggle:render_whitespace" => {
@@ -723,6 +774,13 @@ impl App {
         self.config_watch.set_paths(watch_paths);
         self.settings_provenance = merged.provenance;
         self.apply_merged_settings(&merged.prefs);
+        if row_id == "toggle:minimap" {
+            // Other layout keys normally take effect on the next launch.
+            self.minimap.visible = merged.prefs.layout.minimap;
+            if !self.minimap.visible {
+                self.disable_minimap_image();
+            }
+        }
         self.status = if already_there {
             format!("{name}: {val_label} (saved to {target_label})")
         } else {
@@ -1428,6 +1486,9 @@ impl App {
     pub(super) fn reload_config_for_path(&mut self, path: &std::path::Path) {
         // Applied now, so the config watch does not reload it a second time.
         self.config_watch.note(path);
+        if path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")) {
+            self.refresh_open_tabs_editorconfig();
+        }
         if path == crate::keymap::keybindings_path() {
             // The non-reporting loader: this path needs the warnings itself
             // for the status summary below, and `load` would print each one to
@@ -1734,6 +1795,7 @@ impl App {
         self.fleet_groups = p.fleet_groups.clone();
         self.code_scanning = p.code_scanning;
         self.multiline_paste_warning = p.terminal_multiline_paste_warning;
+        self.http_request_timeout_secs = p.http_request_timeout_secs;
         let was_excluded = std::mem::replace(
             &mut self.remote_offer_excluded,
             p.remote_offer_excluded_hosts.clone(),
@@ -1801,6 +1863,7 @@ impl App {
         self.editor.blame_enabled = self.inline_blame_enabled;
         self.indent_guides_enabled = !p.disable_indent_guides;
         self.home_walks_rows = p.home_walks_wrapped_rows;
+        self.word_wrap = p.word_wrap;
         self.bracket_colors_enabled = !p.disable_bracket_colors;
         self.whitespace_mode =
             crate::widgets::editor::WhitespaceMode::from_pref(&p.render_whitespace);

@@ -2916,6 +2916,12 @@ commands! {
         title: "File: Compare Active File with Clipboard",
         hint: "Cmd+K Cmd+C",
     }
+    /// Cancel the in-flight `.http`/`.rest` request (#1086).
+    CancelHttpRequest {
+        id: "http_cancel_request",
+        title: "HTTP: Cancel Request",
+        hint: "Esc",
+    }
     EditorCut {
         id: "cut",
         title: "Cut",

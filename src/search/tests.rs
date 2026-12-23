@@ -847,6 +847,8 @@ fn search_worker_loop_applies_dirty_buffers_set_root_and_set_filter() {
     let dir_a = TempDir::new().unwrap();
     let a_path = dir_a.path().join("a.txt");
     write(&a_path, "oldname\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&a_path, dir_a.path().join("alias.txt")).unwrap();
     let dir_b = TempDir::new().unwrap();
     write(&dir_b.path().join("keep.rs"), "the needle is here\n");
     write(&dir_b.path().join("skip.md"), "the needle is here\n");
@@ -1635,6 +1637,46 @@ fn the_scan_prefilter_never_hides_a_real_match() {
     };
     assert!(line_may_match("ERROR here", "error", ci), "case folds");
     assert!(!line_may_match("ERROR here", "warning", ci));
+}
+
+#[cfg(unix)]
+#[test]
+fn search_workspace_follows_symlinked_files_and_folders_and_survives_cycles() {
+    use std::os::unix::fs::symlink;
+    let outer = TempDir::new().unwrap();
+    let root = outer.path().join("ws");
+    let shared = outer.path().join("shared_lib");
+    let linked_target = outer.path().join("outside.txt");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+
+    write(&shared.join("helpers.py"), "SHARED_MARKER = 1\n");
+    write(&linked_target, "SHARED_MARKER_FILE = 2\n");
+
+    symlink(&shared, root.join("shared")).unwrap();
+    symlink(&linked_target, root.join("link.txt")).unwrap();
+    symlink(outer.path().join("missing.txt"), root.join("broken.txt")).unwrap();
+    symlink(&root, root.join("loop_dir")).unwrap();
+
+    let hits = search_workspace(&root, "SHARED_MARKER", SearchOpts::default());
+    let rels: Vec<String> = hits
+        .iter()
+        .map(|h| {
+            h.path
+                .strip_prefix(&root)
+                .unwrap_or(&h.path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert!(
+        rels.iter().any(|r| r == "shared/helpers.py"),
+        "search must descend into symlinked folders: {rels:?}"
+    );
+    assert!(
+        rels.iter().any(|r| r == "link.txt"),
+        "search must scan symlinked files: {rels:?}"
+    );
 }
 
 /// Long repetitive case-insensitive ASCII needles use KMP in highlight

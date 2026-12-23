@@ -30,6 +30,7 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
                 label: String::from("New File"),
                 buffer: String::new(),
                 caret: usize::MAX,
+                anchor: None,
                 kind: PromptKind::Create(CreateKind::File),
                 target_dir: app.workspace_root().to_path_buf(),
                 error: None,

@@ -329,6 +329,14 @@ impl App {
         name: &str,
     ) -> Option<crate::testing::failure_site::FailureSite> {
         use crate::testing::failure_site::is_failure_banner;
+        if let Some(failure) = self.testing.failure(name) {
+            return failure.site.as_ref().map(|(file, line)| {
+                crate::testing::failure_site::FailureSite {
+                    file: file.clone(),
+                    line: *line,
+                }
+            });
+        }
         let lines = crate::output::snapshot(crate::output::CHANNEL_TESTS)?;
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         // Walk backwards to the most recent BANNER for this test, so a

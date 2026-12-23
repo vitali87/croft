@@ -211,15 +211,9 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Write `bytes` to `path` directly inside `scratch` with no-follow semantics:
-/// verifies `scratch` is a private (`0o700`), owner-owned real directory,
-/// refuses any symlink at `path`, reuses an existing owner-owned regular file,
-/// and creates new files with `O_CREAT | O_EXCL` (`0o600` on unix).
-pub(crate) fn write_private_no_follow(
-    scratch: &Path,
-    path: &Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
+/// Whether this private scratch entry can be reused. The notebook renderer
+/// can skip decoding a large plot only after the same checks as a write.
+pub(crate) fn private_scratch_file_exists(scratch: &Path, path: &Path) -> std::io::Result<bool> {
     ensure_private_dir(scratch)?;
     if path.parent() != Some(scratch) {
         return Err(std::io::Error::other(format!(
@@ -229,12 +223,10 @@ pub(crate) fn write_private_no_follow(
         )));
     }
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(std::io::Error::other(format!(
-                "refusing to follow symlink at {}",
-                path.display()
-            )));
-        }
+        Ok(m) if m.file_type().is_symlink() => Err(std::io::Error::other(format!(
+            "refusing to follow symlink at {}",
+            path.display()
+        ))),
         Ok(m) if m.is_file() => {
             #[cfg(unix)]
             {
@@ -247,16 +239,28 @@ pub(crate) fn write_private_no_follow(
                     )));
                 }
             }
-            return Ok(());
+            Ok(true)
         }
-        Ok(_) => {
-            return Err(std::io::Error::other(format!(
-                "{} exists and is not a regular file",
-                path.display()
-            )));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Ok(_) => Err(std::io::Error::other(format!(
+            "{} exists and is not a regular file",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `bytes` to `path` directly inside `scratch` with no-follow semantics:
+/// verifies `scratch` is a private (`0o700`), owner-owned real directory,
+/// refuses any symlink at `path`, reuses an existing owner-owned regular file,
+/// and creates new files with `O_CREAT | O_EXCL` (`0o600` on unix).
+pub(crate) fn write_private_no_follow(
+    scratch: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if private_scratch_file_exists(scratch, path)? {
+        return Ok(());
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);

@@ -77,6 +77,9 @@ pub struct OutlinePanel {
     file_generation: u64,
     /// The `file_generation` this view's scroll was taken against.
     view_generation: u64,
+    /// Bumped whenever `path` or `symbols` change (including same-file symbol
+    /// refreshes), so breadcrumb and sticky-scroll caches skip unchanged frames.
+    revision: u64,
 }
 
 /// One host's view of the outline: its scroll and the rects its last render
@@ -138,7 +141,13 @@ impl OutlinePanel {
             followed: None,
             file_generation: 0,
             view_generation: 0,
+            revision: 0,
         }
+    }
+
+    /// Monotonic counter bumped whenever the outline's path or symbols change.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Exchange this panel's view (scroll and hit rects) with `view`. Call it
@@ -249,6 +258,7 @@ impl OutlinePanel {
         let same_file = self.path.as_ref() == Some(&path);
         self.path = Some(path);
         self.symbols = symbols;
+        self.revision = self.revision.wrapping_add(1);
         if !same_file {
             self.new_file_generation();
         } else if self.current.is_some_and(|i| i >= self.symbols.len()) {
@@ -260,6 +270,7 @@ impl OutlinePanel {
     pub fn clear(&mut self) {
         self.path = None;
         self.symbols.clear();
+        self.revision = self.revision.wrapping_add(1);
         self.new_file_generation();
         self.loaded = false;
         self.failed = false;
@@ -448,7 +459,7 @@ impl OutlinePanel {
             cx.theme,
             !self.collapsed,
             &crate::i18n::tr("OUTLINE"),
-            Vec::new(),
+            &[],
             crate::widgets::hover::contains(header_row, cx.pointer),
         );
         self.last_header_row = header_y;

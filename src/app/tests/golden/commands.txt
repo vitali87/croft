@@ -500,9 +500,10 @@
 497 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
 498 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
 499 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
-500 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
-501 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
-502 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
+500 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
+501 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
+502 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
+503 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar
