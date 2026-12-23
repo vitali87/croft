@@ -151,6 +151,7 @@ impl App {
             return true;
         }
         if self.input_prompt.is_none()
+            && self.list_picker.is_none()
             && let Some(ed) = self.settings_editor.as_mut()
         {
             ed.type_query_text(&text);

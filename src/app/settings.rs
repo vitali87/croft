@@ -227,8 +227,8 @@ impl App {
         self.overlays.activity.request_clear();
     }
 
-    /// Preferences: Open Settings — a searchable hub over the toggleable
-    /// settings plus shortcuts to the raw JSON files and the theme picker. Each
+    /// Preferences: Open Settings — search the settings table alongside quick
+    /// toggles and shortcuts to the raw JSON files and the theme picker. Each
     /// toggle row shows its current value; confirming a toggle flips it live and
     /// reopens the hub so the change is visible and more can be flipped.
     pub fn open_settings_view(&mut self) {
@@ -244,7 +244,7 @@ impl App {
                 other => format!("  · {}", other.label()),
             }
         };
-        let rows = vec![
+        let mut rows = vec![
             ListRow {
                 id: String::from("toggle:auto_close_pairs"),
                 label: format!(
@@ -398,6 +398,10 @@ impl App {
                 label: format!("Color Theme: {}{}", self.theme.label(), prov("theme")),
             },
             ListRow {
+                id: String::from("cmd:open_settings_editor"),
+                label: String::from("Browse all settings and edit layers…"),
+            },
+            ListRow {
                 id: String::from("cmd:open_settings_json"),
                 label: String::from("Open User Settings (JSON)"),
             },
@@ -447,6 +451,26 @@ impl App {
                 ),
             },
         ];
+        // Preserve the hub's fast toggles and their layer-aware writes.
+        // The remaining entries open the same controls as Settings (UI).
+        let quick: std::collections::BTreeSet<_> = rows
+            .iter()
+            .filter_map(|row| self.settings_hub_toggle_spec(&row.id).map(|s| s.0))
+            .chain(["theme"])
+            .collect();
+        let mut more: Vec<_> = crate::settings_table::SETTINGS
+            .iter()
+            .filter(|entry| !quick.contains(entry.key))
+            .filter_map(|entry| {
+                let help = crate::settings_table::help(entry.key)?;
+                Some(ListRow {
+                    id: format!("setting:{}", entry.key),
+                    label: format!("{}  ·  {}", help.title, help.description),
+                })
+            })
+            .collect();
+        more.sort_by(|a, b| a.label.cmp(&b.label));
+        rows.extend(more);
         self.open_list_picker(
             ListPicker::new(ListPurpose::Settings, "Settings", rows),
             "No settings",
@@ -860,7 +884,14 @@ impl App {
             self.status = e;
             return;
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.status = format!("{}: {e}", path.display());
+                return;
+            }
+        };
         let new = match crate::settings_editor::set_key(&text, key, value) {
             Ok(t) => t,
             Err(e) => {
@@ -964,7 +995,14 @@ impl App {
             ),
             _ => (self.user_settings_dir().join("config.json"), "user"),
         };
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.status = format!("{}: {e}", path.display());
+                return;
+            }
+        };
         let new = match crate::settings_editor::remove_key(
             &text,
             key,
@@ -1010,12 +1048,68 @@ impl App {
         };
     }
 
+    /// Keep the settings filter and target layer while an input or choice
+    /// picker is on top. Opening a choice does not write a value.
+    pub(super) fn edit_selected_setting(&mut self, step: bool) {
+        use crate::settings_editor::Kind;
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let Some(row) = self
+            .settings_editor
+            .as_ref()
+            .and_then(|ed| ed.selected_row())
+            .cloned()
+        else {
+            return;
+        };
+        match &row.kind {
+            Kind::Choice(choices) if !step => {
+                let now = row.value.as_str().unwrap_or_default();
+                let selected = choices.iter().position(|value| value == now).unwrap_or(0);
+                let rows = choices
+                    .iter()
+                    .map(|value| ListRow {
+                        id: value.clone(),
+                        label: if value.is_empty() {
+                            row.label(&serde_json::Value::Null)
+                        } else {
+                            value.clone()
+                        },
+                    })
+                    .collect();
+                let mut picker = ListPicker::new(ListPurpose::SettingChoice, row.help.title, rows);
+                picker.selected = selected;
+                self.open_list_picker(picker, "No choices available");
+            }
+            Kind::Bool | Kind::Choice(_) => {
+                if let Some(v) = crate::settings_editor::next_value(&row) {
+                    self.write_setting(&row.key, v);
+                }
+            }
+            Kind::Number | Kind::Text => {
+                use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+                let now = if row.value.is_null() || row.value == "" {
+                    String::new()
+                } else {
+                    crate::settings_editor::display(&row.value)
+                };
+                self.open_input_prompt(
+                    InputPrompt::new(
+                        InputPurpose::SettingValue { key: row.key },
+                        row.help.title.to_string(),
+                        String::from("new value"),
+                    )
+                    .with_value(now),
+                );
+            }
+            Kind::Json => self.open_setting_in_json(&row.key),
+        }
+    }
+
     /// Keys while the Settings editor is open (#612): typing searches, Enter
     /// edits the selected setting, Del resets it (#1655), Tab switches
     /// between the user and the workspace layer.
     pub(super) fn handle_settings_editor_key(&mut self, key: KeyEvent) {
         use crate::config_layers::LayerKind;
-        use crate::settings_editor::Kind;
         let Some(ed) = self.settings_editor.as_mut() else {
             return;
         };
@@ -1032,40 +1126,8 @@ impl App {
                     LayerKind::Workspace
                 };
             }
-            (KeyCode::Enter, _) => {
-                let Some(row) = ed.selected_row().cloned() else {
-                    return;
-                };
-                match row.kind {
-                    Kind::Bool | Kind::Choice(_) => {
-                        if let Some(v) = crate::settings_editor::next_value(&row) {
-                            self.write_setting(&row.key, v);
-                        }
-                    }
-                    Kind::Number | Kind::Text => {
-                        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-                        // An unset optional setting, or an empty one,
-                        // opens empty, not on the `(default)` label, which
-                        // typing would extend and which, confirmed as is,
-                        // would unset an explicitly empty `review_ai_prefix`.
-                        let now = if row.value.is_null() || row.value == "" {
-                            String::new()
-                        } else {
-                            crate::settings_editor::display(&row.value)
-                        };
-                        self.open_input_prompt(
-                            InputPrompt::new(
-                                InputPurpose::SettingValue {
-                                    key: row.key.clone(),
-                                },
-                                row.key.replace('_', " "),
-                                String::from("new value"),
-                            )
-                            .with_value(now),
-                        );
-                    }
-                    Kind::Json => self.open_setting_in_json(&row.key),
-                }
+            (KeyCode::Enter, modifiers) => {
+                self.edit_selected_setting(modifiers.contains(KeyModifiers::SHIFT))
             }
             (KeyCode::Delete, _) => {
                 if let Some(key) = ed.selected_row().map(|r| r.key.clone()) {

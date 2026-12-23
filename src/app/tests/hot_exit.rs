@@ -414,6 +414,23 @@ fn settings_input_prompts_and_connect_dialog_are_announced() {
     );
     app.settings_editor.as_mut().unwrap().target = crate::config_layers::LayerKind::Workspace;
     assert_eq!(app.a11y_snapshot().focus, "Settings, writing to workspace");
+
+    // Opening a choice picker over the settings editor speaks the picker and
+    // updates as the user moves through choices.
+    app.settings_editor
+        .as_mut()
+        .unwrap()
+        .set_query(String::from("locale"));
+    app.handle_settings_editor_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.list_picker.is_some() && app.settings_editor.is_some());
+    let first_choice = app.a11y_snapshot();
+    assert_eq!(first_choice.focus, "Language");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    let second_choice = app.a11y_snapshot();
+    assert_eq!(second_choice.focus, "Language");
+    assert_ne!(first_choice.item, second_choice.item);
+    app.list_picker = None;
     app.settings_editor = None;
 
     // One-line prompt does not re-read typed input.

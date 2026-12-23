@@ -1430,7 +1430,31 @@ impl App {
                     self.set_quick_input_position(*pos);
                 }
             }
+            ListPurpose::SettingChoice => {
+                if let Some(key) = self
+                    .settings_editor
+                    .as_ref()
+                    .and_then(|editor| editor.selected_row())
+                    .map(|row| row.key.clone())
+                {
+                    self.submit_setting_value(&key, &row.id);
+                }
+            }
             ListPurpose::Settings => {
+                if row.id == "cmd:open_settings_editor" {
+                    self.open_settings_editor();
+                    return;
+                }
+                if let Some(key) = row.id.strip_prefix("setting:") {
+                    self.open_settings_editor();
+                    if let Some(editor) = self.settings_editor.as_mut() {
+                        editor.set_query(key.into());
+                        if editor.selected_row().is_some_and(|row| row.key == key) {
+                            self.edit_selected_setting(false);
+                        }
+                    }
+                    return;
+                }
                 if !self.try_toggle_higher_layer_setting(&row.id) {
                     match row.id.as_str() {
                         "toggle:format_on_save" => self.toggle_format_on_save(),
