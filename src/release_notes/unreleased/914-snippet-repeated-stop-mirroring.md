@@ -1,1 +1,0 @@
-feature: mirror repeated snippet tab stops (`${1:x} = ${1:x} + 1`, `<${1:div}>$2</$1>`) live as you type, support `$TM_CURRENT_WORD`, and warn about regex transforms and choice lists during `croft import-vscode` (#914).
