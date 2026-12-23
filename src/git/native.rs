@@ -144,6 +144,24 @@ pub(super) fn index_stamp(root: &Path) -> Option<IndexStamp> {
     }
 }
 
+/// True when `path` is owned by the current effective user on Unix so native
+/// discovery defers dubiously-owned repositories to `git`'s `safe.directory`
+/// policy.
+fn is_owned_by_current_user(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .map(|m| m.uid() == unsafe { libc::geteuid() })
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 /// Discover `(toplevel, git_dir, common_dir)` for `dir` without spawning `git`.
 pub(super) fn lookup_repo_dirs(dir: &Path) -> RepoLookup {
     if has_git_env_override() {
@@ -162,11 +180,16 @@ pub(super) fn lookup_repo_dirs(dir: &Path) -> RepoLookup {
     loop {
         let dot_git = cur.join(".git");
         if dot_git.is_dir() {
-            if !dot_git.join("HEAD").is_file() {
+            if !dot_git.join("HEAD").is_file()
+                || !is_owned_by_current_user(cur)
+                || !is_owned_by_current_user(&dot_git)
+            {
                 return RepoLookup::Unknown;
             }
             let common_dir = resolve_common_dir(&dot_git);
-            if file_may_contain(&common_dir.join("config"), &[b"worktree", b"include"]) {
+            if !is_owned_by_current_user(&common_dir)
+                || file_may_contain(&common_dir.join("config"), &[b"worktree", b"include"])
+            {
                 return RepoLookup::Unknown;
             }
             return RepoLookup::Found(RepoDirs {
@@ -176,6 +199,9 @@ pub(super) fn lookup_repo_dirs(dir: &Path) -> RepoLookup {
             });
         }
         if dot_git.is_file() {
+            if !is_owned_by_current_user(cur) {
+                return RepoLookup::Unknown;
+            }
             let Ok(raw) = std::fs::read_to_string(&dot_git) else {
                 return RepoLookup::Unknown;
             };
@@ -194,10 +220,13 @@ pub(super) fn lookup_repo_dirs(dir: &Path) -> RepoLookup {
             .canonicalize() else {
                 return RepoLookup::Unknown;
             };
-            if !git_dir.join("HEAD").is_file() {
+            if !git_dir.join("HEAD").is_file() || !is_owned_by_current_user(&git_dir) {
                 return RepoLookup::Unknown;
             }
             let common_dir = resolve_common_dir(&git_dir);
+            if !is_owned_by_current_user(&common_dir) {
+                return RepoLookup::Unknown;
+            }
             return RepoLookup::Found(RepoDirs {
                 toplevel: cur.to_path_buf(),
                 git_dir,

@@ -678,14 +678,19 @@ fn client_thread(pane: &Pane, stream: UnixStream) {
                         }),
                     );
                     pane.send(&mut client, encode_bytes_frame(&redraw_bytes));
-                    drop(client);
                     pane.resize_pty(cols, rows);
+                    drop(client);
                 }
                 Frame::Bytes(data) if client_id.is_some() => {
                     let _ = pane.input.lock().unwrap().write_all(&data);
                 }
-                Frame::Control(Control::Resize { cols, rows }) if client_id.is_some() => {
-                    pane.resize(cols, rows);
+                Frame::Control(Control::Resize { cols, rows }) => {
+                    if let Some(id) = client_id {
+                        let client = pane.client.lock().unwrap();
+                        if client.as_ref().is_some_and(|c| c.id == id) {
+                            pane.resize(cols, rows);
+                        }
+                    }
                 }
                 Frame::Control(Control::Kill) => pane.kill(),
                 Frame::Control(Control::Detach) => {

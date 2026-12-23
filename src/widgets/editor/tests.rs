@@ -21321,4 +21321,28 @@ fn editor_single_line_patch_tracks_same_row_edits_and_invalidates_on_structural_
     let seq_before_undo = ed.edit_seq;
     assert!(ed.undo());
     assert_eq!(ed.lsp_single_line_patch(seq_before_undo), None);
+
+    // Single-row selection replacement stays eligible for single-line patch.
+    ed.lines = vec!["alpha".into(), "bravo".into(), "charlie".into()];
+    let seq_single_sel = ed.edit_seq;
+    ed.selection = Some(Selection {
+        anchor: (0, 1),
+        head: (0, 4),
+    });
+    ed.insert_char('X');
+    assert_eq!(
+        ed.lsp_single_line_patch(seq_single_sel),
+        Some((0, String::from("aXa")))
+    );
+
+    // Multiline selection replacement MUST invalidate single-line patch even
+    // when more than one line remains in the buffer.
+    let seq_multi_sel = ed.edit_seq;
+    ed.selection = Some(Selection {
+        anchor: (0, 1),
+        head: (1, 2),
+    });
+    ed.insert_char('Y');
+    assert_eq!(ed.lines, vec!["aYavo", "charlie"]);
+    assert_eq!(ed.lsp_single_line_patch(seq_multi_sel), None);
 }

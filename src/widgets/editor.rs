@@ -1000,6 +1000,9 @@ pub struct Editor {
     /// `App::sync_lsp` to send an O(line_len) single-line patch instead of
     /// joining the entire document on every keystroke.
     lsp_single_line_edit: Option<(u64, u64, usize)>,
+    /// Set by `delete_selection_raw` when a multiline selection is removed
+    /// prior to `insert_char_raw`, forcing the combined edit onto full sync.
+    lsp_multiline_pending: bool,
     /// Retained tree-sitter parse tree and the exact packed source text it was
     /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
     /// restyling, instant viewport window scrolling, and zero-reparse outline
@@ -1443,6 +1446,7 @@ impl Editor {
             highlight_base: CarryBase::default(),
             carry_hint: CarryHint::None,
             lsp_single_line_edit: None,
+            lsp_multiline_pending: false,
             syntax_tree: None,
             highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,
@@ -1518,6 +1522,11 @@ impl Editor {
     }
 
     fn mark_buffer_changed_inner(&mut self, single_row: Option<usize>) {
+        let single_row = if std::mem::take(&mut self.lsp_multiline_pending) {
+            None
+        } else {
+            single_row
+        };
         self.mark_dirty();
         self.last_edit_at = Some(std::time::Instant::now());
         self.last_edit_pos = Some((self.cursor_row, self.cursor_col));

@@ -188,6 +188,10 @@ impl App {
         self.lsp.last_seen.insert(path.to_path_buf(), seen);
         if held {
             self.lsp.last_seen_tab.remove(path);
+        } else if let Some(tab_id) = buffer_id.or(primary) {
+            self.lsp.last_seen_tab.insert(path.to_path_buf(), tab_id);
+        } else {
+            self.lsp.last_seen_tab.remove(path);
         }
         self.format_request_held_path = held.then(|| path.to_path_buf());
     }

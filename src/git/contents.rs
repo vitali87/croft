@@ -141,22 +141,26 @@ fn query_cat_file_batch(root: &Path, spec: &str) -> BatchOutcome {
     let git_prog = Git::new().into_command().get_program().to_os_string();
     let key = (canon_root, git_prog);
 
-    let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    pool.retain(|w| now.duration_since(w.last_used) < CAT_FILE_IDLE_TTL && w.key.0.exists());
-
-    // Extract an existing matching worker (evicting if its cached index is stale).
-    let mut worker = if let Some(pos) = pool.iter().position(|w| w.key == key) {
-        let w = pool.remove(pos);
-        let stale_index = uses_index && w.index_stamp.is_some() && w.index_stamp != cur_index_stamp;
-        if stale_index {
-            drop(w);
-            None
+    // Extract an existing matching worker under the pool lock, then release the
+    // mutex before spawning or blocking on Git pipe I/O so slow partial-clone
+    // fetches never stall unrelated local blob reads.
+    let mut worker = {
+        let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        pool.retain(|w| now.duration_since(w.last_used) < CAT_FILE_IDLE_TTL && w.key.0.exists());
+        if let Some(pos) = pool.iter().position(|w| w.key == key) {
+            let w = pool.remove(pos);
+            let stale_index =
+                uses_index && w.index_stamp.is_some() && w.index_stamp != cur_index_stamp;
+            if stale_index {
+                drop(w);
+                None
+            } else {
+                Some(w)
+            }
         } else {
-            Some(w)
+            None
         }
-    } else {
-        None
     };
 
     for attempt in 0..2 {
@@ -177,6 +181,7 @@ fn query_cat_file_batch(root: &Path, spec: &str) -> BatchOutcome {
         }
         match w.query(spec) {
             Ok(outcome) => {
+                let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
                 if pool.len() >= MAX_CAT_FILE_WORKERS {
                     pool.remove(0);
                 }

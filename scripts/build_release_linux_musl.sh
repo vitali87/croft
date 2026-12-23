@@ -84,7 +84,8 @@ case "$TARGET" in
 esac
 
 OUT_BIN="${OUT_ARG:-$REPO_ROOT/target/$TARGET/release/croft}"
-WORK_DIR="${WORK_DIR:-/tmp/croft-release-linux-$TARGET}"
+WORK_DIR_EXPLICIT="${WORK_DIR:-}"
+WORK_DIR="${WORK_DIR_EXPLICIT:-${TMPDIR:-/tmp}/croft-release-linux-$TARGET.XXXXXX}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 PROFDATA_PATH="${PGO_PROFDATA:-$WORK_DIR/merged.profdata}"
 
@@ -120,7 +121,14 @@ for tool in cargo rustc python3; do
     || { echo "error: required tool not found: $tool" >&2; exit 1; }
 done
 
-mkdir -p "$WORK_DIR"
+if [ -z "$WORK_DIR_EXPLICIT" ]; then
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/croft-release-linux-${TARGET}.XXXXXX")"
+  chmod 700 "$WORK_DIR"
+  trap 'rm -rf "$WORK_DIR"' EXIT
+  PROFDATA_PATH="${PGO_PROFDATA:-$WORK_DIR/merged.profdata}"
+else
+  mkdir -p "$WORK_DIR"
+fi
 
 if [ -n "${PGO_PROFDATA:-}" ]; then
   [ -f "$PGO_PROFDATA" ] || { echo "error: PGO_PROFDATA not found: $PGO_PROFDATA" >&2; exit 1; }
