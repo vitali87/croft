@@ -1,1 +1,0 @@
-fix: Fleet Run keeps partial output, distinguishes timeouts from failures and accepts per-run limits like `web [2m]: uptime`. Press `c` to cancel. The default is now 30 seconds per host, adjustable with `fleet_timeout_secs` (#1040).
