@@ -190,6 +190,14 @@ fn as_scrollback(v: &Value) -> Option<Value> {
     v.as_u64().map(Value::from)
 }
 
+/// `editor.tabSize` (#1553): positive tab width (1..=16); 0 or non-integers
+/// are rejected rather than imported as an unusable width.
+fn as_tab_size(v: &Value) -> Option<Value> {
+    v.as_u64()
+        .filter(|&n| (1..=16).contains(&n))
+        .map(Value::from)
+}
+
 /// VS Code's `files.exclude` / `search.exclude` object (#1345): the globs
 /// set to `true`. A `when` clause hides a file only next to a sibling croft
 /// does not look for, so it is left out: a dropped entry shows a file, a
@@ -316,6 +324,21 @@ const SETTINGS: &[SettingMap] = &[
         vscode: "editor.defaultFormatter",
         croft: "default_formatter",
         convert: as_string,
+    },
+    SettingMap {
+        vscode: "editor.tabSize",
+        croft: "tab_size",
+        convert: as_tab_size,
+    },
+    SettingMap {
+        vscode: "editor.insertSpaces",
+        croft: "insert_spaces",
+        convert: as_bool,
+    },
+    SettingMap {
+        vscode: "editor.detectIndentation",
+        croft: "detect_indentation",
+        convert: as_bool,
     },
     SettingMap {
         vscode: "files.insertFinalNewline",
@@ -2272,7 +2295,8 @@ mod tests {
                     "editor.formatOnSave": true,
                     "editor.defaultFormatter": "charliermarshall.ruff",
                     "editor.rulers": [88],
-                    "editor.tabSize": 4
+                    "editor.tabSize": 4,
+                    "editor.fontSize": 14
                 },
                 "[javascript][typescript]": { "editor.renderWhitespace": "all" },
                 "[markdown]": { "editor.inlayHints.enabled": "off", "terminal.integrated.scrollback": 5 },
@@ -2288,7 +2312,8 @@ mod tests {
         assert_eq!(
             report.settings["languages"],
             json!({
-                "python": { "format_on_save": true },
+                "python": { "format_on_save": true, "tab_size": 4 },
+                "go": { "tab_size": 8 },
                 "javascript": { "render_whitespace": "all" },
                 "typescript": { "render_whitespace": "all" },
                 "markdown": { "disable_inlay_hints": true }
@@ -2309,8 +2334,7 @@ mod tests {
         );
         for want in [
             "[python] editor.rulers (croft has rulers only for every language)",
-            "[python] editor.tabSize",
-            "[go] editor.tabSize",
+            "[python] editor.fontSize",
             "[markdown] terminal.integrated.scrollback (croft has terminal_scrollback only for every language)",
             "[c] files.autoSave (croft has auto_save only for every language)",
         ] {

@@ -24,21 +24,21 @@ caret: hidden
 15|    ▏       │   config sync excluded hosts     []                                         default          │            |
 16|    ▏       │   copy on select                 false                                      default          │            |
 17|    ▏       │   default formatter              (default)                                  default          │            |
-18|    ▏       │   diff ignore whitespace         (default)                                  default          │            |
-19|    ▏       │   disable auto close pairs       false                                      default          │            |
-20|    ▏       │   disable bracket colors         false                                      default          │            |
-21|    ▏       │   disable compact folders        false                                      default          │            |
-22|    ▏       │   disable indent guides          false                                      default          │    ━       |
-23|    ▏       │   disable inlay hints            false                                      default          │            |
-24|    ▏       │   disable inline blame           false                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
-25|    ▏       │   disable inline values          false                                      default          │           |
-26|    ▏       │   disable log highlight          false                                      default          │▔▔▔Grouped▔▔|
-27|    ▏       │   disable paste reindent         false                                      default          │            |
-28|    ▏       │   disable proactive navigator    false                                      default          │            |
-29|    ▏       │   disable quick suggestions      false                                      default          │            |
-30|    ▏       │   disable remote offer           false                                      default          │            |
-31|    ▏       │   disable save before debug      false                                      default          │            |
-32|    ▏       │   disable secret redaction       false                                      default          │            |
+18|    ▏       │   detect indentation             true                                       default          │            |
+19|    ▏       │   diff ignore whitespace         (default)                                  default          │            |
+20|    ▏       │   disable auto close pairs       false                                      default          │            |
+21|    ▏       │   disable bracket colors         false                                      default          │            |
+22|    ▏       │   disable compact folders        false                                      default          │    ━       |
+23|    ▏       │   disable indent guides          false                                      default          │            |
+24|    ▏       │   disable inlay hints            false                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
+25|    ▏       │   disable inline blame           false                                      default          │           |
+26|    ▏       │   disable inline values          false                                      default          │▔▔▔Grouped▔▔|
+27|    ▏       │   disable log highlight          false                                      default          │            |
+28|    ▏       │   disable paste reindent         false                                      default          │            |
+29|    ▏       │   disable proactive navigator    false                                      default          │            |
+30|    ▏       │   disable quick suggestions      false                                      default          │            |
+31|    ▏       │   disable remote offer           false                                      default          │            |
+32|    ▏       │   disable save before debug      false                                      default          │            |
 33|    ▏       └──────────────────────────────────────────────────────────────────────────────────────────────┘            |
 34|   ▏▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▕                                                                                    |
 35|    ▏ OUTLINE                     ▕                                                                                    |

@@ -132,7 +132,7 @@ never change what croft trusts or executes. They are limited to an explicit
 allowlist — appearance and editor/terminal behavior:
 
 `theme`, `format_on_save`, `code_actions_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
-which croft runs only when it has it), `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
+which croft runs only when it has it), `tab_size`, `insert_spaces`, `detect_indentation`, `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
 `word_wrap`, `render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
 `disable_inline_values`, `disable_save_before_debug`, `quick_open_preview`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
 `disable_inlay_hints`, `copy_on_select`, `disable_log_highlight`, `explorer_views`,
@@ -166,6 +166,9 @@ setting means the same thing on either path.
 | `editor.codeActionsOnSave` | `code_actions_on_save` |
 | `editor.defaultFormatter` | `default_formatter` (an extension id such as `biomejs.biome`; inside a `"[typescript]"` block it sets that language's entry in `language_formatters`) |
 | `editor.formatOnType` | `format_on_type` |
+| `editor.tabSize` | `tab_size` (1–16, unset keeps croft's language default) |
+| `editor.insertSpaces` | `insert_spaces` |
+| `editor.detectIndentation` | `detect_indentation` |
 | `files.insertFinalNewline` | `insert_final_newline` |
 | `files.trimTrailingWhitespace` | `trim_trailing_whitespace` |
 | `files.trimFinalNewlines` | `trim_final_newlines` |
@@ -274,7 +277,9 @@ Code's language id (`python`, `c`, `cpp`, `rust`, `markdown`,
 }
 ```
 
-- A block may set `format_on_save`, `code_actions_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
+- A block may set `tab_size`, `insert_spaces`, `detect_indentation`,
+  `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`,
+  `format_on_save`, `code_actions_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
   `disable_inlay_hints` and `disable_auto_close_pairs`; any other key in it
   is ignored.
 - Blocks merge across layers a setting at a time: a workspace's
@@ -289,6 +294,23 @@ Code's language id (`python`, `c`, `cpp`, `rust`, `markdown`,
 - `"[javascript][typescript]"` sets both.
 - A key inside a block that croft has only globally, or not at all, is
   listed by `import-vscode` with its block, as `[python] editor.rulers`.
+
+## Indentation
+
+Three settings control default indentation when no `.editorconfig` rule or
+status-bar override is active.
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `tab_size` | unset (2 for YAML, 4 otherwise) | indentation width in spaces (1–16) |
+| `insert_spaces` | `true` | Tab and Enter insert spaces by default. Set to `false` to insert a literal tab |
+| `detect_indentation` | `true` | when `true`, existing indentation in a file overrides `tab_size` / `insert_spaces`. When `false`, the settings apply even to indented files |
+
+- `.editorconfig` (`indent_style`, `indent_size`, `tab_width`) still wins over
+  both detection and settings, and the status-bar indent picker overrides
+  everything for the current tab.
+- All three may be set per language inside `languages.<id>` (or VS Code's
+  `"[<id>]"` blocks).
 
 ## Clean-up on save
 

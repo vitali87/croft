@@ -746,6 +746,8 @@ impl App {
         self.editor.overwrite = self.overwrite_mode;
         self.editor.whitespace_mode =
             whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
+        self.editor.indent_prefs = indent_prefs_in(&self.language_prefs, self.indent_prefs, scope);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         let wrap = self
             .language_prefs
             .get(scope)
