@@ -980,12 +980,169 @@ impl From<ReplaceError> for std::io::Error {
 /// where the reservation is made, and only when the space is reserved, so
 /// a write that doesn't fit still fails with the file whole.
 pub(crate) fn replace_file_contents(path: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
+    replace_file_contents_inner(path, None, bytes, None)
+}
+
+/// Replace `path` with `bytes` only if `path` still holds `expected` at
+/// publication time (#990). On Linux, Android and macOS, atomic exchange
+/// (`renameat2(RENAME_EXCHANGE)` / `renamex_np(RENAME_SWAP)`) moves the
+/// displaced inode into the temp path so its actual bytes are verified after
+/// publication; if another writer modified or replaced `path` in the interval,
+/// the displaced bytes are preserved in local history (when `history_root` is
+/// supplied) and swapped back in place so the intervening edit is never lost.
+pub(crate) fn replace_file_contents_if_unchanged(
+    path: &Path,
+    expected: &[u8],
+    bytes: &[u8],
+    history_root: Option<&Path>,
+) -> Result<(), ReplaceError> {
+    replace_file_contents_inner(path, Some(expected), bytes, history_root)
+}
+
+/// Atomically swap `a` and `b` in place so `a` receives whatever was at `b`
+/// at the exact instant of publication.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn rename_exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL");
+    let a_c = CString::new(a.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let b_c = CString::new(b.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            a_c.as_ptr(),
+            libc::AT_FDCWD,
+            b_c.as_ptr(),
+            libc::RENAME_EXCHANGE as libc::c_uint,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(a_c.as_ptr(), b_c.as_ptr(), libc::RENAME_SWAP) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Preserve displaced bytes in local history when a concurrent modification
+/// races with publication or recovery.
+fn preserve_displaced_bytes(history_root: Option<&Path>, target: &Path, bytes: &[u8]) {
+    if let Some(root) = history_root {
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let _ = crate::history::record_kept_in(root, target, bytes, millis);
+    }
+}
+
+/// Publish staged temp file `tmp` onto `target`, verifying `expected` when set.
+fn publish_aside(
+    tmp: &Path,
+    target: &Path,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+    history_root: Option<&Path>,
+) -> Result<(), ReplaceError> {
+    let untouched = |error| ReplaceError {
+        error,
+        touched: false,
+    };
+    let Some(expected) = expected else {
+        return std::fs::rename(tmp, target).map_err(|e| {
+            let _ = std::fs::remove_file(tmp);
+            untouched(e)
+        });
+    };
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        match rename_exchange(tmp, target) {
+            Ok(()) => {
+                let displaced = std::fs::read(tmp).ok();
+                if displaced.as_deref() == Some(expected) {
+                    let _ = std::fs::remove_file(tmp);
+                    return Ok(());
+                }
+                if let Some(ref displaced_bytes) = displaced {
+                    preserve_displaced_bytes(history_root, target, displaced_bytes);
+                }
+                // Swap the displaced inode back onto `target` so the concurrent
+                // edit stays intact on disk; if a third write landed in between,
+                // preserve that write in local history too.
+                let touched = match rename_exchange(tmp, target) {
+                    Ok(()) => {
+                        let returned = std::fs::read(tmp).ok();
+                        if returned.as_deref() == Some(bytes) {
+                            false
+                        } else {
+                            if let Some(ref extra) = returned {
+                                preserve_displaced_bytes(history_root, target, extra);
+                            }
+                            true
+                        }
+                    }
+                    Err(_) => true,
+                };
+                let _ = std::fs::remove_file(tmp);
+                return Err(ReplaceError {
+                    error: std::io::Error::other("file changed during workspace edit"),
+                    touched,
+                });
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+                ) => {}
+            Err(e) => {
+                let _ = std::fs::remove_file(tmp);
+                return Err(untouched(e));
+            }
+        }
+    }
+    let _ = bytes;
+    let current = std::fs::read(target).ok();
+    if current.as_deref() != Some(expected) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(untouched(std::io::Error::other(
+            "file changed during workspace edit",
+        )));
+    }
+    preserve_displaced_bytes(history_root, target, expected);
+    std::fs::rename(tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        untouched(e)
+    })
+}
+
+fn replace_file_contents_inner(
+    path: &Path,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+    history_root: Option<&Path>,
+) -> Result<(), ReplaceError> {
     let untouched = |error| ReplaceError {
         error,
         touched: false,
     };
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(test)]
+    if test_hooks::should_fail_touched(&target) {
+        let _ = std::fs::write(&target, b"partial-write");
+        return Err(ReplaceError {
+            error: std::io::Error::other("simulated partial write"),
+            touched: true,
+        });
+    }
     let Ok(meta) = std::fs::metadata(&target) else {
+        if expected.is_some() {
+            return Err(untouched(std::io::Error::other(
+                "file changed during workspace edit",
+            )));
+        }
         return std::fs::write(&target, bytes).map_err(|error| ReplaceError {
             error,
             touched: true,
@@ -1001,14 +1158,11 @@ pub(crate) fn replace_file_contents(path: &Path, bytes: &[u8]) -> Result<(), Rep
     if !in_place {
         match write_aside(&target, &meta, bytes) {
             Ok(tmp) => {
-                return std::fs::rename(&tmp, &target).map_err(|e| {
-                    let _ = std::fs::remove_file(&tmp);
-                    untouched(e)
-                });
+                return publish_aside(&tmp, &target, expected, bytes, history_root);
             }
             #[cfg(target_os = "linux")]
             Err(Aside::Failed(e)) if is_out_of_space(&e) => {
-                return write_in_place(&target, bytes, true).map_err(|r| {
+                return write_in_place(&target, expected, bytes, true).map_err(|r| {
                     // Nothing changed: the save failed for the reason the
                     // copy aside did, and that is what the user can act on.
                     if r.touched { r } else { untouched(e) }
@@ -1018,7 +1172,7 @@ pub(crate) fn replace_file_contents(path: &Path, bytes: &[u8]) -> Result<(), Rep
             Err(Aside::InPlace) => {}
         }
     }
-    write_in_place(&target, bytes, false)
+    write_in_place(&target, expected, bytes, false)
 }
 
 /// `statfs` magic numbers of the filesystems that copy every overwritten
@@ -1181,17 +1335,38 @@ fn copy_xattrs(_fd: libc::c_int, _target: &Path) -> bool {
 /// copy-on-write file can need new blocks to overwrite), and a filesystem
 /// that can't reserve space fails the write too, untouched, instead of
 /// writing on unguarded.
-fn write_in_place(target: &Path, bytes: &[u8], must_reserve: bool) -> Result<(), ReplaceError> {
-    use std::io::{Seek as _, Write as _};
+fn write_in_place(
+    target: &Path,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+    must_reserve: bool,
+) -> Result<(), ReplaceError> {
+    use std::io::{Read as _, Seek as _, Write as _};
     #[cfg(not(target_os = "linux"))]
     let _ = must_reserve;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(target)
-        .map_err(|error| ReplaceError {
-            error,
-            touched: false,
-        })?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if expected.is_some() {
+        opts.read(true);
+    }
+    let mut file = opts.open(target).map_err(|error| ReplaceError {
+        error,
+        touched: false,
+    })?;
+    if let Some(expected) = expected {
+        let mut current = Vec::new();
+        file.read_to_end(&mut current)
+            .map_err(|error| ReplaceError {
+                error,
+                touched: false,
+            })?;
+        if current != expected {
+            return Err(ReplaceError {
+                error: std::io::Error::other("file changed during workspace edit"),
+                touched: false,
+            });
+        }
+    }
     let new_len = bytes.len() as u64;
     // The reservation is Linux-only, and so is everything it reads: built
     // anywhere else these were unused, and the release build warned (#1463).
@@ -1275,10 +1450,38 @@ fn write_in_place(target: &Path, bytes: &[u8], must_reserve: bool) -> Result<(),
 /// Faults a test can inject into the save path.
 #[cfg(test)]
 pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
     thread_local! {
         /// Fail the copy aside the way a full disk does (#1614).
         pub(crate) static ASIDE_OUT_OF_SPACE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Simulate a partial in-place replacement failure (`touched: true`)
+        /// on one target path `count` times, to test workspace-undo rollback
+        /// recovery and unrecovered-target reporting (#990).
+        pub(crate) static FAIL_TOUCHED_PATH: RefCell<Option<(PathBuf, usize)>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn should_fail_touched(target: &Path) -> bool {
+        FAIL_TOUCHED_PATH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let hit = slot
+                .as_ref()
+                .is_some_and(|(p, n)| p.as_path() == target && *n > 0);
+            if hit {
+                if let Some((_, n)) = slot.as_mut() {
+                    *n -= 1;
+                    if *n == 0 {
+                        slot.take();
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        })
     }
 }
 

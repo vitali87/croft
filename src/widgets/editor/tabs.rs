@@ -261,6 +261,25 @@ impl EditorTabs {
         paths: &std::collections::HashSet<&Path>,
         skip: &dyn Fn(&Path) -> bool,
     ) -> Vec<PathBuf> {
+        self.reload_paths_inner(paths, skip, true)
+    }
+
+    /// Reload clean open tabs whose disk files were moved by a workspace undo
+    /// or redo (#990), without pushing the reverted text onto their native undo
+    /// stack.
+    pub fn reload_paths_after_workspace_history(
+        &mut self,
+        paths: &std::collections::HashSet<&Path>,
+    ) -> Vec<PathBuf> {
+        self.reload_paths_inner(paths, &|_| false, false)
+    }
+
+    fn reload_paths_inner(
+        &mut self,
+        paths: &std::collections::HashSet<&Path>,
+        skip: &dyn Fn(&Path) -> bool,
+        record_reload_step: bool,
+    ) -> Vec<PathBuf> {
         let mut reloaded = Vec::new();
         for ed in &mut self.editors {
             if ed.dirty || ed.diff.is_some() {
@@ -279,7 +298,12 @@ impl EditorTabs {
             {
                 continue;
             }
-            if ed.reload_from_disk().is_ok() {
+            let ok = if record_reload_step {
+                ed.reload_from_disk().is_ok()
+            } else {
+                ed.reload_from_disk_for_workspace_history().is_ok()
+            };
+            if ok {
                 ed.disk_report = None;
                 reloaded.push(path);
             }

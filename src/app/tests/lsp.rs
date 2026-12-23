@@ -3052,6 +3052,169 @@ fn undo_after_multifile_rename_reverts_open_and_closed_files_and_supports_redo()
     assert_eq!(app.editor.lines[0], "x = old_name");
 }
 
+/// Code actions mixing open and closed files record every file in the workspace
+/// undo batch; reloading a formerly closed disk-backed target during workspace
+/// undo does not add a fresh native undo step; atomic CAS preserves concurrent
+/// edits; touched write failures recover the failing file or name unrecovered
+/// targets; and Vim Normal mode clears selections after deferred confirmation.
+#[test]
+fn workspace_undo_handles_code_action_disk_reloads_cas_touched_and_vim_cleanup() {
+    use crate::lsp::manager::WorkspaceEditOp;
+    use crate::widgets::editor::TextSpanEdit;
+    use crate::widgets::list_picker::ListPurpose;
+
+    // 1. Code action touching 1 open + 1 closed file records both files.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let open_f = root.join("open.py");
+    let closed_f = root.join("closed.py");
+    std::fs::write(&open_f, "old_sym = 1\n").unwrap();
+    std::fs::write(&closed_f, "val = old_sym\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&open_f).unwrap();
+    // Hold a selection when the refactoring runs so the native undo snapshot
+    // stores a selection (reproducing Visual -> F2 -> Normal -> u).
+    app.editor.select_all();
+    app.code_action_baseline = app.edit_seqs_in_every_group();
+    app.submit_server_edit(
+        String::from("basedpyright"),
+        Some(String::from("Extract")),
+        Ok(vec![
+            WorkspaceEditOp::TextEdits {
+                path: open_f.clone(),
+                version: None,
+                edits: vec![TextSpanEdit {
+                    start: (0, 0),
+                    end: (0, 7),
+                    new_text: String::from("new_sym"),
+                    utf16: false,
+                }],
+            },
+            WorkspaceEditOp::TextEdits {
+                path: closed_f.clone(),
+                version: None,
+                edits: vec![TextSpanEdit {
+                    start: (0, 6),
+                    end: (0, 13),
+                    new_text: String::from("new_sym"),
+                    utf16: false,
+                }],
+            },
+        ]),
+        crate::app::language_servers::EditOrigin::Action {
+            path: Some(open_f.clone()),
+            command: None,
+        },
+    );
+    assert_eq!(app.editor.lines[0], "new_sym = 1");
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = new_sym\n"
+    );
+
+    // 2. Open the formerly closed file before workspace undo, undo all 2 files,
+    //    and confirm pressing Undo again in that tab does NOT restore `new_sym`.
+    app.editor.open_pinned(&closed_f).unwrap();
+    app.undo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceUndo(_))
+    ));
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().rows[0].label,
+        "Undo in all 2 files"
+    );
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "val = old_sym");
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = old_sym\n"
+    );
+    let open_idx = app.editor.find_buffer_tab(&open_f).unwrap();
+    assert_eq!(app.editor.editors[open_idx].lines[0], "old_sym = 1");
+
+    // Pressing Undo again in the reloaded disk-backed tab must not resurrect `new_sym`.
+    app.undo_active_editor();
+    assert!(app.list_picker.is_none());
+    assert_eq!(app.editor.lines[0], "val = old_sym");
+    assert_eq!(app.status, "Nothing to undo");
+
+    // Redo still triggers workspace redo across both files.
+    app.redo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceRedo(_))
+    ));
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "val = new_sym");
+
+    // 3. Touched failure on the failing file recovers the file cleanly on retry,
+    //    and an unrecoverable touched failure names the target instead of "cancelled".
+    let hist = tempfile::tempdir().unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.close_active(); // close closed_f so undo writes it on disk
+    crate::prefs::test_hooks::FAIL_TOUCHED_PATH.with(|c| {
+        *c.borrow_mut() = Some((closed_f.clone(), 1));
+    });
+    app.undo_active_editor();
+    app.confirm_list_picker();
+    assert!(app.status.starts_with("Undo cancelled,"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = new_sym\n",
+        "touched failing file must be restored to pre-undo content"
+    );
+
+    crate::prefs::test_hooks::FAIL_TOUCHED_PATH.with(|c| {
+        *c.borrow_mut() = Some((closed_f.clone(), 2));
+    });
+    app.undo_active_editor();
+    app.confirm_list_picker();
+    assert!(
+        app.status.contains("Undo failed, could not restore") && app.status.contains("closed.py"),
+        "unrecovered touched failure must name target: {}",
+        app.status
+    );
+    // Restore closed_f so the batch can cleanly continue for the Vim check below.
+    std::fs::write(&closed_f, "val = new_sym\n").unwrap();
+
+    // 4. Atomic CAS helper refuses a concurrent edit and preserves it intact
+    //    on disk and in local history.
+    let cas_file = root.join("cas.txt");
+    std::fs::write(&cas_file, "concurrent-edit\n").unwrap();
+    let err = crate::prefs::replace_file_contents_if_unchanged(
+        &cas_file,
+        b"expected-old\n",
+        b"replacement\n",
+        Some(hist.path()),
+    )
+    .unwrap_err();
+    assert!(!err.touched);
+    assert_eq!(
+        std::fs::read_to_string(&cas_file).unwrap(),
+        "concurrent-edit\n"
+    );
+    assert!(
+        !crate::history::entries_in(hist.path(), &cas_file).is_empty(),
+        "displaced concurrent edit should be preserved in local history"
+    );
+
+    // 5. Vim Normal mode clears snapshot-restored selection after deferred confirmation.
+    app.editor.open_pinned(&open_f).unwrap();
+    app.vim.enabled = true;
+    app.editor.clear_selection();
+    app.undo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceUndo(_))
+    ));
+    app.confirm_list_picker();
+    assert!(
+        app.editor.selection.is_none(),
+        "Vim Normal mode must clear selection after confirmed workspace undo"
+    );
+}
+
 /// Rename replies are refused when a target buffer was edited since the
 /// baseline, still apply after a caret move, still rewrite untouched closed
 /// files when another buffer changed, and apply when no baseline was recorded.

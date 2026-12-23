@@ -1138,6 +1138,16 @@ impl Editor {
     /// far as the new contents allow. Updates the disk stamp so the reloaded
     /// state is the new sync point.
     pub(super) fn reload_from_disk(&mut self) -> Result<()> {
+        self.reload_from_disk_inner(true)
+    }
+
+    /// Reload a disk-backed target after a workspace undo or redo (#990)
+    /// without recording the reverted text as a fresh native undo step.
+    pub(super) fn reload_from_disk_for_workspace_history(&mut self) -> Result<()> {
+        self.reload_from_disk_inner(false)
+    }
+
+    fn reload_from_disk_inner(&mut self, record_reload_step: bool) -> Result<()> {
         let Some(path) = self.path.as_ref().cloned() else {
             return Ok(());
         };
@@ -1187,7 +1197,14 @@ impl Editor {
         });
         let result = self.open(&path);
         if let Some((before, undo, redo, encoding)) = history {
-            self.carry_history_across_reload(before, undo, redo, encoding, result.is_ok());
+            self.carry_history_across_reload(
+                before,
+                undo,
+                redo,
+                encoding,
+                result.is_ok(),
+                record_reload_step,
+            );
         }
         if let (Some(old), Some(view)) = (old_sarif.as_ref(), self.sarif.as_mut()) {
             view.carry_from(old);
@@ -1220,10 +1237,10 @@ impl Editor {
     }
 
     /// Put back the history [`Self::reload_from_disk`] took aside, with the
-    /// pre-reload text as one more step when the reload changed it. Dropped
-    /// when the file came back as something other than text in the same
-    /// encoding, where the old lines mean nothing; kept untouched when the
-    /// open failed and the buffer was never replaced.
+    /// pre-reload text as one more step when `record_reload_step` is true and
+    /// the reload changed it. Dropped when the file came back as something
+    /// other than text in the same encoding, where the old lines mean nothing;
+    /// kept untouched when the open failed and the buffer was never replaced.
     pub(super) fn carry_history_across_reload(
         &mut self,
         before: Snapshot,
@@ -1231,6 +1248,7 @@ impl Editor {
         redo: Vec<Snapshot>,
         encoding: &'static encoding_rs::Encoding,
         reloaded: bool,
+        record_reload_step: bool,
     ) {
         if !reloaded {
             self.undo_stack = undo;
@@ -1245,12 +1263,20 @@ impl Editor {
             // do): no step that undoes to the same text.
             self.undo_stack = undo;
             self.redo_stack = redo;
-        } else {
+        } else if record_reload_step {
             // Its own step, never merged with typing; like any new edit it
             // ends the redo branch.
             undo.push(before);
             self.undo_stack = undo;
             self.trim_undo_stack();
+            self.undo_step_id = next_undo_step_id();
+            self.mirrored_step = None;
+        } else {
+            // Workspace history already owns the transition back to `before`;
+            // pushing `before` onto `undo_stack` would make the next Ctrl+Z
+            // resurrect the undone refactoring in this file alone (#990).
+            self.undo_stack = undo;
+            self.redo_stack.clear();
             self.undo_step_id = next_undo_step_id();
             self.mirrored_step = None;
         }

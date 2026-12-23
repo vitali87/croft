@@ -24,11 +24,22 @@ enum Location {
 
 /// A single transition. Undo and redo use the same preflight and commit
 /// path, swapping the two versions only after the whole operation succeeds.
-struct Change {
+pub(super) struct Change {
     path: PathBuf,
     current: Vec<u8>,
     target: Vec<u8>,
     location: Location,
+}
+
+/// Build a recorded disk-backed transition after `before` was replaced with
+/// `after` on disk (used when `Plan::commit` writes closed code-action files).
+pub(super) fn disk_change(path: PathBuf, before: Vec<u8>, after: Vec<u8>) -> Change {
+    Change {
+        path,
+        current: after,
+        target: before,
+        location: Location::Disk,
+    }
 }
 
 impl Change {
@@ -86,38 +97,90 @@ fn remember(stack: &mut Vec<WorkspaceEditBatch>, entries: Vec<Change>) {
     stack.drain(..stack.len() - keep);
 }
 
-/// Validate the full write set before touching any file, then check again
-/// at each write. If a later write fails, roll back our earlier writes only
-/// while they still contain our bytes.
-fn write_changes(files: &[&Change]) -> Result<()> {
+struct WriteChangesError {
+    cause: String,
+    unrecovered: Vec<PathBuf>,
+}
+
+impl WriteChangesError {
+    fn clean(cause: impl Into<String>) -> Self {
+        Self {
+            cause: cause.into(),
+            unrecovered: Vec::new(),
+        }
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        if self.unrecovered.is_empty() {
+            anyhow::anyhow!("{}", self.cause)
+        } else {
+            let paths: Vec<_> = self
+                .unrecovered
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            anyhow::anyhow!("{}, could not restore {}", self.cause, paths.join(", "))
+        }
+    }
+}
+
+/// Validate the full write set before touching any file, then publish each
+/// replacement conditionally via atomic exchange (preserving any displaced
+/// concurrent edit in local history and swapping it back). If a write fails
+/// after modifying its target (`touched`), include that failing file in
+/// recovery alongside earlier successful writes, and report any unrecovered
+/// target explicitly.
+fn write_changes(
+    files: &[&Change],
+    history_root: &Path,
+) -> std::result::Result<(), WriteChangesError> {
     for file in files {
-        anyhow::ensure!(
-            file.matches_disk(&file.current),
-            "{} changed on disk",
-            file.path.display()
-        );
+        if !file.matches_disk(&file.current) {
+            return Err(WriteChangesError::clean(format!(
+                "{} changed on disk",
+                file.path.display()
+            )));
+        }
     }
     for (i, file) in files.iter().enumerate() {
-        let result = if file.matches_disk(&file.current) {
-            crate::prefs::replace_file_contents(&file.path, &file.target).map_err(|e| e.error)
+        let result = if file.path.canonicalize().is_ok_and(|p| p == file.path) {
+            crate::prefs::replace_file_contents_if_unchanged(
+                &file.path,
+                &file.current,
+                &file.target,
+                Some(history_root),
+            )
         } else {
-            Err(std::io::Error::other("file changed during workspace edit"))
+            Err(crate::prefs::ReplaceError {
+                error: std::io::Error::other("file changed during workspace edit"),
+                touched: false,
+            })
         };
-        if let Err(error) = result {
-            let mut failed = Vec::new();
+        if let Err(err) = result {
+            let mut unrecovered = Vec::new();
+            if err.touched
+                && (!file.path.canonicalize().is_ok_and(|p| p == file.path)
+                    || crate::prefs::replace_file_contents(&file.path, &file.current).is_err())
+            {
+                unrecovered.push(file.path.clone());
+            }
             for prev in files[..i].iter().rev() {
-                if !prev.matches_disk(&prev.target)
-                    || crate::prefs::replace_file_contents(&prev.path, &prev.current).is_err()
+                if !prev.path.canonicalize().is_ok_and(|p| p == prev.path)
+                    || crate::prefs::replace_file_contents_if_unchanged(
+                        &prev.path,
+                        &prev.target,
+                        &prev.current,
+                        Some(history_root),
+                    )
+                    .is_err()
                 {
-                    failed.push(prev.path.display().to_string());
+                    unrecovered.push(prev.path.clone());
                 }
             }
-            let rollback = if failed.is_empty() {
-                String::new()
-            } else {
-                format!(", could not roll back {}", failed.join(", "))
-            };
-            anyhow::bail!("{}: {error}{rollback}", file.path.display());
+            return Err(WriteChangesError {
+                cause: format!("{}: {}", file.path.display(), err.error),
+                unrecovered,
+            });
         }
     }
     Ok(())
@@ -206,9 +269,24 @@ impl App {
         &mut self,
         files: &[(PathBuf, Vec<crate::widgets::editor::TextSpanEdit>)],
     ) -> Result<(usize, usize)> {
+        self.apply_plan_edits(files, Vec::new(), true)
+    }
+
+    /// Apply workspace text edits together with any closed-file disk
+    /// replacements already committed by `Plan::commit` (#990). When
+    /// `record_batch` is true and at least two distinct files changed across
+    /// both buffers and disk, record them as one workspace undo group.
+    pub(super) fn apply_plan_edits(
+        &mut self,
+        files: &[(PathBuf, Vec<crate::widgets::editor::TextSpanEdit>)],
+        extra_disk: Vec<Change>,
+        record_batch: bool,
+    ) -> Result<(usize, usize)> {
         self.sync_symbol_views();
-        // A single open document already owns the entire undo step.
-        if let [(path, edits)] = files
+        // A single open document with no companion disk changes already owns
+        // the entire undo step natively.
+        if extra_disk.is_empty()
+            && let [(path, edits)] = files
             && !edits.is_empty()
             && let Some(group) = self.buffer_group(path)
             && !group.editors[group.find_buffer_tab(path).unwrap()].has_non_text_view()
@@ -263,9 +341,10 @@ impl App {
                 location: Location::Disk,
             });
         }
-        let file_count = disk.len() + open.len();
+        let file_count = disk.len() + open.len() + extra_disk.len();
         disk.retain(|e| e.current != e.target);
-        write_changes(&disk.iter().collect::<Vec<_>>())?;
+        write_changes(&disk.iter().collect::<Vec<_>>(), &self.history_root)
+            .map_err(WriteChangesError::into_anyhow)?;
         for entry in &mut disk {
             entry.flip();
         }
@@ -279,11 +358,12 @@ impl App {
                 entries.push(entry);
             }
         }
-        self.finish_workspace_edit(&entries);
+        self.finish_workspace_edit(&entries, false);
+        entries.extend(extra_disk);
         if !entries.is_empty() {
             self.workspace_redo_stack.clear();
         }
-        if entries.len() >= 2 {
+        if record_batch && entries.len() >= 2 {
             remember(&mut self.workspace_undo_stack, entries);
         }
         Ok((file_count, count))
@@ -291,7 +371,7 @@ impl App {
 
     /// Notify the server immediately about closed-file edits, and keep
     /// every view of an edited text document on the same undo step.
-    fn finish_workspace_edit(&mut self, entries: &[Change]) {
+    fn finish_workspace_edit(&mut self, entries: &[Change], from_history: bool) {
         let changed_files: std::collections::BTreeSet<_> = entries
             .iter()
             .filter(|e| e.location == Location::Disk)
@@ -301,7 +381,12 @@ impl App {
             let paths = changed_files.iter().map(PathBuf::as_path).collect();
             let mut reloaded = Vec::new();
             for group in self.editor_layout.all_groups_mut(&mut self.editor) {
-                reloaded.extend(group.reload_paths_after_internal_write(&paths, &|_| false));
+                let done = if from_history {
+                    group.reload_paths_after_workspace_history(&paths)
+                } else {
+                    group.reload_paths_after_internal_write(&paths, &|_| false)
+                };
+                reloaded.extend(done);
             }
             self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
             self.forward_disk_changes_to_lsp(&fs_watch::FsDrain {
@@ -435,25 +520,39 @@ impl App {
             .partition(|e| all || Some(&e.path) == active.as_ref());
         batch.entries = remaining;
         let result = self.move_workspace_changes(&mut chosen, redo);
-        let (source, dest) = if redo {
-            (
-                &mut self.workspace_redo_stack,
-                &mut self.workspace_undo_stack,
-            )
-        } else {
-            (
-                &mut self.workspace_undo_stack,
-                &mut self.workspace_redo_stack,
-            )
-        };
         match result {
             Err(err) => {
                 batch.entries.append(&mut chosen);
-                self.status = format!("{verb} cancelled, {err}");
+                let unrecovered_names: Vec<_> = err
+                    .unrecovered
+                    .iter()
+                    .map(|p| self.status_path(p))
+                    .collect();
+                self.status = if unrecovered_names.is_empty() {
+                    format!("{verb} cancelled, {}", err.cause)
+                } else {
+                    format!(
+                        "{verb} failed, could not restore {} ({})",
+                        unrecovered_names.join(", "),
+                        err.cause
+                    )
+                };
             }
             Ok(()) => {
                 let count = chosen.len();
+                let dest = if redo {
+                    &mut self.workspace_undo_stack
+                } else {
+                    &mut self.workspace_redo_stack
+                };
                 remember(dest, chosen);
+                if self.vim.enabled && self.vim.mode() == crate::vim::VimMode::Normal {
+                    // Deferred confirmation restores the snapshot's selection;
+                    // clear it and clamp the caret so Normal mode matches native
+                    // Vim undo/redo.
+                    self.editor.clear_selection();
+                    self.vim_clamp_normal_col();
+                }
                 self.status = if all {
                     format!("{verb} refactoring in {count} file(s)")
                 } else {
@@ -465,12 +564,23 @@ impl App {
             }
         }
         if !batch.entries.is_empty() {
+            let source = if redo {
+                &mut self.workspace_redo_stack
+            } else {
+                &mut self.workspace_undo_stack
+            };
             source.insert(index, batch);
         }
     }
 
-    fn move_workspace_changes(&mut self, changes: &mut [Change], redo: bool) -> Result<()> {
-        anyhow::ensure!(!changes.is_empty(), "active file changed");
+    fn move_workspace_changes(
+        &mut self,
+        changes: &mut [Change],
+        redo: bool,
+    ) -> std::result::Result<(), WriteChangesError> {
+        if changes.is_empty() {
+            return Err(WriteChangesError::clean("active file changed"));
+        }
         self.sync_symbol_views();
         let mut disk = Vec::new();
         for change in changes.iter() {
@@ -478,29 +588,33 @@ impl App {
             for group in self.editor_layout.all_groups(&self.editor) {
                 if let Some(i) = group.find_buffer_tab(&change.path) {
                     open = true;
-                    anyhow::ensure!(
-                        change.matches_editor(&group.editors[i], redo),
-                        "{} has other edits",
-                        self.status_path(&change.path)
-                    );
+                    if !change.matches_editor(&group.editors[i], redo) {
+                        return Err(WriteChangesError::clean(format!(
+                            "{} has other edits",
+                            self.status_path(&change.path)
+                        )));
+                    }
                 }
             }
             if change.location == Location::Disk || !open {
-                anyhow::ensure!(
-                    change.location != Location::BufferOnly,
-                    "reopen {} to restore the unencodable text",
-                    self.status_path(&change.path)
-                );
-                anyhow::ensure!(
-                    !self.is_collab_guest()
-                        || collab_file_key(&self.tree.root, &change.path).is_none(),
-                    "only the session owner can write {}",
-                    self.status_path(&change.path)
-                );
+                if change.location == Location::BufferOnly {
+                    return Err(WriteChangesError::clean(format!(
+                        "reopen {} to restore the unencodable text",
+                        self.status_path(&change.path)
+                    )));
+                }
+                if self.is_collab_guest()
+                    && collab_file_key(&self.tree.root, &change.path).is_some()
+                {
+                    return Err(WriteChangesError::clean(format!(
+                        "only the session owner can write {}",
+                        self.status_path(&change.path)
+                    )));
+                }
                 disk.push(change);
             }
         }
-        write_changes(&disk)?;
+        write_changes(&disk, &self.history_root)?;
         for change in changes.iter_mut() {
             if change.location != Location::Disk {
                 if let Some(tab) = self
@@ -516,7 +630,7 @@ impl App {
             }
             change.flip();
         }
-        self.finish_workspace_edit(changes);
+        self.finish_workspace_edit(changes, true);
         Ok(())
     }
 }
