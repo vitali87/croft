@@ -39,6 +39,7 @@ mod decorations;
 mod diagnostics;
 mod discovery;
 mod documents;
+mod eslint;
 mod formatting;
 mod hover;
 mod navigation;
@@ -173,6 +174,10 @@ pub fn message_is_shown(level: lsp_types::MessageType, text: &str) -> bool {
 }
 
 enum Cmd {
+    AllowEslint {
+        project: eslint::Project,
+        lang: Language,
+    },
     Configure(crate::lsp::settings::Settings),
     /// Gracefully shut every server down (LSP `shutdown`+`exit`, then await the
     /// child) and acknowledge on `done`. Sent by `LspManager`'s Drop so servers
@@ -631,6 +636,7 @@ impl LspManager {
         defer_runtime: bool,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let worker = cmd_tx.downgrade();
         let (senders, replies) = reply_channels();
         #[cfg(test)]
         let reply_test_tx = senders.clone();
@@ -679,8 +685,8 @@ impl LspManager {
                     return;
                 };
                 rt.handle().spawn(worker_loop(
-                    root, registry, cmd_rx, senders, cap_clone, sem_clone, inl_clone, diag_clone,
-                    rest_clone,
+                    root, registry, cmd_rx, worker, senders, cap_clone, sem_clone, inl_clone,
+                    diag_clone, rest_clone,
                 ));
                 if let Ok(mut guard) = rt_slot.lock()
                     && !dropped.load(Ordering::Acquire)
@@ -691,8 +697,8 @@ impl LspManager {
         } else {
             let rt = LspRuntime::new()?;
             rt.handle().spawn(worker_loop(
-                root, registry, cmd_rx, senders, cap_clone, sem_clone, inl_clone, diag_clone,
-                rest_clone,
+                root, registry, cmd_rx, worker, senders, cap_clone, sem_clone, inl_clone,
+                diag_clone, rest_clone,
             ));
             *runtime.lock().unwrap() = Some(rt);
         }
@@ -996,6 +1002,7 @@ enum NoServer {
 }
 
 struct WorkerState {
+    eslint: eslint::Projects,
     settings: crate::lsp::settings::Settings,
     workspace_root: PathBuf,
     /// Secondary workspace roots (multi-root, #147). Servers stay one

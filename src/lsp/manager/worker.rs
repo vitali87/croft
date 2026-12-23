@@ -13,6 +13,7 @@ pub(super) async fn worker_loop(
     workspace_root: PathBuf,
     registry: ServerRegistry,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<Cmd>,
+    worker: tokio_mpsc::WeakUnboundedSender<Cmd>,
     tx: ResultSenders,
     capability_support: CapabilitySupport,
     semantic_refresh: Arc<AtomicBool>,
@@ -21,6 +22,7 @@ pub(super) async fn worker_loop(
     servers_restarted: Arc<AtomicBool>,
 ) {
     let mut state = WorkerState {
+        eslint: eslint::Projects::new(worker),
         settings: Default::default(),
         workspace_root,
         extra_roots: Vec::new(),
@@ -58,9 +60,13 @@ pub(super) async fn worker_loop(
                 epoch,
             } => state.open_doc_with_seq(path, text, edit_seq, epoch).await,
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
+            Cmd::AllowEslint { project, lang } => {
+                state.enable_eslint(project, lang).await;
+            }
             Cmd::Configure(settings) => {
                 if settings != state.settings {
                     state.settings = settings;
+                    state.reconcile_eslint().await;
                     for client in state.clients.values().flatten() {
                         let next = state.settings.get(client.name.as_str());
                         if let Err(e) = client.client.lock().await.configure(next) {
@@ -130,6 +136,7 @@ pub(super) async fn worker_loop(
                     state.publish_running_servers();
                 }
                 state.extra_roots = roots;
+                state.reconcile_eslint().await;
             }
             Cmd::RequestWorkspaceDiagnostics => state.request_workspace_diagnostics(),
             Cmd::RequestSemanticTokens {
