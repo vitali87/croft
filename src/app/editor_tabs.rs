@@ -2110,6 +2110,21 @@ impl App {
         None
     }
 
+    fn side_target_group(&self) -> usize {
+        let synth = ratatui::layout::Rect::new(0, 0, 10_000, 10_000);
+        self.editor_layout
+            .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Right)
+            .or_else(|| {
+                self.editor_layout
+                    .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Left)
+            })
+            .unwrap_or_else(|| {
+                let active = self.editor_layout.active_dfs_index();
+                let count = self.editor_layout.leaf_count();
+                (active + 1) % count
+            })
+    }
+
     /// Open `path` in an adjacent editor group, creating a right-hand split if
     /// the editor is currently unsplit (VS Code's "Open to the Side", #1028).
     /// When `path` already has an unsaved buffer open, moves or focuses that
@@ -2117,21 +2132,8 @@ impl App {
     pub(super) fn open_file_to_side(&mut self, path: PathBuf) {
         if let Some((dirty_dfs, dirty_tab)) = self.find_dirty_buffer_tab(&path) {
             if self.editor_layout.is_split() {
-                let synth = ratatui::layout::Rect::new(0, 0, 10_000, 10_000);
-                let target = self
-                    .editor_layout
-                    .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Right)
-                    .or_else(|| {
-                        self.editor_layout
-                            .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Left)
-                    })
-                    .unwrap_or_else(|| {
-                        let active = self.editor_layout.active_dfs_index();
-                        let count = self.editor_layout.leaf_count();
-                        (active + 1) % count
-                    });
-                let active_dfs = self.editor_layout.active_dfs_index();
-                if active_dfs != dirty_dfs {
+                let target = self.side_target_group();
+                if self.editor_layout.active_dfs_index() != dirty_dfs {
                     let current = std::mem::take(&mut self.editor);
                     self.editor = self.editor_layout.refocus_to_dfs(current, dirty_dfs);
                 }
@@ -2157,19 +2159,7 @@ impl App {
             return;
         }
         if self.editor_layout.is_split() {
-            let synth = ratatui::layout::Rect::new(0, 0, 10_000, 10_000);
-            let target = self
-                .editor_layout
-                .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Right)
-                .or_else(|| {
-                    self.editor_layout
-                        .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Left)
-                })
-                .unwrap_or_else(|| {
-                    let active = self.editor_layout.active_dfs_index();
-                    let count = self.editor_layout.leaf_count();
-                    (active + 1) % count
-                });
+            let target = self.side_target_group();
             let active = self.editor_layout.active_dfs_index();
             if active != target {
                 let current = std::mem::take(&mut self.editor);
