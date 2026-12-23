@@ -37,17 +37,15 @@ impl App {
                 self.paste_diff_text(&text);
             }
         } else if is_editor_cut_key(key) {
-            if self
-                .editor
-                .diff
-                .as_ref()
-                .and_then(|d| d.selection_text())
-                .is_some()
-            {
-                self.copy_editor_selection();
-                self.edit_right(|ed| {
+            let mut cut_text = String::new();
+            self.edit_right(|ed| {
+                if ed.selection.is_some_and(|sel| sel.has_area()) {
+                    cut_text = ed.selection_text();
                     ed.delete_selection();
-                });
+                }
+            });
+            if !cut_text.is_empty() {
+                self.deliver_copied_text(&cut_text);
             }
         } else if is_editor_undo_key(key) {
             self.edit_right(|ed| {
@@ -199,6 +197,10 @@ impl App {
             self.status = "The file changed. Click again in the updated comparison.".into();
             return;
         }
+        let scope = editor_scope_id(ed);
+        let auto_close = self.auto_close_pairs_for(scope);
+        let overwrite = self.overwrite_mode;
+        let ws_mode = whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
         let ed = &mut self
             .editor_layout
             .all_groups_mut(&mut self.editor)
@@ -208,6 +210,9 @@ impl App {
         if expected.is_none() || (ed.cursor_row, ed.cursor_col) != head {
             ed.break_undo_coalescing();
         }
+        ed.auto_close_pairs = auto_close;
+        ed.overwrite = overwrite;
+        ed.whitespace_mode = ws_mode;
         ed.collapse_carets();
         ed.preview = false;
         (ed.cursor_row, ed.cursor_col) = head;

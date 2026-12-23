@@ -576,6 +576,51 @@ fn diff_edit_stale_click_refreshes_without_applying_the_keystroke() {
     assert_eq!(app.editor.diff.as_ref().unwrap().right_lines, ["replaced"]);
 }
 
+#[test]
+fn diff_edit_cut_skips_deletion_gaps_and_respects_typing_preferences() {
+    use crate::widgets::diff::DiffSide;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("old.rs");
+    let b = tmp.path().join("new.rs");
+    std::fs::write(&a, "alpha\nremoved\nbeta\n").unwrap();
+    std::fs::write(&b, "alpha\nbeta\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_close_pairs = false;
+    app.editor.open_diff(&a, &b).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    // Cut across right-side lines `alpha` and `beta` separated by a deletion gap:
+    // the clipboard gets the real buffer text ("alpha\nbeta"), not "alpha\n\nbeta".
+    let (row_a, row_b) = {
+        let diff = app.editor.diff.as_ref().unwrap();
+        (diff.right_display_row(0), diff.right_display_row(1))
+    };
+    assert!(row_b > row_a + 1, "expected a deletion gap between lines");
+    {
+        let diff = app.editor.diff.as_mut().unwrap();
+        diff.start_selection(DiffSide::Right, row_a, 0);
+        diff.extend_selection_to(row_b, 4);
+    }
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.clipboard_text().as_deref(), Some("alpha\nbeta"));
+    assert_eq!(app.editor.diff.as_ref().unwrap().right_lines, [""]);
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        ["alpha", "beta"]
+    );
+
+    // Typing '(' with auto_close_pairs disabled inserts only '(' into the
+    // freshly created backing buffer instead of auto-closing to "()".
+    type_keys(&mut app, "(");
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        ["alpha", "beta("]
+    );
+}
+
 /// Diff keyboard (Up/Down/PageUp/PageDown/Home/End/Left/Right) and mouse wheel
 /// (vertical + horizontal) scrolling and panning.
 #[test]
