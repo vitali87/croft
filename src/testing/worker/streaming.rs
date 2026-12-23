@@ -55,7 +55,7 @@ pub(super) fn one(parse: fn(&str) -> Option<TestCase>) -> impl Fn(&str) -> Vec<T
 pub(super) fn run_streaming(
     tx: &EpochTx,
     cmd: Command,
-    parse: impl Fn(&str) -> Vec<TestCase>,
+    parse: impl FnMut(&str) -> Vec<TestCase>,
 ) -> Option<bool> {
     run_streaming_shown(tx, cmd, |line| Some(line.to_string()), parse)
 }
@@ -67,7 +67,7 @@ pub(super) fn run_streaming_shown(
     tx: &EpochTx,
     cmd: Command,
     show: impl Fn(&str) -> Option<String>,
-    parse: impl Fn(&str) -> Vec<TestCase>,
+    parse: impl FnMut(&str) -> Vec<TestCase>,
 ) -> Option<bool> {
     run_streaming_exit(tx, cmd, show, parse).map(|code| code == Some(0))
 }
@@ -80,7 +80,7 @@ pub(super) fn run_streaming_exit(
     tx: &EpochTx,
     mut cmd: Command,
     show: impl Fn(&str) -> Option<String>,
-    parse: impl Fn(&str) -> Vec<TestCase>,
+    mut parse: impl FnMut(&str) -> Vec<TestCase>,
 ) -> Option<Option<i32>> {
     let mut child = match tx.control.spawn(tx.request, &mut cmd) {
         // Cancelled before it started: it ended without a verdict.
@@ -107,13 +107,24 @@ pub(super) fn run_streaming_exit(
         })
     });
     if let Some(out) = child.stdout.take() {
+        let root = cmd.get_current_dir().unwrap_or(Path::new("."));
+        let mut failures = crate::testing::failure_site::FailureLog::default();
         for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some((name, detail)) = failures.line(root, &line) {
+                tx.send(TestResponse::Failure(name, detail));
+            }
             if let Some(text) = show(&line) {
                 output::push(output::CHANNEL_TESTS, OutputLevel::Info, &text);
             }
             for case in parse(&line) {
+                if case.status == TestStatus::Failed {
+                    failures.failed(&case.name, line.starts_with("not ok "));
+                }
                 tx.send(TestResponse::Case(case));
             }
+        }
+        if let Some((name, detail)) = failures.finish(root) {
+            tx.send(TestResponse::Failure(name, detail));
         }
     }
     if let Some(h) = stderr_handle {

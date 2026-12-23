@@ -1206,6 +1206,32 @@ fn save_notify_reads_every_text_document_sync_shape() {
 // Pure response normalisation and data helpers
 // ---------------------------------------------------------------------------
 
+/// #1528: honour both ways servers mark obsolete items and default the
+/// key to the label only when the server omits sortText.
+#[test]
+fn completion_ranking_metadata_survives_normalisation() {
+    let convert = |raw| into_item(serde_json::from_value(raw).unwrap());
+    let item = convert(serde_json::json!({
+        "label":"trim_left", "sortText":"7fffffff", "tags":[1], "preselect":true
+    }));
+    assert!(item.preselect && item.deprecated);
+    assert_eq!(item.sort_text.as_deref(), Some("7fffffff"));
+    let legacy = convert(serde_json::json!({"label":"trim_right", "deprecated":true}));
+    assert!(legacy.deprecated && !legacy.preselect);
+    assert_eq!(legacy.sort_text.as_deref(), Some("trim_right"));
+    let caps = build_client_capabilities()
+        .text_document
+        .unwrap()
+        .completion
+        .unwrap()
+        .completion_item
+        .unwrap();
+    assert_eq!(
+        caps.tag_support.unwrap().value_set,
+        [lsp_types::CompletionItemTag::DEPRECATED]
+    );
+}
+
 /// #1527: completion items keep documentation and `labelDetails`
 /// signature/description, trim blank qualifiers, and leave both `None` on a
 /// bare item.
@@ -1671,6 +1697,46 @@ fn flatten_symbols_orders_nested_and_flat_replies_by_position() {
         .map(|s| s.name)
         .collect();
     assert_eq!(flat_names, ["a", "b"]);
+}
+
+/// #1531: only the answering server gets the selected overload on a
+/// retrigger, and its UTF-16 range still selects a non-BMP parameter.
+#[test]
+fn signature_help_keeps_docs_and_retriggers_the_selected_overload() {
+    let help: lsp_types::SignatureHelp = serde_json::from_value(serde_json::json!({
+        "signatures":[{"label":"foo()"}, {
+            "label":"foo(𝑥, y)",
+            "parameters":[{"label":[4,6]}, {"label":[8,9], "documentation":"`literal`"}],
+            "activeParameter":1,
+            "documentation":{"kind":"markdown","value":"**docs**"}
+        }, {
+            "label":"echo(echo, echo)",
+            "parameters":[{"label":"echo"}, {"label":"echo"}],
+            "activeParameter":1
+        }], "activeSignature":0, "activeParameter":0
+    }))
+    .unwrap();
+    let (sigs, _) = normalise_signature_help(help.clone());
+    assert_eq!(sigs[1].active_param, Some((7, 8)));
+    assert_eq!(sigs[2].active_param, Some((11, 15)));
+    assert_eq!(
+        sigs[1].parameter_doc.as_ref().unwrap().kind,
+        MarkupKind::PlainText
+    );
+    assert_eq!(
+        sigs[1].documentation.as_ref().unwrap().kind,
+        MarkupKind::Markdown
+    );
+    let source = SignatureSource {
+        server: "ty".into(),
+        help: Arc::new(help),
+    };
+    assert!(source.context("other", 1).is_none());
+    let context = source.context("ty", 1).unwrap();
+    assert!(context.is_retrigger);
+    let previous = context.active_signature_help.unwrap();
+    assert_eq!(previous.active_signature, Some(1));
+    assert_eq!(previous.active_parameter, Some(1));
 }
 
 /// `normalise_signature_help` resolves both `LabelOffsets` and `Simple`
@@ -5793,6 +5859,160 @@ export default [{rules:{eqeqeq:'error','no-debugger':'error','no-unused-vars':'e
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn eslint_restart_and_reconciliation_drop_ineligible_linter_without_restarting_vtsls() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let eslint_pkg = root.join("node_modules/eslint");
+    std::fs::create_dir_all(&eslint_pkg).unwrap();
+    std::fs::write(eslint_pkg.join("package.json"), "{}").unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let nested_cfg = src.join(".eslintrc.json");
+    std::fs::write(&nested_cfg, "{}").unwrap();
+    let file = src.join("a.js");
+    std::fs::write(&file, "const x = 1;\n").unwrap();
+
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, recorder_script("CAPABILITIES = {}\n")).unwrap();
+    let vtsls_log = root.join("vtsls.log");
+    let eslint_log = root.join("eslint.log");
+
+    let mut registry = ServerRegistry::new();
+    for (name, log) in [
+        ("vtsls", &vtsls_log),
+        ("vscode-eslint-language-server", &eslint_log),
+    ] {
+        for lang in [
+            Language::TYPESCRIPT,
+            Language::TSX,
+            Language::JAVASCRIPT,
+            Language::JSX,
+        ] {
+            registry.register(
+                lang,
+                ServerConfig {
+                    name,
+                    command: python.display().to_string(),
+                    args: vec![script.display().to_string(), log.display().to_string()],
+                    language: Language::TYPESCRIPT,
+                    initialization_options: None,
+                    provision: None,
+                },
+            );
+        }
+    }
+
+    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
+    let restarted = Arc::new(AtomicBool::new(false));
+    let (diag_tx, _diag_rx) = std_mpsc::channel();
+    let (workspace_report_tx, _workspace_report_rx) = std_mpsc::channel();
+    let (prog_tx, prog_rx) = std_mpsc::channel();
+    let mut state = WorkerState {
+        workspace_root: root.clone(),
+        eslint: eslint::Projects::new(cmd_tx.downgrade()),
+        settings: Default::default(),
+        extra_roots: Vec::new(),
+        registry,
+        clients: HashMap::new(),
+        docs: HashMap::new(),
+        capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
+        semantic_refresh: Arc::new(AtomicBool::new(false)),
+        inlay_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostics_tx: diag_tx,
+        workspace_report_tx,
+        progress_tx: prog_tx,
+        restarts: ServerRestarts::reporting_to(restarted),
+        in_flight_decorations: HashMap::new(),
+    };
+    let key: ClientKey = (Language::TYPESCRIPT, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    // 1. Opening src/a.js finds src/.eslintrc.json and prompts with project + package scope.
+    handle.block_on(state.open_doc(file.clone(), "const x = 1;\n".into()));
+    let names = |s: &WorkerState| -> Vec<String> {
+        s.clients[&key].iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names(&state), vec!["vtsls"]);
+    let (text, actions, reply) = match prog_rx.try_recv().expect("consent prompt").event {
+        ServerEvent::Question {
+            text,
+            actions,
+            reply,
+        } => (text, actions, reply),
+        other => panic!("expected question, got {other:?}"),
+    };
+    assert!(text.contains("src/.eslintrc.json"), "{text}");
+    assert!(text.contains("node_modules/eslint"), "{text}");
+    reply.send(Some(actions[1].clone())).unwrap();
+    let cmd = handle
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv()).await })
+        .expect("AllowEslint command")
+        .expect("channel open");
+    match cmd {
+        Cmd::AllowEslint { project, lang } => handle.block_on(state.enable_eslint(project, lang)),
+        _ => panic!("expected AllowEslint"),
+    }
+    assert_eq!(
+        names(&state),
+        vec!["vtsls", "vscode-eslint-language-server"]
+    );
+
+    // 2. Removing config and calling restart_key keeps vtsls without marking restart incomplete.
+    std::fs::remove_file(&nested_cfg).unwrap();
+    handle.block_on(state.restart_key(key.clone()));
+    assert_eq!(names(&state), vec!["vtsls"]);
+    assert!(
+        !state.restarts.incomplete.contains_key(&key),
+        "intentionally excluded ESLint must not mark vtsls restart incomplete"
+    );
+    let vtsls_pid = state.clients[&key][0].pid;
+    handle.block_on(state.restart_dead_servers());
+    assert_eq!(state.clients[&key][0].pid, vtsls_pid);
+
+    // 3. Re-approving on a recreated config and then deleting it retires only ESLint on next open.
+    std::fs::write(&nested_cfg, "{}").unwrap();
+    handle.block_on(state.open_doc(file.clone(), "const x = 2;\n".into()));
+    let (_, actions, reply) = match prog_rx.try_recv().expect("re-consent prompt").event {
+        ServerEvent::Question {
+            text,
+            actions,
+            reply,
+        } => (text, actions, reply),
+        other => panic!("expected question, got {other:?}"),
+    };
+    reply.send(Some(actions[1].clone())).unwrap();
+    let cmd = handle
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv()).await })
+        .expect("second AllowEslint")
+        .expect("channel open");
+    match cmd {
+        Cmd::AllowEslint { project, lang } => handle.block_on(state.enable_eslint(project, lang)),
+        _ => panic!("expected AllowEslint"),
+    }
+    assert_eq!(
+        names(&state),
+        vec!["vtsls", "vscode-eslint-language-server"]
+    );
+    let vtsls_pid = state.clients[&key][0].pid;
+    std::fs::remove_file(&nested_cfg).unwrap();
+    handle.block_on(state.open_doc(file, "const x = 3;\n".into()));
+    assert_eq!(names(&state), vec!["vtsls"]);
+    assert_eq!(
+        state.clients[&key][0].pid, vtsls_pid,
+        "retiring ineligible ESLint must keep vtsls running"
+    );
+    handle.block_on(state.shutdown_all());
+}
+
 /// #1061: TypeScript, TSX, JavaScript, and JSX belong to the `typescript`
 /// server family and share one server instance per project root
 /// during both prewarm and document opens/edits, while still sending each
@@ -6111,4 +6331,88 @@ fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold()
     WorkerState::mark_doc_synced(&capability_support, &path, Some(3), seq3, epoch3);
     assert!(!manager.has_pending_doc_sync(&path, 5));
     assert!(manager.document_version_matches(&path, 3, 5));
+}
+
+#[test]
+fn restart_key_notifies_restarted_when_respawn_is_empty() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let file = root.join("app.py");
+    std::fs::write(&file, "x = 1\n").unwrap();
+    let script = root.join("fake_ty.py");
+    std::fs::write(&script, recorder_script("")).unwrap();
+    let log_path = root.join("ty.log");
+
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "ty",
+            command: python.display().to_string(),
+            args: vec![script.display().to_string(), log_path.display().to_string()],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = late_install_worker(&root, registry);
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    let key = (Language::PYTHON, root.clone());
+    handle.block_on(state.open_doc(file.clone(), String::from("x = 1\n")));
+    assert!(state.docs.contains_key(&file));
+    assert_eq!(state.clients.get(&key).map(Vec::len), Some(1));
+    state.restarts.restarted.store(false, Ordering::Relaxed);
+
+    // Make the replacement spawn fail (script removed -> exit before initialize).
+    std::fs::remove_file(&script).unwrap();
+    handle.block_on(state.restart_key(key.clone()));
+    assert!(!state.docs.contains_key(&file));
+    assert!(
+        state.clients.get(&key).is_some_and(Vec::is_empty),
+        "replacement client list should be empty when spawn fails"
+    );
+    assert!(
+        state.restarts.restarted.load(Ordering::Relaxed),
+        "restart_key must notify the app to resend opens even when respawn is empty"
+    );
+
+    // Simulate the app clearing `last_seen` and resending `open_doc` while
+    // initialization still fails: the app re-records `file` in `last_seen`
+    // even though the worker could not open it yet.
+    state.restarts.restarted.store(false, Ordering::Relaxed);
+    handle.block_on(state.open_doc(file.clone(), String::from("x = 1\n")));
+    assert!(!state.docs.contains_key(&file));
+    assert!(state.clients.get(&key).is_some_and(Vec::is_empty));
+
+    // Once the server becomes available again, the next edit arrives from the
+    // app as `change_doc` (not `open_doc`) and must reconnect the tab.
+    std::fs::write(&script, recorder_script("")).unwrap();
+    handle.block_on(state.change_doc(file.clone(), String::from("x = 2\n")));
+    assert_eq!(
+        state.clients.get(&key).map(Vec::len),
+        Some(1),
+        "subsequent change_doc must respawn the recovered server"
+    );
+    assert!(
+        state.restarts.restarted.load(Ordering::Relaxed),
+        "server recovery must also notify the app to resend any other open tabs"
+    );
+    let doc = state
+        .docs
+        .get(&file)
+        .expect("tab must be tracked again after server recovers");
+    assert_eq!(doc.version, 0);
+    assert_eq!(doc.last_text, "x = 2\n");
+
+    // Subsequent edits continue over normal incremental/full `didChange`.
+    handle.block_on(state.change_doc(file.clone(), String::from("x = 3\n")));
+    let doc = state.docs.get(&file).expect("doc remains tracked");
+    assert_eq!(doc.version, 1);
+    assert_eq!(doc.last_text, "x = 3\n");
+    handle.block_on(state.shutdown_all());
 }

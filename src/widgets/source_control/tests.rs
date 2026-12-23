@@ -85,6 +85,26 @@ fn long_message_panel(lines: usize) -> SourceControlPanel {
     p
 }
 
+/// A change row too long for the panel ends in `…` and reports its full path
+/// for the hover popup; a row that fits does neither.
+#[test]
+fn a_clipped_change_row_ends_in_an_ellipsis_and_reports_its_path() {
+    let mut p = SourceControlPanel::new();
+    let long = "docs/architecture/a_really_long_file_name_that_cannot_fit.md";
+    p.set_status(
+        dummy_status_with_branch("main"),
+        vec![
+            change(long, ChangeKind::Modified),
+            change("b.py", ChangeKind::Modified),
+        ],
+    );
+    let buf = render_panel(&mut p, &ViewCx::default(), 40, 30);
+    let y_long = find_row_y(&buf, |r| r.contains('\u{2026}'));
+    let y_short = find_row_y(&buf, |r| r.contains("b.py"));
+    assert_eq!(p.clipped_path_at_y(y_long).as_deref(), Some(long));
+    assert_eq!(p.clipped_path_at_y(y_short), None);
+}
+
 /// #1241: commit-message editing appends chars, handles backspace (including
 /// no-op at start) and forward delete, and normalizes pasted CRLF/CR to LF.
 #[test]

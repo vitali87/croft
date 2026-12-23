@@ -278,6 +278,59 @@ pub(crate) fn write_private_no_follow(
     Ok(())
 }
 
+/// Atomically replace `path` directly inside `scratch` with `bytes`, using
+/// no-follow semantics: verifies `scratch` is a private (`0o700`), owner-owned
+/// real directory, refuses symlinks or non-regular files at `path`, writes to a
+/// fresh private (`0o600` on unix) temporary sibling, and renames it into place.
+pub(crate) fn replace_private_no_follow(
+    scratch: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    private_scratch_file_exists(scratch, path)?;
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..8 {
+        let tmp = scratch.join(format!(".tmp-{pid}-{}", random_hex_nonce()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                drop(file);
+                // Re-check target right before rename so a symlink cannot be
+                // swapped in place on platforms where rename may behave differently.
+                if let Err(e) = private_scratch_file_exists(scratch, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate temporary private file",
+        )
+    }))
+}
+
 /// Create a fresh, unpredictable, owner-only (`0o700`) scratch directory under
 /// `std::env::temp_dir()`. Never adopts a pre-existing path.
 fn create_fresh_private_scratch(prefix: &str) -> std::io::Result<PathBuf> {

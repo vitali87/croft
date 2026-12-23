@@ -160,7 +160,8 @@ impl App {
     pub fn tick_linked_editing(&mut self) -> bool {
         const LINKED_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
         let mirrored = self.editor.mirror_linked_edit();
-        let eligible = self.editor_is_text() && self.lsp.manager.is_some();
+        let eligible =
+            self.editor_is_text() && self.lsp.manager.is_some() && !self.editor.has_multi_cursor();
         if !eligible || self.editor.path.is_none() {
             self.linked_observed = None;
             self.linked_request = None;

@@ -33,7 +33,7 @@
 30 | ToggleWordWrap | toggle_word_wrap | View: Toggle Word Wrap |  | Alt+Z | Alt+Z |
 31 | ExpandSelection | expand_selection | Expand Selection |  | Shift+Alt+→ | Shift+Alt+→ |
 32 | ShrinkSelection | shrink_selection | Shrink Selection |  | Shift+Alt+← | Shift+Alt+← |
-33 | ReplaceInFile | replace_in_file | Replace in File |  | Cmd+Opt+F | Ctrl+Alt+F |
+33 | ReplaceInFile | replace_in_file | Replace in File |  | Ctrl+H | Ctrl+H |
 34 | ToggleFindInSelection | toggle_find_in_selection | Find: Toggle Find in Selection |  | Alt+L | Alt+L |
 35 | MergeAcceptCurrent | merge_accept_current | Merge Conflict: Accept Current |  | Cmd+. | Ctrl+. |
 36 | MergeAcceptIncoming | merge_accept_incoming | Merge Conflict: Accept Incoming |  | Cmd+. | Ctrl+. |
@@ -107,7 +107,7 @@
 104 | ExpandLineSelection | expand_line_selection | Expand Line Selection |  | Cmd+L | Ctrl+L |
 105 | JumpToBracket | jump_to_bracket | Go to Bracket |  | Cmd+Shift+\ | Super+Shift+\ |
 106 | SelectToBracket | select_to_bracket | Select to Bracket |  | Cmd+Opt+\ | Super+Alt+\ |
-107 | TransposeCharacters | transpose_characters | Transpose Characters around the Cursor |  | Ctrl+T | Ctrl+T |
+107 | TransposeCharacters | transpose_characters | Transpose Characters around the Cursor |  | Alt+T | Alt+T |
 108 | IndentationToSpaces | indentation_to_spaces | Convert Indentation to Spaces |  | Cmd+Opt+Shift+S | Ctrl+Alt+Shift+S |
 109 | IndentationToTabs | indentation_to_tabs | Convert Indentation to Tabs |  | Cmd+Opt+Shift+T | Ctrl+Alt+Shift+T |
 110 | TrimFinalNewlines | trim_final_newlines | Trim Final Newlines |  | Cmd+Opt+Shift+N | Ctrl+Alt+Shift+N |
@@ -149,7 +149,7 @@
 146 | NewFolder | new_folder | File: New Folder… |  |  |  |
 147 | Undo | undo | Undo |  | Cmd+Z | Ctrl+Z |
 148 | Redo | redo | Redo |  | Shift+Cmd+Z | Shift+Ctrl+Z |
-149 | SelectAll | select_all | Select All |  | Cmd+A | Super+A |
+149 | SelectAll | select_all | Select All |  | Cmd+A | Ctrl+A |
 150 | ToggleAutoSave | toggle_auto_save | File: Toggle Auto Save |  |  |  |
 151 | ToggleAutoSaveOnFocusChange | toggle_auto_save_on_focus_change | File: Toggle Auto Save on Focus Change |  |  |  |
 152 | ToggleInlineBlame | toggle_inline_blame | Git: Toggle Inline Blame |  |  |  |
@@ -202,7 +202,7 @@
 199 | SarifOpenCodeScanning | sarif_open_code_scanning | SARIF: Open GitHub Code Scanning Analysis |  |  |  |
 200 | SarifLoadCodeScanning | sarif_load_code_scanning | SARIF: Load Code Scanning Results for This Branch |  |  |  |
 201 | GoToSymbol | go_to_symbol | Go to Symbol in Editor |  | Cmd+Shift+O | Ctrl+Shift+O |
-202 | GoToWorkspaceSymbol | go_to_workspace_symbol | Go to Symbol in Workspace |  | Cmd+P # | Ctrl+P # |
+202 | GoToWorkspaceSymbol | go_to_workspace_symbol | Go to Symbol in Workspace |  | Ctrl+T | Ctrl+T |
 203 | NavigateBack | navigate_back | Go Back |  | Ctrl+- | Ctrl+- |
 204 | NavigateForward | navigate_forward | Go Forward |  | Ctrl+Shift+- | Ctrl+Shift+- |
 205 | GoToLastEditLocation | go_to_last_edit_location | Go to Last Edit Location |  | Cmd+K Cmd+Q | Ctrl+K Ctrl+Q |
@@ -503,9 +503,26 @@
 500 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
 501 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
 502 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
-503 | SourceAction | source_action | Source Action… |  | Shift+Alt+S | Shift+Alt+S |
-504 | OrganizeImports | organize_imports | Organize Imports |  | Shift+Alt+O | Shift+Alt+O |
-505 | ChangeLanguageMode | change_language_mode | Change Language Mode |  |  |  |
+503 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
+504 | SourceAction | source_action | Source Action… |  | Shift+Alt+S | Shift+Alt+S |
+505 | OrganizeImports | organize_imports | Organize Imports |  | Shift+Alt+O | Shift+Alt+O |
+506 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
+507 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
+508 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
+509 | NotebookEditCell | notebook_edit_cell | Notebook: Edit Cell |  | Enter in notebook | Enter in notebook |
+510 | NotebookInsertCodeAbove | notebook_insert_code_above | Notebook: Insert Code Cell Above |  | A in notebook | A in notebook |
+511 | NotebookInsertCodeBelow | notebook_insert_code_below | Notebook: Insert Code Cell Below |  | B in notebook | B in notebook |
+512 | NotebookInsertMarkdownAbove | notebook_insert_markdown_above | Notebook: Insert Markdown Cell Above |  | Shift+A in notebook | Shift+A in notebook |
+513 | NotebookInsertMarkdownBelow | notebook_insert_markdown_below | Notebook: Insert Markdown Cell Below |  | Shift+B in notebook | Shift+B in notebook |
+514 | NotebookDeleteCell | notebook_delete_cell | Notebook: Delete Cell |  | D D in notebook | D D in notebook |
+515 | NotebookMoveCellUp | notebook_move_cell_up | Notebook: Move Cell Up |  | Shift+↑ in notebook | Shift+↑ in notebook |
+516 | NotebookMoveCellDown | notebook_move_cell_down | Notebook: Move Cell Down |  | Shift+↓ in notebook | Shift+↓ in notebook |
+517 | NotebookChangeCellToCode | notebook_change_cell_to_code | Notebook: Change Cell to Code |  | Y in notebook | Y in notebook |
+518 | NotebookChangeCellToMarkdown | notebook_change_cell_to_markdown | Notebook: Change Cell to Markdown |  | M in notebook | M in notebook |
+519 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
+520 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
+521 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
+522 | ChangeLanguageMode | change_language_mode | Change Language Mode |  |  |  |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

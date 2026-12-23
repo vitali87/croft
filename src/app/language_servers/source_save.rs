@@ -7,13 +7,32 @@ use super::format::paths_match;
 use super::*;
 use crate::lsp::manager::{CodeActionItem, WorkspaceEditOp};
 use crate::widgets::editor::Editor;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+
+/// Safety bound on repeated action passes within a single save kind so a
+/// server that keeps synthesizing new titles cannot loop forever.
+const MAX_SAVE_ACTIONS_PER_KIND: usize = 16;
+
+type ActionKey = (String, Option<String>, String);
+
+fn action_key(item: &CodeActionItem) -> ActionKey {
+    (item.server.clone(), item.kind.clone(), item.title.clone())
+}
+
+fn can_produce_save_edits(item: &CodeActionItem) -> bool {
+    (item.needs_resolve && item.resolve_action.is_some())
+        || item.edits.as_ref().is_ok_and(|ops| !ops.is_empty())
+}
 
 pub(in crate::app) struct SourceSave {
     path: PathBuf,
     tab_id: u64,
     seq: u64,
     remaining: VecDeque<String>,
+    current_kind: Option<String>,
+    pending_actions: VecDeque<CodeActionItem>,
+    attempted: HashSet<ActionKey>,
+    applied_in_kind: usize,
     format: bool,
 }
 
@@ -80,6 +99,10 @@ impl App {
             tab_id,
             seq: tab.edit_seq,
             remaining,
+            current_kind: None,
+            pending_actions: VecDeque::new(),
+            attempted: HashSet::new(),
+            applied_in_kind: 0,
             format,
         };
         self.next_save_action(save);
@@ -87,31 +110,47 @@ impl App {
     }
 
     fn next_save_action(&mut self, mut save: SourceSave) {
-        let target = Some(save.tab_id);
+        save.current_kind = None;
+        save.pending_actions.clear();
+        save.attempted.clear();
+        save.applied_in_kind = 0;
         if let Some(kind) = save.remaining.pop_front() {
-            let Some(tab) = self.find_open_tab_for_format(&save.path, target) else {
-                self.complete_pending_save();
-                return;
-            };
-            let end = document_end(tab);
-            let diagnostics = tab.diagnostics_in_line_range(0, end.0);
-            let text = tab.document_text();
-            save.seq = tab.edit_seq;
-            self.send_format_target_text(&save.path, target, text, save.seq);
-            if let Some(lsp) = self.lsp.manager.as_mut() {
-                self.status = format!("Running {kind} before saving");
-                self.code_action_request_id = Some(lsp.request_code_action(
-                    save.path.clone(),
-                    (0, 0),
-                    end,
-                    diagnostics,
-                    Some(kind),
-                ));
-                self.code_action_pending_resolve = false;
-                self.source_save = Some(save);
-                return;
-            }
+            save.current_kind = Some(kind.clone());
+            self.request_save_action_kind(save, kind);
+            return;
         }
+        self.finish_save_actions(save);
+    }
+
+    fn request_save_action_kind(&mut self, mut save: SourceSave, kind: String) {
+        let target = Some(save.tab_id);
+        let Some(tab) = self.find_open_tab_for_format(&save.path, target) else {
+            self.complete_pending_save();
+            return;
+        };
+        let end = document_end(tab);
+        let diagnostics = tab.diagnostics_in_line_range(0, end.0);
+        let text = tab.document_text();
+        save.seq = tab.edit_seq;
+        self.send_format_target_text(&save.path, target, text, save.seq);
+        if let Some(lsp) = self.lsp.manager.as_mut() {
+            self.status = format!("Running {kind} before saving");
+            self.code_action_request_id = Some(lsp.request_code_action(
+                save.path.clone(),
+                (0, 0),
+                end,
+                diagnostics,
+                Some(kind),
+            ));
+            self.code_action_pending_resolve = false;
+            self.source_save = Some(save);
+            return;
+        }
+        self.finish_save_actions(save);
+    }
+
+    fn finish_save_actions(&mut self, save: SourceSave) {
+        let target = Some(save.tab_id);
         self.format_request_held_path = None;
         if !save.format || !self.start_format_document_for(save.path, target) {
             self.complete_pending_save();
@@ -123,7 +162,7 @@ impl App {
     /// Those remain available through the interactive Source Action picker.
     pub(super) fn land_save_action(
         &mut self,
-        save: SourceSave,
+        mut save: SourceSave,
         items: Option<Vec<CodeActionItem>>,
         resolved: bool,
     ) {
@@ -136,71 +175,117 @@ impl App {
             self.save_without_formatting("the file changed while applying source actions");
             return;
         }
-        let Some(item) = items.and_then(|items| items.into_iter().next()) else {
-            self.next_save_action(save);
-            return;
-        };
-        if !resolved
-            && item.needs_resolve
-            && let Some(action) = item.resolve_action
-            && let Some(lsp) = self.lsp.manager.as_mut()
-        {
-            self.code_action_request_id =
-                Some(lsp.request_code_action_resolve(save.path.clone(), item.server, action));
-            self.code_action_pending_resolve = true;
-            self.source_save = Some(save);
+        if resolved {
+            let applied = items
+                .and_then(|mut v| v.pop())
+                .is_some_and(|item| self.try_apply_save_action(&save, &item));
+            if applied {
+                self.after_save_action_applied(save);
+                return;
+            }
+            self.process_pending_save_actions(save);
             return;
         }
+        save.pending_actions = items
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| {
+                !save.attempted.contains(&action_key(item)) && can_produce_save_edits(item)
+            })
+            .collect();
+        self.process_pending_save_actions(save);
+    }
 
-        if let Ok(ops) = item.edits {
-            // A non-primary split holds its document on the server at the
-            // sentinel sequence used by send_format_target_text. Its own
-            // editor sequence was checked above, including after resolve.
-            let sent_seq = if self.format_request_held_path.as_ref() == Some(&save.path) {
-                u64::MAX
-            } else {
-                save.seq
-            };
-            let mut spans = Vec::new();
-            let mut valid = true;
-            for op in ops {
-                match op {
-                    WorkspaceEditOp::TextEdits {
-                        path,
-                        version,
-                        edits,
-                    } if paths_match(&path, &save.path)
-                        && self.lsp.manager.as_ref().is_some_and(|lsp| match version {
-                            Some(v) => lsp.document_version_matches(&save.path, v, sent_seq),
-                            None => !lsp.has_pending_doc_sync(&save.path, sent_seq),
-                        }) =>
-                    {
-                        spans.extend(edits)
-                    }
-                    // Some servers send an inert create for every target.
-                    WorkspaceEditOp::CreateFile {
-                        path,
-                        ignore_if_exists: true,
-                        overwrite: false,
-                    } if paths_match(&path, &save.path) && path.is_file() => {}
-                    _ => {
-                        valid = false;
-                        break;
-                    }
+    fn process_pending_save_actions(&mut self, mut save: SourceSave) {
+        while let Some(item) = save.pending_actions.pop_front() {
+            save.attempted.insert(action_key(&item));
+            if item.needs_resolve {
+                if let Some(action) = item.resolve_action
+                    && let Some(lsp) = self.lsp.manager.as_mut()
+                {
+                    self.code_action_request_id = Some(lsp.request_code_action_resolve(
+                        save.path.clone(),
+                        item.server,
+                        action,
+                    ));
+                    self.code_action_pending_resolve = true;
+                    self.source_save = Some(save);
+                    return;
                 }
+                continue;
             }
-            if valid
-                && !spans.is_empty()
-                && self
-                    .find_open_tab_for_format(&save.path, target)
-                    .is_some_and(|tab| {
-                        super::server_edits::validate(&tab.lines, tab.sends_final_newline(), &spans)
-                            .is_ok()
-                    })
-            {
-                self.apply_format_edits_to_open_tab(&save.path, target, &spans);
+            if self.try_apply_save_action(&save, &item) {
+                self.after_save_action_applied(save);
+                return;
             }
         }
         self.next_save_action(save);
+    }
+
+    fn after_save_action_applied(&mut self, mut save: SourceSave) {
+        save.applied_in_kind += 1;
+        if !save.pending_actions.is_empty()
+            && save.applied_in_kind < MAX_SAVE_ACTIONS_PER_KIND
+            && let Some(kind) = save.current_kind.clone()
+        {
+            // Remaining actions were computed against the pre-edit buffer;
+            // re-sync and re-request this kind so their edits and resolve
+            // payloads see the updated document.
+            save.pending_actions.clear();
+            self.request_save_action_kind(save, kind);
+            return;
+        }
+        self.next_save_action(save);
+    }
+
+    fn try_apply_save_action(&mut self, save: &SourceSave, item: &CodeActionItem) -> bool {
+        let target = Some(save.tab_id);
+        let Ok(ops) = &item.edits else {
+            return false;
+        };
+        // A non-primary split holds its document on the server at the
+        // sentinel sequence used by send_format_target_text. Its own
+        // editor sequence was checked above, including after resolve.
+        let sent_seq = if self.format_request_held_path.as_ref() == Some(&save.path) {
+            u64::MAX
+        } else {
+            save.seq
+        };
+        let mut spans = Vec::new();
+        for op in ops {
+            match op {
+                WorkspaceEditOp::TextEdits {
+                    path,
+                    version,
+                    edits,
+                } if paths_match(path, &save.path)
+                    && self.lsp.manager.as_ref().is_some_and(|lsp| match version {
+                        Some(v) => lsp.document_version_matches(&save.path, *v, sent_seq),
+                        None => !lsp.has_pending_doc_sync(&save.path, sent_seq),
+                    }) =>
+                {
+                    spans.extend(edits.iter().cloned());
+                }
+                // Some servers send an inert create for every target.
+                WorkspaceEditOp::CreateFile {
+                    path,
+                    ignore_if_exists: true,
+                    overwrite: false,
+                } if paths_match(path, &save.path) && path.is_file() => {}
+                _ => return false,
+            }
+        }
+        if spans.is_empty()
+            || !self
+                .find_open_tab_for_format(&save.path, target)
+                .is_some_and(|tab| {
+                    super::server_edits::validate(&tab.lines, tab.sends_final_newline(), &spans)
+                        .is_ok()
+                })
+        {
+            return false;
+        }
+        self.apply_format_edits_to_open_tab(&save.path, target, &spans)
+            .is_some_and(|applied| applied > 0)
     }
 }

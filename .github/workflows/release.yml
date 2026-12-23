@@ -79,10 +79,10 @@ jobs:
         # From the checkout, so rust-toolchain.toml resolves the channel.
         run: rustup target add ${{ matrix.target }}
 
-      - name: Add llvm-tools for macOS PGO profile merging
+      - name: Add llvm-tools for PGO profile merging
         # Ensures llvm-profdata matches the pinned rustc's exact LLVM version
-        # regardless of the runner image's Xcode Command Line Tools version.
-        if: endsWith(matrix.target, '-apple-darwin')
+        # regardless of the runner image's Xcode Command Line Tools or system LLVM.
+        if: endsWith(matrix.target, '-apple-darwin') || matrix.target == 'x86_64-unknown-linux-musl'
         run: rustup component add llvm-tools
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -99,7 +99,12 @@ jobs:
 
       - name: Build
         run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            WORK_DIR="${RUNNER_TEMP:-/tmp}/croft-linux-pgo-${{ matrix.target }}" \
+              scripts/build_release_linux_musl.sh \
+              --target "${{ matrix.target }}" \
+              --output "target/${{ matrix.target }}/release/croft"
+          elif [ "${{ matrix.cross }}" = "true" ]; then
             cargo zigbuild --profile release --locked --bin croft \
               --target ${{ matrix.target }}
           else
