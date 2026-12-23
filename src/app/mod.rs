@@ -2273,6 +2273,9 @@ pub struct App {
     /// `fleet_groups` from prefs (#363): named host sets a fleet run can
     /// expand, so a fleet is named once rather than retyped per run.
     fleet_groups: std::collections::BTreeMap<String, Vec<String>>,
+    /// `fleet_timeout_secs` from prefs (#1040): unset uses the 30 s default;
+    /// `Some(0)` disables the per-host timeout.
+    fleet_timeout_secs: Option<u64>,
     /// The `code_scanning` setting (#577).
     code_scanning: crate::sarif::github::CodeScanningMode,
     /// The branch (or detached HEAD) code scanning last looked at, so a
@@ -2605,7 +2608,7 @@ pub struct App {
     /// one whose thread crashed is no longer running (#2568).
     port_poll: Option<crate::jobs::Job<PortPoll>>,
     /// The fleet command in flight (#363), if one is, run off the event
-    /// loop. A fleet run waits on the network for up to `FLEET_TIMEOUT`, and
+    /// loop. A fleet run waits until its deadline or explicit cancellation, and
     /// blocking the loop for that would freeze the editor — the user could
     /// not scroll, type, or cancel while their fleet answered. While it
     /// runs, a second invocation says so rather than starting a competing
@@ -2614,6 +2617,11 @@ pub struct App {
     fleet_run: Option<crate::jobs::Job<Vec<crate::fleet::HostResult>>>,
     /// The command the fleet run in flight is running, for its tab (#363).
     fleet_command: String,
+    /// Hosts targeted by the fleet run in flight, so reopening a closed
+    /// running tab preserves its grid and cancellation path (#1040).
+    fleet_hosts: Vec<String>,
+    /// Per-host timeout of the fleet run in flight (`None` = no limit).
+    fleet_timeout: Option<std::time::Duration>,
     /// When the terminal panes' labels were last looked up.
     last_label_refresh: std::time::Instant,
     /// The pane-label lookup in flight, if one is: each pane's foreground
@@ -4082,7 +4090,7 @@ impl App {
             foreign_formatters_noted: std::collections::BTreeSet::new(),
             language_prefs: built.languages.clone(),
             copy_on_select: built.copy_on_select,
-            multi_cursor_persist: built.multi_cursor_persist,
+            multi_cursor_persist: built.multi_cursor_persist.0,
             files_exclude: Vec::new(),
             files_associations: std::collections::BTreeMap::new(),
             files_associations_roots: Vec::new(),
@@ -4312,6 +4320,7 @@ impl App {
             remote_offer_disabled: built.disable_remote_offer,
             remote_offer_excluded: built.remote_offer_excluded_hosts.clone(),
             fleet_groups: built.fleet_groups.clone(),
+            fleet_timeout_secs: built.fleet_timeout_secs,
             code_scanning: built.code_scanning,
             code_scan_seen: None,
             code_scan_list: None,
@@ -4420,6 +4429,8 @@ impl App {
             port_poll: None,
             fleet_run: None,
             fleet_command: String::new(),
+            fleet_hosts: Vec::new(),
+            fleet_timeout: None,
             last_label_refresh: std::time::Instant::now(),
             label_pass: None,
             panel_hits: PanelHitAreas::default(),
@@ -5135,6 +5146,7 @@ impl App {
         // Moving focus to another pane dismisses any open context menu or
         // location list so it never keeps swallowing keys elsewhere (#1025).
         if p != self.focus {
+            self.run_debug.dismiss_repl_completions();
             self.dismiss_context_menu();
         }
         // Leaving the terminal closes its find bar so a stale match highlight

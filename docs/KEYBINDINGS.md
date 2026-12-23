@@ -604,7 +604,10 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Alt`+`↑` / `Alt`+`↓` | Move the current line (or selected block) up / down, carrying the cursor and selection |
 | `Shift`+`Alt`+`↑` / `↓` | Copy the current line (or selected block) up / down (palette: Copy Line Up / Down). Command ids: `copy_line_up` / `copy_line_down` |
 | `Cmd`/`Ctrl`+`Opt`+`↑` / `↓` | Add a cursor above / below the current one (multi-cursor) |
-| `Cmd+K` `Shift+K` | Toggle Multi-Cursor Persistence: keep every caret through arrows, Home/End, word-wise moves and Enter instead of collapsing on the first move |
+| `Cmd+K` `Shift+K` / `Ctrl+K` `Shift+K` | Toggle Multi-Cursor Persistence. By default, arrows, Home/End, page and word moves, and Enter act on every caret. Set `multi_cursor_persist` to `false` for collapse on movement. |
+| `Ctrl`/`Cmd`+`V` or terminal paste with several carets | Paste one line per caret in document order when the counts match. Otherwise insert the full text at each caret. Snippet mirrors always receive the full text. |
+| `Tab` / `Shift`+`Tab` with several carets | Align each caret to its next tab stop or outdent the selected lines. Multiline selections indent by line. |
+| `Ctrl`/`Opt`+`Backspace` / `Delete` with several carets | Delete a word to the left or right at each caret. Overlapping ranges are deleted once. |
 | `Cmd`/`Ctrl`+`Shift`+`Opt`+`↑`/`↓`/`←`/`→` / `PageUp` / `PageDown` | Column (box) selection, like `Shift`+`Opt`+drag: grow the box one row, one column or one screen, with one selection per row |
 | View: Toggle Column Selection Mode (palette) | While on, plain `Shift`+arrows and `Shift`+`PageUp` / `PageDown` grow a column selection; the status bar shows "Column Selection" beside Ln/Col |
 | `Insert` | Switch between Insert and Overwrite typing for all tabs: in Overwrite a character replaces the one under the caret. The status bar shows ⎁ and the caret becomes a block |
@@ -1080,7 +1083,7 @@ Right-click the editor **gutter** for a breakpoint menu on that line: **Add Brea
 
 When paused, the Run and Debug panel shows the **call stack** (click a frame to inspect it), an expandable **variables** tree, and a **debug console** with a `❯` **REPL prompt** that evaluates expressions in the selected frame.
 
-Scroll the debug tree with the mouse wheel, drag its scrollbar, or press `PageUp` / `PageDown` from the prompt. `Tab` or `Shift+Tab` moves from the prompt to the first or last row. Use the arrows, `Home`, `End` and the page keys to move through rows, `Enter` to open a row and `Esc` to return to the prompt.
+Scroll the debug tree with the mouse wheel, drag its scrollbar, or press `PageUp` / `PageDown` from the prompt. `Tab` from an empty prompt or `Shift+Tab` moves to the first or last row. Use the arrows, `Home`, `End` and the page keys to move through rows, `Enter` to open a row and `Esc` to return to the prompt.
 
 The console is mirrored to the OUTPUT panel's **Debug Console** channel, where it can be searched and copied. Hovering a variable in the editor shows its current value.
 
@@ -1088,7 +1091,11 @@ The panel's rows take the keys too, as VS Code's VARIABLES, WATCH and CALL STACK
 
 | Key | Action |
 |-----|--------|
-| `Tab` / `Shift+Tab` (at the `❯` prompt) | Move the keys to the first / last row. `Tab`, `Shift+Tab`, `Esc` or a click on the prompt hand them back, and typing on a row goes to the prompt |
+| `↑` / `↓` at the prompt | Recall an expression or return to the unsent draft. The last 100 distinct expressions stay in memory per workspace |
+| `←` / `→`, `Home` / `End`, `Ctrl+A` / `Ctrl+E` at the prompt | Move the caret or go to the start or end |
+| Paste at the prompt | Insert text at the caret. `↵` marks a line break and `⇥` marks a tab. Only `Enter` runs the expression |
+| `Tab` with text at the prompt | Ask a supporting debugger for completions in the selected frame. Use `↑` / `↓` to choose, click or press `Tab` or `Enter` to insert, `Esc` to dismiss |
+| `Tab` (empty prompt or no completion support) / `Shift+Tab` | Move the keys to the first / last row. `Tab`, `Shift+Tab`, `Esc` or a click on the prompt hand them back, and typing on a row goes to the prompt |
 | `↑` / `↓`, `Home` / `End`, `PageUp` / `PageDown` | Move between rows; section headers are skipped |
 | `→` / `←` | Expand / collapse a variable or scope; `←` elsewhere steps to the row it sits under |
 | `F2` on a variable, `Enter` on a leaf | Set Value when the paused debugger supports assignment. The context menu offers the same action. Variables, watches and inline values refresh after each edit or console evaluation |

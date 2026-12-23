@@ -139,11 +139,15 @@ which croft runs only when it has it), `insert_final_newline`, `trim_trailing_wh
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
 per-language editor keys; see below), `files_encoding`, `json_schemas` and `yaml_schemas`.
 
-Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `code_scanning`, `lane_agent`,
+Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
 `mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
 `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
+
+## Fleet Run
+
+Set `fleet_timeout_secs` in your user settings to change the 30-second limit per host. Use `0` for no deadline. The **Terminal: Fleet Run** prompt accepts an optional duration, for example `web,db [2m]: uptime` or `localhost [0]: make test`. Use seconds (`45` or `45s`), minutes or hours, up to 24 hours per run. The override applies only to that run. Press `c` in the Fleet tab to cancel and keep partial output. SSH runs in a remote terminal with empty stdin. After cancellation or a timeout, check the host before retrying since detached processes can outlive the connection.
 
 ## The `.vscode/settings.json` subset
 

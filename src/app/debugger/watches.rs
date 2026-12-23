@@ -94,6 +94,7 @@ impl App {
     /// Object references belong only to the currently inspected frame.
     /// Remember which watches to reopen by expression, never by object id.
     pub(in crate::app) fn clear_debug_handles(&mut self) {
+        self.run_debug.dismiss_repl_completions();
         self.watch_refs.clear();
         self.debug.expanded.clear();
         self.debug.repl_results.clear();

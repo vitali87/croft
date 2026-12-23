@@ -1,0 +1,1 @@
+feature: Keep multiple carets through movement and Enter by default. Paste one line per caret when the counts match, and apply Tab, Shift+Tab, word deletion and line moves or copies across all carets. Set `multi_cursor_persist` to `false` to collapse on movement (#1022).
