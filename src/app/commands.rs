@@ -1178,6 +1178,8 @@ impl App {
             Cmd::SearchFromTerminal => self.search_from_last_terminal_command(),
             Cmd::RestoreSnapshot => self.restore_history_snapshot(),
             Cmd::QuickFix => self.start_code_action(),
+            Cmd::SourceAction => self.start_source_action(ActionMenu::Source),
+            Cmd::OrganizeImports => self.start_source_action(ActionMenu::OrganizeImports),
             Cmd::ReplaceInFile => self.open_editor_replace(),
             Cmd::ToggleFindInSelection => self.toggle_editor_find_in_selection(),
             // The accept/navigate commands serve both merge flows: the
@@ -1513,6 +1515,27 @@ impl App {
                 let target = self.palette_create_target_dir();
                 self.open_create_prompt(CreateKind::Folder, target);
             }
+            Cmd::Undo | Cmd::Redo if self.is_notebook_view() => {
+                self.notebook_history(matches!(cmd, Cmd::Redo));
+            }
+            Cmd::SelectAll
+                if self
+                    .editor
+                    .markdown_preview
+                    .as_ref()
+                    .is_some_and(|m| m.notebook_editing.is_some()) =>
+            {
+                self.focus_pane(Pane::Editor);
+                if let Some(ed) = self
+                    .editor
+                    .markdown_preview
+                    .as_mut()
+                    .and_then(|m| m.notebook_editing.as_mut())
+                {
+                    ed.select_all();
+                    self.editor.refresh_notebook_edit();
+                }
+            }
             Cmd::Undo => {
                 self.status = if self.editor.undo() {
                     String::from("Undo")
@@ -1527,8 +1550,23 @@ impl App {
                     String::from("Nothing to redo")
                 };
             }
-            // The keyboard route on Linux, where Ctrl+A is line start and a
-            // terminal without Super forwarding never delivers Cmd+A (#852).
+            Cmd::EditorCopy => self.copy_editor_selection(),
+            Cmd::EditorCut | Cmd::EditorPaste => {
+                if self.editor_blocked_by_history() {
+                    // Status already explains how to return to the working tree.
+                } else if self.editor_is_text() {
+                    if !self.editor_blocked_by_collab() {
+                        if cmd == Cmd::EditorCut {
+                            self.cut_editor_selection();
+                        } else {
+                            let text = self.clipboard_text();
+                            self.paste_clipboard_into_editor(text.as_deref());
+                        }
+                    }
+                } else {
+                    self.status = String::from("Open a text editor to cut or paste");
+                }
+            }
             Cmd::SelectAll => {
                 self.focus_pane(Pane::Editor);
                 self.editor.select_all();
@@ -1689,13 +1727,14 @@ impl App {
                 None => self.status = String::from("No file in the active tab"),
             },
             Cmd::NotebookRunAll => {
-                let text = self.editor.lines.join("\n");
                 if self
                     .editor
                     .markdown_preview
                     .as_ref()
                     .is_some_and(|m| m.notebook)
                 {
+                    self.editor.commit_notebook_edit();
+                    let text = self.editor.lines.join("\n");
                     self.run_notebook_cells(crate::notebook_kernel::code_cells(&text));
                 } else {
                     self.status = String::from("Run All works on a notebook's rendered view");
@@ -1708,6 +1747,30 @@ impl App {
                 self.notebook_kernel_request(crate::notebook_kernel::Request::Restart)
             }
             Cmd::NotebookSelectKernel => self.select_notebook_kernel(),
+            Cmd::NotebookEditCell => self.notebook_start_edit(None),
+            Cmd::NotebookInsertCodeAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertCodeBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertMarkdownAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookInsertMarkdownBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookDeleteCell => self.notebook_delete_cell(),
+            Cmd::NotebookMoveCellUp => self.notebook_move_cell(-1),
+            Cmd::NotebookMoveCellDown => self.notebook_move_cell(1),
+            Cmd::NotebookChangeCellToCode => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookChangeCellToMarkdown => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookClearCellOutputs => self.notebook_clear_cell_outputs(),
+            Cmd::NotebookClearAllOutputs => self.notebook_clear_all_outputs(),
             Cmd::RestartLanguageServers => self.restart_language_servers(),
             Cmd::RestartLanguageServersForFile => self.restart_language_servers_for_file(),
             Cmd::TestingRunWithCoverage => self.run_all_tests_with_coverage(),
@@ -2150,6 +2213,7 @@ impl App {
             }
             Cmd::ProblemsToggleScope => {
                 self.problems.scope = self.problems.scope.next();
+                self.configure_language_servers();
                 // Rebuild rather than filter in the panel: the badge counts
                 // the same list, so both follow the scope from one place.
                 self.rebuild_problems();
@@ -2299,11 +2363,15 @@ impl App {
             }
             Cmd::ToggleSessionRecording => self.toggle_session_recording(),
             Cmd::FleetRun => {
-                self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
-                    crate::widgets::input_prompt::InputPurpose::FleetCommand,
-                    String::from("Fleet run"),
-                    String::from("hosts: command   (or  *: command  for every host)"),
-                ))
+                if !self.reopen_running_fleet() {
+                    self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
+                        crate::widgets::input_prompt::InputPurpose::FleetCommand,
+                        String::from("Fleet run"),
+                        String::from(
+                            "hosts [60s]: command   (* for all SSH hosts, [0] for no limit)",
+                        ),
+                    ));
+                }
             }
             Cmd::NewWorktreeLane => self.open_new_lane_prompt(),
             Cmd::ReviewPullRequest => {
@@ -2417,6 +2485,7 @@ impl App {
             Cmd::SendHttpRequest => self.send_http_request_under_caret(),
             Cmd::CopyHttpRequestAsCurl => self.copy_http_request_as_curl(),
             Cmd::SwitchHttpEnvironment => self.open_http_environment_picker(),
+            Cmd::CancelHttpRequest => self.cancel_http_request(),
             Cmd::AskNavigator => {
                 let (range, selection) = match self.editor.selection_rows() {
                     Some(rows) => (rows, self.editor.selection_text()),

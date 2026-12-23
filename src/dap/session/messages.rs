@@ -190,7 +190,7 @@ impl DapSession {
                         self.pending_completion = None;
                         out.push(DapEvent::Completions {
                             request_seq,
-                            items: parse_completions(&msg),
+                            items: parse_completions(&msg, self.zero_based_completions),
                         });
                     }
                 }

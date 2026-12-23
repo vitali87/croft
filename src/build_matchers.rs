@@ -16,6 +16,8 @@
 //! - flake8, pylint, ruff (concise): `file:line:col: CODE msg`
 //! - ruff (default): `CODE msg` + ` --> file:line:col`
 //! - eslint (compact): `file: line N, col N, Error - msg (rule)`
+//! - eslint (unix): `file:line:col: msg [Error/rule]`
+//! - cargo (short) and ty (concise): `file:line:col: error[code] msg`
 //! - MSBuild / msCompile: `file(line,col): error CODE: msg`
 //!
 //! The go and `CODE msg` rows are loose enough to match other text, so the
@@ -295,19 +297,24 @@ static TSC_PAREN: LazyLock<Regex> =
 static TSC_PRETTY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.+?):(\d+):(\d+) - (error|warning) (TS\d+): (.+)$").unwrap());
 static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(.+?):(\d+):(\d+):\s*(error|warning|fatal error):\s*(.+)$").unwrap()
+    Regex::new(r"^(.+?):(\d+):(\d+):\s*(error|warning|fatal error)(?:\[([^\]]+)\]:?|:)\s*(.+)$")
+        .unwrap()
 });
 static NO_COLUMN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(.+?\.[A-Za-z0-9]+):(\d+): (error|warning|note): (.+)$").unwrap()
 });
 static GO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\S+\.go):(\d+):(\d+): (.+)$").unwrap());
-static LINT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\S+?):(\d+):(\d+): ([A-Z]+\d+):? (?:\[\*\] )?(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:vet: )?(.+?\.go):(\d+):(\d+): (.+)$").unwrap());
+static LINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(.+?):(\d+):(\d+): ([A-Z]+\d+|invalid-syntax):? (?:\[\*\] )?(.+)$").unwrap()
+});
 static RUFF_HEAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([A-Z]+\d+) (?:\[\*\] )?(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^([A-Z]+\d+|invalid-syntax):? (?:\[\*\] )?(.+)$").unwrap());
 static ESLINT_COMPACT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(.+?): line (\d+), col (\d+), (Error|Warning) - (.+)$").unwrap()
+});
+static ESLINT_UNIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(.+?):(\d+):(\d+):\s*(.+?)\s+\[(Error|Warning)(?:/([^\]]+))?\]$").unwrap()
 });
 static MS_COMPILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(.+?)\((\d+)(?:,(\d+))?\)\s*: (error|warning) ([A-Za-z]+\d+)\s*: (.+)$")
@@ -317,10 +324,11 @@ static PY_FRAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*File "(.+?)", line (\d+)"#).unwrap());
 static PY_RAISE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][\w.]*(Error|Exception|Warning)(: .*)?$").unwrap());
-static ESLINT_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\S+\.(m?[jt]sx?|vue|svelte)$").unwrap());
+static ESLINT_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\S+|(?:[A-Za-z]:)?[/\\].+)\.([cm]?[jt]sx?|vue|svelte)$").unwrap()
+});
 static ESLINT_ROW: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)\s\s+[\w@/-]+$").unwrap()
+    Regex::new(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)(?:\s{2,}[\w@./-]+)?\s*$").unwrap()
 });
 
 /// Scan a finished command's output. `line`/`col` convert from the tools'
@@ -335,7 +343,7 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
     let mut eslint_file: Option<String> = None;
     // ruff: a `CODE msg` line, which counts only when the very next line
     // is its ` --> file:line:col` arrow.
-    let mut ruff_pending: Option<(usize, String)> = None;
+    let mut ruff_pending: Option<(usize, DiagnosticSeverity, String)> = None;
 
     let zero = |n: &str| n.parse::<u32>().unwrap_or(1).saturating_sub(1);
     for (i, line) in output.lines().enumerate() {
@@ -344,14 +352,14 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = RUSTC_ARROW.captures(line) {
-            if let Some((at, msg)) = ruff_pending.take()
+            if let Some((at, sev, msg)) = ruff_pending.take()
                 && at + 1 == i
             {
                 out.push(BuildDiag {
                     file: c[1].to_string(),
                     line: zero(&c[2]),
                     col: zero(&c[3]),
-                    severity: DiagnosticSeverity::Warning,
+                    severity: sev,
                     message: msg,
                     source: String::from("ruff"),
                     needs_file: false,
@@ -423,12 +431,16 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = GENERIC.captures(line) {
+            let message = match c.get(5) {
+                Some(code) => format!("{}: {}", code.as_str(), &c[6]),
+                None => c[6].to_string(),
+            };
             out.push(BuildDiag {
                 file: c[1].to_string(),
                 line: zero(&c[2]),
                 col: zero(&c[3]),
                 severity: severity(&c[4]),
-                message: c[5].to_string(),
+                message,
                 source: String::from("build"),
                 needs_file: false,
             });
@@ -458,6 +470,22 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             });
             continue;
         }
+        if let Some(c) = ESLINT_UNIX.captures(line) {
+            let message = match c.get(6) {
+                Some(rule) => format!("{} ({})", &c[4], rule.as_str()),
+                None => c[4].to_string(),
+            };
+            out.push(BuildDiag {
+                file: c[1].to_string(),
+                line: zero(&c[2]),
+                col: zero(&c[3]),
+                severity: severity(&c[5]),
+                message,
+                source: String::from("eslint"),
+                needs_file: false,
+            });
+            continue;
+        }
         if let Some(c) = NO_COLUMN.captures(line) {
             out.push(BuildDiag {
                 file: c[1].to_string(),
@@ -471,11 +499,16 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = LINT.captures(line) {
+            let sev = if &c[4] == "invalid-syntax" {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warning
+            };
             out.push(BuildDiag {
                 file: c[1].to_string(),
                 line: zero(&c[2]),
                 col: zero(&c[3]),
-                severity: DiagnosticSeverity::Warning,
+                severity: sev,
                 message: format!("{} {}", &c[4], &c[5]),
                 source: String::from("lint"),
                 needs_file: true,
@@ -495,7 +528,12 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = RUFF_HEAD.captures(line) {
-            ruff_pending = Some((i, format!("{} {}", &c[1], &c[2])));
+            let sev = if &c[1] == "invalid-syntax" {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warning
+            };
+            ruff_pending = Some((i, sev, format!("{} {}", &c[1], &c[2])));
             continue;
         }
         if line.trim().is_empty() {
@@ -861,6 +899,24 @@ mod tests {
     }
 
     #[test]
+    fn vet_type_errors_and_lints_keep_spaces_in_project_paths() {
+        let out = scan(
+            "vet: ./my folder/main.go:2:27: cannot use string as int\n\
+                        billing demo/invoice.py:1:8: F401 [*] unused import\n\
+                        /tmp/billing demo/checkout.cjs\n\
+                        \x20 1:1   error  'order' is not defined  no-undef\n\
+                        \x20 2:2   error  Parsing error: Unexpected token\n",
+        );
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].file, "./my folder/main.go");
+        assert!(out[0].needs_file);
+        assert_eq!(out[1].file, "billing demo/invoice.py");
+        assert_eq!(out[2].file, "/tmp/billing demo/checkout.cjs");
+        assert_eq!(out[2].message, "'order' is not defined");
+        assert_eq!(out[3].message, "Parsing error: Unexpected token");
+    }
+
+    #[test]
     fn fatal_error_counts_as_an_error() {
         let out = scan("bad.c:1:1: fatal error: 'nope.h' file not found\n");
         assert_eq!(out.len(), 1);
@@ -956,6 +1012,93 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
         );
         assert_eq!(out[0].message, "F401 `os` imported but unused");
         assert_eq!(out[0].source, "ruff");
+    }
+
+    #[test]
+    fn ruff_invalid_syntax_rows_match_as_errors() {
+        let concise = scan("broken.py:2:1: invalid-syntax: unexpected EOF while parsing\n");
+        assert_eq!(concise.len(), 1, "{concise:?}");
+        assert_eq!(
+            (
+                concise[0].file.as_str(),
+                concise[0].line,
+                concise[0].col,
+                concise[0].severity,
+                concise[0].source.as_str(),
+            ),
+            ("broken.py", 1, 0, DiagnosticSeverity::Error, "lint")
+        );
+        assert_eq!(
+            concise[0].message,
+            "invalid-syntax unexpected EOF while parsing"
+        );
+
+        let default = scan(
+            "invalid-syntax: unexpected EOF while parsing\n\
+             \x20--> broken.py:2:1\n",
+        );
+        assert_eq!(default.len(), 1, "{default:?}");
+        assert_eq!(
+            (
+                default[0].file.as_str(),
+                default[0].line,
+                default[0].col,
+                default[0].severity,
+                default[0].source.as_str(),
+            ),
+            ("broken.py", 1, 0, DiagnosticSeverity::Error, "ruff")
+        );
+    }
+
+    /// #1013: cargo `--message-format=short`, ty `--output-format concise`,
+    /// and eslint `-f unix` rows all parse into Problems diagnostics.
+    #[test]
+    fn cargo_short_ty_concise_and_eslint_unix_rows_match() {
+        let out = scan(
+            "src/main.rs:12:5: error[E0308]: mismatched types\n\
+             src/app.py:4:9: error[invalid-assignment] Object of type 'str' is not assignable to 'int'\n\
+             src/app.py:7:1: warning[unused-ignore-comment] Unused ignore\n\
+             src/web.js:3:7: 'x' is assigned a value but never used. [Error/no-unused-vars]\n",
+        );
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert_eq!(
+            (
+                out[0].file.as_str(),
+                out[0].line,
+                out[0].col,
+                out[0].severity
+            ),
+            ("src/main.rs", 11, 4, DiagnosticSeverity::Error)
+        );
+        assert_eq!(out[0].message, "E0308: mismatched types");
+        assert_eq!(
+            (
+                out[1].file.as_str(),
+                out[1].line,
+                out[1].col,
+                out[1].severity
+            ),
+            ("src/app.py", 3, 8, DiagnosticSeverity::Error)
+        );
+        assert_eq!(
+            out[1].message,
+            "invalid-assignment: Object of type 'str' is not assignable to 'int'"
+        );
+        assert_eq!(out[2].severity, DiagnosticSeverity::Warning);
+        assert_eq!(out[2].message, "unused-ignore-comment: Unused ignore");
+        assert_eq!(
+            (
+                out[3].file.as_str(),
+                out[3].line,
+                out[3].col,
+                out[3].source.as_str()
+            ),
+            ("src/web.js", 2, 6, "eslint")
+        );
+        assert_eq!(
+            out[3].message,
+            "'x' is assigned a value but never used. (no-unused-vars)"
+        );
     }
 
     /// #1594: eslint's compact format and MSBuild's.

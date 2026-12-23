@@ -263,9 +263,9 @@ impl PtyTerminal {
     }
 }
 
-/// Epoch millis → local wall-clock `HH:MM:SS` (libc localtime, the same
-/// no-date-crate route the trash metadata writer takes).
-pub(super) fn hhmmss(millis: u64) -> String {
+/// Epoch millis → local wall-clock `HH:MM:SS` as 8 stack ASCII bytes (no heap
+/// allocation, safe to call per visible row in the timestamps gutter).
+pub(super) fn hhmmss_bytes(millis: u64) -> [u8; 8] {
     // `localtime_r` takes a `*const time_t`, so the binding's own definition is
     // the only correct type here. musl's is mid-migration to 64-bit and libc
     // marks the alias deprecated ahead of the change, which `-D warnings`
@@ -276,7 +276,28 @@ pub(super) fn hhmmss(millis: u64) -> String {
     let secs = (millis / 1000) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return String::from("--:--:--");
+        return *b"--:--:--";
     }
-    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    let h = tm.tm_hour.clamp(0, 99) as u8;
+    let m = tm.tm_min.clamp(0, 99) as u8;
+    let s = tm.tm_sec.clamp(0, 99) as u8;
+    [
+        b'0' + (h / 10),
+        b'0' + (h % 10),
+        b':',
+        b'0' + (m / 10),
+        b'0' + (m % 10),
+        b':',
+        b'0' + (s / 10),
+        b'0' + (s % 10),
+    ]
+}
+
+/// Epoch millis → local wall-clock `HH:MM:SS` (libc localtime, the same
+/// no-date-crate route the trash metadata writer takes).
+#[cfg(test)]
+pub(super) fn hhmmss(millis: u64) -> String {
+    let b = hhmmss_bytes(millis);
+    // SAFETY: `hhmmss_bytes` produces only ASCII digits, `:` or `-`.
+    unsafe { std::str::from_utf8_unchecked(&b) }.to_string()
 }

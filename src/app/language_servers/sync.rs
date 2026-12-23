@@ -7,6 +7,19 @@
 use super::*;
 
 impl App {
+    pub(in crate::app) fn scoped_lsp_settings(&self) -> crate::lsp::settings::Settings {
+        crate::lsp::settings::for_problem_scope(
+            &self.lsp.settings,
+            self.problems.scope == crate::widgets::problems::ProblemScope::WholeProject,
+        )
+    }
+
+    pub(in crate::app) fn configure_language_servers(&self) {
+        if let Some(manager) = &self.lsp.manager {
+            manager.configure(&self.scoped_lsp_settings());
+        }
+    }
+
     /// Per-tick LSP doc sync. Diffs every text-buffer tab's edit_seq
     /// against `lsp_last_seen` and forwards did_open / did_change /
     /// did_close to the LspManager. Building the document text only
@@ -203,7 +216,7 @@ impl App {
             && lsp.server_registered(crate::lsp::Language::BASH, BASH_SERVER);
         for (is_open, path, text, seq, viewport, (hint_start, hint_end, hint_partial)) in to_send {
             if is_open {
-                lsp.open_doc(path.clone(), text);
+                lsp.open_doc_seq(path.clone(), text, seq);
                 // Paint the visible lines first: ty answers a viewport range
                 // query in tens of ms even on a cold workspace, so on-screen
                 // code colours immediately while the full request fills in the
@@ -232,7 +245,7 @@ impl App {
                 lsp.request_folding_ranges(path.clone(), seq);
                 lsp.request_document_colors(path.clone(), seq);
             } else {
-                lsp.change_doc(path.clone(), text);
+                lsp.change_doc_seq(path.clone(), text, seq);
                 #[cfg(not(test))]
                 {
                     // Debounce heavy whole-document decoration requests during
@@ -466,6 +479,7 @@ impl App {
         }
         self.lsp.manager = match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
             Ok(m) => {
+                m.configure(&self.scoped_lsp_settings());
                 m.set_extra_roots(self.roots.iter().skip(1).map(Path::to_path_buf).collect());
                 Some(m)
             }

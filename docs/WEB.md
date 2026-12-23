@@ -290,6 +290,13 @@ It is a bridge, not a second host:
 - It has its own output queue.
 - It attaches read-only unless it is first or is granted control in
   `Session: Participants`.
+- **View only** appears in that browser, with feedback if the host drops
+  input. Select **Request control** or press `Ctrl+K A` or `Cmd+K A` to ask
+  the holder to share control. The holder sees **Deny** selected first.
+  A request can claim a vacant session. While another person holds control,
+  typing stays blocked until they grant access.
+- Select **Detach** or press `Ctrl+K Shift+Q` while viewing to leave the
+  session without closing other windows.
 - It leaves the roster when the tab closes, exactly as a terminal client that
   detaches.
 

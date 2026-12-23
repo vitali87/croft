@@ -39,6 +39,8 @@ mod decorations;
 mod diagnostics;
 mod discovery;
 mod documents;
+mod eslint;
+pub(crate) use eslint::workspace_uses_eslint;
 mod formatting;
 mod hover;
 mod navigation;
@@ -49,7 +51,6 @@ mod symbols;
 mod text_ranges;
 mod worker;
 use capabilities::*;
-#[cfg(test)]
 pub use code_actions::CodeActionCommand;
 pub use code_actions::CodeActionItem;
 use code_actions::*;
@@ -60,6 +61,7 @@ pub use completion::InlineCompletionResult;
 pub use completion::InlineItem;
 pub use completion::ListedItem;
 pub use completion::SignatureInfo;
+pub use completion::SignatureSource;
 use completion::*;
 pub use decorations::ColorItem;
 pub use decorations::DocumentLinkItem;
@@ -150,6 +152,15 @@ pub enum ServerEvent {
         selection: Option<lsp_types::Range>,
         reply: oneshot::Sender<bool>,
     },
+    /// A `workspace/applyEdit` request from the server (#1001): apply text
+    /// edits and file create/rename/delete operations, then report `Ok(())`
+    /// or `Err(failure_reason)` on `reply`. Dropping `reply` answers not
+    /// applied.
+    ApplyEdit {
+        label: Option<String>,
+        edit: lsp_types::WorkspaceEdit,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// Whether a `window/showMessage` is worth interrupting the user for: an
@@ -164,6 +175,11 @@ pub fn message_is_shown(level: lsp_types::MessageType, text: &str) -> bool {
 }
 
 enum Cmd {
+    AllowEslint {
+        project: eslint::Project,
+        lang: Language,
+    },
+    Configure(crate::lsp::settings::Settings),
     /// Gracefully shut every server down (LSP `shutdown`+`exit`, then await the
     /// child) and acknowledge on `done`. Sent by `LspManager`'s Drop so servers
     /// exit cleanly instead of being SIGKILLed by `kill_on_drop`.
@@ -173,6 +189,8 @@ enum Cmd {
     OpenDoc {
         path: PathBuf,
         text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
     },
     /// Stop and start again the servers that serve `path` (#1621), leaving
     /// every other language's servers running.
@@ -251,6 +269,8 @@ enum Cmd {
     ChangeDoc {
         path: PathBuf,
         text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
     },
     SaveDoc {
         path: PathBuf,
@@ -276,6 +296,7 @@ enum Cmd {
         path: PathBuf,
         line: u32,
         character: u32,
+        previous: Option<(SignatureSource, usize)>,
     },
     RequestHover {
         request_id: u64,
@@ -419,6 +440,7 @@ enum Cmd {
         end_line: u32,
         end_char: u32,
         diagnostics: Vec<Diagnostic>,
+        only: Option<String>,
     },
     ResolveCodeAction {
         request_id: u64,
@@ -429,6 +451,7 @@ enum Cmd {
     },
     ExecuteCommand {
         path: PathBuf,
+        server: Option<String>,
         command: String,
         arguments: Vec<serde_json::Value>,
     },
@@ -441,6 +464,24 @@ struct RunningServerEntry {
     name: String,
     pid: Option<u32>,
     exited: Arc<AtomicBool>,
+}
+
+/// Per-document wire version and editor edit-sequence tracking (#1001):
+/// `queued_seq` is recorded on the UI thread before enqueueing `OpenDoc` /
+/// `ChangeDoc`, while `wire_version` and `synced_seq` are updated by the
+/// worker once the corresponding change has actually been sent.
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct DocumentSyncState {
+    pub(super) wire_version: Option<i32>,
+    pub(super) synced_seq: Option<u64>,
+    pub(super) queued_seq: Option<u64>,
+    /// Monotonically increasing queue epoch for open/change commands on this
+    /// path so older worker completions never clear a newer hold (#1001).
+    pub(super) queue_epoch: u64,
+    /// Queue epoch of the latest sequence-less `open_doc` / `change_doc` (such
+    /// as an approval proposal check) that replaced the server's text without
+    /// an editor `edit_seq`.
+    pub(super) untracked_epoch: Option<u64>,
 }
 
 /// Per-language support for the optional, capability-gated navigation methods,
@@ -474,6 +515,8 @@ struct LangCapabilitySupport {
     /// The project root each open document's servers run at (#929), so a
     /// file's typed triggers are those of the server that answers it.
     document_roots: HashMap<PathBuf, PathBuf>,
+    /// The wire version and editor edit sequence sent for each open document (#1001).
+    document_versions: HashMap<PathBuf, DocumentSyncState>,
     /// The servers reporting on each open document, by name (#851): the
     /// built-in Markdown lint stands down for a file only while rumdl
     /// reports on it. A document the app never opened here (one shown only
@@ -496,6 +539,7 @@ pub struct LspManager {
     /// The servers registered per language once the disable set is
     /// applied (#1511), so the app can tell whether a server is in play.
     registered_servers: HashMap<Language, Vec<&'static str>>,
+    server_languages: HashMap<Language, Language>,
     /// Monotonic stamp handed to each semantic-token request. `seq`
     /// identifies CONTENT, not a request: `sync_lsp` and a server-driven
     /// refresh can have two full requests in flight at the same seq, and the
@@ -593,6 +637,7 @@ impl LspManager {
         defer_runtime: bool,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let worker = cmd_tx.downgrade();
         let (senders, replies) = reply_channels();
         #[cfg(test)]
         let reply_test_tx = senders.clone();
@@ -620,6 +665,7 @@ impl LspManager {
         crate::lsp::languages::reload_with_user_sources(&user_refs);
         let registry = ServerRegistry::with_user_extensions_filtered(&user_refs, disabled);
         let registered_servers = registered_servers_of(&registry);
+        let server_languages = registry.server_languages();
 
         let runtime: Arc<StdMutex<Option<LspRuntime>>> = Arc::new(StdMutex::new(None));
         let runtime_dropped = Arc::new(AtomicBool::new(false));
@@ -640,8 +686,8 @@ impl LspManager {
                     return;
                 };
                 rt.handle().spawn(worker_loop(
-                    root, registry, cmd_rx, senders, cap_clone, sem_clone, inl_clone, diag_clone,
-                    rest_clone,
+                    root, registry, cmd_rx, worker, senders, cap_clone, sem_clone, inl_clone,
+                    diag_clone, rest_clone,
                 ));
                 if let Ok(mut guard) = rt_slot.lock()
                     && !dropped.load(Ordering::Acquire)
@@ -652,14 +698,15 @@ impl LspManager {
         } else {
             let rt = LspRuntime::new()?;
             rt.handle().spawn(worker_loop(
-                root, registry, cmd_rx, senders, cap_clone, sem_clone, inl_clone, diag_clone,
-                rest_clone,
+                root, registry, cmd_rx, worker, senders, cap_clone, sem_clone, inl_clone,
+                diag_clone, rest_clone,
             ));
             *runtime.lock().unwrap() = Some(rt);
         }
 
         Ok(Self {
             registered_servers,
+            server_languages,
             semantic_generation: std::sync::atomic::AtomicU64::new(0),
             cmd_tx,
             replies,
@@ -693,6 +740,10 @@ impl LspManager {
         id
     }
 
+    fn server_language(&self, lang: Language) -> Language {
+        self.server_languages.get(&lang).copied().unwrap_or(lang)
+    }
+
     /// What the servers for `lang` reported in the per-language capability
     /// map `pick` names. `None` means no server has reported yet.
     fn language_supports(
@@ -700,9 +751,8 @@ impl LspManager {
         lang: Language,
         pick: fn(&LangCapabilitySupport) -> &HashMap<Language, bool>,
     ) -> Option<bool> {
-        pick(&*self.capability_support.lock().ok()?)
-            .get(&lang)
-            .copied()
+        let support = self.capability_support.lock().ok()?;
+        pick(&support).get(&self.server_language(lang)).copied()
     }
 }
 
@@ -738,6 +788,9 @@ struct ManagedClient {
     /// mutex the client is: a pull runs off the worker loop, so the cache has
     /// to outlive the borrow that started it.
     diagnostic_result_ids: Arc<TokioMutex<DiagnosticResultIds>>,
+    /// Paths with outstanding problems, including files with no result id
+    /// or open document. Retiring the server withdraws those rows too.
+    workspace_files: Arc<StdMutex<HashSet<PathBuf>>>,
     /// Set once this server has let a `workspace/diagnostic` request expire,
     /// after which it is never pulled again for the life of the client.
     ///
@@ -890,6 +943,7 @@ impl ManagedClient {
             supports_workspace_diagnostics,
             diagnostic_identifier,
             diagnostic_result_ids: Arc::new(TokioMutex::new(DiagnosticResultIds::default())),
+            workspace_files: Default::default(),
             diagnostic_pull_stalled: Arc::new(AtomicBool::new(false)),
             save_notify,
             supports_incremental_sync,
@@ -937,7 +991,7 @@ impl ManagedClient {
 /// Servers are keyed by language AND the file's project root, not language
 /// alone. A monorepo has one `.venv` (and `pyproject.toml`) per sub-project, so
 /// a single server rooted at croft's workspace root can't resolve any of them.
-/// Following Zed's model, croft runs a server instance per (language, project
+/// Following Zed's model, croft runs a server instance per (configured language family, project
 /// root); each is rooted at the project so basedpyright/rust-analyzer/gopls
 /// auto-detect that project's environment.
 type ClientKey = (Language, PathBuf);
@@ -953,6 +1007,8 @@ enum NoServer {
 }
 
 struct WorkerState {
+    eslint: eslint::Projects,
+    settings: crate::lsp::settings::Settings,
     workspace_root: PathBuf,
     /// Secondary workspace roots (multi-root, #147). Servers stay one
     /// instance per (language, project root); these only widen the bound
@@ -975,6 +1031,9 @@ struct WorkerState {
     // Cloned into every spawned client's router so the server-pushed
     // `textDocument/publishDiagnostics` notifications reach the app.
     diagnostics_tx: std_mpsc::Sender<DiagnosticsUpdate>,
+    /// True on a successful workspace pull (even an empty one), false
+    /// when its server retires and the next report is still pending.
+    workspace_report_tx: std_mpsc::Sender<bool>,
     // Cloned into every spawned client's router so server `$/progress`
     // notifications (rust-analyzer indexing, etc.) reach the status bar.
     progress_tx: std_mpsc::Sender<ServerUpdate>,
@@ -1008,11 +1067,24 @@ struct ServerRestarts {
 
 struct DocState {
     language: Language,
+    /// The canonical server-family language under which this document's client
+    /// set lives in `WorkerState::clients` (#1061).
+    server_language: Language,
     project_root: PathBuf,
     version: i32,
     /// Last full text transmitted to servers for this document, used to compute
     /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
     last_text: String,
+    /// Set after a partial or failed `didOpen`/`didChange` so the next change
+    /// sends full text with a strictly newer version instead of an incremental
+    /// delta against a diverged baseline (#1001).
+    force_full_sync: bool,
+}
+
+impl DocState {
+    fn client_key(&self) -> ClientKey {
+        (self.server_language, self.project_root.clone())
+    }
 }
 
 /// The reply channels the worker sends results back on, bundled so
@@ -1050,6 +1122,7 @@ struct ResultSenders {
     document_colors: std_mpsc::Sender<DocumentColorsUpdate>,
     color_presentations: std_mpsc::Sender<ColorPresentationsResult>,
     diagnostics: std_mpsc::Sender<DiagnosticsUpdate>,
+    workspace_report: std_mpsc::Sender<bool>,
     progress: std_mpsc::Sender<ServerUpdate>,
 }
 
@@ -1088,6 +1161,7 @@ struct Replies {
     document_colors: std_mpsc::Receiver<DocumentColorsUpdate>,
     color_presentations: std_mpsc::Receiver<ColorPresentationsResult>,
     diagnostics: std_mpsc::Receiver<DiagnosticsUpdate>,
+    workspace_report: std_mpsc::Receiver<bool>,
     progress: std_mpsc::Receiver<ServerUpdate>,
 }
 
@@ -1124,6 +1198,7 @@ fn reply_channels() -> (ResultSenders, Replies) {
     let (document_colors, document_colors_rx) = std_mpsc::channel();
     let (color_presentations, color_presentations_rx) = std_mpsc::channel();
     let (diagnostics, diagnostics_rx) = std_mpsc::channel();
+    let (workspace_report, workspace_report_rx) = std_mpsc::channel();
     let (progress, progress_rx) = std_mpsc::channel();
     (
         ResultSenders {
@@ -1158,6 +1233,7 @@ fn reply_channels() -> (ResultSenders, Replies) {
             color_presentations,
             diagnostics,
             progress,
+            workspace_report,
         },
         Replies {
             completion: completion_rx,
@@ -1190,62 +1266,139 @@ fn reply_channels() -> (ResultSenders, Replies) {
             document_colors: document_colors_rx,
             color_presentations: color_presentations_rx,
             diagnostics: diagnostics_rx,
+            workspace_report: workspace_report_rx,
             progress: progress_rx,
         },
     )
 }
 
-/// Normalise a `WorkspaceEdit` into per-file char-indexed spans. Handles both
-/// the `changes` map and the `document_changes` form (edit operations only;
-/// create/rename/delete file ops are ignored, which is correct for a symbol
-/// rename). LSP positions are treated as char indices, matching how croft's
-/// editor maps positions everywhere else.
-fn workspace_edits(edit: &WorkspaceEdit) -> Vec<(PathBuf, Vec<TextSpanEdit>)> {
-    let mut out: Vec<(PathBuf, Vec<TextSpanEdit>)> = Vec::new();
-    if let Some(changes) = edit.changes.as_ref() {
-        for (uri, edits) in changes {
-            if let Ok(path) = uri.to_file_path() {
-                out.push((path, edits.iter().map(text_edit_to_span).collect()));
-            }
-        }
-    }
+/// One ordered step of an LSP `WorkspaceEdit` (`workspace/applyEdit`, #1001),
+/// preserving document-change ordering so a `CreateFile` followed by
+/// `TextEdits` on the new file executes in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceEditOp {
+    TextEdits {
+        path: PathBuf,
+        version: Option<i32>,
+        edits: Vec<TextSpanEdit>,
+    },
+    CreateFile {
+        path: PathBuf,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    RenameFile {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    DeleteFile {
+        path: PathBuf,
+        recursive: bool,
+        ignore_if_not_exists: bool,
+    },
+}
+
+/// Convert an LSP `WorkspaceEdit` into ordered [`WorkspaceEditOp`] steps
+/// (#1001). Per the LSP specification, `document_changes` takes precedence
+/// over `changes` when both are populated so edits are never applied twice.
+/// Returns `Err` if any entry names a non-`file://` URI.
+pub fn parse_workspace_edit_ops(edit: &WorkspaceEdit) -> Result<Vec<WorkspaceEditOp>, String> {
+    let uri_to_path = |uri: &Url| -> Result<PathBuf, String> {
+        uri.to_file_path()
+            .map_err(|()| format!("unsupported URI in workspace edit: {uri}"))
+    };
+    let text_op = |doc: &lsp_types::TextDocumentEdit| -> Result<WorkspaceEditOp, String> {
+        Ok(WorkspaceEditOp::TextEdits {
+            path: uri_to_path(&doc.text_document.uri)?,
+            version: doc.text_document.version,
+            edits: doc
+                .edits
+                .iter()
+                .map(|e| match e {
+                    OneOf::Left(te) => text_edit_to_span(te),
+                    OneOf::Right(ate) => text_edit_to_span(&ate.text_edit),
+                })
+                .collect(),
+        })
+    };
+    let mut out = Vec::new();
     if let Some(doc_changes) = edit.document_changes.as_ref() {
         match doc_changes {
-            DocumentChanges::Edits(edits) => {
-                for tde in edits {
-                    if let Ok(path) = tde.text_document.uri.to_file_path() {
-                        let spans = tde
-                            .edits
-                            .iter()
-                            .map(|e| match e {
-                                OneOf::Left(te) => text_edit_to_span(te),
-                                OneOf::Right(ate) => text_edit_to_span(&ate.text_edit),
-                            })
-                            .collect();
-                        out.push((path, spans));
-                    }
-                }
-            }
+            DocumentChanges::Edits(edits) => return edits.iter().map(text_op).collect(),
             DocumentChanges::Operations(ops) => {
                 for op in ops {
-                    if let DocumentChangeOperation::Edit(tde) = op
-                        && let Ok(path) = tde.text_document.uri.to_file_path()
-                    {
-                        let spans = tde
-                            .edits
-                            .iter()
-                            .map(|e| match e {
-                                OneOf::Left(te) => text_edit_to_span(te),
-                                OneOf::Right(ate) => text_edit_to_span(&ate.text_edit),
-                            })
-                            .collect();
-                        out.push((path, spans));
+                    match op {
+                        DocumentChangeOperation::Edit(tde) => out.push(text_op(tde)?),
+                        DocumentChangeOperation::Op(res_op) => match res_op {
+                            lsp_types::ResourceOp::Create(cf) => {
+                                let opts = cf.options.as_ref();
+                                out.push(WorkspaceEditOp::CreateFile {
+                                    path: uri_to_path(&cf.uri)?,
+                                    overwrite: opts.and_then(|o| o.overwrite).unwrap_or(false),
+                                    ignore_if_exists: opts
+                                        .and_then(|o| o.ignore_if_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                            lsp_types::ResourceOp::Rename(rf) => {
+                                let opts = rf.options.as_ref();
+                                out.push(WorkspaceEditOp::RenameFile {
+                                    old_path: uri_to_path(&rf.old_uri)?,
+                                    new_path: uri_to_path(&rf.new_uri)?,
+                                    overwrite: opts.and_then(|o| o.overwrite).unwrap_or(false),
+                                    ignore_if_exists: opts
+                                        .and_then(|o| o.ignore_if_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                            lsp_types::ResourceOp::Delete(df) => {
+                                let opts = df.options.as_ref();
+                                out.push(WorkspaceEditOp::DeleteFile {
+                                    path: uri_to_path(&df.uri)?,
+                                    recursive: opts.and_then(|o| o.recursive).unwrap_or(false),
+                                    ignore_if_not_exists: opts
+                                        .and_then(|o| o.ignore_if_not_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                        },
                     }
                 }
             }
         }
+        return Ok(out);
     }
-    out
+    if let Some(changes) = edit.changes.as_ref() {
+        let mut sorted: Vec<(&Url, &Vec<TextEdit>)> = changes.iter().collect();
+        sorted.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        for (uri, edits) in sorted {
+            let path = uri_to_path(uri)?;
+            out.push(WorkspaceEditOp::TextEdits {
+                path,
+                version: None,
+                edits: edits.iter().map(text_edit_to_span).collect(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Symbol rename and willRenameFiles expect only text edits. Never return
+/// just part of a change that also needs a resource operation.
+fn workspace_edits(edit: &WorkspaceEdit) -> Vec<(PathBuf, Vec<TextSpanEdit>)> {
+    parse_workspace_edit_ops(edit)
+        .ok()
+        .and_then(|ops| {
+            ops.into_iter()
+                .map(|op| match op {
+                    WorkspaceEditOp::TextEdits { path, edits, .. } => Some((path, edits)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn text_edit_to_span(te: &TextEdit) -> TextSpanEdit {
@@ -1296,6 +1449,7 @@ struct WorkspacePull {
     client: Arc<TokioMutex<LspClient>>,
     identifier: Option<String>,
     result_ids: Arc<TokioMutex<DiagnosticResultIds>>,
+    workspace_files: Arc<StdMutex<HashSet<PathBuf>>>,
     /// Shared with the [`ManagedClient`], so a timeout recorded here is seen
     /// by every later `workspace_pull_targets` call.
     stalled: Arc<AtomicBool>,

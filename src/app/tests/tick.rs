@@ -63,6 +63,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_collab",
     "crate::startup_trace::mark",
     "app.sync_symbol_views",
+    "app.sync_active_diff_buffer",
     "app.drain_terminal_bells",
     "app.settle_block_captures",
     "app.publish_block_outputs",
@@ -368,9 +369,9 @@ mod budget {
     /// An idle pass with a 2,000-line file open: nothing, likewise.
     pub(super) const IDLE_PASS_WITH_FILE: u64 = 0;
     /// A redraw of the welcome page, with two release notes.
-    pub(super) const FRAME_WELCOME: u64 = 13;
+    pub(super) const FRAME_WELCOME: u64 = 6;
     /// A redraw with a 2,000-line file open.
-    pub(super) const FRAME_WITH_FILE: u64 = 45;
+    pub(super) const FRAME_WITH_FILE: u64 = 6;
 }
 
 /// Hold a measured count to its budget: over it fails, and so does a count
@@ -427,6 +428,15 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
         .collect();
     std::fs::write(&file, text).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Disable the Rust language server so whether `rust-analyzer` is installed
+    // (and when its async `documentSymbol` / `$/progress` replies arrive) does
+    // not race the steady-state frame caches. Keep `LspManager` itself live so
+    // `sync_lsp`'s idle path stays under the zero-allocation idle budget.
+    let disabled = std::collections::BTreeSet::from([String::from("lsp-rust")]);
+    app.lsp.manager = Some(
+        crate::lsp::LspManager::new_with_disabled(tmp.path().to_path_buf(), &disabled, false)
+            .unwrap(),
+    );
     // The welcome page shows the release notes built into the binary, which
     // every change adds to; fixed ones keep its count to the page's own.
     app.welcome.set_test_notes(vec![
@@ -483,8 +493,6 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
                 && app.outline_parse.is_none()
         },
     );
-    // Keep the status line independent of whether a local language server
-    // (such as rust-analyzer) happens to be installed on the test machine.
     app.status = String::from("Ready");
     for _ in 0..10 {
         tick_background(&mut app);
@@ -738,5 +746,99 @@ fn failed_sarif_download_marks_background_pass_changed() {
         app.status.contains("Could not download"),
         "unexpected status: {}",
         app.status
+    );
+}
+
+/// `next_idle_wait` must not collapse to `Duration::ZERO` when a watched test
+/// rerun is blocked behind an in-flight test run or when an automatic save
+/// fails and backs off.
+#[test]
+fn next_idle_wait_does_not_spin_on_blocked_watch_or_failed_auto_save() {
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let_startup_land(&mut app);
+
+    // 1. Blocked test-watch rerun: expired watch deadline while runner is busy
+    //    must keep the 64 ms busy interval instead of spinning at 0 ms.
+    app.testing
+        .watch
+        .toggle(crate::testing::watch::WatchScope::All);
+    app.testing.watch.set_due_at(Some(
+        std::time::Instant::now() - std::time::Duration::from_secs(1),
+    ));
+    app.testing
+        .on_busy_started(crate::testing::model::Activity::Running);
+    assert!(app.testing.is_busy());
+    assert_eq!(
+        app.next_idle_wait(0),
+        std::time::Duration::from_millis(64),
+        "blocked test-watch rerun must not override the 64 ms busy poll wait"
+    );
+    // Once the runner finishes, the preserved expired deadline wakes immediately.
+    app.testing.on_finished(Some(true));
+    assert!(!app.testing.is_busy());
+    assert_eq!(
+        app.next_idle_wait(0),
+        std::time::Duration::ZERO,
+        "expired watch rerun must fire immediately once the runner is free"
+    );
+    // 1b. Unavailable test runner: with no recognized runner in the workspace,
+    //     tick_test_watch retains the queued rerun and backs off next_idle_wait
+    //     so the main loop does not spin at 0 ms re-probing runner manifests.
+    assert!(!app.tick_test_watch());
+    assert!(
+        app.testing.watch.due_at().is_some(),
+        "unavailable runner must retain the queued watch rerun"
+    );
+    let retry = app
+        .test_watch_runner_retry_at
+        .expect("unavailable runner must schedule a retry backoff");
+    assert!(
+        retry.saturating_duration_since(std::time::Instant::now())
+            >= std::time::Duration::from_millis(100),
+        "unavailable runner retry must be backed off into the future"
+    );
+    let watch_wait = app.next_idle_wait(0);
+    assert!(
+        watch_wait >= std::time::Duration::from_millis(64),
+        "unavailable runner must not spin idle wait at 0 ms (got {watch_wait:?})"
+    );
+    app.testing.watch.clear();
+    assert!(!app.tick_test_watch());
+    assert!(app.test_watch_runner_retry_at.is_none());
+
+    // 2. Failed auto-save backoff: point the buffer's path under a regular file
+    //    so `create_dir_all` returns `Err(ENOTDIR)` without latching conflict
+    //    or write-protection.
+    let blocker = tmp.path().join("not_a_dir");
+    std::fs::write(&blocker, "blocker\n").unwrap();
+    app.editor.open(&file).unwrap();
+    app.editor.path = Some(blocker.join("child.txt"));
+    app.editor.set_disk_stamp(None);
+    app.editor.insert_char('!');
+    app.editor.last_edit_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(10));
+    app.auto_save = true;
+    app.auto_save_on_focus_change = false;
+    assert!(!app.tick_auto_save());
+    assert!(app.editor.dirty, "failed save must leave buffer dirty");
+    assert!(
+        app.auto_save_retry_at.is_some(),
+        "failed automatic save must schedule retry backoff"
+    );
+    let deadline = app
+        .next_auto_save_deadline()
+        .expect("backed-off auto-save still reports a future retry deadline");
+    assert!(
+        deadline.saturating_duration_since(std::time::Instant::now())
+            >= std::time::Duration::from_millis(100),
+        "failed auto-save deadline must be backed off into the future"
+    );
+    let wait = app.next_idle_wait(0);
+    assert!(
+        wait >= std::time::Duration::from_millis(64),
+        "failed auto-save must not spin idle wait at 0 ms (got {wait:?})"
     );
 }
