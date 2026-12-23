@@ -1960,6 +1960,25 @@ fn notebook_at(app: &mut App, selected: usize) {
 const PROOF_PLACES: &[ProofPlace] = &[
     ProofPlace {
         context: Context {
+            name: "build problems on either side of the caret",
+            repo: false,
+            setup: |app| {
+                app.focus_pane(Pane::Editor);
+                let root = app.workspace_root().to_path_buf();
+                let output = "error: first\n --> main.rs:2:2\nerror: last\n --> main.rs:7:2\n";
+                assert!(app.apply_build_scan(0, Some(&root), "cargo build", output));
+                assert_eq!(app.problems.total_count(), 2);
+            },
+        },
+        commands: &[
+            Command::GoToNextProblem,
+            Command::GoToPrevProblem,
+            Command::GoToNextProblemInFile,
+            Command::GoToPrevProblemInFile,
+        ],
+    },
+    ProofPlace {
+        context: Context {
             name: "notebook code cell",
             repo: false,
             setup: |app| notebook_at(app, 1),

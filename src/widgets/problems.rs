@@ -252,6 +252,9 @@ pub struct ProblemsPanel {
     group_rect: Rect,
 
     rows: Vec<RenderRow>,
+    /// Keyboard input follows the live list. Keep the last painted rows
+    /// and scroll separate so a click between frames still hits its target.
+    selected: Option<RenderRow>,
     first_row_y: u16,
     visible_rows: u16,
     /// The scroll those rows were drawn with (#2751). A click is matched
@@ -288,6 +291,7 @@ impl ProblemsPanel {
             filter_rect: Rect::default(),
             group_rect: Rect::default(),
             rows: Vec::new(),
+            selected: None,
             first_row_y: 0,
             visible_rows: 0,
             last_scroll: 0,
@@ -311,10 +315,28 @@ impl ProblemsPanel {
         }
         self.collapsed
             .retain(|p| groups.iter().any(|g| &g.path == p));
+        // A refresh can insert files or reorder messages. Never transfer
+        // selection to an unrelated diagnostic at the same list index.
+        self.selected = self.selected.as_ref().and_then(|row| {
+            let (path, item) = diagnostic_of(&self.groups, row)?;
+            let g = groups.iter().position(|group| group.path == path)?;
+            let i = groups[g]
+                .items
+                .iter()
+                .position(|candidate| candidate == &item)?;
+            Some(match row {
+                RenderRow::Related(_, _, r) => RenderRow::Related(g, i, *r),
+                _ => RenderRow::Diag(g, i),
+            })
+        });
         let old = std::mem::replace(&mut self.groups, groups);
         // The first groups replaced since the frame are the ones on screen.
         self.drawn_groups.get_or_insert(old);
-        self.scroll = self.scroll.min(self.max_scroll());
+        if self.selected.is_some() {
+            self.reveal_selection(&self.layout());
+        } else {
+            self.scroll = self.scroll.min(self.max_scroll());
+        }
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -324,10 +346,13 @@ impl ProblemsPanel {
         self.groups.iter().map(|g| g.items.len()).sum()
     }
 
-    /// The first diagnostic the list shows from its scroll position down,
-    /// with its file: what screen reader mode reads out for the panel
-    /// (#1295), which has no row selection of its own yet.
+    /// Announce the selected problem to screen readers, falling back
+    /// to the first visible diagnostic when the list has no selection (#1295).
     pub fn top_diagnostic(&self) -> Option<(&ProblemGroup, &ProblemItem)> {
+        if let Some(RenderRow::Diag(g, i) | RenderRow::Related(g, i, _)) = self.selected.as_ref() {
+            let group = self.groups.get(*g)?;
+            return Some((group, group.items.get(*i)?));
+        }
         self.layout()
             .into_iter()
             .skip(self.scroll)
@@ -354,6 +379,7 @@ impl ProblemsPanel {
     }
 
     pub fn toggle_collapse(&mut self, path: &PathBuf) {
+        self.selected = None;
         if !self.collapsed.remove(path) {
             self.collapsed.insert(path.clone());
         }
@@ -364,10 +390,12 @@ impl ProblemsPanel {
     }
 
     pub fn scroll_down(&mut self, n: usize) {
+        self.selected = None;
         self.scroll = (self.scroll + n).min(self.max_scroll());
     }
 
     pub fn scroll_up(&mut self, n: usize) {
+        self.selected = None;
         self.scroll = self.scroll.saturating_sub(n);
     }
 
@@ -421,6 +449,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::insert_at(t, at, s),
         ) {
             self.scroll = 0;
+            self.selected = None;
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -437,6 +466,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::delete_before(t, at, word),
         ) {
             self.scroll = 0;
+            self.selected = None;
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -448,6 +478,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::delete_at(t, at, word),
         ) {
             self.scroll = 0;
+            self.selected = None;
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -461,6 +492,7 @@ impl ProblemsPanel {
         self.text_filter.clear();
         self.text_filter_caret = None;
         self.scroll = 0;
+        self.selected = None;
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -504,15 +536,110 @@ impl ProblemsPanel {
         };
         let target = scrollbar::scroll_for_y(metrics, y);
         let moved = target != self.scroll;
+        if moved {
+            self.selected = None;
+        }
         self.scroll = target;
         moved
+    }
+
+    /// Project navigation uses the panel's text and severity filters.
+    /// A folded group can be expanded when the walk reaches a match.
+    pub fn matching_items(&self) -> impl Iterator<Item = (&ProblemGroup, &ProblemItem)> {
+        self.groups().iter().flat_map(move |group| {
+            group
+                .items
+                .iter()
+                .filter(move |item| self.keeps_item(group, item))
+                .map(move |item| (group, item))
+        })
+    }
+
+    pub fn reveal_problem(&mut self, path: &std::path::Path, item: &ProblemItem) {
+        let Some(g) = self.groups.iter().position(|group| group.path == path) else {
+            return;
+        };
+        let Some(i) = self.groups[g].items.iter().position(|it| it == item) else {
+            return;
+        };
+        if self.group_by_file && self.collapsed.remove(path) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.selected = Some(RenderRow::Diag(g, i));
+        self.reveal_selection(&self.layout());
+    }
+
+    fn reveal_selection(&mut self, rows: &[RenderRow]) {
+        let height = usize::from(self.viewport_rows).max(1);
+        self.scroll = self.scroll.min(rows.len().saturating_sub(height));
+        if let Some(at) = rows
+            .iter()
+            .position(|row| Some(row) == self.selected.as_ref())
+        {
+            self.scroll = self.scroll.min(at).max((at + 1).saturating_sub(height));
+        } else {
+            self.selected = None;
+        }
+    }
+
+    /// Step over expanded headings, but let Enter reopen a collapsed file.
+    /// Related locations remain accessible just as they are with a click.
+    pub fn move_selection(&mut self, down: bool, page: bool) {
+        let rows = self.layout();
+        let height = usize::from(self.viewport_rows).max(1);
+        let at = rows
+            .iter()
+            .position(|row| Some(row) == self.selected.as_ref());
+        let step = if page { height } else { 1 };
+        let last = rows.len().saturating_sub(1);
+        let start = if down {
+            at.map_or(self.scroll, |i| i.saturating_add(step)).min(last)
+        } else {
+            at.map_or((self.scroll + height - 1).min(last), |i| {
+                i.saturating_sub(step)
+            })
+        };
+        let selectable = |i: &usize| match rows.get(*i) {
+            Some(RenderRow::Header(g)) => self.collapsed.contains(&self.groups[*g].path),
+            Some(_) => true,
+            None => false,
+        };
+        let mut after = (start..rows.len()).filter(selectable);
+        let mut before = (0..=start).rev().filter(selectable);
+        let next = if down {
+            after.next().or_else(|| before.next())
+        } else {
+            before.next().or_else(|| after.next())
+        };
+        self.selected = next.map(|i| rows[i].clone());
+        self.reveal_selection(&rows);
+    }
+
+    pub fn selected_hit(&mut self) -> Option<ProblemHit> {
+        if self.selected.is_none() {
+            self.move_selection(true, false);
+        }
+        Self::hit_for(&self.groups, self.selected.as_ref()?)
     }
 
     /// Resolve a click at row `y` to a header (collapse) or diagnostic (jump).
     pub fn hit_at(&self, y: u16) -> Option<ProblemHit> {
         let line = self.line_at_y(y)?;
-        let groups = self.drawn_groups();
-        match self.rows.get(self.last_scroll + line)? {
+        Self::hit_for(self.drawn_groups(), self.rows.get(self.last_scroll + line)?)
+    }
+
+    /// Clicks use the painted frame. Only move the live selection if
+    /// the clicked row still refers to the same diagnostic.
+    pub fn select_at(&mut self, y: u16) -> Option<ProblemHit> {
+        let hit = self.hit_at(y)?;
+        let row = self.rows.get(self.last_scroll + self.line_at_y(y)?)?;
+        self.selected =
+            (self.drawn_groups.is_none() && self.layout().contains(row)).then(|| row.clone());
+        Some(hit)
+    }
+
+    fn hit_for(groups: &[ProblemGroup], row: &RenderRow) -> Option<ProblemHit> {
+        match row {
             RenderRow::Header(g) => {
                 let group = groups.get(*g)?;
                 Some(ProblemHit::Header(group.path.clone()))
@@ -568,12 +695,22 @@ impl ProblemsPanel {
         )
     }
 
-    /// The first diagnostic the next frame draws, with the screen row it is
+    /// The selected diagnostic or the first the next frame draws, with the screen row it is
     /// on, for a menu opened from the keyboard beside it. That frame lays
     /// the rows out afresh from the live groups, filter and scroll.
     pub fn first_diagnostic_next_frame(&self) -> Option<(u16, (PathBuf, ProblemItem))> {
         let shown = self.visible_rows as usize;
         let rows = self.layout();
+        if let Some(selected) = &self.selected
+            && let Some(at) = rows
+                .iter()
+                .skip(self.scroll)
+                .take(shown)
+                .position(|r| r == selected)
+            && let Some(item) = diagnostic_of(&self.groups, selected)
+        {
+            return Some((self.first_row_y + at as u16, item));
+        }
         (self.first_row_y..)
             .zip(rows.iter().skip(self.scroll).take(shown))
             .find_map(|(y, row)| Some((y, diagnostic_of(&self.groups, row)?)))
@@ -622,6 +759,7 @@ impl ProblemsPanel {
     /// Cycle the severity filter (toolbar funnel). Resets scroll so the
     /// viewport can't strand past a now-shorter list.
     fn cycle_filter(&mut self) {
+        self.selected = None;
         self.filter = self.filter.next();
         self.scroll = self.scroll.min(self.max_scroll());
         self.revision = self.revision.wrapping_add(1);
@@ -629,6 +767,7 @@ impl ProblemsPanel {
 
     /// Toggle grouping diagnostics by file (toolbar). Resets scroll.
     fn toggle_group_by_file(&mut self) {
+        self.selected = None;
         self.group_by_file = !self.group_by_file;
         self.scroll = self.scroll.min(self.max_scroll());
         self.revision = self.revision.wrapping_add(1);
@@ -832,7 +971,14 @@ impl ProblemsPanel {
                 width: content_w,
                 height: 1,
             };
-            if let Some(bg) = crate::widgets::hover::row_hover_bg(row_rect, cx.pointer, cx.theme) {
+            if self.selected.as_ref() == Some(&render_row) {
+                buf.set_style(
+                    row_rect,
+                    Style::default().bg(crate::gradient::rgb_color(crate::gradient::POPUP_SEL_BG)),
+                );
+            } else if let Some(bg) =
+                crate::widgets::hover::row_hover_bg(row_rect, cx.pointer, cx.theme)
+            {
                 buf.set_style(row_rect, Style::default().bg(bg));
             }
             let text_rect = Rect {
@@ -1197,6 +1343,48 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn keyboard_selection_tracks_filters_folds_pages_and_refreshed_diagnostics() {
+        use DiagnosticSeverity::{Error, Warning};
+        let mut p = ProblemsPanel::new();
+        let a = group(
+            "a.rs",
+            vec![diag(0, Warning, "warning"), diag(1, Error, "error")],
+        );
+        let b = group("b.rs", (0..12).map(|i| diag(i, Error, "problem")).collect());
+        p.set_groups(vec![a.clone(), b.clone()]);
+        render(&mut p, 90, 5);
+        p.move_selection(true, false);
+        assert_eq!(p.top_diagnostic().unwrap().1.message, "warning");
+        p.cycle_filter();
+        assert_eq!(p.matching_items().count(), 13);
+        p.move_selection(true, false);
+        assert_eq!(p.top_diagnostic().unwrap().1.message, "error");
+        p.move_selection(true, false);
+        assert_eq!(p.top_diagnostic().unwrap().0.path, b.path);
+        p.move_selection(true, true);
+        assert!(p.scroll > 0);
+        assert_eq!(p.top_diagnostic().unwrap().1.line, 4);
+        assert_eq!(p.first_diagnostic_next_frame().unwrap().1.1.line, 4);
+        p.set_groups(vec![b.clone()]);
+        assert_eq!(p.top_diagnostic().unwrap().1.line, 4);
+        p.move_selection(false, true);
+        assert_eq!(p.top_diagnostic().unwrap().1.line, 0);
+        p.toggle_collapse(&b.path);
+        p.move_selection(true, false);
+        assert_eq!(p.selected_hit(), Some(ProblemHit::Header(b.path.clone())));
+        p.reveal_problem(&b.path, &b.items[2]);
+        assert_eq!(p.top_diagnostic().unwrap().1.line, 2);
+        p.toggle_group_by_file();
+        p.push_filter_char('z');
+        assert!(p.selected_hit().is_none());
+        assert_eq!(p.matching_items().count(), 0);
+        p.clear_text_filter();
+        p.move_selection(true, false);
+        p.set_groups(vec![a]);
+        assert!(p.selected.is_none());
     }
 
     /// #256: with the list scoped to open files, an empty panel must not

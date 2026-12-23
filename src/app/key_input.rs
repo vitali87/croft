@@ -1341,13 +1341,24 @@ impl App {
             self.open_shortcuts_modal();
             return Ok(());
         }
-        if key.code == KeyCode::F(8) && key.modifiers == KeyModifiers::SHIFT {
-            self.toggle_screencast_mode();
-            return Ok(());
-        }
-        if matches!(key.code, KeyCode::F(8)) {
-            self.perf.toggle();
-            return Ok(());
+        if key.code == KeyCode::F(8) {
+            use crate::widgets::command_palette::Command;
+            let command = match key.modifiers {
+                KeyModifiers::NONE => Some(Command::GoToNextProblem),
+                KeyModifiers::SHIFT => Some(Command::GoToPrevProblem),
+                KeyModifiers::ALT => Some(Command::GoToNextProblemInFile),
+                mods if mods == KeyModifiers::ALT | KeyModifiers::SHIFT => {
+                    Some(Command::GoToPrevProblemInFile)
+                }
+                mods if mods == KeyModifiers::CONTROL | KeyModifiers::SHIFT => {
+                    Some(Command::ToggleScreencastMode)
+                }
+                _ => None,
+            };
+            if let Some(cmd) = command {
+                self.run_command(cmd);
+                return Ok(());
+            }
         }
         // Debugger chords (VS Code defaults). F5 start/continue, Shift+F5 stop,
         // Shift+Cmd+F5 restart, Ctrl+F5 attach to a Python process, F9 toggle

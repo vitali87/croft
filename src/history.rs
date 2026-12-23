@@ -96,8 +96,43 @@ pub fn snapshot_millis(short_hash: &str) -> Option<u64> {
 
 /// The `.snap` file for `abs_path` at `millis` under `root_dir`, if it exists.
 pub fn snapshot_file_in(root_dir: &Path, abs_path: &Path, millis: u64) -> Option<PathBuf> {
-    let file = dir_for(root_dir, abs_path).join(format!("{millis}.{SNAP_EXT}"));
-    file.is_file().then_some(file)
+    let name = format!("{millis}.{SNAP_EXT}");
+    let primary = dir_for(root_dir, abs_path).join(&name);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let alias = alias_dir_for(root_dir, abs_path)?.join(name);
+    alias.is_file().then_some(alias)
+}
+
+/// Canonical path used as the store key for `abs_path` so symlinks and
+/// symlinked ancestor directories share history with their target (#983).
+/// Falls back to canonicalising the deepest existing ancestor when the leaf
+/// does not exist yet (such as the old path after a rename/move or synthetic
+/// paths in unit tests).
+fn resolve_path(abs_path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(abs_path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = abs_path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            return abs_path.to_path_buf();
+        };
+        if parent.as_os_str().is_empty() {
+            return abs_path.to_path_buf();
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    abs_path.to_path_buf()
 }
 
 /// Stable directory name for `abs_path`: FNV-1a 64 of its string form, so two
@@ -121,17 +156,36 @@ fn legacy_key_for(abs_path: &Path) -> String {
     format!("{:016x}", h.finish())
 }
 
-/// The store directory for `abs_path`, renaming a legacy-keyed directory to
-/// the stable key on first touch so pre-FNV snapshots stay reachable.
-fn dir_for(root_dir: &Path, abs_path: &Path) -> PathBuf {
-    let dir = root_dir.join(key_for(abs_path));
+/// The store directory for an exact path string, renaming a legacy-keyed
+/// directory to the stable key on first touch so pre-FNV snapshots stay
+/// reachable.
+fn raw_dir_for(root_dir: &Path, path: &Path) -> PathBuf {
+    let dir = root_dir.join(key_for(path));
     if !dir.exists() {
-        let legacy = root_dir.join(legacy_key_for(abs_path));
+        let legacy = root_dir.join(legacy_key_for(path));
         if legacy.is_dir() {
             let _ = std::fs::rename(&legacy, &dir);
         }
     }
     dir
+}
+
+/// The canonical store directory for `abs_path`.
+fn dir_for(root_dir: &Path, abs_path: &Path) -> PathBuf {
+    raw_dir_for(root_dir, &resolve_path(abs_path))
+}
+
+/// Legacy literal-path store directory when `abs_path` resolves through a
+/// symlink to a different canonical path and older snapshots already exist
+/// under the uncanonicalised key (#983).
+fn alias_dir_for(root_dir: &Path, abs_path: &Path) -> Option<PathBuf> {
+    let resolved = resolve_path(abs_path);
+    if resolved == abs_path {
+        return None;
+    }
+    let canon = raw_dir_for(root_dir, &resolved);
+    let alias = raw_dir_for(root_dir, abs_path);
+    (alias != canon && alias.is_dir()).then_some(alias)
 }
 
 /// Record `content` (the file's raw on-disk bytes, so non-UTF-8 encodings
@@ -238,10 +292,11 @@ fn record_impl(
         return Ok(millis);
     }
     let dir = dir_for(root_dir, abs_path);
+    let alias_dir = alias_dir_for(root_dir, abs_path);
     // First, so the merge path below and a directory an older build made
     // (or a migrated legacy one) are owner-only too.
     create_private_dir(&dir)?;
-    if let Some(latest) = entries_in(root_dir, abs_path).first() {
+    if let Some(latest) = entries_in_dir(&dir).first() {
         // Skip when the newest snapshot already holds this exact content
         // (and, for a labelled checkpoint, the same label — an earlier
         // unlabelled save from an hour ago must not hide a fresh "Before
@@ -288,7 +343,11 @@ fn record_impl(
     // millisecond keeps the order (newest last). Leftover sidecars at the
     // chosen timestamp would describe bytes that are not there.
     let mut millis = millis;
-    while dir.join(format!("{millis}.{SNAP_EXT}")).exists() {
+    while dir.join(format!("{millis}.{SNAP_EXT}")).exists()
+        || alias_dir
+            .as_deref()
+            .is_some_and(|a| a.join(format!("{millis}.{SNAP_EXT}")).exists())
+    {
         millis += 1;
     }
     let _ = std::fs::remove_file(seats_path(&dir, millis));
@@ -303,7 +362,7 @@ fn record_impl(
     if let Some(label) = label {
         write_staged(&dir, millis, LABEL_EXT, label.as_bytes())?;
     }
-    prune_in(root_dir, abs_path);
+    prune_dir(&dir);
     Ok(millis)
 }
 
@@ -530,19 +589,13 @@ fn record_seated(
     if !keep && too_large_to_snapshot(content.len() as u64) {
         return Ok(());
     }
-    record_impl(root_dir, abs_path, content, millis, keep, None)?;
+    let holder_millis = record_impl(root_dir, abs_path, content, millis, keep, None)?;
     // Nothing attributed writes nothing (see `record_seats_in`), so skip the
-    // listing and the snapshot read that would find its holder.
+    // sidecar write.
     if seats.attributed() == 0 {
         return Ok(());
     }
-    let Some(holder) = entries_in(root_dir, abs_path)
-        .into_iter()
-        .find(|snap| std::fs::read(&snap.file).is_ok_and(|bytes| bytes == content))
-    else {
-        return Ok(());
-    };
-    record_seats_in(root_dir, abs_path, holder.millis, seats)
+    record_seats_in(root_dir, abs_path, holder_millis, seats)
 }
 
 /// The seats recorded beside the snapshot taken at `millis`, if any (#349).
@@ -553,7 +606,11 @@ pub fn seats_for(
     abs_path: &Path,
     millis: u64,
 ) -> Option<crate::provenance::Provenance> {
-    let bytes = std::fs::read(seats_path(&dir_for(root_dir, abs_path), millis)).ok()?;
+    let primary = seats_path(&dir_for(root_dir, abs_path), millis);
+    let bytes = std::fs::read(&primary).ok().or_else(|| {
+        let alias = alias_dir_for(root_dir, abs_path)?;
+        std::fs::read(seats_path(&alias, millis)).ok()
+    })?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -562,10 +619,9 @@ fn seats_path(dir: &Path, millis: u64) -> PathBuf {
     dir.join(format!("{millis}.{SEATS_EXT}"))
 }
 
-/// Snapshots of `abs_path` under `root_dir`, newest first.
-pub fn entries_in(root_dir: &Path, abs_path: &Path) -> Vec<Snapshot> {
-    let dir = dir_for(root_dir, abs_path);
-    let Ok(read) = std::fs::read_dir(&dir) else {
+/// Snapshots stored inside a single store directory `dir`, newest first.
+fn entries_in_dir(dir: &Path) -> Vec<Snapshot> {
+    let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out: Vec<Snapshot> = read
@@ -583,18 +639,65 @@ pub fn entries_in(root_dir: &Path, abs_path: &Path) -> Vec<Snapshot> {
     out
 }
 
-/// Delete the oldest snapshots of `abs_path` beyond the cap, and any staging
-/// file abandoned there (see `sweep_abandoned_staging`).
-fn prune_in(root_dir: &Path, abs_path: &Path) {
-    let dir = dir_for(root_dir, abs_path);
-    let all = entries_in(root_dir, abs_path);
+/// Snapshots of `abs_path` under `root_dir`, newest first.
+pub fn entries_in(root_dir: &Path, abs_path: &Path) -> Vec<Snapshot> {
+    let mut out = entries_in_dir(&dir_for(root_dir, abs_path));
+    if let Some(alias) = alias_dir_for(root_dir, abs_path) {
+        let seen: std::collections::HashSet<u64> = out.iter().map(|s| s.millis).collect();
+        out.extend(
+            entries_in_dir(&alias)
+                .into_iter()
+                .filter(|s| !seen.contains(&s.millis)),
+        );
+        out.sort_by_key(|s| std::cmp::Reverse(s.millis));
+    }
+    out
+}
+
+/// Delete the oldest snapshots in `dir` beyond the cap, and any staging file
+/// abandoned there (see `sweep_abandoned_staging`).
+fn prune_dir(dir: &Path) {
+    let all = entries_in_dir(dir);
     for old in all.into_iter().skip(MAX_SNAPSHOTS_PER_FILE) {
         let _ = std::fs::remove_file(&old.file);
-        let _ = std::fs::remove_file(seats_path(&dir, old.millis));
-        let _ = std::fs::remove_file(keep_path(&dir, old.millis));
-        let _ = std::fs::remove_file(label_path(&dir, old.millis));
+        let _ = std::fs::remove_file(seats_path(dir, old.millis));
+        let _ = std::fs::remove_file(keep_path(dir, old.millis));
+        let _ = std::fs::remove_file(label_path(dir, old.millis));
     }
-    sweep_abandoned_staging(&dir, std::time::SystemTime::now());
+    sweep_abandoned_staging(dir, std::time::SystemTime::now());
+}
+
+/// Move or merge one history store directory `from` into `to`, keeping `to`'s
+/// snapshots on same-millisecond clashes and pruning `to` afterward.
+fn move_dir_contents(from: &Path, to: &Path) {
+    if from == to || !from.is_dir() {
+        return;
+    }
+    if !to.exists() && std::fs::rename(from, to).is_ok() {
+        return;
+    }
+    if create_private_dir(to).is_err() {
+        return;
+    }
+    // Instants the target already holds, read before anything moves in, so
+    // a clashing snapshot's sidecars stay behind with it.
+    let taken: std::collections::HashSet<u64> =
+        entries_in_dir(to).into_iter().map(|s| s.millis).collect();
+    if let Ok(read) = std::fs::read_dir(from) {
+        for entry in read.filter_map(|e| e.ok()) {
+            let file = entry.path();
+            let millis = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok());
+            if millis.is_some_and(|m| taken.contains(&m)) {
+                continue;
+            }
+            let _ = std::fs::rename(&file, to.join(entry.file_name()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(from);
+    prune_dir(to);
 }
 
 /// Carry the history of `old` to `new` after an Explorer rename or move, so
@@ -615,38 +718,11 @@ pub fn move_path(root_dir: &Path, old: &Path, new: &Path) {
         }
         return;
     }
-    let from = dir_for(root_dir, old);
-    if !from.is_dir() {
-        return;
-    }
     let to = dir_for(root_dir, new);
-    if !to.exists() && std::fs::rename(&from, &to).is_ok() {
-        return;
+    move_dir_contents(&dir_for(root_dir, old), &to);
+    if let Some(alias) = alias_dir_for(root_dir, old) {
+        move_dir_contents(&alias, &to);
     }
-    if create_private_dir(&to).is_err() {
-        return;
-    }
-    // Instants the target already holds, read before anything moves in, so
-    // a clashing snapshot's sidecars stay behind with it.
-    let taken: std::collections::HashSet<u64> = entries_in(root_dir, new)
-        .into_iter()
-        .map(|s| s.millis)
-        .collect();
-    if let Ok(read) = std::fs::read_dir(&from) {
-        for entry in read.filter_map(|e| e.ok()) {
-            let file = entry.path();
-            let millis = file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<u64>().ok());
-            if millis.is_some_and(|m| taken.contains(&m)) {
-                continue;
-            }
-            let _ = std::fs::rename(&file, to.join(entry.file_name()));
-        }
-    }
-    let _ = std::fs::remove_dir_all(&from);
-    prune_in(root_dir, new);
 }
 
 #[cfg(test)]
@@ -1174,5 +1250,80 @@ mod tests {
         assert_eq!(rows[0].summary, "Before Replace All: foo -> bar");
         assert_eq!(rows[0].age_secs, 0);
         assert_eq!(rows[1].summary, "Local snapshot");
+    }
+
+    /// #983: checkpoints written under a canonical target are visible through
+    /// symlink aliases, while legacy snapshots previously saved under the
+    /// literal alias path stay readable and are never shadowed at the same ms.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_aliases_share_canonical_history_and_preserve_legacy_alias_snapshots() {
+        use crate::provenance::{Provenance, Seat};
+        use std::os::unix::fs::symlink;
+
+        let hist = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let real = work.path().join("real.py");
+        let alias = work.path().join("alias.py");
+        std::fs::write(&real, b"v1\n").unwrap();
+        symlink(&real, &alias).unwrap();
+
+        // Simulate legacy pre-fix history stored under the literal symlink path.
+        let legacy_dir = hist.path().join(key_for(&alias));
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("1000.snap"), b"legacy\n").unwrap();
+        let mut legacy_seats = Provenance::new();
+        legacy_seats.record(0..1, Seat::Navigator);
+        std::fs::write(
+            seats_path(&legacy_dir, 1_000),
+            serde_json::to_vec(&legacy_seats).unwrap(),
+        )
+        .unwrap();
+
+        // A checkpoint written under the canonical target at a later instant
+        // is visible through the alias alongside the legacy entry.
+        let canonical_target = real.canonicalize().unwrap();
+        let snap_ms = record_kept_labeled_in(
+            hist.path(),
+            &canonical_target,
+            b"v1\n",
+            2_000,
+            "Before Replace All: v1 -> v2",
+        )
+        .unwrap();
+        assert_eq!(snap_ms, 2_000);
+
+        // Recording through the alias at the exact legacy timestamp advances
+        // instead of shadowing the legacy entry.
+        let bumped = record_kept_labeled_in(
+            hist.path(),
+            &alias,
+            b"v2\n",
+            1_000,
+            "Before Replace All: v2 -> v3",
+        )
+        .unwrap();
+        assert_eq!(bumped, 1_001);
+
+        let snaps = entries_in(hist.path(), &alias);
+        let millis: Vec<u64> = snaps.iter().map(|s| s.millis).collect();
+        assert_eq!(millis, [2_000, 1_001, 1_000]);
+        let rows = to_timeline_entries(&snaps, 3_000);
+        assert_eq!(rows[0].summary, "Before Replace All: v1 -> v2");
+        assert_eq!(rows[1].summary, "Before Replace All: v2 -> v3");
+        assert_eq!(rows[2].summary, "Local snapshot");
+
+        assert_eq!(
+            std::fs::read(snapshot_file_in(hist.path(), &alias, 2_000).unwrap()).unwrap(),
+            b"v1\n"
+        );
+        assert_eq!(
+            std::fs::read(snapshot_file_in(hist.path(), &alias, 1_000).unwrap()).unwrap(),
+            b"legacy\n"
+        );
+        assert_eq!(
+            seats_for(hist.path(), &alias, 1_000).unwrap().seat(0),
+            Some(&Seat::Navigator)
+        );
     }
 }

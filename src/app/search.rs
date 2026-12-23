@@ -582,11 +582,11 @@ impl App {
             // on polling fallback (#1052).
             self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
         }
-        if self
-            .timeline_fetched
-            .as_deref()
-            .is_some_and(|p| rewritten_set.contains(p))
-        {
+        if self.timeline_fetched.as_deref().is_some_and(|p| {
+            rewritten_set.contains(p)
+                || p.canonicalize()
+                    .is_ok_and(|c| rewritten_set.contains(c.as_path()))
+        }) {
             self.timeline_fetched = None;
         }
     }

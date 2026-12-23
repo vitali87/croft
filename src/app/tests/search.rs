@@ -1865,6 +1865,57 @@ fn undo_replace_all_checks_dirty_aliases_redirects_and_snapshot_contents() {
     assert!(app.status.contains("restored 1 file"), "{}", app.status);
 }
 
+/// #983: when a file is opened through a symlink alias, Replace All checkpoints
+/// the canonical target, invalidates the active aliased tab's TIMELINE cache,
+/// and surfaces the labelled checkpoint through `entries_in` and
+/// `open_timeline_diff` using the editor's aliased path.
+#[cfg(unix)]
+#[test]
+fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let real = dir.join("real.py");
+    let alias = dir.join("alias.py");
+    std::fs::write(&real, "def alpha():\n    return 1\n").unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.editor.open_pinned(&alias).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(alias.as_path()));
+    app.timeline_fetched = Some(alias.clone());
+
+    app.search.query = String::from("alpha");
+    app.search.replace = String::from("beta");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+
+    assert!(
+        app.timeline_fetched.is_none(),
+        "TIMELINE cache for an aliased active tab must invalidate after Replace All"
+    );
+    let snaps = crate::history::entries_in(hist.path(), &alias);
+    assert_eq!(snaps.len(), 1, "aliased tab must see canonical checkpoint");
+    let rows = crate::history::to_timeline_entries(&snaps, super::now_millis());
+    assert_eq!(rows[0].summary, "Before Replace All: alpha \u{2192} beta");
+
+    app.open_timeline_diff(alias.clone(), rows[0].short_hash.clone());
+    assert!(
+        app.history_restore.is_some(),
+        "opening the checkpoint from TIMELINE via the aliased path must load the snapshot; status={:?}",
+        app.status
+    );
+    assert_eq!(
+        app.history_restore.as_ref().unwrap().2,
+        b"def alpha():\n    return 1\n"
+    );
+}
+
 /// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
 /// tab (or non-UTF-8 file), the dirty file stays untouched on disk, the open
 /// clean tab reloads immediately as part of Replace All, a subsequent

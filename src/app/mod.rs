@@ -5805,7 +5805,7 @@ struct CollabStreamInfo {
 }
 
 /// The stdout wrapper that is ratatui's writer. It counts the bytes each
-/// frame ships, to surface the per-frame payload size in the F8 perf HUD
+/// frame ships, to surface the per-frame payload size in the performance HUD
 /// (which reads and resets the count once per frame), and holds them until
 /// the frame flushes, so the whole frame reaches the terminal in one write.
 /// Straight through to stdout, a full repaint went out a kilobyte at a time,
@@ -6136,7 +6136,7 @@ pub fn run(
     // Wrap stdout so we can count exactly how many bytes ratatui's diff
     // ships per frame — over SSH that byte count, alongside the per-frame
     // render time, is the signal that tells a fat repaint from a slow
-    // remote CPU. Toggled on screen with F8.
+    // remote CPU. Toggled by Developer: Toggle Performance HUD.
     let perf_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     app.perf.attach_counter(perf_bytes.clone());
     let backend = crate::ansi_backend::CroftAnsiBackend::new(CountingWriter::new(out, perf_bytes));
@@ -6521,7 +6521,7 @@ fn main_loop(
     // Advances every UPDATE_SPINNER_FRAME_MS while a background update runs;
     // forces a status-bar redraw so the spinner animates. Constant otherwise.
     let mut last_spinner_phase = app.update_spinner_phase();
-    // Frame-rate accounting for the F8 HUD: count draws over a rolling 1s
+    // Frame-rate accounting for the performance HUD: count draws over a rolling 1s
     // window so a high idle FPS (always-dirty redraw loop saturating the
     // SSH link) is visible at a glance.
     let mut fps_window_start = std::time::Instant::now();
@@ -6861,7 +6861,7 @@ fn main_loop(
                 backend.end_frame_and_flush()?;
             }
             // Record complete render+overlay+flush time and true wire bytes
-            // (including inline images and sync framing) so the F8 HUD shows
+            // (including inline images and sync framing) so the performance HUD shows
             // accurate remote latency and bandwidth.
             app.perf.record_draw(draw_start.elapsed().as_micros());
             needs_redraw = false;
