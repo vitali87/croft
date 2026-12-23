@@ -503,6 +503,13 @@ impl App {
             );
             return;
         }
+        if occurrences == 0 && skipped == 0 && !preview.failed.is_empty() {
+            self.status = format!(
+                "Replace All: could not process {}",
+                self.format_replace_all_paths(&preview.failed)
+            );
+            return;
+        }
         if occurrences == 0 && skipped == 0 {
             self.status = String::from("Replace All: nothing to replace");
             return;

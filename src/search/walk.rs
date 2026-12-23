@@ -11,6 +11,7 @@ pub(super) struct HitSink<'a> {
     matcher: &'a SearchMatcher,
     batch: &'a mut Vec<SearchHit>,
     cancel: Option<Arc<AtomicBool>>,
+    budget: Option<&'a HitBudget>,
 }
 
 impl<'a> Sink for HitSink<'a> {
@@ -33,7 +34,10 @@ impl<'a> Sink for HitSink<'a> {
         // match that begins in it (a query starting with whitespace) would
         // otherwise lose its highlight in the preview.
         let indent = stripped.len() - stripped.trim_start().len();
-        let (first_start, count) = match_first_and_count(stripped, self.matcher);
+        let (first_start, count, had_error) = match_first_and_count(stripped, self.matcher);
+        if had_error && let Some(b) = self.budget {
+            b.mark_truncated();
+        }
         let start = if indent == 0 {
             0
         } else {
@@ -62,12 +66,26 @@ impl<'a> Sink for HitSink<'a> {
 /// Find the byte start of the first match and the total number of matches on
 /// `line` in one pass, avoiding double-matching every hit line while sharing
 /// the UTF-8 advancement and adjacent-empty-match rules of `replace_in_line`.
-fn match_first_and_count(line: &str, matcher: &SearchMatcher) -> (Option<usize>, usize) {
-    let mut spans = match_spans(line, matcher);
-    match spans.next() {
-        Some(first) => (Some(first.start()), 1 + spans.count()),
-        None => (None, 0),
+/// Also reports whether the matcher aborted with an error (e.g. backtrack limit).
+fn match_first_and_count(line: &str, matcher: &SearchMatcher) -> (Option<usize>, usize, bool) {
+    let mut first = None;
+    let mut count = 0;
+    let mut had_error = false;
+    for span in try_match_spans(line, matcher) {
+        match span {
+            Ok(m) => {
+                if first.is_none() {
+                    first = Some(m.start());
+                }
+                count += 1;
+            }
+            Err(()) => {
+                had_error = true;
+                break;
+            }
+        }
     }
+    (first, count, had_error)
 }
 
 // An explicit multi-line query needs the entire UTF-8 file. Bound each
@@ -113,6 +131,12 @@ impl HitBudget {
         }
     }
 
+    /// Record that the scan stopped early (for example, a matcher backtrack error)
+    /// so callers treat results as incomplete instead of `Done`.
+    pub(super) fn mark_truncated(&self) {
+        self.truncated.store(true, Ordering::Relaxed);
+    }
+
     pub(super) fn is_truncated(&self) -> bool {
         self.truncated.load(Ordering::Relaxed)
     }
@@ -150,7 +174,13 @@ pub(super) fn collect_multiline(
         return;
     }
     let (mut line_no, mut column, mut scanned, mut line_start) = (1, 0, 0, 0);
-    for m in match_spans(content, matcher) {
+    for span in try_match_spans(content, matcher) {
+        let Ok(m) = span else {
+            if let Some(b) = budget {
+                b.mark_truncated();
+            }
+            break;
+        };
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
@@ -336,7 +366,7 @@ pub(super) fn search_workspace_streaming_bounded<F>(
         // allocating a fresh Searcher for every walked file.
         let mut searcher = build_searcher();
         Box::new(move |entry| {
-            if cancel.load(Ordering::Relaxed) || (multiline && budget.is_truncated()) {
+            if cancel.load(Ordering::Relaxed) || budget.is_truncated() {
                 return WalkState::Quit;
             }
             let entry = match entry {
@@ -383,13 +413,14 @@ pub(super) fn search_workspace_streaming_bounded<F>(
                     matcher: &matcher,
                     batch: &mut batch,
                     cancel: Some(cancel.clone()),
+                    budget: Some(&budget),
                 };
                 let _ = searcher.search_path(&matcher, path, &mut sink);
             }
             if !batch.is_empty() {
                 on_batch(batch);
             }
-            if multiline && budget.is_truncated() {
+            if budget.is_truncated() {
                 WalkState::Quit
             } else {
                 WalkState::Continue
@@ -522,6 +553,7 @@ pub(super) fn collect_matches_in_text_bounded(
         matcher: &matcher,
         batch: out,
         cancel: None,
+        budget,
     };
     let mut searcher = SearcherBuilder::new()
         .line_number(true)

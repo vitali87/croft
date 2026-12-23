@@ -91,12 +91,32 @@ fn regex_mentions_newline(pattern: &str) -> bool {
             continue;
         }
         if class_depth > 0 {
-            if b == b'[' && bytes.get(i + 1) != Some(&b':') {
+            if b == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) {
+                let delim = bytes[i + 1];
+                let mut j = i + 2;
+                let mut closed = None;
+                while j + 1 < bytes.len() {
+                    if bytes[j] == delim && bytes[j + 1] == b']' {
+                        closed = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(next_i) = closed {
+                    class_start = false;
+                    i = next_i;
+                    continue;
+                }
+                class_start = false;
+                i += 1;
+                continue;
+            }
+            if b == b'[' {
                 class_depth += 1;
                 class_start = true;
             } else if b == b']' && !class_start {
                 class_depth -= 1;
-            } else {
+            } else if !(class_start && b == b'^') {
                 class_start = false;
             }
             i += 1;
@@ -217,15 +237,6 @@ pub(super) fn try_match_spans<'a>(
             }
         }
     })
-}
-
-/// Non-overlapping UTF-8 spans, shared by list, count and highlighting. An
-/// empty match adjacent to the previous match is suppressed, as in regex.
-pub(super) fn match_spans<'a>(
-    text: &'a str,
-    matcher: &'a SearchMatcher,
-) -> impl Iterator<Item = Match> + 'a {
-    try_match_spans(text, matcher).map_while(Result::ok)
 }
 
 /// The search's matcher: ripgrep's own engine, or, for a pattern it can't

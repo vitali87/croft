@@ -1888,19 +1888,85 @@ fn multiline_braced_hex_escapes_boundary_newlines_and_hit_budget() {
     assert_eq!(capped.len(), 5);
     assert!(budget.is_truncated());
 
-    // Flag-like text inside (?x) comments or [...] character classes must not
-    // opt into whole-file matching, whereas an active (?s) outside them does.
+    // Flag-like text inside (?x) comments or [...] character classes (including
+    // POSIX classes like [:alpha:] whose inner `]` must not close the outer class)
+    // must not opt into whole-file matching, whereas an active (?s) outside them does.
     assert!(!is_multiline_query(r"(?x)foo # (?s) comment", rx));
     assert!(!is_multiline_query(r"(?x:foo # (?s))", rx));
     assert!(!is_multiline_query(r"[(?s)]", rx));
+    assert!(!is_multiline_query(r"[^](?s)]", rx));
+    assert!(!is_multiline_query(r"[[:alpha:](?s)]\s+word", rx));
+    assert!(is_multiline_query(r"[[:alpha:](?x)]#(?s)a.*b", rx));
     assert!(is_multiline_query(r"(?x)(?s)foo # comment", rx));
     assert!(is_multiline_query(r"[\n]", rx));
 
     // A fallback regex backtracking error aborts replacement instead of
-    // returning a partial rewrite.
-    let backtrack_text = format!("hit\n{}!\n", "a".repeat(40));
+    // returning a partial rewrite, and marks multiline disk, dirty-buffer, and
+    // worker scans incomplete (Truncated) rather than Done.
+    let backtrack_text = format!("hit\nok\n{}!\n", "a".repeat(40));
+    let backtrack_query = r"hit\nok|((a+)\2)+b";
     assert_eq!(
-        replace_in_text(&backtrack_text, r"hit|((a+)\2)+b", "X", rx),
+        replace_in_text(&backtrack_text, backtrack_query, "X", rx),
         None
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_file = tmp.path().join("backtrack.txt");
+    std::fs::write(&bad_file, &backtrack_text).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let truncated = search_workspace_streaming_filtered(
+        tmp.path(),
+        backtrack_query,
+        rx,
+        &cancel,
+        &HashSet::new(),
+        &PathFilter::default(),
+        |_| {},
+    );
+    assert!(
+        truncated,
+        "disk multiline scan must report truncation on matcher backtrack error"
+    );
+
+    // Dirty-buffer and worker path must emit SearchEvent::Truncated instead of Done.
+    let (req_tx, req_rx) = std::sync::mpsc::channel();
+    let (evt_tx, rx_events) = std::sync::mpsc::channel();
+    let worker_root = tmp.path().to_path_buf();
+    let handle = std::thread::spawn(move || search_worker_loop(worker_root, req_rx, evt_tx));
+    req_tx
+        .send(SearchRequest::SetDirtyBuffers(vec![(
+            bad_file,
+            backtrack_text,
+        )]))
+        .unwrap();
+    req_tx
+        .send(SearchRequest::Query {
+            run: 1,
+            query: backtrack_query.to_string(),
+            opts: rx,
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut terminal = None;
+    while std::time::Instant::now() < deadline {
+        match rx_events.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(SearchEvent::Truncated(1)) => {
+                terminal = Some("truncated");
+                break;
+            }
+            Ok(SearchEvent::Done(1)) => {
+                terminal = Some("done");
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    drop(req_tx);
+    let _ = handle.join();
+    assert_eq!(
+        terminal,
+        Some("truncated"),
+        "worker must emit Truncated instead of Done when multiline matching errors"
     );
 }
