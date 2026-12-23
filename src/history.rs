@@ -96,12 +96,25 @@ pub fn snapshot_millis(short_hash: &str) -> Option<u64> {
 
 /// The `.snap` file for `abs_path` at `millis` under `root_dir`, if it exists.
 pub fn snapshot_file_in(root_dir: &Path, abs_path: &Path, millis: u64) -> Option<PathBuf> {
+    let resolved = resolve_path(abs_path);
+    snapshot_file_in_resolved(root_dir, abs_path, &resolved, millis)
+}
+
+/// The `.snap` file for `abs_path` using a previously captured canonical target
+/// `resolved` so retargeting a symlink cannot resolve another target's snapshot
+/// that shares the same millisecond (#983).
+pub(crate) fn snapshot_file_in_resolved(
+    root_dir: &Path,
+    abs_path: &Path,
+    resolved: &Path,
+    millis: u64,
+) -> Option<PathBuf> {
     let name = format!("{millis}.{SNAP_EXT}");
-    let primary = dir_for(root_dir, abs_path).join(&name);
+    let primary = raw_dir_for(root_dir, resolved).join(&name);
     if primary.is_file() {
         return Some(primary);
     }
-    let alias = alias_dir_for(root_dir, abs_path)?.join(name);
+    let alias = alias_dir_for_resolved(root_dir, abs_path, resolved)?.join(name);
     alias.is_file().then_some(alias)
 }
 
@@ -110,6 +123,10 @@ pub fn snapshot_file_in(root_dir: &Path, abs_path: &Path, millis: u64) -> Option
 /// Falls back to canonicalising the deepest existing ancestor when the leaf
 /// does not exist yet (such as the old path after a rename/move or synthetic
 /// paths in unit tests).
+pub(crate) fn resolved_path(abs_path: &Path) -> PathBuf {
+    resolve_path(abs_path)
+}
+
 fn resolve_path(abs_path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(abs_path) {
         return canon;
@@ -175,17 +192,21 @@ fn dir_for(root_dir: &Path, abs_path: &Path) -> PathBuf {
     raw_dir_for(root_dir, &resolve_path(abs_path))
 }
 
-/// Legacy literal-path store directory when `abs_path` resolves through a
-/// symlink to a different canonical path and older snapshots already exist
-/// under the uncanonicalised key (#983).
-fn alias_dir_for(root_dir: &Path, abs_path: &Path) -> Option<PathBuf> {
-    let resolved = resolve_path(abs_path);
+/// Legacy literal-path store directory when `abs_path` resolves to a different
+/// canonical path `resolved` and older snapshots already exist under the
+/// uncanonicalised key (#983).
+fn alias_dir_for_resolved(root_dir: &Path, abs_path: &Path, resolved: &Path) -> Option<PathBuf> {
     if resolved == abs_path {
         return None;
     }
-    let canon = raw_dir_for(root_dir, &resolved);
+    let canon = raw_dir_for(root_dir, resolved);
     let alias = raw_dir_for(root_dir, abs_path);
     (alias != canon && alias.is_dir()).then_some(alias)
+}
+
+fn alias_dir_for(root_dir: &Path, abs_path: &Path) -> Option<PathBuf> {
+    let resolved = resolve_path(abs_path);
+    alias_dir_for_resolved(root_dir, abs_path, &resolved)
 }
 
 /// Record `content` (the file's raw on-disk bytes, so non-UTF-8 encodings
@@ -362,7 +383,12 @@ fn record_impl(
     if let Some(label) = label {
         write_staged(&dir, millis, LABEL_EXT, label.as_bytes())?;
     }
-    prune_dir(&dir);
+    prune_dir(&dir, Some(millis));
+    if !dir.join(format!("{millis}.{SNAP_EXT}")).is_file() {
+        return Err(std::io::Error::other(
+            "snapshot did not survive retention pruning",
+        ));
+    }
     Ok(millis)
 }
 
@@ -639,10 +665,15 @@ fn entries_in_dir(dir: &Path) -> Vec<Snapshot> {
     out
 }
 
-/// Snapshots of `abs_path` under `root_dir`, newest first.
-pub fn entries_in(root_dir: &Path, abs_path: &Path) -> Vec<Snapshot> {
-    let mut out = entries_in_dir(&dir_for(root_dir, abs_path));
-    if let Some(alias) = alias_dir_for(root_dir, abs_path) {
+/// Snapshots of `abs_path` under `root_dir` using a previously captured
+/// canonical target `resolved`, newest first (#983).
+pub(crate) fn entries_in_resolved(
+    root_dir: &Path,
+    abs_path: &Path,
+    resolved: &Path,
+) -> Vec<Snapshot> {
+    let mut out = entries_in_dir(&raw_dir_for(root_dir, resolved));
+    if let Some(alias) = alias_dir_for_resolved(root_dir, abs_path, resolved) {
         let seen: std::collections::HashSet<u64> = out.iter().map(|s| s.millis).collect();
         out.extend(
             entries_in_dir(&alias)
@@ -654,15 +685,31 @@ pub fn entries_in(root_dir: &Path, abs_path: &Path) -> Vec<Snapshot> {
     out
 }
 
-/// Delete the oldest snapshots in `dir` beyond the cap, and any staging file
-/// abandoned there (see `sweep_abandoned_staging`).
-fn prune_dir(dir: &Path) {
+/// Snapshots of `abs_path` under `root_dir`, newest first.
+pub fn entries_in(root_dir: &Path, abs_path: &Path) -> Vec<Snapshot> {
+    let resolved = resolve_path(abs_path);
+    entries_in_resolved(root_dir, abs_path, &resolved)
+}
+
+/// Delete the oldest snapshots in `dir` beyond the cap while preserving
+/// `protect_millis` (so a newly recorded checkpoint survives even if the wall
+/// clock moved backward behind 50 newer snapshots, #983), and sweep any
+/// abandoned staging file (see `sweep_abandoned_staging`).
+fn prune_dir(dir: &Path, protect_millis: Option<u64>) {
     let all = entries_in_dir(dir);
-    for old in all.into_iter().skip(MAX_SNAPSHOTS_PER_FILE) {
+    let mut to_remove = all.len().saturating_sub(MAX_SNAPSHOTS_PER_FILE);
+    for old in all.into_iter().rev() {
+        if to_remove == 0 {
+            break;
+        }
+        if Some(old.millis) == protect_millis {
+            continue;
+        }
         let _ = std::fs::remove_file(&old.file);
         let _ = std::fs::remove_file(seats_path(dir, old.millis));
         let _ = std::fs::remove_file(keep_path(dir, old.millis));
         let _ = std::fs::remove_file(label_path(dir, old.millis));
+        to_remove -= 1;
     }
     sweep_abandoned_staging(dir, std::time::SystemTime::now());
 }
@@ -697,7 +744,7 @@ fn move_dir_contents(from: &Path, to: &Path) {
         }
     }
     let _ = std::fs::remove_dir_all(from);
-    prune_dir(to);
+    prune_dir(to, None);
 }
 
 /// Carry the history of `old` to `new` after an Explorer rename or move, so
@@ -707,8 +754,8 @@ fn move_dir_contents(from: &Path, to: &Path) {
 /// already has are kept: on a clash at the same instant the target's wins,
 /// with its own sidecars. Best-effort, like recording.
 pub fn move_path(root_dir: &Path, old: &Path, new: &Path) {
-    let is_dir = std::fs::symlink_metadata(new).is_ok_and(|m| m.is_dir());
-    if is_dir {
+    let meta = std::fs::symlink_metadata(new).ok();
+    if meta.as_ref().is_some_and(|m| m.is_dir()) {
         let Ok(read) = std::fs::read_dir(new) else {
             return;
         };
@@ -716,6 +763,15 @@ pub fn move_path(root_dir: &Path, old: &Path, new: &Path) {
             let name = entry.file_name();
             move_path(root_dir, &old.join(&name), &new.join(&name));
         }
+        return;
+    }
+    // Renaming a symlink moves only the link entry itself, not its target:
+    // keep any legacy literal-link snapshots under the new link's literal
+    // key instead of merging them into the target's canonical store (#983).
+    if meta.as_ref().is_some_and(|m| m.is_symlink()) {
+        let from = raw_dir_for(root_dir, old);
+        let to = raw_dir_for(root_dir, new);
+        move_dir_contents(&from, &to);
         return;
     }
     let to = dir_for(root_dir, new);
@@ -1325,5 +1381,50 @@ mod tests {
             seats_for(hist.path(), &alias, 1_000).unwrap().seat(0),
             Some(&Seat::Navigator)
         );
+
+        // #983: renaming a retargeted symlink keeps its legacy alias history
+        // on the new link path instead of merging it into the new target's
+        // canonical store.
+        let other = work.path().join("other.py");
+        std::fs::write(&other, b"other\n").unwrap();
+        let renamed_link = work.path().join("renamed_alias.py");
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&other, &renamed_link).unwrap();
+        move_path(hist.path(), &alias, &renamed_link);
+        assert!(
+            entries_in(hist.path(), &other).is_empty(),
+            "legacy symlink snapshots must not leak into the new target's canonical store"
+        );
+        assert_eq!(
+            snap_millis(hist.path(), &renamed_link),
+            [1_000],
+            "legacy symlink snapshots travel with the link's own alias store"
+        );
+    }
+
+    /// #983: even when the wall clock jumps backward behind 50 newer snapshots,
+    /// a newly recorded checkpoint survives retention pruning instead of being
+    /// immediately evicted while returning Ok.
+    #[test]
+    fn checkpoint_survives_retention_when_clock_moves_backward() {
+        let hist = tempfile::tempdir().unwrap();
+        let f = Path::new("/work/clock_skew.py");
+        for i in 0..MAX_SNAPSHOTS_PER_FILE as u64 {
+            let ms = 1_000_000 + i * 60_000;
+            record_in(hist.path(), f, format!("future-{i}").as_bytes(), ms).unwrap();
+        }
+        let skew_ms = record_kept_labeled_in(
+            hist.path(),
+            f,
+            b"before replace\n",
+            5_000,
+            "Before Replace All: a -> b",
+        )
+        .unwrap();
+        assert_eq!(skew_ms, 5_000);
+        let snap = snapshot_file_in(hist.path(), f, skew_ms)
+            .expect("newly written checkpoint must survive pruning");
+        assert_eq!(std::fs::read(snap).unwrap(), b"before replace\n");
+        assert_eq!(entries_in(hist.path(), f).len(), MAX_SNAPSHOTS_PER_FILE);
     }
 }

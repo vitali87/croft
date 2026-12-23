@@ -588,6 +588,7 @@ impl App {
                     .is_ok_and(|c| rewritten_set.contains(c.as_path()))
         }) {
             self.timeline_fetched = None;
+            self.timeline_target = None;
         }
     }
 
@@ -667,10 +668,15 @@ impl App {
             self.status = String::from("Undo Replace All: nothing to undo");
             return;
         };
-        let dirty: std::collections::HashSet<_> = self
-            .dirty_open_paths()
-            .into_iter()
-            .map(|p| p.canonicalize().unwrap_or(p))
+        let dirty_raw = self.dirty_open_paths();
+        let dirty: std::collections::HashSet<_> = dirty_raw
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        #[cfg(unix)]
+        let dirty_inodes: std::collections::HashSet<_> = dirty_raw
+            .iter()
+            .filter_map(|p| crate::widgets::search::file_inode(p))
             .collect();
         let roots: Vec<_> = self
             .search
@@ -683,7 +689,12 @@ impl App {
         let mut skipped_changed: Vec<PathBuf> = Vec::new();
         let mut failed: Vec<PathBuf> = Vec::new();
         for entry in last.files {
-            if dirty.contains(&entry.path) {
+            #[cfg(unix)]
+            let inode_dirty = crate::widgets::search::file_inode(&entry.path)
+                .is_some_and(|id| dirty_inodes.contains(&id));
+            #[cfg(not(unix))]
+            let inode_dirty = false;
+            if dirty.contains(&entry.path) || inode_dirty {
                 skipped_dirty.push(entry.path);
                 continue;
             }
@@ -695,14 +706,10 @@ impl App {
                 failed.push(entry.path);
                 continue;
             };
-            if !entry.still_matches() {
-                skipped_changed.push(entry.path);
-                continue;
-            }
-            if crate::prefs::replace_file_contents(&entry.path, &before_bytes).is_ok() {
-                restored.push(entry.path);
-            } else {
-                failed.push(entry.path);
+            match entry.restore_if_unchanged(&before_bytes) {
+                Ok(crate::prefs::GuardedRestore::Restored) => restored.push(entry.path),
+                Ok(crate::prefs::GuardedRestore::Changed) => skipped_changed.push(entry.path),
+                Err(_) => failed.push(entry.path),
             }
         }
         self.reload_paths_after_replace_all(&restored);

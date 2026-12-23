@@ -4343,6 +4343,7 @@ impl App {
         // leaves the PREVIOUS diff on screen, and arming restore to that is
         // exactly the stale pairing this guards.
         self.history_restore = None;
+        self.history_restore_target = None;
         let Some(row) = self
             .agent_ledger
             .lane(agent)
@@ -4399,6 +4400,10 @@ impl App {
         self.history_restore = texts
             .restore
             .map(|(millis, content)| (path.to_path_buf(), millis, content));
+        self.history_restore_target = self
+            .history_restore
+            .as_ref()
+            .map(|(p, _, _)| crate::history::resolved_path(p));
         self.focus_pane(Pane::Editor);
         self.status = if texts.reviewed {
             format!("{rel}: changes since you last reviewed it")

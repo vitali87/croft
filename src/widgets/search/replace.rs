@@ -22,11 +22,28 @@ impl ReplacedFileUndo {
         (digest(&bytes) == self.before_hash).then_some(bytes)
     }
 
-    pub fn still_matches(&self) -> bool {
-        self.path.canonicalize().is_ok_and(|p| p == self.path)
-            && std::fs::metadata(&self.path).is_ok_and(|m| m.is_file() && m.len() == self.after_len)
-            && std::fs::read(&self.path).is_ok_and(|now| digest(&now) == self.after_hash)
+    /// Restore `before_bytes` into `self.path` only if the locked file on disk
+    /// still matches the exact post-replace length and SHA-256 digest (#983).
+    pub fn restore_if_unchanged(
+        &self,
+        before_bytes: &[u8],
+    ) -> Result<crate::prefs::GuardedRestore, std::io::Error> {
+        crate::prefs::restore_file_if_matches(
+            &self.path,
+            self.after_len,
+            |now| digest(now) == self.after_hash,
+            before_bytes,
+        )
     }
+}
+
+/// On Unix, the `(dev, ino)` identity of `path` so hard links to the same
+/// underlying file are tracked as one rollback subject (#983).
+#[cfg(unix)]
+pub(crate) fn file_inode(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -61,7 +78,8 @@ pub struct ReplaceAllReport {
 
 impl SearchPanel {
     /// Search lists each matching alias, but a bulk write must act on each
-    /// target at most once. Re-resolve on confirmation in case a link changed.
+    /// target (and on Unix, each shared inode across hard links) at most once.
+    /// Re-resolve on confirmation in case a link changed.
     fn replacement_targets(
         &self,
         skip: &HashSet<PathBuf>,
@@ -76,8 +94,15 @@ impl SearchPanel {
             .iter()
             .filter_map(|path| path.canonicalize().ok().map(|target| (target, path)))
             .collect();
+        #[cfg(unix)]
+        let dirty_inodes: std::collections::HashMap<_, _> = skip
+            .iter()
+            .filter_map(|path| file_inode(path).map(|id| (id, path)))
+            .collect();
         let mut paths = HashSet::new();
         let mut targets = HashSet::new();
+        #[cfg(unix)]
+        let mut seen_inodes = HashSet::new();
         let mut eligible = Vec::new();
         for hit in &self.hits {
             if !paths.insert(&hit.path) {
@@ -94,7 +119,21 @@ impl SearchPanel {
             if !targets.insert(target.clone()) {
                 continue;
             }
-            if let Some(open) = dirty.get(&target) {
+            #[cfg(unix)]
+            let inode = file_inode(&target);
+            #[cfg(unix)]
+            if let Some(id) = inode
+                && !seen_inodes.insert(id)
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            let dirty_open = dirty
+                .get(&target)
+                .or_else(|| inode.and_then(|id| dirty_inodes.get(&id)));
+            #[cfg(not(unix))]
+            let dirty_open = dirty.get(&target);
+            if let Some(open) = dirty_open {
                 report.skipped.push((*open).clone());
             } else if !roots.iter().any(|root| target.starts_with(root)) {
                 report.outside.push(hit.path.clone());

@@ -1361,6 +1361,101 @@ fn write_in_place(target: &Path, bytes: &[u8], must_reserve: bool) -> Result<(),
         })
 }
 
+/// Outcome of [`restore_file_if_matches`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardedRestore {
+    /// The file still matched the expected contents and was restored in place.
+    Restored,
+    /// The file changed, moved, or was replaced by another writer; left untouched.
+    Changed,
+}
+
+/// Restore `bytes` into `path` only if `path` still refers to the same regular
+/// file whose contents satisfy `matches_expected` (#983).
+///
+/// Opens `path` without following symlinks (`O_NOFOLLOW` on Unix), acquires an
+/// exclusive advisory lock on the open file descriptor, verifies inode identity
+/// (`lstat` vs `fstat`) and full bytes directly from that descriptor, writes in
+/// place to that descriptor, and re-verifies `lstat` afterward. If another
+/// process replaces `path` via atomic rename concurrently, our fd writes only
+/// to the unlinked old inode, leaving the newer save untouched and reporting
+/// [`GuardedRestore::Changed`].
+pub(crate) fn restore_file_if_matches(
+    path: &Path,
+    expected_len: u64,
+    matches_expected: impl FnOnce(&[u8]) -> bool,
+    bytes: &[u8],
+) -> Result<GuardedRestore, std::io::Error> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    if !path.canonicalize().is_ok_and(|p| p == path) {
+        return Ok(GuardedRestore::Changed);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GuardedRestore::Changed),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(GuardedRestore::Changed),
+        Err(e) => return Err(e),
+    };
+    file.lock()?;
+    let fmeta = file.metadata()?;
+    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+        return Ok(GuardedRestore::Changed);
+    };
+    if !fmeta.is_file() || !lmeta.is_file() || fmeta.len() != expected_len {
+        return Ok(GuardedRestore::Changed);
+    }
+    #[cfg(unix)]
+    let inode_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        let fid = (fmeta.dev(), fmeta.ino());
+        if fid != (lmeta.dev(), lmeta.ino()) {
+            return Ok(GuardedRestore::Changed);
+        }
+        fid
+    };
+    let mut current = Vec::with_capacity(expected_len as usize);
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.read_to_end(&mut current)?;
+    if current.len() as u64 != expected_len || !matches_expected(&current) {
+        return Ok(GuardedRestore::Changed);
+    }
+    let new_len = bytes.len() as u64;
+    #[cfg(target_os = "linux")]
+    if new_len > fmeta.len() {
+        use std::os::unix::io::AsRawFd as _;
+        let err = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, new_len as libc::off_t) };
+        let unsupported = err == libc::EOPNOTSUPP || err == libc::EINVAL;
+        if err != 0 && !unsupported {
+            let _ = file.set_len(fmeta.len());
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+    }
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    file.set_len(new_len)?;
+    file.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let same_path = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .is_some_and(|m| (m.dev(), m.ino()) == inode_id);
+        if !same_path {
+            return Ok(GuardedRestore::Changed);
+        }
+    }
+    Ok(GuardedRestore::Restored)
+}
+
 /// Faults a test can inject into the save path.
 #[cfg(test)]
 pub(crate) mod test_hooks {
@@ -2226,5 +2321,44 @@ mod tests {
         assert_eq!(terminal_scrollback_lines(20_000, 5000), 20_000);
         assert_eq!(terminal_scrollback_lines(5, 5000), 100, "floor");
         assert_eq!(terminal_scrollback_lines(9_999_999, 5000), 200_000, "cap");
+    }
+
+    /// #983: `restore_file_if_matches` restores an unchanged target in place,
+    /// and if another process atomically renames a newer save over `path`
+    /// after validation begins, the newer save stays intact and the restore
+    /// reports `Changed`.
+    #[cfg(unix)]
+    #[test]
+    fn restore_file_if_matches_preserves_concurrent_atomic_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.txt");
+        std::fs::write(&path, b"after").unwrap();
+        let canonical = path.canonicalize().unwrap();
+
+        let raced = restore_file_if_matches(
+            &canonical,
+            5,
+            |now| {
+                assert_eq!(now, b"after");
+                let staged = dir.path().join(".staged");
+                std::fs::write(&staged, b"newer external save").unwrap();
+                std::fs::rename(&staged, &canonical).unwrap();
+                true
+            },
+            b"before",
+        )
+        .unwrap();
+        assert_eq!(raced, GuardedRestore::Changed);
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"newer external save");
+
+        let restored = restore_file_if_matches(
+            &canonical,
+            b"newer external save".len() as u64,
+            |now| now == b"newer external save",
+            b"before",
+        )
+        .unwrap();
+        assert_eq!(restored, GuardedRestore::Restored);
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"before");
     }
 }

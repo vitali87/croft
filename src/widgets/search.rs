@@ -17,6 +17,8 @@ mod replace;
 mod results;
 use crate::search::*;
 pub use replace::LastReplaceAll;
+#[cfg(unix)]
+pub(crate) use replace::file_inode;
 
 /// How far the Search panel's run got (#2608).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

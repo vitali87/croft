@@ -1914,6 +1914,105 @@ fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() 
         app.history_restore.as_ref().unwrap().2,
         b"def alpha():\n    return 1\n"
     );
+
+    // Retargeting the symlink after TIMELINE loaded must refuse to open or
+    // restore another target's snapshot that happens to share the timestamp.
+    let other = dir.join("other.py");
+    std::fs::write(&other, "def other():\n    return 2\n").unwrap();
+    let other_canon = other.canonicalize().unwrap();
+    let snap_ms = snaps[0].millis;
+    crate::history::record_kept_labeled_in(
+        hist.path(),
+        &other_canon,
+        b"other snapshot\n",
+        snap_ms,
+        "Before Replace All: alpha \u{2192} beta",
+    )
+    .unwrap();
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_target = Some(real.canonicalize().unwrap());
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+
+    // Armed restore for the old target must refuse once the link retargets.
+    app.restore_history_snapshot();
+    assert!(
+        app.status.contains("target changed"),
+        "restore must refuse retargeted symlink; status={:?}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read(&other).unwrap(),
+        b"def other():\n    return 2\n"
+    );
+
+    // Reopening the stale TIMELINE row must also refuse instead of loading `other`'s snapshot.
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_target = Some(real.canonicalize().unwrap());
+    app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
+    assert!(app.history_restore.is_none());
+    assert!(
+        app.status.contains("target changed"),
+        "stale TIMELINE row must refuse retargeted symlink; status={:?}",
+        app.status
+    );
+}
+
+/// #983: hard-linked files in one Replace All batch are treated as a single
+/// rollback subject (checkpointed and replaced once, then restored cleanly to
+/// original bytes on Undo), and guarded restore leaves externally replaced
+/// files untouched while reporting them as skipped.
+#[cfg(unix)]
+#[test]
+fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let link_a = dir.join("a.txt");
+    let link_b = dir.join("b.txt");
+    let race_file = dir.join("race.txt");
+    std::fs::write(&link_a, "foo_1 foo_2\n").unwrap();
+    std::fs::hard_link(&link_a, &link_b).unwrap();
+    std::fs::write(&race_file, "foo_3\n").unwrap();
+
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.search.query = String::from("foo");
+    app.search.replace = String::from("foo_next");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    // Both hard links share one inode: counted once alongside race.txt (2 files).
+    assert_eq!(app.pending_replace_all, Some((3, 2, 0)));
+    app.confirm_pending_replace_all();
+    assert_eq!(
+        std::fs::read_to_string(&link_a).unwrap(),
+        "foo_next_1 foo_next_2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&link_b).unwrap(),
+        "foo_next_1 foo_next_2\n"
+    );
+
+    // Simulate an external atomic-rename save on race.txt before Undo runs.
+    let tmp_ext = dir.join(".ext-save");
+    std::fs::write(&tmp_ext, "external save\n").unwrap();
+    std::fs::rename(&tmp_ext, &race_file).unwrap();
+
+    app.undo_last_replace_all();
+    assert_eq!(std::fs::read_to_string(&link_a).unwrap(), "foo_1 foo_2\n");
+    assert_eq!(std::fs::read_to_string(&link_b).unwrap(), "foo_1 foo_2\n");
+    assert_eq!(
+        std::fs::read_to_string(&race_file).unwrap(),
+        "external save\n",
+        "guarded undo must never overwrite an externally saved file"
+    );
+    assert!(
+        app.status.contains("restored 1 file") && app.status.contains("race.txt"),
+        "status={:?}",
+        app.status
+    );
 }
 
 /// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
