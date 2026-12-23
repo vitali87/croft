@@ -1598,3 +1598,104 @@ fn notebook_followup_duplicate_delete_invalid_json_collab_and_split_guards() {
     assert_eq!(app.editor.lines, before);
     assert!(app.status.contains("queued cells"));
 }
+
+#[test]
+fn notebook_split_committed_dirty_edit_is_preserved_and_retires_positional_targets() {
+    use crate::notebook_kernel::{Event, code_cells};
+    let (_tmp, mut app, path, kernel, _) = notebook_with_kernel("python3");
+    let nb = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 4,
+        "metadata": { "kernelspec": { "name": "python3", "language": "python" } },
+        "cells": [
+            { "cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["display('A')"] },
+            { "cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["display('B')"] }
+        ]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&nb).unwrap()).unwrap();
+    app.editor.open(&path).unwrap();
+    draw(&mut app, 90, 24);
+
+    // Run cell 0 to completion so NotebookRun retains a positional finished target ("0-1" -> 0).
+    let cells = code_cells(&app.editor.lines.join("\n"));
+    app.run_notebook_cells(vec![cells[0].clone()]);
+    kernel
+        .send(Event::Output {
+            id: "0-1".into(),
+            output: serde_json::json!({
+                "output_type": "display_data",
+                "data": { "text/plain": ["A1"] },
+                "metadata": {}
+            }),
+        })
+        .unwrap();
+    kernel
+        .send(Event::Done {
+            id: "0-1".into(),
+            execution_count: Some(1),
+            status: "ok".into(),
+        })
+        .unwrap();
+    assert!(app.poll_notebook_kernels());
+    app.save_all();
+
+    // Open a second rendered split, edit cell 0 there, and commit with Esc
+    // (dirty backing buffer, no active inline editor).
+    app.split_editor();
+    draw(&mut app, 90, 24);
+    app.notebook_start_edit(Some(0));
+    app.handle_paste(" # split-b");
+    app.editor.commit_notebook_edit();
+    assert!(app.editor.dirty);
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .and_then(|m| m.notebook_editing.as_ref())
+            .is_none()
+    );
+    let split_b_before = app.editor.lines.clone();
+
+    // Switch back to Split A and move cell 0 down. Split B's committed unsaved
+    // edit must remain untouched, and positional finished targets must be retired.
+    app.focus_editor_group(true);
+    app.notebook_select_cell(0);
+    app.notebook_move_cell(1);
+
+    app.focus_editor_group(false);
+    assert_eq!(
+        app.editor.lines, split_b_before,
+        "divergent committed dirty rendered split must not be overwritten"
+    );
+
+    // A delayed update_display_data for "0-1" must be dropped after positional
+    // targets were retired, leaving Split B's cell 0 and Split A's cell 1 clean.
+    kernel
+        .send(Event::Update {
+            id: "0-1".into(),
+            index: 0,
+            output: serde_json::json!({
+                "output_type": "display_data",
+                "data": { "text/plain": ["A2-stale"] },
+                "metadata": {}
+            }),
+        })
+        .unwrap();
+    let _ = app.poll_notebook_kernels();
+    let split_b_doc = crate::notebook::parse(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(
+        split_b_doc["cells"][0]["source"][0],
+        "display('A') # split-b"
+    );
+    assert_eq!(
+        split_b_doc["cells"][0]["outputs"][0]["data"]["text/plain"][0],
+        "A1"
+    );
+    app.focus_editor_group(true);
+    let split_a_doc = crate::notebook::parse(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(split_a_doc["cells"][1]["source"][0], "display('A')");
+    assert_eq!(
+        split_a_doc["cells"][1]["outputs"][0]["data"]["text/plain"][0],
+        "A1"
+    );
+}

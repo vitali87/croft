@@ -2545,7 +2545,7 @@ impl App {
     /// structural edit so the shared kernel run's positional finished targets
     /// match every rendered split (#1048). Returns `false` when a sibling split
     /// holds divergent unsaved edits that cannot be overwritten.
-    fn sync_notebook_splits(&mut self) -> bool {
+    fn sync_notebook_splits(&mut self, before_lines: &[String]) -> bool {
         let Some(path) = self.editor.path.clone() else {
             return true;
         };
@@ -2565,7 +2565,9 @@ impl App {
                 .markdown_preview
                 .as_ref()
                 .is_some_and(|m| m.notebook_editing.as_ref().is_some_and(|nb| nb.dirty));
-            if has_dirty_inline || (ed.dirty && ed.markdown_preview.is_none()) {
+            if has_dirty_inline
+                || (ed.dirty && (ed.markdown_preview.is_none() || ed.lines != before_lines))
+            {
                 all_synced = false;
                 continue;
             }
@@ -2583,8 +2585,12 @@ impl App {
     /// kernel run after a structural cell change (#1048). Synchronizes sibling
     /// notebook splits first, or retires positional targets if any split
     /// retains a divergent unsaved document.
-    fn remap_notebook_finished(&mut self, map: impl FnMut(usize) -> Option<usize>) {
-        let all_synced = self.sync_notebook_splits();
+    fn remap_notebook_finished(
+        &mut self,
+        before_lines: &[String],
+        map: impl FnMut(usize) -> Option<usize>,
+    ) {
+        let all_synced = self.sync_notebook_splits(before_lines);
         if let Some(path) = self.editor.path.as_ref()
             && let Some(run) = self.notebook_kernels.get_mut(path)
         {
@@ -2612,12 +2618,13 @@ impl App {
             if !self.notebook_can_reorder() {
                 return;
             }
+            let before_lines = self.editor.lines.clone();
             if if redo {
                 self.editor.redo()
             } else {
                 self.editor.undo()
             } {
-                self.sync_notebook_splits();
+                self.sync_notebook_splits(&before_lines);
                 if let Some(path) = self.editor.path.as_ref()
                     && let Some(run) = self.notebook_kernels.get_mut(path)
                 {
@@ -2757,9 +2764,12 @@ impl App {
             (sel + 1).min(count)
         };
         if let Some((next, inserted_idx)) = crate::notebook_edit::insert_cell(&text, at, kind) {
+            let before_lines = self.editor.lines.clone();
             self.editor
                 .replace_all_lines(next.lines().map(str::to_string).collect());
-            self.remap_notebook_finished(|i| Some(if i >= inserted_idx { i + 1 } else { i }));
+            self.remap_notebook_finished(&before_lines, |i| {
+                Some(if i >= inserted_idx { i + 1 } else { i })
+            });
             if let Some(md) = self.editor.markdown_preview.as_mut() {
                 md.notebook_selected = inserted_idx;
             }
@@ -2788,9 +2798,10 @@ impl App {
             .as_ref()
             .map_or(0, |m| m.notebook_selected);
         if let Some((next, next_sel)) = crate::notebook_edit::delete_cell(&text, sel) {
+            let before_lines = self.editor.lines.clone();
             self.editor
                 .replace_all_lines(next.lines().map(str::to_string).collect());
-            self.remap_notebook_finished(|i| match i.cmp(&sel) {
+            self.remap_notebook_finished(&before_lines, |i| match i.cmp(&sel) {
                 std::cmp::Ordering::Less => Some(i),
                 std::cmp::Ordering::Equal => None,
                 std::cmp::Ordering::Greater => Some(i - 1),
@@ -2822,9 +2833,10 @@ impl App {
             .as_ref()
             .map_or(0, |m| m.notebook_selected);
         if let Some((next, new_idx)) = crate::notebook_edit::move_cell(&text, sel, delta) {
+            let before_lines = self.editor.lines.clone();
             self.editor
                 .replace_all_lines(next.lines().map(str::to_string).collect());
-            self.remap_notebook_finished(|i| {
+            self.remap_notebook_finished(&before_lines, |i| {
                 Some(if i == sel {
                     new_idx
                 } else if i == new_idx {
@@ -2861,10 +2873,13 @@ impl App {
             .as_ref()
             .map_or(0, |m| m.notebook_selected);
         if let Some(next) = crate::notebook_edit::change_cell_type(&text, sel, kind) {
+            let before_lines = self.editor.lines.clone();
             self.editor
                 .replace_all_lines(next.lines().map(str::to_string).collect());
             if kind != crate::notebook_edit::CellKind::Code {
-                self.remap_notebook_finished(|i| (i != sel).then_some(i));
+                self.remap_notebook_finished(&before_lines, |i| (i != sel).then_some(i));
+            } else {
+                let _ = self.sync_notebook_splits(&before_lines);
             }
             self.editor.rebuild_notebook_preview();
             self.status = format!("Changed cell {} to {}", sel + 1, kind.label());
