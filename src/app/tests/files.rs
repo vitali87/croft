@@ -2961,6 +2961,104 @@ fn save_with_settings(
     std::fs::read_to_string(&f).unwrap()
 }
 
+/// #992: creating or editing `.editorconfig` (either from croft's own editor
+/// or externally) reaches already-open tabs on tab switch, save, and FS sync.
+#[test]
+fn adding_or_editing_editorconfig_updates_already_open_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shop = tmp.path().join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let cart = shop.join("cart.py");
+    let report = shop.join("report.py");
+    std::fs::write(&cart, "def cart():\n    sku = 1").unwrap();
+    std::fs::write(&report, "def report():\n    total = 2\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&cart).unwrap();
+    app.editor.open_in_new_tab(&report).unwrap();
+    assert_eq!(app.editor.indent_style().label(), "Spaces: 4");
+
+    // 1. Pre-first-frame sync skips statting ancestor `.editorconfig` paths;
+    //    post-first-frame sync baselines them separately from open files.
+    let ec = tmp.path().join(".editorconfig");
+    app.sync_open_file_poll_mtime_with_pending(true);
+    assert!(
+        app.fs_watch.editorconfig_baseline_is_empty(),
+        "must not stat ancestor .editorconfig before first frame"
+    );
+    app.sync_open_file_poll_mtime_with_pending(false);
+    let polled = app.polled_editorconfig_paths();
+    assert!(
+        polled.contains(&ec),
+        "polled editorconfig paths should include ancestor .editorconfig: {polled:?}"
+    );
+    assert!(
+        !app.polled_open_file_paths().contains(&ec),
+        "unopened .editorconfig stays out of open-file poll paths"
+    );
+    std::fs::write(
+        &ec,
+        "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n[*.py]\nindent_style = space\nindent_size = 2\n",
+    )
+    .unwrap();
+    // An unrelated open-file reload (as happens when a watched file changes at
+    // the same time as an unwatched ancestor `.editorconfig`) must not wipe
+    // the pending `.editorconfig` diff before the poll observes it.
+    std::fs::write(&cart, "def cart():\n    sku = 9\n").unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    app.fs_watch.force_poll_due();
+    assert!(
+        app.poll_filesystem_changes(),
+        "external .editorconfig creation must refresh open tabs even after an unrelated file reload"
+    );
+    assert_eq!(app.editor.indent_style().label(), "Spaces: 2");
+    assert!(app.editor.select(0));
+    assert_eq!(app.editor.indent_style().label(), "Spaces: 2");
+
+    // Saving `cart.py` trims trailing spaces and enforces final newline.
+    app.editor.lines = vec!["def cart():".into(), "    sku = 1   ".into()];
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    app.editor.mark_dirty();
+    app.save();
+    assert_eq!(
+        std::fs::read_to_string(&cart).unwrap(),
+        "def cart():\n    sku = 1\n"
+    );
+
+    // 2. Edit and save `.editorconfig` inside croft: open tabs update immediately
+    //    without waiting on the filesystem watcher or reopening.
+    app.editor.open_in_new_tab(&ec).unwrap();
+    app.editor.lines = vec![
+        "root = true".into(),
+        "[*.py]".into(),
+        "indent_style = tab".into(),
+        "indent_size = 4".into(),
+        "end_of_line = crlf".into(),
+    ];
+    app.editor.mark_dirty();
+    app.save();
+    for path in [&cart, &report] {
+        let tab = app
+            .editor
+            .iter_tabs()
+            .find(|tab| tab.path.as_ref() == Some(path))
+            .unwrap();
+        assert_eq!(tab.indent_style().label(), "Tab Size: 4", "{}", app.status);
+        assert_eq!(tab.eol, crate::widgets::editor::LineEnding::Crlf);
+    }
+
+    // Switching tabs also works before the watcher sees an external edit.
+    std::fs::write(
+        &ec,
+        "root = true\n[*.py]\nindent_size = 3\nindent_style = space\n",
+    )
+    .unwrap();
+    assert!(app.editor.select(0));
+    assert_eq!(app.editor.indent_style().label(), "Spaces: 3");
+    assert_eq!(app.editor.eol, crate::widgets::editor::LineEnding::Lf);
+}
+
 /// #1657: save clean-up settings (`insert_final_newline`,
 /// `trim_trailing_whitespace`, `trim_final_newlines`), their default-off
 /// behavior, `.editorconfig` precedence in both directions, and VS Code import.

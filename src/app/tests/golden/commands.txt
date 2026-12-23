@@ -500,8 +500,9 @@
 497 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
 498 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
 499 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
-500 | ReopenWithEncoding | reopen_with_encoding | Change File Encoding: Reopen with Encoding |  |  |  |
-501 | SaveWithEncoding | save_with_encoding | Change File Encoding: Save with Encoding |  |  |  |
+500 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
+501 | ReopenWithEncoding | reopen_with_encoding | Change File Encoding: Reopen with Encoding |  |  |  |
+502 | SaveWithEncoding | save_with_encoding | Change File Encoding: Save with Encoding |  |  |  |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

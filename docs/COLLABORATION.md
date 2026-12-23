@@ -43,7 +43,13 @@ Several people (or several of your own windows) can `croft attach` the same
 folder and share the session live.
 
 * **Write control:** the first attacher holds it. Later attachers join as
-  read-only observers, enforced by the host.
+  read-only observers. A **View only** banner appears on their own screen,
+  and the host tells them when it blocks input.
+* **Request control** with `Ctrl+K A` or `Cmd+K A` while viewing. A browser
+  also has a **Request control** button. The holder can grant or deny the
+  request. Deny is selected initially. If nobody holds control, requesting
+  it fills the vacancy. To leave without taking control, use `Ctrl+K Shift+Q`
+  while viewing, or **Detach** in the browser.
 * **Window size:** everyone's window is sized to the smallest participant.
 * **Badge:** the status bar shows "N attached" whenever someone else is on.
 * **Session: Participants** (`Cmd+K A`) lists everyone, so you can grant or
@@ -218,6 +224,13 @@ Inside the editor:
   - right-click the gutter ("Ask Navigator");
   - right-click a selection ("Ask Navigator About Selection");
   - or press `Cmd+K Q`.
+  - With a selection, only the selected lines (numbered by their real file rows)
+    go to the model, not the whole file: handy for local models and big files.
+    Set `CROFT_PAIR_CONTEXT=buffer` to send the whole buffer as before.
+  - A selection in a file OUTSIDE the workspace (a system header, a dependency)
+    can be asked about too: it goes out read-only, the model answers in plain
+    prose, and the answer appears in the OUTPUT panel (there is no buffer to pin
+    a comment box to).
   - From the CAPTURES panel, `n` on a captured line asks about that line with
     the pane rows around it.
   - From the PROBLEMS panel, right-click a diagnostic → **Fix with Navigator**
@@ -315,6 +328,24 @@ connection is given up on sooner. There is no separate idle or first-token timeo
 
 **Reasoning.** `croft pair --reasoning low|high|...` (or `CROFT_PAIR_REASONING`) sends `reasoning_effort` on the OpenAI
 wire; `low` answers faster and leaves more of the reply cap for the answer. It is recorded with the workspace.
+
+**Wires and sampling.** Each wire gets its own request, built in one place: the OpenAI wire (`/v1/chat/completions`)
+carries the system prompt as the first message and never a top-level `system`; the Anthropic wire (`/v1/messages`)
+carries it top-level with only user/assistant messages, `max_tokens`, and `anthropic-version` as a header. A route-level
+404 on `/v1/messages` rebuilds the whole request for the OpenAI wire (pin it with `api = "openai"` / `--api openai` to
+skip the probe). Sampler settings are sent only when set — in an entry of `providers.toml`, as a flag, or as
+`CROFT_PAIR_<NAME>` — and each wire receives only what it supports:
+
+| setting | flag / env suffix | OpenAI wire | Anthropic wire |
+|---|---|---|---|
+| `temperature` | `--temperature` / `TEMPERATURE` | yes | yes (capped at 1) |
+| `top_p` | `--top-p` / `TOP_P` | yes | yes |
+| `top_k` | `--top-k` / `TOP_K` | only when set (non-standard) | yes |
+| `seed` | `--seed` / `SEED` | yes, best effort | no |
+| `presence_penalty`, `frequency_penalty` | `--presence-penalty`, `--frequency-penalty` | yes | no |
+
+Nothing is sent by default, so a server keeps its own defaults; `temperature = 0` in a server's entry makes its turns
+as repeatable as the server allows (a seed is best effort, not a guarantee).
 
 **Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
 the fence parser sees it, preceded by the request's last user message (question plus buffer), with the endpoint

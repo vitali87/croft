@@ -355,6 +355,7 @@ pub const TRANSLATABLE: &[&str] = &[
     "Save with Encoding",
     "Search",
     "Select for Compare",
+    "Set Value",
     "Show Incoming Calls",
     "Show Outgoing Calls",
     "Side",

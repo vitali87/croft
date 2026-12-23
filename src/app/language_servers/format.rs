@@ -179,12 +179,12 @@ impl App {
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
         };
-        if self.lsp.last_seen.contains_key(path) {
-            lsp.change_doc(path.to_path_buf(), text);
-        } else {
-            lsp.open_doc(path.to_path_buf(), text);
-        }
         let seen = if held { u64::MAX } else { seq };
+        if self.lsp.last_seen.contains_key(path) {
+            lsp.change_doc_seq(path.to_path_buf(), text, seen);
+        } else {
+            lsp.open_doc_seq(path.to_path_buf(), text, seen);
+        }
         self.lsp.last_seen.insert(path.to_path_buf(), seen);
         self.format_request_held_path = held.then(|| path.to_path_buf());
     }

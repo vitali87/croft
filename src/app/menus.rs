@@ -74,6 +74,7 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::CopyProblem { .. }
         | MenuAction::CopyProblemMessage(_)
         | MenuAction::FixProblemWithNavigator { .. } => None,
+        MenuAction::SetDebugVariable { .. } => Some("F2"),
         MenuAction::CopyDebugValue { .. }
         | MenuAction::CopyDebugExpression(_)
         | MenuAction::AddDebugWatch(_)
@@ -1477,6 +1478,9 @@ impl App {
                 self.add_watch_expression(expr);
                 self.refresh_debug_panel();
             }
+            MenuAction::SetDebugVariable { target, value } => {
+                self.open_set_debug_variable_prompt(target, value);
+            }
             MenuAction::RemoveDebugWatch(index) => {
                 self.remove_watch_expression(index);
                 self.refresh_debug_panel();
@@ -1610,12 +1614,7 @@ impl App {
                 self.status = format!("Language Mode: {}", self.editor.language_label());
             }
             MenuAction::SetLineEnding(eol) => {
-                if self.editor.eol != eol {
-                    self.editor.eol = eol;
-                    // The content is unchanged but the on-disk bytes will differ:
-                    // mark dirty so the user saves to apply the new EOL.
-                    self.editor.mark_dirty();
-                }
+                self.editor.set_line_ending(eol);
                 self.status = format!("End of Line: {}", eol.label());
             }
             MenuAction::SetEncoding(enc) => {

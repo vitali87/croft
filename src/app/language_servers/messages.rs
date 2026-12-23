@@ -70,7 +70,7 @@ impl App {
                     server: u.server,
                     text,
                     actions,
-                    reply,
+                    reply: LspAnswer::Message(reply),
                 });
                 false
             }
@@ -83,6 +83,11 @@ impl App {
             } => {
                 let shown = self.show_server_document(uri, external, take_focus, selection);
                 let _ = reply.send(shown);
+                true
+            }
+            ServerEvent::ApplyEdit { label, edit, reply } => {
+                let ops = crate::lsp::manager::parse_workspace_edit_ops(&edit);
+                self.submit_server_edit(u.server, label, ops, EditOrigin::Request(reply));
                 true
             }
         }

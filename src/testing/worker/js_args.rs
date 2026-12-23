@@ -123,10 +123,34 @@ pub(super) fn run_vitest(tx: &EpochTx, root: &Path, args: &[String]) -> Option<b
     let ok = run_streaming(tx, js_cmd(root, "vitest", &args), |_| Vec::new());
     let text = std::fs::read_to_string(&report).unwrap_or_default();
     let _ = std::fs::remove_file(&report);
-    for case in parse_jest_json(root, &text) {
-        tx.send(TestResponse::Case(case));
-    }
+    report_js(tx, root, &text);
     ok
+}
+
+/// A JSON report supplies the exact failure and frames for each test,
+/// including duplicate titles in different files or describe blocks.
+fn report_js(tx: &EpochTx, root: &Path, report: &str) {
+    for (case, message) in parse_jest_json(root, report) {
+        let detail = if case.status == TestStatus::Failed {
+            message
+                .as_deref()
+                .and_then(|text| crate::testing::failure_site::Failure::javascript(root, text))
+                .map(|failure| TestResponse::Failure(case.name.clone(), failure))
+        } else {
+            None
+        };
+        tx.send(TestResponse::Case(case));
+        if let Some(detail) = detail {
+            tx.send(detail);
+        }
+    }
+}
+
+pub(super) fn run_jest(tx: &EpochTx, root: &Path, cmd: Command) -> Option<bool> {
+    run_streaming(tx, cmd, |line| {
+        report_js(tx, root, line);
+        Vec::new()
+    })
 }
 
 /// vitest argv for one exact test: the file scopes the run and `-t` narrows
