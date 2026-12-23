@@ -3674,6 +3674,63 @@ fn workspace_roots_cannot_be_deleted_or_renamed() {
     assert!(app.prompt.is_some(), "F2 on a regular file opens rename");
 }
 
+/// #1000: a file click starts browsing. Rename, delete and arrows act on
+/// tree rows until a double-click or Enter hands the file to the editor.
+#[test]
+fn clicked_file_keeps_row_actions_and_previews_neighbours() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    std::fs::write(&a, "first\nunchanged\n").unwrap();
+    std::fs::write(&b, "second\nunchanged\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+    app.terminal_maximized = true;
+    click_open_in_explorer(&mut app, "a.txt");
+    assert!(!app.terminal_maximized);
+    assert!(app.is_explorer_focused() && !app.editor.focused && app.editor.preview);
+    assert_eq!(app.tree.selected_path(), Some(a.as_path()));
+    press(&mut app, KeyCode::F(2));
+    assert!(matches!(&app.prompt.as_ref().unwrap().kind, PromptKind::Rename(p) if p == &a));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Delete);
+    assert!(
+        app.input_prompt
+            .as_ref()
+            .is_some_and(|p| p.confirm && p.title.contains("a.txt"))
+    );
+    press(&mut app, KeyCode::Char('n'));
+    assert!(a.exists());
+    assert!(!app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "first");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.tree.selected_path(), Some(b.as_path()));
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert_eq!(app.editor.cursor_row, 0);
+    assert!(app.is_explorer_focused() && app.editor.preview);
+    assert_eq!(app.editor.tab_count(), 1);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.tree.action_paths().len(), 2);
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.focus == Pane::Editor && !app.editor.preview);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.cursor_row, 1);
+    app.focus_pane(Pane::Tree);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    app.tree_click.clear();
+    click_open_in_explorer(&mut app, "b.txt");
+    click_open_in_explorer(&mut app, "b.txt");
+    assert!(app.focus == Pane::Editor && !app.editor.preview);
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert_eq!(app.editor.tab_count(), 2);
+}
+
 /// Explorer open/click focus handoff across all supported file types, folder
 /// clicks staying in the tree, Right-arrow preview keeping tree focus, and
 /// arrow navigation in opened text files and Markdown preview.
@@ -3745,14 +3802,18 @@ fn explorer_open_preview_and_click_focus_handoff() {
         );
     }
 
-    // Clicking any file type lands focus in Editor; clicking a folder keeps focus in Tree.
+    // Single-click previews keep Explorer focus, including non-text viewers.
     for name in ["plain.txt", "data.csv", "notes.md", "shot.png", "doc.pdf"] {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         click_open_in_explorer(&mut app, name);
         assert!(
-            matches!(app.focus, Pane::Editor),
-            "{name}: clicking must hand keyboard to the editor"
+            app.is_explorer_focused() && app.editor.preview,
+            "{name}: clicking must keep the keys in the Explorer"
         );
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.focus == Pane::Editor && !app.editor.preview);
+        assert_eq!(app.editor.tab_count(), 1);
     }
     let mut folder_app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut folder_app, "src");

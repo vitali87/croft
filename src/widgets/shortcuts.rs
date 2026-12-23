@@ -383,7 +383,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             },
             ShortcutEntry {
                 keys: "Enter / Right",
-                description: "Open file or expand folder",
+                description: "Enter pins and focuses a file, Right previews it. Both open folders",
                 handler: "",
             },
             ShortcutEntry {

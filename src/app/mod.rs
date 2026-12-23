@@ -2163,6 +2163,9 @@ pub struct App {
     caret_style_sent: (bool, bool),
     editor_click: ClickTracker,
     tree_click: ClickTracker,
+    /// After previewing a file, plain Up/Down follows the selection until
+    /// focus leaves the Explorer. A fresh tree stays navigation-only (#1000).
+    explorer_preview_on_move: bool,
     terminal_click: ClickTracker,
     /// Modified clicks, so `ctrl+double_click` and friends can be recognised
     /// without arming the unmodified trackers above (see the type's docs).
@@ -4296,6 +4299,7 @@ impl App {
             caret_style_sent: (false, false),
             editor_click: ClickTracker::default(),
             tree_click: ClickTracker::default(),
+            explorer_preview_on_move: false,
             terminal_click: ClickTracker::default(),
             modified_click: ModifiedClickTracker::default(),
             ports_click: ClickTracker::default(),
@@ -5230,6 +5234,9 @@ impl App {
     }
 
     fn sync_focus_flags(&mut self) {
+        if !self.is_explorer_focused() {
+            self.explorer_preview_on_move = false;
+        }
         // Focus must never rest on a COLLAPSED pane (#313). A folded pane is
         // one column wide and is never rendered, so it paints no cursor and no
         // focus border: the user would be typing into a pane they cannot see
