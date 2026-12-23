@@ -29,19 +29,47 @@ impl FileTree {
     }
 }
 
+/// Stack-backed version of [`sticky_ancestors`] for fixed caps (the sticky
+/// band renders at most 3 pinned folders), avoiding per-frame `Vec`
+/// allocations while scrolled (#2062).
+pub(super) fn sticky_ancestors_array<const N: usize>(
+    nodes: &[Node],
+    top_idx: usize,
+) -> ([usize; N], usize) {
+    let mut out = [0usize; N];
+    let Some(top) = nodes.get(top_idx) else {
+        return (out, 0);
+    };
+    let mut len = 0;
+    let mut want_depth = top.depth;
+    for i in (0..top_idx).rev() {
+        if want_depth == 0 || len == N {
+            break;
+        }
+        if nodes[i].depth < want_depth {
+            out[len] = i;
+            len += 1;
+            want_depth = nodes[i].depth;
+        }
+    }
+    out[..len].reverse(); // outermost first
+    (out, len)
+}
+
 /// The ancestor directory chain of `top_idx`, outermost first, capped at
 /// `max` keeping the DEEPEST entries (the closest context matters most —
 /// VS Code's tree sticky truncates the outer levels the same way). An
 /// ancestor is the nearest earlier node with a strictly smaller depth,
 /// walked to the root; a top-level node has none.
+#[cfg(test)]
 pub(crate) fn sticky_ancestors(nodes: &[Node], top_idx: usize, max: usize) -> Vec<usize> {
     let Some(top) = nodes.get(top_idx) else {
         return Vec::new();
     };
-    let mut chain = Vec::new();
+    let mut chain = Vec::with_capacity(max);
     let mut want_depth = top.depth;
     for i in (0..top_idx).rev() {
-        if want_depth == 0 {
+        if want_depth == 0 || chain.len() == max {
             break;
         }
         if nodes[i].depth < want_depth {
@@ -50,6 +78,5 @@ pub(crate) fn sticky_ancestors(nodes: &[Node], top_idx: usize, max: usize) -> Ve
         }
     }
     chain.reverse(); // outermost first
-    let skip = chain.len().saturating_sub(max);
-    chain.split_off(skip)
+    chain
 }

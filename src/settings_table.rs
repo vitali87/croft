@@ -236,6 +236,12 @@ pub static SETTINGS: &[Setting] = &[
         "Keep multiple cursors",
         "Keep all carets when moving through a file.",
     ),
+    workspace("word_wrap")
+        .describe(
+            "Word wrap",
+            "Wrap long editor lines automatically, always, or never.",
+        )
+        .values(Values::OneOf(&["auto", "on", "off"])),
     workspace("render_whitespace")
         .describe("Render whitespace", "Choose where to show spaces and tabs.")
         .values(Values::OneOf(&["selection", "all", "none"])),
@@ -420,6 +426,12 @@ pub static SETTINGS: &[Setting] = &[
         .applies(Applies::NextStart)
         .values(Values::Language),
     user("notifications").describe("Notifications", "Choose where Croft sends notifications."),
+    user("http_request_timeout_secs")
+        .describe(
+            "HTTP request timeout",
+            "Set the timeout in seconds for .http requests.",
+        )
+        .values(Values::OptionalNumber),
 ];
 
 /// The row for `key`, if it is a setting.

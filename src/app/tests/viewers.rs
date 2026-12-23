@@ -365,9 +365,11 @@ fn docx_and_word97_doc_render_read_only_and_fall_back() {
         z.write_all(
             br#"<w:document xmlns:w="x"><w:body>
 <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Memo Title</w:t></w:r></w:p>
-<w:p><w:r><w:t>memo body</w:t></w:r></w:p></w:body></w:document>"#,
+<w:p><w:hyperlink r:id="docs"><w:r><w:t>memo body</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#,
         )
         .unwrap();
+        z.start_file("word/_rels/document.xml.rels", o).unwrap();
+        z.write_all(br#"<Relationships><Relationship Id="docs" Type="word/hyperlink" Target="https://example.org/memo" TargetMode="External"/></Relationships>"#).unwrap();
         z.finish().unwrap();
     }
     app.editor.open(&docx).unwrap();
@@ -383,6 +385,10 @@ fn docx_and_word97_doc_render_read_only_and_fall_back() {
     assert!(
         all.contains("Memo Title") && all.contains("memo body"),
         "{all}"
+    );
+    assert_eq!(
+        app.editor.markdown_preview.as_ref().unwrap().links.links[0].dest,
+        "https://example.org/memo"
     );
     let before = std::fs::read(&docx).unwrap();
     assert!(app.editor.save_to_disk().is_err(), "docx save refuses");
@@ -855,6 +861,52 @@ fn sheet_save_commits_in_progress_cell_and_handles_unedited_or_cancelled() {
     assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn xlsx_write_protection_requires_direct_consent_for_the_current_edits() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, path, mut app) = prices_xlsx_app();
+    let original = std::fs::read(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "15");
+    app.save();
+    assert!(app.status.contains("write-protected"), "{}", app.status);
+    assert!(app.status.contains(App::save_chord_label()));
+    assert!(app.editor.write_protected && app.editor.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    // Save All cannot grant or use consent, even on the active tab.
+    for _ in 0..2 {
+        app.save_all();
+        assert!(app.status.contains("write-protected"), "{}", app.status);
+        assert!(!app.editor.overwrite_protected_armed);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    app.save();
+    assert!(app.editor.overwrite_protected_armed);
+    type_into_sheet(&mut app, "18");
+    app.save();
+    assert!(app.status.contains("write-protected"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    app.save();
+    assert!(!app.editor.dirty && !app.editor.overwrite_protected_armed);
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    type_into_sheet(&mut app, "21");
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("write-protected"));
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+    app.handle_sheet_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("write-protected"));
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+}
+
 #[test]
 fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
     let dir = tempfile::tempdir().unwrap();
@@ -902,7 +954,7 @@ fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
 fn xlsx_grid_editing_click_commit_and_formula_consent() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("book.xlsx");
-    let mut book = umya_spreadsheet::new_file();
+    let mut book = crate::sheet::test_xlsx::new_file();
     let ws = book.sheet_mut(0).unwrap();
     ws.cell_mut((1u32, 1u32)).set_value("name");
     ws.cell_mut((2u32, 1u32)).set_value("qty");
@@ -911,7 +963,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     ws.cell_mut((2u32, 3u32))
         .set_formula("SUM(B2)")
         .set_formula_result_default("3");
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    crate::sheet::test_xlsx::write(&book, &p).unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();
@@ -929,7 +981,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
         .unwrap();
     assert!(app.editor.dirty, "formula held back: {}", app.status);
     assert!(app.status.contains("formula"), "{}", app.status);
-    let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let book2 = crate::sheet::test_xlsx::read(&p).unwrap();
     let ws2 = book2.sheet_by_name("Sheet1").unwrap();
     assert_eq!(ws2.cell((2u32, 2u32)).unwrap().value(), "42");
     assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
@@ -938,7 +990,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
         .unwrap();
     assert!(!app.editor.dirty, "everything saved: {}", app.status);
-    let book3 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let book3 = crate::sheet::test_xlsx::read(&p).unwrap();
     let ws3 = book3.sheet_by_name("Sheet1").unwrap();
     assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
     assert_eq!(ws3.cell((2u32, 3u32)).unwrap().value(), "8");
@@ -1228,6 +1280,34 @@ fn hex_find_handles_quoted_text_column_focus_and_hex_bytes() {
     }
     hex_find(&mut app, "\"no such text\"");
     assert_eq!(app.status, "Not found: text \"no such text\"");
+}
+
+/// The editor's CSV grid fallback must reach the app status, including
+/// at launch and when revisiting a tab with a different status (#1003).
+#[test]
+fn oversized_csv_explains_text_fallback_on_each_open_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sales.csv");
+    let line = "123,2026-06-01,export,12.30\n";
+    std::fs::write(
+        &path,
+        line.repeat(crate::sheet::CSV_BYTES_CAP as usize / line.len() + 1),
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let why = "sales.csv as text: CSV over 25 MB grid limit";
+    assert!(app.open_file_at_launch(&path));
+    assert!(app.status.contains(why), "launch: {:?}", app.status);
+    assert!(app.editor.sheet.is_none() && app.editor.hex.is_none());
+    app.editor.status.clear();
+    let _ = app.apply_view_request(&path);
+    assert!(app.status.contains(why), "croft view: {:?}", app.status);
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
+        .unwrap();
+    type_keys(&mut app, "sales.csv");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains(why), "Quick Open: {:?}", app.status);
 }
 
 /// A zip past the listing cap opens as hex, and the status says why (#2711),
@@ -1619,6 +1699,116 @@ fn preview_links_follow_on_click_and_ctrl_click() {
         shown.contains("Usage notes") && !shown.contains("See the"),
         "{shown}"
     );
+}
+
+/// Keyboard focus follows document order, including backwards wrap, and
+/// Enter goes through the same file, anchor and scheme checks as a click.
+#[test]
+fn preview_links_tab_backtab_escape_and_enter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let doc = tmp.path().join("README.md");
+    let code = tmp.path().join("hello world.rs");
+    std::fs::write(&code, "a\nb\nc\nd\n").unwrap();
+    let filler = "Some text.\n\n".repeat(44);
+    std::fs::write(&doc,format!(
+        "[Open **code**](hello%20world.rs#L3) [Usage](#usage-notes) [Unsafe](file:///private)\n\n{filler}## Usage notes\n"
+    )).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&doc).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.toggle_markdown_preview();
+    draw(&mut app, 120, 25);
+    let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+    let focus = |app: &App| app.editor.markdown_preview.as_ref().unwrap().links.focused;
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(focus(&app), Some(0));
+    assert!(app.status.contains("hello%20world.rs#L3"));
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(focus(&app), Some(2));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.status.contains("Refused"), "{}", app.status);
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    assert_eq!(focus(&app), None);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(focus(&app), Some(2));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(focus(&app), Some(0));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(focus(&app), None);
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.status.contains("#usage-notes"));
+    press(&mut app, KeyCode::Enter);
+    draw(&mut app, 120, 25);
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    assert!(md.scroll > 0 && md.rows.concat().concat().contains("Usage notes"));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor.path.as_ref(), Some(&code));
+    assert_eq!(app.editor.cursor_row, 2);
+}
+
+/// A link low in a single wrapped paragraph is scrolled into view and
+/// highlighted as a whole. A rebuild cannot give its index to a new URL.
+#[test]
+fn preview_link_keyboard_focus_reveals_wrapped_text_and_expires_on_rebuild() {
+    let tmp = tempfile::tempdir().unwrap();
+    let doc = tmp.path().join("README.md");
+    let text = format!(
+        "{}[guide](https://example.org/manual)\n\n{}",
+        "long paragraph ".repeat(250),
+        "more\n\n".repeat(50)
+    );
+    std::fs::write(&doc, &text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&doc).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.toggle_markdown_preview();
+    draw(&mut app, 108, 26);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.status.contains("https://example.org/manual"),
+        "{}",
+        app.status
+    );
+    for width in [108, 140] {
+        let buf = draw_buffer(&mut app, width, 26);
+        let md = app.editor.markdown_preview.as_ref().unwrap();
+        let (x, y) = md
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, cells)| Some((cells.concat().find("guide")?, y)))
+            .expect("focused link on screen");
+        let x = md.last_area.x + x as u16;
+        let y = md.last_area.y + y as u16;
+        assert_eq!(md.link_at(x, y), Some(0));
+        let bg = crate::widgets::hover::hover_bg(app.theme);
+        assert!((x..x + 5).all(|col| buf[(col, y)].bg == bg));
+    }
+    app.editor
+        .rebuild_markdown_preview_from("[another](else.md)", None);
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .links
+            .focused
+            .is_none()
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    app.editor.rebuild_markdown_preview_from("No links", None);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("No links"), "{}", app.status);
 }
 
 /// #1939: the preview link under the pointer lifts to the hover background,
@@ -3003,7 +3193,12 @@ fn an_http_file_runs_requests_and_keeps_secrets_out_of_history_and_the_tab() {
 
     // Concurrent send refused; dead worker reported on drain.
     let (dummy_tx, dummy_rx) = std::sync::mpsc::channel();
-    app.http_run = Some(dummy_rx);
+    app.http_run = Some(HttpRun {
+        rx: dummy_rx,
+        raw_line: String::from("GET {{host}}/users"),
+        started: std::time::Instant::now(),
+        cancel: crate::net::RequestCancel::default(),
+    });
     app.editor.open_pinned(&http).unwrap();
     app.editor.cursor_row = 0;
     app.send_http_request_under_caret();
@@ -3190,6 +3385,131 @@ fn http_environment_picker_handles_named_flat_and_jetbrains_env_files() {
     app.confirm_list_picker();
     let (_, resolved, _) = app.http_request_under_caret().expect("resolves");
     assert_eq!(resolved.url, "http://local.test/a");
+}
+
+/// #1086: an in-flight `.http` request shows a clickable status-bar chip and
+/// can be cancelled via HTTP: Cancel Request, `Esc`, or clicking the chip,
+/// without opening a late response tab; and a per-request `# @timeout 1`
+/// reports a timeout rather than "Network Error".
+#[test]
+fn an_in_flight_http_request_can_be_cancelled_and_timeouts_say_so() {
+    use crate::widgets::command_palette::Command;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let start = |app: &mut App| {
+        app.send_http_request_under_caret();
+        assert!(app.http_run.is_some());
+        let mut peer = None;
+        crate::test_budget::await_spawned(Duration::from_secs(2), "HTTP worker connected", || {
+            peer = listener.accept().ok();
+            peer.is_some()
+        });
+        let (stream, _) = peer.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut header = String::new();
+            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+        }
+        reader.into_inner()
+    };
+    let disconnected = |mut peer: std::net::TcpStream| {
+        let result = peer.read(&mut [0]);
+        assert!(
+            matches!(result, Ok(0))
+                || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+            "cancellation must interrupt socket I/O even with no timeout"
+        );
+    };
+
+    let http = tmp.path().join("slow.http");
+    std::fs::write(
+        &http,
+        format!("### Slow\n# @timeout 0\nGET http://127.0.0.1:{port}/slow\n### Short\n# @timeout 1\nGET http://127.0.0.1:{port}/short\n"),
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&http).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_row = 2;
+
+    // Idle cancel says nothing is in flight.
+    app.run_command(Command::CancelHttpRequest);
+    assert_eq!(app.status, "No HTTP request is in flight");
+
+    // 1. Cancel via palette command.
+    let peer = start(&mut app);
+    app.run_command(Command::CancelHttpRequest);
+    assert!(app.http_run.is_none());
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+
+    // 2. Cancel via Esc in the editor.
+    let mut peer = start(&mut app);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart")
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.http_run.is_none(),
+        "Esc must cancel the in-flight request"
+    );
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+
+    // 3. Cancel by clicking the status-bar chip.
+    let peer = start(&mut app);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let chip = app.status_hits.http;
+    assert!(chip.width > 0, "the Sending chip must be clickable");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: chip.x + 1,
+        row: chip.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.http_run.is_none(), "clicking the chip must cancel");
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.status_hits.http, ratatui::layout::Rect::default());
+
+    // 4. Letting `# @timeout 1` expire reports "timed out after 1 s".
+    app.editor.cursor_row = 5;
+    app.http_request_timeout_secs = Some(0);
+    let mut peer = start(&mut app);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart")
+        .unwrap();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "1 s HTTP timeout",
+        || {
+            app.drain_http_responses();
+            app.http_run.is_none()
+        },
+    );
+    assert!(
+        app.status.contains("timed out after 1 s"),
+        "expected explicit timeout error, got: {}",
+        app.status
+    );
+    disconnected(peer);
+    assert_eq!(app.editor.path.as_ref(), Some(&http));
 }
 
 /// #465: a viewer runs the declared program on the file in a pane of its own,
@@ -3524,7 +3844,7 @@ tool = "now"
 fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("totals.xlsx");
-    let mut book = umya_spreadsheet::new_file();
+    let mut book = crate::sheet::test_xlsx::new_file();
     let ws = book.sheet_mut(0).unwrap();
     ws.cell_mut((1u32, 1u32)).set_value("Total");
     ws.cell_mut((2u32, 1u32))
@@ -3538,7 +3858,7 @@ fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
     ws.cell_mut((2u32, 4u32))
         .set_formula("B2*2")
         .set_formula_result_default("4");
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    crate::sheet::test_xlsx::write(&book, &p).unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();

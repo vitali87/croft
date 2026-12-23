@@ -1,0 +1,1 @@
+fix: Configure the 30-second `.http` and `.rest` timeout with `http_request_timeout_secs` or a `# @timeout 120` comment. Timeout messages now show the limit. Cancel with Esc, the Sending status item or HTTP: Cancel Request (#1086).
