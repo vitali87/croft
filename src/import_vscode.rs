@@ -293,6 +293,16 @@ pub fn croft_keys_for(vscode_key: &str) -> Option<&'static [&'static str]> {
 
 const SETTINGS: &[SettingMap] = &[
     SettingMap {
+        vscode: "json.schemas",
+        croft: "json_schemas",
+        convert: |v| v.is_array().then(|| v.clone()),
+    },
+    SettingMap {
+        vscode: "yaml.schemas",
+        croft: "yaml_schemas",
+        convert: |v| v.is_object().then(|| v.clone()),
+    },
+    SettingMap {
         vscode: "editor.formatOnSave",
         croft: "format_on_save",
         convert: as_bool,
@@ -1008,6 +1018,9 @@ pub fn map_settings(
                         String::from("auto_save_on_focus_change"),
                         Value::from(focus),
                     );
+                    continue;
+                }
+                if crate::lsp::settings::import_section(&mut settings, key, value) {
                     continue;
                 }
                 unmapped.push(key.clone());

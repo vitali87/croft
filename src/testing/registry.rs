@@ -28,6 +28,8 @@ fn kind_of(decl: RunnerKindDecl) -> Runner {
         RunnerKindDecl::Pytest => Runner::Pytest,
         RunnerKindDecl::Vitest => Runner::Vitest,
         RunnerKindDecl::Jest => Runner::Jest,
+        RunnerKindDecl::NodeTest => Runner::NodeTest,
+        RunnerKindDecl::Mocha => Runner::Mocha,
         RunnerKindDecl::Go => Runner::Go,
         RunnerKindDecl::Codeql => Runner::Codeql,
     }
@@ -116,6 +118,9 @@ fn decl_matches(decl: &TestRunnerDecl, root: &Path) -> bool {
     if decl.kind == RunnerKindDecl::Codeql {
         return !super::codeqltest::test_packs(root, &decl.markers).is_empty();
     }
+    if decl.kind == RunnerKindDecl::NodeTest {
+        return super::nodetest::is_node_test_project(root);
+    }
     if decl.markers.iter().any(|m| root.join(m).is_file())
         || package_declares(root, &decl.package_deps)
     {
@@ -137,22 +142,83 @@ fn resolve(sources: &[String], disabled: &BTreeSet<String>, root: &Path) -> Opti
 /// Python backend with a JS frontend is both pytest and Vitest or Jest.
 fn resolve_all(sources: &[String], disabled: &BTreeSet<String>, root: &Path) -> Vec<Runner> {
     let mut found = Vec::new();
-    let matching = sources
-        .iter()
-        .filter_map(|s| manifest::parse(s).ok())
-        .flat_map(|m| {
-            let id = m.id;
-            m.test_runners.into_iter().map(move |d| (id.clone(), d))
-        })
-        .filter(|(id, _)| !disabled.contains(id))
-        .filter(|(_, d)| decl_matches(d, root))
-        .map(|(_, d)| kind_of(d.kind));
-    for runner in matching {
-        if !found.contains(&runner) {
-            found.push(runner);
+    let mut disabled_js_runner = false;
+    for manifest in sources.iter().filter_map(|s| manifest::parse(s).ok()) {
+        let is_disabled = disabled.contains(&manifest.id);
+        for d in manifest.test_runners {
+            if !decl_matches(&d, root) {
+                continue;
+            }
+            let runner = kind_of(d.kind);
+            if is_disabled {
+                if matches!(
+                    runner,
+                    Runner::Vitest | Runner::Jest | Runner::NodeTest | Runner::Mocha
+                ) {
+                    disabled_js_runner = true;
+                }
+                continue;
+            }
+            if !found.contains(&runner) {
+                found.push(runner);
+            }
         }
     }
+    // Fallback (#999): when package.json has a real `scripts.test` and no
+    // dedicated JS runner claimed the workspace (nor was disabled), offer
+    // `npm test`.
+    let has_js = found.iter().any(|r| {
+        matches!(
+            r,
+            Runner::Vitest | Runner::Jest | Runner::NodeTest | Runner::Mocha
+        )
+    });
+    if !has_js && !disabled_js_runner && super::nodetest::package_test_script(root).is_some() {
+        found.push(Runner::NpmScript);
+    }
     found
+}
+
+/// Extension names whose `[[test_runners]]` match `root` but are currently
+/// disabled in prefs (#999). Used so the "no runner" status only mentions a
+/// disabled extension when one actually matches this workspace.
+fn resolve_disabled_names(
+    sources: &[String],
+    disabled: &BTreeSet<String>,
+    root: &Path,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for manifest in sources.iter().filter_map(|s| manifest::parse(s).ok()) {
+        if !disabled.contains(&manifest.id) {
+            continue;
+        }
+        if manifest.test_runners.iter().any(|d| decl_matches(d, root))
+            && !names.contains(&manifest.name)
+        {
+            names.push(manifest.name);
+        }
+    }
+    names
+}
+
+/// Accurate status-bar message when no enabled test runner claims `root`
+/// (#999): mentions a disabled extension ONLY when a matching runner's
+/// extension is disabled; otherwise names the supported runners.
+pub fn no_runner_status_for(extensions_dir: &Path, root: &Path) -> String {
+    let disabled = crate::prefs::Prefs::load_or_default().disabled_extensions;
+    no_runner_status_from(&all_sources(extensions_dir), &disabled, root)
+}
+
+fn no_runner_status_from(sources: &[String], disabled: &BTreeSet<String>, root: &Path) -> String {
+    let off = resolve_disabled_names(sources, disabled, root);
+    if off.is_empty() {
+        String::from(crate::testing::NO_RUNNER_STATUS)
+    } else {
+        format!(
+            "No test runner detected in this workspace ({} disabled in Extensions)",
+            off.join(", ")
+        )
+    }
 }
 
 /// Bundled + user manifest sources, in load order: the user's added
@@ -700,5 +766,62 @@ markers = ["noxfile.py"]
         );
         let bare = tempfile::tempdir().unwrap();
         assert!(workspace_packages(bare.path()).is_empty());
+    }
+
+    /// #999: node:test, mocha, npm test fallback, and accurate no-runner status.
+    #[test]
+    fn node_test_mocha_npm_fallback_and_disabled_status_message() {
+        let s = bundled();
+
+        // 1. node:test via package.json script
+        let node_proj = tempfile::tempdir().unwrap();
+        std::fs::write(
+            node_proj.path().join("package.json"),
+            r#"{"scripts":{"test":"node --test dist/test/*.js"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(&s, &none(), node_proj.path()),
+            Some(Runner::NodeTest)
+        );
+        // Disabling test-node does NOT silently fall back to npm test, and reports test-node disabled.
+        let node_off = BTreeSet::from([String::from("test-node")]);
+        assert_eq!(resolve(&s, &node_off, node_proj.path()), None);
+        let msg = no_runner_status_from(&s, &node_off, node_proj.path());
+        assert!(
+            msg.contains("Node Test Runner") && msg.contains("disabled"),
+            "{msg}"
+        );
+
+        // 2. mocha via devDependencies and .mocharc.json
+        let mocha_proj = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mocha_proj.path().join("package.json"),
+            r#"{"devDependencies":{"mocha":"^10.0.0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(&s, &none(), mocha_proj.path()), Some(Runner::Mocha));
+
+        // 3. npm test fallback for unknown JS test scripts (e.g. uvu/ava)
+        let npm_proj = tempfile::tempdir().unwrap();
+        std::fs::write(
+            npm_proj.path().join("package.json"),
+            r#"{"scripts":{"test":"uvu tests"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(&s, &none(), npm_proj.path()),
+            Some(Runner::NpmScript)
+        );
+
+        // 4. Empty folder with no disabled extension lists supported runners, NOT "is its extension enabled?"
+        let empty = tempfile::tempdir().unwrap();
+        let plain = no_runner_status_from(&s, &none(), empty.path());
+        assert_eq!(plain, crate::testing::NO_RUNNER_STATUS);
+        assert!(!plain.contains("extension enabled"), "{plain}");
+        assert!(
+            plain.contains("node:test") && plain.contains("mocha"),
+            "{plain}"
+        );
     }
 }

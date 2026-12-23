@@ -42,6 +42,9 @@ pub(super) fn run_all_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
             let cmd = js_cmd(root, "jest", &["--json"]);
             run_jest(tx, root, cmd)
         }
+        Runner::NodeTest => run_node_test(tx, root, None, false, false),
+        Runner::Mocha => run_mocha(tx, root, None, false, false),
+        Runner::NpmScript => run_npm_test(tx, root),
         Runner::Cargo => run_cargo(
             root,
             tx,
@@ -279,6 +282,9 @@ pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str
             let cmd = js_cmd(root, "jest", &jest_one_args(name));
             run_jest(tx, root, cmd)
         }
+        Runner::NodeTest => run_node_test(tx, root, Some(name), true, false),
+        Runner::Mocha => run_mocha(tx, root, Some(name), true, false),
+        Runner::NpmScript => run_npm_test(tx, root),
         Runner::Cargo => {
             let mut args = cargo_one_args(name);
             match cargo_doctest_filter(name) {
@@ -367,6 +373,16 @@ pub(super) fn run_filter_in(
             let cmd = js_cmd(root, "jest", &jest_filter_args(pat, suite));
             run_jest(tx, root, cmd)
         }
+        Runner::NodeTest | Runner::Mocha => {
+            let scoped = scope_js_pattern(root, pattern, file, suite);
+            let pat = scoped.as_deref().unwrap_or(pattern);
+            if runner == Runner::NodeTest {
+                run_node_test(tx, root, Some(pat), false, suite)
+            } else {
+                run_mocha(tx, root, Some(pat), false, suite)
+            }
+        }
+        Runner::NpmScript => run_npm_test(tx, root),
         Runner::Cargo => {
             let scope = cargo_selection(pattern);
             let mut args = vec!["test", "--no-fail-fast", "--color=never"];

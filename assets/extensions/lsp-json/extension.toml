@@ -38,6 +38,8 @@ filenames = [
   ".babelrc",
   ".babelrc.json",
   "babel.config.json",
+  ".prettierrc",
+  ".prettierrc.json",
   ".swcrc",
   ".jshintrc",
   ".jscsrc",

@@ -513,7 +513,7 @@ fn up_down_arrows_keep_column_and_reach_document_ends() {
     );
 }
 
-/// #843, #909: `Ctrl+A`/`Ctrl+E` jump to line start/end (never select-all),
+/// #843, #909, #994: macOS retains readline-style `Ctrl+A`/`Ctrl+E`,
 /// `Cmd+A` selects all, and `Ctrl+Home`/`Ctrl+End` jump or select to document ends.
 #[test]
 fn editor_emacs_line_and_document_navigation_chords() {
@@ -521,12 +521,14 @@ fn editor_emacs_line_and_document_navigation_chords() {
     app.editor.cursor_col = 5;
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
         .unwrap();
-    assert_eq!(app.editor.cursor_col, 0);
-    assert!(app.editor.selection.is_none());
-
-    app.handle_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL))
-        .unwrap();
-    assert_eq!(app.editor.cursor_col, 11);
+    if cfg!(target_os = "macos") {
+        assert_eq!(app.editor.cursor_col, 0);
+        assert!(app.editor.selection.is_none());
+        app.handle_key(ctrl('e')).unwrap();
+        assert_eq!(app.editor.cursor_col, 11);
+    } else {
+        assert_eq!(app.editor.selection_text(), "hello world\nnext");
+    }
 
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::SUPER))
         .unwrap();
@@ -552,6 +554,102 @@ fn editor_emacs_line_and_document_navigation_chords() {
         .unwrap();
     assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 0));
     assert!(app.editor.selection.is_none());
+}
+
+/// #994: a symbol search must never transpose text, redo must never
+/// start a yank and Replace accepts only an actual Ctrl+H event.
+#[test]
+fn editor_platform_shortcuts_route_without_mutating_the_buffer() {
+    let mut app = editor_app_with_lines(&["float"]);
+    app.editor.cursor_col = 3;
+    app.handle_key(ctrl('t')).unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(app.editor.lines, ["flaot"]);
+        assert!(app.workspace_symbols.is_none());
+        assert!(!is_editor_replace_key(ctrl('h')));
+        assert!(is_vim_chord_y(ctrl('y')));
+        return;
+    }
+    assert!(app.workspace_symbols.is_some());
+    type_keys(&mut app, "total");
+    assert_eq!(app.editor.lines, ["float"]);
+    assert!(!app.editor.dirty);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::ALT))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["flaot"]);
+    app.handle_key(ctrl('z')).unwrap();
+    assert_eq!(app.editor.lines, ["float"]);
+    app.handle_key(ctrl('y')).unwrap();
+    assert_eq!(app.editor.lines, ["flaot"]);
+    assert_eq!(app.status, "Redo");
+    assert!(is_vim_chord_y(key(KeyCode::Char('y'), KeyModifiers::SUPER)));
+    app.handle_key(ctrl('e')).unwrap();
+    assert!(app.file_finder.is_some());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.kitty_keyboard_supported = true;
+    app.handle_key(ctrl('h')).unwrap();
+    assert!(app.editor_find.as_ref().unwrap().replace_visible);
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), false, Some(0x08)).code,
+        KeyCode::Backspace
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), true, Some(0x08)),
+        ctrl('h')
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), false, Some(0x7f)),
+        ctrl('h')
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(
+            key(KeyCode::Backspace, KeyModifiers::NONE),
+            false,
+            Some(0x08)
+        )
+        .code,
+        KeyCode::Backspace
+    );
+    assert!(!is_editor_replace_key(key(
+        KeyCode::Backspace,
+        KeyModifiers::NONE
+    )));
+    assert!(!is_editor_replace_key(key(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT
+    )));
+}
+
+/// #994: the palette commands operate on the editor's current selection,
+/// using the same clipboard as their menu and keyboard counterparts.
+#[test]
+fn editor_clipboard_palette_commands_act_on_the_current_selection() {
+    use crate::command_registry::Command;
+    let mut app = editor_app_with_lines(&["draft"]);
+    app.run_command(Command::SelectAll);
+    app.run_command(Command::EditorCopy);
+    assert_eq!(app.status, "Copied 5 chars to clipboard");
+    assert_eq!(app.editor.lines, ["draft"]);
+    app.run_command(Command::EditorCut);
+    assert_eq!(app.status, "Cut 5 chars to clipboard");
+    assert_eq!(app.editor.lines, [""]);
+    app.clipboard_reader = || Some(String::from("final"));
+    app.run_command(Command::EditorPaste);
+    assert_eq!(app.editor.lines, ["final"]);
+
+    // Palette Cut and Paste must refuse edits while a history view is open.
+    app.scrub.view = Some(crate::widgets::editor::Editor::new());
+    app.editor.select_all();
+    app.run_command(Command::EditorCut);
+    assert_eq!(app.editor.lines, ["final"]);
+    assert!(app.status.contains("working tree"), "{}", app.status);
+    app.run_command(Command::EditorPaste);
+    assert_eq!(app.editor.lines, ["final"]);
+    assert!(app.status.contains("working tree"), "{}", app.status);
+    app.scrub.view = None;
 }
 
 /// #909: `Alt`/`Ctrl` arrows step and select by word, and `Ctrl`/`Alt`

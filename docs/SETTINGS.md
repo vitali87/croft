@@ -137,7 +137,7 @@ which croft runs only when it has it), `insert_final_newline`, `trim_trailing_wh
 `disable_inline_values`, `disable_save_before_debug`, `quick_open_preview`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
 `disable_inlay_hints`, `copy_on_select`, `disable_log_highlight`, `explorer_views`,
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
-per-language editor keys; see below), `files_encoding`.
+per-language editor keys; see below), `files_encoding`, `json_schemas` and `yaml_schemas`.
 
 Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
 `mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
@@ -160,6 +160,8 @@ setting means the same thing on either path.
 
 | VS Code | croft |
 |---------|-------|
+| `json.schemas` | `json_schemas` |
+| `yaml.schemas` | `yaml_schemas` |
 | `editor.formatOnSave` | `format_on_save` |
 | `editor.codeActionsOnSave` | `code_actions_on_save` |
 | `editor.defaultFormatter` | `default_formatter` (an extension id such as `biomejs.biome`; inside a `"[typescript]"` block it sets that language's entry in `language_formatters`) |
@@ -311,12 +313,55 @@ The Command Palette hints and the F1 shortcuts list show the default
 scheme; in `shift_alt` mode, rebind or check the table above. Column
 Selection Mode (plain `Shift`+arrows) works in both.
 
+## Language server settings
+
+Use `lsp.<server>.settings` in your user config to send a server the
+sections it reads. Changes take effect on reload, including removal.
+Each server sees only its own object. For example, to run Clippy on check
+and enable one Cargo feature, use the following settings.
+
+```json
+{
+  "lsp": {
+    "rust-analyzer": {
+      "settings": {
+        "rust-analyzer": {
+          "cargo": { "features": ["logging"] },
+          "check": { "command": "clippy" }
+        }
+      }
+    }
+  }
+}
+```
+
+`croft import-vscode` expands dotted keys such as `rust-analyzer.cargo.features`
+and `python.analysis.typeCheckingMode` into sections for their respective
+servers. Only your own settings may supply arbitrary server options. A
+workspace can associate schemas through `json_schemas` and `yaml_schemas`,
+or the corresponding VS Code keys. Relative paths start at the workspace root.
+
+```json
+{
+  "json_schemas": [{ "fileMatch": ["app.json"], "url": "./schema.json" }],
+  "yaml_schemas": { "./deployment.schema.json": "deploy/*.yaml" }
+}
+```
+
+The JSON server loads schemas on demand for package, TypeScript, JavaScript,
+ESLint, Prettier, Babel and Composer configuration files. Croft caches those
+downloads for a day and keeps the last valid copy if a refresh fails. An
+explicit file match takes priority. To skip the default associations, set
+`json.schemaDownload.enable` to `false` in the JSON server's settings,
+as in `{"lsp":{"vscode-json-language-server":{"settings":{"json":{"schemaDownload":{"enable":false}}}}}}`.
+YAML uses its server's own SchemaStore discovery.
+
 ## Language server arguments
 
 `lsp.<server>.args` adds command-line arguments to a language server, after
 the ones croft starts it with. They apply the next time the server starts
 (the Restart Language Server command does it at once) and only from your own
-`config.json`, `config.synced.json` or `config.local.json`: a repository's
+`config.json` or `config.local.json`. A repository's
 layers cannot choose what a server is run with.
 
 ```json
