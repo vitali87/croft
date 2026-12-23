@@ -4234,11 +4234,14 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     assert!(run_palette_row_titled(&mut app, "Debug: Step Out"));
     assert!(sent("\"command\":\"stepOut\""));
 
-    app.offer_step_in_targets(vec![
-        (1, String::from("load('data.csv')")),
-        (2, String::from("scale(2)")),
-        (3, String::from("transform(...)")),
-    ]);
+    app.offer_step_in_targets(
+        vec![
+            (1, String::from("load('data.csv')")),
+            (2, String::from("scale(2)")),
+            (3, String::from("transform(...)")),
+        ],
+        0,
+    );
     let picker = app
         .list_picker
         .as_ref()
@@ -4257,9 +4260,13 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     );
 
     // One target or zero targets step immediately without opening a picker.
-    app.offer_step_in_targets(vec![(9, String::from("only()"))]);
+    app.offer_step_in_targets(vec![(9, String::from("only()"))], 0);
     assert!(app.list_picker.is_none());
-    app.offer_step_in_targets(Vec::new());
+    app.offer_step_in_targets(Vec::new(), 0);
+    assert!(app.list_picker.is_none());
+    // A reply tagged with a superseded inspection never steps or opens a picker.
+    app.offer_step_in_targets(vec![(11, String::from("stale()"))], 999);
+    app.offer_step_in_targets(Vec::new(), 999);
     assert!(app.list_picker.is_none());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut text = String::new();
@@ -4272,6 +4279,7 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     }
     app.debug_stop();
     assert!(text.contains("\"targetId\":9"), "{text}");
+    assert!(!text.contains("\"targetId\":11"), "{text}");
     assert_eq!(text.matches("\"command\":\"stepIn\"").count(), 3, "{text}");
 }
 

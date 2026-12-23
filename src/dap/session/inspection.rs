@@ -229,8 +229,8 @@ impl DapSession {
         self.pending_var_refs.clear();
         self.pending_sets.clear();
         self.pending_completion = None;
+        self.step_in_targets_pending = None;
         self.goto_targets_pending = None;
-        self.goto_seq = None;
         self.pending_scopes = None;
         self.watches_dirty = false;
         self.pending_evals
@@ -355,8 +355,8 @@ impl DapSession {
         self.pending_var_refs.clear();
         self.pending_sets.clear();
         self.pending_completion = None;
+        self.step_in_targets_pending = None;
         self.goto_targets_pending = None;
-        self.goto_seq = None;
         self.pending_evals
             .retain(|_, (context, _, _)| context != "watch");
         self.watches_dirty = true;

@@ -314,19 +314,38 @@ impl App {
                     self.run_debug.feedback_is_error = false;
                     self.watch_baseline_pending = true;
                     self.clear_debug_handles();
+                    if self.list_picker.as_ref().is_some_and(|p| {
+                        matches!(
+                            p.purpose,
+                            crate::widgets::list_picker::ListPurpose::StepInTarget { .. }
+                        )
+                    }) {
+                        self.list_picker = None;
+                    }
                     self.debug.pause_reason = Some(reason);
                     self.debug.revealed_stop = None;
                     self.clear_all_stop_lines();
                 }
                 DapEvent::Continued => {
                     self.clear_debug_handles();
+                    if self.list_picker.as_ref().is_some_and(|p| {
+                        matches!(
+                            p.purpose,
+                            crate::widgets::list_picker::ListPurpose::StepInTarget { .. }
+                        )
+                    }) {
+                        self.list_picker = None;
+                    }
                 }
                 // What the exception stop threw (#864): the panel's pill and
                 // the status line, which has the width the pill lacks.
                 // Step Into Target (#1543): one call steps straight in, several
                 // are offered by label, and a line with none steps in plainly.
-                DapEvent::StepInTargets { targets } => {
-                    self.offer_step_in_targets(targets);
+                DapEvent::StepInTargets {
+                    targets,
+                    inspection,
+                } => {
+                    self.offer_step_in_targets(targets, inspection);
                 }
                 DapEvent::GotoRejected { line } => {
                     self.status = format!("Can't jump to line {line}");

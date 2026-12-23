@@ -1545,7 +1545,7 @@ fn step_into_target_handles_supported_no_frame_and_unsupported_adapters() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let targets = loop {
         assert!(std::time::Instant::now() < deadline, "no StepInTargets");
-        if let Some(DapEvent::StepInTargets { targets }) = session
+        if let Some(DapEvent::StepInTargets { targets, .. }) = session
             .poll()
             .into_iter()
             .find(|e| matches!(e, DapEvent::StepInTargets { .. }))
@@ -2532,7 +2532,7 @@ fn jump_to_cursor_ignores_stale_target_after_reselecting_a_frame() {
         false,
         &mut Vec::new(),
     );
-    assert!(session.goto_seq.is_none());
+    assert!(!session.goto_in_flight());
     session.capabilities = Value::Null;
     assert_eq!(
         session.request_goto_targets(&src, 7),
@@ -2544,6 +2544,105 @@ fn jump_to_cursor_ignores_stale_target_after_reselecting_a_frame() {
             .iter()
             .all(|r| r["command"] != "goto" && r["command"] != "gotoTargets")
     );
+}
+
+/// #1403: Jump to Cursor retires pending `stepInTargets` lookups, blocks
+/// overlapping Step Into Target / Run to Cursor / second jumps until the jump
+/// settles, and preserves sent `goto` refusal tracking across frame switches.
+#[test]
+fn jump_to_cursor_coordinates_step_in_targets_frame_switches_and_run_to_cursor() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, _log, mut session) = goto_targets_session(true, false);
+    session.capabilities = json!({
+        "supportsGotoTargetsRequest": true,
+        "supportsStepInTargetsRequest": true,
+    });
+
+    // Pending stepInTargets is retired when a jump is requested, and a new
+    // stepInTargets request is refused while gotoTargets is pending.
+    let orig_inspection = session.inspection;
+    session.step_in_targets_pending = Some((8100, orig_inspection));
+    assert_eq!(session.request_goto_targets(&src, 7), GotoTargetsAsk::Sent);
+    assert!(session.step_in_targets_pending.is_none());
+    assert_eq!(
+        session.request_step_in_targets(),
+        StepInTargetsAsk::JumpInProgress
+    );
+    let mut events = Vec::new();
+    session.handle_message(
+        json!({"type":"response","command":"stepInTargets","request_seq":8100,
+            "success":true,"body":{"targets":[{"id":1,"label":"f()"}]}}),
+        false,
+        &mut events,
+    );
+    assert!(events.is_empty(), "retired stepInTargets must be ignored");
+
+    // Once `goto` is sent, switching frames preserves ownership of it:
+    // overlapping jumps and Run to Cursor stay blocked, and refusal still fires.
+    session.goto_targets_pending = None;
+    session.goto_state = GotoState::AwaitingResponse { seq: 8200, line: 6 };
+    session.load_frame(7);
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::InProgress
+    );
+    assert_eq!(
+        session.request_step_in_targets(),
+        StepInTargetsAsk::JumpInProgress
+    );
+    session.run_to_cursor(&src, 4);
+    assert!(session.run_to.is_none(), "run_to must not arm during goto");
+    session.handle_message(
+        json!({"type":"response","command":"goto","request_seq":8200,
+            "success":false,"message":"invalid"}),
+        false,
+        &mut events,
+    );
+    assert!(
+        matches!(events.as_slice(), [DapEvent::GotoRejected { line: 6 }]),
+        "frame switch must not drop goto refusal: {events:?}"
+    );
+    assert!(!session.goto_in_flight());
+
+    // A successful `goto` response keeps guarding until the resulting `stopped`
+    // event reconciles the new pause, and a stale stepInTargets reply after
+    // that stop is ignored.
+    session.goto_state = GotoState::AwaitingResponse { seq: 8201, line: 7 };
+    events.clear();
+    session.handle_message(
+        json!({"type":"response","command":"goto","request_seq":8201,"success":true}),
+        false,
+        &mut events,
+    );
+    assert_eq!(session.goto_state, GotoState::AwaitingStop);
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::InProgress
+    );
+    session.run_to_cursor(&src, 4);
+    assert!(
+        session.run_to.is_none(),
+        "run_to must not arm while awaiting goto stop"
+    );
+    session.step_in_targets_pending = Some((8300, orig_inspection));
+    session.handle_message(
+        json!({"type":"event","event":"stopped","body":{"reason":"goto","threadId":1}}),
+        false,
+        &mut events,
+    );
+    assert_eq!(session.goto_state, GotoState::Idle);
+    assert!(session.step_in_targets_pending.is_none());
+    events.clear();
+    session.handle_message(
+        json!({"type":"response","command":"stepInTargets","request_seq":8300,
+            "success":true,"body":{"targets":[]}}),
+        false,
+        &mut events,
+    );
+    assert!(events.is_empty(), "post-stop stepInTargets must be ignored");
+    session.disconnect();
 }
 
 /// #1403 negative: without `supportsGotoTargetsRequest`, Jump to Cursor
