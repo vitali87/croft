@@ -82,7 +82,6 @@ pub struct Setting {
     pub scope: Scope,
     pub applies: Applies,
     pub values: Values,
-    pub help: Option<Help>,
 }
 
 const fn user(key: &'static str) -> Setting {
@@ -91,7 +90,6 @@ const fn user(key: &'static str) -> Setting {
         scope: Scope::User,
         applies: Applies::Live,
         values: Values::Any,
-        help: None,
     }
 }
 
@@ -103,13 +101,6 @@ const fn workspace(key: &'static str) -> Setting {
 }
 
 impl Setting {
-    const fn describe(self, title: &'static str, description: &'static str) -> Self {
-        Self {
-            help: Some(Help { title, description }),
-            ..self
-        }
-    }
-
     const fn values(self, values: Values) -> Self {
         Self { values, ..self }
     }
@@ -121,318 +112,181 @@ impl Setting {
 
 /// Every top-level setting, in `Prefs`'s order.
 pub static SETTINGS: &[Setting] = &[
-    workspace("theme")
-        .describe(
-            "Color theme",
-            "Choose the colors used by the editor and panels.",
-        )
-        .values(Values::Theme),
+    workspace("theme").values(Values::Theme),
     user("osk_split"),
     user("suppress_terminal_warning"),
     workspace("explorer_views"),
-    user("sidebar_auto_hide").describe(
-        "Auto-hide sidebar",
-        "Hide the sidebar when focus moves back to the editor.",
-    ),
-    user("problems_scope")
-        .describe(
-            "Problems scope",
-            "List diagnostics for the whole project or just open files.",
-        )
-        .values(Values::OneOf(&["whole_project", "open_files"])),
-    user("problems_project_scope")
-        .describe(
-            "Project checks",
-            "Control whether Croft may run a project check automatically.",
-        )
-        .values(Values::OneOf(&["auto", "on", "off"])),
-    user("build_column_unit")
-        .describe(
-            "Build column units",
-            "Interpret compiler column numbers as display cells, bytes or characters.",
-        )
-        .values(Values::OneOf(&["display", "byte", "char"])),
-    user("column_select_mode")
-        .describe(
-            "Column selection",
-            "Choose the shortcuts for rectangular selections.",
-        )
-        .values(Values::OneOf(&["vscode", "shift_alt"])),
-    user("diff_ignore_whitespace")
-        .describe(
-            "Diff whitespace",
-            "Ignore indentation or all whitespace changes in new diffs.",
-        )
-        .values(Values::OneOf(&["off", "leading", "all"])),
+    user("sidebar_auto_hide"),
+    user("problems_scope").values(Values::OneOf(&["whole_project", "open_files"])),
+    user("problems_project_scope").values(Values::OneOf(&["auto", "on", "off"])),
+    user("build_column_unit").values(Values::OneOf(&["display", "byte", "char"])),
+    user("column_select_mode").values(Values::OneOf(&["vscode", "shift_alt"])),
+    user("diff_ignore_whitespace").values(Values::OneOf(&["off", "leading", "all"])),
     user("disabled_extensions").applies(Applies::NextStart),
     user("tour_done").applies(Applies::NextStart),
     user("mcp_consented"),
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),
-    workspace("format_on_save")
-        .describe("Format on save", "Run the formatter before writing a file."),
-    workspace("default_formatter")
-        .describe(
-            "Default formatter",
-            "Set the extension ID to use when formatting a document.",
-        )
-        .values(Values::OptionalText),
-    workspace("language_formatters").describe(
-        "Language formatters",
-        "Choose a formatter extension for each language.",
-    ),
-    workspace("insert_final_newline")
-        .describe("Insert final newline", "End saved files with a line break."),
-    workspace("trim_trailing_whitespace").describe(
-        "Trim trailing whitespace",
-        "Remove spaces and tabs at the ends of lines on save.",
-    ),
-    workspace("trim_final_newlines").describe(
-        "Trim final newlines",
-        "Remove empty lines at the end of a file on save.",
-    ),
-    workspace("format_on_type").describe(
-        "Format on type",
-        "Format as you type characters supported by the language server.",
-    ),
-    workspace("auto_save").describe(
-        "Auto save",
-        "Save edited files after a short pause in typing.",
-    ),
-    workspace("auto_save_on_focus_change").describe(
-        "Auto save on focus change",
-        "Save the current file when it loses focus.",
-    ),
-    workspace("disable_inline_blame").describe(
-        "Inline blame",
-        "Show the author and commit beside the current line.",
-    ),
-    workspace("disable_auto_close_pairs").describe(
-        "Auto closing pairs",
-        "Insert matching brackets and quotes as you type.",
-    ),
-    workspace("disable_paste_reindent").describe(
-        "Reindent pasted text",
-        "Align pasted lines with the indentation at the caret.",
-    ),
-    workspace("disable_quick_suggestions").describe(
-        "Quick suggestions",
-        "Show completion suggestions while typing.",
-    ),
-    workspace("disable_inline_values").describe(
-        "Inline debug values",
-        "Show variable values in the editor while paused in the debugger.",
-    ),
-    workspace("disable_save_before_debug").describe(
-        "Save before debugging",
-        "Save edited files before starting a debug session.",
-    ),
-    workspace("quick_open_preview").describe(
-        "Quick Open preview",
-        "Preview a file before confirming your choice in Go to File.",
-    ),
-    user("vim_mode").describe("Vim mode", "Use modal editing and Vim key bindings."),
-    user("multi_cursor_persist").describe(
-        "Keep multiple cursors",
-        "Keep all carets when moving through a file.",
-    ),
-    workspace("word_wrap")
-        .describe(
-            "Word wrap",
-            "Wrap long editor lines automatically, always, or never.",
-        )
-        .values(Values::OneOf(&["auto", "on", "off"])),
-    workspace("render_whitespace")
-        .describe("Render whitespace", "Choose where to show spaces and tabs.")
-        .values(Values::OneOf(&["selection", "all", "none"])),
-    workspace("rulers").describe(
-        "Column rulers",
-        "Draw vertical guides at the specified column numbers.",
-    ),
-    workspace("word_based_suggestions")
-        .describe(
-            "Word suggestions",
-            "Choose which documents supply words for completions.",
-        )
-        .values(Values::OneOf(&[
-            "matchingDocuments",
-            "currentDocument",
-            "allDocuments",
-            "off",
-        ])),
-    workspace("disable_bracket_colors").describe(
-        "Bracket pair colors",
-        "Color matching brackets by nesting depth.",
-    ),
-    workspace("disable_indent_guides").describe(
-        "Indent guides",
-        "Draw vertical lines at each indentation level.",
-    ),
-    user("home_walks_wrapped_rows").describe(
-        "Home on wrapped lines",
-        "Let Home stop at the start of a wrapped screen row.",
-    ),
-    workspace("line_numbers")
-        .describe(
-            "Line numbers",
-            "Choose absolute, relative or interval numbers, or hide the gutter numbers.",
-        )
-        .values(Values::OneOf(&["on", "relative", "interval", "off"])),
-    workspace("disable_inlay_hints").describe(
-        "Inlay hints",
-        "Display type and parameter annotations from the language server.",
-    ),
-    user("disable_proactive_navigator").describe(
-        "Proactive navigator",
-        "Let the navigator comment on completed code during typing pauses.",
-    ),
-    workspace("copy_on_select").describe(
-        "Copy on selection",
-        "Copy mouse selections in the terminal to the clipboard.",
-    ),
-    workspace("files_exclude").describe(
-        "Exclude files",
-        "Hide matching paths from Explorer, Go to File and Search.",
-    ),
-    workspace("search_exclude").describe(
-        "Search exclusions",
-        "Exclude additional paths from Search, Replace All and Go to File.",
-    ),
-    workspace("disable_compact_folders").describe(
-        "Compact folders",
-        "Show a chain of single-child folders on one Explorer row.",
-    ),
-    workspace("files_associations").describe(
-        "File associations",
-        "Choose a language for each filename pattern.",
-    ),
+    workspace("format_on_save"),
+    workspace("default_formatter").values(Values::OptionalText),
+    workspace("language_formatters"),
+    workspace("insert_final_newline"),
+    workspace("trim_trailing_whitespace"),
+    workspace("trim_final_newlines"),
+    workspace("format_on_type"),
+    workspace("auto_save"),
+    workspace("auto_save_on_focus_change"),
+    workspace("disable_inline_blame"),
+    workspace("disable_auto_close_pairs"),
+    workspace("disable_paste_reindent"),
+    workspace("disable_quick_suggestions"),
+    workspace("disable_inline_values"),
+    workspace("disable_save_before_debug"),
+    workspace("quick_open_preview"),
+    user("vim_mode"),
+    user("multi_cursor_persist"),
+    workspace("word_wrap").values(Values::OneOf(&["auto", "on", "off"])),
+    workspace("render_whitespace").values(Values::OneOf(&["selection", "all", "none"])),
+    workspace("rulers"),
+    workspace("word_based_suggestions").values(Values::OneOf(&[
+        "matchingDocuments",
+        "currentDocument",
+        "allDocuments",
+        "off",
+    ])),
+    workspace("disable_bracket_colors"),
+    workspace("disable_indent_guides"),
+    user("home_walks_wrapped_rows"),
+    workspace("line_numbers").values(Values::OneOf(&["on", "relative", "interval", "off"])),
+    workspace("disable_inlay_hints"),
+    user("disable_proactive_navigator"),
+    workspace("copy_on_select"),
+    workspace("files_exclude"),
+    workspace("search_exclude"),
+    workspace("disable_compact_folders"),
+    workspace("files_associations"),
     // Per-language overrides (#1440), which hold only the editor settings in
     // `crate::prefs::LANGUAGE_KEYS`; any other key in a block is dropped.
-    workspace("languages").describe(
-        "Language overrides",
-        "Override editor settings for individual languages.",
-    ),
-    user("lsp").describe(
-        "Language servers",
-        "Set extra startup arguments for each language server.",
-    ),
-    workspace("files_encoding").describe(
-        "File encoding",
-        "Choose how to read files without a byte order mark.",
-    ),
-    workspace("disable_log_highlight").describe(
-        "Log highlighting",
-        "Color dates, numbers, paths and severity levels in the log viewer.",
-    ),
-    user("disable_secret_redaction").describe(
-        "Secret redaction",
-        "Mask detected secrets in terminal output.",
-    ),
-    user("host_accents").describe(
-        "Host colors",
-        "Distinguish remote hosts by matching their names to colors.",
-    ),
-    user("disable_remote_offer").describe(
-        "Remote session offers",
-        "Offer to open Croft remotely when you connect over SSH.",
-    ),
-    user("remote_offer_excluded_hosts").describe(
-        "Remote offer exclusions",
-        "Skip the remote session offer for matching SSH hosts.",
-    ),
-    user("config_sync_excluded_hosts").describe(
-        "Settings sync exclusions",
-        "Keep local settings off matching remote hosts.",
-    ),
-    user("config_sync_excluded_files").describe(
-        "Files excluded from sync",
-        "Choose which settings files to keep on this machine.",
-    ),
-    user("fleet_groups").describe(
-        "Fleet groups",
-        "Group SSH hosts under a name for fleet commands.",
-    ),
+    workspace("languages"),
+    user("lsp"),
+    workspace("files_encoding"),
+    workspace("disable_log_highlight"),
+    user("disable_secret_redaction"),
+    user("host_accents"),
+    user("disable_remote_offer"),
+    user("remote_offer_excluded_hosts"),
+    user("config_sync_excluded_hosts"),
+    user("config_sync_excluded_files"),
+    user("fleet_groups"),
     // An enum: free text such as `enabled` was saved and then ignored.
-    user("code_scanning")
-        .describe(
-            "Code scanning",
-            "Choose when to load GitHub code scanning results.",
-        )
-        .values(Values::OneOf(&["off", "on", "prompt"])),
-    user("lane_agent")
-        .describe(
-            "Worktree agent",
-            "Choose the agent to start in each new worktree lane.",
-        )
-        .values(Values::OptionalText),
+    user("code_scanning").values(Values::OneOf(&["off", "on", "prompt"])),
+    user("lane_agent").values(Values::OptionalText),
     // Unset, the depth the terminal says it draws (#2908).
-    user("color_depth")
-        .describe(
-            "Color depth",
-            "Use the terminal's color support or choose a palette size.",
-        )
-        .values(Values::OptionalOneOf(&["", "truecolor", "256", "16"])),
-    user("terminal_scrollback")
-        .describe(
-            "Terminal scrollback",
-            "Set the lines of output kept by each new terminal. Zero uses 5,000.",
-        )
-        .applies(Applies::NewPane),
+    user("color_depth").values(Values::OptionalOneOf(&["", "truecolor", "256", "16"])),
+    user("terminal_scrollback").applies(Applies::NewPane),
     user("terminal_rewind_mb")
-        .describe(
-            "Terminal rewind limit",
-            "Set the rewind budget in MB across all terminals. Zero turns recording off.",
-        )
         .applies(Applies::NewPane)
         .values(Values::OptionalNumber),
-    user("terminal_persistent_panes")
-        .describe(
-            "Persistent terminals",
-            "Keep shells running through a disconnect so Croft can reattach.",
-        )
-        .applies(Applies::NewPane),
-    user("terminal_multiline_paste_warning")
-        .describe(
-            "Multiline paste warning",
-            "Choose when to confirm a multiline paste into a terminal.",
-        )
-        .values(Values::OneOf(&["auto", "always", "never"])),
-    user("review_ai_prefix")
-        .describe(
-            "Review AI prefix",
-            "Set the marker for AI review comments. Leave empty for no marker.",
-        )
-        .values(Values::OptionalText),
-    user("screen_reader").describe(
-        "Screen reader mode",
-        "Keep a steady caret and describe changes in the status bar.",
-    ),
-    user("screen_reader_command")
-        .describe(
-            "Speech command",
-            "Set the program that reads screen reader messages aloud.",
-        )
-        .values(Values::OptionalText),
-    user("software_cursor_blink")
-        .describe("Blink software cursor", "Blink the caret drawn by Croft."),
-    user("codeql_cli_path")
-        .describe("CodeQL executable", "Choose the path to the CodeQL CLI.")
-        .values(Values::OptionalText),
+    user("terminal_persistent_panes").applies(Applies::NewPane),
+    user("terminal_multiline_paste_warning").values(Values::OneOf(&["auto", "always", "never"])),
+    user("review_ai_prefix").values(Values::OptionalText),
+    user("screen_reader"),
+    user("screen_reader_command").values(Values::OptionalText),
+    user("software_cursor_blink"),
+    user("codeql_cli_path").values(Values::OptionalText),
     user("locale")
-        .describe(
-            "Language",
-            "Choose the display language for menus and messages or follow the system.",
-        )
         .applies(Applies::NextStart)
         .values(Values::Language),
-    user("notifications").describe("Notifications", "Choose where Croft sends notifications."),
-    user("http_request_timeout_secs")
-        .describe(
-            "HTTP request timeout",
-            "Set the timeout in seconds for .http requests.",
-        )
-        .values(Values::OptionalNumber),
+    user("notifications"),
+    user("http_request_timeout_secs").values(Values::OptionalNumber),
 ];
+
+/// Titles and descriptions for user-editable settings (`key | title | description`).
+/// Internal state and consent records stay omitted here so they remain hidden
+/// from the settings editor.
+const SETTING_HELP: &str = "\
+theme | Color theme | Choose the colors used by the editor and panels.
+sidebar_auto_hide | Auto-hide sidebar | Hide the sidebar when focus moves back to the editor.
+problems_scope | Problems scope | List diagnostics for the whole project or just open files.
+problems_project_scope | Project checks | Control whether Croft may run a project check automatically.
+build_column_unit | Build column units | Interpret compiler column numbers as display cells, bytes or characters.
+column_select_mode | Column selection | Choose the shortcuts for rectangular selections.
+diff_ignore_whitespace | Diff whitespace | Ignore indentation or all whitespace changes in new diffs.
+format_on_save | Format on save | Run the formatter before writing a file.
+default_formatter | Default formatter | Set the extension ID to use when formatting a document.
+language_formatters | Language formatters | Choose a formatter extension for each language.
+insert_final_newline | Insert final newline | End saved files with a line break.
+trim_trailing_whitespace | Trim trailing whitespace | Remove spaces and tabs at the ends of lines on save.
+trim_final_newlines | Trim final newlines | Remove empty lines at the end of a file on save.
+format_on_type | Format on type | Format as you type characters supported by the language server.
+auto_save | Auto save | Save edited files after a short pause in typing.
+auto_save_on_focus_change | Auto save on focus change | Save the current file when it loses focus.
+disable_inline_blame | Inline blame | Show the author and commit beside the current line.
+disable_auto_close_pairs | Auto closing pairs | Insert matching brackets and quotes as you type.
+disable_paste_reindent | Reindent pasted text | Align pasted lines with the indentation at the caret.
+disable_quick_suggestions | Quick suggestions | Show completion suggestions while typing.
+disable_inline_values | Inline debug values | Show variable values in the editor while paused in the debugger.
+disable_save_before_debug | Save before debugging | Save edited files before starting a debug session.
+quick_open_preview | Quick Open preview | Preview a file before confirming your choice in Go to File.
+vim_mode | Vim mode | Use modal editing and Vim key bindings.
+multi_cursor_persist | Keep multiple cursors | Keep all carets when moving through a file.
+word_wrap | Word wrap | Wrap long editor lines automatically, always, or never.
+render_whitespace | Render whitespace | Choose where to show spaces and tabs.
+rulers | Column rulers | Draw vertical guides at the specified column numbers.
+word_based_suggestions | Word suggestions | Choose which documents supply words for completions.
+disable_bracket_colors | Bracket pair colors | Color matching brackets by nesting depth.
+disable_indent_guides | Indent guides | Draw vertical lines at each indentation level.
+home_walks_wrapped_rows | Home on wrapped lines | Let Home stop at the start of a wrapped screen row.
+line_numbers | Line numbers | Choose absolute, relative or interval numbers, or hide the gutter numbers.
+disable_inlay_hints | Inlay hints | Display type and parameter annotations from the language server.
+disable_proactive_navigator | Proactive navigator | Let the navigator comment on completed code during typing pauses.
+copy_on_select | Copy on selection | Copy mouse selections in the terminal to the clipboard.
+files_exclude | Exclude files | Hide matching paths from Explorer, Go to File and Search.
+search_exclude | Search exclusions | Exclude additional paths from Search, Replace All and Go to File.
+disable_compact_folders | Compact folders | Show a chain of single-child folders on one Explorer row.
+files_associations | File associations | Choose a language for each filename pattern.
+languages | Language overrides | Override editor settings for individual languages.
+lsp | Language servers | Set extra startup arguments for each language server.
+files_encoding | File encoding | Choose how to read files without a byte order mark.
+disable_log_highlight | Log highlighting | Color dates, numbers, paths and severity levels in the log viewer.
+disable_secret_redaction | Secret redaction | Mask detected secrets in terminal output.
+host_accents | Host colors | Distinguish remote hosts by matching their names to colors.
+disable_remote_offer | Remote session offers | Offer to open Croft remotely when you connect over SSH.
+remote_offer_excluded_hosts | Remote offer exclusions | Skip the remote session offer for matching SSH hosts.
+config_sync_excluded_hosts | Settings sync exclusions | Keep local settings off matching remote hosts.
+config_sync_excluded_files | Files excluded from sync | Choose which settings files to keep on this machine.
+fleet_groups | Fleet groups | Group SSH hosts under a name for fleet commands.
+code_scanning | Code scanning | Choose when to load GitHub code scanning results.
+lane_agent | Worktree agent | Choose the agent to start in each new worktree lane.
+color_depth | Color depth | Use the terminal's color support or choose a palette size.
+terminal_scrollback | Terminal scrollback | Set the lines of output kept by each new terminal. Zero uses 5,000.
+terminal_rewind_mb | Terminal rewind limit | Set the rewind budget in MB across all terminals. Zero turns recording off.
+terminal_persistent_panes | Persistent terminals | Keep shells running through a disconnect so Croft can reattach.
+terminal_multiline_paste_warning | Multiline paste warning | Choose when to confirm a multiline paste into a terminal.
+review_ai_prefix | Review AI prefix | Set the marker for AI review comments. Leave empty for no marker.
+screen_reader | Screen reader mode | Keep a steady caret and describe changes in the status bar.
+screen_reader_command | Speech command | Set the program that reads screen reader messages aloud.
+software_cursor_blink | Blink software cursor | Blink the caret drawn by Croft.
+codeql_cli_path | CodeQL executable | Choose the path to the CodeQL CLI.
+locale | Language | Choose the display language for menus and messages or follow the system.
+notifications | Notifications | Choose where Croft sends notifications.
+http_request_timeout_secs | HTTP request timeout | Set the timeout in seconds for .http requests.
+";
+
+/// User-facing title and description for `key`, if it is editable in Settings.
+pub fn help(key: &str) -> Option<Help> {
+    SETTING_HELP.lines().find_map(|line| {
+        let mut parts = line.split(" | ");
+        let k = parts.next()?;
+        if k != key {
+            return None;
+        }
+        Some(Help {
+            title: parts.next()?,
+            description: parts.next()?,
+        })
+    })
+}
 
 /// The row for `key`, if it is a setting.
 pub fn setting(key: &str) -> Option<&'static Setting> {
@@ -489,6 +343,21 @@ mod tests {
         let extra: Vec<_> = rows.difference(&keys).collect();
         assert!(missing.is_empty(), "settings with no row: {missing:?}");
         assert!(extra.is_empty(), "rows for no setting: {extra:?}");
+    }
+
+    /// Every help table row parses cleanly, names a real setting, and appears once.
+    #[test]
+    fn every_help_entry_matches_a_defined_setting() {
+        let mut seen = BTreeSet::new();
+        for line in SETTING_HELP.lines() {
+            let parts: Vec<_> = line.split(" | ").collect();
+            assert_eq!(parts.len(), 3, "malformed help line: {line:?}");
+            let (key, title, desc) = (parts[0], parts[1], parts[2]);
+            assert!(!title.is_empty() && !desc.is_empty(), "{key}");
+            assert!(seen.insert(key), "duplicate help key: {key}");
+            assert!(setting(key).is_some(), "help for unknown setting: {key}");
+        }
+        assert_eq!(seen.len(), 66);
     }
 
     /// An optional setting is `null` by default and a declared optional

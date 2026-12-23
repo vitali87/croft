@@ -95,7 +95,7 @@ pub fn rows(prefs: &crate::prefs::Prefs, provenance: &BTreeMap<String, LayerKind
     let mut out: Vec<Row> = crate::settings_table::SETTINGS
         .iter()
         .filter_map(|setting| {
-            let help = setting.help?;
+            let help = crate::settings_table::help(setting.key)?;
             let key = setting.key.to_string();
             // Map settings (`languages`, `lsp`) use `skip_serializing_if = "BTreeMap::is_empty"`,
             // so their empty defaults are omitted from serialized `Prefs`.

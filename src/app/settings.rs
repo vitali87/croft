@@ -462,7 +462,7 @@ impl App {
             .iter()
             .filter(|entry| !quick.contains(entry.key))
             .filter_map(|entry| {
-                let help = entry.help?;
+                let help = crate::settings_table::help(entry.key)?;
                 Some(ListRow {
                     id: format!("setting:{}", entry.key),
                     label: format!("{}  ·  {}", help.title, help.description),
