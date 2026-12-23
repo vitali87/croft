@@ -398,6 +398,9 @@ fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
         KeyCode::Char('g') if plain => Vec::new(),
         KeyCode::Char('h') if plain => vec![Command::ShowIncomingCalls],
         KeyCode::Char('v') if shifted && plain => vec![Command::OpenAsSymbolTab],
+        KeyCode::Char('p') if plain && shifted && cmd_held => {
+            vec![Command::SelectPythonInterpreter]
+        }
         KeyCode::Char('p') if shifted && plain => vec![Command::KeepEditor],
         KeyCode::Char('p') if plain => vec![Command::PinEditor, Command::UnpinEditor],
         KeyCode::Char('o') if shifted => vec![Command::MoveEditorToNewWindow],
