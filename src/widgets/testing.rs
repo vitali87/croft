@@ -147,6 +147,8 @@ pub struct TestingPanel {
     viewport_rows: u16,
     /// Details for failed cases only, retained across unrelated scoped runs.
     failures: std::collections::HashMap<String, crate::testing::failure_site::Failure>,
+    /// Package/target prefixes and their absolute crate roots from Cargo.
+    cargo_targets: std::collections::BTreeMap<String, std::path::PathBuf>,
 }
 
 impl TestingPanel {
@@ -185,6 +187,7 @@ impl TestingPanel {
             first_row_y: 0,
             viewport_rows: 0,
             failures: std::collections::HashMap::new(),
+            cargo_targets: Default::default(),
         }
     }
 
@@ -207,6 +210,7 @@ impl TestingPanel {
         self.no_runner = false;
         self.scroll = 0;
         self.failures.clear();
+        self.cargo_targets.clear();
     }
 
     /// Forget everything (workspace re-root): the new project's tests are
@@ -236,6 +240,53 @@ impl TestingPanel {
         // The watched names described the old project.
         self.watch.clear();
         self.failures.clear();
+        self.cargo_targets.clear();
+    }
+
+    pub fn record_cargo_target(&mut self, target: String, source: std::path::PathBuf) {
+        self.cargo_targets.insert(target, source);
+    }
+
+    pub fn cargo_source(&self, name: &str) -> Option<&std::path::Path> {
+        self.cargo_targets
+            .get(name.split_once("::")?.0)
+            .map(|s| s.as_path())
+    }
+
+    /// A crate root always wins over a sibling in the same directory.
+    /// Only infer a submodule's target when its directory is unambiguous.
+    pub fn cargo_target_for(&self, file: &std::path::Path) -> Option<&str> {
+        let mut best = None;
+        let mut depth = 0;
+        for (key, source) in &self.cargo_targets {
+            if file == source {
+                return Some(key);
+            }
+            if let Some(dir) = source.parent()
+                && file.starts_with(dir)
+            {
+                let n = dir.components().count();
+                if n > depth {
+                    best = Some(key.as_str());
+                    depth = n;
+                } else if n == depth {
+                    best = None;
+                }
+            }
+        }
+        best
+    }
+
+    pub fn case_at_file(&self, leaf: &str, file: Option<&std::path::Path>) -> Option<String> {
+        let Some(target) = file.and_then(|file| self.cargo_target_for(file)) else {
+            return self.sole_case_with_leaf(leaf);
+        };
+        let mut matching = self.cases.iter().filter(|c| {
+            c.name.split_once("::").is_some_and(|(t, _)| t == target)
+                && c.suite_and_leaf().1 == leaf
+        });
+        let first = matching.next()?;
+        matching.next().is_none().then(|| first.name.clone())
     }
 
     pub fn set_failure(&mut self, name: String, failure: crate::testing::failure_site::Failure) {

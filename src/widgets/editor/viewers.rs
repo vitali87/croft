@@ -1091,13 +1091,66 @@ pub(super) fn render_sheet(
     } else {
         format!("rows {visible_first}–{visible_last} of {row_count}")
     };
-    let status = format!(
-        " {rows} · cols {visible_col_first}–{visible_col_last} of {col_count} · ←/→ ↑/↓ PgUp/PgDn Tab=next sheet "
-    );
-    buf.set_string(
+    let selected_preview: Option<String> = if editing.is_none()
+        && !sheet.null_cells.contains(&(sheet.cur_row, sheet.cur_col))
+        && let Some(val) = sheet
+            .rows
+            .get(sheet.cur_row)
+            .and_then(|r| r.get(sheet.cur_col))
+    {
+        let drawn_w = visible
+            .iter()
+            .find(|(c, _, _)| *c == sheet.cur_col)
+            .map(|(_, _, w)| *w as usize)
+            .unwrap_or(0);
+        // Inspect only what this status row can show. A single CSV field
+        // can span megabytes, and this runs on every paint.
+        let width = usize::from(inner.width);
+        let limit = width.max(drawn_w) + 1;
+        let head = val.chars().take(limit).collect::<String>();
+        if head.chars().any(char::is_control)
+            || crate::sheet::text_width(&head) > drawn_w
+            || head.len() < val.len()
+        {
+            let col_name = sheet
+                .headers
+                .get(sheet.cur_col)
+                .filter(|h| !h.is_empty())
+                .map(|s| {
+                    s.chars()
+                        .take(width / 3)
+                        .map(super::render::visible_control)
+                        .collect::<String>()
+                })
+                .unwrap_or_else(|| crate::sheet::column_letters_pub(sheet.cur_col as u32 + 1));
+            let shown: String = head.chars().map(super::render::visible_control).collect();
+            Some(format!("{col_name}: {shown}"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let status = match selected_preview {
+        Some(preview) => {
+            let with_counts = format!(
+                " {rows} · cols {visible_col_first}–{visible_col_last} of {col_count} · {preview} "
+            );
+            if crate::sheet::text_width(&with_counts) > usize::from(inner.width) {
+                format!(" {preview}")
+            } else {
+                with_counts
+            }
+        }
+        None => format!(
+            " {rows} · cols {visible_col_first}–{visible_col_last} of {col_count} · ←/→ ↑/↓ PgUp/PgDn Tab=next sheet "
+        ),
+    };
+    buf.set_stringn(
         inner.x,
         status_y,
         &status,
+        inner.width as usize,
         Style::default()
             .fg(theme.ui(Color::Gray))
             .bg(theme.ui(Color::Rgb(0x14, 0x18, 0x22))),
@@ -1133,14 +1186,6 @@ pub fn image_format_label_from_ext(ext: &str) -> String {
     }
 }
 
-/// The delimiter a CSV or TSV grid was read and is written with.
-pub(super) fn sheet_delim(kind: crate::sheet::SheetKind) -> u8 {
-    match kind {
-        crate::sheet::SheetKind::Tsv => b'\t',
-        _ => b',',
-    }
-}
-
 impl Editor {
     /// Drop every view this tab could be showing other than its text: the
     /// diff and merge views with their hunk-arrow rects, the image or PDF,
@@ -1156,6 +1201,7 @@ impl Editor {
     /// document preview kept the keys of the image, PDF or sheet opened after
     /// it (#2069).
     pub(super) fn clear_viewers(&mut self) {
+        self.text_refusal = None;
         self.diff = None;
         self.merge = None;
         self.diff_prev_arrow = Rect::default();
@@ -1287,22 +1333,42 @@ impl Editor {
         Ok(())
     }
 
-    /// Media info view (#183): header-probed properties rendered as a
-    /// markdown card, with an ffmpeg poster frame when available. On the
-    /// launch path before the first frame, extra seeks past the 512 KiB head
-    /// window are deferred to a background job so startup stays non-blocking
-    /// (#1111).
+    /// Show the bounded Rust header card immediately. Any extra reads,
+    /// stream details and poster extraction run after the first frame.
     pub(super) fn open_media_preview(&mut self, path: &Path) -> Result<()> {
-        let (info, needs_full_probe) =
-            crate::media::probe_deferred(path, crate::startup_gate::first_frame_pending())
-                .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        let (info, needs_full_probe) = crate::media::probe_deferred(path, true)
+            .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        self.install_media_preview(path, info, needs_full_probe)
+    }
+
+    /// Like [`Self::open_media_preview`], building the initial card from bytes
+    /// already read by the opener so content-sniffed files never reopen or
+    /// reread disk before the first frame (#1590).
+    pub(super) fn open_media_preview_from_bytes(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        file_len: u64,
+    ) -> Result<()> {
+        let (info, needs_full_probe) = crate::media::probe_bytes(bytes, file_len)
+            .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        self.install_media_preview(path, info, needs_full_probe)
+    }
+
+    fn install_media_preview(
+        &mut self,
+        path: &Path,
+        info: crate::media::MediaInfo,
+        needs_full_probe: bool,
+    ) -> Result<()> {
         let (md_text, scratch) = Self::media_card_markdown(path, &info);
         let width = self.preview_table_width();
+        let allow_inline_images = !self.cell_images;
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md_text,
             self.theme,
             &mut self.registry,
-            scratch.as_deref(),
+            scratch.as_deref().filter(|_| allow_inline_images),
             width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
@@ -1334,39 +1400,34 @@ impl Editor {
             follows: None,
             built_width: width,
             has_tables,
-            table_source: has_tables.then_some(md_text),
+            table_source: Some(md_text),
+            built_inline_images: allow_inline_images,
         });
-        if needs_full_probe {
-            let owned = path.to_path_buf();
-            self.media_probe = crate::jobs::Job::spawn(
-                "media-probe",
-                crate::jobs::Start::AfterFirstFrame,
-                move || {
-                    let info = crate::media::probe(&owned);
-                    (owned, info)
-                },
-            )
-            .ok();
-        }
+        let owned = path.to_path_buf();
+        self.media_probe = crate::jobs::Job::spawn_stoppable(
+            "media-probe",
+            crate::jobs::Start::AfterFirstFrame,
+            move |unwanted| {
+                let details = crate::media::details(&owned, info, needs_full_probe, unwanted);
+                (owned, details)
+            },
+        )
+        .ok();
         self.status = format!("Opened media info {}", path.display());
         Ok(())
     }
 
-    /// The media card's markdown and the scratch directory its poster
-    /// frame goes to: only video containers extract one, so audio
-    /// containers never touch the temp directory.
+    /// Use the worker's poster directory when resolving image paths.
     fn media_card_markdown(
         path: &Path,
         info: &crate::media::MediaInfo,
     ) -> (String, Option<PathBuf>) {
-        let scratch = if info.width.is_some() {
-            crate::paths::media_scratch_dir().ok()
-        } else {
-            None
-        };
-        let md_text =
-            crate::media::to_markdown(path, info, scratch.as_deref().unwrap_or(Path::new("")));
-        (md_text, scratch)
+        let scratch = info
+            .poster
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned);
+        (crate::media::to_markdown(path, info), scratch)
     }
 
     /// Apply a completed deferred media probe once it lands after the first
@@ -1386,12 +1447,13 @@ impl Editor {
                 }
                 let (md_text, scratch) = Self::media_card_markdown(&probe_path, &info);
                 let width = self.preview_table_width();
+                let allow_inline_images = !self.cell_images;
                 let (lines, images, has_tables) =
                     crate::markdown::render_markdown_with_images_at_width(
                         &md_text,
                         self.theme,
                         &mut self.registry,
-                        scratch.as_deref(),
+                        scratch.as_deref().filter(|_| allow_inline_images),
                         width.map(usize::from),
                     );
                 if let Some(md) = self.markdown_preview.as_mut() {
@@ -1400,7 +1462,8 @@ impl Editor {
                     md.wrap_key = (0, 0);
                     md.built_width = width;
                     md.has_tables = has_tables;
-                    md.table_source = has_tables.then_some(md_text);
+                    md.table_source = Some(md_text);
+                    md.built_inline_images = allow_inline_images;
                 }
                 true
             }
@@ -1429,13 +1492,16 @@ impl Editor {
         })
         .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
         let width = self.preview_table_width();
-        let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
-            &md,
-            self.theme,
-            &mut self.registry,
-            scratch.as_deref(),
-            width.map(usize::from),
-        );
+        let allow_inline_images = !self.cell_images;
+        let (lines, images, _, _, links, has_tables) =
+            crate::markdown::render_markdown_mapped_at_width(
+                &md,
+                self.theme,
+                &mut self.registry,
+                scratch.as_deref().filter(|_| allow_inline_images),
+                crate::markdown::BlockOutputs::new(),
+                width.map(usize::from),
+            );
         self.become_viewer(path, Self::disk_stamp_of(path));
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
             rows: Vec::new(),
@@ -1461,11 +1527,12 @@ impl Editor {
             source_map: Vec::new(),
             row_of_line: Vec::new(),
             scroll_to_source: None,
-            links: crate::markdown::MdLinks::default(),
+            links,
             follows: None,
             built_width: width,
             has_tables,
-            table_source: has_tables.then_some(md),
+            table_source: Some(md),
+            built_inline_images: allow_inline_images,
         });
         self.status = format!("Opened document {}", path.display());
         Ok(())
@@ -1646,6 +1713,18 @@ impl Editor {
     /// its kind gets, when that viewer declined it (#2711).
     pub fn hex_routed_because(&self) -> Option<&str> {
         self.hex.as_ref()?.routed_because.as_deref()
+    }
+
+    /// Recreate the fallback message even when Quick Open or `croft view`
+    /// activated an existing tab whose own status has since changed.
+    pub(crate) fn fallback_open_status(&self, label: impl std::fmt::Display) -> Option<String> {
+        if let Some(why) = self.hex_routed_because() {
+            Some(format!("Opened {label} in the hex viewer: {why}"))
+        } else {
+            self.text_refusal
+                .as_ref()
+                .map(|why| format!("Opened {label} as text: {why}"))
+        }
     }
 
     /// True when this tab shows any non-text view: a diff, sheet,
@@ -1976,8 +2055,7 @@ impl Editor {
             anyhow::bail!("Not a sheet tab");
         };
         let delim = match view.kind {
-            crate::sheet::SheetKind::Csv => Some(b','),
-            crate::sheet::SheetKind::Tsv => Some(b'\t'),
+            crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv => Some(view.delim),
             crate::sheet::SheetKind::Xlsx => None,
             crate::sheet::SheetKind::Sqlite => {
                 anyhow::bail!("SQLite databases are read-only in the browser")
@@ -2002,11 +2080,20 @@ impl Editor {
                     .iter()
                     .position(|&c| c == b'\n')
                     .is_some_and(|i| i > 0 && original[i - 1] == b'\r');
-                // Unchanged rows go back as the file had them (#1375).
-                let bytes = crate::sheet::serialize_delimited(data, delim, crlf, &original);
+                // Unchanged rows go back as the file had them (#1375), keeping
+                // the detected delimiter, UTF-8 BOM, and Excel `sep=` line
+                // (#1003).
+                let bytes = crate::sheet::serialize_delimited_with_meta(
+                    data,
+                    delim,
+                    crlf,
+                    &original,
+                    view.has_utf8_bom,
+                    view.sep_header.as_deref(),
+                    view.kind == crate::sheet::SheetKind::Csv,
+                );
                 std::fs::write(&path, &bytes)
                     .map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
-                view.dirty = false;
                 view.cell_edits.clear();
                 self.status = format!("Saved {}", path.display());
             }
@@ -2082,7 +2169,6 @@ impl Editor {
                 view.warning_revision = view.confirm_formulas.then_some(report.revision);
                 if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
                     view.cell_edits.clear();
-                    view.dirty = false;
                     self.status = format!(
                         "Saved {} ({} cell{})",
                         path.display(),
@@ -2104,7 +2190,6 @@ impl Editor {
                                 || report.array_blocked.contains(&address)
                         })
                     });
-                    view.dirty = true;
                     self.status = format!(
                         "Saved {} cell{}; {} formula cell{} kept ({}) - Cmd+S again overwrites the formulas",
                         report.written,
@@ -2146,6 +2231,7 @@ impl Editor {
                     .map(|(si, s)| (s.name.as_str(), si))
                     .collect();
                 let mut shown: std::collections::BTreeMap<usize, Vec<_>> = Default::default();
+                let mut skipped = Vec::new();
                 for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
                     let Some(&si) = index.get(sheet_name.as_str()) else {
                         continue;
@@ -2159,17 +2245,41 @@ impl Editor {
                         continue;
                     };
                     let row = r.checked_sub(1);
-                    if row.is_some_and(|r| view.cell_edits.contains(&(si, r, c))) {
+                    if let Some(r) = row
+                        && view.cell_edits.contains(&(si, r, c))
+                    {
+                        skipped.push(((si, r, c), formula));
                         continue;
                     }
                     let display = crate::sheet::formula_display(formula);
                     shown.entry(si).or_default().push((row, c, display));
+                }
+                let mut overwritten = Vec::new();
+                for (sheet_name, row_1based, col_1based, formula) in report.overwritten_formulas {
+                    let Some(&si) = index.get(sheet_name.as_str()) else {
+                        continue;
+                    };
+                    let (top, left) = view.sheets[si].origin;
+                    let (Some(r), Some(c)) = (
+                        row_1based.checked_sub(top + 2).map(|v| v as usize),
+                        col_1based.checked_sub(left + 1).map(|v| v as usize),
+                    ) else {
+                        continue;
+                    };
+                    overwritten.push(((si, r, c), formula));
+                }
+                for (cell, formula) in skipped {
+                    view.refresh_undo_formula(cell, formula);
+                }
+                for (cell, formula) in overwritten {
+                    view.record_overwritten_formula(cell, formula);
                 }
                 for (si, cells) in shown {
                     view.sheets[si].set_cells(cells);
                 }
             }
         }
+        view.saved_grid();
         self.overwrite_protected_armed = false;
         let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);
         self.disk_stamp = Self::disk_stamp_of(&path);
@@ -2186,7 +2296,12 @@ impl Editor {
         let edit = view.editing.as_ref()?;
         let data = view.sheets.get(view.current_sheet)?;
         let (r, c) = (data.cur_row, data.cur_col);
-        (data.cell(r, c) != edit.value).then_some((view.current_sheet, r, c, edit.value.as_str()))
+        (data.cell_value(r, c) != edit.value).then_some((
+            view.current_sheet,
+            r,
+            c,
+            edit.value.as_str(),
+        ))
     }
 
     /// What hot exit and the update relaunch keep of a grid's unsaved
@@ -2213,8 +2328,15 @@ impl Editor {
                     }
                     None => data,
                 };
-                let bytes =
-                    crate::sheet::serialize_delimited(data, sheet_delim(view.kind), false, &[]);
+                let bytes = crate::sheet::serialize_delimited_with_meta(
+                    data,
+                    view.delim,
+                    false,
+                    &[],
+                    view.has_utf8_bom,
+                    view.sep_header.as_deref(),
+                    view.kind == crate::sheet::SheetKind::Csv,
+                );
                 Some((
                     Some(String::from_utf8_lossy(&bytes).into_owned()),
                     Vec::new(),
@@ -2251,6 +2373,33 @@ impl Editor {
         }
     }
 
+    /// Restored xlsx formulas queued for save alongside [`Self::sheet_backup`],
+    /// so hot exit and update relaunch keep formula definitions and attributes
+    /// instead of saving them back as literal strings.
+    pub fn sheet_formula_backup(&self) -> Vec<crate::sheet::SheetFormulaEdit> {
+        let Some(view) = self.sheet.as_ref() else {
+            return Vec::new();
+        };
+        if view.kind != crate::sheet::SheetKind::Xlsx {
+            return Vec::new();
+        }
+        let pending = self.sheet_pending_cell();
+        view.cell_edits
+            .iter()
+            .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
+            .filter_map(|&(s, r, c)| {
+                let data = view.sheets.get(s)?;
+                let formula = data.formulas.get(&(r, c))?;
+                Some((
+                    data.name.clone(),
+                    r + data.origin.0 as usize,
+                    c + data.origin.1 as usize,
+                    formula.clone(),
+                ))
+            })
+            .collect()
+    }
+
     /// Put a grid's backed-up edits (#1593) over the file just opened in
     /// it, as unsaved edits: a CSV/TSV's text re-read into the grid, an
     /// xlsx's cells set again and queued for its save. Returns the xlsx
@@ -2263,6 +2412,18 @@ impl Editor {
         cells: &[SheetCellEdit],
         workbook_coordinates: bool,
     ) -> Vec<SheetCellEdit> {
+        self.restore_sheet_edits_with_formulas(text, cells, &[], workbook_coordinates)
+    }
+
+    /// Like [`Self::restore_sheet_edits`], also restoring any queued xlsx
+    /// [`crate::sheet::SavedFormula`] metadata attached to recovered cells.
+    pub fn restore_sheet_edits_with_formulas(
+        &mut self,
+        text: Option<&str>,
+        cells: &[SheetCellEdit],
+        formulas: &[crate::sheet::SheetFormulaEdit],
+        workbook_coordinates: bool,
+    ) -> Vec<SheetCellEdit> {
         let Some(view) = self.sheet.as_mut() else {
             return cells.to_vec();
         };
@@ -2273,17 +2434,25 @@ impl Editor {
                     .sheets
                     .first()
                     .map_or_else(|| String::from("Sheet1"), |d| d.name.clone());
-                let Ok(data) =
-                    crate::sheet::parse_delimited(text.as_bytes(), sheet_delim(view.kind), &name)
-                else {
+                let (has_utf8_bom, delim, sep_header, parse_bytes) =
+                    crate::sheet::detect_delimited_format(text.as_bytes(), view.kind);
+                let Ok(data) = crate::sheet::parse_grid_records(
+                    parse_bytes,
+                    delim,
+                    &name,
+                    view.kind == crate::sheet::SheetKind::Csv,
+                ) else {
                     return Vec::new();
                 };
+                view.has_utf8_bom = has_utf8_bom;
+                view.sep_header = sep_header;
+                view.delim = delim;
                 view.sheets = vec![data];
                 view.current_sheet = 0;
             }
             (crate::sheet::SheetKind::Xlsx, _) if !cells.is_empty() => {
                 for cell in cells {
-                    let (name, r, c, value) = cell;
+                    let (name, orig_r, orig_c, value) = cell;
                     let Some((s, r, c)) = view.sheets.iter().enumerate().find_map(|(s, data)| {
                         if data.name != *name {
                             return None;
@@ -2293,10 +2462,10 @@ impl Editor {
                         } else {
                             data.value_origin?
                         };
-                        let r = r
+                        let r = orig_r
                             .checked_add(old.0 as usize)?
                             .checked_sub(data.origin.0 as usize)?;
-                        let c = c
+                        let c = orig_c
                             .checked_add(old.1 as usize)?
                             .checked_sub(data.origin.1 as usize)?;
                         (r < data.rows.len() && c < data.col_widths.len()).then_some((s, r, c))
@@ -2305,6 +2474,12 @@ impl Editor {
                         continue;
                     };
                     view.sheets[s].set_cell(r, c, value.clone());
+                    if let Some((_, _, _, saved)) = formulas
+                        .iter()
+                        .find(|(fnm, fr, fc, _)| fnm == name && fr == orig_r && fc == orig_c)
+                    {
+                        view.sheets[s].formulas.insert((r, c), saved.clone());
+                    }
                     if !view.cell_edits.contains(&(s, r, c)) {
                         view.cell_edits.push((s, r, c));
                     }
@@ -2709,16 +2884,18 @@ impl Editor {
         // md.images pointing at anchors into the REPLACED lines, and
         // the wrap-key recompute then sliced with stale first_line
         // values - an out-of-range panic on a theme switch.
+        let allow_inline_images = !self.cell_images;
         let base = self
             .path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            .as_deref()
+            .filter(|_| allow_inline_images)
+            .and_then(Path::parent);
         let (lines, images, runnables, source_map, links, has_tables) =
             crate::markdown::render_markdown_mapped_at_width(
                 text,
                 self.theme,
                 &mut self.registry,
-                base.as_deref(),
+                base,
                 self.md_outputs.clone(),
                 width.map(usize::from),
             );
@@ -2732,7 +2909,8 @@ impl Editor {
             md.follows = follows;
             md.built_width = width;
             md.has_tables = has_tables;
-            md.table_source = (follows.is_some() && has_tables).then(|| text.to_string());
+            md.table_source = follows.is_some().then(|| text.to_string());
+            md.built_inline_images = allow_inline_images;
             // The visual-row caches (images, play glyphs, scroll sync) are
             // keyed on `(built_seq, width)`, and a preview following another
             // pane rebuilds with its own `built_seq` unchanged (#1605
@@ -2743,17 +2921,19 @@ impl Editor {
         }
     }
 
-    /// Re-render a preview containing tables when the pane width changes
-    /// (#1056), keeping side-preview and docx/media sources intact.
-    fn refit_markdown_preview_tables(&mut self, width: u16) {
+    /// Re-render a preview when table fit width or inline-image capability
+    /// changes (#1056, #970), keeping side-preview and docx/media sources intact.
+    fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
         let Some(md) = self.markdown_preview.as_ref() else {
             return;
         };
+        let allow_inline_images = !self.cell_images;
         if md.doc_path.is_some() {
             let is_media = md.media;
             let Some(source) = md.table_source.clone() else {
                 if let Some(md) = self.markdown_preview.as_mut() {
-                    md.built_width = Some(width);
+                    md.built_width = width;
+                    md.built_inline_images = allow_inline_images;
                 }
                 return;
             };
@@ -2762,32 +2942,39 @@ impl Editor {
             } else {
                 crate::paths::doc_images_scratch_dir().ok()
             };
-            let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
-                &source,
-                self.theme,
-                &mut self.registry,
-                scratch.as_deref(),
-                Some(usize::from(width)),
-            );
+            let (lines, images, _, _, links, has_tables) =
+                crate::markdown::render_markdown_mapped_at_width(
+                    &source,
+                    self.theme,
+                    &mut self.registry,
+                    scratch.as_deref().filter(|_| allow_inline_images),
+                    crate::markdown::BlockOutputs::new(),
+                    width.map(usize::from),
+                );
             if let Some(md) = self.markdown_preview.as_mut() {
                 md.lines = lines;
+                if !is_media {
+                    md.links = links;
+                }
                 md.images = images;
                 md.has_tables = has_tables;
-                md.built_width = Some(width);
+                md.built_width = width;
+                md.built_inline_images = allow_inline_images;
                 md.wrap_key = (0, 0);
             }
             return;
         }
         if let Some(follows) = md.follows {
             if let Some(source) = md.table_source.clone() {
-                self.rebuild_markdown_preview_from_at_width(&source, Some(follows), Some(width));
+                self.rebuild_markdown_preview_from_at_width(&source, Some(follows), width);
             } else if let Some(md) = self.markdown_preview.as_mut() {
-                md.built_width = Some(width);
+                md.built_width = width;
+                md.built_inline_images = allow_inline_images;
             }
             return;
         }
         let text = self.lines.join("\n");
-        self.rebuild_markdown_preview_from_at_width(&text, None, Some(width));
+        self.rebuild_markdown_preview_from_at_width(&text, None, width);
     }
 
     /// Whether this buffer is a plain `.log` file shown as text (#1537): no
@@ -2874,17 +3061,19 @@ impl Editor {
             return false;
         }
         let text = self.lines.join("\n");
+        let allow_inline_images = !self.cell_images;
         let base = self
             .path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            .as_deref()
+            .filter(|_| allow_inline_images)
+            .and_then(Path::parent);
         let width = self.preview_table_width();
         let (lines, images, runnables, source_map, links, has_tables) =
             crate::markdown::render_markdown_mapped_at_width(
                 &text,
                 self.theme,
                 &mut self.registry,
-                base.as_deref(),
+                base,
                 self.md_outputs.clone(),
                 width.map(usize::from),
             );
@@ -2919,6 +3108,7 @@ impl Editor {
             built_width: width,
             has_tables,
             table_source: None,
+            built_inline_images: allow_inline_images,
         });
         true
     }
@@ -3162,6 +3352,7 @@ impl Editor {
             built_width: None,
             has_tables: false,
             table_source: None,
+            built_inline_images: !self.cell_images,
         });
         true
     }
@@ -3517,11 +3708,21 @@ impl Editor {
             ..inner
         };
         let target_width = (text_area.width > 0).then_some(text_area.width);
+        let inline_images = !self.cell_images;
         let stale = self
             .markdown_preview
             .as_ref()
             .is_some_and(|md| md.built_seq != self.edit_seq);
         let is_nb = self.markdown_preview.as_ref().is_some_and(|md| md.notebook);
+        let inline_changed = self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| !md.notebook && md.built_inline_images != inline_images);
+        let width_changed = target_width.is_some_and(|w| {
+            self.markdown_preview
+                .as_ref()
+                .is_some_and(|md| !md.notebook && md.has_tables && md.built_width != Some(w))
+        });
         if stale && is_nb {
             // A JSON made invalid by the edit drops to the raw text.
             self.rebuild_notebook_preview();
@@ -3530,13 +3731,8 @@ impl Editor {
             // images list pointing at STALE anchors after a live edit.
             let text = self.lines.join("\n");
             self.rebuild_markdown_preview_from_at_width(&text, None, target_width);
-        } else if let Some(w) = target_width
-            && self
-                .markdown_preview
-                .as_ref()
-                .is_some_and(|md| !md.notebook && md.has_tables && md.built_width != Some(w))
-        {
-            self.refit_markdown_preview_tables(w);
+        } else if inline_changed || width_changed {
+            self.refit_markdown_preview_layout(target_width);
         }
         let Some(md) = self.markdown_preview.as_mut() else {
             return;

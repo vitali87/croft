@@ -210,6 +210,7 @@ fn parse_js(line: &str) -> Option<FailureSite> {
         },
     };
     let inner = inner.trim();
+    let inner = inner.strip_prefix("file://").unwrap_or(inner);
     // Both a line AND a column: a frame always carries both, and requiring
     // the pair is what stops a bare `file:line` elsewhere being read here.
     let mut parts = inner.rsplitn(3, ':');

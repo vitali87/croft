@@ -919,6 +919,33 @@ fn per_language_vscode_settings_apply_to_matching_tabs_and_shared_grammars() {
     }
 }
 
+/// Existing Markdown behaviour, explicit language choices and Alt+Z
+/// survive a focus sync. A changed workspace default reaches a new tab.
+#[test]
+fn word_wrap_defaults_follow_language_and_leave_tab_overrides_local() {
+    let (tmp, mut app) = app_with_vscode_settings(
+        r#"{"editor.wordWrap":"on", "[markdown]":{"editor.wordWrap":"off"}}"#,
+    );
+    app.editor.open(&tmp.path().join("m.c")).unwrap();
+    app.sync_blame();
+    assert!(app.editor.wrap_enabled());
+    app.editor.toggle_wrap();
+    app.apply_view_prefs();
+    app.sync_blame();
+    assert!(!app.editor.wrap_enabled());
+    app.editor.open(&tmp.path().join("README.md")).unwrap();
+    app.sync_blame();
+    assert!(!app.editor.wrap_enabled());
+    app.editor.open(&tmp.path().join("m.py")).unwrap();
+    app.sync_blame();
+    assert!(app.editor.wrap_enabled());
+    app.apply_merged_settings(&crate::prefs::Prefs::default());
+    assert!(!app.editor.wrap_enabled());
+    app.editor.open(&tmp.path().join("README.md")).unwrap();
+    app.sync_blame();
+    assert!(app.editor.wrap_enabled());
+}
+
 /// #1576: a project's `.vscode/settings.json` `editor.lineNumbers` sets
 /// the gutter; a value croft has no mode for is ignored.
 #[test]
@@ -1116,6 +1143,33 @@ fn settings_hub_lists_toggles_provenance_and_layer_rows() {
     }
     assert!(app.vim.enabled, "{}", app.status);
     assert!(app.multi_cursor_persist, "{}", app.status);
+}
+
+/// #946: the two view settings are searchable. Changing wrap from the
+/// hub writes the local override without modifying the workspace default.
+#[test]
+fn settings_hub_word_wrap_and_minimap() {
+    let (tmp, mut app) = app_with_vscode_settings(r#"{"editor.wordWrap":"on"}"#);
+    app.editor.open(&tmp.path().join("m.c")).unwrap();
+    app.sync_blame();
+    assert!(app.editor.wrap_enabled());
+    let minimap = app.minimap.visible;
+    for query in ["word wrap", "minimap"] {
+        app.open_settings_view();
+        for ch in query.chars() {
+            app.handle_list_picker_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    }
+    assert!(!app.editor.wrap_enabled(), "{}", app.status);
+    assert_ne!(app.minimap.visible, minimap);
+    let again = App::new(tmp.path().to_path_buf()).unwrap();
+    assert_eq!(again.word_wrap, crate::prefs::WordWrap::Off);
+    assert!(
+        std::fs::read_to_string(tmp.path().join(".vscode/settings.json"))
+            .unwrap()
+            .contains("on")
+    );
 }
 
 /// #1054: toggling a row in the Settings hub keeps the filter query, caret,

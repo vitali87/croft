@@ -287,7 +287,7 @@ commands! {
     ReplaceInFile {
         id: "replace_in_file",
         title: "Replace in File",
-        hint: "Cmd+Opt+F",
+        hint: if cfg!(target_os = "macos") { "Cmd+Opt+F" } else { "Ctrl+H" },
     }
     ToggleFindInSelection {
         id: "toggle_find_in_selection",
@@ -675,7 +675,7 @@ commands! {
     TransposeCharacters {
         id: "transpose_characters",
         title: "Transpose Characters around the Cursor",
-        hint: "Ctrl+T",
+        hint: if cfg!(target_os = "macos") { "Ctrl+T" } else { "Alt+T" },
     }
     IndentationToSpaces {
         id: "indentation_to_spaces",
@@ -1204,7 +1204,7 @@ commands! {
     GoToWorkspaceSymbol {
         id: "go_to_workspace_symbol",
         title: "Go to Symbol in Workspace",
-        hint: "Cmd+P #",
+        hint: if cfg!(target_os = "macos") { "Cmd+P #" } else { "Ctrl+T" },
     }
     /// VS Code "Go Back" (Ctrl+-): return to the location before the last
     /// navigation jump (Go to Definition, a reference pick, a symbol jump).
@@ -2916,6 +2916,37 @@ commands! {
         title: "File: Compare Active File with Clipboard",
         hint: "Cmd+K Cmd+C",
     }
+    /// Cancel the in-flight `.http`/`.rest` request (#1086).
+    CancelHttpRequest {
+        id: "http_cancel_request",
+        title: "HTTP: Cancel Request",
+        hint: "Esc",
+    }
+    SourceAction {
+        id: "source_action",
+        title: "Source Action…",
+        hint: "Shift+Alt+S",
+    }
+    OrganizeImports {
+        id: "organize_imports",
+        title: "Organize Imports",
+        hint: "Shift+Alt+O",
+    }
+    EditorCut {
+        id: "cut",
+        title: "Cut",
+        hint: "Cmd+X",
+    }
+    EditorCopy {
+        id: "copy",
+        title: "Copy",
+        hint: "Cmd+C",
+    }
+    EditorPaste {
+        id: "paste",
+        title: "Paste",
+        hint: "Cmd+V",
+    }
     NotebookEditCell {
         id: "notebook_edit_cell",
         title: "Notebook: Edit Cell",
@@ -3063,7 +3094,6 @@ const HINTS_WITHOUT_A_CTRL_FORM: &[(&str, &str)] = &[
     ("Cmd+[", "Super+["),
     ("Cmd+T", "Ctrl+Shift+T"),
     ("Cmd+Shift+T", "Super+Shift+T"),
-    ("Cmd+A", "Super+A"),
     ("Cmd+E", "Super+E"),
     ("Cmd+F12", "Super+F12"),
     // A legacy terminal sends `Ctrl+\` as `Ctrl+4`; the leader's second key
@@ -3239,6 +3269,7 @@ mod tests {
     fn off_macos_a_hint_reads_ctrl_for_cmd_and_alt_for_opt() {
         for (mac, linux) in [
             ("Cmd+/", "Ctrl+/"),
+            ("Cmd+A", "Ctrl+A"),
             ("Shift+Cmd+Z", "Shift+Ctrl+Z"),
             ("Cmd+Opt+Shift+J", "Ctrl+Alt+Shift+J"),
             ("Cmd+K Cmd+T", "Ctrl+K Ctrl+T"),
@@ -3269,7 +3300,6 @@ mod tests {
     fn a_chord_without_a_ctrl_form_never_reads_as_one() {
         for (mac, linux) in [
             ("Cmd+E", "Super+E"),
-            ("Cmd+A", "Super+A"),
             ("Cmd+\\", "Super+\\"),
             ("Cmd+Shift+\\", "Super+Shift+\\"),
             ("Cmd+Opt+\\", "Super+Alt+\\"),

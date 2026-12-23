@@ -10,6 +10,7 @@ New File goes in <ws>
   Open on Remote  =>  OpenOnRemote
   ---
   Paste  =>  EditorPaste
+  Select All  =>  RunCommand(SelectAll)
   ---
   Command Palette  =>  ShowCommandPalette
 keys: Editor
@@ -27,6 +28,7 @@ New File goes in <ws>
   Cut  =>  EditorCut
   Copy  =>  EditorCopy
   Paste  =>  EditorPaste
+  Select All  =>  RunCommand(SelectAll)
   ---
   Command Palette  =>  ShowCommandPalette
 keys: Editor

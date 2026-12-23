@@ -22,6 +22,11 @@ mod rename;
 mod rust_analyzer;
 mod selection;
 mod semantic;
+mod server_edits;
+pub(super) use server_edits::{EditOrigin, LspAnswer};
+mod source_save;
+pub(super) use code_actions::ActionMenu;
+pub(super) use source_save::SourceSave;
 mod sync;
 mod typing;
 mod workspace_edits;
@@ -54,6 +59,8 @@ pub(super) struct LspState {
     /// startup (e.g. the background tokio runtime couldn't spawn); the
     /// rest of the editor stays fully functional without it.
     pub(super) manager: Option<crate::lsp::LspManager>,
+    /// Retained while a build pauses the manager and across server restarts.
+    pub(super) settings: crate::lsp::settings::Settings,
     /// Per-path snapshot of the last edit_seq we forwarded to the LSP
     /// manager. sync_lsp diffs every tick against the current tabs to
     /// emit did_open / did_change / did_close.
@@ -141,6 +148,7 @@ impl LspState {
     pub(super) fn new(manager: Option<crate::lsp::LspManager>) -> Self {
         Self {
             manager,
+            settings: Default::default(),
             last_seen: std::collections::HashMap::new(),
             synced: None,
             semantic_generation_seen: std::collections::HashMap::new(),

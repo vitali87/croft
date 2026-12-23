@@ -112,6 +112,7 @@ pub fn notebook_lang(doc: &serde_json::Value) -> Option<LangKind> {
 
 /// Replace `cells[idx].source` with `new_source`, preserving all metadata,
 /// outputs, execution counts, attachments, and other cells (#1048).
+#[cfg(test)]
 pub fn set_cell_source(ipynb_json: &str, idx: usize, new_source: &str) -> Option<String> {
     let mut doc: serde_json::Value = parse(ipynb_json)?;
     let cell = doc.get_mut("cells")?.as_array_mut()?.get_mut(idx)?;

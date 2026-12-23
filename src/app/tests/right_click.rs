@@ -309,6 +309,9 @@ fn the_debug_row_menus() {
                 available: true,
                 changed: false,
                 pending: false,
+                reference: 0,
+                expandable: false,
+                expanded: false,
             },
         ),
     ];
