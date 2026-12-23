@@ -162,10 +162,28 @@ fn new_cell_value(
     Some(cell)
 }
 
+/// Count cells in `doc` matching `(kind, source)` so ID-less target
+/// reconciliation never identifies a deleted cell by a surviving duplicate.
+pub fn matching_cell_count(doc: &serde_json::Value, kind: CellKind, source: &str) -> usize {
+    let Some(cells) = doc.get("cells").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    cells
+        .iter()
+        .filter(|cell| {
+            cell.get("cell_type")
+                .and_then(|v| v.as_str())
+                .map(CellKind::from_str)
+                == Some(kind)
+                && cell.get("source").map(joined).unwrap_or_default() == source
+        })
+        .count()
+}
+
 /// Locate the backing cell belonging to `ed` inside `doc`, tracking cell IDs
 /// (nbformat 4.5+) or matching original `(cell_type, source)` when cells lack
-/// IDs (#1048). Never maps onto an unrelated neighbouring cell after a remote
-/// insert or delete.
+/// IDs (#1048). Never maps onto an unrelated neighbouring cell or a surviving
+/// duplicate after a remote insert or delete.
 pub fn reconcile_cell_target(doc: &serde_json::Value, ed: &NotebookCellEditor) -> CellTarget {
     let Some(cells) = doc.get("cells").and_then(|v| v.as_array()) else {
         return CellTarget::Detached { insert_at: 0 };
@@ -193,7 +211,7 @@ pub fn reconcile_cell_target(doc: &serde_json::Value, ed: &NotebookCellEditor) -
         .enumerate()
         .filter_map(|(i, c)| matches_original(c).then_some(i));
     if let Some(first) = matches.next() {
-        if matches.next().is_none() {
+        if matches.next().is_none() && ed.original_match_count == 1 {
             return CellTarget::Index(first);
         }
         if !ed.detached
@@ -353,6 +371,9 @@ pub struct NotebookCellEditor {
     /// Cell count when the editor opened (or last reconciled), used to detect
     /// ambiguous structural shifts in ID-less notebooks.
     pub original_cell_count: usize,
+    /// How many cells matched `(kind, original)` when editing started, so
+    /// deleting one of two identical cells does not overwrite the survivor.
+    pub original_match_count: usize,
     /// True when the backing cell was removed or became ambiguous under a
     /// remote edit; committing re-inserts the draft instead of overwriting a
     /// neighbour.
@@ -408,6 +429,7 @@ impl NotebookCellEditor {
             cell_index,
             cell_id: None,
             original_cell_count: 0,
+            original_match_count: 1,
             detached: false,
             kind,
             lang,

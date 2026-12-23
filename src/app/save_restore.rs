@@ -361,6 +361,11 @@ impl App {
             } else {
                 None
             };
+            let unapplied_draft = if dirty {
+                ed.unapplied_notebook_draft()
+            } else {
+                None
+            };
             tabs.push(crate::session_state::OpenTabState {
                 path,
                 cursor_row: ed.cursor_row,
@@ -373,6 +378,20 @@ impl App {
                 sheet_formulas: Vec::new(),
                 workbook_coordinates: false,
             });
+            if let Some(draft) = unapplied_draft {
+                tabs.push(crate::session_state::OpenTabState {
+                    path: None,
+                    cursor_row: 0,
+                    cursor_col: 0,
+                    scroll: 0,
+                    scroll_col: 0,
+                    dirty: true,
+                    unsaved_text: Some(draft),
+                    sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
+                    workbook_coordinates: false,
+                });
+            }
         }
         // The other editor groups too: their tabs are not in `self.editor`,
         // and a relaunch dropped the unsaved text of every split but the
@@ -399,6 +418,7 @@ impl App {
                     continue;
                 }
                 let unsaved = Some(ed.text_with_notebook_edit());
+                let unapplied_draft = ed.unapplied_notebook_draft();
                 if let Some(existing) = ed
                     .path
                     .as_ref()
@@ -408,20 +428,34 @@ impl App {
                         existing.dirty = true;
                         existing.unsaved_text = unsaved;
                     }
-                    continue;
+                } else {
+                    tabs.push(crate::session_state::OpenTabState {
+                        path: ed.path.clone(),
+                        cursor_row: ed.cursor_row,
+                        cursor_col: ed.cursor_col,
+                        scroll: ed.scroll,
+                        scroll_col: ed.scroll_col,
+                        dirty: true,
+                        unsaved_text: unsaved,
+                        sheet_cells: Vec::new(),
+                        sheet_formulas: Vec::new(),
+                        workbook_coordinates: false,
+                    });
                 }
-                tabs.push(crate::session_state::OpenTabState {
-                    path: ed.path.clone(),
-                    cursor_row: ed.cursor_row,
-                    cursor_col: ed.cursor_col,
-                    scroll: ed.scroll,
-                    scroll_col: ed.scroll_col,
-                    dirty: true,
-                    unsaved_text: unsaved,
-                    sheet_cells: Vec::new(),
-                    sheet_formulas: Vec::new(),
-                    workbook_coordinates: false,
-                });
+                if let Some(draft) = unapplied_draft {
+                    tabs.push(crate::session_state::OpenTabState {
+                        path: None,
+                        cursor_row: 0,
+                        cursor_col: 0,
+                        scroll: 0,
+                        scroll_col: 0,
+                        dirty: true,
+                        unsaved_text: Some(draft),
+                        sheet_cells: Vec::new(),
+                        sheet_formulas: Vec::new(),
+                        workbook_coordinates: false,
+                    });
+                }
             }
         }
         if let Some(path) = active_path
@@ -2276,6 +2310,9 @@ impl App {
         let Some(ed) = self.editor.editors.get(idx).filter(|e| holds_unsaved(e)) else {
             return false;
         };
+        if ed.unapplied_notebook_draft().is_some() {
+            return true;
+        }
         let ed_has_nb = ed
             .markdown_preview
             .as_ref()

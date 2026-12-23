@@ -3132,6 +3132,23 @@ impl Editor {
         text
     }
 
+    /// Pending dirty inline cell draft when the backing JSON is temporarily
+    /// invalid and cannot overlay it, so session capture can preserve it
+    /// separately rather than dropping pending source (#1048).
+    pub(crate) fn unapplied_notebook_draft(&self) -> Option<String> {
+        let ed = self
+            .markdown_preview
+            .as_ref()
+            .and_then(|m| m.notebook_editing.as_ref())?;
+        if !ed.dirty {
+            return None;
+        }
+        let text = self.lines.join("\n");
+        crate::notebook_edit::apply_cell_editor(&text, ed)
+            .is_none()
+            .then(|| ed.text())
+    }
+
     /// Commit one source change on top of the latest outputs, not the JSON
     /// that was current when the user entered the cell.
     pub(crate) fn commit_notebook_edit(&mut self) -> bool {

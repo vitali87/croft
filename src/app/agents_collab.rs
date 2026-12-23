@@ -3074,7 +3074,7 @@ impl App {
                 return;
             }
             if ed.lines != lines {
-                ed.replace_all_lines(lines.clone());
+                ed.replace_notebook_backing_lines(lines.clone());
             }
             ed.collab_synced_seq = ed.edit_seq;
             ed.collab_doc_gen = doc_gen;

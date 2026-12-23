@@ -1503,3 +1503,98 @@ fn notebook_inline_editor_reconciles_remote_insert_and_delete() {
     assert_eq!(doc["cells"][1]["source"][0], "a = 1");
     assert_eq!(doc["cells"][2]["source"][0], "b = 2 + 10 + 20");
 }
+
+#[test]
+fn notebook_followup_duplicate_delete_invalid_json_collab_and_split_guards() {
+    let (_tmp, mut app, path, _kernel, _) = notebook_with_kernel("python3");
+    let nb = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 4,
+        "metadata": { "kernelspec": { "name": "python3", "language": "python" } },
+        "cells": [
+            { "cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["dup = 1"] },
+            { "cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["dup = 1"] }
+        ]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&nb).unwrap()).unwrap();
+    app.editor.open(&path).unwrap();
+    draw(&mut app, 90, 24);
+
+    // 1. Deleting cell 1 of two identical ID-less cells remotely must detach
+    //    the dirty draft instead of overwriting surviving cell 0.
+    app.notebook_start_edit(Some(1));
+    app.handle_paste(" + 9");
+    let (deleted, _) = crate::notebook_edit::delete_cell(&app.editor.lines.join("\n"), 1).unwrap();
+    app.editor
+        .replace_all_lines(deleted.lines().map(str::to_string).collect());
+    draw(&mut app, 90, 24);
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .as_ref()
+            .unwrap()
+            .detached,
+        "deleting one of two identical cells must detach rather than target survivor"
+    );
+
+    // 2. Clicking a runnable glyph when commit re-inserts a detached draft
+    //    must abort the stale-index run with a status notice.
+    let run_idx = 0;
+    app.run_markdown_block(run_idx);
+    assert!(
+        app.status.contains("notebook changed"),
+        "detached re-insert must stop stale-index click run: {}",
+        app.status
+    );
+    let doc = crate::notebook::parse(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(doc["cells"][0]["source"][0], "dup = 1");
+    assert_eq!(doc["cells"][1]["source"][0], "dup = 1 + 9");
+
+    // 3. Peer collab span edit while inline editing sets backing_dirty so
+    //    reverting the draft never marks the tab clean.
+    app.save_all();
+    assert!(!app.editor.dirty);
+    app.notebook_start_edit(Some(0));
+    app.handle_paste(" # draft");
+    let edit = crate::widgets::editor::TextSpanEdit {
+        start: (0, 0),
+        end: (0, 0),
+        new_text: String::from(" "),
+        utf16: false,
+    };
+    assert_eq!(app.editor.apply_peer_span_edit(&edit), 1);
+    app.notebook_history(false);
+    assert!(
+        app.editor.dirty,
+        "reverting inline draft after peer span edit must keep tab dirty"
+    );
+
+    // 4. Temporarily invalid backing JSON preserves dirty draft separately in
+    //    session capture rather than dropping pending source.
+    app.handle_paste(" # precious");
+    app.editor.lines = vec![String::from("{not valid json")];
+    let session = app.capture_session_state_with(false);
+    assert!(
+        session.tabs.iter().any(|t| {
+            t.path.is_none()
+                && t.unsaved_text
+                    .as_deref()
+                    .is_some_and(|s| s.contains("# precious"))
+        }),
+        "session capture must preserve unapplied dirty notebook draft separately"
+    );
+
+    // 5. Path-owned NotebookRun blocks reorder in a split whose local
+    //    `notebook_running` vector is empty.
+    app.editor.open(&path).unwrap();
+    let cell0 = crate::notebook_kernel::code_cell(&app.editor.lines.join("\n"), 0).unwrap();
+    app.run_notebook_cells(vec![cell0]);
+    app.editor.notebook_running.clear();
+    let before = app.editor.lines.clone();
+    app.notebook_move_cell(1);
+    assert_eq!(app.editor.lines, before);
+    assert!(app.status.contains("queued cells"));
+}

@@ -137,6 +137,13 @@ impl Editor {
         let applied = apply_char_span_edits(&mut self.lines, vec![edit]);
         let n = applied.iter().map(|(_, count)| count).sum();
         if n > 0 {
+            if let Some(ed) = self
+                .markdown_preview
+                .as_mut()
+                .and_then(|md| md.notebook_editing.as_mut())
+            {
+                ed.backing_dirty = true;
+            }
             self.follow_span_edits(&applied);
             self.mark_buffer_changed();
             self.follow_auto_closers(prev_seq, &applied);
@@ -159,6 +166,13 @@ impl Editor {
         let applied = self.apply_document_edits(edits);
         let n = applied.iter().map(|(_, count)| count).sum();
         if n > 0 {
+            if let Some(ed) = self
+                .markdown_preview
+                .as_mut()
+                .and_then(|md| md.notebook_editing.as_mut())
+            {
+                ed.backing_dirty = true;
+            }
             self.follow_span_edits(&applied);
             self.mark_buffer_changed();
             self.follow_auto_closers(prev_seq, &applied);

@@ -2185,8 +2185,21 @@ impl App {
         // A notebook cell runs in its kernel straight away, as in Jupyter:
         // no pane, no confirm.
         if let Some(cell) = block.kernel_cell {
+            let count_before = self
+                .editor
+                .markdown_preview
+                .as_ref()
+                .map_or(0, |m| m.notebook_cells.len());
             self.editor.commit_notebook_edit();
             let text = self.editor.lines.join("\n");
+            let count_after = crate::notebook::parse(&text)
+                .map_or(0, |doc| doc["cells"].as_array().map_or(0, Vec::len));
+            if count_after != count_before {
+                self.status = String::from(
+                    "The notebook changed while the cell was selected; run the cell again",
+                );
+                return;
+            }
             if let Some(cell) = crate::notebook_kernel::code_cell(&text, cell) {
                 self.run_notebook_cells(vec![cell]);
             }
@@ -2528,13 +2541,58 @@ impl App {
             .is_some_and(|m| m.notebook)
     }
 
+    /// Keep other splits showing the same notebook path in step with a
+    /// structural edit so the shared kernel run's positional finished targets
+    /// match every rendered split (#1048). Returns `false` when a sibling split
+    /// holds divergent unsaved edits that cannot be overwritten.
+    fn sync_notebook_splits(&mut self) -> bool {
+        let Some(path) = self.editor.path.clone() else {
+            return true;
+        };
+        let active_id = self.editor.tab_id;
+        let lines = self.editor.lines.clone();
+        let dirty = self.editor.dirty;
+        let mut all_synced = true;
+        for ed in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
+        {
+            if ed.tab_id == active_id || ed.path.as_ref() != Some(&path) || ed.has_non_text_view() {
+                continue;
+            }
+            let has_dirty_inline = ed
+                .markdown_preview
+                .as_ref()
+                .is_some_and(|m| m.notebook_editing.as_ref().is_some_and(|nb| nb.dirty));
+            if has_dirty_inline || (ed.dirty && ed.markdown_preview.is_none()) {
+                all_synced = false;
+                continue;
+            }
+            if ed.lines != lines {
+                ed.seed_unsaved(lines.clone(), dirty);
+                if ed.markdown_preview.as_ref().is_some_and(|m| m.notebook) {
+                    ed.rebuild_notebook_preview();
+                }
+            }
+        }
+        all_synced
+    }
+
     /// Remap positional finished display targets in the active notebook's
-    /// kernel run after a structural cell change (#1048).
+    /// kernel run after a structural cell change (#1048). Synchronizes sibling
+    /// notebook splits first, or retires positional targets if any split
+    /// retains a divergent unsaved document.
     fn remap_notebook_finished(&mut self, map: impl FnMut(usize) -> Option<usize>) {
+        let all_synced = self.sync_notebook_splits();
         if let Some(path) = self.editor.path.as_ref()
             && let Some(run) = self.notebook_kernels.get_mut(path)
         {
-            run.remap_finished_indices(map);
+            if all_synced {
+                run.remap_finished_indices(map);
+            } else {
+                run.forget_positional_finished();
+            }
         }
     }
 
@@ -2559,6 +2617,7 @@ impl App {
             } else {
                 self.editor.undo()
             } {
+                self.sync_notebook_splits();
                 if let Some(path) = self.editor.path.as_ref()
                     && let Some(run) = self.notebook_kernels.get_mut(path)
                 {
@@ -2607,6 +2666,7 @@ impl App {
             crate::notebook_edit::NotebookCellEditor::from_source(idx, kind, lang, &source);
         ed.cell_id = crate::notebook_edit::cell_id(&doc, idx);
         ed.original_cell_count = count;
+        ed.original_match_count = crate::notebook_edit::matching_cell_count(&doc, kind, &source);
         ed.backing_dirty = self.editor.dirty;
         if let Some(md) = self.editor.markdown_preview.as_mut() {
             md.notebook_selected = idx;
@@ -2648,7 +2708,14 @@ impl App {
     /// Pre-4.5 notebooks have no stable cell IDs. Keep positions fixed
     /// until the queue drains, so a late result cannot land in a neighbor.
     fn notebook_can_reorder(&mut self) -> bool {
-        if self.editor.notebook_running.is_empty() {
+        let busy = !self.editor.notebook_running.is_empty()
+            || self
+                .editor
+                .path
+                .as_ref()
+                .and_then(|p| self.notebook_kernels.get(p))
+                .is_some_and(|run| !run.running_indices().is_empty());
+        if !busy {
             return true;
         }
         self.status =
