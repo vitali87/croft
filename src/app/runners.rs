@@ -682,10 +682,18 @@ impl App {
             return;
         }
         let root = self.active_test_root.clone();
+        let cargo_source = self.testing.cargo_source(&name).map(Path::to_owned);
         let tx = self.test_jump_tx.clone();
         self.status = format!("Locating test {name}");
         std::thread::spawn(move || {
-            let hit = crate::testing::locate::find_test_source(&root, &name);
+            use crate::testing::locate::{find_cargo_test_source, find_test_source};
+            let hit = if let Some(path) = cargo_source
+                && let Some((_, test)) = name.split_once("::")
+            {
+                find_cargo_test_source(&path, test).or_else(|| find_test_source(&root, test))
+            } else {
+                find_test_source(&root, &name)
+            };
             let _ = tx.send((root, name, hit));
         });
     }
@@ -817,7 +825,10 @@ impl App {
         let (run, exact) = if let Some(py) = self.pytest_node_for_active_editor(&name, def_row) {
             py
         } else {
-            match self.testing.sole_case_with_leaf(&name) {
+            match self
+                .testing
+                .case_at_file(&name, self.editor.path.as_deref())
+            {
                 Some(full) => (full, true),
                 None => (name, false),
             }
@@ -861,8 +872,19 @@ impl App {
             return;
         };
         let root = self.active_test_root.clone();
-        let suite = crate::testing::worker::runner_for(&self.extensions_dir(), &root)
-            .and_then(|runner| file_test_suite(runner, &root, &path));
+        let suite =
+            crate::testing::worker::runner_for(&self.extensions_dir(), &root).and_then(|runner| {
+                let suite = file_test_suite(runner, &root, &path);
+                if runner == crate::testing::worker::Runner::Cargo
+                    && let Some(target) = self.testing.cargo_target_for(&path)
+                {
+                    if self.testing.cargo_source(&format!("{target}::")) == Some(&path) {
+                        return Some(target.to_owned());
+                    }
+                    return suite.map(|s| format!("{target}::{s}"));
+                }
+                suite
+            });
         let Some(suite) = suite else {
             self.status = String::from(
                 "Run Tests in Current File: the runner cannot pick out this file's tests; use Run All Tests",
@@ -1018,7 +1040,10 @@ impl App {
     }
 
     pub(super) fn run_test_at_cursor_with_coverage_now(&mut self, name: String) {
-        let (run, exact) = match self.testing.sole_case_with_leaf(&name) {
+        let (run, exact) = match self
+            .testing
+            .case_at_file(&name, self.editor.path.as_deref())
+        {
             Some(full) => (full, true),
             None => (name, false),
         };

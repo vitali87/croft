@@ -396,6 +396,7 @@ src/
 │   ├── parse.rs              per-tool output parsers — libtest, pytest (plain `-v` lines and pytest-xdist's outcome-first `[gwN]` lines), vitest, jest — with all node IDs normalised to `::` separators so one panel tree serves every runner
 │   ├── worker.rs             the test-runner command layer: RunAll / RunOne / RunFilter / RunSuite / Discover per runner, building each tool's argv and streaming cases over an mpsc channel: what its parts share (`Runner`, `TestRequest` and the numbered `Sent` that carries it, `TestResponse` with the `CoverageError` it carries, `TestWorker`, the handle the app holds, and the `RunControl` and `EpochTx` structs whose fields several parts read); each part is in a file in `worker/` below
 │   └── worker/          the test runner's feature files, beside worker.rs; each file's `//!` doc says what it holds
+│       ├── cargo_tests.rs       attach package and target identities to libtest rows using Cargo artifacts and ordered runner banners, then scope reruns to the chosen executable
 │       ├── commands.rs          cargo's command line, and its build-status lines as progress
 │       ├── control.rs           cancelling a run by killing its runner's process group, as for a thread that crashed
 │       ├── coverage.rs          coverage runs, LCOV, scopes and coverage tool installation in the selected test environment

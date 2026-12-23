@@ -42,10 +42,13 @@ pub(super) fn run_all_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
             let cmd = js_cmd(root, "jest", &["--json"]);
             run_jest(tx, root, cmd)
         }
-        Runner::Cargo => {
-            let cmd = cargo_cmd(root, &["test", "--no-fail-fast", "--color=never"]);
-            run_streaming(tx, cmd, one(parse_test_line))
-        }
+        Runner::Cargo => run_cargo(
+            root,
+            tx,
+            &["test", "--no-fail-fast", "--color=never"],
+            false,
+            None,
+        ),
         Runner::Go => run_go(tx, root, &[String::from("./...")]),
         Runner::Codeql => {
             let packs = crate::testing::codeqltest::test_packs(root, &codeql_markers());
@@ -222,6 +225,12 @@ pub(super) fn cargo_doctest_skip_args(
 /// identifiers), to which the caller appends the doctest's
 /// [`cargo_doctest_skip_args`]; unit/integration tests keep `-- --exact`.
 pub(super) fn cargo_one_args(name: &str) -> Vec<&str> {
+    if let Some(scope) = cargo_selection(name) {
+        let mut args = vec!["test", "--color=never"];
+        args.extend(scope.flags);
+        args.extend(["--", scope.filter, "--exact"]);
+        return args;
+    }
     if let Some(filter) = cargo_doctest_filter(name) {
         vec!["test", "--doc", "--color=never", "--", filter]
     } else {
@@ -282,7 +291,13 @@ pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str
                         None => Some(false),
                     }
                 }
-                None => run_streaming(tx, cargo_cmd(root, &args), one(parse_test_line)),
+                None => run_cargo(
+                    root,
+                    tx,
+                    &args,
+                    false,
+                    cargo_selection(name).map(|s| s.target),
+                ),
             }
         }
         Runner::Go => run_go(tx, root, &crate::testing::gotest::one_args(name)),
@@ -353,15 +368,20 @@ pub(super) fn run_filter_in(
             run_jest(tx, root, cmd)
         }
         Runner::Cargo => {
-            let anchored;
-            let pattern = if suite {
-                anchored = crate::testing::suite_pattern(pattern);
-                &anchored
+            let scope = cargo_selection(pattern);
+            let mut args = vec!["test", "--no-fail-fast", "--color=never"];
+            let filter = if let Some(scope) = &scope {
+                args.extend_from_slice(&scope.flags);
+                scope.filter
             } else {
                 pattern
             };
-            let cmd = cargo_cmd(root, &["test", pattern, "--no-fail-fast", "--color=never"]);
-            run_streaming(tx, cmd, one(parse_test_line))
+            let anchored;
+            if !filter.is_empty() {
+                anchored = crate::testing::suite_pattern(filter);
+                args.extend(["--", if suite { &anchored } else { filter }]);
+            }
+            run_cargo(root, tx, &args, false, scope.map(|s| s.target))
         }
         Runner::Go => run_go(
             tx,

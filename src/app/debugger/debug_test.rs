@@ -288,7 +288,12 @@ impl App {
             .collect();
         // The bare name is libtest's substring filter (run-at-cursor has no
         // full module path); --nocapture keeps output visible.
-        let args = vec![name.to_string(), String::from("--nocapture")];
+        let mut args = if let Some(scope) = crate::testing::worker::cargo_selection(name) {
+            vec![scope.filter.to_owned(), String::from("--exact")]
+        } else {
+            vec![name.to_owned()]
+        };
+        args.push(String::from("--nocapture"));
         let request = crate::dap::session::with_lldb_init_commands(
             crate::dap::session::lldb_test_launch_request(binary, &args),
             &formatters,
