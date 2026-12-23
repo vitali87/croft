@@ -5135,6 +5135,7 @@ impl App {
         // Moving focus to another pane dismisses any open context menu or
         // location list so it never keeps swallowing keys elsewhere (#1025).
         if p != self.focus {
+            self.run_debug.dismiss_repl_completions();
             self.dismiss_context_menu();
         }
         // Leaving the terminal closes its find bar so a stale match highlight

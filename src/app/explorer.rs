@@ -2646,6 +2646,9 @@ impl App {
     }
 
     fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
+        if self.tree.root != new_root {
+            self.run_debug.clear_repl();
+        }
         let leaving = agent_ledger_key(self.workspace_root());
         if self
             .pre_agent_jobs
