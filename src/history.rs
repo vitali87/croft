@@ -633,11 +633,22 @@ pub fn seats_for(
     abs_path: &Path,
     millis: u64,
 ) -> Option<crate::provenance::Provenance> {
-    let primary = seats_path(&dir_for(root_dir, abs_path), millis);
-    let bytes = std::fs::read(&primary).ok().or_else(|| {
-        let alias = alias_dir_for(root_dir, abs_path)?;
-        std::fs::read(seats_path(&alias, millis)).ok()
-    })?;
+    let resolved = resolve_path(abs_path);
+    seats_for_resolved(root_dir, abs_path, &resolved, millis)
+}
+
+/// The seats recorded beside the exact snapshot resolved for `(abs_path,
+/// resolved)` at `millis` (#349, #983). Reads the sidecar only from the same
+/// store directory as the selected `.snap` file so a canonical snapshot without
+/// authorship never borrows an unrelated legacy alias sidecar.
+pub(crate) fn seats_for_resolved(
+    root_dir: &Path,
+    abs_path: &Path,
+    resolved: &Path,
+    millis: u64,
+) -> Option<crate::provenance::Provenance> {
+    let snap = snapshot_file_in_resolved(root_dir, abs_path, resolved, millis)?;
+    let bytes = std::fs::read(snap.with_extension(SEATS_EXT)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -777,8 +788,15 @@ pub fn move_path(root_dir: &Path, old: &Path, new: &Path) {
     }
     let to = dir_for(root_dir, new);
     move_dir_contents(&dir_for(root_dir, old), &to);
+    // Keep any legacy literal-alias history under the new literal alias path
+    // rather than merging it into the canonical store, so renaming through a
+    // redirected symlinked parent directory never attaches another target's
+    // legacy snapshots to the destination's canonical history (#983).
     if let Some(alias) = alias_dir_for(root_dir, old) {
-        move_dir_contents(&alias, &to);
+        let new_raw = raw_dir_for(root_dir, new);
+        if new_raw != to {
+            move_dir_contents(&alias, &new_raw);
+        }
     }
 }
 
@@ -1381,6 +1399,20 @@ mod tests {
         assert_eq!(
             seats_for(hist.path(), &alias, 1_000).unwrap().seat(0),
             Some(&Seat::Navigator)
+        );
+        // If a canonical snapshot exists at a timestamp with NO `.seats`
+        // sidecar, `seats_for` must read only from that canonical store and
+        // never borrow a same-ms legacy alias sidecar (#983).
+        let canon_dir = raw_dir_for(hist.path(), &canonical_target);
+        std::fs::write(canon_dir.join("1500.snap"), b"canon\n").unwrap();
+        std::fs::write(
+            seats_path(&legacy_dir, 1_500),
+            serde_json::to_vec(&legacy_seats).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            seats_for(hist.path(), &alias, 1_500).is_none(),
+            "canonical snapshot without seats must not borrow legacy alias seats"
         );
 
         // #983: renaming a retargeted symlink keeps its legacy alias history

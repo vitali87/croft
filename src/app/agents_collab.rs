@@ -3995,7 +3995,7 @@ impl App {
     ) -> Result<(Vec<u8>, bool, Option<u64>), String> {
         use crate::agent_lane::PreAgentBaseline;
         let path = &row.path;
-        if row.reviewed_hash.is_some() {
+        if let Some(expected_hash) = row.reviewed_hash {
             let Some(millis) = row.reviewed_millis else {
                 return Err(format!(
                     "{} was reviewed before a snapshot existed - nothing to diff against",
@@ -4015,6 +4015,12 @@ impl App {
                     path.display()
                 ));
             };
+            if crate::agent_lane::content_hash(&content) != expected_hash {
+                return Err(format!(
+                    "The snapshot {} was reviewed against is no longer available",
+                    path.display()
+                ));
+            }
             return Ok((content, true, Some(millis)));
         }
         let read = |root: &Path, millis: u64| {

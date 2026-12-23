@@ -1779,17 +1779,18 @@ pub struct App {
     /// file unformatted (#1491). Set with `save_after_format`.
     format_save_deadline: Option<std::time::Instant>,
     /// The TIMELINE lookup for the active file, while it runs, tagged with
-    /// the file it describes. Starting another drops it, so an older list can
-    /// never replace a newer one (#2575).
-    timeline_fetch: Option<crate::jobs::Job<(PathBuf, Vec<crate::git::FileHistoryEntry>)>>,
+    /// the file and canonical target it describes. Starting another drops it,
+    /// so an older list can never replace a newer one (#2575, #983).
+    timeline_fetch: Option<crate::jobs::Job<(PathBuf, PathBuf, Vec<crate::git::FileHistoryEntry>)>>,
     /// CodeQL's CLI, its running jobs and queue, and what they last reported
     /// (see [`codeql::CodeqlJobs`]); the view is [`Self::codeql`].
     codeql_jobs: codeql::CodeqlJobs,
     /// The file the TIMELINE has been fetched (or is being fetched) for, so the
     /// fetch fires exactly once per active-file change.
     timeline_fetched: Option<PathBuf>,
-    /// Canonical target resolved when `timeline_fetched` was listed so
-    /// retargeting a symlink cannot open another target's snapshot (#983).
+    /// Canonical target of the currently displayed TIMELINE rows, published
+    /// only when a fetch lands so retargeting a symlink cannot bind stale rows
+    /// to a new target (#983).
     timeline_target: Option<PathBuf>,
     /// When and for which folder the subfolder-repo scan behind the
     /// Source Control empty state last ran (#1227); rescanned at most

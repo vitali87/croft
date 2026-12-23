@@ -4,8 +4,9 @@ use super::*;
 
 use sha2::{Digest, Sha256};
 
-/// The local-history snapshot and digests of both versions. Verify the
-/// snapshot too, in case it was pruned, damaged or replaced in the meantime.
+/// The local-history snapshot, file identity, and digests of both versions.
+/// Verify the snapshot and file identity too, in case the snapshot was pruned
+/// or damaged or a different file replaced the path in the meantime.
 #[derive(Clone, Debug)]
 pub struct ReplacedFileUndo {
     pub path: PathBuf,
@@ -13,6 +14,7 @@ pub struct ReplacedFileUndo {
     before_hash: [u8; 32],
     after_len: u64,
     after_hash: [u8; 32],
+    after_inode: Option<(u64, u64)>,
 }
 
 impl ReplacedFileUndo {
@@ -23,7 +25,7 @@ impl ReplacedFileUndo {
     }
 
     /// Restore `before_bytes` into `self.path` only if the locked file on disk
-    /// still matches the exact post-replace length and SHA-256 digest (#983).
+    /// still matches the exact post-replace inode, length, and SHA-256 digest (#983).
     pub fn restore_if_unchanged(
         &self,
         before_bytes: &[u8],
@@ -31,6 +33,7 @@ impl ReplacedFileUndo {
         crate::prefs::restore_file_if_matches(
             &self.path,
             self.after_len,
+            self.after_inode,
             |now| digest(now) == self.after_hash,
             before_bytes,
         )
@@ -44,6 +47,23 @@ pub(crate) fn file_inode(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
+}
+
+/// On Unix, the `(dev, ino)` identity of `path` without following a leaf
+/// symlink, recorded right after Replace All writes so Undo never overwrites a
+/// different successor file that happens to hold identical bytes (#983).
+fn post_write_inode(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file().then_some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -101,6 +121,7 @@ impl SearchPanel {
             .collect();
         let mut paths = HashSet::new();
         let mut targets = HashSet::new();
+        let mut skipped_open = HashSet::new();
         #[cfg(unix)]
         let mut seen_inodes = HashSet::new();
         let mut eligible = Vec::new();
@@ -110,7 +131,9 @@ impl SearchPanel {
             }
             let Ok(target) = hit.path.canonicalize() else {
                 if skip.contains(&hit.path) {
-                    report.skipped.push(hit.path.clone());
+                    if skipped_open.insert(hit.path.clone()) {
+                        report.skipped.push(hit.path.clone());
+                    }
                 } else {
                     report.failed.push(hit.path.clone());
                 }
@@ -122,24 +145,26 @@ impl SearchPanel {
             #[cfg(unix)]
             let inode = file_inode(&target);
             #[cfg(unix)]
-            if let Some(id) = inode
-                && !seen_inodes.insert(id)
-            {
-                continue;
-            }
-            #[cfg(unix)]
             let dirty_open = dirty
                 .get(&target)
                 .or_else(|| inode.and_then(|id| dirty_inodes.get(&id)));
             #[cfg(not(unix))]
             let dirty_open = dirty.get(&target);
             if let Some(open) = dirty_open {
-                report.skipped.push((*open).clone());
+                if skipped_open.insert((*open).clone()) {
+                    report.skipped.push((*open).clone());
+                }
             } else if !roots.iter().any(|root| target.starts_with(root)) {
                 report.outside.push(hit.path.clone());
             } else if crate::search::path_in_vcs_store(&target) {
                 report.failed.push(hit.path.clone());
             } else {
+                #[cfg(unix)]
+                if let Some(id) = inode
+                    && !seen_inodes.insert(id)
+                {
+                    continue;
+                }
                 eligible.push(target);
             }
         }
@@ -236,6 +261,7 @@ impl SearchPanel {
                 report.failed.push(path);
                 continue;
             }
+            let after_inode = post_write_inode(&path);
             report.replaced += n;
             report.rewritten.push(path.clone());
             report.undo_files.push(ReplacedFileUndo {
@@ -244,6 +270,7 @@ impl SearchPanel {
                 before_hash: digest(content.as_bytes()),
                 after_len: replacement.len() as u64,
                 after_hash: digest(replacement.as_bytes()),
+                after_inode,
             });
         }
         report

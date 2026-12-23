@@ -840,7 +840,10 @@ impl App {
                     if self.timeline_fetched.as_ref() != Some(&path) {
                         let resolved = crate::history::resolved_path(&path);
                         self.timeline_fetched = Some(path.clone());
-                        self.timeline_target = Some(resolved.clone());
+                        if self.timeline_target.as_deref() != Some(resolved.as_path()) {
+                            self.timeline_target = None;
+                            self.timeline.clear();
+                        }
                         self.timeline.begin_loading(path.clone());
                         changed = true;
                         let timeline_root = self
@@ -874,7 +877,7 @@ impl App {
                                     &resolved,
                                 );
                                 let entries = crate::history::merged_timeline(commits, &snaps, now);
-                                (path, entries)
+                                (path, resolved, entries)
                             },
                         );
                         // A lookup still running, for this file or the one
@@ -883,6 +886,7 @@ impl App {
                             Ok(job) => self.timeline_fetch = Some(job),
                             Err(e) => {
                                 self.timeline_fetch = None;
+                                self.timeline_target = None;
                                 self.timeline.set_failed();
                                 self.status = format!("Could not load the file's history: {e}");
                             }
@@ -1003,13 +1007,22 @@ impl App {
         if let Some(reply) = settled {
             self.timeline_fetch = None;
             match reply {
-                Some((path, entries)) => {
-                    if self.editor.path.as_deref() == Some(path.as_path()) {
+                Some((path, resolved, entries)) => {
+                    if self.editor.path.as_deref() == Some(path.as_path())
+                        && crate::history::resolved_path(&path) == resolved
+                    {
+                        self.timeline_target = Some(resolved);
                         self.timeline.set_history(path, entries);
+                        changed = true;
+                    } else if self.editor.path.as_deref() == Some(path.as_path()) {
+                        self.timeline_fetched = None;
+                        self.timeline_target = None;
+                        self.timeline.clear();
                         changed = true;
                     }
                 }
                 None => {
+                    self.timeline_target = None;
                     self.timeline.set_failed();
                     changed = true;
                 }
@@ -1168,7 +1181,16 @@ impl App {
             {
                 self.timeline_fetched = None;
                 self.timeline_target = None;
+                self.timeline_fetch = None;
+                self.timeline.clear();
                 self.status = String::from("File target changed; refresh TIMELINE");
+                return;
+            }
+            if self.timeline_fetched.as_deref() == Some(path.as_path())
+                && self.timeline_fetch.is_some()
+                && self.timeline_target.is_none()
+            {
+                self.status = String::from("TIMELINE is still refreshing; try again once loaded");
                 return;
             }
             let Some(snap_file) = crate::history::snapshot_file_in_resolved(
@@ -1248,15 +1270,18 @@ impl App {
             self.status = String::from("Open a local snapshot from the TIMELINE first");
             return;
         };
+        let current_target = crate::history::resolved_path(&file);
         if self
             .history_restore_target
             .as_deref()
-            .is_some_and(|expected| crate::history::resolved_path(&file) != expected)
+            .is_some_and(|expected| current_target != expected)
         {
             self.history_restore = None;
             self.history_restore_target = None;
             self.timeline_fetched = None;
             self.timeline_target = None;
+            self.timeline_fetch = None;
+            self.timeline.clear();
             self.status = String::from("Restore cancelled: file target changed");
             return;
         }
@@ -1281,7 +1306,8 @@ impl App {
         // still describes the text the restore replaced. A snapshot with no
         // sidecar restores every line unknown, which is what it knows.
         let seats =
-            crate::history::seats_for(&self.history_root, &file, millis).unwrap_or_default();
+            crate::history::seats_for_resolved(&self.history_root, &file, &current_target, millis)
+                .unwrap_or_default();
         // If that file is the active tab (the snapshot diff opened it), reload
         // so the editor shows the restored contents and the disk stamp resyncs.
         // `holds_exactly` re-checks rather than assuming the reload landed the

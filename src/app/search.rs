@@ -687,6 +687,8 @@ impl App {
         let mut restored: Vec<PathBuf> = Vec::new();
         let mut skipped_dirty: Vec<PathBuf> = Vec::new();
         let mut skipped_changed: Vec<PathBuf> = Vec::new();
+        let mut skipped_busy: Vec<PathBuf> = Vec::new();
+        let mut retry_busy = Vec::new();
         let mut failed: Vec<PathBuf> = Vec::new();
         for entry in last.files {
             #[cfg(unix)]
@@ -709,8 +711,16 @@ impl App {
             match entry.restore_if_unchanged(&before_bytes) {
                 Ok(crate::prefs::GuardedRestore::Restored) => restored.push(entry.path),
                 Ok(crate::prefs::GuardedRestore::Changed) => skipped_changed.push(entry.path),
+                Ok(crate::prefs::GuardedRestore::Busy) => {
+                    skipped_busy.push(entry.path.clone());
+                    retry_busy.push(entry);
+                }
                 Err(_) => failed.push(entry.path),
             }
+        }
+        if !retry_busy.is_empty() {
+            self.search.last_replace_all =
+                Some(crate::widgets::search::LastReplaceAll { files: retry_busy });
         }
         self.reload_paths_after_replace_all(&restored);
         let mut status = format!("Undo Replace All: restored {} file(s)", restored.len());
@@ -724,6 +734,12 @@ impl App {
             status.push_str(&format!(
                 "; skipped {} (modified or moved since Replace All)",
                 self.format_replace_all_paths(&skipped_changed)
+            ));
+        }
+        if !skipped_busy.is_empty() {
+            status.push_str(&format!(
+                "; skipped {} (busy/locked by another process)",
+                self.format_replace_all_paths(&skipped_busy)
             ));
         }
         if !failed.is_empty() {

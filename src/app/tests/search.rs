@@ -1946,22 +1946,40 @@ fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() 
         b"def other():\n    return 2\n"
     );
 
-    // Reopening the stale TIMELINE row must also refuse instead of loading `other`'s snapshot.
+    // Reopening the stale TIMELINE row must also refuse instead of loading `other`'s snapshot,
+    // and clear stale rows so an in-flight refresh for `other` cannot accept a click before
+    // the replacement rows land.
     app.timeline_fetched = Some(alias.clone());
     app.timeline_target = Some(real.canonicalize().unwrap());
     app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
     assert!(app.history_restore.is_none());
+    assert!(app.timeline_target.is_none());
     assert!(
         app.status.contains("target changed"),
         "stale TIMELINE row must refuse retargeted symlink; status={:?}",
         app.status
     );
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_fetch = Some(
+        crate::jobs::Job::spawn("test-timeline-pending", crate::jobs::Start::Now, || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            (PathBuf::new(), PathBuf::new(), Vec::new())
+        })
+        .unwrap(),
+    );
+    app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
+    assert!(
+        app.history_restore.is_none(),
+        "click while new target's TIMELINE fetch is still in flight must be rejected"
+    );
+    app.timeline_fetch = None;
 }
 
 /// #983: hard-linked files in one Replace All batch are treated as a single
 /// rollback subject (checkpointed and replaced once, then restored cleanly to
-/// original bytes on Undo), and guarded restore leaves externally replaced
-/// files untouched while reporting them as skipped.
+/// original bytes on Undo), an out-of-workspace hard link never suppresses an
+/// eligible workspace hard link, and guarded restore preserves external saves
+/// and skips busy-locked files without blocking while retaining them for retry.
 #[cfg(unix)]
 #[test]
 fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves() {
@@ -1972,19 +1990,35 @@ fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves
     let link_a = dir.join("a.txt");
     let link_b = dir.join("b.txt");
     let race_file = dir.join("race.txt");
+    let outside_link = tmp.path().join("outside_hard.txt");
+    let inside_link = dir.join("inside_hard.txt");
     std::fs::write(&link_a, "foo_1 foo_2\n").unwrap();
     std::fs::hard_link(&link_a, &link_b).unwrap();
     std::fs::write(&race_file, "foo_3\n").unwrap();
+    std::fs::write(&outside_link, "foo_4\n").unwrap();
+    std::fs::hard_link(&outside_link, &inside_link).unwrap();
 
     let mut app = App::new(dir.clone()).unwrap();
     app.history_root = hist.path().to_owned();
     app.search.query = String::from("foo");
     app.search.replace = String::from("foo_next");
     app.search.run_query();
+    // Prepend an out-of-workspace hit sharing inside_link's inode: the outside
+    // hit must be skipped without suppressing the eligible workspace hit.
+    let mut outside_hit = app
+        .search
+        .hits
+        .iter()
+        .find(|h| h.path == inside_link)
+        .expect("inside_link hit")
+        .clone();
+    outside_hit.path = outside_link.clone();
+    app.search.hits.insert(0, outside_hit);
     app.search.progress = SearchProgress::Finished;
     app.run_search_replace_all();
-    // Both hard links share one inode: counted once alongside race.txt (2 files).
-    assert_eq!(app.pending_replace_all, Some((3, 2, 0)));
+    // Both workspace hard links share one inode: counted once alongside
+    // race.txt and inside_link (3 eligible files), while outside_link counts as 1 skipped.
+    assert_eq!(app.pending_replace_all, Some((4, 3, 1)));
     app.confirm_pending_replace_all();
     assert_eq!(
         std::fs::read_to_string(&link_a).unwrap(),
@@ -1994,11 +2028,22 @@ fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves
         std::fs::read_to_string(&link_b).unwrap(),
         "foo_next_1 foo_next_2\n"
     );
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n"
+    );
 
-    // Simulate an external atomic-rename save on race.txt before Undo runs.
+    // Simulate an external atomic-rename save on race.txt before Undo runs,
+    // and hold an advisory lock on inside_link to verify nonblocking Busy retry.
     let tmp_ext = dir.join(".ext-save");
     std::fs::write(&tmp_ext, "external save\n").unwrap();
     std::fs::rename(&tmp_ext, &race_file).unwrap();
+    let locker = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&inside_link)
+        .unwrap();
+    locker.lock().unwrap();
 
     app.undo_last_replace_all();
     assert_eq!(std::fs::read_to_string(&link_a).unwrap(), "foo_1 foo_2\n");
@@ -2008,11 +2053,23 @@ fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves
         "external save\n",
         "guarded undo must never overwrite an externally saved file"
     );
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n",
+        "busy locked file must be skipped without blocking"
+    );
     assert!(
-        app.status.contains("restored 1 file") && app.status.contains("race.txt"),
+        app.status.contains("restored 1 file")
+            && app.status.contains("race.txt")
+            && app.status.contains("busy/locked"),
         "status={:?}",
         app.status
     );
+    // Releasing the lock lets the retained busy entry undo cleanly on retry.
+    drop(locker);
+    app.undo_last_replace_all();
+    assert_eq!(std::fs::read_to_string(&inside_link).unwrap(), "foo_4\n");
+    assert!(app.search.last_replace_all.is_none());
 }
 
 /// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
