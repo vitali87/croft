@@ -23,22 +23,22 @@ caret: hidden
 14|    ▏       │   config sync excluded hosts     []                                         default          │            |
 15|    ▏       │   copy on select                 false                                      default          │            |
 16|    ▏       │   default formatter              (default)                                  default          │            |
-17|    ▏       │   diff ignore whitespace         (default)                                  default          │            |
-18|    ▏       │   disable auto close pairs       false                                      default          │            |
-19|    ▏       │   disable bracket colors         false                                      default          │            |
-20|    ▏       │   disable compact folders        false                                      default          │            |
-21|    ▏       │   disable indent guides          false                                      default          │            |
-22|    ▏       │   disable inlay hints            false                                      default          │    ━       |
-23|    ▏       │   disable inline blame           false                                      default          │            |
-24|    ▏       │   disable inline values          false                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
-25|    ▏       │   disable log highlight          false                                      default          │           |
-26|    ▏       │   disable paste reindent         false                                      default          │▔▔▔Grouped▔▔|
-27|    ▏       │   disable proactive navigator    false                                      default          │            |
-28|    ▏       │   disable quick suggestions      false                                      default          │            |
-29|    ▏       │   disable remote offer           false                                      default          │            |
-30|    ▏       │   disable save before debug      false                                      default          │            |
-31|    ▏       │   disable secret redaction       false                                      default          │            |
-32|    ▏       │   disabled extensions            []                                         default          │            |
+17|    ▏       │   detect indentation             true                                       default          │            |
+18|    ▏       │   diff ignore whitespace         (default)                                  default          │            |
+19|    ▏       │   disable auto close pairs       false                                      default          │            |
+20|    ▏       │   disable bracket colors         false                                      default          │            |
+21|    ▏       │   disable compact folders        false                                      default          │            |
+22|    ▏       │   disable indent guides          false                                      default          │    ━       |
+23|    ▏       │   disable inlay hints            false                                      default          │            |
+24|    ▏       │   disable inline blame           false                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
+25|    ▏       │   disable inline values          false                                      default          │           |
+26|    ▏       │   disable log highlight          false                                      default          │▔▔▔Grouped▔▔|
+27|    ▏       │   disable paste reindent         false                                      default          │            |
+28|    ▏       │   disable proactive navigator    false                                      default          │            |
+29|    ▏       │   disable quick suggestions      false                                      default          │            |
+30|    ▏       │   disable remote offer           false                                      default          │            |
+31|    ▏       │   disable save before debug      false                                      default          │            |
+32|    ▏       │   disable secret redaction       false                                      default          │            |
 33|    ▏       └──────────────────────────────────────────────────────────────────────────────────────────────┘            |
 34|   ▏▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▕                                                                                    |
 35|    ▏ OUTLINE                     ▕                                                                                    |
