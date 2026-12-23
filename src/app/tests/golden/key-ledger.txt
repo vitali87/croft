@@ -37,8 +37,8 @@
 # not pressed | editor selection explorer terminal search scm | ctrl+f5 | lists this machine's running Python processes
 # not pressed | editor selection explorer terminal search scm | ctrl+k shift+g | asks a model when ANTHROPIC_API_KEY is set
 # not pressed | editor selection explorer terminal search scm | ctrl+shift+f9 | reads CROFT_NO_UPDATE_CHECK and CROFT_REMOTE_AUTOUPDATE
-# not pressed | explorer | ctrl+z | jumps with zoxide, installed or not
 # not pressed | explorer | ctrl+alt+r | opens the containing folder with xdg-open, installed or not
+# not pressed | explorer | ctrl+z | jumps with zoxide, installed or not
 editor | alt+a | status="Align Cursors needs more than one caret"
 editor | alt+backspace | tabs=*● main.rs text=15L#ac09b3f1 caret=4:4
 editor | alt+c | -
@@ -58,6 +58,7 @@ editor | alt+o | -
 editor | alt+p | -
 editor | alt+r | -
 editor | alt+right | caret=4:13
+editor | alt+s | -
 editor | alt+shift+a | tabs=*● main.rs text=15L#93375dfc caret=4:32
 editor | alt+shift+c | -
 editor | alt+shift+down | tabs=*● main.rs text=16L#321d831e caret=5:8
@@ -71,6 +72,7 @@ editor | alt+shift+right | caret=4:13 sel=4:8-4:13
 editor | alt+shift+s | status="No language server for this file"
 editor | alt+shift+up | tabs=*● main.rs text=16L#321d831e
 editor | alt+t | tabs=*● main.rs text=15L#fa56b536 caret=4:9
+editor | alt+u | -
 editor | alt+up | tabs=*● main.rs text=15L#614ba9a0 caret=3:8
 editor | alt+w | -
 editor | alt+x | caret=5:0 status="Ran 1 line in " typed=0:"    let total = add(1, 2);\r"
@@ -357,6 +359,7 @@ selection | alt+o | -
 selection | alt+p | -
 selection | alt+r | -
 selection | alt+right | caret=4:19 sel=-
+selection | alt+s | -
 selection | alt+shift+a | tabs=*● main.rs text=15L#97d61866 caret=4:19 sel=-
 selection | alt+shift+c | -
 selection | alt+shift+down | tabs=*● main.rs text=16L#321d831e caret=5:13 sel=5:8-5:13
@@ -370,6 +373,7 @@ selection | alt+shift+right | caret=4:26 sel=4:4-4:26
 selection | alt+shift+s | status="No language server for this file"
 selection | alt+shift+up | tabs=*● main.rs text=16L#321d831e
 selection | alt+t | tabs=*● main.rs text=15L#6f3cd906 caret=4:14 sel=-
+selection | alt+u | -
 selection | alt+up | tabs=*● main.rs text=15L#614ba9a0 caret=3:13 sel=3:8-3:13
 selection | alt+w | -
 selection | alt+x | status="Ran 1 line in " typed=0:"total\r"
@@ -656,6 +660,7 @@ explorer | alt+o | -
 explorer | alt+p | -
 explorer | alt+r | -
 explorer | alt+right | status="Opened <root>/main.rs"
+explorer | alt+s | -
 explorer | alt+shift+a | -
 explorer | alt+shift+c | status="Copied path: <root>/main.rs" clip="<root>/main.rs"
 explorer | alt+shift+down | -
@@ -669,6 +674,7 @@ explorer | alt+shift+right | status="Opened <root>/main.rs"
 explorer | alt+shift+s | -
 explorer | alt+shift+up | tree=./+,.vscode/,docs/,main.rs > docs marked=.,.vscode,docs
 explorer | alt+t | -
+explorer | alt+u | -
 explorer | alt+up | tree=./+,.vscode/,docs/,main.rs > docs
 explorer | alt+w | -
 explorer | alt+x | -
@@ -953,6 +959,7 @@ terminal | alt+o | typed=0:"\u{1b}o"
 terminal | alt+p | typed=0:"\u{1b}p"
 terminal | alt+r | typed=0:"\u{1b}r"
 terminal | alt+right | typed=0:"\u{1b}f"
+terminal | alt+s | typed=0:"\u{1b}s"
 terminal | alt+shift+a | typed=0:"\u{1b}A"
 terminal | alt+shift+c | typed=0:"\u{1b}C"
 terminal | alt+shift+down | typed=0:"\u{1b}[1;4B"
@@ -966,6 +973,7 @@ terminal | alt+shift+right | typed=0:"\u{1b}[1;4C"
 terminal | alt+shift+s | typed=0:"\u{1b}S"
 terminal | alt+shift+up | typed=0:"\u{1b}[1;4A"
 terminal | alt+t | typed=0:"\u{1b}t"
+terminal | alt+u | typed=0:"\u{1b}u"
 terminal | alt+up | typed=0:"\u{1b}[1;3A"
 terminal | alt+w | typed=0:"\u{1b}w"
 terminal | alt+x | typed=0:"\u{1b}x"
@@ -1252,6 +1260,7 @@ search | alt+o | -
 search | alt+p | status="Search: Preserve Case on" search="total" @Query:5 +preserve hits=4@0
 search | alt+r | status="Search: Use Regular Expression on" search="total" @Query:5 +regex hits=0@0
 search | alt+right | -
+search | alt+s | -
 search | alt+shift+a | -
 search | alt+shift+c | -
 search | alt+shift+down | search="total" @Query:5 hits=4@1
@@ -1265,6 +1274,7 @@ search | alt+shift+right | -
 search | alt+shift+s | -
 search | alt+shift+up | -
 search | alt+t | -
+search | alt+u | -
 search | alt+up | -
 search | alt+w | status="Search: Match Whole Word on" search="total" @Query:5 +word hits=0@0
 search | alt+x | -
@@ -1551,6 +1561,7 @@ scm | alt+o | -
 scm | alt+p | -
 scm | alt+r | -
 scm | alt+right | -
+scm | alt+s | -
 scm | alt+shift+a | -
 scm | alt+shift+c | -
 scm | alt+shift+down | scm="Ship it"@7 +focus +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1564,6 +1575,7 @@ scm | alt+shift+right | -
 scm | alt+shift+s | -
 scm | alt+shift+up | -
 scm | alt+t | -
+scm | alt+u | -
 scm | alt+up | -
 scm | alt+w | -
 scm | alt+x | -
@@ -1850,6 +1862,7 @@ palette | alt+o | ~palette("o" @1 > "View: Keep Editor")
 palette | alt+p | ~palette("p" @1 > "Paste")
 palette | alt+r | ~palette("r" @1 > "Redo")
 palette | alt+right | -
+palette | alt+s | ~palette("s" @1 > "File: Save")
 palette | alt+shift+a | ~palette("A" @1 > "Fold All")
 palette | alt+shift+c | ~palette("C" @1 > "Cut")
 palette | alt+shift+down | ~palette("" @0 > "Move Line Down")
@@ -1863,6 +1876,7 @@ palette | alt+shift+right | -
 palette | alt+shift+s | ~palette("S" @1 > "File: Save")
 palette | alt+shift+up | -
 palette | alt+t | ~palette("t" @1 > "Toggle Fold")
+palette | alt+u | ~palette("u" @1 > "Undo")
 palette | alt+up | -
 palette | alt+w | ~palette("w" @1 > "File: Save with Sudo")
 palette | alt+x | ~palette("x" @1 > "Quick Fix")
@@ -2152,6 +2166,7 @@ confirm | alt+o | -
 confirm | alt+p | -
 confirm | alt+r | -
 confirm | alt+right | -
+confirm | alt+s | -
 confirm | alt+shift+a | -
 confirm | alt+shift+c | -
 confirm | alt+shift+down | -
@@ -2165,6 +2180,7 @@ confirm | alt+shift+right | -
 confirm | alt+shift+s | -
 confirm | alt+shift+up | -
 confirm | alt+t | -
+confirm | alt+u | -
 confirm | alt+up | -
 confirm | alt+w | -
 confirm | alt+x | -

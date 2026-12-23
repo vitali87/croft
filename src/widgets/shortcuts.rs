@@ -1546,8 +1546,8 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "S / U / R in a diff",
-                description: "Stage / unstage / revert the change hunk under the cursor (revert confirms first)",
+                keys: "Alt+S / U / R in a diff",
+                description: "Stage / unstage / revert the change hunk under the cursor (or S / U / R outside right-side editing; revert confirms first)",
                 handler: "",
             },
             ShortcutEntry {

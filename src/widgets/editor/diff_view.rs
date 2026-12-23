@@ -634,6 +634,9 @@ pub(super) fn diff_header_notes(diff: &crate::widgets::diff::DiffData) -> Vec<St
     if diff.coarse {
         notes.push(String::from("large change: diff stopped early"));
     }
+    if diff.right_is_unsaved {
+        notes.push(String::from("modified"));
+    }
     notes
 }
 
@@ -875,6 +878,11 @@ pub(super) fn render_diff(
         };
         let header = if diff.coarse {
             format!("{header}\u{2022} large change: diff stopped early ")
+        } else {
+            header
+        };
+        let header = if diff.right_is_unsaved {
+            format!("{header}\u{2022} modified ")
         } else {
             header
         };
@@ -1329,6 +1337,20 @@ pub(super) fn render_diff(
     let visible_first = diff.scroll + 1;
     let visible_last = end;
     if let Some(t) = tones {
+        let hints: &[(&str, &str)] = if diff.is_editing_right() {
+            &[
+                ("Ctrl/Cmd+S", "save"),
+                ("Alt+S/U/R", "hunk"),
+                ("F7", "next change"),
+                ("Esc", "view"),
+            ]
+        } else {
+            &[
+                ("F7", "next change"),
+                ("Shift+F7", "previous"),
+                ("PgUp PgDn", "scroll"),
+            ]
+        };
         paint_surface_diff_footer(
             buf,
             Rect {
@@ -1338,17 +1360,19 @@ pub(super) fn render_diff(
             },
             t,
             &format!("{visible_first}\u{2013}{visible_last} of {total}"),
-            &[
-                ("F7", "next change"),
-                ("Shift+F7", "previous"),
-                ("PgUp PgDn", "scroll"),
-            ],
+            hints,
         );
         return (prev_arrow, next_arrow);
     }
-    let status = format!(
-        " {visible_first}–{visible_last} of {total}  ·  ↑/↓ PgUp/PgDn  ·  ‹/› click arrows or F7 for next/prev change "
-    );
+    let status = if diff.is_editing_right() {
+        format!(
+            " {visible_first}–{visible_last} of {total}  ·  Editing right side  ·  Ctrl/Cmd+S save  ·  Alt+S/U/R hunk  ·  Esc view "
+        )
+    } else {
+        format!(
+            " {visible_first}–{visible_last} of {total}  ·  ↑/↓ PgUp/PgDn  ·  ‹/› click arrows or F7 for next/prev change "
+        )
+    };
     buf.set_string(
         inner.x,
         status_y,
@@ -1859,7 +1883,7 @@ impl Editor {
 }
 
 impl Editor {
-    /// Screen cell of the diff view's read-only caret (its selection head),
+    /// Screen cell of the diff view's caret (its selection head),
     /// clamped to the viewport. The exact inverse of `diff_hit_test`: feed
     /// it the same layout (`last_inner`, gutters, seam, scroll) so the
     /// blinking caret lands on the cell a click there would map back to.

@@ -2819,6 +2819,10 @@ impl App {
         }
         match self.focus {
             Pane::Editor => {
+                if self.editor.diff.is_some() {
+                    self.paste_diff_text(s);
+                    return false;
+                }
                 self.editor.paste_str(s, self.paste_reindent);
                 self.status = format!("Pasted {} chars", s.chars().count());
                 return true;

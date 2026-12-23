@@ -405,7 +405,7 @@ fn scm_diff_hunk_stage_unstage_and_commit_staged_hunk() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::ALT);
     let staged = git_stdout_untrimmed(tmp.path(), &["diff", "--cached"]);
     assert!(
         staged.contains("+LINE2") && !staged.contains("LINE18"),
@@ -420,7 +420,7 @@ fn scm_diff_hunk_stage_unstage_and_commit_staged_hunk() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::ALT);
     let staged = git_stdout_untrimmed(tmp.path(), &["diff", "--cached"]);
     assert!(
         !staged.contains("LINE2") && staged.contains("+LINE18"),
@@ -443,7 +443,7 @@ fn scm_diff_hunk_revert_confirms_or_cancels_on_n() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 1, 0);
-    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::ALT);
     assert!(
         std::fs::read_to_string(tmp.path().join("f.txt"))
             .unwrap()

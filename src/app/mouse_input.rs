@@ -839,9 +839,18 @@ impl App {
     /// (#956), in every tab of every editor group: a key or click that
     /// switched tabs or groups has left the line in the one it came from.
     pub(super) fn trim_auto_indents(&mut self) {
-        self.editor.trim_auto_indents(true);
+        // Typing into a diff leaves the insertion point in its text
+        // tab, even if that tab is behind the diff or in another group.
+        let editing = self
+            .editor
+            .diff
+            .as_ref()
+            .filter(|d| d.is_editing_right())
+            .and_then(|d| d.right_buffer)
+            .map(|(id, _)| id);
+        self.editor.trim_auto_indents(true, editing);
         for group in self.editor_layout.inactive_groups_mut() {
-            group.trim_auto_indents(false);
+            group.trim_auto_indents(false, editing);
         }
     }
 
