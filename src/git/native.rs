@@ -204,6 +204,13 @@ pub(super) fn lookup_repo_dirs(dir: &Path) -> RepoLookup {
                 common_dir,
             });
         }
+        if cur.join("HEAD").is_file()
+            && (cur.join("objects").is_dir()
+                || cur.join("commondir").is_file()
+                || cur.join("config").is_file())
+        {
+            return RepoLookup::Unknown;
+        }
         match cur.parent() {
             Some(parent) => cur = parent,
             None => return RepoLookup::NotInRepo,

@@ -4172,3 +4172,19 @@ fn cat_file_batch_serves_head_rev_subdir_and_invalidates_on_index_mutation() {
         Ok("v1\n")
     );
 }
+
+#[test]
+fn native_discovery_defers_bare_repositories_to_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("repo.git");
+    std::fs::create_dir(&bare).unwrap();
+    git_in(&bare, &["init", "--bare", "-q", "-b", "main"]);
+
+    assert_eq!(native::lookup_repo_dirs(&bare), native::RepoLookup::Unknown);
+    assert_eq!(
+        native::lookup_repo_dirs(&bare.join("hooks")),
+        native::RepoLookup::Unknown
+    );
+    assert_eq!(native::current_branch(&bare), None);
+    assert_eq!(current_branch(&bare).as_deref(), Some("main"));
+}
