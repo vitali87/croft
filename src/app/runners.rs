@@ -2309,7 +2309,7 @@ impl App {
         let text = self.editor.lines.join("\n");
         if let Some(next) = crate::notebook_kernel::set_kernelspec(&text, &spec) {
             self.editor
-                .replace_all_lines(next.lines().map(str::to_string).collect());
+                .replace_notebook_backing_lines(next.lines().map(str::to_string).collect());
         }
         if !self.notebook_kernels.contains_key(&path) {
             self.status = format!("Kernel: {} (starts on the next run)", spec.display);
@@ -2381,6 +2381,16 @@ impl App {
             .is_some_and(|m| m.notebook)
     }
 
+    /// Remap positional finished display targets in the active notebook's
+    /// kernel run after a structural cell change (#1048).
+    fn remap_notebook_finished(&mut self, map: impl FnMut(usize) -> Option<usize>) {
+        if let Some(path) = self.editor.path.as_ref()
+            && let Some(run) = self.notebook_kernels.get_mut(path)
+        {
+            run.remap_finished_indices(map);
+        }
+    }
+
     /// A cell has local undo until committed. The outer JSON history then
     /// takes it back as one edit, independently of the kernel's output.
     pub(super) fn notebook_history(&mut self, redo: bool) {
@@ -2393,12 +2403,22 @@ impl App {
             if if redo { ed.redo() } else { ed.undo() } {
                 self.editor.refresh_notebook_edit();
             }
-        } else if if redo {
-            self.editor.redo()
         } else {
-            self.editor.undo()
-        } {
-            self.editor.rebuild_notebook_preview();
+            if !self.notebook_can_reorder() {
+                return;
+            }
+            if if redo {
+                self.editor.redo()
+            } else {
+                self.editor.undo()
+            } {
+                if let Some(path) = self.editor.path.as_ref()
+                    && let Some(run) = self.notebook_kernels.get_mut(path)
+                {
+                    run.forget_positional_finished();
+                }
+                self.editor.rebuild_notebook_preview();
+            }
         }
     }
 
@@ -2438,6 +2458,8 @@ impl App {
         };
         let mut ed =
             crate::notebook_edit::NotebookCellEditor::from_source(idx, kind, lang, &source);
+        ed.cell_id = crate::notebook_edit::cell_id(&doc, idx);
+        ed.original_cell_count = count;
         ed.backing_dirty = self.editor.dirty;
         if let Some(md) = self.editor.markdown_preview.as_mut() {
             md.notebook_selected = idx;
@@ -2523,6 +2545,7 @@ impl App {
         if let Some((next, inserted_idx)) = crate::notebook_edit::insert_cell(&text, at, kind) {
             self.editor
                 .replace_all_lines(next.lines().map(str::to_string).collect());
+            self.remap_notebook_finished(|i| Some(if i >= inserted_idx { i + 1 } else { i }));
             if let Some(md) = self.editor.markdown_preview.as_mut() {
                 md.notebook_selected = inserted_idx;
             }
@@ -2553,6 +2576,11 @@ impl App {
         if let Some((next, next_sel)) = crate::notebook_edit::delete_cell(&text, sel) {
             self.editor
                 .replace_all_lines(next.lines().map(str::to_string).collect());
+            self.remap_notebook_finished(|i| match i.cmp(&sel) {
+                std::cmp::Ordering::Less => Some(i),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(i - 1),
+            });
             if let Some(md) = self.editor.markdown_preview.as_mut() {
                 md.notebook_selected = next_sel;
                 md.notebook_pending_d = false;
@@ -2582,6 +2610,15 @@ impl App {
         if let Some((next, new_idx)) = crate::notebook_edit::move_cell(&text, sel, delta) {
             self.editor
                 .replace_all_lines(next.lines().map(str::to_string).collect());
+            self.remap_notebook_finished(|i| {
+                Some(if i == sel {
+                    new_idx
+                } else if i == new_idx {
+                    sel
+                } else {
+                    i
+                })
+            });
             if let Some(md) = self.editor.markdown_preview.as_mut() {
                 md.notebook_selected = new_idx;
             }
@@ -2612,6 +2649,9 @@ impl App {
         if let Some(next) = crate::notebook_edit::change_cell_type(&text, sel, kind) {
             self.editor
                 .replace_all_lines(next.lines().map(str::to_string).collect());
+            if kind != crate::notebook_edit::CellKind::Code {
+                self.remap_notebook_finished(|i| (i != sel).then_some(i));
+            }
             self.editor.rebuild_notebook_preview();
             self.status = format!("Changed cell {} to {}", sel + 1, kind.label());
         } else if kind == crate::notebook_edit::CellKind::Code

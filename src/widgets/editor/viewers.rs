@@ -1324,6 +1324,7 @@ impl Editor {
             notebook_selected: 0,
             notebook_editing: None,
             notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
             media: true,
             source_map: Vec::new(),
@@ -1454,6 +1455,7 @@ impl Editor {
             notebook_selected: 0,
             notebook_editing: None,
             notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
             media: false,
             source_map: Vec::new(),
@@ -2906,6 +2908,7 @@ impl Editor {
             notebook_selected: 0,
             notebook_editing: None,
             notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: None,
             media: false,
             source_map,
@@ -2928,8 +2931,7 @@ impl Editor {
             .as_ref()
             .and_then(|m| m.notebook_editing.as_ref())
             && ed.dirty
-            && let Some(mut next) =
-                crate::notebook_edit::set_cell_source(&text, ed.cell_index, &ed.text())
+            && let Some((mut next, _)) = crate::notebook_edit::apply_cell_editor(&text, ed)
         {
             // The editor tracks the final newline separately from its lines.
             if next.ends_with('\n') {
@@ -2950,19 +2952,24 @@ impl Editor {
         else {
             return false;
         };
+        let mut committed_idx = None;
         if ed.dirty {
             let text = self.lines.join("\n");
-            let Some(next) =
-                crate::notebook_edit::set_cell_source(&text, ed.cell_index, &ed.text())
-            else {
+            let Some((next, idx)) = crate::notebook_edit::apply_cell_editor(&text, &ed) else {
                 self.markdown_preview.as_mut().unwrap().notebook_editing = Some(ed);
                 return false;
             };
+            committed_idx = Some(idx);
             // The undo snapshot should restore the state of the backing file.
             self.set_dirty(ed.backing_dirty);
             self.replace_all_lines(next.lines().map(str::to_string).collect());
         }
         self.rebuild_notebook_preview();
+        if let (Some(idx), Some(md)) = (committed_idx, self.markdown_preview.as_mut())
+            && !md.notebook_cells.is_empty()
+        {
+            md.notebook_selected = idx.min(md.notebook_cells.len() - 1);
+        }
         true
     }
 
@@ -3000,8 +3007,27 @@ impl Editor {
         md.wrap_key = (0, 0);
         ed.reveal_caret = true;
         ed.dirty = ed.text() != ed.original;
+        ed.edit_rev = ed.edit_rev.wrapping_add(1);
+        ed.last_edit_at = Some(std::time::Instant::now());
         let dirty = ed.dirty || ed.backing_dirty;
         self.set_dirty(dirty);
+    }
+
+    /// Replace the notebook's backing JSON lines while an inline cell editor
+    /// may be open (kernel outputs, kernelspec selection): records the backing
+    /// file as dirty independently of the draft so reverting the draft or
+    /// undoing a source commit never clears an unsaved backing change (#1048).
+    pub(crate) fn replace_notebook_backing_lines(&mut self, lines: Vec<String>) {
+        if let Some(ed) = self
+            .markdown_preview
+            .as_mut()
+            .and_then(|md| md.notebook_editing.as_mut())
+        {
+            let before = ed.backing_dirty;
+            ed.backing_dirty = true;
+            self.set_dirty(before);
+        }
+        self.replace_all_lines(lines);
     }
 
     /// Build (or rebuild) the rendered notebook view (#180) over the
@@ -3019,17 +3045,8 @@ impl Editor {
     /// reopening as JSON and undo, and the preview reuses the parsed value.
     pub(crate) fn apply_notebook_outputs(&mut self, doc: &serde_json::Value, running: Vec<usize>) {
         let text = crate::notebook_kernel::render(doc);
-        if let Some(ed) = self
-            .markdown_preview
-            .as_mut()
-            .and_then(|md| md.notebook_editing.as_mut())
-        {
-            let before = ed.backing_dirty;
-            ed.backing_dirty = true;
-            self.set_dirty(before);
-        }
         self.notebook_running = running;
-        self.replace_all_lines(text.lines().map(str::to_string).collect());
+        self.replace_notebook_backing_lines(text.lines().map(str::to_string).collect());
         if let Some(scroll) = self
             .markdown_preview
             .as_ref()
@@ -3062,16 +3079,29 @@ impl Editor {
             .get("cells")
             .and_then(|cs| cs.as_array())
             .map_or(0, Vec::len);
-        let selected = if cell_total == 0 {
+        let mut selected = if cell_total == 0 {
             0
         } else {
             prev_selected.min(cell_total - 1)
         };
-        if prev_editing
-            .as_ref()
-            .is_some_and(|e| e.cell_index >= cell_total)
-        {
-            prev_editing = None;
+        if let Some(ed) = prev_editing.as_mut() {
+            match crate::notebook_edit::reconcile_cell_target(doc, ed) {
+                crate::notebook_edit::CellTarget::Index(new_idx) => {
+                    ed.cell_index = new_idx;
+                    ed.original_cell_count = cell_total;
+                    ed.detached = false;
+                    selected = new_idx;
+                }
+                crate::notebook_edit::CellTarget::Detached { insert_at } => {
+                    if ed.dirty {
+                        ed.detached = true;
+                        ed.cell_index = insert_at;
+                        ed.original_cell_count = cell_total;
+                    } else {
+                        prev_editing = None;
+                    }
+                }
+            }
         }
         let base = self
             .path
@@ -3121,6 +3151,7 @@ impl Editor {
             notebook_selected: selected,
             notebook_editing: prev_editing,
             notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: None,
             media: false,
             source_map: Vec::new(),
@@ -3565,6 +3596,9 @@ impl Editor {
                 .map(|run| visual_row(run.first_line))
                 .collect();
             md.wrap_key = (md.built_seq, text_area.width);
+        }
+        if let Some(idx) = md.notebook_pending_reveal.take() {
+            md.reveal_notebook_cell(idx, usize::from(text_area.height), max_scroll);
         }
         if let Some(ed) = md.notebook_editing.as_mut()
             && (std::mem::take(&mut ed.reveal_caret) || md.last_area != text_area)

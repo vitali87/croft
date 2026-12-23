@@ -59,6 +59,9 @@ pub struct MarkdownPreview {
     pub notebook_editing: Option<crate::notebook_edit::NotebookCellEditor>,
     /// Armed first `d` of Jupyter's `dd` delete-cell chord in command mode (#1048).
     pub notebook_pending_d: bool,
+    /// Notebook cell index to scroll into view once `row_of_line` is populated
+    /// by the next frame render (#1048).
+    pub notebook_pending_reveal: Option<usize>,
     /// Frame truth, written by the editor's render: one entry per painted
     /// visual row of `last_area`, each holding that row's cell symbols by
     /// SCREEN COLUMN. Per-column (not a joined string) keeps wide glyphs
@@ -168,18 +171,32 @@ impl MarkdownPreview {
     }
 
     /// Scroll the notebook preview so cell `idx`'s header sits inside the
-    /// viewport (#1048).
+    /// viewport (#1048). If `row_of_line` has not yet been built for the
+    /// current preview, defer the reveal until the next render frame computes
+    /// wrapped visual rows.
     pub fn scroll_notebook_cell_into_view(&mut self, idx: usize) {
+        if self.row_of_line.is_empty() {
+            self.notebook_pending_reveal = Some(idx);
+            return;
+        }
+        self.notebook_pending_reveal = None;
+        self.reveal_notebook_cell(idx, self.last_area.height as usize, u16::MAX);
+    }
+
+    /// Scroll cell `idx`'s visual row into a viewport of `height` rows,
+    /// clamping to `max_scroll` (#1048).
+    pub fn reveal_notebook_cell(&mut self, idx: usize, height: usize, max_scroll: u16) {
         let Some(&(start, _)) = self.notebook_cells.get(idx) else {
             return;
         };
-        let row = self.row_of_line.get(start).copied().unwrap_or(start);
-        let h = self.last_area.height as usize;
+        let Some(&row) = self.row_of_line.get(start) else {
+            return;
+        };
         let scroll = self.scroll as usize;
         if row < scroll {
-            self.scroll = row.min(u16::MAX as usize) as u16;
-        } else if h > 0 && row >= scroll + h {
-            self.scroll = row.saturating_sub(h / 3).min(u16::MAX as usize) as u16;
+            self.scroll = row.min(usize::from(max_scroll)) as u16;
+        } else if height > 0 && row >= scroll + height {
+            self.scroll = row.saturating_sub(height / 3).min(usize::from(max_scroll)) as u16;
         }
     }
 
@@ -4025,6 +4042,7 @@ mod preview_selection_tests {
             notebook_selected: 0,
             notebook_editing: None,
             notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: None,
             media: false,
             source_map: Vec::new(),

@@ -334,12 +334,37 @@ pub fn render_with_cells(
         .fg(theme.ui(Color::Rgb(0xe5, 0xc0, 0x7b)))
         .add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(theme.ui(DIM));
+    let detached_editor = editing.filter(|e| e.detached);
+    let mut detached_rendered = false;
+    let render_detached =
+        |ed: &crate::notebook_edit::NotebookCellEditor,
+         lines: &mut Vec<Line<'static>>,
+         edit_first_line: &mut Option<usize>,
+         registry: &mut crate::highlight::LangRegistry| {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "▌ EDITING {} cell (original removed — Esc re-inserts)",
+                    ed.kind.label()
+                ),
+                edit_badge,
+            )));
+            *edit_first_line = Some(lines.len());
+            lines.extend(ed.render_lines(theme, registry));
+            lines.push(Line::default());
+        };
     for (index, cell) in cells.iter().enumerate() {
+        if let Some(ed) = detached_editor
+            && !detached_rendered
+            && index == ed.cell_index
+        {
+            render_detached(ed, &mut lines, &mut edit_first_line, registry);
+            detached_rendered = true;
+        }
         let cell_start = lines.len();
         let kind = cell.get("cell_type").and_then(|v| v.as_str()).unwrap_or("");
         let source = cell.get("source").map(joined).unwrap_or_default();
         let is_selected = selected == Some(index);
-        let editor = editing.filter(|e| e.cell_index == index);
+        let editor = editing.filter(|e| !e.detached && e.cell_index == index);
         if let Some(ed) = editor
             && kind != "code"
         {
@@ -472,7 +497,11 @@ pub fn render_with_cells(
         }
         cell_ranges.push((cell_start, lines.len()));
     }
-    if cells.is_empty() {
+    if let Some(ed) = detached_editor
+        && !detached_rendered
+    {
+        render_detached(ed, &mut lines, &mut edit_first_line, registry);
+    } else if cells.is_empty() {
         lines.push(Line::from(Span::styled(
             "Empty notebook · a/b insert a cell",
             dim,

@@ -423,7 +423,12 @@ impl App {
         // navigation scrolls the preview and every other key is swallowed
         // (no invisible edits). Cmd+Shift+V above flips back to the source.
         if self.editor.markdown_preview.is_some() {
-            if self.preview_link_key(key) {
+            let notebook_editing = self
+                .editor
+                .markdown_preview
+                .as_ref()
+                .is_some_and(|m| m.notebook && m.notebook_editing.is_some());
+            if !notebook_editing && self.preview_link_key(key) {
                 return;
             }
             // Copy Path / Copy Relative Path first: their chords are

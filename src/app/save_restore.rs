@@ -2209,16 +2209,31 @@ impl App {
         let Some(ed) = self.editor.editors.get(idx).filter(|e| holds_unsaved(e)) else {
             return false;
         };
+        let ed_has_nb = ed
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|m| m.notebook_editing.as_ref().is_some_and(|nb| nb.dirty));
         !self
             .editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .any(|other| {
-                !std::ptr::eq(other, ed)
-                    && other.dirty
-                    && other.path.is_some()
-                    && other.path == ed.path
-                    && other.lines == ed.lines
+                if std::ptr::eq(other, ed)
+                    || !other.dirty
+                    || other.path.is_none()
+                    || other.path != ed.path
+                {
+                    return false;
+                }
+                let other_has_nb = other
+                    .markdown_preview
+                    .as_ref()
+                    .is_some_and(|m| m.notebook_editing.as_ref().is_some_and(|nb| nb.dirty));
+                if ed_has_nb || other_has_nb {
+                    other.text_with_notebook_edit() == ed.text_with_notebook_edit()
+                } else {
+                    other.lines == ed.lines
+                }
             })
     }
 
@@ -2266,6 +2281,17 @@ impl App {
             any = true;
             ed.path.hash(&mut h);
             ed.edit_seq.hash(&mut h);
+            // Inline notebook edits leave `edit_seq` untouched until commit
+            // (#1048); hash their own revision so hot exit backs up each edit.
+            if let Some(nb) = ed
+                .markdown_preview
+                .as_ref()
+                .and_then(|m| m.notebook_editing.as_ref())
+            {
+                nb.cell_index.hash(&mut h);
+                nb.edit_rev.hash(&mut h);
+                nb.dirty.hash(&mut h);
+            }
             // A grid's edits leave the text untouched (#1593), and the cell
             // being typed into is in no cell yet.
             if let Some(view) = &ed.sheet {
@@ -2318,7 +2344,14 @@ impl App {
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .filter(|e| holds_unsaved(e))
-            .filter_map(|e| e.last_edit_at)
+            .filter_map(|e| {
+                let nb = e
+                    .markdown_preview
+                    .as_ref()
+                    .and_then(|m| m.notebook_editing.as_ref())
+                    .and_then(|nb| nb.last_edit_at);
+                e.last_edit_at.max(nb)
+            })
             .max()
     }
 
@@ -2341,6 +2374,10 @@ impl App {
                     && e.path.is_some()
                     && !e.scratch
                     && !e.has_non_text_view()
+                    && !e
+                        .markdown_preview
+                        .as_ref()
+                        .is_some_and(|m| m.notebook_editing.is_some())
                     && !e.disk_conflict
                     && !e.deleted_on_disk()
                     && !e.encoding_loss

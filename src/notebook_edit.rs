@@ -79,6 +79,28 @@ pub fn cell_info(doc: &serde_json::Value, idx: usize) -> Option<(CellKind, Strin
     Some((kind, source))
 }
 
+/// Optional nbformat 4.5+ cell ID of cell `idx`.
+pub fn cell_id(doc: &serde_json::Value, idx: usize) -> Option<String> {
+    doc.get("cells")?
+        .as_array()?
+        .get(idx)?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Result of matching an open inline [`NotebookCellEditor`] against the latest
+/// notebook JSON after remote or background updates (#1048).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellTarget {
+    /// The edited cell is present at this index.
+    Index(usize),
+    /// The edited cell was deleted or shifted ambiguously; committing must
+    /// re-insert the pending source at `insert_at` instead of overwriting a
+    /// neighbouring cell.
+    Detached { insert_at: usize },
+}
+
 /// Syntax language declared by the notebook's kernelspec (defaults to Python).
 pub fn notebook_lang(doc: &serde_json::Value) -> Option<LangKind> {
     let name = doc
@@ -98,33 +120,125 @@ pub fn set_cell_source(ipynb_json: &str, idx: usize, new_source: &str) -> Option
     Some(render(&doc))
 }
 
+fn new_cell_value(
+    kind: CellKind,
+    source: &str,
+    needs_id: bool,
+    preferred_id: Option<&str>,
+    existing: &[serde_json::Value],
+) -> Option<serde_json::Value> {
+    let mut cell = serde_json::json!({
+        "cell_type": kind.as_str(),
+        "metadata": {},
+        "source": lines_of(source),
+    });
+    if kind == CellKind::Code {
+        cell["execution_count"] = serde_json::Value::Null;
+        cell["outputs"] = serde_json::json!([]);
+    }
+    if let Some(id) = preferred_id
+        && existing
+            .iter()
+            .all(|other| other["id"].as_str() != Some(id))
+    {
+        cell["id"] = id.into();
+    } else if needs_id {
+        // New cells in nbformat 4.5+ need a unique id. Do not reuse the
+        // position of a deleted cell that may still have output in flight.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let id = (0..=existing.len())
+            .map(|i| format!("croft-{now:x}-{i:x}"))
+            .find(|id| {
+                existing
+                    .iter()
+                    .all(|other| other["id"].as_str() != Some(id))
+            })?;
+        cell["id"] = id.into();
+    }
+    Some(cell)
+}
+
+/// Locate the backing cell belonging to `ed` inside `doc`, tracking cell IDs
+/// (nbformat 4.5+) or matching original `(cell_type, source)` when cells lack
+/// IDs (#1048). Never maps onto an unrelated neighbouring cell after a remote
+/// insert or delete.
+pub fn reconcile_cell_target(doc: &serde_json::Value, ed: &NotebookCellEditor) -> CellTarget {
+    let Some(cells) = doc.get("cells").and_then(|v| v.as_array()) else {
+        return CellTarget::Detached { insert_at: 0 };
+    };
+    if let Some(id) = ed.cell_id.as_deref() {
+        return match cells
+            .iter()
+            .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(id))
+        {
+            Some(pos) => CellTarget::Index(pos),
+            None => CellTarget::Detached {
+                insert_at: ed.cell_index.min(cells.len()),
+            },
+        };
+    }
+    let matches_original = |cell: &serde_json::Value| -> bool {
+        cell.get("cell_type")
+            .and_then(|v| v.as_str())
+            .map(CellKind::from_str)
+            == Some(ed.kind)
+            && cell.get("source").map(joined).unwrap_or_default() == ed.original
+    };
+    let mut matches = cells
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| matches_original(c).then_some(i));
+    if let Some(first) = matches.next() {
+        if matches.next().is_none() {
+            return CellTarget::Index(first);
+        }
+        if !ed.detached
+            && cells.len() == ed.original_cell_count
+            && cells.get(ed.cell_index).is_some_and(matches_original)
+        {
+            return CellTarget::Index(ed.cell_index);
+        }
+    }
+    CellTarget::Detached {
+        insert_at: ed.cell_index.min(cells.len()),
+    }
+}
+
+/// Apply `ed`'s pending source to `ipynb_json`, reconciling its target cell
+/// against remote structural edits. If the original cell disappeared, re-insert
+/// the edited cell instead of overwriting a neighbour or discarding the draft.
+pub fn apply_cell_editor(ipynb_json: &str, ed: &NotebookCellEditor) -> Option<(String, usize)> {
+    let mut doc: serde_json::Value = parse(ipynb_json)?;
+    let target = reconcile_cell_target(&doc, ed);
+    let needs_id = doc["nbformat_minor"].as_u64().is_some_and(|v| v >= 5);
+    let cells = doc.get_mut("cells")?.as_array_mut()?;
+    let idx = match target {
+        CellTarget::Index(idx) => {
+            let cell = cells.get_mut(idx)?;
+            cell.as_object_mut()?
+                .insert(String::from("source"), lines_of(&ed.text()));
+            idx
+        }
+        CellTarget::Detached { insert_at } => {
+            let pos = insert_at.min(cells.len());
+            let cell = new_cell_value(ed.kind, &ed.text(), needs_id, ed.cell_id.as_deref(), cells)?;
+            cells.insert(pos, cell);
+            pos
+        }
+    };
+    Some((render(&doc), idx))
+}
+
 /// Insert a fresh empty cell of `kind` at `at` (clamped to `0..=cells.len()`).
 pub fn insert_cell(ipynb_json: &str, at: usize, kind: CellKind) -> Option<(String, usize)> {
     let mut doc: serde_json::Value = parse(ipynb_json)?;
     let needs_id = doc["nbformat_minor"].as_u64().is_some_and(|v| v >= 5);
     let cells = doc.get_mut("cells")?.as_array_mut()?;
     let pos = at.min(cells.len());
-    let mut cell = serde_json::json!({
-        "cell_type": kind.as_str(),
-        "metadata": {},
-        "source": [],
-    });
-    if kind == CellKind::Code {
-        cell["execution_count"] = serde_json::Value::Null;
-        cell["outputs"] = serde_json::json!([]);
-    }
-    // New cells in nbformat 4.5+ need a unique id. Do not reuse the
-    // position of a deleted cell that may still have output in flight.
-    if needs_id {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let id = (0..=cells.len())
-            .map(|i| format!("croft-{now:x}-{i:x}"))
-            .find(|id| cells.iter().all(|other| other["id"].as_str() != Some(id)))?;
-        cell["id"] = id.into();
-    }
+    let cell = new_cell_value(kind, "", needs_id, None, cells)?;
     cells.insert(pos, cell);
     Some((render(&doc), pos))
 }
@@ -233,6 +347,15 @@ pub fn clear_all_outputs(ipynb_json: &str) -> Option<String> {
 #[derive(Clone, Debug)]
 pub struct NotebookCellEditor {
     pub cell_index: usize,
+    /// Stable nbformat 4.5+ cell id when the cell had one at edit start.
+    pub cell_id: Option<String>,
+    /// Cell count when the editor opened (or last reconciled), used to detect
+    /// ambiguous structural shifts in ID-less notebooks.
+    pub original_cell_count: usize,
+    /// True when the backing cell was removed or became ambiguous under a
+    /// remote edit; committing re-inserts the draft instead of overwriting a
+    /// neighbour.
+    pub detached: bool,
     pub kind: CellKind,
     pub lang: Option<LangKind>,
     pub lines: Vec<String>,
@@ -245,6 +368,11 @@ pub struct NotebookCellEditor {
     pub original: String,
     /// Dirty state of the JSON itself, including any kernel batch since Enter.
     pub backing_dirty: bool,
+    /// Monotonic revision bumped on inline edits so hot-exit sees each change
+    /// without bumping the backing buffer's `edit_seq`.
+    pub edit_rev: u64,
+    /// Timestamp of the latest inline edit for hot-exit settling.
+    pub last_edit_at: Option<std::time::Instant>,
     /// The source region in the last render. Only this region changes on a keystroke.
     pub rendered_len: usize,
     pub reveal_caret: bool,
@@ -277,12 +405,17 @@ impl NotebookCellEditor {
         let last_col = lines.get(last_row).map_or(0, |l| l.chars().count());
         Self {
             cell_index,
+            cell_id: None,
+            original_cell_count: 0,
+            detached: false,
             kind,
             lang,
             original: lines.join("\n"),
             rendered_len: lines.len(),
             reveal_caret: true,
             backing_dirty: false,
+            edit_rev: 0,
+            last_edit_at: None,
             lines,
             cursor_row: last_row,
             cursor_col: last_col,

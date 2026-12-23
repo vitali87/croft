@@ -1731,6 +1731,14 @@ impl Editor {
     /// fixes applied to the buffer first, as a save applies them. None when
     /// writing them would lose characters (see `SaveOutcome::EncodingLoss`).
     pub fn prepare_bytes_for_save(&mut self) -> Option<Vec<u8>> {
+        if self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| md.notebook_editing.is_some())
+            && !self.commit_notebook_edit()
+        {
+            return None;
+        }
         self.apply_editorconfig_on_save(SaveReason::Explicit);
         let content = self.content_for_disk();
         let (encoded, had_errors) = self.encode_for_disk(&content);

@@ -1165,3 +1165,341 @@ fn notebook_double_click_unicode_hit_testing_and_long_cell_caret() {
         .unwrap();
     assert!(app.editor.lines.join("\n").contains("界!"));
 }
+
+#[test]
+fn notebook_inline_tab_wrapped_reveal_sudo_save_hot_exit_and_autosave() {
+    let (_tmp, mut app, path, _kernel, _) = notebook_with_kernel("python3");
+    // Seed a notebook with a long wrapped cell 0 followed by cell 1 so cell 1
+    // sits well below built-line indices once wrapped at width 40.
+    let long_md = "wrapped prose ".repeat(40);
+    let nb = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 4,
+        "metadata": { "kernelspec": { "name": "python3", "language": "python" } },
+        "cells": [
+            { "cell_type": "markdown", "metadata": {}, "source": [long_md] },
+            { "cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["x = 1"] }
+        ]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&nb).unwrap()).unwrap();
+    app.editor.open(&path).unwrap();
+    draw(&mut app, 40, 12);
+
+    // 1. Selecting cell 1 after wrapped cell 0 defers reveal until row_of_line
+    //    is computed on render, placing cell 1's visual row in view.
+    app.notebook_select_cell(1);
+    assert_eq!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_pending_reveal,
+        Some(1)
+    );
+    draw(&mut app, 40, 12);
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    assert_eq!(md.notebook_pending_reveal, None);
+    let cell1_visual_row = md.row_of_line[md.notebook_cells[1].0];
+    assert!(
+        cell1_visual_row >= usize::from(md.scroll)
+            && cell1_visual_row < usize::from(md.scroll) + usize::from(md.last_area.height),
+        "cell 1 visual row {cell1_visual_row} should be inside scroll {}..{}",
+        md.scroll,
+        md.scroll + md.last_area.height
+    );
+
+    // 2. Unmodified Tab in inline edit inserts indentation (not preview link nav).
+    app.notebook_start_edit(Some(1));
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        !app.status.contains("No links"),
+        "Tab must not hit preview link navigation while editing: {}",
+        app.status
+    );
+    assert_eq!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .as_ref()
+            .unwrap()
+            .text(),
+        "    x = 1"
+    );
+
+    // 3. Hot exit fingerprint and edit time advance on further inline edits
+    //    without bumping backing edit_seq, and auto-save deadline stays None.
+    let stamp1 = app.unsaved_stamp();
+    let t1 = app.newest_unsaved_edit();
+    assert!(stamp1.is_some() && t1.is_some());
+    app.auto_save = true;
+    assert!(
+        app.next_auto_save_deadline().is_none(),
+        "auto-save must not schedule a deadline while inline cell editing is open"
+    );
+    let seq_before = app.editor.edit_seq;
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, " + 2");
+    assert_eq!(seq_before, app.editor.edit_seq);
+    assert_ne!(
+        stamp1,
+        app.unsaved_stamp(),
+        "subsequent inline typing must change unsaved_stamp for hot exit"
+    );
+
+    // 4. Split with identical backing lines but no pending inline edit must NOT
+    //    suppress the unsaved close prompt on the split with the pending edit.
+    let mut clone_ed = crate::widgets::editor::Editor::new();
+    clone_ed.open(&path).unwrap();
+    clone_ed.lines = app.editor.lines.clone();
+    clone_ed.dirty = true;
+    app.editor.editors.push(clone_ed);
+    assert!(
+        app.tab_would_lose_edits(0),
+        "closing a tab with distinct pending notebook edit must still warn"
+    );
+    app.editor.editors.pop();
+
+    // 5. prepare_bytes_for_save (File: Save with Sudo) commits pending edits.
+    let bytes = app
+        .editor
+        .prepare_bytes_for_save()
+        .expect("sudo save bytes");
+    let saved = String::from_utf8(bytes).unwrap();
+    assert!(
+        saved.contains("    x = 1 + 2"),
+        "prepare_bytes_for_save must commit pending inline notebook edit: {saved}"
+    );
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .is_none()
+    );
+}
+
+#[test]
+fn notebook_pending_undo_guard_finished_display_remap_and_kernel_dirty() {
+    use crate::notebook_kernel::{Event, KernelSpec, code_cells};
+    let (_tmp, mut app, path, kernel, _) = notebook_with_kernel("python3");
+    let nb = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 4,
+        "metadata": { "kernelspec": { "name": "python3", "language": "python" } },
+        "cells": [
+            {
+                "cell_type": "code",
+                "execution_count": null,
+                "metadata": {},
+                "outputs": [],
+                "source": ["display('A')"]
+            },
+            {
+                "cell_type": "code",
+                "execution_count": null,
+                "metadata": {},
+                "outputs": [],
+                "source": ["display('B')"]
+            }
+        ]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&nb).unwrap()).unwrap();
+    app.editor.open(&path).unwrap();
+    draw(&mut app, 90, 24);
+
+    // 1. Run cell 0 and cell 1 to completion with display_data outputs.
+    let cells = code_cells(&app.editor.lines.join("\n"));
+    app.run_notebook_cells(cells);
+    for (id, label) in [("0-1", "A1"), ("1-2", "B1")] {
+        kernel
+            .send(Event::Output {
+                id: id.into(),
+                output: serde_json::json!({
+                    "output_type": "display_data",
+                    "data": { "text/plain": [label] },
+                    "metadata": {}
+                }),
+            })
+            .unwrap();
+        kernel
+            .send(Event::Done {
+                id: id.into(),
+                execution_count: Some(1),
+                status: "ok".into(),
+            })
+            .unwrap();
+    }
+    assert!(app.poll_notebook_kernels());
+
+    // 2. Move cell 0 below cell 1 (swap 0 <-> 1) in this ID-less notebook.
+    //    A later update_display_data for run "0-1" must land on cell 1 (A),
+    //    never overwriting cell 0 (B).
+    app.notebook_select_cell(0);
+    app.notebook_move_cell(1);
+    kernel
+        .send(Event::Update {
+            id: "0-1".into(),
+            index: 0,
+            output: serde_json::json!({
+                "output_type": "display_data",
+                "data": { "text/plain": ["A2"] },
+                "metadata": {}
+            }),
+        })
+        .unwrap();
+    assert!(app.poll_notebook_kernels());
+    let doc = crate::notebook::parse(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(doc["cells"][0]["source"][0], "display('B')");
+    assert_eq!(doc["cells"][0]["outputs"][0]["data"]["text/plain"][0], "B1");
+    assert_eq!(doc["cells"][1]["source"][0], "display('A')");
+    assert_eq!(doc["cells"][1]["outputs"][0]["data"]["text/plain"][0], "A2");
+
+    // 3. Queue a run while kernel is busy: document Undo must be blocked so
+    //    it cannot reorder cells under pending runs, while local inline edit
+    //    undo remains unrestricted.
+    let cell0 = crate::notebook_kernel::code_cell(&app.editor.lines.join("\n"), 0).unwrap();
+    app.run_notebook_cells(vec![cell0]);
+    let before_undo = app.editor.lines.clone();
+    app.notebook_history(false);
+    assert_eq!(app.editor.lines, before_undo);
+    assert!(app.status.contains("queued cells"));
+    app.notebook_start_edit(Some(0));
+    app.handle_paste(" # tmp");
+    app.notebook_history(false);
+    assert_eq!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .as_ref()
+            .unwrap()
+            .text(),
+        "display('B')"
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+
+    // Finish the queued run and verify kernelspec selection while inline
+    // editing keeps the tab dirty even if the inline draft reverts to original.
+    kernel
+        .send(Event::Done {
+            id: "0-3".into(),
+            execution_count: Some(2),
+            status: "ok".into(),
+        })
+        .unwrap();
+    assert!(app.poll_notebook_kernels());
+    app.save_all();
+    assert!(!app.editor.dirty);
+    app.notebook_start_edit(Some(0));
+    app.handle_paste(" # edit");
+    app.kernel_choice = Some((
+        path.clone(),
+        vec![KernelSpec {
+            name: String::from("py312"),
+            display: String::from("Python 3.12"),
+            language: String::from("python"),
+        }],
+        None,
+    ));
+    app.choose_notebook_kernel("py312");
+    // Revert inline draft back to original source: kernelspec change must
+    // keep the tab dirty!
+    app.notebook_history(false);
+    assert!(
+        !app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .as_ref()
+            .unwrap()
+            .dirty
+    );
+    assert!(
+        app.editor.dirty,
+        "reverting inline draft must not mark tab clean after kernelspec change"
+    );
+}
+
+#[test]
+fn notebook_inline_editor_reconciles_remote_insert_and_delete() {
+    let (_tmp, mut app, path, _kernel, _) = notebook_with_kernel("python3");
+    let nb = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": { "kernelspec": { "name": "python3", "language": "python" } },
+        "cells": [
+            { "id": "c-0", "cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["a = 1"] },
+            { "id": "c-1", "cell_type": "code", "execution_count": null, "metadata": {}, "outputs": [], "source": ["b = 2"] }
+        ]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&nb).unwrap()).unwrap();
+    app.editor.open(&path).unwrap();
+    draw(&mut app, 90, 24);
+
+    // Start editing c-1 (index 1) and make a local edit.
+    app.notebook_start_edit(Some(1));
+    type_keys(&mut app, " + 10");
+
+    // Simulate a remote peer inserting a cell at index 0.
+    let (shifted, _) = crate::notebook_edit::insert_cell(
+        &app.editor.lines.join("\n"),
+        0,
+        crate::notebook_edit::CellKind::Code,
+    )
+    .unwrap();
+    app.editor
+        .replace_all_lines(shifted.lines().map(str::to_string).collect());
+    draw(&mut app, 90, 24);
+    assert_eq!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .as_ref()
+            .unwrap()
+            .cell_index,
+        2,
+        "inline editor must follow cell c-1 after remote insert at 0"
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    let doc = crate::notebook::parse(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(doc["cells"][1]["source"][0], "a = 1");
+    assert_eq!(doc["cells"][2]["id"], "c-1");
+    assert_eq!(doc["cells"][2]["source"][0], "b = 2 + 10");
+
+    // Now edit c-1 again, and have a remote peer delete c-1 while our draft is
+    // dirty. Our draft must NOT be dropped and must NOT overwrite a neighbour.
+    app.notebook_start_edit(Some(2));
+    type_keys(&mut app, " + 20");
+    let (deleted, _) = crate::notebook_edit::delete_cell(&app.editor.lines.join("\n"), 2).unwrap();
+    app.editor
+        .replace_all_lines(deleted.lines().map(str::to_string).collect());
+    draw(&mut app, 90, 24);
+    let ed = app
+        .editor
+        .markdown_preview
+        .as_ref()
+        .unwrap()
+        .notebook_editing
+        .as_ref()
+        .expect("dirty draft must survive remote deletion of its cell");
+    assert!(ed.detached);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    let doc = crate::notebook::parse(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(doc["cells"].as_array().unwrap().len(), 3);
+    assert_eq!(doc["cells"][1]["source"][0], "a = 1");
+    assert_eq!(doc["cells"][2]["source"][0], "b = 2 + 10 + 20");
+}
