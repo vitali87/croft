@@ -792,6 +792,25 @@ impl App {
             ));
         }
         let mut menu = ContextMenu::flat(at, items, self.tree.root.clone());
+        if let Some(session) = self.debug.sessions.focused()
+            && let Some(inspection) = session.paused_inspection()
+            && let Some(path) = self.editor.path.as_ref()
+            && self.editor_is_text()
+        {
+            let action = |jump| MenuAction::DebugCursorAt {
+                path: path.clone(),
+                line: row + 1,
+                inspection,
+                jump,
+            };
+            menu.items.push(MenuEntry::Separator);
+            menu.items
+                .push(MenuEntry::item("Run to Cursor", action(false)));
+            if session.can_jump_to_cursor() {
+                menu.items
+                    .push(MenuEntry::item("Jump to Cursor", action(true)));
+            }
+        }
         // Then the clipboard and the palette, as VS Code's editor
         // menu ends (#1117): the way to copy where the keys are
         // awkward (Linux terminals, the `croft web` canvas).

@@ -903,6 +903,14 @@ enum MenuAction {
     ToggleBreakpointAt {
         line: usize,
     },
+    /// The clicked source line and the inspection that offered it. A jump
+    /// skips intervening statements while Run to Cursor executes them.
+    DebugCursorAt {
+        path: PathBuf,
+        line: usize,
+        inspection: u64,
+        jump: bool,
+    },
     /// Editor gutter: open the breakpoint-condition editor for 1-based `line`,
     /// creating the breakpoint if absent. VS Code's "Add Conditional
     /// Breakpoint" / "Edit Condition".

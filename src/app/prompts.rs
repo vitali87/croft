@@ -1229,9 +1229,18 @@ impl App {
             ListPurpose::LaunchInput => {
                 self.answer_input(row.id.clone());
             }
-            ListPurpose::StepInTarget => {
+            ListPurpose::StepInTarget { inspection } => {
                 if let Ok(target) = row.id.parse::<i64>() {
-                    self.debug_step_into(Some(target));
+                    if self
+                        .debug
+                        .sessions
+                        .focused()
+                        .is_some_and(|s| s.matches_step_in_inspection(inspection))
+                    {
+                        self.debug_step_into(Some(target));
+                    } else {
+                        self.status = "The paused frame changed. Reopen Step Into Target.".into();
+                    }
                 }
             }
             ListPurpose::DebugConfigRequest => {

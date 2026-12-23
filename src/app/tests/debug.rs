@@ -4105,6 +4105,72 @@ fn exception_info_names_exception_while_stopped_and_ignores_late_answer_after_co
     assert!(!feedback.contains("KeyError"), "feedback: {feedback}");
 }
 
+/// #1403: both kinds of rejection keep the original stop. The menu
+/// uses its clicked line even if the caret is somewhere else, and an
+/// action left over from an old stop is harmless.
+#[test]
+fn jump_to_cursor_moves_the_marker_only_after_the_adapter_stops() {
+    use crate::widgets::command_palette::Command;
+    if !has_python3() {
+        return;
+    }
+    let (tmp, src, _, session) = crate::dap::session::tests::goto_targets_session(true, false);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&src));
+    app.focus_pane(Pane::Editor);
+    let title = "Debug: Jump to Cursor";
+    assert!(!run_palette_row_titled(&mut app, title));
+    app.run_command(Command::DebugJumpToCursor);
+    assert_eq!(app.status, "Jump to Cursor: no debug session");
+    app.debug.sessions.push("app.py", session);
+    let start = (src.clone(), 1);
+    poll_until(&mut app, |a| a.editor.stop_line.as_ref() == Some(&start));
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.editor.cursor_row = 4;
+    assert!(run_palette_row_titled(&mut app, title));
+    poll_until(&mut app, |a| a.status == "Can't jump to line 5");
+    assert_eq!(app.status, "Can't jump to line 5");
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.editor.cursor_row = 5;
+    app.handle_key(key(
+        KeyCode::F(10),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    poll_until(&mut app, |a| a.status == "Can't jump to line 6");
+    assert_eq!(app.status, "Can't jump to line 6");
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.open_text_menu(6, 0, (10, 10));
+    let menu = app.context_menu.take().unwrap();
+    assert!(menu_action_of(&menu.items, "Run to Cursor").is_some());
+    let action = menu_action_of(&menu.items, "Jump to Cursor")
+        .unwrap()
+        .clone();
+    app.dispatch_menu_action(action.clone(), src.clone());
+    let jumped = (src.clone(), 7);
+    poll_until(&mut app, |a| a.editor.stop_line.as_ref() == Some(&jumped));
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&jumped));
+    assert_eq!(app.run_debug.feedback.as_deref(), Some("Paused (goto)"));
+    app.dispatch_menu_action(action, src.clone());
+    assert!(app.status.contains("paused frame changed"));
+
+    app.debug.sessions.focused_mut().unwrap().capabilities = serde_json::json!({});
+    app.open_text_menu(6, 0, (10, 10));
+    let menu = app.context_menu.take().unwrap();
+    assert!(menu_action_of(&menu.items, "Run to Cursor").is_some());
+    assert!(menu_action_of(&menu.items, "Jump to Cursor").is_none());
+    assert!(!run_palette_row_titled(&mut app, title));
+    app.run_command(Command::DebugJumpToCursor);
+    assert_eq!(
+        app.status,
+        "Jump to Cursor is not supported by this debugger"
+    );
+    app.debug_stop();
+}
+
 /// #1543, #611: Continue/Step/Step Into Target commands are listed & bindable;
 /// Continue and Run to Cursor report cleanly with no session; paused Step Out
 /// sends `stepOut`, and Step Into Target opens a picker for multiple calls and
@@ -4168,11 +4234,14 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     assert!(run_palette_row_titled(&mut app, "Debug: Step Out"));
     assert!(sent("\"command\":\"stepOut\""));
 
-    app.offer_step_in_targets(vec![
-        (1, String::from("load('data.csv')")),
-        (2, String::from("scale(2)")),
-        (3, String::from("transform(...)")),
-    ]);
+    app.offer_step_in_targets(
+        vec![
+            (1, String::from("load('data.csv')")),
+            (2, String::from("scale(2)")),
+            (3, String::from("transform(...)")),
+        ],
+        0,
+    );
     let picker = app
         .list_picker
         .as_ref()
@@ -4191,9 +4260,13 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     );
 
     // One target or zero targets step immediately without opening a picker.
-    app.offer_step_in_targets(vec![(9, String::from("only()"))]);
+    app.offer_step_in_targets(vec![(9, String::from("only()"))], 0);
     assert!(app.list_picker.is_none());
-    app.offer_step_in_targets(Vec::new());
+    app.offer_step_in_targets(Vec::new(), 0);
+    assert!(app.list_picker.is_none());
+    // A reply tagged with a superseded inspection never steps or opens a picker.
+    app.offer_step_in_targets(vec![(11, String::from("stale()"))], 999);
+    app.offer_step_in_targets(Vec::new(), 999);
     assert!(app.list_picker.is_none());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut text = String::new();
@@ -4206,6 +4279,7 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     }
     app.debug_stop();
     assert!(text.contains("\"targetId\":9"), "{text}");
+    assert!(!text.contains("\"targetId\":11"), "{text}");
     assert_eq!(text.matches("\"command\":\"stepIn\"").count(), 3, "{text}");
 }
 

@@ -371,7 +371,7 @@ src/
 │   │   ├── running_set.rs       the sessions in flight: their names, console streams and backlogs, and which one is focused
 │   │   ├── session_set_tests.rs the tests of the set of debug sessions in flight
 │   │   ├── start_requests.rs    `initialize`, each adapter family's `launch`, `configurationDone` and `disconnect`
-│   │   ├── stepping.rs          pause, continue, step over, into and out, and Step Into Target
+│   │   ├── stepping.rs          pause, continue, step over, into and out, Step Into Target, and Jump to Cursor
 │   │   ├── tests.rs             the debug session's own tests
 │   ├── configs.rs            launch.json, `.croft` over `.vscode`: its configurations and compounds, `inputs`, `presentation`, `${...}` variables and `envFile`, each entry resolved into its adapter's DAP request, and the entry Debug: Add Configuration… writes: what its parts share (`DebugConfig`, its `RequestKind` and its `preLaunchTask`); each part is in a file in `configs/` below
 │   ├── configs/         launch.json's feature files, beside configs.rs; each file's `//!` doc says what it holds
