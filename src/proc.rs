@@ -27,7 +27,7 @@ pub(crate) mod record;
 mod starts;
 mod ui_turn;
 
-pub(crate) use bounded::{Apart, Bounded, Keep, Kept, RunError};
+pub(crate) use bounded::{Apart, Bounded, Keep, Kept, RunError, Short as BoundedStop};
 pub(crate) use ui_turn::{UiTurn, about_to_wait};
 
 /// The program croft starts for `name`: `name` itself, or in a test the

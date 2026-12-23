@@ -1762,7 +1762,12 @@ impl App {
             self.apply_theme_visuals(theme);
         }
         crate::lsp::config::set_user_args(&p.lsp);
+        self.lsp.settings = crate::lsp::settings::from_prefs(p, self.workspace_root());
+        if let Some(manager) = &self.lsp.manager {
+            manager.configure(&self.lsp.settings);
+        }
         self.format_on_save = p.format_on_save;
+        self.code_actions_on_save = p.code_actions_on_save.clone();
         self.default_formatter = p.default_formatter.clone();
         self.language_formatters = p.language_formatters.clone();
         self.format_on_type = p.format_on_type;
@@ -1771,7 +1776,7 @@ impl App {
         self.auto_save = p.auto_save;
         self.auto_save_on_focus_change = p.auto_save_on_focus_change;
         self.copy_on_select = p.copy_on_select;
-        self.multi_cursor_persist = p.multi_cursor_persist;
+        self.multi_cursor_persist = p.multi_cursor_persist.0;
         self.apply_project_excludes(p);
         self.tree.set_compact_folders(!p.disable_compact_folders);
         self.apply_file_associations(p);
@@ -1793,6 +1798,7 @@ impl App {
         // Live like every other pref here (#363): editing a group in
         // config.json takes effect on the next fleet run without a restart.
         self.fleet_groups = p.fleet_groups.clone();
+        self.fleet_timeout_secs = p.fleet_timeout_secs;
         self.code_scanning = p.code_scanning;
         self.multiline_paste_warning = p.terminal_multiline_paste_warning;
         self.http_request_timeout_secs = p.http_request_timeout_secs;

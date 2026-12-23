@@ -1168,6 +1168,8 @@ impl App {
             Cmd::SearchFromTerminal => self.search_from_last_terminal_command(),
             Cmd::RestoreSnapshot => self.restore_history_snapshot(),
             Cmd::QuickFix => self.start_code_action(),
+            Cmd::SourceAction => self.start_source_action(ActionMenu::Source),
+            Cmd::OrganizeImports => self.start_source_action(ActionMenu::OrganizeImports),
             Cmd::ReplaceInFile => self.open_editor_replace(),
             Cmd::ToggleFindInSelection => self.toggle_editor_find_in_selection(),
             // The accept/navigate commands serve both merge flows: the
@@ -1517,8 +1519,23 @@ impl App {
                     String::from("Nothing to redo")
                 };
             }
-            // The keyboard route on Linux, where Ctrl+A is line start and a
-            // terminal without Super forwarding never delivers Cmd+A (#852).
+            Cmd::EditorCopy => self.copy_editor_selection(),
+            Cmd::EditorCut | Cmd::EditorPaste => {
+                if self.editor_blocked_by_history() {
+                    // Status already explains how to return to the working tree.
+                } else if self.editor_is_text() {
+                    if !self.editor_blocked_by_collab() {
+                        if cmd == Cmd::EditorCut {
+                            self.cut_editor_selection();
+                        } else {
+                            let text = self.clipboard_text();
+                            self.paste_clipboard_into_editor(text.as_deref());
+                        }
+                    }
+                } else {
+                    self.status = String::from("Open a text editor to cut or paste");
+                }
+            }
             Cmd::SelectAll => {
                 self.focus_pane(Pane::Editor);
                 self.editor.select_all();
@@ -2288,11 +2305,15 @@ impl App {
             }
             Cmd::ToggleSessionRecording => self.toggle_session_recording(),
             Cmd::FleetRun => {
-                self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
-                    crate::widgets::input_prompt::InputPurpose::FleetCommand,
-                    String::from("Fleet run"),
-                    String::from("hosts: command   (or  *: command  for every host)"),
-                ))
+                if !self.reopen_running_fleet() {
+                    self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
+                        crate::widgets::input_prompt::InputPurpose::FleetCommand,
+                        String::from("Fleet run"),
+                        String::from(
+                            "hosts [60s]: command   (* for all SSH hosts, [0] for no limit)",
+                        ),
+                    ));
+                }
             }
             Cmd::NewWorktreeLane => self.open_new_lane_prompt(),
             Cmd::ReviewPullRequest => {

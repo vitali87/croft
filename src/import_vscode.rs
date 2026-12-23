@@ -293,9 +293,24 @@ pub fn croft_keys_for(vscode_key: &str) -> Option<&'static [&'static str]> {
 
 const SETTINGS: &[SettingMap] = &[
     SettingMap {
+        vscode: "json.schemas",
+        croft: "json_schemas",
+        convert: |v| v.is_array().then(|| v.clone()),
+    },
+    SettingMap {
+        vscode: "yaml.schemas",
+        croft: "yaml_schemas",
+        convert: |v| v.is_object().then(|| v.clone()),
+    },
+    SettingMap {
         vscode: "editor.formatOnSave",
         croft: "format_on_save",
         convert: as_bool,
+    },
+    SettingMap {
+        vscode: "editor.codeActionsOnSave",
+        croft: "code_actions_on_save",
+        convert: |v| v.is_object().then(|| v.clone()),
     },
     SettingMap {
         vscode: "editor.defaultFormatter",
@@ -594,6 +609,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("editor.action.commentLine", "toggle_line_comment"),
     ("editor.action.blockComment", "toggle_block_comment"),
     ("editor.action.quickFix", "quick_fix"),
+    ("editor.action.sourceAction", "source_action"),
+    ("editor.action.organizeImports", "organize_imports"),
     ("editor.action.peekDefinition", "peek_definition"),
     ("editor.action.referenceSearch.trigger", "peek_references"),
     ("editor.action.revealDefinition", "go_to_definition"),
@@ -1001,6 +1018,9 @@ pub fn map_settings(
                         String::from("auto_save_on_focus_change"),
                         Value::from(focus),
                     );
+                    continue;
+                }
+                if crate::lsp::settings::import_section(&mut settings, key, value) {
                     continue;
                 }
                 unmapped.push(key.clone());

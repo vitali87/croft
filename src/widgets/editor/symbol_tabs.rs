@@ -11,6 +11,8 @@ pub(super) struct SplitRevision {
     save: u64,
     dirty: bool,
     eol: LineEnding,
+    detected_eol: LineEnding,
+    eol_override: Option<LineEnding>,
     encoding: &'static encoding_rs::Encoding,
     final_newline: bool,
     bom: bool,
@@ -172,6 +174,8 @@ impl Editor {
             save: self.save_seq,
             dirty: self.dirty,
             eol: self.eol,
+            detected_eol: self.detected_eol,
+            eol_override: self.eol_override,
             encoding: self.encoding,
             final_newline: self.final_newline,
             bom: self.bom,
@@ -207,11 +211,13 @@ impl Editor {
         self.force_text = src.force_text;
         self.detected_indent = src.detected_indent;
         self.indent_override = src.indent_override;
-        self.editorconfig = src.editorconfig;
         self.edit_seq = src.edit_seq;
         self.lines.clone_from(&src.lines);
         self.sync_split_from(src);
         self.preview = !self.dirty;
+        if let Some(path) = &self.path {
+            self.status = format!("Opened {}", path.display());
+        }
         self.recompute_highlights();
         src.mark_split_current();
     }
@@ -233,6 +239,14 @@ impl Editor {
         self.save_seq = src.save_seq;
         self.encoding = src.encoding;
         self.bom = src.bom;
+        if self.editorconfig.indent_width != src.editorconfig.indent_width
+            || self.editorconfig.use_spaces != src.editorconfig.use_spaces
+        {
+            self.hscroll_content_cols = [None; 2];
+        }
+        self.editorconfig = src.editorconfig;
+        self.detected_eol = src.detected_eol;
+        self.eol_override = src.eol_override;
         self.eol = src.eol;
         self.final_newline = src.final_newline;
         self.decode_lossy = src.decode_lossy;

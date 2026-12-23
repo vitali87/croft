@@ -120,6 +120,7 @@ pub static SETTINGS: &[Setting] = &[
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),
     workspace("format_on_save"),
+    workspace("code_actions_on_save"),
     workspace("default_formatter").values(Values::OptionalText),
     workspace("language_formatters"),
     workspace("insert_final_newline"),
@@ -161,6 +162,8 @@ pub static SETTINGS: &[Setting] = &[
     // `crate::prefs::LANGUAGE_KEYS`; any other key in a block is dropped.
     workspace("languages"),
     user("lsp"),
+    workspace("json_schemas"),
+    workspace("yaml_schemas"),
     workspace("files_encoding"),
     workspace("disable_log_highlight"),
     user("disable_secret_redaction"),
@@ -170,6 +173,7 @@ pub static SETTINGS: &[Setting] = &[
     user("config_sync_excluded_hosts"),
     user("config_sync_excluded_files"),
     user("fleet_groups"),
+    user("fleet_timeout_secs").values(Values::OptionalNumber),
     // An enum: free text such as `enabled` was saved and then ignored.
     user("code_scanning").values(Values::OneOf(&["off", "on", "prompt"])),
     user("lane_agent").values(Values::OptionalText),

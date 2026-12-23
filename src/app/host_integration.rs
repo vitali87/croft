@@ -407,7 +407,10 @@ impl App {
     /// promotion), so a sixel host is correctly treated as supported. No-op
     /// when the user has already silenced the nudge in their prefs.
     pub(super) fn arm_terminal_warning(&mut self) {
-        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning {
+        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning
+            || std::env::var_os(crate::devcontainer::config::DISMISS_ENV).as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
             return;
         }
         self.pending_terminal_warning = crate::iterm2_inline::terminal_warrants_switch_warning(
@@ -512,6 +515,7 @@ impl App {
                 self.lsp.manager =
                     match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
                         Ok(m) => {
+                            m.configure(&self.lsp.settings);
                             m.set_extra_roots(
                                 self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
                             );

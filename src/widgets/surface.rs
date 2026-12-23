@@ -375,6 +375,20 @@ pub const HAIRLINE: border::Set = border::Set {
     horizontal_bottom: "\u{2581}",
 };
 
+/// Marks text that did not fit: the last cell of the `width` cells from
+/// `(x, y)` becomes `…`, keeping its style. A wide glyph cut by the edge is
+/// replaced whole, so no half of it is left behind.
+pub fn mark_clipped(buf: &mut Buffer, x: u16, y: u16, width: u16) {
+    if width == 0 {
+        return;
+    }
+    let last = x + width - 1;
+    if buf[(last, y)].symbol().is_empty() && width > 1 {
+        buf[(last - 1, y)].set_symbol(" ");
+    }
+    buf[(last, y)].set_symbol("\u{2026}");
+}
+
 /// The rule a stacked side-bar section draws between itself and the next
 /// (Outline, Timeline, Open Editors, Dependencies, the agent lane, the
 /// commit graph): the dim line in `style` on a boxed theme, a hairline under

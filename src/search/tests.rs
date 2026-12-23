@@ -102,7 +102,11 @@ fn collect_until_done(
                 saw_done = true;
                 break;
             }
-            Ok(SearchEvent::Cancelled(run) | SearchEvent::Crashed(run)) => last_run = Some(run),
+            Ok(
+                SearchEvent::Cancelled(run)
+                | SearchEvent::Crashed(run)
+                | SearchEvent::Truncated(run),
+            ) => last_run = Some(run),
             Err(_) => break,
         }
     }
@@ -820,7 +824,8 @@ fn search_worker_loop_streams_batches_and_handles_empty_query() {
                 done_events += 1;
                 break;
             }
-            Ok(SearchEvent::Cancelled(_) | SearchEvent::Crashed(_)) | Err(_) => break,
+            Ok(SearchEvent::Cancelled(_) | SearchEvent::Crashed(_) | SearchEvent::Truncated(_))
+            | Err(_) => break,
         }
     }
     assert_eq!(total, 4, "every match across all files must arrive");
@@ -1639,6 +1644,120 @@ fn the_scan_prefilter_never_hides_a_real_match() {
     assert!(!line_may_match("ERROR here", "warning", ci));
 }
 
+#[test]
+fn multiline_results_and_replacements_agree_for_context_and_zero_width_matches() {
+    let re = regex_opts();
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("multiline.txt");
+    for (query, input, replacement, expected, count) in [
+        (
+            r"^(\w+)\r?\n(b)$",
+            "aa\r\nb\r\nx\nb\n",
+            "$2/$1",
+            "aa\r\nb\r\nb/x\n",
+            1,
+        ),
+        (r"(?<=x\n)(a)(?=\nb)", "x\na\nb\nc", "$1!", "x\na!\nb\nc", 1),
+        (r"(?=\né)", "é\né\né", "!", "é!\né!\né", 2),
+        (r"(?s)a.*?b", "αa\nbβa\nb", "!", "α!β!", 2),
+        (r"(?m)^a|b\nc", "ab\nc", "!", "!!", 2),
+        (r"\\n", "a\\nb\nc", "!", "a!b\nc", 1),
+        (r"a\s+b", "a\nb", "!", "a\nb", 0),
+    ] {
+        write(&file, input);
+        let disk = search_workspace(tmp.path(), query, re);
+        let mut buffer = Vec::new();
+        collect_matches_in_text(&file, input, query, re, &mut buffer);
+        assert_eq!(disk, buffer, "{query}");
+        assert_eq!(
+            disk.iter().map(|h| h.matches).sum::<usize>(),
+            count,
+            "{query}"
+        );
+        assert_eq!(
+            replace_in_text(input, query, replacement, re),
+            Some((expected.into(), count)),
+            "{query}"
+        );
+    }
+    write(&file, "a\nb\0");
+    assert!(search_workspace(tmp.path(), r"a\nb", re).is_empty());
+    assert!(replace_in_file(&file, r"a\nb", "x", re).is_none());
+}
+
+/// #1005: regex queries containing `\n` (and literal multi-line queries) switch
+/// to multi-line search & replace across line breaks, while single-line queries
+/// (and escaped `\\n`) stay single-line.
+#[test]
+fn multiline_regex_search_replace_and_highlight_cross_line_breaks() {
+    let re = regex_opts();
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("shop")).unwrap();
+    let stats = tmp.path().join("shop/stats.py");
+    write(
+        &stats,
+        "def run():\n    total = 0\n    count = 0\n    total = 0\n    count = 1\n",
+    );
+
+    // 1. Workspace search finds both two-line matches at their exact start lines.
+    let mut hits = search_workspace(tmp.path(), r"= 0\n\s+count", re);
+    hits.sort_by_key(|h| h.line_no);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert_eq!(hits[0].line_no, 2);
+    assert_eq!(hits[0].line_text, "total = 0\n    count");
+    assert_eq!(hits[0].matches, 1);
+    assert_eq!(hits[1].line_no, 4);
+    assert_eq!(hits[1].line_text, "total = 0\n    count");
+    assert_eq!(hits[1].matches, 1);
+
+    // 2. Dirty-buffer text search (`collect_matches_in_text`) matches identically.
+    let mut buf_hits = Vec::new();
+    collect_matches_in_text(
+        Path::new("a.rs"),
+        "if ok()\n{\n    return;\n}\n",
+        r"\)\n\s*\{",
+        re,
+        &mut buf_hits,
+    );
+    assert_eq!(buf_hits.len(), 1, "{buf_hits:?}");
+    assert_eq!(buf_hits[0].line_no, 1);
+    assert_eq!(buf_hits[0].line_text, "if ok()\n{");
+
+    // 3. Fancy-regex fallback (look-around + `\n`) also works across lines.
+    let mut fancy_hits = Vec::new();
+    collect_matches_in_text(
+        Path::new("b.py"),
+        "if cond:\n    return 1\nif cond:\n    pass\n",
+        r"if cond:\n(?=\s+return)",
+        re,
+        &mut fancy_hits,
+    );
+    assert_eq!(fancy_hits.len(), 1, "{fancy_hits:?}");
+    assert_eq!(fancy_hits[0].line_no, 1);
+
+    // 4. Multi-line Replace All replaces the exact matched spans (with captures & `\n`).
+    let (replaced, count) = replace_in_text(
+        "    total = 0\n    count = 0\n",
+        r"= 0\n(\s+)count",
+        r"= 1\n$1items",
+        re,
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(replaced, "    total = 1\n    items = 0\n");
+
+    // The preview records the exact span even for a grouped pattern.
+    let span = hits[0].multiline.as_ref().unwrap();
+    assert_eq!(span.column, 10);
+    assert_eq!(span.end_line, 3);
+    assert_eq!(&hits[0].line_text[span.preview.clone()], "= 0\n    count");
+
+    // 6. Negative: escaped `\\n` matches literal `\n` and does NOT enable multi-line.
+    assert!(!is_multiline_query(r"\\n", re));
+    assert!(is_multiline_query(r"= 0\n\s+count", re));
+    assert!(is_multiline_query("a\nb", SearchOpts::default()));
+}
+
 #[cfg(unix)]
 #[test]
 fn search_workspace_follows_symlinked_files_and_folders_and_survives_cycles() {
@@ -1714,4 +1833,140 @@ fn zero_width_fancy_regex_counts_unicode_positions() {
     collect_matches_in_text(Path::new("u.txt"), "éa\n", "(?=.)", opts, &mut hits);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].matches, 2);
+}
+
+#[test]
+fn multiline_braced_hex_escapes_boundary_newlines_and_hit_budget() {
+    let rx = SearchOpts {
+        use_regex: true,
+        ..SearchOpts::default()
+    };
+    assert!(is_multiline_query(r"a\x{0A}b", rx));
+    assert!(is_multiline_query(r"a\x{0d}b", rx));
+    assert!(is_multiline_query(r"a\U0000000Ab", rx));
+    assert!(is_multiline_query(r"a\U{a}b", rx));
+    assert!(!is_multiline_query(r"a\\x{0A}b", rx));
+
+    let mut hits = Vec::new();
+    collect_matches_in_text(Path::new("m.txt"), "a\nb\n", r"a\x{0A}b", rx, &mut hits);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].multiline.is_some());
+    assert_eq!(
+        replace_in_text("a\nb\n", r"a\x{0A}b", "ab", rx),
+        Some((String::from("ab\n"), 1))
+    );
+
+    // Deliberate boundary newlines stay intact across search and replace.
+    let lit = SearchOpts::default();
+    let mut boundary_hits = Vec::new();
+    collect_matches_in_text(
+        Path::new("b.txt"),
+        "foo\nfoobar\n",
+        "foo\n",
+        lit,
+        &mut boundary_hits,
+    );
+    assert_eq!(boundary_hits.len(), 1);
+    assert_eq!(boundary_hits[0].line_no, 1);
+    assert_eq!(
+        replace_in_text("foo\nfoobar\n", "foo\n", "bar\n", lit),
+        Some((String::from("bar\nfoobar\n"), 1))
+    );
+
+    // HitBudget caps broad dotall matches before allocating unbounded hits.
+    let matcher = build_matcher("(?s).", rx).unwrap();
+    let budget = HitBudget::new(5);
+    let mut capped = Vec::new();
+    collect_multiline(
+        Path::new("big.txt"),
+        &"x".repeat(50),
+        &matcher,
+        None,
+        Some(&budget),
+        &mut capped,
+    );
+    assert_eq!(capped.len(), 5);
+    assert!(budget.is_truncated());
+
+    // Flag-like text inside (?x) comments or [...] character classes (including
+    // POSIX classes like [:alpha:] whose inner `]` must not close the outer class)
+    // must not opt into whole-file matching, whereas an active (?s) outside them does.
+    assert!(!is_multiline_query(r"(?x)foo # (?s) comment", rx));
+    assert!(!is_multiline_query(r"(?x:foo # (?s))", rx));
+    assert!(!is_multiline_query(r"[(?s)]", rx));
+    assert!(!is_multiline_query(r"[^](?s)]", rx));
+    assert!(!is_multiline_query(r"[[:alpha:](?s)]\s+word", rx));
+    assert!(is_multiline_query(r"[[:alpha:](?x)]#(?s)a.*b", rx));
+    assert!(is_multiline_query(r"(?x)(?s)foo # comment", rx));
+    assert!(is_multiline_query(r"[\n]", rx));
+
+    // A fallback regex backtracking error aborts replacement instead of
+    // returning a partial rewrite, and marks multiline disk, dirty-buffer, and
+    // worker scans incomplete (Truncated) rather than Done.
+    let backtrack_text = format!("hit\nok\n{}!\n", "a".repeat(40));
+    let backtrack_query = r"hit\nok|((a+)\2)+b";
+    assert_eq!(
+        replace_in_text(&backtrack_text, backtrack_query, "X", rx),
+        None
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_file = tmp.path().join("backtrack.txt");
+    std::fs::write(&bad_file, &backtrack_text).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let truncated = search_workspace_streaming_filtered(
+        tmp.path(),
+        backtrack_query,
+        rx,
+        &cancel,
+        &HashSet::new(),
+        &PathFilter::default(),
+        |_| {},
+    );
+    assert!(
+        truncated,
+        "disk multiline scan must report truncation on matcher backtrack error"
+    );
+
+    // Dirty-buffer and worker path must emit SearchEvent::Truncated instead of Done.
+    let (req_tx, req_rx) = std::sync::mpsc::channel();
+    let (evt_tx, rx_events) = std::sync::mpsc::channel();
+    let worker_root = tmp.path().to_path_buf();
+    let handle = std::thread::spawn(move || search_worker_loop(worker_root, req_rx, evt_tx));
+    req_tx
+        .send(SearchRequest::SetDirtyBuffers(vec![(
+            bad_file,
+            backtrack_text,
+        )]))
+        .unwrap();
+    req_tx
+        .send(SearchRequest::Query {
+            run: 1,
+            query: backtrack_query.to_string(),
+            opts: rx,
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut terminal = None;
+    while std::time::Instant::now() < deadline {
+        match rx_events.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(SearchEvent::Truncated(1)) => {
+                terminal = Some("truncated");
+                break;
+            }
+            Ok(SearchEvent::Done(1)) => {
+                terminal = Some("done");
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    drop(req_tx);
+    let _ = handle.join();
+    assert_eq!(
+        terminal,
+        Some("truncated"),
+        "worker must emit Truncated instead of Done when multiline matching errors"
+    );
 }
