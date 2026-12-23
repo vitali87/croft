@@ -59,6 +59,7 @@ impl App {
         self.row_hint_at(col, row)
             .map(Into::into)
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
+            .or_else(|| self.scm_row_hint_at(col, row).map(Into::into))
     }
 
     fn row_hint_at(&self, col: u16, row: u16) -> Option<String> {
@@ -98,6 +99,26 @@ impl App {
             return None;
         }
         self.tree.clipped_name_at_y(row)
+    }
+
+    /// The full path of the Source Control change row, or the whole subject
+    /// of the COMMITS row, under `(col, row)` when the panel cut it short
+    /// with `…`.
+    pub(super) fn scm_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree && self.sidebar_view == SidebarView::SourceControl) {
+            return None;
+        }
+        if rect_contains(self.source_control.last_list_area, col, row)
+            && !rect_contains(self.source_control.last_scrollbar, col, row)
+        {
+            return self.source_control.clipped_path_at_y(row);
+        }
+        if rect_contains(self.commit_graph.last_area, col, row)
+            && !rect_contains(self.commit_graph.last_scrollbar, col, row)
+        {
+            return self.commit_graph.clipped_subject_at_y(row);
+        }
+        None
     }
 
     /// Full message, source/code, and location for the PROBLEMS diagnostic row
