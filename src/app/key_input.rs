@@ -1755,16 +1755,11 @@ impl App {
         Ok(())
     }
 
-    /// True while the active editor holds a shared file whose collaboration
-    /// bootstrap or pane attachment has not completed yet. Updates
-    /// `self.status` so keyboard, menu and palette edits refuse uniformly.
-    pub(super) fn editor_blocked_by_collab(&mut self) -> bool {
+    /// True while `path` is a shared collaboration file whose bootstrap or
+    /// buffer attachment (`collab_doc_gen == 0`) has not completed yet.
+    pub(super) fn buffer_blocked_by_collab(&mut self, path: &Path, collab_doc_gen: u64) -> bool {
         if let Some(session) = self.collab.session.as_ref()
-            && let Some(file) = self
-                .editor
-                .path
-                .as_ref()
-                .and_then(|p| collab_file_key(&self.tree.root, p))
+            && let Some(file) = collab_file_key(&self.tree.root, path)
         {
             if session.is_bootstrapping(&file) {
                 self.status = format!("{file}: joining the shared session, one moment");
@@ -1774,12 +1769,48 @@ impl App {
             // (a fresh split or reopen holding stale disk text): a
             // keystroke absorbed now would be silently wiped when
             // the attach pass seeds the pane one tick later.
-            if session.is_live(&file) && self.editor.collab_doc_gen == 0 {
+            if session.is_live(&file) && collab_doc_gen == 0 {
                 self.status = format!("{file}: syncing this pane, one moment");
                 return true;
             }
         }
         false
+    }
+
+    /// True while the active editor holds a shared file whose collaboration
+    /// bootstrap or pane attachment has not completed yet. Updates
+    /// `self.status` so keyboard, menu and palette edits refuse uniformly.
+    /// For a diff tab (whose own `collab_doc_gen` always stays 0), resolve the
+    /// readiness check against the backing right-side text buffer.
+    pub(super) fn editor_blocked_by_collab(&mut self) -> bool {
+        if let Some(diff) = self.editor.diff.as_ref() {
+            let right_path = diff.right_path.clone();
+            if let Ok(Some((group, tab))) = self.right_tab() {
+                let doc_gen = self
+                    .editor_layout
+                    .all_groups(&self.editor)
+                    .nth(group)
+                    .map(|tabs| tabs.editors[tab].collab_doc_gen)
+                    .unwrap_or(0);
+                return self.buffer_blocked_by_collab(&right_path, doc_gen);
+            }
+            // No backing text tab yet: block immediately during bootstrap; for
+            // a live file, let `edit_right` open the backing tab so collab can
+            // attach it while `edit_right` itself refuses unattached edits.
+            if let Some(session) = self.collab.session.as_ref()
+                && let Some(file) = collab_file_key(&self.tree.root, &right_path)
+                && session.is_bootstrapping(&file)
+            {
+                self.status = format!("{file}: joining the shared session, one moment");
+                return true;
+            }
+            return false;
+        }
+        let Some(path) = self.editor.path.clone() else {
+            return false;
+        };
+        let doc_gen = self.editor.collab_doc_gen;
+        self.buffer_blocked_by_collab(&path, doc_gen)
     }
 
     /// True while a history scrubber view is on screen so palette, menu and

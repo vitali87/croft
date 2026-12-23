@@ -750,6 +750,89 @@ fn collab_never_touches_diff_image_or_sheet_tabs() {
     );
 }
 
+#[test]
+fn diff_edit_routes_collab_guard_through_backing_buffer_and_blocks_unattached_paste() {
+    use crate::widgets::diff::DiffSide;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("f.txt");
+    std::fs::write(&file, "a\n").unwrap();
+    let socket = spawn_relay(tmp.path());
+    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
+    guest.collab.config = Some((socket, crate::collab::CollabRole::Guest));
+    owner.open_file_at_launch(&file);
+    guest.open_file_at_launch(&file);
+    pump_apps_until(&mut [&mut owner, &mut guest], "bootstrap", |apps| {
+        apps[1]
+            .collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_live("f.txt"))
+            && apps[1].editor.collab_doc_gen > 0
+    });
+
+    // Open an editable head-vs-working diff and close the text tab so the diff
+    // is the only tab holding `f.txt` (unattached when reopened on demand).
+    guest
+        .editor
+        .open_head_diff_with_text(PathBuf::from("f.txt (HEAD)"), "old\n", &file, true)
+        .unwrap();
+    guest.tag_open_diff(crate::widgets::diff::DiffSource::HeadVsWorking {
+        root: tmp.path().to_path_buf(),
+        rel: String::from("f.txt"),
+    });
+    if let Some(text_idx) = guest.editor.editors.iter().position(|ed| ed.diff.is_none()) {
+        guest.editor.close_tab(text_idx);
+    }
+    guest.focus_pane(Pane::Editor);
+    assert_eq!(guest.editor.tab_count(), 1);
+    assert!(guest.editor.diff.is_some());
+    assert_eq!(guest.editor.collab_doc_gen, 0);
+    {
+        let diff = guest.editor.diff.as_mut().unwrap();
+        let row = diff.right_display_row(0);
+        diff.start_selection(DiffSide::Right, row, 1);
+    }
+
+    // 1. Bracketed paste while no attached text tab exists opens the backing
+    //    tab for collab attachment and refuses to mutate it while unattached.
+    guest.paste_diff_text("x");
+    assert!(
+        guest.status.contains("syncing this pane"),
+        "unexpected status: {}",
+        guest.status
+    );
+    assert_eq!(guest.editor.tab_count(), 2);
+    assert_eq!(guest.editor.editors[1].lines, ["a"]);
+    assert_eq!(guest.editor.editors[1].collab_doc_gen, 0);
+
+    // 2. Once collab attaches the backing text tab, keyboard edits and pastes
+    //    from the diff tab (whose own collab_doc_gen stays 0) succeed and sync.
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
+        "attach backing tab",
+        |apps| apps[1].editor.editors[1].collab_doc_gen > 0,
+    );
+    assert_eq!(guest.editor.collab_doc_gen, 0);
+    guest.status.clear();
+    guest
+        .handle_key(key(KeyCode::Char('Z'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        !guest.status.contains("syncing this pane"),
+        "attached backing buffer must not be blocked: {}",
+        guest.status
+    );
+    assert_eq!(guest.editor.editors[1].lines[0], "aZ");
+    guest.paste_diff_text("!");
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
+        "diff edit replicates to owner",
+        |apps| apps[0].editor.lines[0] == "aZ!",
+    );
+}
+
 /// #2062: a workspace switch starts the multiplayer side over as
 /// `CollabState::rebind` says. A session croft was launched into stays live,
 /// with its socket, stream, connect throttle, last caret sent and name-tag

@@ -110,7 +110,7 @@ impl App {
 
     /// Locate the buffer once, including aliases and other groups. Once
     /// bound use the stable tab id, never a tab index a reorder can change.
-    fn right_tab(&self) -> Result<Option<(usize, usize)>, &'static str> {
+    pub(super) fn right_tab(&self) -> Result<Option<(usize, usize)>, &'static str> {
         let diff = self.editor.diff.as_ref().unwrap();
         let mut best = None;
         let mut unsaved = None;
@@ -177,6 +177,20 @@ impl App {
                 return;
             }
         };
+
+        let (right_path, collab_gen) = {
+            let diff = self.editor.diff.as_ref().unwrap();
+            let ed = &self
+                .editor_layout
+                .all_groups(&self.editor)
+                .nth(group)
+                .unwrap()
+                .editors[tab];
+            (diff.right_path.clone(), ed.collab_doc_gen)
+        };
+        if self.buffer_blocked_by_collab(&right_path, collab_gen) {
+            return;
+        }
 
         let diff = self.editor.diff.as_ref().unwrap();
         let expected = diff.right_buffer;
