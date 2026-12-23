@@ -204,7 +204,7 @@ const COUNTED: &[&str] = &[
     "Cmd+g N g",
     "Cmd+N Cmd+g g",
     "Cmd+N Cmd+d d",
-    "Cmd+N Cmd+y y",
+    "Super+N Super+y y",
 ];
 
 /// The keys Linux presses for each key sequence `hint` names, or why one
@@ -1345,6 +1345,11 @@ const MACHINE_BOUND: &[(&[&str], &str, &str)] = &[
         &["explorer"],
         "ctrl+z",
         "jumps with zoxide, installed or not",
+    ),
+    (
+        &["explorer"],
+        "ctrl+alt+r",
+        "opens the containing folder with xdg-open, installed or not",
     ),
 ];
 

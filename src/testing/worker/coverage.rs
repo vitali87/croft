@@ -80,6 +80,25 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
                     filter.to_string(),
                 ];
             }
+            if let Some(target) = cargo_selection(name) {
+                let mut args = target
+                    .flags
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if !target.filter.is_empty() {
+                    args.push(String::from("--"));
+                    args.push(if scope.suite {
+                        crate::testing::suite_pattern(target.filter)
+                    } else {
+                        target.filter.to_owned()
+                    });
+                    if scope.exact {
+                        args.push(String::from("--exact"));
+                    }
+                }
+                return args;
+            }
             let name = if scope.suite {
                 crate::testing::suite_pattern(name)
             } else {
@@ -100,7 +119,7 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
             }
         }
         // Refused before any argv is built (see run_coverage).
-        Runner::Codeql => Vec::new(),
+        Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => Vec::new(),
     }
 }
 
@@ -149,6 +168,7 @@ pub(super) fn coverage_args(runner: Runner, dir: &Path) -> Vec<String> {
         Runner::Cargo => {
             let mut a = v(&[
                 "llvm-cov",
+                "test",
                 "--no-fail-fast",
                 "--color=never",
                 "--lcov",
@@ -159,7 +179,7 @@ pub(super) fn coverage_args(runner: Runner, dir: &Path) -> Vec<String> {
         }
         // A Go cover profile, turned into `report` once the run ends.
         Runner::Go => vec![format!("-coverprofile={}", go_cover_profile(dir).display())],
-        Runner::Codeql => Vec::new(),
+        Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => Vec::new(),
     }
 }
 
@@ -270,8 +290,13 @@ pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static 
                 String::from("npm install -D @vitest/coverage-v8")
             },
         )),
-        // Coverage is built into `go test`; CodeQL has none to install.
-        Runner::Jest | Runner::Go | Runner::Codeql => None,
+        // Coverage is built into `go test`; CodeQL and lightweight JS runners have none to install.
+        Runner::Jest
+        | Runner::Go
+        | Runner::Codeql
+        | Runner::NodeTest
+        | Runner::Mocha
+        | Runner::NpmScript => None,
     }
 }
 
@@ -291,7 +316,12 @@ pub(super) fn coverage_tool_present(runner: Runner, root: &Path) -> bool {
                 .iter()
                 .any(|p| dir.join("node_modules/@vitest").join(p).is_dir())
         }),
-        Runner::Jest | Runner::Go | Runner::Codeql => true,
+        Runner::Jest
+        | Runner::Go
+        | Runner::Codeql
+        | Runner::NodeTest
+        | Runner::Mocha
+        | Runner::NpmScript => true,
     }
 }
 
@@ -313,10 +343,16 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
         tx.send(TestResponse::Refused);
         return;
     };
-    // A query test has no source lines of its own to cover.
-    if runner == Runner::Codeql {
+    // Runners without an integrated LCOV emitter say so cleanly.
+    if let Some(label) = match runner {
+        Runner::Codeql => Some("CodeQL tests"),
+        Runner::NodeTest => Some("node:test"),
+        Runner::Mocha => Some("Mocha"),
+        Runner::NpmScript => Some("npm test"),
+        _ => None,
+    } {
         tx.send(TestResponse::Coverage(Err(CoverageError::Unsupported {
-            runner: "CodeQL tests",
+            runner: label,
         })));
         tx.send(TestResponse::Finished { ok: None });
         return;
@@ -376,9 +412,17 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
             run_vitest(tx, root, &args)
         }
         Runner::Jest => run_jest(tx, root, js_cmd(root, "jest", &args)),
-        Runner::Cargo => run_streaming(tx, cargo_cmd(root, &args), one(parse_test_line)),
+        Runner::Cargo => run_cargo(
+            root,
+            tx,
+            &args,
+            false,
+            scope
+                .and_then(|s| cargo_selection(&s.name))
+                .map(|s| s.target),
+        ),
         Runner::Go => run_go(tx, root, &args),
-        Runner::Codeql => None,
+        Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => None,
     }
     .unwrap_or(false);
     let lcov = if runner == Runner::Go {

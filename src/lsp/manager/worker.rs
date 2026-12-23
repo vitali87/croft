@@ -13,6 +13,7 @@ pub(super) async fn worker_loop(
     workspace_root: PathBuf,
     registry: ServerRegistry,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<Cmd>,
+    worker: tokio_mpsc::WeakUnboundedSender<Cmd>,
     tx: ResultSenders,
     capability_support: CapabilitySupport,
     semantic_refresh: Arc<AtomicBool>,
@@ -21,6 +22,8 @@ pub(super) async fn worker_loop(
     servers_restarted: Arc<AtomicBool>,
 ) {
     let mut state = WorkerState {
+        eslint: eslint::Projects::new(worker),
+        settings: Default::default(),
         workspace_root,
         extra_roots: Vec::new(),
         registry,
@@ -57,6 +60,26 @@ pub(super) async fn worker_loop(
                 epoch,
             } => state.open_doc_with_seq(path, text, edit_seq, epoch).await,
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
+            Cmd::AllowEslint { project, lang } => {
+                state.enable_eslint(project, lang).await;
+            }
+            Cmd::Configure(settings) => {
+                if settings != state.settings {
+                    state.settings = settings;
+                    state.reconcile_eslint().await;
+                    for client in state.clients.values().flatten() {
+                        let next = state.settings.get(client.name.as_str());
+                        if let Err(e) = client.client.lock().await.configure(next) {
+                            log_file::log(&format!(
+                                "lsp[{}] configuration failed: {e}",
+                                client.name
+                            ));
+                        }
+                    }
+                    // Pull-only diagnostics also depend on schema associations.
+                    state.diagnostic_refresh.store(true, Ordering::Relaxed);
+                }
+            }
             Cmd::ReplaceRegistry { registry } => state.replace_registry(registry).await,
             Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,
             Cmd::PrewarmWorkspace => state.prewarm_workspace().await,
@@ -113,6 +136,7 @@ pub(super) async fn worker_loop(
                     state.publish_running_servers();
                 }
                 state.extra_roots = roots;
+                state.reconcile_eslint().await;
             }
             Cmd::RequestWorkspaceDiagnostics => state.request_workspace_diagnostics(),
             Cmd::RequestSemanticTokens {
@@ -496,6 +520,7 @@ pub(super) async fn worker_loop(
                 end_line,
                 end_char,
                 diagnostics,
+                only,
             } => {
                 state
                     .request_code_action(
@@ -506,6 +531,7 @@ pub(super) async fn worker_loop(
                         end_line,
                         end_char,
                         diagnostics,
+                        only,
                         &tx.code_action,
                     )
                     .await

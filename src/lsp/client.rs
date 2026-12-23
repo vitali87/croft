@@ -1,3 +1,4 @@
+use super::settings;
 use crate::idle_wait::SendToUi;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -106,6 +107,8 @@ struct ClientState {
     // with — the same list initialize carried. A server that saw the
     // workspaceFolders capability may re-query it at any time (LSP 3.6).
     workspace_folders: Vec<WorkspaceFolder>,
+    /// Current settings shared with the notification sender.
+    configuration: Arc<Mutex<serde_json::Value>>,
     // The globs this server registered for `workspace/didChangeWatchedFiles`
     // (#908), shared with the `LspClient` that forwards file events.
     watched: Arc<Mutex<WatchedFiles>>,
@@ -147,6 +150,7 @@ impl ClientState {
         progress_tx: std_mpsc::Sender<ServerUpdate>,
         workspace_folders: Vec<WorkspaceFolder>,
         watched: Arc<Mutex<WatchedFiles>>,
+        configuration: Arc<Mutex<serde_json::Value>>,
     ) -> Router<Self> {
         let mut router = Router::new(ClientState {
             name,
@@ -158,6 +162,7 @@ impl ClientState {
             progress_titles: std::collections::HashMap::new(),
             workspace_folders,
             watched,
+            configuration,
         });
         router
             .request::<SemanticTokensRefresh, _>(|this, _params| {
@@ -204,9 +209,30 @@ impl ClientState {
             .request::<lsp_types::request::WorkspaceFoldersRequest, _>(|this, _params| {
                 std::future::ready(Ok(Some(this.workspace_folders.clone())))
             })
-            // Dynamic registration is declared for watched files alone
-            // (#908): the server's globs are kept for the file events croft
-            // forwards. Any other registration is declined, as before.
+            // Reply in item order, including nulls for absent settings.
+            // yaml-language-server requests several sections at startup.
+            .request::<lsp_types::request::WorkspaceConfiguration, _>(|this, params| {
+                let current = this.configuration.lock().unwrap_or_else(|e| e.into_inner());
+                let values = params.items.into_iter()
+                    .map(|item| settings::resolve_section(&current, item.section.as_deref()))
+                    .collect();
+                std::future::ready(Ok(values))
+            })
+            .request::<settings::SchemaContent, _>(|this, params| {
+                let schema = (this.name == settings::JSON_SERVER)
+                    .then(|| settings::builtin(&params)).flatten();
+                async move {
+                    let fail = |reason| async_lsp::ResponseError::new(
+                        async_lsp::ErrorCode::REQUEST_FAILED, reason,
+                    );
+                    let name = schema.ok_or_else(|| fail(String::from("Unknown built-in schema")))?;
+                    tokio::task::spawn_blocking(move || settings::fetch_schema(name))
+                        .await.map_err(|e| fail(e.to_string()))?
+                        .map_err(|e| fail(e.to_string()))
+                }
+            })
+            // Watched files hold registered globs. Configuration changes
+            // always reach the server, so registration needs no extra state.
             .request::<lsp_types::request::RegisterCapability, _>(|this, params| {
                 let stored = this
                     .watched
@@ -216,11 +242,16 @@ impl ClientState {
                     "lsp[{}] registerCapability watched_files={stored}",
                     this.name
                 ));
-                std::future::ready(match stored {
+                // ESLint registers for folder changes. Each client has one
+                // immutable project root, so its folder set never changes.
+                let supported = params.registrations.iter().any(|r| matches!(r.method.as_str(),
+                    "workspace/didChangeConfiguration" | "workspace/didChangeWorkspaceFolders"
+                ));
+                std::future::ready(match stored || supported {
                     true => Ok(()),
                     false => Err(async_lsp::ResponseError::new(
                         async_lsp::ErrorCode::METHOD_NOT_FOUND,
-                        "only workspace/didChangeWatchedFiles can be registered",
+                        "only watched files, workspace folders and configuration changes can be registered",
                     )),
                 })
             })
@@ -610,6 +641,9 @@ pub struct LspClient {
     /// killed (the OOM killer picks language servers first, #694). The
     /// manager restarts the servers of a client that reports it.
     exited: Arc<AtomicBool>,
+    name: &'static str,
+    settings_base: serde_json::Value,
+    configuration: Arc<Mutex<serde_json::Value>>,
     /// The server's registered watchers (#908), filled by the router.
     watched: Arc<Mutex<WatchedFiles>>,
 }
@@ -675,10 +709,8 @@ fn configure_server_env(
 /// Settings pointing a pyright-family server at the project venv's python
 /// (#1372). pyright and basedpyright read `python.pythonPath` and run that
 /// interpreter to find its packages; without it they run whichever
-/// `python3` is on their `PATH`, which the venv is kept off. croft answers
-/// no `workspace/configuration`, so they keep what
-/// `workspace/didChangeConfiguration` sends as their settings. Other
-/// servers get nothing.
+/// `python3` is on their `PATH`, which the venv is kept off. Preserve
+/// the interpreter in both configuration notifications and pull replies.
 fn venv_settings(config: &ServerConfig, venv: &Path) -> Option<serde_json::Value> {
     matches!(config.name, "pyright" | "basedpyright").then(|| {
         serde_json::json!({
@@ -713,6 +745,8 @@ impl LspClient {
         config: &ServerConfig,
         workspace_root: &Path,
         client_capabilities: ClientCapabilities,
+        configured: Option<&serde_json::Value>,
+        server_defaults: Option<serde_json::Value>,
         extra_path: &[std::path::PathBuf],
         semantic_refresh: Arc<AtomicBool>,
         inlay_refresh: Arc<AtomicBool>,
@@ -783,12 +817,27 @@ impl LspClient {
         let stderr = child.stderr.take().context("server stderr missing")?;
 
         let name = config.name.to_string();
+        let settings_base = server_defaults
+            .or_else(|| venv.as_deref().and_then(|venv| venv_settings(config, venv)))
+            .unwrap_or_else(|| serde_json::json!({}));
+        let initial = settings::effective(config.name, &settings_base, configured);
+        let configuration = Arc::new(Mutex::new(initial.clone()));
+        let router_settings = configuration.clone();
         let router_name = name.clone();
+        // async-lsp waits for poll_ready before polling the outstanding
+        // requests again. The JSON server asks for all schema references
+        // at once (nine in package.json alone). The CPU-count default can
+        // deadlock that batch, especially on small machines.
+        let concurrency = if config.name == settings::JSON_SERVER {
+            ConcurrencyLayer::new(std::num::NonZeroUsize::new(32).unwrap())
+        } else {
+            ConcurrencyLayer::default()
+        };
         let (mainloop, server) = MainLoop::new_client(move |_server_socket| {
             ServiceBuilder::new()
                 .layer(TracingLayer::default())
                 .layer(CatchUnwindLayer::default())
-                .layer(ConcurrencyLayer::default())
+                .layer(concurrency)
                 .service(ClientState::router(
                     router_name,
                     semantic_refresh,
@@ -798,6 +847,7 @@ impl LspClient {
                     progress_tx,
                     router_folders,
                     router_watched,
+                    router_settings,
                 ))
         });
 
@@ -864,15 +914,16 @@ impl LspClient {
         server
             .notify::<lsp_types::lsp_notification!("initialized")>(InitializedParams {})
             .context("lsp initialized notification")?;
-        if let Some(settings) = venv.as_deref().and_then(|venv| venv_settings(config, venv)) {
-            server
-                .notify::<lsp_types::lsp_notification!("workspace/didChangeConfiguration")>(
-                    lsp_types::DidChangeConfigurationParams { settings },
-                )
-                .context("lsp venv settings")?;
-        }
+        server
+            .notify::<lsp_types::lsp_notification!("workspace/didChangeConfiguration")>(
+                lsp_types::DidChangeConfigurationParams { settings: initial },
+            )
+            .context("lsp initial configuration")?;
 
         Ok(Self {
+            name: config.name,
+            settings_base,
+            configuration,
             requests: LspRequests {
                 server: server.clone(),
             },
@@ -884,6 +935,23 @@ impl LspClient {
             exited,
             watched,
         })
+    }
+
+    /// Set the pull reply before notifying the server, which may ask for
+    /// the new sections immediately. Removal restores the launch defaults.
+    pub fn configure(&mut self, configured: Option<&serde_json::Value>) -> Result<()> {
+        let settings = settings::effective(self.name, &self.settings_base, configured);
+        let mut current = self.configuration.lock().unwrap_or_else(|e| e.into_inner());
+        if *current != settings {
+            self.server
+                .notify::<lsp_types::lsp_notification!("workspace/didChangeConfiguration")>(
+                    lsp_types::DidChangeConfigurationParams {
+                        settings: settings.clone(),
+                    },
+                )?;
+            *current = settings;
+        }
+        Ok(())
     }
 
     pub fn capabilities(&self) -> &ServerCapabilities {
@@ -1716,6 +1784,7 @@ impl LspRequests {
         uri: Url,
         range: Range,
         diagnostics: Vec<LspDiagnostic>,
+        only: Option<&str>,
     ) -> Result<Option<CodeActionResponse>> {
         self.server
             .request::<lsp_types::lsp_request!("textDocument/codeAction")>(CodeActionParams {
@@ -1723,7 +1792,7 @@ impl LspRequests {
                 range,
                 context: CodeActionContext {
                     diagnostics,
-                    only: None,
+                    only: only.map(|kind| vec![lsp_types::CodeActionKind::from(kind.to_owned())]),
                     trigger_kind: None,
                 },
                 work_done_progress_params: WorkDoneProgressParams::default(),
@@ -1987,6 +2056,7 @@ mod tests {
             prog_tx,
             Vec::new(),
             Default::default(),
+            Default::default(),
         );
         (router, prog_rx)
     }
@@ -2009,6 +2079,18 @@ mod tests {
             serde_json::from_value(json!({ "id": 7, "method": method, "params": params }))
                 .expect("AnyRequest deserialization");
         router.call(req)
+    }
+
+    #[test]
+    fn a_folder_registration_is_valid_for_an_immutable_project_root() {
+        let (mut router, _) = router_with_updates("vscode-eslint-language-server");
+        let response = block_on(request(
+            &mut router,
+            "client/registerCapability",
+            json!({"registrations":[{"id":"folders","method":"workspace/didChangeWorkspaceFolders","registerOptions":{}}]}),
+        ))
+        .unwrap();
+        assert_eq!(response, serde_json::Value::Null);
     }
 
     /// #37: stderr tracing-level tokens map to the matching OUTPUT level, while
@@ -2265,6 +2347,7 @@ mod tests {
                 prog_tx,
                 Vec::new(),
                 Default::default(),
+                Default::default(),
             );
             block_on(request(&mut router, method, serde_json::Value::Null))
                 .unwrap_or_else(|e| panic!("{method} should be acknowledged: {e:?}"));
@@ -2295,6 +2378,7 @@ mod tests {
                 uri: Url::from_file_path("/tmp/ws").unwrap(),
                 name: "ws".into(),
             }],
+            Default::default(),
             Default::default(),
         );
         for method in [
@@ -2563,6 +2647,8 @@ mod tests {
                 &config,
                 &root,
                 ClientCapabilities::default(),
+                None,
+                None,
                 &[],
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
