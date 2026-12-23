@@ -1358,15 +1358,19 @@ mod tests {
         );
 
         // Duplicate host names stay independent by request index, so neither falls back to timeout.
-        let dup = [
-            String::from("no-such-host-a.invalid"),
-            String::from("no-such-host-a.invalid"),
-        ];
-        let out = run_on_hosts(&dup, "true", Duration::from_secs(1));
+        // Use localhost rather than an `.invalid` ssh target so external DNS resolver latency
+        // cannot trigger a genuine 1s ssh timeout on one of the duplicate tiles.
+        let dup = [String::from("localhost"), String::from("localhost")];
+        let out = run_on_hosts(
+            &dup,
+            "printf ok",
+            crate::test_budget::spawn_budget(Duration::from_millis(2500)),
+        );
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|res| res.host == dup[0]));
         assert!(
-            out.iter().all(|res| res.status != HostStatus::TimedOut),
+            out.iter()
+                .all(|res| res.status == HostStatus::Exited(0) && res.output == "ok"),
             "a duplicate lost its real result: {out:?}"
         );
     }
