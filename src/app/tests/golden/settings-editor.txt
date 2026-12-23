@@ -15,30 +15,30 @@ caret: hidden
 06|    ▏     R│   auto save                      false                                      default          │      ⡠⠛⠛⠛⠛⠛|
 07|   ▏       │   auto save on focus change      false                                      default          │      ⢲⣦⣤⡤⠤⠤|
 08|    ▏       │   build column unit              (default)                                  default          │      ⠊⠉⠁   |
-09|   ▏       │   code scanning                  off                                        default          │            |
-10|    ▏       │   codeql cli path                (default)                                  default          │            |
-11|   ▏       │   color depth                    (default)                                  default          │            |
-12|    ▏       │   column select mode             vscode                                     default          │            |
-13|   ▏       │   config sync excluded files     []                                         default          │            |
-14|    ▏       │   config sync excluded hosts     []                                         default          │            |
-15|    ▏       │   copy on select                 false                                      default          │            |
-16|    ▏       │   default formatter              (default)                                  default          │            |
-17|    ▏       │   diff ignore whitespace         (default)                                  default          │            |
-18|    ▏       │   disable auto close pairs       false                                      default          │            |
-19|    ▏       │   disable bracket colors         false                                      default          │            |
-20|    ▏       │   disable compact folders        false                                      default          │            |
-21|    ▏       │   disable indent guides          false                                      default          │            |
-22|    ▏       │   disable inlay hints            false                                      default          │    ━       |
-23|    ▏       │   disable inline blame           false                                      default          │            |
-24|    ▏       │   disable inline values          false                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
-25|    ▏       │   disable log highlight          false                                      default          │           |
-26|    ▏       │   disable paste reindent         false                                      default          │▔▔▔Grouped▔▔|
-27|    ▏       │   disable proactive navigator    false                                      default          │            |
-28|    ▏       │   disable quick suggestions      false                                      default          │            |
-29|    ▏       │   disable remote offer           false                                      default          │            |
-30|    ▏       │   disable save before debug      false                                      default          │            |
-31|    ▏       │   disable secret redaction       false                                      default          │            |
-32|    ▏       │   disabled extensions            []                                         default          │            |
+09|   ▏       │   code actions on save           {}                                         default          │            |
+10|    ▏       │   code scanning                  off                                        default          │            |
+11|   ▏       │   codeql cli path                (default)                                  default          │            |
+12|    ▏       │   color depth                    (default)                                  default          │            |
+13|   ▏       │   column select mode             vscode                                     default          │            |
+14|    ▏       │   config sync excluded files     []                                         default          │            |
+15|    ▏       │   config sync excluded hosts     []                                         default          │            |
+16|    ▏       │   copy on select                 false                                      default          │            |
+17|    ▏       │   default formatter              (default)                                  default          │            |
+18|    ▏       │   detect indentation             true                                       default          │            |
+19|    ▏       │   diff ignore whitespace         (default)                                  default          │            |
+20|    ▏       │   disable auto close pairs       false                                      default          │            |
+21|    ▏       │   disable bracket colors         false                                      default          │            |
+22|    ▏       │   disable compact folders        false                                      default          │    ━       |
+23|    ▏       │   disable indent guides          false                                      default          │            |
+24|    ▏       │   disable inlay hints            false                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
+25|    ▏       │   disable inline blame           false                                      default          │           |
+26|    ▏       │   disable inline values          false                                      default          │▔▔▔Grouped▔▔|
+27|    ▏       │   disable log highlight          false                                      default          │            |
+28|    ▏       │   disable paste reindent         false                                      default          │            |
+29|    ▏       │   disable proactive navigator    false                                      default          │            |
+30|    ▏       │   disable quick suggestions      false                                      default          │            |
+31|    ▏       │   disable remote offer           false                                      default          │            |
+32|    ▏       │   disable save before debug      false                                      default          │            |
 33|    ▏       └──────────────────────────────────────────────────────────────────────────────────────────────┘            |
 34|   ▏▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▕                                                                                    |
 35|    ▏ OUTLINE                     ▕                                                                                    |

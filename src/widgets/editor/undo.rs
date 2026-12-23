@@ -271,8 +271,23 @@ impl Editor {
         self.last_edit_kind = Some(kind);
     }
 
+    fn step_sheet_history(&mut self, redo: bool) -> bool {
+        let view = self.sheet.as_mut().expect("sheet checked");
+        if !view.step_history(redo) {
+            return false;
+        }
+        let dirty = view.dirty;
+        self.set_dirty(dirty);
+        self.overwrite_protected_armed = false;
+        self.edit_seq = self.edit_seq.wrapping_add(1);
+        true
+    }
+
     /// Undo the most recent edit step. Returns true iff state was changed.
     pub fn undo(&mut self) -> bool {
+        if self.sheet.is_some() {
+            return self.step_sheet_history(false);
+        }
         let Some(snap) = self.undo_stack.pop() else {
             return false;
         };
@@ -288,6 +303,9 @@ impl Editor {
     /// changed. Mirrors `undo`, moving the current state back onto the undo
     /// stack so the redone edit can itself be undone.
     pub fn redo(&mut self) -> bool {
+        if self.sheet.is_some() {
+            return self.step_sheet_history(true);
+        }
         let Some(snap) = self.redo_stack.pop() else {
             return false;
         };

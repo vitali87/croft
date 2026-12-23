@@ -3557,9 +3557,278 @@ fn workspace_operations_refuse_symlinks_dangling_links_and_outside_hard_links() 
 
 // ---- Code actions & quick fix ------------------------------------------------
 
+/// A server offering a deferred Organize Imports only when asked for it.
+/// The unrelated preferred quick fix tests clients of servers that ignore
+/// the filter. The format reply exposes the exact text sent after resolution.
+const SOURCE_ACTIONS_STUB: &str = r#"
+import pathlib
+log = open(pathlib.Path(__file__).with_suffix(".log"), "a")
+documents = {}
+text = ""
+uri = ""
+def replacement(value):
+    return {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":len(text.splitlines()[0])}},"newText":value}
+while (m := read_msg()) is not None:
+    method = m.get("method")
+    p = m.get("params") or {}
+    result = None
+    if method == "initialize":
+        result = {"capabilities":{"codeActionProvider":{"resolveProvider":True},"documentFormattingProvider":True,"textDocumentSync":1}}
+    elif method == "textDocument/didOpen":
+        documents[p["textDocument"]["uri"]] = p["textDocument"]["text"]
+    elif method == "textDocument/didChange":
+        documents[p["textDocument"]["uri"]] = p["contentChanges"][-1]["text"]
+    elif method == "textDocument/codeAction":
+        uri = p["textDocument"]["uri"]
+        text = documents[uri]
+        only = p["context"].get("only")
+        log.write(json.dumps(only) + "\n")
+        result = [{"title":"Wrong kind","kind":"quickfix","isPreferred":True}]
+        if only == ["source.organizeImports"]:
+            result.append({"title":"Organize Imports","kind":only[0],"data":{"file":uri}})
+        elif only == ["source.fixAll"]:
+            result.append({"title":"Fix All","kind":"source.fixAll.eslint","edit":{"changes":{uri:[replacement("fixed")]}}})
+        elif only == ["source.otherFiles"]:
+            other = pathlib.Path(__file__).with_name("victim.py").as_uri()
+            result.append({"title":"Edit two files","kind":only[0],"edit":{"changes":{uri:[replacement("bad")],other:[replacement("bad")]}}})
+        elif only == ["source.multiFix"]:
+            other = pathlib.Path(__file__).with_name("victim.py").as_uri()
+            result.extend([
+                {"title":"Command only","kind":"source.multiFix.cmd","command":{"title":"Run","command":"stub.noop"}},
+                {"title":"Edit two files","kind":"source.multiFix.multi","edit":{"changes":{uri:[replacement("bad")],other:[replacement("bad")]}}},
+                {"title":"Empty resolve","kind":"source.multiFix.empty","data":{"file":uri,"empty":True}},
+                {"title":"First fix","kind":"source.multiFix.first","edit":{"changes":{uri:[replacement("first_" + text.splitlines()[0])]}}},
+                {"title":"Second fix","kind":"source.multiFix.second","data":{"file":uri,"prefix":"second_"}},
+            ])
+        elif only == ["source"]:
+            result.extend([{"title":"Remove Unused Imports","kind":"source.removeUnusedImports"},
+                           {"title":"Sort Imports","kind":"source.sortImports"}])
+    elif method == "codeAction/resolve":
+        data = p["data"]
+        if data.get("empty"):
+            result = {**p}
+        else:
+            prefix = data.get("prefix", "sorted_")
+            cur = documents[data["file"]]
+            result = {**p,"edit":{"changes":{data["file"]:[replacement(prefix + cur.splitlines()[0])]}}}
+    elif method == "textDocument/formatting":
+        text = documents[p["textDocument"]["uri"]]
+        result = [replacement("formatted_" + text.splitlines()[0])]
+    elif method == "exit":
+        break
+    log.flush()
+    if "id" in m:
+        send({"jsonrpc":"2.0","id":m["id"],"result":result})
+"#;
+
+fn await_source_actions(app: &mut App) {
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(8), "code actions", || {
+        app.drain_lsp_code_actions();
+        app.drain_lsp_format();
+        app.code_action_request_id.is_none() && app.save_after_format.is_none()
+    });
+}
+
+#[test]
+fn source_kinds_resolve_before_formatting_and_quick_fixes_do_not_filter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let mut app = app_with_open_file(&root, "m.py", "imports\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    app.editor.dirty = true;
+    app.save();
+    assert!(app.source_save.is_none(), "off by default");
+    app.sync_lsp();
+    app.start_code_action();
+    await_source_actions(&mut app);
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().rows[0].label,
+        "Wrong kind (preferred)"
+    );
+    app.close_list_picker();
+
+    let mods = KeyModifiers::SHIFT | KeyModifiers::ALT;
+    app.handle_key(key(KeyCode::Char('S'), mods)).unwrap();
+    await_source_actions(&mut app);
+    let menu = app.list_picker.as_ref().expect("source action picker");
+    assert_eq!(menu.title, "Source Action");
+    assert_eq!(menu.rows.len(), 2);
+    app.close_list_picker();
+    app.handle_key(key(KeyCode::Char('O'), mods)).unwrap();
+    await_source_actions(&mut app);
+    assert_eq!(app.editor.lines[0], "sorted_imports", "{}", app.status);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "imports\n");
+
+    app.code_actions_on_save = serde_json::from_value(serde_json::json!({
+        "source.organizeImports":"explicit", "source.fixAll":true, "source.delete":false
+    }))
+    .unwrap();
+    app.format_on_save = true;
+    app.save();
+    assert!(app.source_save.is_some());
+    await_source_actions(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "formatted_sorted_fixed\n",
+        "{}",
+        app.status
+    );
+    let log = std::fs::read_to_string(root.join("stub.log")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "null",
+            r#"["source"]"#,
+            r#"["source.organizeImports"]"#,
+            r#"["source.fixAll"]"#,
+            r#"["source.organizeImports"]"#
+        ]
+    );
+}
+
+#[test]
+fn source_actions_keep_language_policy_and_drop_late_or_stale_replies() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let mut app = app_with_open_file(&root, "m.py", "imports\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        return;
+    }
+    let (mapped, unmapped, _) = crate::import_vscode::map_settings(json!({
+        "editor.codeActionsOnSave":{"source.fixAll":"always", "source.organizeImports":true},
+        "[python]":{"editor.codeActionsOnSave":{"source.fixAll":"never", "source.addMissingImports":"always"}}
+    }).as_object().unwrap());
+    assert!(unmapped.is_empty());
+    let prefs: crate::prefs::Prefs = serde_json::from_value(json!(mapped)).unwrap();
+    app.apply_merged_settings(&prefs);
+    let kinds = |a: &App, auto| {
+        a.save_action_kinds(&a.editor, auto)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kinds(&app, false),
+        ["source.addMissingImports", "source.organizeImports"]
+    );
+    assert_eq!(kinds(&app, true), ["source.addMissingImports"]);
+    app.editor.insert_char('a');
+    app.save();
+    assert!(app.source_save.is_some());
+    app.editor.insert_char('b');
+    await_source_actions(&mut app);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "abimports\n");
+    app.editor.insert_char('c');
+    app.save();
+    let deadline = app.format_save_deadline.unwrap();
+    assert!(app.drain_lsp_format_at(deadline));
+    assert!(app.source_save.is_none() && app.code_action_request_id.is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcimports\n");
+}
+
+#[test]
+fn save_all_runs_explicit_actions_in_the_background_and_refuses_multi_file_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let active = root.join("other.py");
+    let other = root.join("victim.py");
+    std::fs::write(&active, "active\n").unwrap();
+    std::fs::write(&other, "keepme\n").unwrap();
+    let mut app = app_with_open_file(&root, "m.py", "prior\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        return;
+    }
+    app.code_actions_on_save = serde_json::from_value(serde_json::json!({
+        "source.fixAll":"explicit", "source.otherFiles":true,
+    }))
+    .unwrap();
+    app.editor.insert_char('1');
+    app.editor.open_pinned(&active).unwrap();
+    app.editor.insert_char('2');
+    app.save_all();
+    assert_eq!(app.auto_format_save_queue.len(), 1);
+    assert!(
+        app.status.contains("running source actions"),
+        "{}",
+        app.status
+    );
+    await_source_actions(&mut app);
+    for path in [&active, &file] {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "fixed\n",
+            "{}",
+            app.status
+        );
+    }
+    assert_eq!(app.editor.path.as_deref(), Some(active.as_path()));
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keepme\n");
+    assert_eq!(app.unsaved_count(), 0);
+}
+
+#[test]
+fn source_save_runs_every_matching_action_and_skips_unsupported_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let other = root.join("victim.py");
+    std::fs::write(&other, "keepme\n").unwrap();
+    let mut app = app_with_open_file(&root, "m.py", "start\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    app.code_actions_on_save = serde_json::from_value(serde_json::json!({
+        "source.multiFix": true,
+    }))
+    .unwrap();
+    app.editor.dirty = true;
+    app.save();
+    assert!(app.source_save.is_some());
+    await_source_actions(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "second_first_start\n",
+        "{}",
+        app.status
+    );
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keepme\n");
+}
+
 fn quick_fix_renaming_total(file: &Path) -> crate::lsp::manager::CodeActionItem {
     crate::lsp::manager::CodeActionItem {
         title: String::from("Rename to sum"),
+        kind: None,
         server: String::from("slowrename"),
         edits: Ok(rename_total_to_sum(file)
             .into_iter()
@@ -3717,6 +3986,7 @@ fn apply_code_action_guards_baseline_and_reports_edits_or_commands() {
     let (mut app, _file) = app_with_calc_open(&tmp);
     app.apply_code_action(crate::lsp::manager::CodeActionItem {
         title: String::from("Browse gopls feature documentation"),
+        kind: None,
         server: String::from("gopls"),
         edits: Ok(Vec::new()),
         command: Some(crate::lsp::manager::CodeActionCommand {
@@ -5056,6 +5326,11 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     let file = a.path().join("a.rs");
     app.lsp.last_seen.insert(file.clone(), 3);
     app.sync_lsp();
+    // The old root's settings are replaced by the new configuration.
+    app.lsp.settings = std::sync::Arc::new(std::collections::BTreeMap::from([(
+        "old".into(),
+        serde_json::json!({}),
+    )]));
     assert!(app.lsp.synced.is_some());
     app.lsp.last_seen.insert(file.clone(), 3);
     app.lsp.semantic_generation_seen.insert(file.clone(), 500);
@@ -5083,6 +5358,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     );
     let crate::app::language_servers::LspState {
         manager,
+        settings,
         last_seen,
         last_seen_tab,
         synced,
@@ -5093,6 +5369,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         question,
         paused_for_build,
     } = &app.lsp;
+    assert!(!settings.contains_key("old"));
     assert_eq!(
         manager.as_ref().map(|m| m.workspace_root().to_path_buf()),
         Some(b.path().to_path_buf()),

@@ -216,6 +216,9 @@ impl Editor {
         self.lines.clone_from(&src.lines);
         self.sync_split_from(src);
         self.preview = !self.dirty;
+        if let Some(path) = &self.path {
+            self.status = format!("Opened {}", path.display());
+        }
         self.recompute_highlights();
         src.mark_split_current();
     }

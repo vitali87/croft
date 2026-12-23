@@ -47,6 +47,7 @@ fn render_panel(panel: &mut SearchPanel, cx: &ViewCx, width: u16) -> Buffer {
 
 fn hit(path: &Path, line_no: usize) -> SearchHit {
     SearchHit {
+        multiline: None,
         path: path.to_path_buf(),
         line_no,
         line_text: format!("line {line_no}"),
@@ -75,6 +76,7 @@ fn make_panel_with_hits(tmp: &TempDir, n: usize) -> SearchPanel {
     panel.query = "needle".into();
     panel.hits = (0..n)
         .map(|i| SearchHit {
+            multiline: None,
             path: tmp.path().join("a.txt"),
             line_no: i + 1,
             line_text: format!("line {i}"),
@@ -117,6 +119,7 @@ fn loch_results_panel(tmp: &TempDir) -> SearchPanel {
     panel.query = "needle".into();
     panel.hits = (1..=2)
         .map(|line_no| SearchHit {
+            multiline: None,
             path: tmp.path().join("a.rs"),
             line_no,
             line_text: String::from("let needle = 1;"),
@@ -684,6 +687,7 @@ fn result_counts_and_header_pluralisation() {
 
     // Non-contiguous hits for the same file still count that file once; empty -> (0, 0).
     let make_hit = |path: &str, line_no: usize, matches: usize| SearchHit {
+        multiline: None,
         path: PathBuf::from(path),
         line_no,
         line_text: String::from("foo"),
@@ -729,30 +733,35 @@ fn search_results_disambiguate_same_named_files_and_multi_root_paths() {
     panel.query = String::from("mod");
     panel.hits = vec![
         SearchHit {
+            multiline: None,
             path: root.join("src/lsp/mod.rs"),
             line_no: 10,
             line_text: String::from("pub mod registry;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: root.join("src/dap/mod.rs"),
             line_no: 20,
             line_text: String::from("pub mod registry;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: root.join("src/main.rs"),
             line_no: 1,
             line_text: String::from("mod app;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: root.join("a/sub/lib.rs"),
             line_no: 2,
             line_text: String::from("mod x;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: root.join("b/sub/lib.rs"),
             line_no: 3,
             line_text: String::from("mod y;"),
@@ -775,24 +784,28 @@ fn search_results_disambiguate_same_named_files_and_multi_root_paths() {
     multi.query = String::from("PORT");
     multi.hits = vec![
         SearchHit {
+            multiline: None,
             path: api.join("config.py"),
             line_no: 1,
             line_text: String::from("PORT = 8000"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: web.join("config.py"),
             line_no: 1,
             line_text: String::from("PORT = 3000"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: api.join("src/v1/mod.rs"),
             line_no: 5,
             line_text: String::from("const PORT: u16 = 8001;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: api.join("src/v2/mod.rs"),
             line_no: 6,
             line_text: String::from("const PORT: u16 = 8002;"),
@@ -813,6 +826,7 @@ fn search_results_disambiguate_same_named_files_and_multi_root_paths() {
     narrow.roots = vec![long_root.clone(), other_root];
     narrow.query = String::from("PORT");
     narrow.hits = vec![SearchHit {
+        multiline: None,
         path: long_root.join("config.py"),
         line_no: 1,
         line_text: String::from("PORT = 8000"),
@@ -875,6 +889,7 @@ fn navigation_clamps_and_scroll_follows_keys_but_not_wheel_or_renders() {
     draw_rect(&mut panel, &ViewCx::default(), 60, 30);
     assert_eq!(panel.scroll, 30);
     panel.hits.extend((100..150).map(|i| SearchHit {
+        multiline: None,
         path: tmp.path().join("a.txt"),
         line_no: i + 1,
         line_text: format!("line {i}"),
@@ -933,21 +948,40 @@ fn a_click_after_a_wheel_step_meets_the_drawn_rows() {
     assert_eq!(panel.hit_at_y(y), drawn, "the row drawn there");
 }
 
-/// #1175: empty queries match nothing, pasted newlines are dropped, trailing
-/// spaces in a query are honoured during Replace All, and multi-file
+/// #1175 / #1005: empty queries match nothing, ordinary pasted newlines are
+/// dropped at the input boundary, deliberate Ctrl+Enter newlines and trailing
+/// spaces in a query are honoured during search and Replace All, and multi-file
 /// replacement rewrites every distinct hit file.
 #[test]
 fn replace_all_and_query_whitespace_handling() {
     let tmp = srch_workspace();
     assert!(search_workspace(tmp.path(), "", SearchOpts::default()).is_empty());
-    assert_eq!(
-        search_workspace(tmp.path(), "returned\n", SearchOpts::default()).len(),
-        1
-    );
 
     let mut panel = SearchPanel::new(tmp.path().to_path_buf());
+    panel.insert_str("returned\n");
+    assert_eq!(panel.query, "returned");
+    panel.run_query();
+    assert_eq!(panel.hits.len(), 1);
+    panel.clear_all();
     panel.replace = "x".into();
     assert_eq!(panel.replace_all_on_disk(), 0);
+
+    // Deliberate trailing newline via Ctrl+Enter matches only at line end.
+    let boundary_tmp = TempDir::new().unwrap();
+    write(&boundary_tmp.path().join("f.txt"), "foo\nfoobar\n");
+    let mut boundary_panel = SearchPanel::new(boundary_tmp.path().to_path_buf());
+    boundary_panel.insert_str("foo");
+    boundary_panel.insert_query_break();
+    assert_eq!(boundary_panel.query, "foo\n");
+    boundary_panel.replace = "baz\n".into();
+    boundary_panel.run_query();
+    assert_eq!(boundary_panel.hits.len(), 1);
+    assert_eq!(boundary_panel.count_replacements(&HashSet::new()), (1, 1));
+    assert_eq!(boundary_panel.replace_all_on_disk(), 1);
+    assert_eq!(
+        fs::read_to_string(boundary_tmp.path().join("f.txt")).unwrap(),
+        "baz\nfoobar\n"
+    );
 
     panel.query = "return ".into();
     panel.replace = "yield ".into();
@@ -1083,6 +1117,33 @@ fn result_row_trims_leading_context_only_when_match_overflows() {
     assert!(
         row.contains("notememo"),
         "match and replacement both show: {row:?}"
+    );
+}
+
+#[test]
+fn multiline_preview_uses_the_recorded_span_and_keeps_crlf_on_one_row() {
+    let tmp = TempDir::new().unwrap();
+    write(
+        &tmp.path().join("a.txt"),
+        "unrelated long prefix before foo\r\nbar\r\n",
+    );
+    let mut panel = SearchPanel::new(tmp.path().to_path_buf());
+    panel.opts.use_regex = true;
+    panel.query = r"(foo)\r?\n(bar)".into();
+    panel.run_query();
+    panel.replace_open = true;
+    panel.replace = "$2-$1".into();
+    let buf = draw_rect(&mut panel, &ViewCx::default(), 40, 16);
+    let row = result_row(&buf, "a.txt:1-2:");
+    assert!(row.contains("foo↵barbar-foo"), "{row:?}");
+
+    let span = panel.hits[0].multiline.as_mut().unwrap();
+    span.clipped = true;
+    let buf = draw_rect(&mut panel, &ViewCx::default(), 40, 16);
+    let row = result_row(&buf, "a.txt:1-2:");
+    assert!(
+        row.contains("foo↵bar") && !row.contains("bar-foo"),
+        "{row:?}"
     );
 }
 

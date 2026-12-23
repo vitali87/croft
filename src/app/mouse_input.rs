@@ -839,9 +839,18 @@ impl App {
     /// (#956), in every tab of every editor group: a key or click that
     /// switched tabs or groups has left the line in the one it came from.
     pub(super) fn trim_auto_indents(&mut self) {
-        self.editor.trim_auto_indents(true);
+        // Typing into a diff leaves the insertion point in its text
+        // tab, even if that tab is behind the diff or in another group.
+        let editing = self
+            .editor
+            .diff
+            .as_ref()
+            .filter(|d| d.is_editing_right())
+            .and_then(|d| d.right_buffer)
+            .map(|(id, _)| id);
+        self.editor.trim_auto_indents(true, editing);
         for group in self.editor_layout.inactive_groups_mut() {
-            group.trim_auto_indents(false);
+            group.trim_auto_indents(false, editing);
         }
     }
 
@@ -3124,6 +3133,11 @@ impl App {
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
                     if self.run_debug.debug_active
+                        && self.run_debug.repl_completion_click(m.column, m.row)
+                    {
+                        return;
+                    }
+                    if self.run_debug.debug_active
                         && rect_contains(self.run_debug.last_scrollbar, m.column, m.row)
                     {
                         self.run_debug.scroll_to_bar_y(m.row);
@@ -3417,28 +3431,7 @@ impl App {
                             }));
                         }
                         if let Some(path) = self.tree.activate() {
-                            let result = if is_double {
-                                self.editor.open_pinned(&path)
-                            } else {
-                                self.editor.open_preview(&path)
-                            };
-                            match result {
-                                Ok(()) => {
-                                    self.sync_open_file_poll_mtime();
-                                    self.status = self.editor.status.clone();
-                                    // Opening a FILE hands the keyboard to the
-                                    // editor (VS Code parity), single click or
-                                    // double: otherwise the new tab's own
-                                    // navigation keys are dead and a PDF sits
-                                    // frozen on page 1 while the arrows walk
-                                    // the file list. `activate()` returns None
-                                    // for a folder, so a folder click never
-                                    // reaches here and browsing keeps focus.
-                                    self.focus_pane(Pane::Editor);
-                                    self.poke_cursor();
-                                }
-                                Err(e) => self.status = format!("Error: {e}"),
-                            }
+                            self.open_explorer_file(&path, is_double);
                         }
                         if is_double {
                             self.tree_click.clear();

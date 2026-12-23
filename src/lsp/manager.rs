@@ -39,6 +39,8 @@ mod decorations;
 mod diagnostics;
 mod discovery;
 mod documents;
+mod eslint;
+pub(crate) use eslint::workspace_uses_eslint;
 mod formatting;
 mod hover;
 mod navigation;
@@ -173,6 +175,11 @@ pub fn message_is_shown(level: lsp_types::MessageType, text: &str) -> bool {
 }
 
 enum Cmd {
+    AllowEslint {
+        project: eslint::Project,
+        lang: Language,
+    },
+    Configure(crate::lsp::settings::Settings),
     /// Gracefully shut every server down (LSP `shutdown`+`exit`, then await the
     /// child) and acknowledge on `done`. Sent by `LspManager`'s Drop so servers
     /// exit cleanly instead of being SIGKILLed by `kill_on_drop`.
@@ -451,6 +458,7 @@ enum Cmd {
         end_line: u32,
         end_char: u32,
         diagnostics: Vec<Diagnostic>,
+        only: Option<String>,
     },
     ResolveCodeAction {
         request_id: u64,
@@ -647,6 +655,7 @@ impl LspManager {
         defer_runtime: bool,
     ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let worker = cmd_tx.downgrade();
         let (senders, replies) = reply_channels();
         #[cfg(test)]
         let reply_test_tx = senders.clone();
@@ -695,8 +704,8 @@ impl LspManager {
                     return;
                 };
                 rt.handle().spawn(worker_loop(
-                    root, registry, cmd_rx, senders, cap_clone, sem_clone, inl_clone, diag_clone,
-                    rest_clone,
+                    root, registry, cmd_rx, worker, senders, cap_clone, sem_clone, inl_clone,
+                    diag_clone, rest_clone,
                 ));
                 if let Ok(mut guard) = rt_slot.lock()
                     && !dropped.load(Ordering::Acquire)
@@ -707,8 +716,8 @@ impl LspManager {
         } else {
             let rt = LspRuntime::new()?;
             rt.handle().spawn(worker_loop(
-                root, registry, cmd_rx, senders, cap_clone, sem_clone, inl_clone, diag_clone,
-                rest_clone,
+                root, registry, cmd_rx, worker, senders, cap_clone, sem_clone, inl_clone,
+                diag_clone, rest_clone,
             ));
             *runtime.lock().unwrap() = Some(rt);
         }
@@ -797,6 +806,9 @@ struct ManagedClient {
     /// mutex the client is: a pull runs off the worker loop, so the cache has
     /// to outlive the borrow that started it.
     diagnostic_result_ids: Arc<TokioMutex<DiagnosticResultIds>>,
+    /// Paths with outstanding problems, including files with no result id
+    /// or open document. Retiring the server withdraws those rows too.
+    workspace_files: Arc<StdMutex<HashSet<PathBuf>>>,
     /// Set once this server has let a `workspace/diagnostic` request expire,
     /// after which it is never pulled again for the life of the client.
     ///
@@ -949,6 +961,7 @@ impl ManagedClient {
             supports_workspace_diagnostics,
             diagnostic_identifier,
             diagnostic_result_ids: Arc::new(TokioMutex::new(DiagnosticResultIds::default())),
+            workspace_files: Default::default(),
             diagnostic_pull_stalled: Arc::new(AtomicBool::new(false)),
             save_notify,
             supports_incremental_sync,
@@ -1012,6 +1025,8 @@ enum NoServer {
 }
 
 struct WorkerState {
+    eslint: eslint::Projects,
+    settings: crate::lsp::settings::Settings,
     workspace_root: PathBuf,
     /// Secondary workspace roots (multi-root, #147). Servers stay one
     /// instance per (language, project root); these only widen the bound
@@ -1034,6 +1049,9 @@ struct WorkerState {
     // Cloned into every spawned client's router so the server-pushed
     // `textDocument/publishDiagnostics` notifications reach the app.
     diagnostics_tx: std_mpsc::Sender<DiagnosticsUpdate>,
+    /// True on a successful workspace pull (even an empty one), false
+    /// when its server retires and the next report is still pending.
+    workspace_report_tx: std_mpsc::Sender<bool>,
     // Cloned into every spawned client's router so server `$/progress`
     // notifications (rust-analyzer indexing, etc.) reach the status bar.
     progress_tx: std_mpsc::Sender<ServerUpdate>,
@@ -1126,6 +1144,7 @@ struct ResultSenders {
     document_colors: std_mpsc::Sender<DocumentColorsUpdate>,
     color_presentations: std_mpsc::Sender<ColorPresentationsResult>,
     diagnostics: std_mpsc::Sender<DiagnosticsUpdate>,
+    workspace_report: std_mpsc::Sender<bool>,
     progress: std_mpsc::Sender<ServerUpdate>,
 }
 
@@ -1164,6 +1183,7 @@ struct Replies {
     document_colors: std_mpsc::Receiver<DocumentColorsUpdate>,
     color_presentations: std_mpsc::Receiver<ColorPresentationsResult>,
     diagnostics: std_mpsc::Receiver<DiagnosticsUpdate>,
+    workspace_report: std_mpsc::Receiver<bool>,
     progress: std_mpsc::Receiver<ServerUpdate>,
 }
 
@@ -1200,6 +1220,7 @@ fn reply_channels() -> (ResultSenders, Replies) {
     let (document_colors, document_colors_rx) = std_mpsc::channel();
     let (color_presentations, color_presentations_rx) = std_mpsc::channel();
     let (diagnostics, diagnostics_rx) = std_mpsc::channel();
+    let (workspace_report, workspace_report_rx) = std_mpsc::channel();
     let (progress, progress_rx) = std_mpsc::channel();
     (
         ResultSenders {
@@ -1234,6 +1255,7 @@ fn reply_channels() -> (ResultSenders, Replies) {
             color_presentations,
             diagnostics,
             progress,
+            workspace_report,
         },
         Replies {
             completion: completion_rx,
@@ -1266,6 +1288,7 @@ fn reply_channels() -> (ResultSenders, Replies) {
             document_colors: document_colors_rx,
             color_presentations: color_presentations_rx,
             diagnostics: diagnostics_rx,
+            workspace_report: workspace_report_rx,
             progress: progress_rx,
         },
     )
@@ -1448,6 +1471,7 @@ struct WorkspacePull {
     client: Arc<TokioMutex<LspClient>>,
     identifier: Option<String>,
     result_ids: Arc<TokioMutex<DiagnosticResultIds>>,
+    workspace_files: Arc<StdMutex<HashSet<PathBuf>>>,
     /// Shared with the [`ManagedClient`], so a timeout recorded here is seen
     /// by every later `workspace_pull_targets` call.
     stalled: Arc<AtomicBool>,
