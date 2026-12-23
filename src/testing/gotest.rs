@@ -233,6 +233,34 @@ fn event(line: &str) -> Option<Event> {
     serde_json::from_str(line.trim()).ok()
 }
 
+/// A Go assertion is an output event for a named test, usually before
+/// the failure banner. Never attribute another package's output to it.
+pub fn assertion_output(modules: &Modules, line: &str) -> Option<(String, String)> {
+    if !line.contains(".go:") {
+        return None;
+    }
+    let e = event(line)?;
+    if e.action != "output" {
+        return None;
+    }
+    let package = package_id(modules, &e.package);
+    let test = e.test?;
+    let output = e.output?;
+    let path = package.strip_prefix("./").unwrap_or(&package);
+    if path.starts_with("..") || Path::new(path).is_absolute() {
+        return None;
+    }
+    let prefix = if path == "." {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    Some((
+        format!("{package}::{test}"),
+        format!("{prefix}{}", output.trim()),
+    ))
+}
+
 /// A finished test from one `go test -json` line: `pass`, `fail` or `skip`
 /// for a named test. Package-level results and output are not cases.
 pub fn parse_event(modules: &Modules, line: &str) -> Option<TestCase> {
@@ -380,6 +408,14 @@ mod tests {
 
     #[test]
     fn go_json_events_become_cases_named_by_package_directory() {
+        let assertion = r#"{"Action":"output","Package":"example.com/m/foo","Test":"TestAdd","Output":"    sum_test.go:10: got 4, want 5\n"}"#;
+        assert_eq!(
+            assertion_output(&m(), assertion),
+            Some((
+                "./foo::TestAdd".into(),
+                "foo/sum_test.go:10: got 4, want 5".into()
+            ))
+        );
         let pass = r#"{"Action":"pass","Package":"example.com/m/foo","Test":"TestAdd/small_one","Elapsed":0}"#;
         assert_eq!(
             parse_event(&m(), pass),
