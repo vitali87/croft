@@ -1519,8 +1519,23 @@ impl App {
                     String::from("Nothing to redo")
                 };
             }
-            // The keyboard route on Linux, where Ctrl+A is line start and a
-            // terminal without Super forwarding never delivers Cmd+A (#852).
+            Cmd::EditorCopy => self.copy_editor_selection(),
+            Cmd::EditorCut | Cmd::EditorPaste => {
+                if self.editor_blocked_by_history() {
+                    // Status already explains how to return to the working tree.
+                } else if self.editor_is_text() {
+                    if !self.editor_blocked_by_collab() {
+                        if cmd == Cmd::EditorCut {
+                            self.cut_editor_selection();
+                        } else {
+                            let text = self.clipboard_text();
+                            self.paste_clipboard_into_editor(text.as_deref());
+                        }
+                    }
+                } else {
+                    self.status = String::from("Open a text editor to cut or paste");
+                }
+            }
             Cmd::SelectAll => {
                 self.focus_pane(Pane::Editor);
                 self.editor.select_all();

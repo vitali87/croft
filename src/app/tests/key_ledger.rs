@@ -204,7 +204,7 @@ const COUNTED: &[&str] = &[
     "Cmd+g N g",
     "Cmd+N Cmd+g g",
     "Cmd+N Cmd+d d",
-    "Cmd+N Cmd+y y",
+    "Super+N Super+y y",
 ];
 
 /// The keys Linux presses for each key sequence `hint` names, or why one

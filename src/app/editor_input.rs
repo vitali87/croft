@@ -342,6 +342,7 @@ impl App {
     }
 
     pub(super) fn handle_editor_key(&mut self, key: KeyEvent) {
+        let key = editor_erase_key(key, self.kitty_keyboard_supported);
         // Inline find bar (Cmd+F / Ctrl+F) eats every key while open.
         if self.editor_find.is_some() {
             self.handle_editor_find_key(key);
@@ -684,7 +685,10 @@ impl App {
             self.nav_back();
             return;
         }
-        // VS Code "Transpose Characters around the Cursor" (Ctrl+T).
+        if !cfg!(target_os = "macos") && editor_ctrl(key, 't') {
+            self.open_workspace_symbols("");
+            return;
+        }
         if is_transpose_key(key) {
             if self.editor_is_text() {
                 self.editor.transpose_chars();
@@ -1047,14 +1051,21 @@ impl App {
         } else if self.handle_editor_vim_chord(key) {
             return;
         }
-        if is_editor_line_home_key(key) {
+        // macOS keeps the readline keys alongside Cmd+A and Cmd+P.
+        // Elsewhere Ctrl+A reaches Select All below. Only the editor
+        // takes Ctrl+E as an alias for Quick Open.
+        if cfg!(target_os = "macos") && editor_ctrl(key, 'a') {
             self.editor.clear_selection();
             self.editor.home_line();
             return;
         }
-        if is_editor_line_end_key(key) {
-            self.editor.clear_selection();
-            self.editor.end_line();
+        if editor_ctrl(key, 'e') {
+            if cfg!(target_os = "macos") {
+                self.editor.clear_selection();
+                self.editor.end_line();
+            } else {
+                self.open_file_finder();
+            }
             return;
         }
         if is_editor_kill_to_eol_key(key) {
@@ -2544,6 +2555,9 @@ impl App {
     }
 
     pub(super) fn cut_editor_selection(&mut self) {
+        if self.editor_blocked_by_history() || self.editor_blocked_by_collab() {
+            return;
+        }
         let Some(sel) = self.editor.selection else {
             return;
         };
@@ -2592,6 +2606,9 @@ impl App {
     }
 
     pub(super) fn paste_clipboard_into_editor(&mut self, text: Option<&str>) {
+        if self.editor_blocked_by_history() || self.editor_blocked_by_collab() {
+            return;
+        }
         let Some(s) = text else {
             self.status = String::from("Cmd+V: clipboard read failed");
             return;
@@ -3391,7 +3408,7 @@ pub(super) fn is_vim_chord_g(key: KeyEvent) -> bool {
 }
 
 pub(super) fn is_vim_chord_y(key: KeyEvent) -> bool {
-    is_vim_chord_letter(key, 'y')
+    is_vim_chord_letter(key, 'y') && !is_editor_redo_key(key)
 }
 
 /// `Cmd+Shift+G` / `Ctrl+Shift+G`: the bottom of the file, or the line a
