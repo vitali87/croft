@@ -1628,6 +1628,11 @@ struct Renderer<'r> {
     in_footnotes: bool,
     /// Active HTML `<kbd>` / `<code>` nesting depth (#970).
     html_code: u32,
+    /// Active HTML `<pre>` nesting depth (#970).
+    html_pre: u32,
+    /// True immediately after an opening `<pre>` tag so a single leading
+    /// newline is stripped per HTML5 preformatted-block rules (#970).
+    html_pre_start: bool,
     /// Skip script/style bodies, including inline text emitted by pulldown.
     html_hidden: Option<html5gum::HtmlString>,
     /// Whether a raw anchor owns the current link.
@@ -1667,7 +1672,7 @@ impl Renderer<'_> {
                 .fg(self.theme.accent())
                 .add_modifier(Modifier::UNDERLINED);
         }
-        if self.html_code > 0 {
+        if self.html_code > 0 || self.html_pre > 0 {
             style = style.fg(self.theme.ui(CODE));
         }
         // An alert's body is ordinary text, as GitHub draws it; only a
@@ -2058,14 +2063,19 @@ impl Renderer<'_> {
             }
             let (name, closing) = match token {
                 Token::String(s) => {
-                    let text = String::from_utf8_lossy(&s).replace(char::is_control, " ");
-                    let text = if self.cur.is_empty() {
-                        text.trim_start()
+                    if self.html_pre > 0 && self.table.is_none() {
+                        let raw = String::from_utf8_lossy(&s);
+                        self.emit_html_pre_text(&raw, block);
                     } else {
-                        &text
-                    };
-                    if !text.is_empty() {
-                        self.html_text(text, self.inline_style(), block);
+                        let text = String::from_utf8_lossy(&s).replace(char::is_control, " ");
+                        let text = if self.cur.is_empty() {
+                            text.trim_start()
+                        } else {
+                            &text
+                        };
+                        if !text.is_empty() {
+                            self.html_text(text, self.inline_style(), block);
+                        }
                     }
                     continue;
                 }
@@ -2155,6 +2165,9 @@ impl Renderer<'_> {
                     self.html_text(marker, Style::default().fg(self.theme.accent()), block);
                 }
             }
+            if name == b"pre" {
+                self.html_pre_start = !closing;
+            }
             let depth = match name {
                 b"strong" | b"b" | b"summary" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => {
                     &mut self.bold
@@ -2163,6 +2176,7 @@ impl Renderer<'_> {
                 b"u" => &mut self.underline,
                 b"del" | b"s" | b"strike" => &mut self.strike,
                 b"kbd" | b"code" => &mut self.html_code,
+                b"pre" => &mut self.html_pre,
                 b"a" if closing && self.html_link => {
                     self.open_link = None;
                     self.html_link = false;
@@ -2174,6 +2188,49 @@ impl Renderer<'_> {
                 *depth = depth.saturating_sub(1);
             } else {
                 *depth += 1;
+            }
+        }
+    }
+
+    fn emit_html_pre_text(&mut self, raw: &str, block: bool) {
+        let mut sanitized = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    sanitized.push('\n');
+                }
+                '\n' => sanitized.push('\n'),
+                '\t' => sanitized.push_str("    "),
+                c if c.is_control() => sanitized.push(' '),
+                c => sanitized.push(c),
+            }
+        }
+        let mut text = sanitized.as_str();
+        if self.html_pre_start {
+            if let Some(stripped) = text.strip_prefix('\n') {
+                text = stripped;
+            }
+            self.html_pre_start = false;
+        }
+        let style = self.inline_style();
+        for (idx, line) in text.split('\n').enumerate() {
+            if idx > 0 {
+                if self.cur.is_empty() {
+                    if block && !self.html_block_emitted {
+                        self.ensure_blank();
+                        self.html_block_emitted = true;
+                    }
+                    self.out.push(Line::default());
+                } else {
+                    self.flush_line();
+                }
+            }
+            if !line.is_empty() {
+                self.html_text(line, style, block);
             }
         }
     }
@@ -2355,6 +2412,8 @@ pub fn render_markdown_mapped_at_width(
         heading_text: String::new(),
         in_footnotes: false,
         html_code: 0,
+        html_pre: 0,
+        html_pre_start: false,
         html_hidden: None,
         html_link: false,
         html_block_emitted: false,
@@ -2663,6 +2722,8 @@ pub fn render_markdown_mapped_at_width(
                     r.render_html(&raw_html, true);
                     raw_html.clear();
                     r.html_hidden = None;
+                    r.html_pre = 0;
+                    r.html_pre_start = false;
                     r.flush_line();
                     if r.html_block_emitted {
                         r.html_block_emitted = false;
@@ -2740,6 +2801,8 @@ pub fn render_markdown_mapped_at_width(
                     let style = r.inline_style();
                     if r.table.is_some() {
                         r.push_table_cell_span(" ", style);
+                    } else if r.html_pre > 0 {
+                        r.flush_line();
                     } else {
                         r.push_text(" ", style);
                     }
@@ -4378,6 +4441,53 @@ Press <kbd>Ctrl</kbd>+<kbd>S</kbd><br>H<sub>2</sub>O and <img src=\"logo.png\" a
         assert_eq!(ctrl_span.style.fg, Some(Theme::BLACK.ui(CODE)));
         assert_eq!(links.links.len(), 1);
         assert_eq!(links.links[0].dest, "https://example.org");
+    }
+
+    #[test]
+    fn html_pre_blocks_preserve_line_breaks_indentation_and_filter_controls() {
+        let md = "\
+<pre>mkdir build
+cd build
+cmake ..</pre>
+
+<pre>
+  if ok:
+\treturn 1
+
+  return 0\x1b[31m\x07
+</pre>
+
+After pre.
+";
+        let mut reg = LangRegistry::new();
+        let (lines, _, _, _, _) =
+            render_markdown_mapped(md, Theme::BLACK, &mut reg, None, BlockOutputs::new());
+        let rows: Vec<String> = lines.iter().map(text_of).collect();
+        let mkdir_idx = rows.iter().position(|r| r == "mkdir build").expect("mkdir");
+        assert_eq!(rows[mkdir_idx + 1], "cd build");
+        assert_eq!(rows[mkdir_idx + 2], "cmake ..");
+
+        let if_idx = rows.iter().position(|r| r == "  if ok:").expect("indented");
+        assert_eq!(rows[if_idx + 1], "    return 1");
+        assert_eq!(rows[if_idx + 2], "");
+        assert_eq!(rows[if_idx + 3], "  return 0 [31m ");
+        assert!(
+            rows.iter()
+                .all(|r| !r.contains('\x1b') && !r.contains('\x07')),
+            "unsafe terminal controls must stay filtered: {rows:#?}"
+        );
+        assert_eq!(
+            lines[mkdir_idx].spans[0].style.fg,
+            Some(Theme::BLACK.ui(CODE))
+        );
+        let after_idx = rows
+            .iter()
+            .position(|r| r == "After pre.")
+            .expect("paragraph after pre");
+        assert_eq!(
+            lines[after_idx].spans[0].style.fg,
+            Some(Theme::BLACK.ui(FG))
+        );
     }
 }
 
