@@ -83,6 +83,8 @@ def tree_descriptions(text):
         out[path] = desc
         if name.endswith("/"):
             stack.append((indent, name.rstrip("/")))
+        elif name.endswith(".rs"):
+            stack.append((indent, name[: -len(".rs")]))
     return out
 
 
@@ -156,7 +158,11 @@ def compare(old, new, renamed=None):
 
 def renamed_files(base):
     """Old path -> new path for each file git sees renamed between `base` and
-    the working tree: a module moved to another folder keeps its row."""
+    the working tree: a module moved to another folder keeps its row. When a
+    whole module directory moves (e.g. `src/widgets/` ->
+    `crates/croft-software-widgets/src/widgets/`), infer the directory rename
+    whenever every renamed file from that subdirectory moved to the same
+    destination directory."""
     out = subprocess.check_output(
         ["git", "diff", "-M", "--name-status", "-z", base, "--"], text=True
     ).split("\0")
@@ -169,6 +175,22 @@ def renamed_files(base):
             i += 3
         else:
             i += 2
+    dir_targets = collections.defaultdict(set)
+    for old_path, new_path in renamed.items():
+        old_parts = old_path.split("/")[:-1]
+        new_parts = new_path.split("/")[:-1]
+        # Walk up matching trailing directory names (stop before top-level `src`).
+        while (
+            len(old_parts) >= 2
+            and len(new_parts) >= 2
+            and old_parts[-1] == new_parts[-1]
+        ):
+            dir_targets["/".join(old_parts)].add("/".join(new_parts))
+            old_parts.pop()
+            new_parts.pop()
+    for old_dir, targets in dir_targets.items():
+        if len(targets) == 1 and old_dir not in renamed:
+            renamed[old_dir] = next(iter(targets))
     return renamed
 
 
