@@ -16,7 +16,7 @@
 //! Linux says whether there is one. Where nothing does (macOS, some network
 //! filesystems), the replaced file itself is set aside in croft's state
 //! folder instead of deleted, so such a write lands in a file that can still
-//! be found.
+//! be found. It stays there until nothing can have it open any more.
 
 use std::path::{Path, PathBuf};
 
@@ -73,7 +73,7 @@ mod unix {
     use std::io::{Error, ErrorKind, Read as _, Result, Write as _};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::path::{Component, Path, PathBuf};
 
     /// Swaps attempted while another program keeps saving the same file.
@@ -388,7 +388,7 @@ mod unix {
     }
 
     impl Parked {
-        /// How long a parked file nobody wrote to is kept.
+        /// How long a parked file nobody wrote to is kept at the least.
         const KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
         fn dir() -> PathBuf {
@@ -415,7 +415,9 @@ mod unix {
             PRUNE.call_once(|| Self::prune(&dir, std::time::SystemTime::now()));
             let path = dir.join(crate::paths::random_hex_nonce());
             let from = folder.path.join(OsStr::from_bytes(name.to_bytes()));
-            std::fs::write(Self::origin(&path), from.as_os_str().as_bytes()).ok()?;
+            let boot = boot().unwrap_or_default();
+            let origin = [boot.as_bytes(), b"\n", from.as_os_str().as_bytes()].concat();
+            std::fs::write(Self::origin(&path), origin).ok()?;
             let parked = Self { id, path };
             let to = c_name(parked.path.as_os_str()).ok()?;
             let at = folder.fd.as_raw_fd();
@@ -437,26 +439,115 @@ mod unix {
         }
 
         /// Delete the files parked long enough ago, except those written to
-        /// since: they hold the only copy of someone's save.
+        /// since, which hold the only copy of someone's save, and those a
+        /// program could still write to: they stay until that is ruled out.
         pub(super) fn prune(dir: &Path, now: std::time::SystemTime) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let origin = entry.path();
                 if origin.extension() != Some(OsStr::new("path")) {
                     continue;
                 }
-                let parked = Self {
-                    id: (0, 0),
-                    path: origin.with_extension(""),
-                };
-                let modified = |p: &Path| std::fs::symlink_metadata(p)?.modified();
-                let Ok(since) = modified(&origin) else {
+                let path = origin.with_extension("");
+                let Ok(since) = std::fs::symlink_metadata(&origin).and_then(|m| m.modified())
+                else {
                     continue;
                 };
                 let old = now.duration_since(since).is_ok_and(|age| age > Self::KEEP);
-                if old && modified(&parked.path).is_ok_and(|at| at <= since) {
-                    parked.forget();
+                if !old {
+                    continue;
+                }
+                let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+                let opened = std::fs::File::options()
+                    .read(true)
+                    .custom_flags(flags)
+                    .open(&path);
+                let (Ok(file), Ok(origin)) = (opened, std::fs::read(&origin)) else {
+                    continue;
+                };
+                // Ruled out before the file's time is read, so that no write
+                // can come between that and its removal.
+                if !never_written_again(&file, &origin) {
+                    continue;
+                }
+                let modified = file.metadata().and_then(|m| m.modified());
+                if modified.is_ok_and(|at| at <= since) {
+                    Self { id: (0, 0), path }.forget();
                 }
             }
+        }
+    }
+
+    /// Whether no program can still have the parked `file` open for writing.
+    /// Its folder is croft's alone, so none can open it anew. Where the system
+    /// can't say, an open file still can't outlive a restart of the computer,
+    /// unless it is on a disk another computer has mounted too.
+    fn never_written_again(file: &std::fs::File, origin: &[u8]) -> bool {
+        match writers(file) {
+            Some(open) => !open,
+            None => {
+                let parked = origin.split(|b| *b == b'\n').next().unwrap_or_default();
+                !parked.is_empty()
+                    && boot().is_some_and(|now| now.as_bytes() != parked)
+                    && on_this_computer(file)
+            }
+        }
+    }
+
+    /// What names this run of the computer, from one start to the next.
+    fn boot() -> Option<String> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(boot) = super::test_hooks::BOOT.get() {
+            return Some(boot.to_string());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        #[cfg(target_os = "macos")]
+        let boot = {
+            let mut text = [0u8; 64];
+            let mut len = text.len();
+            let read = unsafe {
+                libc::sysctlbyname(
+                    c"kern.bootsessionuuid".as_ptr(),
+                    text.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if read != 0 {
+                return None;
+            }
+            CStr::from_bytes_until_nul(&text)
+                .ok()?
+                .to_str()
+                .ok()?
+                .to_string()
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        let boot = String::new();
+        let boot = boot.trim();
+        (!boot.is_empty()).then(|| boot.to_string())
+    }
+
+    /// Whether `file` is known to be on a disk only this computer writes to.
+    fn on_this_computer(file: &std::fs::File) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if super::test_hooks::BOOT.get().is_some() {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            unsafe {
+                libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) == 0
+                    && fs.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+            }
+        }
+        // Elsewhere a local disk answers `writers`.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = file;
+            false
         }
     }
 
@@ -724,6 +815,8 @@ pub mod test_hooks {
         pub static BEFORE_STAGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         /// Act as a system that can't say who has a file open.
         pub static WRITERS_UNKNOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Names this run of the computer, on a disk of its own.
+        pub static BOOT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
         /// Where files are parked, instead of this process's own folder.
         pub static PARK_DIR: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
     }
@@ -927,11 +1020,12 @@ mod tests {
 
     /// Where nothing says who has a file open, the replaced file itself is set
     /// aside, so a save through a handle opened before is still there. It goes
-    /// after a week, unless it was written to.
+    /// after a week, once the computer has restarted, unless it was written to.
     #[test]
     fn a_replaced_file_is_parked_where_writers_cant_be_told() {
         use std::io::Write as _;
         test_hooks::WRITERS_UNKNOWN.set(true);
+        test_hooks::BOOT.set(Some("first"));
         let (dir, file) = setup();
         let park = tempfile::tempdir().unwrap();
         test_hooks::PARK_DIR.set(Some(park.path().join("replaced")));
@@ -952,7 +1046,7 @@ mod tests {
         assert_eq!(std::fs::read(&found[0]).unwrap(), b"old");
         assert_eq!(
             std::fs::read(&found[1]).unwrap(),
-            file.as_os_str().as_encoded_bytes()
+            [b"first\n", file.as_os_str().as_encoded_bytes()].concat()
         );
 
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(8 * 86_400);
@@ -963,7 +1057,11 @@ mod tests {
         origin
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
             .unwrap();
+        // Not written to yet, but a program could still have it open.
+        unix::prune_parked(&park.path().join("replaced"), later);
         writer.write_all(b" and more").unwrap();
+        assert_eq!(std::fs::read(&found[0]).unwrap(), b"old and more");
+        test_hooks::BOOT.set(Some("second"));
         unix::prune_parked(&park.path().join("replaced"), later);
         assert_eq!(std::fs::read(&found[0]).unwrap(), b"old and more");
         origin.set_modified(std::time::SystemTime::now()).unwrap();
@@ -986,6 +1084,44 @@ mod tests {
         assert_eq!(names(&dir), ["f.txt"]);
         test_hooks::PARK_DIR.set(None);
         test_hooks::WRITERS_UNKNOWN.set(false);
+        test_hooks::BOOT.set(None);
+    }
+
+    /// Where the system does say who has a file open, a parked one goes only
+    /// once nobody has, restarted or not.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_parked_file_stays_while_a_program_has_it_open() {
+        use std::io::Write as _;
+        let (dir, file) = setup();
+        let folder = file.parent().unwrap();
+        let origin = folder.join("f.path");
+        std::fs::write(&origin, "first\n/somewhere/f.txt").unwrap();
+        std::fs::rename(&file, folder.join("f")).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(8 * 86_400);
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(folder.join("f"))
+            .unwrap();
+        unix::prune_parked(folder, later);
+        writer.write_all(b" and more").unwrap();
+        assert_eq!(std::fs::read(folder.join("f")).unwrap(), b"old and more");
+        std::fs::File::options()
+            .write(true)
+            .open(&origin)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        drop(writer);
+        // Another test's child process can hold a copy of it for a moment.
+        for _ in 0..100 {
+            unix::prune_parked(folder, later);
+            if names(&dir).is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("still there: {:?}", names(&dir));
     }
 
     /// Without the swap call the file is moved aside and linked back in: an
