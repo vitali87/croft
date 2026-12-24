@@ -30,6 +30,7 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
                 label: String::from("New File"),
                 buffer: String::new(),
                 caret: usize::MAX,
+                anchor: None,
                 kind: PromptKind::Create(CreateKind::File),
                 target_dir: app.workspace_root().to_path_buf(),
                 error: None,
@@ -187,6 +188,12 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
             assert!(app.drain_hook_requests(), "the proposal must arrive");
             return Some(hook);
         }
+        Popup::ShortcutCapture => {
+            app.shortcut_capture = Some(ShortcutCapture::Recording {
+                cmd: crate::widgets::command_palette::Command::TransformUpper,
+                since: std::time::Instant::now(),
+            });
+        }
         Popup::TerminalWarning => app.pending_terminal_warning = true,
         Popup::MessageCard => app.show_error_card("Error", "it broke"),
     }
@@ -227,6 +234,7 @@ pub(super) fn close(app: &mut App, p: Popup) {
             app.approval_ui = None;
             app.approvals.clear();
         }
+        Popup::ShortcutCapture => app.shortcut_capture = None,
         Popup::TerminalWarning => app.pending_terminal_warning = false,
         Popup::MessageCard => app.message_card = None,
     }
@@ -416,6 +424,7 @@ fn painter(p: Popup) -> &'static str {
         Popup::ShortcutsModal => "render_shortcuts_modal",
         Popup::ConnectDialog => "render_connect_dialog",
         Popup::Approval => "render_approval_popup",
+        Popup::ShortcutCapture => "render_shortcut_capture",
         Popup::TerminalWarning => "render_terminal_warning",
         Popup::MessageCard => "render_message_card",
     }
@@ -771,10 +780,14 @@ fn land(
 }
 
 /// The places where pasting `zx` and typing it end up differently. The
-/// startup warning, which takes the first key to close itself, drops a paste
-/// whole: there, a paste must change nothing, as typing nothing does.
+/// startup warning and shortcut capture prompt, which take the first key to
+/// close themselves, drop a paste whole: there, a paste must change nothing,
+/// as typing nothing does.
 fn paste_differs_from_typing(popups: &[Popup], behind: Pane) -> Vec<String> {
-    let typing = if popups.last() == Some(&Popup::TerminalWarning) {
+    let typing = if matches!(
+        popups.last(),
+        Some(Popup::TerminalWarning | Popup::ShortcutCapture)
+    ) {
         ""
     } else {
         "zx"
@@ -1262,15 +1275,23 @@ fn message_card_key_ownership_macro_exclusion_and_shortcut_capture() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new(dir.path().to_path_buf()).unwrap();
         app.keybindings_file = dir.path().join("keybindings.json");
-        let chord = key(
-            KeyCode::Char('k'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        );
-        app.shortcut_capture = Some(ShortcutCapture::Confirming {
+        // Start with the actual built-in shortcut so the confirmation's
+        // on-disk owner check sees the same conflict after the card closes.
+        let modifier = if cfg!(target_os = "macos") {
+            KeyModifiers::SUPER
+        } else {
+            KeyModifiers::CONTROL
+        };
+        let chord = key(KeyCode::Char('/'), modifier);
+        app.shortcut_capture = Some(ShortcutCapture::Recording {
             cmd: Command::TransformUpper,
-            chord,
-            owners: vec![Command::ToggleLineComment],
+            since: std::time::Instant::now(),
         });
+        app.handle_key(chord).unwrap();
+        assert!(matches!(
+            &app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { owners, .. }) if owners.contains(&Command::ToggleLineComment)
+        ));
         app.show_error_card("Error", "something failed");
 
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -1293,6 +1314,7 @@ fn message_card_key_ownership_macro_exclusion_and_shortcut_capture() {
             .unwrap();
         assert!(app.shortcut_capture.is_none());
         assert!(app.keybindings_file.exists());
+        assert_eq!(app.keymap.command_for(chord), Some(Command::TransformUpper));
 
         // Recording mode is also protected while a message card is open.
         let dir2 = tempfile::tempdir().unwrap();

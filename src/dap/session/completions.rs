@@ -8,6 +8,7 @@ pub struct Completion {
     pub label: String,
     text: String,
     start: Option<usize>,
+    zero_based_start: bool,
     length: usize,
     selection_start: Option<usize>,
 }
@@ -46,7 +47,10 @@ impl DapSession {
 }
 
 /// Keep the adapter's insertion text separate from its displayed label.
-pub(super) fn parse_completions(response: &Value) -> Vec<Completion> {
+/// `zero_based_start` reflects the adapter's `CompletionItem.start` convention
+/// (`true` for adapters like debugpy and vscode-js-debug that always emit
+/// zero-based starts; `false` for one-based DAP adapters).
+pub(super) fn parse_completions(response: &Value, zero_based_start: bool) -> Vec<Completion> {
     let Some(items) = response
         .pointer("/body/targets")
         .and_then(Value::as_array)
@@ -79,6 +83,7 @@ pub(super) fn parse_completions(response: &Value) -> Vec<Completion> {
                 label: label.replace(['\r', '\n', '\t'], " "),
                 text: crate::text_edit::normalize_newlines(text),
                 start: num("start"),
+                zero_based_start,
                 length: num("length").unwrap_or(0),
                 selection_start: num("selectionStart"),
             }
@@ -101,20 +106,26 @@ fn byte_at(text: &str, units: usize) -> Option<usize> {
 
 impl Completion {
     /// Apply only the adapter's edit to the active line, preserving the
-    /// expression after the caret. Some adapters (including debugpy) return
-    /// a zero-based start even when the request column is one-based.
+    /// expression around the replacement span. When `start` is omitted,
+    /// `length` overwrites the typed prefix ending at the caret (as lldb-dap
+    /// sends); otherwise `zero_based_start` selects zero- vs one-based indexing
+    /// independently of where the replacement ends.
     pub fn apply(&self, text: &str, caret: usize) -> Option<(String, usize)> {
         let at = crate::line_edit::byte_of(text, caret);
         let base = text[..at].rfind('\n').map_or(0, |i| i + 1);
         let line = text[base..].split('\n').next()?;
         let offset = text[base..at].encode_utf16().count();
-        let start = match self.start {
-            None => offset,
-            Some(s) if s.checked_add(self.length) == Some(offset) => s,
-            Some(s) => s.saturating_sub(1),
+        let (start, end) = match self.start {
+            None => (offset.saturating_sub(self.length), offset),
+            Some(s) if self.zero_based_start => (s, s.checked_add(self.length)?),
+            Some(0) => (0, self.length),
+            Some(s) => {
+                let start = s - 1;
+                (start, start.checked_add(self.length)?)
+            }
         };
         let start_byte = base + byte_at(line, start)?;
-        let end_byte = base + byte_at(line, start.checked_add(self.length)?)?;
+        let end_byte = base + byte_at(line, end)?;
         let cursor = self
             .selection_start
             .and_then(|u| byte_at(&self.text, u))

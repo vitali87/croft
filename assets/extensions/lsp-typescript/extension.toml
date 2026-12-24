@@ -1,10 +1,10 @@
 # Bundled croft extension: TypeScript / JavaScript language support.
-# One server (vtsls) serves all four TS/JS language ids. croft owns an
+# vtsls serves all four TS/JS language ids. croft owns an
 # npm-installed copy pinned for local/remote parity; a global vtsls is the
 # fallback (see src/lsp/install.rs).
 id = "lsp-typescript"
 name = "TypeScript / JavaScript (vtsls)"
-description = "TypeScript and JavaScript language support via vtsls."
+description = "TypeScript and JavaScript via vtsls, with optional project ESLint diagnostics and fixes."
 builtin = true
 api_version = 1
 
@@ -41,3 +41,13 @@ args = ["--stdio"]
 languages = ["typescript", "typescriptreact", "javascript", "javascriptreact"]
 priority = 0
 provision = { kind = "npm", package = "@vtsls/language-server", version = "0.3.0", bin = "vtsls" }
+
+# The worker checks for a project config and local ESLint, then asks before
+# starting the linter. Keep vtsls first for language features.
+[[language_servers]]
+name = "vscode-eslint-language-server"
+command = "vscode-eslint-language-server"
+args = ["--stdio"]
+languages = ["typescript", "typescriptreact", "javascript", "javascriptreact"]
+priority = 1
+provision = { kind = "npm", package = "@t1ckbase/vscode-langservers-extracted", version = "2.0.1", bin = "vscode-eslint-language-server" }

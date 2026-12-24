@@ -34,6 +34,7 @@ use terminal_setup::*;
 use theme_import::*;
 pub use typos::misspelled_subcommand;
 use version::*;
+pub(crate) use version::{git_hash, git_hash_full};
 use vscode_import::*;
 use workspace::*;
 
@@ -60,9 +61,9 @@ pub struct Cli {
     #[arg(long)]
     pub build_info: bool,
 
-    /// Open this file in the editor on launch (the workspace stays rooted at
-    /// PATH). Used by "Move/Copy into New Window", and handy on its own:
-    /// `croft ~/project --open-file ~/project/src/main.rs`.
+    /// Open a file on launch. Relative paths start at the workspace root
+    /// (the first folder of a .code-workspace). For example,
+    /// `croft ~/project --open-file src/main.rs:12`.
     #[arg(long, value_name = "FILE")]
     pub open_file: Option<PathBuf>,
 

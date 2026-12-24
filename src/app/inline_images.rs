@@ -2591,17 +2591,28 @@ impl App {
         } else {
             (0xc5, 0xcd, 0xd9)
         };
-        let sig = (
-            self.editor.path.clone(),
-            self.editor.edit_seq,
-            w,
-            h,
-            bg,
-            (first, end),
-            self.editor.highlight_generation(),
-            None,
-        );
-        if self.minimap.text_cache.as_ref().map(|(k, _)| k) != Some(&sig) {
+        let hi_gen = self.editor.highlight_generation();
+        let cache_hit = self.minimap.text_cache.as_ref().is_some_and(|(k, _)| {
+            k.0.as_deref() == self.editor.path.as_deref()
+                && k.1 == self.editor.edit_seq
+                && k.2 == w
+                && k.3 == h
+                && k.4 == bg
+                && k.5 == (first, end)
+                && k.6 == hi_gen
+                && k.7.is_none()
+        });
+        if !cache_hit {
+            let sig = (
+                self.editor.path.clone(),
+                self.editor.edit_seq,
+                w,
+                h,
+                bg,
+                (first, end),
+                hi_gen,
+                None,
+            );
             let rgba = self.editor.minimap_rgba(w, h, content_h, bg, fg);
             let cells = braille_minimap(&rgba, w, h, bg, strip.width, strip.height);
             self.minimap.text_cache = Some((sig, cells));

@@ -2977,6 +2977,68 @@ fn debug_repl_history_paste_and_caret_share_the_live_prompt() {
     assert!(!requests.contains("max(items)"));
 }
 
+/// #1405 review fix: clicking or activating the already-selected thread in a
+/// paused multithreaded session is a no-op and must not wipe watch references
+/// or Console Results, while switching to another thread still clears them.
+#[test]
+fn reselecting_current_thread_preserves_watch_and_console_result_handles() {
+    use crate::dap::session::{DapEvent, SessionPhase};
+    use crate::widgets::run_debug::DebugRowKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut session = recording_member(&log);
+    session.phase = SessionPhase::Stopped;
+    session.stopped_thread = Some(1);
+    session.selected_frame = Some(10);
+    session.threads = vec![(1, String::from("Main")), (2, String::from("Worker"))];
+    app.debug.sessions.replace_with("d.py", session);
+    app.watch_exprs = vec![String::from("data")];
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("data"),
+        result: String::from("{'k': 1}"),
+        success: true,
+        variables_ref: 7,
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("obj"),
+        result: String::from("[1, 2]"),
+        success: true,
+        variables_ref: 11,
+    });
+    app.poll_dap();
+
+    let thread1_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 1, .. }))
+        .expect("thread 1 row");
+    app.debug_panel_click(thread1_idx);
+    app.refresh_debug_panel();
+    assert_eq!(app.watch_refs.get("data"), Some(&7));
+    assert_eq!(app.debug.repl_results.len(), 1);
+    assert_eq!(app.debug.repl_results[0].variables_ref, 11);
+
+    let thread2_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 2, .. }))
+        .expect("thread 2 row");
+    app.debug_panel_click(thread2_idx);
+    assert!(app.watch_refs.is_empty());
+    assert!(app.debug.repl_results.is_empty());
+    assert_eq!(
+        app.debug.sessions.focused().unwrap().stopped_thread,
+        Some(2)
+    );
+}
+
 /// #1405: an `evaluate` response with `variablesReference: 7` on a watch
 /// produces an expandable watch row with a chevron; expanding it sends
 /// `variables` for reference 7 and renders its children under the watch row;
@@ -4172,11 +4234,14 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     assert!(run_palette_row_titled(&mut app, "Debug: Step Out"));
     assert!(sent("\"command\":\"stepOut\""));
 
-    app.offer_step_in_targets(vec![
-        (1, String::from("load('data.csv')")),
-        (2, String::from("scale(2)")),
-        (3, String::from("transform(...)")),
-    ]);
+    app.offer_step_in_targets(
+        vec![
+            (1, String::from("load('data.csv')")),
+            (2, String::from("scale(2)")),
+            (3, String::from("transform(...)")),
+        ],
+        0,
+    );
     let picker = app
         .list_picker
         .as_ref()
@@ -4195,9 +4260,13 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     );
 
     // One target or zero targets step immediately without opening a picker.
-    app.offer_step_in_targets(vec![(9, String::from("only()"))]);
+    app.offer_step_in_targets(vec![(9, String::from("only()"))], 0);
     assert!(app.list_picker.is_none());
-    app.offer_step_in_targets(Vec::new());
+    app.offer_step_in_targets(Vec::new(), 0);
+    assert!(app.list_picker.is_none());
+    // A reply tagged with a superseded inspection never steps or opens a picker.
+    app.offer_step_in_targets(vec![(11, String::from("stale()"))], 999);
+    app.offer_step_in_targets(Vec::new(), 999);
     assert!(app.list_picker.is_none());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut text = String::new();
@@ -4210,6 +4279,7 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     }
     app.debug_stop();
     assert!(text.contains("\"targetId\":9"), "{text}");
+    assert!(!text.contains("\"targetId\":11"), "{text}");
     assert_eq!(text.matches("\"command\":\"stepIn\"").count(), 3, "{text}");
 }
 

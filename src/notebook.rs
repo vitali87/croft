@@ -22,12 +22,11 @@ const DIM: Color = Color::Rgb(0x80, 0x84, 0x90);
 const ERR: Color = Color::Rgb(0xe0, 0x6c, 0x75);
 const FRAME: Color = Color::Rgb(0x4e, 0x9a, 0xff);
 
-/// True when the text parses as a notebook document (a cell list is
-/// present): the router's content check.
-pub fn looks_like_notebook(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .is_some_and(|v| v.get("cells").is_some_and(|c| c.is_array()))
+/// Parse once for routing and rendering. Raw text without a cell array
+/// stays in the editor.
+pub fn parse(text: &str) -> Option<serde_json::Value> {
+    let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+    doc["cells"].is_array().then_some(doc)
 }
 
 /// Per-output line cap when rendering notebook text/stream/traceback/rich
@@ -252,7 +251,7 @@ fn write_scratch_no_follow(scratch: &Path, path: &Path, bytes: &[u8]) -> bool {
 
 /// Join a notebook "multiline string" (either a JSON string or a list
 /// of line strings, per nbformat).
-fn joined(v: &serde_json::Value) -> String {
+pub(crate) fn joined(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(parts) => parts
@@ -264,12 +263,10 @@ fn joined(v: &serde_json::Value) -> String {
     }
 }
 
-/// Render the notebook to preview lines + overlay images + one runnable
-/// per code cell. `scratch` receives decoded image outputs (one file per
-/// output, named by a content hash so rebuilds reuse them). Cells listed
-/// in `running` show `In [*]`, as Jupyter marks a cell that is running or
-/// queued.
-pub fn render(
+/// Render the JSON fixture through the same parser and preview path as
+/// an editor opening a notebook.
+#[cfg(test)]
+fn render(
     text: &str,
     theme: Theme,
     registry: &mut crate::highlight::LangRegistry,
@@ -277,7 +274,43 @@ pub fn render(
     scratch: &Path,
     running: &[usize],
 ) -> Option<(Vec<Line<'static>>, Vec<MdImage>, Vec<MdRunnable>)> {
-    let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+    let (lines, images, runnables, _, _) = render_with_cells(
+        &parse(text)?,
+        theme,
+        registry,
+        base_dir,
+        scratch,
+        running,
+        None,
+        None,
+    )?;
+    Some((lines, images, runnables))
+}
+
+/// Render the notebook to preview lines, decoded images in scratch and
+/// one runnable per code cell. Running and queued cells show `In [*]`.
+/// Includes per-cell built-line ranges `(start, end_excl)`, active-cell
+/// selection highlight, and in-place rendering of an open
+/// [`crate::notebook_edit::NotebookCellEditor`] (#1048). Returns the built
+/// line index where the edited cell's first source line sits when `editing` is
+/// `Some`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn render_with_cells(
+    doc: &serde_json::Value,
+    theme: Theme,
+    registry: &mut crate::highlight::LangRegistry,
+    base_dir: Option<&Path>,
+    scratch: &Path,
+    running: &[usize],
+    selected: Option<usize>,
+    editing: Option<&crate::notebook_edit::NotebookCellEditor>,
+) -> Option<(
+    Vec<Line<'static>>,
+    Vec<MdImage>,
+    Vec<MdRunnable>,
+    Vec<(usize, usize)>,
+    Option<usize>,
+)> {
     let cells = doc.get("cells")?.as_array()?;
     let lang = doc
         .pointer("/metadata/kernelspec/language")
@@ -287,17 +320,72 @@ pub fn render(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut images: Vec<MdImage> = Vec::new();
     let mut runnables: Vec<MdRunnable> = Vec::new();
+    let mut cell_ranges: Vec<(usize, usize)> = Vec::with_capacity(cells.len());
+    let mut edit_first_line: Option<usize> = None;
     let mut output_budget = MAX_OUTPUT_LINES_PER_NOTEBOOK;
     let mut budget_notice_emitted = false;
     let frame = Style::default()
         .fg(theme.ui(FRAME))
         .add_modifier(Modifier::BOLD);
+    let sel_badge = Style::default()
+        .fg(theme.ui(Color::Rgb(0x98, 0xc3, 0x79)))
+        .add_modifier(Modifier::BOLD);
+    let edit_badge = Style::default()
+        .fg(theme.ui(Color::Rgb(0xe5, 0xc0, 0x7b)))
+        .add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(theme.ui(DIM));
+    let detached_editor = editing.filter(|e| e.detached);
+    let mut detached_rendered = false;
+    let render_detached =
+        |ed: &crate::notebook_edit::NotebookCellEditor,
+         lines: &mut Vec<Line<'static>>,
+         edit_first_line: &mut Option<usize>,
+         registry: &mut crate::highlight::LangRegistry| {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "▌ EDITING {} cell (original removed — Esc re-inserts)",
+                    ed.kind.label()
+                ),
+                edit_badge,
+            )));
+            *edit_first_line = Some(lines.len());
+            lines.extend(ed.render_lines(theme, registry));
+            lines.push(Line::default());
+        };
     for (index, cell) in cells.iter().enumerate() {
+        if let Some(ed) = detached_editor
+            && !detached_rendered
+            && index == ed.cell_index
+        {
+            render_detached(ed, &mut lines, &mut edit_first_line, registry);
+            detached_rendered = true;
+        }
+        let cell_start = lines.len();
         let kind = cell.get("cell_type").and_then(|v| v.as_str()).unwrap_or("");
         let source = cell.get("source").map(joined).unwrap_or_default();
+        let is_selected = selected == Some(index);
+        let editor = editing.filter(|e| !e.detached && e.cell_index == index);
+        if let Some(ed) = editor
+            && kind != "code"
+        {
+            lines.push(Line::from(Span::styled(
+                format!("▌ EDITING {} cell (Esc commit)", ed.kind.label()),
+                edit_badge,
+            )));
+            edit_first_line = Some(lines.len());
+            lines.extend(ed.render_lines(theme, registry));
+            lines.push(Line::default());
+            cell_ranges.push((cell_start, lines.len()));
+            continue;
+        }
         match kind {
             "markdown" => {
+                if is_selected {
+                    lines.push(Line::from(Span::styled(
+                        "▌ Markdown cell (Enter edit · a/b insert · dd delete · y code)",
+                        sel_badge,
+                    )));
+                }
                 // Pasted images live in the cell (#1478): `attachment:name`
                 // points at its decoded copy in scratch, which resolves
                 // with or without the notebook's own folder.
@@ -313,7 +401,11 @@ pub fn render(
                     img.first_line += base;
                     images.push(img);
                 }
-                lines.append(&mut md_lines);
+                if md_lines.is_empty() {
+                    lines.push(Line::from(Span::styled("(empty markdown cell)", dim)));
+                } else {
+                    lines.append(&mut md_lines);
+                }
                 lines.push(Line::default());
             }
             "code" => {
@@ -336,14 +428,32 @@ pub fn render(
                     capture_timeout: None,
                     kernel_cell: Some(index),
                 });
-                lines.push(Line::from(vec![
+                let mut header = vec![
                     Span::styled(crate::markdown::RUN_GLYPH, frame),
                     Span::styled(format!("In [{n}]:"), frame),
-                ]));
-                let fenced = format!("```{lang}\n{source}\n```");
-                let (mut code_lines, _) =
-                    crate::markdown::render_markdown_with_images(&fenced, theme, registry, None);
-                lines.append(&mut code_lines);
+                ];
+                if editor.is_some() {
+                    header.push(Span::styled(
+                        "  EDITING (Esc commit · Shift+Enter run)",
+                        edit_badge,
+                    ));
+                } else if is_selected {
+                    header.push(Span::styled(
+                        "  ◀ Enter edit · Shift+Enter run · a/b insert · dd delete",
+                        sel_badge,
+                    ));
+                }
+                lines.push(Line::from(header));
+                if let Some(ed) = editor {
+                    edit_first_line = Some(lines.len());
+                    lines.extend(ed.render_lines(theme, registry));
+                } else {
+                    let fenced = format!("```{lang}\n{source}\n```");
+                    let (mut code_lines, _) = crate::markdown::render_markdown_with_images(
+                        &fenced, theme, registry, None,
+                    );
+                    lines.append(&mut code_lines);
+                }
                 for output in cell
                     .get("outputs")
                     .and_then(|v| v.as_array())
@@ -366,17 +476,38 @@ pub fn render(
             // Raw cells (nbconvert snippets, front matter) show their text
             // as typed, as Jupyter shows them (#1478).
             "raw" => {
-                lines.extend(
-                    source
-                        .lines()
-                        .map(|l| Line::from(Span::styled(l.to_string(), dim))),
-                );
+                if is_selected {
+                    lines.push(Line::from(Span::styled(
+                        "▌ Raw cell (Enter edit · a/b insert · dd delete · y code · m md)",
+                        sel_badge,
+                    )));
+                }
+                if source.is_empty() {
+                    lines.push(Line::from(Span::styled("(empty raw cell)", dim)));
+                } else {
+                    lines.extend(
+                        source
+                            .lines()
+                            .map(|l| Line::from(Span::styled(l.to_string(), dim))),
+                    );
+                }
                 lines.push(Line::default());
             }
             _ => {}
         }
+        cell_ranges.push((cell_start, lines.len()));
     }
-    Some((lines, images, runnables))
+    if let Some(ed) = detached_editor
+        && !detached_rendered
+    {
+        render_detached(ed, &mut lines, &mut edit_first_line, registry);
+    } else if cells.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Empty notebook · a/b insert a cell",
+            dim,
+        )));
+    }
+    Some((lines, images, runnables, cell_ranges, edit_first_line))
 }
 
 /// `bytes` written to scratch under a name hashed from them, so a rebuild
@@ -508,9 +639,38 @@ impl OutputSink<'_> {
         }
     }
 
+    /// Unchanged outputs can include multi-megabyte plots. Key their
+    /// private scratch copies by the original encoded field so subsequent
+    /// batches only need the dimensions, without even joining the base64.
+    fn encoded_picture(&mut self, raw: &serde_json::Value, ext: &str) -> bool {
+        use base64::Engine as _;
+        use std::hash::{Hash as _, Hasher as _};
+        let mut key = std::collections::hash_map::DefaultHasher::new();
+        raw.hash(&mut key);
+        let path = self
+            .scratch
+            .join(format!("nb-output-{:016x}.{ext}", key.finish()));
+        match crate::paths::private_scratch_file_exists(self.scratch, &path) {
+            Ok(true) => {
+                let Ok((w, h)) = image::image_dimensions(&path) else {
+                    return false;
+                };
+                return self.reserve_picture(path, w, h);
+            }
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+        let mut compact = joined(raw);
+        compact.retain(|c| !c.is_whitespace());
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(compact) else {
+            return false;
+        };
+        self.save_picture(&bytes, path)
+    }
+
     /// Write a decoded picture to scratch and reserve rows for it. False
     /// when it is not an image croft can size, or is too large.
-    fn picture(&mut self, bytes: &[u8], ext: &str) -> bool {
+    fn save_picture(&mut self, bytes: &[u8], path: PathBuf) -> bool {
         let Ok(Some((px_w, px_h))) = image::ImageReader::new(std::io::Cursor::new(bytes))
             .with_guessed_format()
             .map(|r| r.into_dimensions().ok())
@@ -520,9 +680,16 @@ impl OutputSink<'_> {
         if (px_w as u64) * (px_h as u64) > 64_000_000 {
             return false;
         }
-        let Some(path) = scratch_picture(self.scratch, bytes, ext) else {
+        if !write_scratch_no_follow(self.scratch, &path, bytes) {
             return false;
-        };
+        }
+        self.reserve_picture(path, px_w, px_h)
+    }
+
+    fn reserve_picture(&mut self, path: PathBuf, px_w: u32, px_h: u32) -> bool {
+        if (px_w as u64) * (px_h as u64) > 64_000_000 {
+            return false;
+        }
         let rows = ((px_h as f32 / px_w.max(1) as f32) * 72.0 / 2.0)
             .round()
             .clamp(3.0, 18.0) as u16;
@@ -634,7 +801,8 @@ fn render_output(output: &serde_json::Value, mut out: OutputSink<'_>, dim: Style
     match otype {
         "stream" => {
             let text = output.get("text").map(joined).unwrap_or_default();
-            push_capped_ansi_lines(&text, &mut out, dim, dim, theme);
+            let collapsed = crate::notebook_kernel::collapse_stream_text(&text, true);
+            push_capped_ansi_lines(&collapsed, &mut out, dim, dim, theme);
         }
         "error" => {
             let err = Style::default().fg(theme.ui(ERR));
@@ -677,18 +845,16 @@ fn render_output(output: &serde_json::Value, mut out: OutputSink<'_>, dim: Style
                     .filter(|s| !s.trim().is_empty())
             };
             for (mime, ext) in [("image/png", "png"), ("image/jpeg", "jpg")] {
-                use base64::Engine as _;
-                let Some(b64) = data(mime) else { continue };
-                let compact: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(compact)
-                    && out.picture(&bytes, ext)
+                if let Some(raw) = output.get("data").and_then(|data| data.get(mime))
+                    && out.encoded_picture(raw, ext)
                 {
                     return;
                 }
             }
             if let Some(svg) = data("image/svg+xml")
-                && let Ok((png, _, _)) = crate::svg::rasterize(svg.as_bytes())
-                && out.picture(&png, "png")
+                && let Ok((png, w, h)) = crate::svg::rasterize(svg.as_bytes())
+                && let Some(path) = scratch_picture(out.scratch, &png, "png")
+                && out.reserve_picture(path, w, h)
             {
                 return;
             }
@@ -1289,7 +1455,7 @@ mod tests {
   </tbody>
 </table>"#;
 
-    /// `looks_like_notebook` requires a JSON `cells` array, and `strip_ansi`
+    /// `parse` requires a JSON `cells` array, and `strip_ansi`
     /// removes CSI and OSC escape sequences while preserving plain text.
     #[test]
     fn notebook_detection_and_ansi_stripping() {
@@ -1299,7 +1465,7 @@ mod tests {
             ("plain text", "plain text", false),
             ("non-array cells", r#"{"cells":"nope"}"#, false),
         ] {
-            assert_eq!(looks_like_notebook(input), expected, "{label}");
+            assert_eq!(parse(input).is_some(), expected, "{label}");
         }
         for (label, input, expected) in [
             ("csi sgr", "a\u{1b}[31mred\u{1b}[0mb", "aredb"),

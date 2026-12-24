@@ -7,6 +7,19 @@
 use super::*;
 
 impl App {
+    pub(in crate::app) fn scoped_lsp_settings(&self) -> crate::lsp::settings::Settings {
+        crate::lsp::settings::for_problem_scope(
+            &self.lsp.settings,
+            self.problems.scope == crate::widgets::problems::ProblemScope::WholeProject,
+        )
+    }
+
+    pub(in crate::app) fn configure_language_servers(&self) {
+        if let Some(manager) = &self.lsp.manager {
+            manager.configure(&self.scoped_lsp_settings());
+        }
+    }
+
     /// Per-tick LSP doc sync. Diffs every text-buffer tab's edit_seq
     /// against `lsp_last_seen` and forwards did_open / did_change /
     /// did_close to the LspManager. Building the document text only
@@ -22,6 +35,7 @@ impl App {
         // again as a fresh open below, as it does for a new manager.
         if lsp.take_servers_restarted() {
             self.lsp.last_seen.clear();
+            self.lsp.last_seen_tab.clear();
             self.lsp.progress.clear();
             #[cfg(not(test))]
             {
@@ -117,22 +131,21 @@ impl App {
             return;
         }
         let mut current: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        // `(is_open, path, text, seq, viewport_sem, hint_range)`.
+        enum DocPayload {
+            Open(String),
+            ChangeFull(String),
+            ChangeLine { row: usize, line: String },
+        }
+        // `(payload, path, tab_id, seq, viewport_sem, hint_range)`.
         type DocSync = (
-            bool,
+            DocPayload,
             PathBuf,
-            String,
+            u64,
             u64,
             Option<(u32, lsp_types::Position)>,
             (u32, lsp_types::Position, bool),
         );
         let mut to_send: Vec<DocSync> = Vec::new();
-        // Semantic-token batches recovered from the on-disk cache for files
-        // being opened this tick. Applied after the tab loop (which borrows the
-        // editor immutably) so the correct colours paint on the first frame,
-        // before the server finishes its ~1.8s cold analysis. See
-        // `crate::lsp::semantic_cache`.
-        let mut cache_hits: Vec<(PathBuf, std::sync::Arc<Vec<String>>, Vec<u32>)> = Vec::new();
         let mut docs = Vec::new();
         for tab in self.lsp_doc_tabs() {
             let Some(path) = tab.path.as_ref() else {
@@ -159,35 +172,30 @@ impl App {
                 None => {
                     // A small look-ahead past the visible rows keeps colour
                     // stable through the first nudge of the scroll wheel
-                    // before the full-document reply lands.
+                    // before the full-document reply lands. Cached semantic
+                    // tokens are loaded off the UI thread by `open_doc_seq`
+                    // on Tokio's blocking pool (see `crate::lsp::semantic_cache`).
                     let start = tab.scroll as u32;
                     let end = tab.lsp_rows_end((tab.scroll + tab.page_size() + 16) as u32);
-                    let text = tab.document_text();
-                    // Paint the last-known semantic colours instantly from the
-                    // disk cache for normal-sized files (skip synchronous
-                    // SHA-256 on >512 KiB buffers so large opens never stall).
-                    if text.len() <= 512 * 1024
-                        && let Some((legend, data)) = crate::lsp::semantic_cache::load(path, &text)
-                    {
-                        cache_hits.push((path.clone(), legend, data));
-                    }
                     to_send.push((
-                        true,
+                        DocPayload::Open(tab.document_text()),
                         path.clone(),
-                        text,
+                        tab.tab_id,
                         seq,
                         Some((start, end)),
                         hint_range,
                     ));
                 }
-                Some(p) if p != seq => to_send.push((
-                    false,
-                    path.clone(),
-                    tab.document_text(),
-                    seq,
-                    None,
-                    hint_range,
-                )),
+                Some(p) if p != seq => {
+                    let payload = if self.lsp.last_seen_tab.get(path) == Some(&tab.tab_id)
+                        && let Some((row, line)) = tab.lsp_single_line_patch(p)
+                    {
+                        DocPayload::ChangeLine { row, line }
+                    } else {
+                        DocPayload::ChangeFull(tab.document_text())
+                    };
+                    to_send.push((payload, path.clone(), tab.tab_id, seq, None, hint_range));
+                }
                 _ => {}
             }
         }
@@ -197,61 +205,30 @@ impl App {
         };
         // Only when bash-language-server is registered: a disabled
         // `lsp-bash` lints nothing, with or without shellcheck.
-        let opened_shell = to_send
-            .iter()
-            .any(|(is_open, path, ..)| *is_open && is_shell_script(path))
-            && lsp.server_registered(crate::lsp::Language::BASH, BASH_SERVER);
-        for (is_open, path, text, seq, viewport, (hint_start, hint_end, hint_partial)) in to_send {
-            if is_open {
-                lsp.open_doc(path.clone(), text);
-                // Paint the visible lines first: ty answers a viewport range
-                // query in tens of ms even on a cold workspace, so on-screen
-                // code colours immediately while the full request fills in the
-                // rest. The editor refuses to let this range batch overwrite
-                // the full one when it arrives.
-                if let Some((start, end)) = viewport {
-                    lsp.request_semantic_tokens_range(path.clone(), start, end, seq);
-                }
-                lsp.request_semantic_tokens(path.clone(), seq);
-                if self.inlay_hints_enabled_for(path_scope_id(&path)) {
-                    #[cfg(not(test))]
-                    if hint_partial {
-                        self.lsp
-                            .inlay_viewport
-                            .insert(path.clone(), (seq, hint_start, hint_end.line));
+        let opened_shell = to_send.iter().any(|(payload, path, ..)| {
+            matches!(payload, DocPayload::Open(_)) && is_shell_script(path)
+        }) && lsp.server_registered(crate::lsp::Language::BASH, BASH_SERVER);
+        for (payload, path, tab_id, seq, viewport, (hint_start, hint_end, hint_partial)) in to_send
+        {
+            match payload {
+                DocPayload::Open(text) => {
+                    lsp.open_doc_seq(path.clone(), text, seq);
+                    // Paint the visible lines first: ty answers a viewport range
+                    // query in tens of ms even on a cold workspace, so on-screen
+                    // code colours immediately while the full request fills in the
+                    // rest. The editor refuses to let this range batch overwrite
+                    // the full one when it arrives.
+                    if let Some((start, end)) = viewport {
+                        lsp.request_semantic_tokens_range(path.clone(), start, end, seq);
                     }
-                    lsp.request_inlay_hints_range(
-                        path.clone(),
-                        hint_start,
-                        hint_end,
-                        seq,
-                        hint_partial,
-                    );
-                }
-                lsp.request_document_links(path.clone(), seq);
-                lsp.request_folding_ranges(path.clone(), seq);
-                lsp.request_document_colors(path.clone(), seq);
-            } else {
-                lsp.change_doc(path.clone(), text);
-                #[cfg(not(test))]
-                {
-                    // Debounce heavy whole-document decoration requests during
-                    // rapid typing while `didChange` keeps completion/hover live.
-                    self.lsp.pending_decorations.insert(
-                        path.clone(),
-                        (
-                            seq,
-                            hint_start,
-                            hint_end,
-                            hint_partial,
-                            std::time::Instant::now(),
-                        ),
-                    );
-                }
-                #[cfg(test)]
-                {
                     lsp.request_semantic_tokens(path.clone(), seq);
                     if self.inlay_hints_enabled_for(path_scope_id(&path)) {
+                        #[cfg(not(test))]
+                        if hint_partial {
+                            self.lsp
+                                .inlay_viewport
+                                .insert(path.clone(), (seq, hint_start, hint_end.line));
+                        }
                         lsp.request_inlay_hints_range(
                             path.clone(),
                             hint_start,
@@ -264,7 +241,74 @@ impl App {
                     lsp.request_folding_ranges(path.clone(), seq);
                     lsp.request_document_colors(path.clone(), seq);
                 }
+                DocPayload::ChangeFull(text) => {
+                    lsp.change_doc_seq(path.clone(), text, seq);
+                    #[cfg(not(test))]
+                    {
+                        // Debounce heavy whole-document decoration requests during
+                        // rapid typing while `didChange` keeps completion/hover live.
+                        self.lsp.pending_decorations.insert(
+                            path.clone(),
+                            (
+                                seq,
+                                hint_start,
+                                hint_end,
+                                hint_partial,
+                                std::time::Instant::now(),
+                            ),
+                        );
+                    }
+                    #[cfg(test)]
+                    {
+                        lsp.request_semantic_tokens(path.clone(), seq);
+                        if self.inlay_hints_enabled_for(path_scope_id(&path)) {
+                            lsp.request_inlay_hints_range(
+                                path.clone(),
+                                hint_start,
+                                hint_end,
+                                seq,
+                                hint_partial,
+                            );
+                        }
+                        lsp.request_document_links(path.clone(), seq);
+                        lsp.request_folding_ranges(path.clone(), seq);
+                        lsp.request_document_colors(path.clone(), seq);
+                    }
+                }
+                DocPayload::ChangeLine { row, line } => {
+                    lsp.change_doc_line_seq(path.clone(), row, line, seq);
+                    #[cfg(not(test))]
+                    {
+                        self.lsp.pending_decorations.insert(
+                            path.clone(),
+                            (
+                                seq,
+                                hint_start,
+                                hint_end,
+                                hint_partial,
+                                std::time::Instant::now(),
+                            ),
+                        );
+                    }
+                    #[cfg(test)]
+                    {
+                        lsp.request_semantic_tokens(path.clone(), seq);
+                        if self.inlay_hints_enabled_for(path_scope_id(&path)) {
+                            lsp.request_inlay_hints_range(
+                                path.clone(),
+                                hint_start,
+                                hint_end,
+                                seq,
+                                hint_partial,
+                            );
+                        }
+                        lsp.request_document_links(path.clone(), seq);
+                        lsp.request_folding_ranges(path.clone(), seq);
+                        lsp.request_document_colors(path.clone(), seq);
+                    }
+                }
             }
+            self.lsp.last_seen_tab.insert(path.clone(), tab_id);
             self.lsp.last_seen.insert(path, seq);
         }
         let closed: Vec<PathBuf> = self
@@ -278,6 +322,7 @@ impl App {
         for p in closed {
             lsp.close_doc(p.clone());
             self.lsp.last_seen.remove(&p);
+            self.lsp.last_seen_tab.remove(&p);
             #[cfg(not(test))]
             {
                 self.lsp.pending_decorations.remove(&p);
@@ -312,17 +357,6 @@ impl App {
         if dropped_any || (open_changed && scope_depends_on_open_set) {
             self.rebuild_problems();
             self.refresh_problems_badge();
-        }
-        // Paint cached semantic colours onto the visible editor(s) now that the
-        // immutable tab borrow above has ended. `is_full = true` so a later
-        // server `range` reply can't blank the off-screen colours, and the
-        // identical `full` reply repaints to the same pixels (no snap).
-        for (path, legend, data) in cache_hits {
-            for group in self.editor_layout.all_groups_mut(&mut self.editor) {
-                if group.path.as_deref() == Some(path.as_path()) {
-                    group.apply_semantic_tokens(path.clone(), data.clone(), legend.clone(), true);
-                }
-            }
         }
         self.lsp.synced = Some(crate::app::language_servers::LspSynced {
             docs,
@@ -466,6 +500,7 @@ impl App {
         }
         self.lsp.manager = match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
             Ok(m) => {
+                m.configure(&self.scoped_lsp_settings());
                 m.set_extra_roots(self.roots.iter().skip(1).map(Path::to_path_buf).collect());
                 Some(m)
             }
@@ -477,6 +512,7 @@ impl App {
             }
         };
         self.lsp.last_seen.clear();
+        self.lsp.last_seen_tab.clear();
         self.lsp.progress.clear();
         #[cfg(not(test))]
         {

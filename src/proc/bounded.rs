@@ -215,8 +215,28 @@ impl Bounded {
         match self.run_with(cmd, None, Some(unwanted)) {
             Ok(ran) => Some(Ok(ran)),
             Err(Short::Error(e)) => Some(Err(e)),
-            Err(Short::Unwanted) => None,
+            Err(Short::TimedOut { .. }) => Some(Err(RunError::TimedOut)),
+            Err(Short::Unwanted { .. }) => None,
         }
+    }
+
+    /// Preserve both streams on timeout or cancellation for callers that
+    /// still display partial results. An already cancelled job must never
+    /// start a command on a host whose worker was still waiting to run.
+    #[track_caller]
+    pub(crate) fn run_keeping_partial(
+        self,
+        cmd: &mut Command,
+        unwanted: Option<&AtomicBool>,
+    ) -> Result<Ran, Short> {
+        super::about_to_wait(cmd.get_program());
+        if unwanted.is_some_and(|u| u.load(Ordering::Relaxed)) {
+            return Err(Short::Unwanted {
+                stdout: Kept::default(),
+                stderr: Kept::default(),
+            });
+        }
+        self.run_with(cmd, None, unwanted)
     }
 
     /// [`Self::run`], handing the program `input` on its stdin, which closes
@@ -236,7 +256,8 @@ impl Bounded {
         input: Option<&[u8]>,
         unwanted: Option<&AtomicBool>,
     ) -> Result<Ran, Short> {
-        let deadline = Instant::now() + self.limit;
+        // Duration::MAX leaves the lifetime to an explicit stop signal.
+        let deadline = Instant::now().checked_add(self.limit);
         cmd.stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -264,7 +285,10 @@ impl Bounded {
         let started = if self.retry_busy {
             super::retry_while_busy(
                 || cmd.spawn(),
-                |r| r.as_ref().is_err_and(super::text_file_busy) && Instant::now() < deadline,
+                |r| {
+                    r.as_ref().is_err_and(super::text_file_busy)
+                        && deadline.is_none_or(|d| Instant::now() < d)
+                },
             )
         } else {
             cmd.spawn()
@@ -319,17 +343,28 @@ impl Bounded {
                     });
                 }
                 Ok(None) => {
-                    if unwanted.is_some_and(|u| u.load(Ordering::Relaxed)) {
-                        stop(child, self.apart);
-                        return Err(Short::Unwanted);
-                    }
                     let now = Instant::now();
-                    if now >= deadline {
+                    let cancelled = unwanted.is_some_and(|u| u.load(Ordering::Relaxed));
+                    if cancelled || deadline.is_some_and(|d| now >= d) {
                         stop(child, self.apart);
-                        return Err(RunError::TimedOut.into());
+                        // Capture bytes already in the pipes at the time of
+                        // the stop. Never wait for a descendant to close one.
+                        for pipe in &mut pipes {
+                            let _ = pipe.finish();
+                        }
+                        let [stdout, stderr] = pipes.map(|pipe| pipe.kept);
+                        return Err(if cancelled {
+                            Short::Unwanted { stdout, stderr }
+                        } else {
+                            Short::TimedOut { stdout, stderr }
+                        });
                     }
                     quiet = if heard { 0 } else { quiet.saturating_add(1) };
-                    wait_for_pipes(&pipes, &feed, pause(quiet).min(deadline - now));
+                    let wait = match deadline {
+                        Some(d) => pause(quiet).min(d.saturating_duration_since(now)),
+                        None => pause(quiet),
+                    };
+                    wait_for_pipes(&pipes, &feed, wait);
                 }
                 Err(e) => {
                     stop(child, self.apart);
@@ -341,19 +376,30 @@ impl Bounded {
 }
 
 /// Why a run ended short of the program's exit.
-enum Short {
+#[derive(Debug)]
+pub(crate) enum Short {
     Error(RunError),
-    /// Nobody wanted its result any more ([`Bounded::run_unless`]).
-    Unwanted,
+    /// Hit the time limit, keeping whatever arrived on stdout and stderr.
+    TimedOut {
+        stdout: Kept,
+        stderr: Kept,
+    },
+    /// Nobody wanted its result any more ([`Bounded::run_unless`] / cancel).
+    Unwanted {
+        stdout: Kept,
+        stderr: Kept,
+    },
 }
 
 impl Short {
     /// The error of a run that could not be unwanted: only
-    /// [`Bounded::run_unless`] hands the run a flag to stop on.
+    /// [`Bounded::run_unless`] / [`Bounded::run_keeping_partial`] hands the
+    /// run a flag to stop on.
     fn into_error(self) -> RunError {
         match self {
             Short::Error(e) => e,
-            Short::Unwanted => unreachable!("only a run handed a flag is stopped by it"),
+            Short::TimedOut { .. } => RunError::TimedOut,
+            Short::Unwanted { .. } => unreachable!("only a run handed a flag is stopped by it"),
         }
     }
 }

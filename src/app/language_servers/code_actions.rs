@@ -4,6 +4,31 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum ActionMenu {
+    QuickFix,
+    Source,
+    OrganizeImports,
+}
+
+impl ActionMenu {
+    fn kind(self) -> Option<String> {
+        match self {
+            Self::QuickFix => None,
+            Self::Source => Some("source".into()),
+            Self::OrganizeImports => Some("source.organizeImports".into()),
+        }
+    }
+}
+
+pub(super) fn document_end(tab: &crate::widgets::editor::Editor) -> (u32, u32) {
+    let last = tab.lines.len().saturating_sub(1);
+    (
+        last as u32,
+        tab.lines.last().map_or(0, |s| s.encode_utf16().count()) as u32,
+    )
+}
+
 impl App {
     /// The range a Quick Fix asks the server about, as UTF-16 `(line, col)`
     /// start and end, with the diagnostics on its lines as context: the
@@ -32,6 +57,16 @@ impl App {
     /// context) and present them in a picker. No-op on read-only preview tabs.
     /// The reply is handled in [`Self::drain_lsp_code_actions`].
     pub(in crate::app) fn start_code_action(&mut self) {
+        self.start_source_action(ActionMenu::QuickFix);
+    }
+
+    /// Source actions use the entire file. Quick Fix still sends the caret
+    /// or selection, with no context.only filter.
+    pub(in crate::app) fn start_source_action(&mut self, menu: ActionMenu) {
+        if self.source_save.is_some() {
+            self.status = "Code actions are running for a save".into();
+            return;
+        }
         if self.editor.has_non_text_view() {
             return;
         }
@@ -40,7 +75,9 @@ impl App {
         // resolving markers is what the user wants there, and it needs no
         // server round-trip.
         let cursor_row = self.editor.cursor_row;
-        if crate::merge::conflict_containing(self.editor.conflicts(), cursor_row).is_some() {
+        if menu == ActionMenu::QuickFix
+            && crate::merge::conflict_containing(self.editor.conflicts(), cursor_row).is_some()
+        {
             self.open_merge_conflict_picker();
             return;
         }
@@ -48,16 +85,29 @@ impl App {
             self.status = String::from("No file open");
             return;
         };
-        let ((sr, sc), (er, ec), diagnostics) = self.code_action_request();
+        let (start, end, diagnostics) = if menu == ActionMenu::QuickFix {
+            self.code_action_request()
+        } else {
+            self.sync_lsp();
+            let end = document_end(&self.editor);
+            ((0, 0), end, self.editor.diagnostics_in_line_range(0, end.0))
+        };
         let Some(lsp) = self.lsp.manager.as_mut() else {
             self.status = String::from("No language server for this file");
             return;
         };
-        let id = lsp.request_code_action(path, sr, sc, er, ec, diagnostics);
+        self.code_action_path = Some(path.clone());
+        self.action_menu = menu;
+        let id = lsp.request_code_action(path, start, end, diagnostics, menu.kind());
         self.code_action_request_id = Some(id);
         self.code_action_pending_resolve = false;
         self.code_action_baseline = self.edit_seqs_in_every_group();
-        self.status = String::from("Finding quick fixes");
+        self.status = match menu {
+            ActionMenu::QuickFix => "Finding quick fixes",
+            ActionMenu::Source => "Finding source actions",
+            ActionMenu::OrganizeImports => "Organizing imports",
+        }
+        .into();
     }
 
     pub fn drain_lsp_code_actions(&mut self) -> bool {
@@ -73,6 +123,40 @@ impl App {
         };
         let (items, unsupported) = (reply.items, reply.unsupported);
         let was_resolve = std::mem::take(&mut self.code_action_pending_resolve);
+        if let Some(pending) = self.source_save.take() {
+            self.land_save_action(pending, items, was_resolve);
+            return true;
+        }
+        if self
+            .code_action_path
+            .as_ref()
+            .is_some_and(|p| Some(p) != self.editor.path.as_ref())
+        {
+            self.status = String::from("Quick fix cancelled: active file changed");
+            return true;
+        }
+        if self.action_menu != ActionMenu::QuickFix {
+            let mut items = items.unwrap_or_default();
+            if was_resolve {
+                if let Some(item) = items.pop() {
+                    self.apply_resolved_code_action(item);
+                } else {
+                    self.status = "Source action could not be resolved".into();
+                }
+            } else if items.is_empty() {
+                self.status = if self.action_menu == ActionMenu::OrganizeImports {
+                    "No Organize Imports action available"
+                } else {
+                    "No source actions available"
+                }
+                .into();
+            } else if self.action_menu == ActionMenu::OrganizeImports && items.len() == 1 {
+                self.apply_code_action(items.pop().unwrap());
+            } else {
+                self.open_code_action_picker(items);
+            }
+            return true;
+        }
         if unsupported {
             // No code-action server, but a seated navigator can still take
             // the diagnostic under the caret (#374).
@@ -131,17 +215,21 @@ impl App {
                 },
             })
             .collect();
-        if self.navigator_fix_candidate().is_some() {
+        if self.action_menu == ActionMenu::QuickFix && self.navigator_fix_candidate().is_some() {
             rows.push(ListRow {
                 id: String::from("navigator"),
                 label: String::from("Fix with Navigator"),
             });
         }
         self.pending_code_actions = items;
-        self.open_list_picker(
-            ListPicker::new(ListPurpose::CodeAction, "Quick Fix", rows),
-            "No quick fixes available here",
-        );
+        let (title, empty) = match self.action_menu {
+            ActionMenu::QuickFix => ("Quick Fix", "No quick fixes available here"),
+            ActionMenu::Source => ("Source Action", "No source actions available"),
+            ActionMenu::OrganizeImports => {
+                ("Organize Imports", "No Organize Imports action available")
+            }
+        };
+        self.open_list_picker(ListPicker::new(ListPurpose::CodeAction, title, rows), empty);
     }
 
     /// Apply the chosen code action: edits first (as one undo step, like rename),
@@ -162,43 +250,18 @@ impl App {
         &mut self,
         item: crate::lsp::manager::CodeActionItem,
     ) {
-        let mut applied = false;
-        if let Some(file) = self.stale_edit_target(&self.code_action_baseline, &item.edits) {
-            self.status = format!(
-                "Quick fix cancelled: {file} changed while the server was working; try it again"
-            );
-            return;
-        }
-        if !item.edits.is_empty() {
-            match self.apply_rename_edits(&item.edits) {
-                Ok((files, occ)) => {
-                    applied = true;
-                    self.status = format!(
-                        "{}: changed {occ} edit(s) across {files} file(s)",
-                        item.title
-                    );
-                }
-                Err(e) => {
-                    self.status = format!("Quick fix failed: {e}");
-                    return;
-                }
-            }
-        }
-        if let Some(cmd) = item.command
-            && let (Some(path), Some(lsp)) = (self.editor.path.clone(), self.lsp.manager.as_mut())
-        {
-            lsp.execute_command(path, cmd.command, cmd.arguments);
-            // A command-only action (gopls's "Browse documentation") does
-            // its work in the server, and anything it has to show arrives
-            // as a message; claiming a fix was applied was wrong (#1599).
-            if !applied {
-                self.status = format!("Ran {}", item.title);
-            }
-            applied = true;
-        }
-        if !applied {
-            self.status = format!("Quick fix had no effect: {}", item.title);
-        }
+        self.submit_server_edit(
+            item.server,
+            Some(item.title),
+            item.edits,
+            EditOrigin::Action {
+                path: self
+                    .code_action_path
+                    .clone()
+                    .or_else(|| self.editor.path.clone()),
+                command: item.command,
+            },
+        );
     }
 
     /// Send a resolve-only action for `codeAction/resolve`; the resolved item
@@ -220,7 +283,6 @@ impl App {
         let id = lsp.request_code_action_resolve(path, item.server, action);
         self.code_action_request_id = Some(id);
         self.code_action_pending_resolve = true;
-        self.code_action_baseline = self.edit_seqs_in_every_group();
         self.status = String::from("Resolving quick fix");
     }
 }
