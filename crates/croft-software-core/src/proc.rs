@@ -201,7 +201,7 @@ pub fn stand_in_script(dir: &std::path::Path, name: &str, body: &str) -> std::pa
         format!("#!/bin/sh\n[ \"$1\" = --stand-in-ready ] && exit 0\n{body}"),
     )
     .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ready = retry_while_busy(
         || {
             Command::new(&path)

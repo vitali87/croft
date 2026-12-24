@@ -5,7 +5,7 @@
 # the values its assignments produced, what it printed, what it returned,
 # whether it ran at all, and where the run died.
 #
-# argv: <target path> <report path> <budget seconds>
+# argv: <target path> <report file descriptor> <budget seconds>
 #
 # Values come from an AST rewrite rather than a line tracer: a record call is
 # spliced after each assignment, so a hot loop pays one call per assignment
@@ -25,7 +25,9 @@ import sys
 import time
 import types
 
-TARGET, REPORT, BUDGET = sys.argv[1], sys.argv[2], float(sys.argv[3])
+TARGET, REPORT_FD, BUDGET = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+# Keep the report private to this interpreter when the script starts children.
+os.set_inheritable(REPORT_FD, False)
 MAX_RECORDS = 200_000
 MAX_SEEN = 3
 MAX_OUT_CHARS = 400
@@ -638,7 +640,7 @@ def main():
 
 if __name__ == "__main__":
     result = main()
-    with open(REPORT, "w", encoding="utf-8") as fh:
+    with os.fdopen(REPORT_FD, "w", encoding="utf-8") as fh:
         json.dump(result, fh)
     # User threads or atexit hooks must not hold the run open.
     os._exit(0)

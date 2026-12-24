@@ -405,53 +405,20 @@ fn serve(
     }
 }
 
-/// The file the instrumenter writes its report to: created exclusively (so a
-/// pre-planted symlink at the name cannot redirect the write), owner-only,
-/// and removed when the run is done with it.
-struct ReportFile(PathBuf);
-
-impl ReportFile {
-    fn create() -> std::io::Result<Self> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        let name = format!(
-            "croft-live-run-{}-{}-{nanos}.json",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&path)?;
-        Ok(ReportFile(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ReportFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// How much of a failed run's stderr is kept for its error line.
 const STDERR_TAIL: usize = 16 * 1024;
 
 /// Run one job to completion (or to the kill deadline) and parse its report.
 fn run(job: &Job) -> Result<Report, String> {
-    let report_file = ReportFile::create().map_err(|e| format!("Live Run: no temp file: {e}"))?;
+    use std::io::{Read as _, Seek as _};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    // Share an anonymous file. Neither process reopens a name in a shared
+    // temporary directory after the user's code has run.
+    let mut report_file =
+        tempfile::tempfile().map_err(|e| format!("Live Run: no temp file: {e}"))?;
+    let fd = report_file.as_raw_fd();
     let cwd = job
         .path
         .parent()
@@ -459,10 +426,21 @@ fn run(job: &Job) -> Result<Report, String> {
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
     let mut cmd = Command::new(&job.python);
+    // SAFETY: fcntl is async-signal-safe. The file stays open until the
+    // child exits. Only the forked child clears close-on-exec, so unrelated
+    // concurrent launches cannot inherit the descriptor.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     cmd.arg("-c")
         .arg(INSTRUMENTER)
         .arg(&job.path)
-        .arg(report_file.path())
+        .arg(fd.to_string())
         .arg(RUN_BUDGET.as_secs_f64().to_string())
         .current_dir(cwd)
         // A live run must not litter the project with bytecode caches.
@@ -500,7 +478,11 @@ fn run(job: &Job) -> Result<Report, String> {
         crate::proc::RunError::TooLong { .. } => String::from("Live Run: too much output"),
     })
     .and_then(|ran| {
-        let json = std::fs::read_to_string(report_file.path()).unwrap_or_default();
+        let mut json = String::new();
+        report_file
+            .rewind()
+            .and_then(|()| report_file.read_to_string(&mut json))
+            .map_err(|e| format!("Live Run: cannot read report: {e}"))?;
         if !json.trim().is_empty() {
             return parse_report(&json);
         }
