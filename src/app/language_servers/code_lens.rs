@@ -106,7 +106,7 @@ impl App {
                 if let (Some(lsp), Some(path)) =
                     (self.lsp.manager.as_mut(), self.editor.path.clone())
                 {
-                    lsp.execute_command(path, command, arguments);
+                    lsp.execute_command(path, None, command, arguments);
                     self.status = format!("Ran \u{201c}{}\u{201d}", lens.title);
                 }
             }

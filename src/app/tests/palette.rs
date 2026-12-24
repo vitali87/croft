@@ -966,15 +966,20 @@ fn quick_open_line_hint_counts_the_buffer_a_pick_opens_as_it_is_now() {
 
     app.close_file_finder();
     app.split_editor();
-    assert!(
-        app.editor.lines.len() < 318,
-        "the split opened the saved file"
+    assert_eq!(
+        app.editor.lines.len(),
+        400,
+        "the new split inherits unsaved lines"
     );
     quick_open(&mut app);
+    assert_eq!(listed(&mut app), ["api/a.ts", "web/a.ts"]);
+    // An edit in the active group can arrive before the next sync.
+    app.editor.replace_all_lines(numbered(50));
+    assert!(app.sync_file_finder_open_lines());
     assert_eq!(
         listed(&mut app),
         ["api/a.ts"],
-        "a pick opens the active group's short copy"
+        "a pick uses the focused view's current length"
     );
 }
 

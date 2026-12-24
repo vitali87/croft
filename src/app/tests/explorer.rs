@@ -87,11 +87,11 @@ fn poll_classifies_a_secondary_root_against_the_root_that_owns_it() {
     // after it. Without this the primary's own row is "changed" too and
     // would set `finder_relevant` on its own, hiding the secondary entirely.
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(secondary.join("a.rs"), b"fn main() {}").unwrap();
     app.fs_watch.force_poll_due();
-    let poll = app.fs_watch.poll(&mut app.tree, &[]);
+    let poll = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     assert!(
         poll.dirs_changed,
@@ -127,11 +127,11 @@ fn the_poll_splits_a_compact_row_and_the_setting_unfolds_it() {
         "a screen reader hears the row as shown"
     );
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(src.join("main/Other.java"), "").unwrap();
     app.fs_watch.force_poll_due();
-    assert!(app.fs_watch.poll(&mut app.tree, &[]).dirs_changed);
+    assert!(app.fs_watch.poll(&mut app.tree, &[], &[]).dirs_changed);
     let label = |app: &App, path: &Path| app.tree.nodes[app.tree.row_of(path).unwrap()].label();
     assert_eq!(label(&app, &src), "src/main");
     assert_eq!(label(&app, &src.join("main/java")), "java/com/acme");
@@ -152,6 +152,7 @@ fn dir_node(path: &Path) -> crate::widgets::file_tree::Node {
         expanded: false,
         loaded: false,
         folded: 0,
+        symlink: None,
     }
 }
 
@@ -188,8 +189,12 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         [
             "New File",
             "New Folder",
+            "Open to the Side",
+            "Open in Integrated Terminal",
             "Cut",
             "Copy",
+            "Copy Path",
+            "Copy Relative Path",
             "Rename",
             "Select for Compare",
             "Delete",
@@ -201,26 +206,26 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         MenuAction::Create(CreateKind::Folder)
     ));
     assert!(
-        matches!(&items[2].1, MenuAction::Cut(ps) if ps.as_slice() == std::slice::from_ref(&f))
+        matches!(&items[4].1, MenuAction::Cut(ps) if ps.as_slice() == std::slice::from_ref(&f))
     );
     assert!(
-        matches!(&items[3].1, MenuAction::Copy(ps) if ps.as_slice() == std::slice::from_ref(&f))
+        matches!(&items[5].1, MenuAction::Copy(ps) if ps.as_slice() == std::slice::from_ref(&f))
     );
-    assert!(matches!(&items[4].1, MenuAction::Rename(p) if p == &f));
-    assert!(matches!(&items[5].1, MenuAction::SelectForCompare(p) if p == &f));
+    assert!(matches!(&items[8].1, MenuAction::Rename(p) if p == &f));
+    assert!(matches!(&items[9].1, MenuAction::SelectForCompare(p) if p == &f));
     assert!(
-        matches!(&items[6].1, MenuAction::Delete { paths } if paths.as_slice() == std::slice::from_ref(&f))
+        matches!(&items[10].1, MenuAction::Delete { paths } if paths.as_slice() == std::slice::from_ref(&f))
     );
 
     // Remote SSH omits Reveal in Finder; local macOS inserts it right after New Folder.
-    maybe_add_reveal_in_finder(&mut items, Some(f.as_path()), false);
+    maybe_add_reveal_in_file_manager(&mut items, Some(f.as_path()), false, true, false);
     assert!(
         !items
             .iter()
             .any(|(_, a)| matches!(a, MenuAction::RevealInFinder(_))),
         "remote session must omit Reveal in Finder"
     );
-    maybe_add_reveal_in_finder(&mut items, Some(f.as_path()), true);
+    maybe_add_reveal_in_file_manager(&mut items, Some(f.as_path()), true, true, false);
     assert_eq!(items[2].0, "Reveal in Finder");
     assert!(matches!(&items[2].1, MenuAction::RevealInFinder(p) if p == &f));
     assert_eq!(
@@ -243,8 +248,12 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         [
             "New File",
             "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
             "Cut",
             "Copy",
+            "Copy Path",
+            "Copy Relative Path",
             "Rename",
             "Make root",
             "Delete",
@@ -273,9 +282,13 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         [
             "New File",
             "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
             "Cut",
             "Copy",
             "Paste",
+            "Copy Path",
+            "Copy Relative Path",
             "Rename",
             "Make root",
             "Delete",
@@ -313,7 +326,7 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         empty_items[1].1,
         MenuAction::Create(CreateKind::Folder)
     ));
-    maybe_add_reveal_in_finder(&mut empty_items, None, true);
+    maybe_add_reveal_in_file_manager(&mut empty_items, None, true, true, false);
     assert!(
         !empty_items
             .iter()
@@ -332,7 +345,284 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
     let root_node = dir_node(tmp.path());
     let root_items =
         build_tree_context_menu_items(Some(&root_node), tmp.path(), &[], tmp.path(), None, None);
-    assert_eq!(labels_of(&root_items), ["New File", "New Folder"]);
+    assert_eq!(
+        labels_of(&root_items),
+        [
+            "New File",
+            "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
+            "Copy Path",
+            "Copy Relative Path"
+        ]
+    );
+}
+
+/// #1028: Explorer context menu and actions cover Copy Path / Copy Relative
+/// Path (single + multi-selection), Find in Folder…, Open in Integrated
+/// Terminal, Open to the Side, and local Linux Open Containing Folder.
+#[test]
+fn explorer_context_menu_and_actions_cover_copy_find_terminal_side_and_linux_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let src = root.join("src");
+    let other_src = root.join("other/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&other_src).unwrap();
+    let a = src.join("a.rs");
+    let b = src.join("b.rs");
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    std::fs::write(other_src.join("c.rs"), "fn c() {}\n").unwrap();
+
+    // 1) Local Linux offers "Open Containing Folder"; remote withholds it.
+    let n = file_node(&a);
+    let mut linux_items =
+        build_tree_context_menu_items(Some(&n), &root, std::slice::from_ref(&a), &src, None, None);
+    maybe_add_reveal_in_file_manager(&mut linux_items, Some(a.as_path()), true, false, true);
+    assert_eq!(linux_items[2].0, "Open Containing Folder");
+    assert!(matches!(&linux_items[2].1, MenuAction::RevealInFinder(p) if p == &a));
+    let mut remote_linux =
+        build_tree_context_menu_items(Some(&n), &root, std::slice::from_ref(&a), &src, None, None);
+    maybe_add_reveal_in_file_manager(&mut remote_linux, Some(a.as_path()), false, false, true);
+    assert!(
+        !remote_linux
+            .iter()
+            .any(|(_, act)| matches!(act, MenuAction::RevealInFinder(_)))
+    );
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&a).unwrap();
+
+    // 2) Open to the Side creates a split when unsplit and opens the file in
+    //    the side group without replacing the first file.
+    assert!(!app.editor_layout.is_split());
+    app.dispatch_menu_action(MenuAction::OpenToSide(b.clone()), src.clone());
+    assert!(app.editor_layout.is_split(), "Open to the Side must split");
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert!(app.focus == Pane::Editor);
+
+    // Reuse the neighbour and keep focus on the originating editor when
+    // opening a stale menu target fails.
+    app.open_file_to_side(root.join("gone.txt"));
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    app.open_file_to_side(a.clone());
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+
+    // 3) Find in Folder scopes Search's "files to include" to `./src`, which
+    //    matches files under `src/` and rejects `other/src/`.
+    app.dispatch_menu_action(MenuAction::FindInFolder(src.clone()), src.clone());
+    assert_eq!(app.sidebar_view, SidebarView::Search);
+    assert!(app.search.details_open);
+    assert_eq!(app.search.include, "./src");
+    let filter = crate::search::PathFilter::new(&app.search.include, "");
+    assert!(filter.allows(&root, &a));
+    assert!(!filter.allows(&root, &other_src.join("c.rs")));
+
+    // 4) Open in Integrated Terminal spawns a new terminal pane and focuses it.
+    let panes_before = app.terminals.len();
+    app.open_in_integrated_terminal(root.join("gone"));
+    assert_eq!(app.terminals.len(), panes_before);
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    app.dispatch_menu_action(MenuAction::OpenInTerminal(src.clone()), src.clone());
+    assert_eq!(app.terminals.len(), panes_before + 1);
+    assert!(app.bottom_panel_tab == BottomPanelTab::Terminal);
+    assert!(app.show_terminal);
+    assert!(app.focus == Pane::Terminal);
+    assert!(app.status.contains("Opened terminal in"));
+
+    // 4b) With a deferred Zen terminal session, Open in Integrated Terminal
+    //     restores the saved panel first instead of overwriting it.
+    let session_file = tmp.path().join("terminal-sessions.json");
+    app.terminal_session_path = session_file.clone();
+    app.terminals[0].set_manual_name(Some(String::from("saved-pane")));
+    app.save_terminal_session();
+    let saved_count = app.terminals.len();
+    let mut zen = App::new(root.clone()).unwrap();
+    zen.terminal_session_path = session_file;
+    zen.terminal_restore_respawns = true;
+    zen.terminal_session_unrestored = true;
+    zen.open_in_integrated_terminal(src.clone());
+    assert!(!zen.terminal_session_unrestored);
+    assert_eq!(zen.terminals.len(), saved_count + 1);
+    assert!(
+        zen.terminals.iter().any(|t| t.label() == "saved-pane"),
+        "saved terminal pane must be restored before inserting new pane"
+    );
+
+    // 5) Multi-selection Copy Path & Copy Relative Path join paths with `\n`.
+    app.dispatch_menu_action(
+        MenuAction::CopyExplorerPaths {
+            paths: vec![a.clone(), b.clone()],
+            relative: false,
+        },
+        src.clone(),
+    );
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(format!("{}\n{}", a.display(), b.display()).as_str())
+    );
+    app.dispatch_menu_action(
+        MenuAction::CopyExplorerPaths {
+            paths: vec![a.clone(), b.clone()],
+            relative: true,
+        },
+        src.clone(),
+    );
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("src/a.rs\nsrc/b.rs")
+    );
+}
+
+/// #1028 review fix: `open_file_to_side` never opens a stale disk copy beside
+/// an unsaved buffer — it focuses the live dirty tab when it is the only tab,
+/// and moves the live dirty tab into the side split when another tab remains.
+#[test]
+fn open_file_to_side_preserves_unsaved_buffer_without_opening_stale_disk_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let a = root.join("a.rs");
+    let b = root.join("b.rs");
+    std::fs::write(&a, "saved_a\n").unwrap();
+    std::fs::write(&b, "saved_b\n").unwrap();
+
+    let mut app = App::new(root).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.editor.open_pinned(&a).unwrap();
+    app.editor.insert_str("UNSAVED ");
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+
+    // Sole tab in unsplit editor: focuses the existing dirty tab without
+    // opening a stale disk copy beside it.
+    app.open_file_to_side(a.clone());
+    assert!(!app.editor_layout.is_split());
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+    assert!(app.editor.dirty);
+
+    // With another tab open in the group, opening the dirty file to the side
+    // moves the live dirty buffer into the new split while keeping b.rs on the left.
+    app.editor.open_pinned(&b).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    app.open_file_to_side(a.clone());
+    assert!(app.editor_layout.is_split());
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+    assert!(app.editor.dirty);
+    let left = app.editor_layout.inactive_groups().next().unwrap();
+    assert_eq!(left.path.as_deref(), Some(b.as_path()));
+}
+
+/// #1028: Explorer keyboard chords copy absolute/relative paths (single and
+/// multi-selection) and open Find in Folder.
+#[test]
+fn explorer_shortcuts_copy_paths_and_find_in_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let f1 = root.join("alpha.txt");
+    let f2 = root.join("beta.txt");
+    std::fs::write(&f1, "a\n").unwrap();
+    std::fs::write(&f2, "b\n").unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.focus_pane(Pane::Tree);
+
+    // Select `alpha.txt` and press Ctrl+Alt+C (Copy Path) and Shift+Alt+C.
+    let idx1 = app.tree.nodes.iter().position(|n| n.path == f1).unwrap();
+    app.tree.select_replace(idx1);
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(f1.display().to_string().as_str())
+    );
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(f1.as_path()));
+    assert!(app.editor_layout.is_split());
+    assert!(!app.editor.preview);
+    app.focus_pane(Pane::Tree);
+
+    // Multi-select `alpha.txt` + `beta.txt`: Shift+Alt+C copies both paths,
+    // Ctrl+K Ctrl+Shift+C copies both relative paths.
+    app.tree.marked.insert(f1.clone());
+    app.tree.marked.insert(f2.clone());
+    app.handle_key(key(
+        KeyCode::Char('C'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(format!("{}\n{}", f1.display(), f2.display()).as_str())
+    );
+    let primary = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
+    app.handle_key(key(KeyCode::Char('k'), primary)).unwrap();
+    app.handle_key(key(KeyCode::Char('C'), primary | KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("alpha.txt\nbeta.txt")
+    );
+
+    // Select `src` folder and press Shift+Alt+F -> Find in Folder.
+    let src_idx = app.tree.nodes.iter().position(|n| n.path == src).unwrap();
+    app.tree.select_replace(src_idx);
+    app.handle_key(key(
+        KeyCode::Char('F'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::Search);
+    assert_eq!(app.search.include, "./src");
+    assert!(app.search.details_open);
+}
+
+/// Find in Folder must not widen a search (or Replace All) into a sibling
+/// with a glob-looking name or into a different workspace root (#1028).
+#[test]
+fn explorer_folder_scope_handles_literal_names_and_workspace_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let first = base.join("one");
+    let second = base.join("two");
+    let special = first.join("a,b[1] *");
+    for path in [&special, &first.join("src"), &second.join("src")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let mut app = App::new(first.clone()).unwrap();
+    app.search.exclude = "*.txt".into();
+    app.find_in_folder(special.clone());
+    let filter = crate::search::PathFilter::new(&app.search.include, &app.search.exclude);
+    assert!(filter.allows(&first, &special.join("example.rs")));
+    assert!(!filter.allows(&first, &special.join("example.txt")));
+    assert!(!filter.allows(&first, &first.join("a/example.rs")));
+    assert!(!filter.allows(&first, &first.join("b1 other/example.rs")));
+
+    assert!(app.roots.add(second.clone()));
+    app.find_in_folder(second.join("src"));
+    let filter = crate::search::PathFilter::new(&app.search.include, "");
+    assert!(!filter.is_empty());
+    assert!(filter.allows(&second, &second.join("src/main.rs")));
+    assert!(!filter.allows(&first, &first.join("src/main.rs")));
+    assert!(!filter.allows(&second, &second.join("src2/main.rs")));
+    app.copy_paths_to_clipboard(vec![first, second.join("src")], true);
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some(".\nsrc"));
 }
 
 /// Tree context menu compare entries (anchor vs self, two-file selection, folder
@@ -408,6 +698,8 @@ fn tree_context_menu_compare_viewer_and_multi_selection() {
             "New Folder",
             "Cut",
             "Copy",
+            "Copy Path",
+            "Copy Relative Path",
             "Compare Selected",
             "Delete 2 items",
         ],
@@ -3382,6 +3674,63 @@ fn workspace_roots_cannot_be_deleted_or_renamed() {
     assert!(app.prompt.is_some(), "F2 on a regular file opens rename");
 }
 
+/// #1000: a file click starts browsing. Rename, delete and arrows act on
+/// tree rows until a double-click or Enter hands the file to the editor.
+#[test]
+fn clicked_file_keeps_row_actions_and_previews_neighbours() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    std::fs::write(&a, "first\nunchanged\n").unwrap();
+    std::fs::write(&b, "second\nunchanged\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+    app.terminal_maximized = true;
+    click_open_in_explorer(&mut app, "a.txt");
+    assert!(!app.terminal_maximized);
+    assert!(app.is_explorer_focused() && !app.editor.focused && app.editor.preview);
+    assert_eq!(app.tree.selected_path(), Some(a.as_path()));
+    press(&mut app, KeyCode::F(2));
+    assert!(matches!(&app.prompt.as_ref().unwrap().kind, PromptKind::Rename(p) if p == &a));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Delete);
+    assert!(
+        app.input_prompt
+            .as_ref()
+            .is_some_and(|p| p.confirm && p.title.contains("a.txt"))
+    );
+    press(&mut app, KeyCode::Char('n'));
+    assert!(a.exists());
+    assert!(!app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "first");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.tree.selected_path(), Some(b.as_path()));
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert_eq!(app.editor.cursor_row, 0);
+    assert!(app.is_explorer_focused() && app.editor.preview);
+    assert_eq!(app.editor.tab_count(), 1);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.tree.action_paths().len(), 2);
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.focus == Pane::Editor && !app.editor.preview);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.cursor_row, 1);
+    app.focus_pane(Pane::Tree);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    app.tree_click.clear();
+    click_open_in_explorer(&mut app, "b.txt");
+    click_open_in_explorer(&mut app, "b.txt");
+    assert!(app.focus == Pane::Editor && !app.editor.preview);
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert_eq!(app.editor.tab_count(), 2);
+}
+
 /// Explorer open/click focus handoff across all supported file types, folder
 /// clicks staying in the tree, Right-arrow preview keeping tree focus, and
 /// arrow navigation in opened text files and Markdown preview.
@@ -3453,14 +3802,18 @@ fn explorer_open_preview_and_click_focus_handoff() {
         );
     }
 
-    // Clicking any file type lands focus in Editor; clicking a folder keeps focus in Tree.
+    // Single-click previews keep Explorer focus, including non-text viewers.
     for name in ["plain.txt", "data.csv", "notes.md", "shot.png", "doc.pdf"] {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         click_open_in_explorer(&mut app, name);
         assert!(
-            matches!(app.focus, Pane::Editor),
-            "{name}: clicking must hand keyboard to the editor"
+            app.is_explorer_focused() && app.editor.preview,
+            "{name}: clicking must keep the keys in the Explorer"
         );
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.focus == Pane::Editor && !app.editor.preview);
+        assert_eq!(app.editor.tab_count(), 1);
     }
     let mut folder_app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut folder_app, "src");
@@ -3625,6 +3978,71 @@ fn the_tree_breakpoint_section_follows_changes_without_duplicating() {
     ));
 }
 
+/// #969: both prompts reveal the result and a nested rename goes through
+/// the normal open-tab and history updates, including a move up one level.
+#[test]
+fn nested_explorer_prompts_reveal_and_retarget_the_open_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    new_file_prompt(&mut app, &root);
+    type_into_prompt(&mut app, "pkg/src/app.txt");
+    app.commit_prompt();
+    let first = root.join("pkg/src/app.txt");
+    assert_eq!(app.editor.path.as_deref(), Some(first.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, first);
+    crate::history::record_in(&app.history_root, &first, b"version", 1_000).unwrap();
+
+    app.open_rename_prompt(first.clone());
+    app.prompt.as_mut().unwrap().buffer = "../../../escape.txt".into();
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+    assert!(first.exists());
+    app.prompt.as_mut().unwrap().buffer = "../lib/main.txt".into();
+    app.commit_prompt();
+    let moved = root.join("pkg/lib/main.txt");
+    assert!(!first.exists());
+    assert!(moved.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(moved.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, moved);
+    assert_eq!(
+        crate::history::entries_in(&app.history_root, &moved).len(),
+        1
+    );
+}
+
+/// #969: creating beside an open file outside the workspace uses that file's
+/// parent directory as the boundary instead of the unrelated workspace root.
+#[test]
+fn create_prompt_allows_siblings_beside_outside_workspace_file() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().canonicalize().unwrap();
+    let outside_file = outside_dir.join("note.txt");
+    std::fs::write(&outside_file, "hi\n").unwrap();
+
+    let (mut app, _hist) = app_with_history(ws.path());
+    app.editor.open_pinned(&outside_file).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    let target_dir = app.palette_create_target_dir();
+    assert_eq!(target_dir, outside_dir);
+
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "sibling.txt");
+    app.commit_prompt();
+    assert!(app.prompt.is_none());
+    let created = outside_dir.join("sibling.txt");
+    assert!(created.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(created.as_path()));
+
+    // Escaping above the outside target directory is still refused.
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "../escape.txt");
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+}
+
 /// Renaming files and moving folders preserves local history entries and
 /// updates every open background/active editor tab path along with them.
 #[test]
@@ -3778,6 +4196,96 @@ fn type_into_prompt(app: &mut App, text: &str) {
         app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
             .unwrap();
     }
+}
+
+/// #1123: Explorer Rename selects a file stem or an entire folder name.
+/// A paste with no printable text leaves the initial selection intact.
+#[test]
+fn explorer_rename_selects_the_stem_and_accepts_a_whole_name_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("api.v2")).unwrap();
+    for file in ["main.test.rs", ".env", ".env.local", "数据.txt", "LICENSE"] {
+        std::fs::write(root.join(file), "original").unwrap();
+    }
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    for (old, expected) in [
+        ("main.test.rs", "new.rs"),
+        (".env", "new"),
+        (".env.local", "new.local"),
+        ("数据.txt", "new.txt"),
+        ("LICENSE", "new"),
+        ("api.v2", "new"),
+    ] {
+        app.open_rename_prompt(root.join(old));
+        app.handle_paste("\r\n");
+        type_into_prompt(&mut app, "new");
+        assert_eq!(app.prompt.as_ref().unwrap().buffer, expected, "{old}");
+    }
+    let path = root.join("main.test.rs");
+    app.open_rename_prompt(path.clone());
+    let prompt = app.prompt.as_ref().unwrap();
+    let line = app.prompt_field_line(prompt, 36, Color::Yellow);
+    let selected: String = line
+        .spans
+        .iter()
+        .filter(|span| {
+            span.style.add_modifier.contains(Modifier::REVERSED)
+                && span.style.fg != Some(Color::Yellow)
+        })
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(selected, "main.test");
+    app.handle_paste("名\n前");
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "名前.rs");
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.clipboard_reader = || Some("next.md".into());
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "next.md");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("next.md")).unwrap(),
+        "original"
+    );
+}
+
+/// Selection uses grapheme boundaries even when its anchor is on the right.
+/// Navigation collapses to the requested edge and deletion removes only the
+/// selected text (#1123).
+#[test]
+fn small_prompt_selection_walks_copies_cuts_and_deletes_whole_clusters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let press = |app: &mut App, code, mods| app.handle_key(key(code, mods)).unwrap();
+    let value = |app: &App| app.prompt.as_ref().unwrap().buffer.clone();
+    let shift = KeyModifiers::SHIFT;
+    let ctrl = KeyModifiers::CONTROL;
+    new_file_prompt(&mut app, tmp.path());
+    app.handle_paste("Café e\u{301}👍🏽");
+    press(&mut app, KeyCode::Left, shift);
+    press(&mut app, KeyCode::Left, shift);
+    press(&mut app, KeyCode::Char('c'), ctrl);
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some("e\u{301}👍🏽"));
+    press(&mut app, KeyCode::Char('x'), ctrl);
+    assert_eq!(value(&app), "Café ");
+    press(&mut app, KeyCode::Home, shift);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    type_into_prompt(&mut app, "name");
+    assert_eq!(value(&app), "Café name");
+    press(&mut app, KeyCode::Left, shift | ctrl);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(value(&app), "Café ");
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::SUPER);
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    type_into_prompt(&mut app, "x");
+    assert_eq!(value(&app), "xCafé ");
+    press(&mut app, KeyCode::End, shift);
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(value(&app), "x");
 }
 
 /// Explorer New File prompt: caret movement/deletion, word navigation/deletion,

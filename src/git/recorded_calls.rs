@@ -398,6 +398,8 @@ fn child_records_every_git_call() {
     s.step("default_branch");
     let _ = list_branches(&repo);
     s.step("list_branches");
+    let _ = list_branch_bases(&repo);
+    s.step("list_branch_bases");
     let _ = create_branch(&repo, "topic");
     s.step("create_branch");
     let _ = rename_branch(&repo, "topic-renamed");
@@ -414,6 +416,10 @@ fn child_records_every_git_call() {
     s.step("checkout_branch main again");
     let _ = delete_branch(&repo, "topic-renamed");
     s.step("delete_branch");
+    let tip = local_branch_tip(&repo, "from-v1").unwrap();
+    s.step("local_branch_tip");
+    let _ = force_delete_branch(&repo, "from-v1", &tip);
+    s.step("force_delete_branch");
     let _ = merge_branch(&repo, "feature");
     s.step("merge_branch");
     let _ = rebase_branch(&repo, "feature");

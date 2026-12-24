@@ -67,7 +67,7 @@ impl Terminal {
         });
     }
 
-    fn run(&self, mut command: Command) -> io::Result<Output> {
+    fn acquire(&self) -> io::Result<Sender<()>> {
         let (ready, wait) = mpsc::channel();
         let (lease, finished) = mpsc::channel();
         let cancelled = || io::Error::other("signing cancelled before the terminal was available");
@@ -75,10 +75,128 @@ impl Terminal {
             .send(Request { ready, finished })
             .map_err(|_| cancelled())?;
         wait.recv().map_err(|_| cancelled())?;
-        let result = command.env("GPG_TTY", &self.tty).output();
-        drop(lease);
-        result
+        Ok(lease)
     }
+
+    fn run(&self, root: &Path, mut command: Command) -> io::Result<Output> {
+        use std::os::unix::fs::PermissionsExt;
+        let (key, program) = match config(root, "gpg.format")?
+            .as_deref()
+            .and_then(OsStr::to_str)
+        {
+            Some("ssh") => return command.output(),
+            Some("x509") => (
+                "gpg.x509.program",
+                config(root, "gpg.x509.program")?.unwrap_or_else(|| "gpgsm".into()),
+            ),
+            _ => (
+                "gpg.openpgp.program",
+                config(root, "gpg.openpgp.program")?
+                    .or(config(root, "gpg.program")?)
+                    .unwrap_or_else(|| "gpg".into()),
+            ),
+        };
+        let scratch = Scratch(crate::paths::create_fresh_private_scratch("croft-sign")?);
+        let dir = scratch.0.clone();
+        let wrapper = dir.join("sign");
+        std::fs::write(&wrapper, SIGNER)?;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+        // Extend Git's per-invocation configuration without rewriting the
+        // repository, or losing any inherited command-line settings.
+        let count = std::env::var("GIT_CONFIG_COUNT").unwrap_or_default();
+        let count = if count.is_empty() {
+            0
+        } else {
+            count.parse::<u32>().map_err(io::Error::other)?
+        };
+        command
+            .env("GIT_CONFIG_COUNT", (u64::from(count) + 1).to_string())
+            .env(format!("GIT_CONFIG_KEY_{count}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{count}"), &wrapper)
+            .env("CROFT_SIGN_DIR", &dir)
+            .env("CROFT_SIGN_PROGRAM", program);
+
+        let request = dir.join("request");
+        let ready = dir.join("ready");
+        let pending = dir.join("pending");
+        let finished = dir.join("finished");
+        // Git can run hooks on either side of signing and can sign several
+        // commits during a rebase. Each invocation waits for its own grant.
+        std::thread::scope(|scope| {
+            let git = scope.spawn(move || command.output());
+            let mut lease = None;
+            while !git.is_finished() {
+                if lease.is_some() && finished.exists() {
+                    drop(lease.take());
+                    std::fs::remove_file(&finished)?;
+                }
+                if lease.is_none() && request.exists() {
+                    std::fs::remove_file(&request)?;
+                    let grant = self.acquire().and_then(|lease| {
+                        std::fs::write(&pending, self.tty.as_encoded_bytes())?;
+                        std::fs::rename(&pending, &ready)?;
+                        Ok(lease)
+                    });
+                    match grant {
+                        Ok(sender) => lease = Some(sender),
+                        Err(err) => {
+                            drop(scratch);
+                            return Err(err);
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            git.join()
+                .map_err(|_| io::Error::other("Git worker stopped"))?
+        })
+    }
+}
+
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// Leave the signing payload on stdin and pass the configured executable
+// and every Git argument literally. Only the signer receives GPG_TTY.
+const SIGNER: &str = r#"#!/bin/sh
+set -eu
+dir=$CROFT_SIGN_DIR
+: > "$dir/request"
+while [ ! -f "$dir/ready" ]; do
+    [ -d "$dir" ] || exit 1
+    sleep 0.02
+done
+tty=$(cat "$dir/ready")
+rm -f "$dir/ready"
+trap ': > "$dir/finished"' EXIT
+GPG_TTY="$tty" "$CROFT_SIGN_PROGRAM" "$@"
+"#;
+
+fn config(root: &Path, key: &str) -> io::Result<Option<OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut out = Git::new()
+        .at(root)
+        .args(["config", "-z", "--get", key])
+        .never_prompting()
+        .into_command()
+        .output()?;
+    if out.status.code() == Some(1) {
+        return Ok(None);
+    }
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    if out.stdout.last() == Some(&0) {
+        out.stdout.pop();
+    }
+    Ok(Some(OsString::from_vec(out.stdout)))
 }
 
 /// Read repository, user and conditional Git settings with Git's own
@@ -109,7 +227,7 @@ pub(super) fn output(root: &Path, args: &[&str], mut command: Command) -> io::Re
     if let Some(terminal) = TERMINAL.with(|slot| slot.get().cloned())
         && needs_terminal(root, args, Some(&terminal.tty))
     {
-        return terminal.run(command);
+        return terminal.run(root, command);
     }
     command.output()
 }
@@ -181,6 +299,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), "unset");
         std::fs::remove_file(&seen).unwrap();
 
+        // The hook must finish before a terminal grant is requested. It
+        // must also run without access to the signer's GPG_TTY.
+        let hook = dir.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nprintf '%s' \"${GPG_TTY-unset}\" > hook-tty\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
         let (requests, ui) = mpsc::channel();
         std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
@@ -192,6 +319,10 @@ mod tests {
                 crate::git::commit_staged(dir, "foreground")
             });
             let request = ui.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(dir.join("hook-tty")).unwrap(),
+                "unset"
+            );
             assert!(!seen.exists(), "must wait for the UI to leave raw mode");
             request.grant_and_wait();
             assert!(worker.join().unwrap().is_err());
@@ -206,7 +337,7 @@ mod tests {
             tty: "/dev/test".into(),
             requests,
         };
-        let worker = std::thread::spawn(move || terminal.run(Command::new("true")));
+        let worker = std::thread::spawn(move || terminal.acquire());
         drop(ui.recv_timeout(Duration::from_secs(5)).unwrap());
         let err = worker.join().unwrap().unwrap_err();
         assert!(err.to_string().contains("cancelled"));

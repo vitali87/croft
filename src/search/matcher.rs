@@ -10,6 +10,235 @@ pub(super) fn build_matcher(query: &str, opts: SearchOpts) -> Option<SearchMatch
     compile_matcher(query, opts).ok()
 }
 
+/// Whether `query` under `opts` asks for multi-line matching (#1005): either
+/// the query itself carries a literal newline, or regex mode is on and the
+/// pattern contains an unescaped newline escape (`\n`, `\r`, `\x0a`, `\x0d`,
+/// `\u000a`, `\u{a}`, ...) or an active dotall flag `(?s)`.
+///
+/// Ordinary single-line patterns such as `a[^;]*`, `foo\s+`, or an escaped
+/// literal `\\n` stay single-line so Replace All never crosses line breaks
+/// unexpectedly.
+pub(super) fn is_multiline_query(query: &str, opts: SearchOpts) -> bool {
+    if query.contains('\n') || query.contains('\r') {
+        return true;
+    }
+    if !opts.use_regex {
+        return false;
+    }
+    regex_mentions_newline(query)
+}
+
+/// Escape-aware scan for newline matchers in a regex pattern (#1005).
+/// Tracks `(?x)` free-spacing comments and `[...]` character classes so
+/// flag-like text inside a comment or character class does not trigger
+/// whole-file matching.
+fn regex_mentions_newline(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut class_depth: usize = 0;
+    let mut class_start = false;
+    let mut verbose = false;
+    let mut verbose_stack: Vec<bool> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if verbose && class_depth == 0 && b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\\' {
+            class_start = false;
+            let Some(&next) = bytes.get(i + 1) else {
+                break;
+            };
+            match next {
+                b'n' | b'r' => return true,
+                b'x' | b'u' | b'U' => {
+                    if bytes.get(i + 2) == Some(&b'{') {
+                        if let Some(close) = bytes[i + 3..].iter().position(|&b| b == b'}') {
+                            let hex = &pattern[i + 3..i + 3 + close];
+                            if !hex.is_empty()
+                                && hex.len() <= 6
+                                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                && u32::from_str_radix(hex, 16)
+                                    .is_ok_and(|cp| cp == 0x0a || cp == 0x0d)
+                            {
+                                return true;
+                            }
+                            i += 4 + close;
+                            continue;
+                        }
+                    } else {
+                        let width = match next {
+                            b'x' => 2,
+                            b'u' => 4,
+                            _ => 8,
+                        };
+                        if let Some(hex) = pattern.get(i + 2..i + 2 + width)
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            && u32::from_str_radix(hex, 16).is_ok_and(|cp| cp == 0x0a || cp == 0x0d)
+                        {
+                            return true;
+                        }
+                    }
+                    i += 2;
+                }
+                // Escaped backslash or any other escape: consume both bytes so
+                // `\\n` is recognised as literal `\n`, not a newline escape.
+                _ => i += 2,
+            }
+            continue;
+        }
+        if class_depth > 0 {
+            if b == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) {
+                let delim = bytes[i + 1];
+                let mut j = i + 2;
+                let mut closed = None;
+                while j + 1 < bytes.len() {
+                    if bytes[j] == delim && bytes[j + 1] == b']' {
+                        closed = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(next_i) = closed {
+                    class_start = false;
+                    i = next_i;
+                    continue;
+                }
+                class_start = false;
+                i += 1;
+                continue;
+            }
+            if b == b'[' {
+                class_depth += 1;
+                class_start = true;
+            } else if b == b']' && !class_start {
+                class_depth -= 1;
+            } else if !(class_start && b == b'^') {
+                class_start = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            class_depth = 1;
+            class_start = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            // Inline flags `(?s)`, `(?is)`, `(?ms:...)`, `(?x)`, `(?-x:...)`.
+            if bytes.get(i + 1) == Some(&b'?') {
+                let mut j = i + 2;
+                let mut neg = false;
+                let mut next_verbose = verbose;
+                let mut dotall_on = false;
+                let mut ended_flags = None;
+                while let Some(&fb) = bytes.get(j) {
+                    match fb {
+                        b'-' => neg = true,
+                        b's' if !neg => dotall_on = true,
+                        b'x' => next_verbose = !neg,
+                        b'i' | b'm' | b's' | b'R' | b'U' | b'u' => {}
+                        b':' | b')' => {
+                            ended_flags = Some(fb);
+                            break;
+                        }
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if let Some(delim) = ended_flags {
+                    if dotall_on {
+                        return true;
+                    }
+                    if delim == b')' {
+                        verbose = next_verbose;
+                    } else {
+                        verbose_stack.push(verbose);
+                        verbose = next_verbose;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            verbose_stack.push(verbose);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if let Some(prev) = verbose_stack.pop() {
+                verbose = prev;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Flags shared by capture expansion and the fallback matcher.
+pub(super) fn pattern_flags(opts: SearchOpts, multiline: bool) -> &'static str {
+    match (opts.case_sensitive, multiline) {
+        (true, false) => "",
+        (false, false) => "(?i)",
+        (true, true) => "(?m)",
+        (false, true) => "(?im)",
+    }
+}
+
+/// Non-overlapping UTF-8 spans, yielding `Err(())` if the fallback regex
+/// engine aborts on a match error (e.g., backtracking limit) so Replace All
+/// can fail closed instead of committing a partial rewrite.
+pub(super) fn try_match_spans<'a>(
+    text: &'a str,
+    matcher: &'a SearchMatcher,
+) -> impl Iterator<Item = Result<Match, ()>> + 'a {
+    let mut pos = Some(0);
+    let mut previous = None;
+    std::iter::from_fn(move || {
+        loop {
+            let at = pos?;
+            let m = match matcher {
+                // The caller already has UTF-8. Validating the entire file
+                // again at every match would make this quadratic.
+                SearchMatcher::Fancy(re) => match re.find_from_pos(text, at) {
+                    Ok(Some(m)) => Match::new(m.start(), m.end()),
+                    Ok(None) => return None,
+                    Err(_) => {
+                        pos = None;
+                        return Some(Err(()));
+                    }
+                },
+                SearchMatcher::Fast(re) => match re.find_at(text.as_bytes(), at) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => return None,
+                    Err(_) => {
+                        pos = None;
+                        return Some(Err(()));
+                    }
+                },
+            };
+            let (start, end) = (m.start(), m.end());
+            if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                return None;
+            }
+            pos = if start == end {
+                text[end..].chars().next().map(|c| end + c.len_utf8())
+            } else {
+                Some(end)
+            };
+            if start != end || previous != Some(start) {
+                previous = Some(end);
+                return Some(Ok(m));
+            }
+        }
+    })
+}
+
 /// The search's matcher: ripgrep's own engine, or, for a pattern it can't
 /// compile because it needs look-around or a backreference, fancy-regex
 /// (#1552), as ripgrep's `--engine auto` falls back to PCRE2 and so VS Code
@@ -19,21 +248,23 @@ pub(super) fn compile_matcher(
     query: &str,
     opts: SearchOpts,
 ) -> Result<SearchMatcher, grep_regex::Error> {
+    let multiline = is_multiline_query(query, opts);
     let mut b = RegexMatcherBuilder::new();
     b.case_insensitive(!opts.case_sensitive);
     b.word(opts.whole_word);
     b.fixed_strings(!opts.use_regex);
+    b.multi_line(multiline);
     match b.build(query) {
         Ok(m) => Ok(SearchMatcher::Fast(m)),
         Err(err) => {
             if !opts.use_regex {
                 return Err(err);
             }
-            let case = if opts.case_sensitive { "" } else { "(?i)" };
+            let flags = pattern_flags(opts, multiline);
             let pattern = if opts.whole_word {
-                format!(r"{case}(?<!\w)(?:{query})(?!\w)")
+                format!(r"{flags}(?<!\w)(?:{query})(?!\w)")
             } else {
-                format!("{case}{query}")
+                format!("{flags}{query}")
             };
             fancy_regex::Regex::new(&pattern)
                 .map(|re| SearchMatcher::Fancy(Arc::new(re)))
@@ -46,9 +277,7 @@ pub(super) fn compile_matcher(
 #[derive(Clone, Debug)]
 pub(super) enum SearchMatcher {
     Fast(RegexMatcher),
-    /// Run line by line: it reports no line terminator, so the searcher
-    /// hands it one line at a time, which also keeps a `\s` or `[^x]` from
-    /// matching across lines, as with the fast engine.
+    /// Look-around and backreferences, using the same scope as the fast engine.
     Fancy(Arc<fancy_regex::Regex>),
 }
 

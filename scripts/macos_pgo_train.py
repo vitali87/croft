@@ -17,11 +17,13 @@ from __future__ import annotations
 import argparse
 import fcntl
 import glob
+import json
 import os
 import pty
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import struct
 import subprocess
@@ -39,13 +41,68 @@ from pathlib import Path
 SCROLL_KEYS: list[bytes] = [b"\x1b[6~"] * 10 + [b"\x1b[B"] * 10
 
 # Interactive workload exercising scrolling, in-file find (Ctrl+F -> query ->
-# Esc), and quick open (Ctrl+P -> query -> Esc) using strictly non-mutating
+# Esc), quick open (Ctrl+P -> query -> Esc), command palette (Ctrl+P '>' ->
+# query -> Esc), and sidebar toggle (Ctrl+B twice) using strictly non-mutating
 # keys so Ctrl+Q exits cleanly without triggering an unsaved-changes prompt.
 INTERACTIVE_KEYS: list[bytes] = (
     SCROLL_KEYS
     + [b"\x06", b"f", b"n", b" ", b"\x1b"]
     + [b"\x10", b"m", b"o", b"d", b"\x1b"]
+    + [b"\x10", b">", b"w", b"r", b"a", b"p", b"\x1b"]
+    + [b"\x02", b"\x02"]
 )
+
+# Editing + undo cycle on a disposable fixture copy: scrolls, types a short
+# edit burst with Backspace, then undoes cleanly (Ctrl+Z) back to the original
+# saved state so Ctrl+Q exits cleanly with zero unsaved-changes prompt while
+# training the typing/incremental highlight/LSP sync hot paths.
+EDIT_AND_UNDO_KEYS: list[bytes] = (
+    SCROLL_KEYS
+    + [b"x", b"y", b"z", b"\x7f", b"!"]
+    + [b"\x1a"] * 8
+    + [b"\x06", b"f", b"n", b"\x1b"]
+)
+
+# Workspace workload exercising the file tree, Quick Open, Command Palette,
+# workspace search, and terminal panel toggle on a multi-file fixture folder.
+# Non-`--zen` opens the terminal panel by default, so an odd number of Ctrl+J
+# toggles (hide -> show -> hide) exercises both transitions while leaving focus
+# outside the terminal so Ctrl+Q exits cleanly instead of forwarding to the shell.
+WORKSPACE_KEYS: list[bytes] = [
+    b"\x1b[B",
+    b"\x1b[B",
+    b"\x1b[C",
+    b"\x1b[B",
+    b"\r",
+    b"\x10",
+    b"a",
+    b"p",
+    b"p",
+    b"\x1b",
+    b"\x10",
+    b">",
+    b"s",
+    b"h",
+    b"o",
+    b"w",
+    b" ",
+    b"s",
+    b"e",
+    b"a",
+    b"r",
+    b"c",
+    b"h",
+    b"\r",
+    b"i",
+    b"t",
+    b"e",
+    b"m",
+    b"\r",
+    b"\x1b",
+    b"\x0a",
+    b"\x0a",
+    b"\x0a",
+]
 
 ARCH_FILE_PATTERNS: dict[str, re.Pattern[str]] = {
     "aarch64-apple-darwin": re.compile(r"Mach-O 64-bit.*arm64e?"),
@@ -172,6 +229,84 @@ def make_fixtures(base_dir: str, repo_root: Path) -> dict[str, str]:
         f.write("}\n")
     paths["large_cpp"] = cpp_path
 
+    py_path = os.path.join(base_dir, "big.py")
+    with open(py_path, "w", encoding="utf-8") as f:
+        f.write(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "from typing import Iterable\n\n"
+        )
+        for i in range(120):
+            f.write(
+                f"@dataclass\n"
+                f"class Item{i}:\n"
+                f"    id: int = {i}\n"
+                f'    name: str = "item_{i}"\n\n'
+                f"    async def score(self, weights: Iterable[float]) -> float:\n"
+                f'        tag = f"{{self.name}}:{{self.id}}"\n'
+                f"        return sum(w * (self.id + 1) for w in weights) + len(tag)\n\n"
+            )
+    paths["large_py"] = py_path
+
+    ts_path = os.path.join(base_dir, "big.ts")
+    with open(ts_path, "w", encoding="utf-8") as f:
+        f.write("export interface RecordItem<T> { id: number; name: string; payload: T; }\n\n")
+        for i in range(120):
+            f.write(
+                f"export async function computeItem{i}<T extends number>(items: RecordItem<T>[]): Promise<number> {{\n"
+                f"  let total = {i};\n"
+                f"  for (const it of items) {{ total += it.payload + it.name.length; }}\n"
+                f"  return total;\n"
+                f"}}\n\n"
+            )
+    paths["large_ts"] = ts_path
+
+    json_path = os.path.join(base_dir, "big.json")
+    payload = {
+        "name": "croft-pgo-fixture",
+        "items": [
+            {
+                "id": i,
+                "label": f"item_{i}",
+                "enabled": (i % 2 == 0),
+                "tags": [f"tag_{i % 7}", f"group_{i % 3}"],
+                "metrics": {"score": round(i * 0.25, 2), "rank": i % 100},
+            }
+            for i in range(200)
+        ],
+    }
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+    paths["large_json"] = json_path
+
+    go_path = os.path.join(base_dir, "big.go")
+    with open(go_path, "w", encoding="utf-8") as f:
+        f.write('package bench\n\nimport "fmt"\n\n')
+        for i in range(120):
+            f.write(
+                f"type Worker{i} struct {{ ID int; Name string }}\n"
+                f'func (w Worker{i}) Label() string {{ return fmt.Sprintf("%s:%d", w.Name, w.ID + {i}) }}\n\n'
+            )
+    paths["large_go"] = go_path
+
+    ws_multi = os.path.join(base_dir, "ws_multi")
+    ws_src = os.path.join(ws_multi, "src")
+    os.makedirs(ws_src, exist_ok=True)
+    shutil.copy2(py_path, os.path.join(ws_src, "app.py"))
+    shutil.copy2(ts_path, os.path.join(ws_src, "web.ts"))
+    shutil.copy2(go_path, os.path.join(ws_src, "server.go"))
+    shutil.copy2(json_path, os.path.join(ws_multi, "config.json"))
+    Path(ws_src, "main.rs").write_text(
+        'fn main() {\n    let item = "croft-workspace";\n    println!("{item}");\n}\n',
+        encoding="utf-8",
+    )
+    Path(ws_multi, "README.md").write_text(
+        "# Workspace Fixture\n\nContains `item` entries for search and tree PGO.\n",
+        encoding="utf-8",
+    )
+    paths["workspace_ws"] = ws_multi
+
     md_dst = os.path.join(base_dir, "ARCHITECTURE.md")
     md_src = repo_root / "docs" / "ARCHITECTURE.md"
     if md_src.is_file():
@@ -266,6 +401,8 @@ def run_tui_workload(
         env["XDG_CACHE_HOME"] = os.path.join(td, "cache")
         env["XDG_STATE_HOME"] = os.path.join(td, "state")
         env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env["TERM_PROGRAM"] = "ghostty"
 
         master_fd, slave_fd = pty.openpty()
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
@@ -283,6 +420,7 @@ def run_tui_workload(
         answered_da1 = False
         sent_keys = False
         last_quit_at = 0.0
+        quit_retries = 0
         t0 = time.monotonic()
         try:
             while time.monotonic() - t0 < timeout_s:
@@ -302,20 +440,49 @@ def run_tui_workload(
                             break
                         answered_da1 = True
                 now = time.monotonic()
-                if not sent_keys and len(buf) > 512 and now - t0 > 0.35:
+                if not sent_keys and len(buf) > 512 and now - t0 > 0.55:
                     sent_keys = True
                     for key in keys or []:
                         if not safe_write(master_fd, key):
                             break
-                        time.sleep(0.03)
-                    time.sleep(0.15)
+                        # Drain PTY output while pacing keys so croft never
+                        # blocks on a full PTY buffer and bare Esc never
+                        # coalesces with the next byte into an Alt+<key> chord.
+                        pause = 0.15 if key in (b"\x1b", b"\r", b"\x0a") else 0.03
+                        deadline = time.monotonic() + pause
+                        while True:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0 or proc.poll() is not None:
+                                break
+                            rl, _, _ = select.select([master_fd], [], [], min(rem, 0.02))
+                            if rl:
+                                try:
+                                    if not os.read(master_fd, 65536):
+                                        break
+                                except OSError:
+                                    break
+                    deadline = time.monotonic() + 0.25
+                    while True:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0 or proc.poll() is not None:
+                            break
+                        rl, _, _ = select.select([master_fd], [], [], min(rem, 0.02))
+                        if rl:
+                            try:
+                                if not os.read(master_fd, 65536):
+                                    break
+                            except OSError:
+                                break
                     safe_write(master_fd, b"\x11")
                     last_quit_at = time.monotonic()
                 elif sent_keys and proc.poll() is None and now - last_quit_at >= 0.35:
-                    # A first-run message card (e.g. UNSUPPORTED TERMINAL under
-                    # xterm-256color) consumes the first keystroke to dismiss;
-                    # re-sending Ctrl+Q exits promptly instead of stalling.
-                    if not safe_write(master_fd, b"\x11"):
+                    # A first-run card or an overlay whose Esc collided with a
+                    # slow frame (e.g. inline diagram render) can swallow Ctrl+Q;
+                    # alternating Esc and Ctrl+Q 350ms apart dismisses it cleanly
+                    # without ever coalescing into Alt+Ctrl+Q.
+                    quit_retries += 1
+                    retry_key = b"\x1b" if quit_retries % 2 == 1 else b"\x11"
+                    if not safe_write(master_fd, retry_key):
                         break
                     last_quit_at = now
             if proc.poll() is None:
@@ -323,11 +490,17 @@ def run_tui_workload(
                 try:
                     proc.wait(timeout=2.5)
                 except subprocess.TimeoutExpired:
-                    proc.terminate()
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except OSError:
+                        proc.terminate()
                     try:
                         proc.wait(timeout=2.0)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
+                        try:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
                         proc.wait()
         finally:
             os.close(master_fd)
@@ -477,9 +650,14 @@ def cmd_train(args: argparse.Namespace) -> int:
         tui_cases: list[tuple[str, str, list[str], list[bytes] | None]] = [
             ("empty_zen", fx["empty_ws"], ["--zen"], None),
             ("empty_full", fx["empty_ws"], [], None),
-            ("large_rs", fx["large_rs"], ["--zen"], INTERACTIVE_KEYS),
+            ("workspace_ws", fx["workspace_ws"], [], WORKSPACE_KEYS),
+            ("large_rs", fx["large_rs"], ["--zen"], EDIT_AND_UNDO_KEYS),
             ("large_cs", fx["large_cs"], ["--zen"], SCROLL_KEYS),
             ("large_cpp", fx["large_cpp"], ["--zen"], SCROLL_KEYS),
+            ("large_py", fx["large_py"], ["--zen"], INTERACTIVE_KEYS),
+            ("large_ts", fx["large_ts"], ["--zen"], INTERACTIVE_KEYS),
+            ("large_json", fx["large_json"], ["--zen"], SCROLL_KEYS),
+            ("large_go", fx["large_go"], ["--zen"], SCROLL_KEYS),
             ("large_md", fx["large_md"], ["--zen"], INTERACTIVE_KEYS),
             ("sqlite", fx["sqlite"], ["--zen"], None),
             ("csv", fx["csv"], ["--zen"], None),

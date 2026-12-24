@@ -695,6 +695,17 @@ impl App {
             named.backlog = keep;
         }
         *events = self.debug.sessions.take_focused_backlog();
+        self.clear_debug_handles();
+        self.watch_vals.clear();
+        self.watch_prev.clear();
+        if let Some(session) = self.debug.sessions.focused_mut()
+            && session.selected_frame.is_some()
+        {
+            // Rebuild the watch list for this session, even if it was
+            // already stopped before the switch.
+            session.take_watch_refresh();
+            self.refresh_watches();
+        }
         // The arrow belongs to the session that was focused; the phase pass
         // after the event loop redraws it for the new one.
         self.debug.revealed_stop = None;
