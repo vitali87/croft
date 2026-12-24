@@ -300,8 +300,10 @@ impl EditorLayout {
     pub fn refocus_to_dfs(&mut self, hoisted: EditorTabs, target: usize) -> EditorTabs {
         set_active_tabs(&mut self.root, hoisted);
         let mut idx = 0;
-        take_leaf_at(&mut self.root, target, &mut idx)
-            .expect("target dfs index must point at a real leaf")
+        let mut tabs = take_leaf_at(&mut self.root, target, &mut idx)
+            .expect("target dfs index must point at a real leaf");
+        tabs.refresh_editorconfig();
+        tabs
     }
 
     /// Collapse the (empty) active leaf away and promote a surviving group to
@@ -309,7 +311,10 @@ impl EditorLayout {
     /// focused group's last tab closes.
     pub fn collapse_active(&mut self) -> EditorTabs {
         remove_active(&mut self.root);
-        activate_first(&mut self.root).expect("a surviving leaf must remain to promote")
+        let mut tabs =
+            activate_first(&mut self.root).expect("a surviving leaf must remain to promote");
+        tabs.refresh_editorconfig();
+        tabs
     }
 
     /// Every group: `active` (the focused group, whose tabs live hoisted in

@@ -936,6 +936,32 @@ fn a_clipped_name_ends_in_an_ellipsis_and_reports_its_full_name() {
     assert!((0..14).all(|y| tree.clipped_name_at_y(y).is_none()));
 }
 
+/// A symlink whose name is clipped keeps its `\u{21aa}` badge after the `…`.
+#[cfg(unix)]
+#[test]
+fn a_clipped_symlink_name_keeps_its_badge() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("target.txt"), "x\n").unwrap();
+    std::os::unix::fs::symlink("target.txt", root.join("a_very_long_link_name.txt")).unwrap();
+    let mut tree = FileTree::new(root.to_path_buf());
+    let area = Rect::new(0, 0, 14, 6);
+    let mut buf = Buffer::empty(area);
+    tree.draw(&ViewCx::default(), area, &mut buf);
+    let rows: Vec<String> = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|r| r.trim_end().ends_with("\u{2026} \u{21aa}")),
+        "{rows:#?}"
+    );
+}
+
 /// #371: while scrubbing, a row absent from the commit's tree dims its
 /// name; present files and folders, the root row, and another root the
 /// listing never covered keep the normal foreground.
@@ -1294,17 +1320,21 @@ fn validate_new_name_and_target_resolution_rules() {
 #[test]
 fn create_file_folder_and_move_to_trash_lifecycle() {
     let tmp = TempDir::new().unwrap();
-    let file = create_file_in(tmp.path(), "new.txt").unwrap();
+    let file = create_file_in(tmp.path(), tmp.path(), "new.txt").unwrap();
     assert!(file.is_file() && fs::metadata(&file).unwrap().len() == 0);
     assert_eq!(
-        create_file_in(tmp.path(), "new.txt").unwrap_err().kind(),
+        create_file_in(tmp.path(), tmp.path(), "new.txt")
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::AlreadyExists
     );
 
-    let dir = create_folder_in(tmp.path(), "newdir").unwrap();
+    let dir = create_folder_in(tmp.path(), tmp.path(), "newdir").unwrap();
     assert!(dir.is_dir());
     assert_eq!(
-        create_folder_in(tmp.path(), "newdir").unwrap_err().kind(),
+        create_folder_in(tmp.path(), tmp.path(), "newdir")
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::AlreadyExists
     );
     fs::write(dir.join("inner.txt"), "x").unwrap();
@@ -1313,6 +1343,101 @@ fn create_file_folder_and_move_to_trash_lifecycle() {
     assert!(!file.exists(), "trashed file must be gone");
     move_to_trash(&dir).unwrap();
     assert!(!dir.exists(), "trashed folder must be gone");
+}
+
+/// #969: parent directories are created only after validation and LSP
+/// preflight. Creating a leaf never overwrites another entry.
+#[test]
+fn nested_paths_create_parents_and_keep_renames_in_their_root() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let path = create_file_in(root, root, "pkg/src/app.rs").unwrap();
+    fs::write(&path, "keep").unwrap();
+    assert!(create_file_in(root, root, "pkg/src/app.rs").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+    let folder = create_folder_in(root, root, "test/api/v2").unwrap();
+    assert!(folder.is_dir());
+    assert!(create_folder_in(root, root, "test/api/v2").is_err());
+    let dest = rename_target(root, &path, "../lib/mod.rs").unwrap();
+    assert_eq!(dest, root.join("pkg/lib/mod.rs"));
+    assert!(!root.join("pkg/lib").exists(), "preflight only");
+    assert_eq!(rename_in(root, &path, "../lib/mod.rs").unwrap(), dest);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "keep");
+    assert!(rename_in(&root.join("pkg"), &dest, "../../escape.rs").is_err());
+    assert!(rename_in(root, &folder, "v2/missing/new").is_err());
+    assert!(!folder.join("missing").exists());
+    for bad in [
+        "../a",
+        "new/../a",
+        "new/./a",
+        "new//a",
+        "new/",
+        "/abs",
+        r"a\b",
+        "C:/x",
+        "bad\0name",
+    ] {
+        assert!(create_file_in(root, root, bad).is_err(), "{bad:?}");
+        assert!(create_folder_in(root, root, bad).is_err(), "{bad:?}");
+    }
+    assert!(!root.join("new").exists());
+    assert!(create_file_in(root, root, "pkg/lib/mod.rs/x").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_paths_refuse_outside_symlinks_and_existing_dangling_destinations() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let other = TempDir::new().unwrap();
+    symlink(other.path(), root.join("outside")).unwrap();
+    symlink(root.join("missing"), root.join("dangling")).unwrap();
+    let old = create_file_in(root, root, "old").unwrap();
+    assert!(create_file_in(root, root, "outside/sub/new").is_err());
+    assert!(create_folder_in(root, root, "outside/sub").is_err());
+    assert!(rename_in(root, &old, "outside/sub/new").is_err());
+    assert!(!other.path().join("sub").exists());
+    assert!(rename_in(root, &old, "dangling").is_err());
+    assert!(root.join("dangling").is_symlink());
+    assert!(old.is_file());
+}
+
+/// #969: the final move step must refuse to overwrite an existing destination
+/// atomically even if another writer creates the destination after preflight.
+#[test]
+fn rename_noreplace_refuses_to_overwrite_existing_entries() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let src = root.join("src.txt");
+    let dst_dir = root.join("pkg");
+    fs::create_dir(&dst_dir).unwrap();
+    let dst = dst_dir.join("new.txt");
+    fs::write(&src, "from-croft").unwrap();
+    fs::write(&dst, "from-other-process").unwrap();
+
+    let err = rename_noreplace(&src, &dst).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(&src).unwrap(), "from-croft");
+    assert_eq!(fs::read_to_string(&dst).unwrap(), "from-other-process");
+
+    let moved = dst_dir.join("moved.txt");
+    rename_noreplace(&src, &moved).unwrap();
+    assert!(!src.exists());
+    assert_eq!(fs::read_to_string(&moved).unwrap(), "from-croft");
+
+    let src_dir = root.join("dir_a");
+    let existing_dir = root.join("dir_b");
+    fs::create_dir(&src_dir).unwrap();
+    fs::create_dir(&existing_dir).unwrap();
+    fs::write(src_dir.join("a.txt"), "a").unwrap();
+    fs::write(existing_dir.join("b.txt"), "b").unwrap();
+
+    let err = rename_noreplace(&src_dir, &existing_dir).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(src_dir.join("a.txt")).unwrap(), "a");
+    assert_eq!(fs::read_to_string(existing_dir.join("b.txt")).unwrap(), "b");
 }
 
 /// `rename_in` renames files and folders, treats same-name as a no-op, rejects
@@ -1373,7 +1498,7 @@ fn rename_in_handles_files_folders_noop_clashes_and_invalid_names() {
     );
 
     // Invalid names fail before syscall, leaving source intact.
-    for bad in ["sub/x.txt", "", ".", ".."] {
+    for bad in ["sub//x.txt", "", ".", ".."] {
         assert!(rename_in(tmp.path(), &new_file, bad).is_err(), "{bad:?}");
     }
     assert!(new_file.exists());

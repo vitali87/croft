@@ -19,13 +19,13 @@
 //! final caret, `${1:name}` a placeholder. [`parse_body`] turns it into the
 //! literal text to insert plus the ordered stop positions the editor drives.
 //!
-//! ponytail: supported syntax is `$N`, `${N}`, nested `${N:placeholder}`,
-//! choices `${N|a,b|}` (the first option is inserted), the `\$` / `\}` /
-//! `\\` escapes, and variables `$NAME`, `${NAME}`, `${NAME:default}` (#914).
-//! Not supported (name the ceiling, add on demand): transforms
-//! (`${1/(.*)/$1/}`), a picker for choices, and live mirroring of a repeated
-//! `$N` (the placeholder text is duplicated, but only the first occurrence is
-//! a navigable stop).
+//! Supported syntax includes `$N`, `${N}`, nested `${N:placeholder}`,
+//! live mirroring of repeated `$N` stops (a bare `$N` inherits its stop's
+//! placeholder default, as in `<${1:div}>$2</$1>`), choices `${N|a,b|}` (the
+//! first option is inserted), the `\$` / `\}` / `\\` escapes, and variables
+//! `$NAME`, `${NAME}`, `${NAME:default}` (#914). Import warns
+//! about unsupported regex transforms (`${1/(.*)/$1/}`) and keeps
+//! them literal.
 
 use std::path::{Path, PathBuf};
 
@@ -42,8 +42,9 @@ pub struct TabStop {
     pub len: usize,
 }
 
-/// The literal text an expanded snippet inserts, plus its ordered tab stops
-/// (ascending by number, with `$0` last).
+/// The literal text an expanded snippet inserts, plus every occurrence of its
+/// tab stops (ordered ascending by number with `$0` last, and by offset within
+/// a repeated stop so callers can mirror all occurrences together).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedBody {
     pub text: String,
@@ -57,9 +58,11 @@ const FIRST_UNKNOWN: u32 = 1 << 31;
 /// Parse a VS Code snippet body into the text to insert and its tab stops.
 ///
 /// Language servers send the same syntax for snippet completions, so it
-/// follows the LSP grammar: placeholders nest (`${1:foo(${2:x})}`), a choice
-/// inserts its first option (`${1|one,two|}`), and only `\$`, `\}` and `\\`
-/// are escapes - any other backslash is text, as in `printf("%d\n", $1)`.
+/// follows the LSP grammar: placeholders nest (`${1:foo(${2:x})}`), repeated
+/// stops keep every occurrence (with a bare `$N` inheriting the stop's
+/// placeholder text, as in `<${1:div}>$2</$1>`), a choice inserts its first
+/// option (`${1|one,two|}`), and only `\$`, `\}` and `\\` are escapes - any
+/// other backslash is text, as in `printf("%d\n", $1)`.
 ///
 /// `vars` resolves a variable such as `$TM_FILENAME` (#914): `Some` for one
 /// croft knows, empty when it has no value here, and `None` for one it does
@@ -68,8 +71,25 @@ const FIRST_UNKNOWN: u32 = 1 << 31;
 pub fn parse_body(body: &str, vars: &dyn Fn(&str) -> Option<String>) -> ParsedBody {
     let mut p = Parser::new(vars);
     let mut chars = body.chars().peekable();
-    p.seq(&mut chars, false);
-    let mut stops = p.stops;
+    let nodes = p.seq(&mut chars, 0);
+
+    // First non-bare occurrence of each stop number supplies the default text
+    // for bare repeats of that stop (e.g. `<${1:div}>$2</$1>` or `$1 = ${1:x}`).
+    let mut defaults = std::collections::HashMap::new();
+    collect_default_nodes(&nodes, &mut defaults);
+    let mut parsed = ParsedBody {
+        text: String::new(),
+        stops: Vec::new(),
+    };
+    let mut pos = 0;
+    if p.too_deep || !emit_nodes(&nodes, &defaults, &mut Vec::new(), &mut parsed, &mut pos) {
+        // A cyclic or excessively large expansion must not hang the editor.
+        return ParsedBody {
+            text: body.to_owned(),
+            stops: Vec::new(),
+        };
+    }
+    let ParsedBody { text, mut stops } = parsed;
     let top = stops
         .iter()
         .map(|s| s.num)
@@ -78,76 +98,222 @@ pub fn parse_body(body: &str, vars: &dyn Fn(&str) -> Option<String>) -> ParsedBo
     for s in stops.iter_mut().filter(|s| s.num >= FIRST_UNKNOWN) {
         s.num = s.num - FIRST_UNKNOWN + top.unwrap_or(0) + 1;
     }
-    // Ascending by number, but `$0` (the final caret) always sorts last.
-    stops.sort_by_key(|s| if s.num == 0 { u32::MAX } else { s.num });
-    ParsedBody {
-        text: p.text,
-        stops,
+    // Ascending by number, `$0` (the final caret) always last, and document
+    // order within a repeated stop.
+    stops.sort_by_key(|s| (if s.num == 0 { u32::MAX } else { s.num }, s.offset));
+    ParsedBody { text, stops }
+}
+
+/// Report syntax the editor can only partially import. Parse with empty
+/// variable values to visit defaults without reading files or the clipboard.
+#[derive(Default)]
+pub struct ImportLimitations {
+    pub transform: bool,
+    pub choice: bool,
+}
+
+pub fn import_limitations(body: &str) -> ImportLimitations {
+    let mut parser = Parser::new(&|_| Some(String::new()));
+    parser.seq(&mut body.chars().peekable(), 0);
+    parser.limitations
+}
+
+/// Consume a complete transform as one literal, so capture references in
+/// its replacement (`$1`, `${1:/upcase}`) never become live tab stops.
+fn transform(chars: &mut Chars) -> Option<String> {
+    let mut look = chars.clone();
+    if look.next()? != '{' {
+        return None;
     }
+    let mut text = String::from("${");
+    while let Some(&ch) = look
+        .peek()
+        .filter(|ch| ch.is_ascii_alphanumeric() || **ch == '_')
+    {
+        text.push(ch);
+        look.next();
+    }
+    if text.len() == 2 || look.next()? != '/' {
+        return None;
+    }
+    text.push('/');
+    let mut slashes = 1;
+    let mut nesting = 0;
+    while let Some(c) = look.next() {
+        text.push(c);
+        match c {
+            '\\' => text.push(look.next()?),
+            '{' => nesting += 1,
+            '}' if nesting > 0 => nesting -= 1,
+            '}' if slashes >= 3 => {
+                *chars = look;
+                return Some(text);
+            }
+            '}' => return None,
+            '/' if nesting == 0 => slashes += 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
 
+enum Node {
+    Text(String),
+    Stop {
+        num: u32,
+        bare: bool,
+        children: Vec<Node>,
+    },
+}
+
+fn collect_default_nodes<'a>(
+    nodes: &'a [Node],
+    out: &mut std::collections::HashMap<u32, &'a [Node]>,
+) {
+    for node in nodes {
+        if let Node::Stop {
+            num,
+            bare,
+            children,
+        } = node
+        {
+            if !bare {
+                out.entry(*num).or_insert(children.as_slice());
+            }
+            collect_default_nodes(children, out);
+        }
+    }
+}
+
+// Imported snippets and language-server completions can contain recursive
+// references. Limit nesting and the work done duplicating placeholder trees.
+const MAX_NESTING: usize = 64;
+
+fn emit_nodes(
+    nodes: &[Node],
+    defaults: &std::collections::HashMap<u32, &[Node]>,
+    active: &mut Vec<u32>,
+    parsed: &mut ParsedBody,
+    pos: &mut usize,
+) -> bool {
+    for node in nodes {
+        match node {
+            Node::Text(text) => {
+                if parsed.text.len().saturating_add(text.len()) > 8 * 1024 * 1024 {
+                    return false;
+                }
+                parsed.text.push_str(text);
+                *pos += text.chars().count();
+            }
+            Node::Stop {
+                num,
+                bare,
+                children,
+            } => {
+                // A self-reference would overlap the containing selection.
+                if active.contains(num) {
+                    continue;
+                }
+                if active.len() >= MAX_NESTING || parsed.stops.len() >= 4096 {
+                    return false;
+                }
+                let start = *pos;
+                // Reusing the subtree (rather than only its rendered text)
+                // also mirrors nested stops when the outer one is skipped.
+                let contents = if *bare {
+                    defaults.get(num).copied().unwrap_or_default()
+                } else {
+                    children.as_slice()
+                };
+                active.push(*num);
+                if !emit_nodes(contents, defaults, active, parsed, pos) {
+                    return false;
+                }
+                active.pop();
+                parsed.stops.push(TabStop {
+                    num: *num,
+                    offset: start,
+                    len: *pos - start,
+                });
+            }
+        }
+    }
+    true
+}
+
 struct Parser<'v> {
-    text: String,
-    /// Char offset into `text`.
-    pos: usize,
-    stops: Vec<TabStop>,
-    seen: Vec<u32>,
     /// The unknown variables met so far: the placeholder of the one at
     /// index `i` is numbered `FIRST_UNKNOWN + i`.
     unknown: Vec<String>,
+    too_deep: bool,
+    limitations: ImportLimitations,
     vars: &'v dyn Fn(&str) -> Option<String>,
 }
 
 impl<'v> Parser<'v> {
     fn new(vars: &'v dyn Fn(&str) -> Option<String>) -> Self {
         Parser {
-            text: String::new(),
-            pos: 0,
-            stops: Vec::new(),
-            seen: Vec::new(),
             unknown: Vec::new(),
+            too_deep: false,
+            limitations: ImportLimitations::default(),
             vars,
         }
     }
 
-    fn push(&mut self, c: char) {
-        self.text.push(c);
-        self.pos += 1;
+    fn push_char(out: &mut Vec<Node>, c: char) {
+        if let Some(Node::Text(s)) = out.last_mut() {
+            s.push(c);
+        } else {
+            out.push(Node::Text(c.to_string()));
+        }
     }
 
-    /// A stop at `offset` spanning `len` chars. A repeated `$N` duplicates
-    /// its text, but only the first occurrence is a navigable stop.
-    fn stop(&mut self, num: u32, offset: usize, len: usize) {
-        if !self.seen.contains(&num) {
-            self.seen.push(num);
-            self.stops.push(TabStop { num, offset, len });
+    fn push_str(out: &mut Vec<Node>, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(Node::Text(prev)) = out.last_mut() {
+            prev.push_str(s);
+        } else {
+            out.push(Node::Text(s.to_string()));
         }
     }
 
     /// Text up to the end, or inside a placeholder up to its closing `}`
     /// (consumed).
-    fn seq(&mut self, chars: &mut Chars, in_placeholder: bool) {
+    fn seq(&mut self, chars: &mut Chars, depth: usize) -> Vec<Node> {
+        if depth >= MAX_NESTING {
+            self.too_deep = true;
+            return Vec::new();
+        }
+        let mut out = Vec::new();
         while let Some(c) = chars.next() {
             match c {
                 '\\' => match chars.peek() {
                     Some(&n) if matches!(n, '$' | '}' | '\\') => {
                         chars.next();
-                        self.push(n);
+                        Self::push_char(&mut out, n);
                     }
-                    _ => self.push('\\'),
+                    _ => Self::push_char(&mut out, '\\'),
                 },
-                '}' if in_placeholder => return,
-                '$' => self.dollar(chars),
-                _ => self.push(c),
+                '}' if depth > 0 => return out,
+                '$' => self.dollar(chars, &mut out, depth),
+                _ => Self::push_char(&mut out, c),
             }
         }
+        out
     }
 
     /// What follows a `$`: a stop, a placeholder, a choice, a variable, or a
     /// literal `$`.
-    fn dollar(&mut self, chars: &mut Chars) {
+    fn dollar(&mut self, chars: &mut Chars, out: &mut Vec<Node>, depth: usize) {
+        if let Some(literal) = transform(chars) {
+            self.limitations.transform = true;
+            Self::push_str(out, &literal);
+            return;
+        }
         let mut look = chars.clone();
         let braced = look.peek() == Some(&'{');
         if braced {
@@ -157,7 +323,7 @@ impl<'v> Parser<'v> {
             .peek()
             .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
         {
-            self.variable(chars, look, braced);
+            self.variable(chars, look, braced, out, depth);
             return;
         }
         let mut digits = String::new();
@@ -166,46 +332,65 @@ impl<'v> Parser<'v> {
             look.next();
         }
         let Some(num) = digits.parse::<u32>().ok().filter(|&n| n < FIRST_UNKNOWN) else {
-            self.push('$');
+            Self::push_char(out, '$');
             return;
         };
         if !braced {
             *chars = look;
-            self.stop(num, self.pos, 0);
+            out.push(Node::Stop {
+                num,
+                bare: true,
+                children: Vec::new(),
+            });
             return;
         }
         match look.next() {
             Some('}') => {
                 *chars = look;
-                self.stop(num, self.pos, 0);
+                out.push(Node::Stop {
+                    num,
+                    bare: true,
+                    children: Vec::new(),
+                });
             }
             Some(':') => {
                 *chars = look;
-                let start = self.pos;
-                self.seq(chars, true);
-                self.stop(num, start, self.pos - start);
+                let children = self.seq(chars, depth + 1);
+                out.push(Node::Stop {
+                    num,
+                    bare: false,
+                    children,
+                });
             }
             Some('|') => {
                 let Some(first) = choice_first(&mut look) else {
-                    self.push('$');
+                    Self::push_char(out, '$');
                     return;
                 };
+                self.limitations.choice = true;
                 *chars = look;
-                let start = self.pos;
-                for c in first.chars() {
-                    self.push(c);
-                }
-                self.stop(num, start, self.pos - start);
+                out.push(Node::Stop {
+                    num,
+                    bare: false,
+                    children: vec![Node::Text(first)],
+                });
             }
             // Malformed `${N…`: not a stop, the `$` is literal.
-            _ => self.push('$'),
+            _ => Self::push_char(out, '$'),
         }
     }
 
     /// `$NAME`, `${NAME}` or `${NAME:default}`, with `look` just past the
     /// `$` or `${` (#914). A transform (`${NAME/…/…/}`) is not read: its
     /// `$` stays literal.
-    fn variable<'c>(&mut self, chars: &mut Chars<'c>, mut look: Chars<'c>, braced: bool) {
+    fn variable<'c>(
+        &mut self,
+        chars: &mut Chars<'c>,
+        mut look: Chars<'c>,
+        braced: bool,
+        out: &mut Vec<Node>,
+        depth: usize,
+    ) {
         let mut name = String::new();
         while let Some(&c) = look
             .peek()
@@ -216,22 +401,27 @@ impl<'v> Parser<'v> {
         }
         let default = braced && look.peek() == Some(&':');
         if braced && !matches!(look.next(), Some('}' | ':')) {
-            self.push('$');
+            Self::push_char(out, '$');
             return;
         }
         *chars = look;
-        let (value, start) = ((self.vars)(&name), self.pos);
+        let value = (self.vars)(&name);
         match value {
             Some(value) if !value.is_empty() => {
                 if default {
                     // Read past the default, keeping none of it and looking
                     // up nothing in it: a variable there (`$CLIPBOARD`) can
                     // be slow to read, and its value would go nowhere.
-                    Parser::new(&|_| Some(String::new())).seq(chars, true);
+                    let mut ignored = Parser::new(&|_| Some(String::new()));
+                    ignored.seq(chars, depth + 1);
+                    self.too_deep |= ignored.too_deep;
                 }
-                value.chars().for_each(|c| self.push(c));
+                Self::push_str(out, &value);
             }
-            _ if default => self.seq(chars, true),
+            _ if default => {
+                let children = self.seq(chars, depth + 1);
+                out.extend(children);
+            }
             Some(_) => {}
             None => {
                 let index = self.unknown.iter().position(|n| *n == name);
@@ -239,8 +429,11 @@ impl<'v> Parser<'v> {
                     self.unknown.push(name.clone());
                     self.unknown.len() - 1
                 });
-                name.chars().for_each(|c| self.push(c));
-                self.stop(FIRST_UNKNOWN + index as u32, start, self.pos - start);
+                out.push(Node::Stop {
+                    num: FIRST_UNKNOWN + index as u32,
+                    bare: false,
+                    children: vec![Node::Text(name)],
+                });
             }
         }
     }
@@ -646,7 +839,7 @@ mod tests {
     }
 
     /// Tab stops, placeholders (including nested), choices, escapes, `$0`
-    /// sorting, and repeated-stop deduplication.
+    /// sorting, and the position of every repeated stop.
     #[test]
     fn parse_body_stops_placeholders_choices_and_escapes() {
         // (label, body, expected_text, expected_stops: (num, offset, len))
@@ -693,7 +886,36 @@ mod tests {
                 "try:\n    \nexcept :",
                 &[(1, 17, 0), (0, 9, 0)],
             ),
-            BodyCase("repeated stop", "$1 = $1 + 1", " =  + 1", &[(1, 0, 0)]),
+            BodyCase(
+                "repeated stop",
+                "$1 = $1 + 1",
+                " =  + 1",
+                &[(1, 0, 0), (1, 3, 0)],
+            ),
+            BodyCase(
+                "bare reference after a default",
+                "<${1:div}>$2</$1>",
+                "<div></div>",
+                &[(1, 1, 3), (1, 7, 3), (2, 5, 0)],
+            ),
+            BodyCase(
+                "bare reference before a default",
+                "$1 = ${1:x} + 1",
+                "x = x + 1",
+                &[(1, 0, 1), (1, 4, 1)],
+            ),
+            BodyCase(
+                "enclosing stop includes inherited text",
+                "${2:bar $1 baz} ${1:foo}",
+                "bar foo baz foo",
+                &[(1, 4, 3), (1, 12, 3), (2, 0, 11)],
+            ),
+            BodyCase(
+                "no overlapping self-reference",
+                "${1:a $1 b}",
+                "a  b",
+                &[(1, 0, 4)],
+            ),
         ];
         for BodyCase(label, body, text, stops) in cases {
             let p = parse_body(body);
@@ -701,6 +923,41 @@ mod tests {
             let got: Vec<_> = p.stops.iter().map(|s| (s.num, s.offset, s.len)).collect();
             assert_eq!(got, stops, "stops for {label}");
         }
+    }
+
+    /// References can cycle or grow far faster than the body. The editor
+    /// leaves an oversized expansion as text and never creates partial mirrors.
+    #[test]
+    fn snippet_repeated_defaults_bound_recursive_expansion() {
+        let deep = "${1:".repeat(80) + &"}".repeat(80);
+        let parsed = parse_body(&deep);
+        assert_eq!(parsed.text, deep);
+        assert!(parsed.stops.is_empty());
+        let cyclic = parse_body("${1:a$2} ${2:b$1}");
+        assert_eq!(cyclic.text, "ab ba");
+        let mut growing = String::from("${1:x}");
+        for i in 2..20 {
+            let prev = i - 1;
+            growing.push_str(&format!("${{{i}:${prev}${prev}}}"));
+        }
+        let parsed = parse_body(&growing);
+        assert_eq!(parsed.text, growing);
+        assert!(parsed.stops.is_empty());
+    }
+
+    #[test]
+    fn import_limitations_respect_nested_syntax_and_escapes() {
+        let literal = r"${TM_FILENAME/(.*)\..+$/$1/} ${1/(.*)/${1:/upcase}/}";
+        let parsed = parse_body(literal);
+        assert_eq!(parsed.text, literal);
+        assert!(parsed.stops.is_empty());
+        assert!(import_limitations("${TM_SELECTED_TEXT:${1|a,b|}}").choice);
+        assert!(!import_limitations(r"\${1|a,b|}").choice);
+        assert!(import_limitations("${TM_FILENAME/(.*)\\..+$/$1/}").transform);
+        assert!(import_limitations("const ${1/(.*)/${1:/upcase}/} = $1;").transform);
+        assert!(!import_limitations("${1:x} = ${1:x} + 1 # $TM_FILENAME").transform);
+        assert!(!import_limitations("${1:a/b/c} and $1 / $2").transform);
+        assert!(!import_limitations(r"\${1/a/b/} ${1/unterminated").transform);
     }
 
     /// #914: variables insert values, fall back to defaults when empty/unknown,
@@ -711,7 +968,10 @@ mod tests {
         let p = parse_body("$foo and ${bar} $1 $foo$0");
         assert_eq!(p.text, "foo and bar  foo");
         let stops: Vec<_> = p.stops.iter().map(|s| (s.num, s.offset, s.len)).collect();
-        assert_eq!(stops, [(1, 12, 0), (2, 0, 3), (3, 8, 3), (0, 16, 0)]);
+        assert_eq!(
+            stops,
+            [(1, 12, 0), (2, 0, 3), (2, 13, 3), (3, 8, 3), (0, 16, 0)]
+        );
         assert_eq!(parse_body("${foo/a/b/} $").text, "${foo/a/b/} $");
 
         let vars = |name: &str| match name {

@@ -63,6 +63,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_collab",
     "crate::startup_trace::mark",
     "app.sync_symbol_views",
+    "app.sync_active_diff_buffer",
     "app.drain_terminal_bells",
     "app.settle_block_captures",
     "app.publish_block_outputs",
@@ -428,6 +429,15 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
         .collect();
     std::fs::write(&file, text).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Disable the Rust language server so whether `rust-analyzer` is installed
+    // (and when its async `documentSymbol` / `$/progress` replies arrive) does
+    // not race the steady-state frame caches. Keep `LspManager` itself live so
+    // `sync_lsp`'s idle path stays under the zero-allocation idle budget.
+    let disabled = std::collections::BTreeSet::from([String::from("lsp-rust")]);
+    app.lsp.manager = Some(
+        crate::lsp::LspManager::new_with_disabled(tmp.path().to_path_buf(), &disabled, false)
+            .unwrap(),
+    );
     // The welcome page shows the release notes built into the binary, which
     // every change adds to; fixed ones keep its count to the page's own.
     app.welcome.set_test_notes(vec![
@@ -484,8 +494,6 @@ fn the_idle_loop_and_a_frame_keep_to_their_allocation_budgets() {
                 && app.outline_parse.is_none()
         },
     );
-    // Keep the status line independent of whether a local language server
-    // (such as rust-analyzer) happens to be installed on the test machine.
     app.status = String::from("Ready");
     for _ in 0..10 {
         tick_background(&mut app);
@@ -701,7 +709,7 @@ fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
     );
     app.ssh_offer = None;
 
-    // Visible F8 performance HUD advances phase on each 1-second sample and
+    // Visible performance HUD advances phase on each 1-second sample and
     // returns to 0 when hidden.
     app.perf.toggle();
     let h1 = app.live_clock_phase();

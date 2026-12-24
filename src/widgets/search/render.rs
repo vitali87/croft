@@ -914,6 +914,12 @@ impl SearchPanel {
                     if results == 1 { "" } else { "s" },
                     if files == 1 { "" } else { "s" },
                 );
+                let truncated = self.progress == SearchProgress::Truncated;
+                let (plus, suffix) = if truncated {
+                    ("+", " (limit)")
+                } else {
+                    ("", "")
+                };
                 let caption = match tones {
                     // Croft Loch: a quiet sentence in the muted ink whose
                     // two counts, the part worth reading, are body text.
@@ -923,14 +929,14 @@ impl SearchPanel {
                             Style::default().fg(t.muted()),
                         );
                         Line::from(vec![
-                            Span::styled(results.to_string(), num),
+                            Span::styled(format!("{results}{plus}"), num),
                             Span::styled(format!(" result{r_s} in "), word),
                             Span::styled(files.to_string(), num),
-                            Span::styled(format!(" file{f_s}"), word),
+                            Span::styled(format!(" file{f_s}{suffix}"), word),
                         ])
                     }
                     None => Line::from(Span::styled(
-                        format!("{results} result{r_s} in {files} file{f_s}"),
+                        format!("{results}{plus} result{r_s} in {files} file{f_s}{suffix}"),
                         Style::default()
                             .fg(cx.theme.ui(Color::Rgb(0x9d, 0xa5, 0xb4)))
                             .add_modifier(Modifier::ITALIC),

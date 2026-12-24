@@ -285,13 +285,6 @@ impl Editor {
         self.ensure_cursor_col_visible();
     }
 
-    pub(super) fn selected_or_cursor_row_range(&self) -> (usize, usize) {
-        match &self.selection {
-            Some(sel) => selection_row_range(sel),
-            None => (self.cursor_row, self.cursor_row),
-        }
-    }
-
     /// The rows every selection or caret touches, as sorted `(first, last)`
     /// blocks. Blocks that overlap or touch are one block, so a line
     /// command never edits a row twice or moves one block into another.
@@ -701,6 +694,29 @@ impl Editor {
         true
     }
 
+    /// Measure at the start of the text being replaced, in screen cells
+    /// just like the renderer, including tabs and multi-codepoint clusters.
+    pub(super) fn indent_padding(&self) -> String {
+        let style = self.indent_style();
+        if !style.use_spaces {
+            return "\t".into();
+        }
+        let (row, col) = self
+            .selection
+            .filter(|s| s.has_area())
+            .map_or((self.cursor_row, self.cursor_col), |s| s.normalised().0);
+        let unit_w = (style.width as usize).max(1);
+        self.sync_tab_cells();
+        let prefix = self
+            .lines
+            .get(row)
+            .map_or("", |line| &line[..char_byte(line, col)]);
+        let visual_col: usize = super::render::char_cells_from(prefix, 0)
+            .map(|(_, w)| w)
+            .sum();
+        " ".repeat(unit_w - visual_col % unit_w)
+    }
+
     /// VS Code's plain-Tab indent (no multi-line selection): insert spaces up
     /// to the next tab stop from the cursor column, replacing any single-line
     /// selection first. With `editor.insertSpaces` + `editor.useTabStops`
@@ -714,27 +730,11 @@ impl Editor {
             if this.lines.is_empty() {
                 this.lines.push(String::new());
             }
-            let style = this.indent_style();
             let row = this.cursor_row;
             let byte = this.byte_index(row, this.cursor_col);
-            let (ins, advance): (String, usize) = if style.use_spaces {
-                let unit_w = (style.width as usize).max(1);
-                // Measure the caret's display column through the renderer's
-                // grapheme-aware tab-stop helper so preceding `\t` and
-                // multi-codepoint clusters (like `👍🏽`) match screen cells
-                // (#1087).
-                this.sync_tab_cells();
-                let visual_col: usize = super::render::char_cells_from(&this.lines[row][..byte], 0)
-                    .map(|(_, w)| w)
-                    .sum();
-                let pad = unit_w - (visual_col % unit_w);
-                (" ".repeat(pad), pad)
-            } else {
-                // A tab-indented buffer inserts one literal tab (useTabStops).
-                ("\t".to_string(), 1)
-            };
-            this.lines[row].insert_str(byte, &ins);
-            this.cursor_col += advance;
+            let pad = this.indent_padding();
+            this.lines[row].insert_str(byte, &pad);
+            this.cursor_col += pad.len();
         });
         self.ensure_cursor_col_visible();
     }
@@ -746,33 +746,7 @@ impl Editor {
     /// width on the lines that actually gained indentation so the same text
     /// stays highlighted.
     pub fn indent_lines(&mut self) {
-        self.undoable_edit(EditKind::Indent, |this| {
-            let unit = this.indent_unit();
-            let unit_w = unit.chars().count();
-            let (start_row, end_row) = this.selected_or_cursor_row_range();
-            for row in start_row..=end_row {
-                if !this.lines[row].is_empty() {
-                    this.lines[row].insert_str(0, &unit);
-                }
-            }
-            // A row gained indentation iff it was non-empty (empty lines were
-            // skipped and stay empty), so a row that is non-empty now is exactly
-            // one that shifted right by `unit_w`.
-            let shift = |row: usize, col: usize, lines: &[String]| -> usize {
-                if row >= start_row && row <= end_row && !lines[row].is_empty() {
-                    col + unit_w
-                } else {
-                    col
-                }
-            };
-            this.cursor_col = shift(this.cursor_row, this.cursor_col, &this.lines);
-            if let Some(mut sel) = this.selection {
-                sel.anchor.1 = shift(sel.anchor.0, sel.anchor.1, &this.lines);
-                sel.head.1 = shift(sel.head.0, sel.head.1, &this.lines);
-                this.selection = Some(sel);
-            }
-        });
-        self.ensure_cursor_col_visible();
+        self.shift_line_indents(false);
     }
 
     /// VS Code "Outdent" (Shift+Tab): strip one indentation level from every
@@ -782,42 +756,58 @@ impl Editor {
     /// single leading tab counts as one level. Cursor and selection columns
     /// follow the removal on their own row.
     pub fn dedent_lines(&mut self) {
-        self.pin_on_edit();
-        self.push_undo(EditKind::Indent);
-        let unit_w = (self.indent_style().width as usize).max(1);
-        let (start_row, end_row) = self.selected_or_cursor_row_range();
-        let mut removed = vec![0usize; self.lines.len()];
-        let mut any = false;
-        for (row, slot) in removed
-            .iter_mut()
-            .enumerate()
-            .take(end_row + 1)
-            .skip(start_row)
-        {
-            let n = leading_outdent_chars(&self.lines[row], unit_w);
-            if n > 0 {
-                self.lines[row].replace_range(0..n, "");
-                *slot = n;
-                any = true;
+        self.shift_line_indents(true);
+    }
+
+    /// Apply one change per touched line and move both ends of each
+    /// selection by the amount its own line shifted (#1022).
+    fn shift_line_indents(&mut self, outdent: bool) {
+        let unit = self.indent_unit();
+        let width = (self.indent_style().width as usize).max(1);
+        let mut shifts = Vec::new();
+        for (first, last) in self.selected_row_blocks() {
+            for row in first..=last {
+                let Some(line) = self.lines.get(row) else {
+                    continue;
+                };
+                let n = if outdent {
+                    leading_outdent_chars(line, width)
+                } else if line.is_empty() {
+                    0
+                } else {
+                    unit.len()
+                };
+                if n > 0 {
+                    shifts.push((row, n));
+                }
             }
         }
-        let pull = |row: usize, col: usize, removed: &[usize]| -> usize {
-            if row < removed.len() {
-                col.saturating_sub(removed[row])
-            } else {
-                col
+        if shifts.is_empty() {
+            return;
+        }
+        self.undoable_edit(EditKind::Indent, |this| {
+            for &(row, n) in &shifts {
+                if outdent {
+                    this.lines[row].replace_range(0..n, "");
+                } else {
+                    this.lines[row].insert_str(0, &unit);
+                }
             }
-        };
-        self.cursor_col = pull(self.cursor_row, self.cursor_col, &removed);
-        if let Some(mut sel) = self.selection {
-            sel.anchor.1 = pull(sel.anchor.0, sel.anchor.1, &removed);
-            sel.head.1 = pull(sel.head.0, sel.head.1, &removed);
-            self.selection = Some(sel);
-        }
-        if any {
-            self.mark_buffer_changed();
-            self.recompute_highlights();
-        }
+            this.remap_carets(|(row, col)| {
+                let Ok(i) = shifts.binary_search_by_key(&row, |&(r, _)| r) else {
+                    return (row, col);
+                };
+                let n = shifts[i].1;
+                (
+                    row,
+                    if outdent {
+                        col.saturating_sub(n)
+                    } else {
+                        col + n
+                    },
+                )
+            });
+        });
         self.ensure_cursor_col_visible();
     }
 }

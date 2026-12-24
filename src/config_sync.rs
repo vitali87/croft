@@ -250,6 +250,50 @@ pub fn note_own_write(path: &std::path::Path, before: Option<Stamp>) {
     record_own_write(path, before, after);
 }
 
+/// Whether `path`'s basename is one of the syncable config files (or their
+/// local source, e.g. `config.json`).
+fn is_syncable_filename(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| SYNCABLE.iter().any(|s| s.name == n || s.source == n))
+}
+
+/// Whether `path` points to a syncable config file inside the user's croft
+/// config directory or a profile directory (#1209).
+pub(crate) fn is_syncable_config_path(path: &std::path::Path) -> bool {
+    if !is_syncable_filename(path) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent == crate::paths::config_dir()
+        || parent.parent() == Some(crate::profiles::profiles_dir().as_path())
+}
+
+/// Acquire an exclusive sibling `.lock` file (`<stem>.lock`, matching
+/// `workspace::update_json_store`) to coordinate writes to `path` between
+/// running editors and `croft devcontainer --receive-config` (#1209).
+pub(crate) fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let lock_path = path.with_extension("lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = opts.open(&lock_path)?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", lock_path.display()),
+        ));
+    }
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// Write `contents` to `path` as croft's own write (#2874), for a write
 /// croft applies itself: the watch does not report it back, but an outside
 /// edit it had not seen when croft wrote is still reported, as for
@@ -258,6 +302,9 @@ pub fn note_own_write(path: &std::path::Path, before: Option<Stamp>) {
 /// croft's.
 pub fn write_own(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
+    let _lock = is_syncable_filename(path)
+        .then(|| lock_file(path))
+        .transpose()?;
     let before = stamp(path);
     let mut file = std::fs::File::create(path)?;
     file.write_all(contents.as_ref())?;
@@ -358,17 +405,32 @@ fn is_own_write(path: &std::path::Path, seen: Option<Stamp>, current: Option<Sta
     pre == seen && Some(post) == current
 }
 
+/// Source directory for `s`: profiled files (`config.json`, `keybindings.json`,
+/// `snippets.json`) resolve under the active profile when one is selected,
+/// while shared files stay under the base config directory (#1209).
+fn local_source_dir(s: &Syncable) -> PathBuf {
+    if crate::profiles::PROFILED_FILES.contains(&s.source) {
+        crate::profiles::file(s.source)
+            .parent()
+            .map_or_else(crate::paths::config_dir, std::path::Path::to_path_buf)
+    } else {
+        crate::paths::config_dir()
+    }
+}
+
 /// Local paths of the syncable files that actually exist.
 ///
 /// A missing file is skipped rather than erroring: a user with no snippets
 /// is the common case, not a fault, and pushing a zero-byte file would
 /// blank whatever the remote had.
 pub fn local_files() -> Vec<(Syncable, PathBuf)> {
-    let dir = crate::paths::config_dir();
     let out = projection_dir();
     SYNCABLE
         .iter()
-        .filter_map(|s| Some((*s, local_source(s, &dir, &out)?)))
+        .filter_map(|s| {
+            let dir = local_source_dir(s);
+            Some((*s, local_source(s, &dir, &out)?))
+        })
         .collect()
 }
 
@@ -389,7 +451,8 @@ pub fn local_source(s: &Syncable, dir: &std::path::Path, out: &std::path::Path) 
         return src.is_file().then_some(src);
     }
     let text = std::fs::read_to_string(&src).ok()?;
-    let doc: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).ok()?;
+    let doc: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&crate::jsonc::strip_jsonc(&text)).ok()?;
     let projected = crate::config_layers::synced_projection(&doc)?;
     let json = serde_json::to_string_pretty(&projected).ok()? + "\n";
     std::fs::create_dir_all(out).ok()?;
@@ -427,8 +490,10 @@ pub fn apply_exclusions(
 /// Every syncable file's local path, present or not: what a live re-push
 /// watches, so a file created mid-session is sent too.
 pub fn watched_local_paths() -> Vec<PathBuf> {
-    let dir = crate::paths::config_dir();
-    SYNCABLE.iter().map(|s| dir.join(s.source)).collect()
+    SYNCABLE
+        .iter()
+        .map(|s| local_source_dir(s).join(s.source))
+        .collect()
 }
 
 /// The syncable files among `changed` that exist now, as pushes to make.
@@ -438,19 +503,43 @@ pub fn repush_targets(changed: &[PathBuf], dir: &std::path::Path) -> Vec<(Syncab
     repush_targets_into(changed, dir, &projection_dir())
 }
 
-/// [`repush_targets`] with the projection written under `out`.
+/// [`repush_targets`] with the projection written under `out`. When `dir` is
+/// the base config directory, profiled sources (`config.json`,
+/// `keybindings.json`, `snippets.json`) validate against the active profile
+/// directory so mid-session profile edits re-push (#1209).
 fn repush_targets_into(
     changed: &[PathBuf],
     dir: &std::path::Path,
     out: &std::path::Path,
 ) -> Vec<(Syncable, PathBuf)> {
+    let profile_dir = (dir == crate::paths::config_dir()).then(|| {
+        crate::profiles::file("config.json")
+            .parent()
+            .map_or_else(crate::paths::config_dir, std::path::Path::to_path_buf)
+    });
+    repush_targets_for_dirs(changed, dir, profile_dir.as_deref(), out)
+}
+
+fn repush_targets_for_dirs(
+    changed: &[PathBuf],
+    dir: &std::path::Path,
+    profile_dir: Option<&std::path::Path>,
+    out: &std::path::Path,
+) -> Vec<(Syncable, PathBuf)> {
     changed
         .iter()
-        .filter(|p| p.parent() == Some(dir) && p.is_file())
         .filter_map(|p| {
             let name = p.file_name()?.to_str()?;
             let s = SYNCABLE.iter().find(|s| s.source == name)?;
-            Some((*s, local_source(s, dir, out)?))
+            let expected_dir = if crate::profiles::PROFILED_FILES.contains(&s.source) {
+                profile_dir.unwrap_or(dir)
+            } else {
+                dir
+            };
+            if p.parent() != Some(expected_dir) || !p.is_file() {
+                return None;
+            }
+            Some((*s, local_source(s, expected_dir, out)?))
         })
         .collect()
 }
@@ -680,7 +769,9 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         std::fs::write(
             &config,
-            r#"{ "theme": "light", "mcp_consented": ["srv"], "mcp_tool_fingerprints": {"srv": "f"} }"#,
+            r#"{ // Use the same JSONC syntax as the preferences loader.
+                "theme": "light", "mcp_consented": ["srv"], "mcp_tool_fingerprints": {"srv": "f"},
+            }"#,
         )
         .unwrap();
         let projected = repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path());
@@ -703,6 +794,49 @@ mod tests {
                 "{label}: should push nothing"
             );
         }
+    }
+
+    /// #1209 review fix: when a profile is active, live re-push accepts
+    /// profiled sources from the profile directory and shared sources from the
+    /// base config directory while rejecting stale base-dir profiled files.
+    #[test]
+    fn repush_targets_accepts_profiled_files_and_shared_files() {
+        let base = tempfile::tempdir().unwrap();
+        let profile = base.path().join("profiles/work");
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+
+        let prof_cfg = profile.join("config.json");
+        let prof_keys = profile.join("keybindings.json");
+        let base_keys = base.path().join("keybindings.json");
+        let shared_triggers = base.path().join("triggers.json");
+        std::fs::write(&prof_cfg, r#"{"theme":"light"}"#).unwrap();
+        std::fs::write(&prof_keys, "[1]\n").unwrap();
+        std::fs::write(&base_keys, "[0]\n").unwrap();
+        std::fs::write(&shared_triggers, "[]\n").unwrap();
+
+        let got = repush_targets_for_dirs(
+            &[
+                prof_cfg,
+                prof_keys.clone(),
+                base_keys,
+                shared_triggers.clone(),
+            ],
+            base.path(),
+            Some(&profile),
+            out.path(),
+        );
+        let names: Vec<&str> = got.iter().map(|(s, _)| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                crate::config_layers::SYNCED_CONFIG_NAME,
+                "keybindings.json",
+                "triggers.json"
+            ]
+        );
+        assert_eq!(got[1].1, prof_keys);
+        assert_eq!(got[2].1, shared_triggers);
     }
 
     /// #262: host exclusions match case-insensitively and file exclusions split

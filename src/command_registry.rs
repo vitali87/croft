@@ -287,7 +287,7 @@ commands! {
     ReplaceInFile {
         id: "replace_in_file",
         title: "Replace in File",
-        hint: "Cmd+Opt+F",
+        hint: if cfg!(target_os = "macos") { "Cmd+Opt+F" } else { "Ctrl+H" },
     }
     ToggleFindInSelection {
         id: "toggle_find_in_selection",
@@ -344,14 +344,22 @@ commands! {
     GoToNextProblem {
         id: "next_problem",
         title: "Go to Next Problem",
-        // No default chord: F8 is the perf toggle here. Bind one in
-        // keybindings.json, or import VS Code's F8 / Shift+F8.
-        hint: "",
+        hint: "F8",
     }
     GoToPrevProblem {
         id: "previous_problem",
         title: "Go to Previous Problem",
-        hint: "",
+        hint: "Shift+F8",
+    }
+    GoToNextProblemInFile {
+        id: "next_problem_in_file",
+        title: "Go to Next Problem in File",
+        hint: "Alt+F8",
+    }
+    GoToPrevProblemInFile {
+        id: "previous_problem_in_file",
+        title: "Go to Previous Problem in File",
+        hint: "Alt+Shift+F8",
     }
     MergeComplete {
         id: "merge_complete",
@@ -675,7 +683,7 @@ commands! {
     TransposeCharacters {
         id: "transpose_characters",
         title: "Transpose Characters around the Cursor",
-        hint: "Ctrl+T",
+        hint: if cfg!(target_os = "macos") { "Ctrl+T" } else { "Alt+T" },
     }
     IndentationToSpaces {
         id: "indentation_to_spaces",
@@ -1204,7 +1212,7 @@ commands! {
     GoToWorkspaceSymbol {
         id: "go_to_workspace_symbol",
         title: "Go to Symbol in Workspace",
-        hint: "Cmd+P #",
+        hint: if cfg!(target_os = "macos") { "Cmd+P #" } else { "Ctrl+T" },
     }
     /// VS Code "Go Back" (Ctrl+-): return to the location before the last
     /// navigation jump (Go to Definition, a reference pick, a symbol jump).
@@ -1393,12 +1401,17 @@ commands! {
         title: "Developer: Show Memory Usage",
         hint: "",
     }
+    TogglePerfHud {
+        id: "toggle_performance_hud",
+        title: "Developer: Toggle Performance HUD",
+        hint: "",
+    }
     /// Developer: Toggle Screencast Mode: show the keys pressed, the command
     /// each ran and where a click landed, for a recording.
     ToggleScreencastMode {
         id: "toggle_screencast_mode",
         title: "Developer: Toggle Screencast Mode",
-        hint: "Shift+F8",
+        hint: "Ctrl+Shift+F8",
     }
     RunTestAtCursorWithCoverage {
         id: "run_test_at_cursor_with_coverage",
@@ -2916,6 +2929,104 @@ commands! {
         title: "File: Compare Active File with Clipboard",
         hint: "Cmd+K Cmd+C",
     }
+    /// Cancel the in-flight `.http`/`.rest` request (#1086).
+    CancelHttpRequest {
+        id: "http_cancel_request",
+        title: "HTTP: Cancel Request",
+        hint: "Esc",
+    }
+    SourceAction {
+        id: "source_action",
+        title: "Source Action…",
+        hint: "Shift+Alt+S",
+    }
+    OrganizeImports {
+        id: "organize_imports",
+        title: "Organize Imports",
+        hint: "Shift+Alt+O",
+    }
+    EditorCut {
+        id: "cut",
+        title: "Cut",
+        hint: "Cmd+X",
+    }
+    EditorCopy {
+        id: "copy",
+        title: "Copy",
+        hint: "Cmd+C",
+    }
+    EditorPaste {
+        id: "paste",
+        title: "Paste",
+        hint: "Cmd+V",
+    }
+    NotebookEditCell {
+        id: "notebook_edit_cell",
+        title: "Notebook: Edit Cell",
+        hint: "Enter in notebook",
+    }
+    NotebookInsertCodeAbove {
+        id: "notebook_insert_code_above",
+        title: "Notebook: Insert Code Cell Above",
+        hint: "A in notebook",
+    }
+    NotebookInsertCodeBelow {
+        id: "notebook_insert_code_below",
+        title: "Notebook: Insert Code Cell Below",
+        hint: "B in notebook",
+    }
+    NotebookInsertMarkdownAbove {
+        id: "notebook_insert_markdown_above",
+        title: "Notebook: Insert Markdown Cell Above",
+        hint: "Shift+A in notebook",
+    }
+    NotebookInsertMarkdownBelow {
+        id: "notebook_insert_markdown_below",
+        title: "Notebook: Insert Markdown Cell Below",
+        hint: "Shift+B in notebook",
+    }
+    NotebookDeleteCell {
+        id: "notebook_delete_cell",
+        title: "Notebook: Delete Cell",
+        hint: "D D in notebook",
+    }
+    NotebookMoveCellUp {
+        id: "notebook_move_cell_up",
+        title: "Notebook: Move Cell Up",
+        hint: "Shift+↑ in notebook",
+    }
+    NotebookMoveCellDown {
+        id: "notebook_move_cell_down",
+        title: "Notebook: Move Cell Down",
+        hint: "Shift+↓ in notebook",
+    }
+    NotebookChangeCellToCode {
+        id: "notebook_change_cell_to_code",
+        title: "Notebook: Change Cell to Code",
+        hint: "Y in notebook",
+    }
+    NotebookChangeCellToMarkdown {
+        id: "notebook_change_cell_to_markdown",
+        title: "Notebook: Change Cell to Markdown",
+        hint: "M in notebook",
+    }
+    NotebookClearCellOutputs {
+        id: "notebook_clear_cell_outputs",
+        title: "Notebook: Clear Cell Outputs",
+        hint: "C in notebook",
+    }
+    NotebookClearAllOutputs {
+        id: "notebook_clear_all_outputs",
+        title: "Notebook: Clear All Outputs",
+        hint: "Shift+C in notebook",
+    }
+    /// Move the paused debugger's execution point to the caret line without
+    /// running the code in between (Set Next Statement, #1403).
+    DebugJumpToCursor {
+        id: "debug_jump_to_cursor",
+        title: "Debug: Jump to Cursor",
+        hint: "Ctrl+Shift+F10",
+    }
     /// Restore the files rewritten by the most recent Search Replace All (#983).
     SearchUndoReplaceAll {
         id: "search_undo_replace_all",
@@ -2972,6 +3083,8 @@ impl Command {
             Command::GitOpenLineCommit | Command::GitCopyLineCommitHash
         ) {
             "blame"
+        } else if self == Command::DebugJumpToCursor {
+            "set next statement"
         } else {
             ""
         }
@@ -3009,7 +3122,6 @@ const HINTS_WITHOUT_A_CTRL_FORM: &[(&str, &str)] = &[
     ("Cmd+[", "Super+["),
     ("Cmd+T", "Ctrl+Shift+T"),
     ("Cmd+Shift+T", "Super+Shift+T"),
-    ("Cmd+A", "Super+A"),
     ("Cmd+E", "Super+E"),
     ("Cmd+F12", "Super+F12"),
     // A legacy terminal sends `Ctrl+\` as `Ctrl+4`; the leader's second key
@@ -3144,7 +3256,7 @@ mod tests {
     /// How many palette commands show no chord on this platform: the ratchet
     /// below holds it there or lower. Kill to End of Line has one on macOS
     /// only, which is the difference between the two.
-    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 274 } else { 275 };
+    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 273 } else { 274 };
 
     /// Everything has a shortcut (TENETS.md): every row of the table must
     /// state its hint, and the number with none may only fall. A new command
@@ -3185,6 +3297,7 @@ mod tests {
     fn off_macos_a_hint_reads_ctrl_for_cmd_and_alt_for_opt() {
         for (mac, linux) in [
             ("Cmd+/", "Ctrl+/"),
+            ("Cmd+A", "Ctrl+A"),
             ("Shift+Cmd+Z", "Shift+Ctrl+Z"),
             ("Cmd+Opt+Shift+J", "Ctrl+Alt+Shift+J"),
             ("Cmd+K Cmd+T", "Ctrl+K Ctrl+T"),
@@ -3215,7 +3328,6 @@ mod tests {
     fn a_chord_without_a_ctrl_form_never_reads_as_one() {
         for (mac, linux) in [
             ("Cmd+E", "Super+E"),
-            ("Cmd+A", "Super+A"),
             ("Cmd+\\", "Super+\\"),
             ("Cmd+Shift+\\", "Super+Shift+\\"),
             ("Cmd+Opt+\\", "Super+Alt+\\"),

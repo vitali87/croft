@@ -1855,6 +1855,19 @@ impl App {
             codeql_chip = Some((x, left.col - x));
             left.paint_str(" ", Style::default());
         }
+        // An in-flight `.http` request (#1086): elapsed clock and click to cancel.
+        let mut http_chip: Option<(u16, u16)> = None;
+        if let Some(run) = &self.http_run {
+            let secs = run.started.elapsed().as_secs();
+            let x = left.col;
+            left.paint_spans(status_pill(
+                &format!("\u{27f3} Sending {}:{:02} \u{2715}", secs / 60, secs % 60),
+                self.theme.ui(Color::Rgb(0x2b, 0x5d, 0x8a)),
+                Color::White,
+            ));
+            http_chip = Some((x, left.col - x));
+            left.paint_str(" ", Style::default());
+        }
         if let Some(rec) = &self.recording {
             // A terminal recording (#356, #961) is the other state a user can
             // leave on; it is not the macro recorder, so it has its own
@@ -2189,6 +2202,7 @@ impl App {
             let hits = &mut self.status_hits;
             hits.message = msg_hit;
             hits.codeql = codeql_chip.and_then(chip).unwrap_or_default();
+            hits.http = http_chip.and_then(chip).unwrap_or_default();
             hits.update = update_chip.and_then(chip).unwrap_or_default();
             hits.offer = offer_chip.and_then(chip).unwrap_or_default();
             hits.diagnostics = Rect {
@@ -2210,6 +2224,7 @@ impl App {
             let hits = &mut self.status_hits;
             for area in [
                 &mut hits.codeql,
+                &mut hits.http,
                 &mut hits.update,
                 &mut hits.offer,
                 &mut hits.diagnostics,
@@ -2536,6 +2551,11 @@ impl App {
         if self.focus == Pane::Editor && pane_caret {
             let pos = if self.editor.diff.is_some() {
                 self.editor.diff_caret_screen_pos()
+            } else if let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.notebook
+                && md.notebook_editing.is_some()
+            {
+                md.notebook_caret_screen_pos()
             } else {
                 self.editor.cursor_screen_pos()
             };
@@ -2721,6 +2741,7 @@ impl App {
             || self.input_prompt.is_some()
             || self.list_picker.is_some()
             || self.shortcuts_modal.is_some()
+            || self.shortcut_capture.is_some()
             || self.connect_dialog.is_some()
             || self.approval_ui.is_some()
             || self.message_card.is_some()
@@ -2788,6 +2809,7 @@ impl App {
         // The startup unsupported-terminal nudge renders last so it sits above
         // every other overlay until the user dismisses it.
         self.render_approval_popup(frame);
+        self.render_shortcut_capture(frame);
         self.render_message_card(frame);
         self.render_terminal_warning(frame);
         self.drop_covered_update_controls(frame.buffer_mut());
@@ -2843,13 +2865,7 @@ impl App {
         if let Some(p) = &self.branch_picker {
             use super::scm::BranchPurpose;
             use crate::widgets::branch_picker::BranchAction;
-            let title = match self.branch_purpose {
-                BranchPurpose::Checkout => "Checkout / Create Branch",
-                BranchPurpose::CreateFrom => "Create Branch from",
-                BranchPurpose::Delete => "Delete Branch",
-                BranchPurpose::Merge => "Merge Branch",
-                BranchPurpose::Rebase => "Rebase onto Branch",
-            };
+            let title = self.branch_purpose.title();
             let item = if self.branch_purpose == BranchPurpose::Checkout {
                 p.selected_action().map(|a| match a {
                     BranchAction::Checkout(name) | BranchAction::Track { name, .. } => name,
@@ -3075,6 +3091,9 @@ impl App {
                 &[tr("Escape closes. C copies")],
             ));
         }
+        if let Some((body, action)) = self.shortcut_capture_text() {
+            return Some(said("Keyboard Shortcut", &[body], &[action]));
+        }
         if self.pending_terminal_warning {
             return Some(said(
                 "Unsupported terminal",
@@ -3151,7 +3170,11 @@ impl App {
                 .unwrap_or_else(|| String::from("Enter to confirm, Escape to cancel"));
             return Some(said(&p.title, &[tr(&p.placeholder)], &[tr(&hint)]));
         }
-        if let Some(ed) = &self.settings_editor {
+        // A choice picker opened from the Settings editor sits on top of it;
+        // let `a11y_snapshot` speak the picker instead of the setting behind it.
+        if self.list_picker.is_none()
+            && let Some(ed) = &self.settings_editor
+        {
             let target = if ed.target == crate::config_layers::LayerKind::Workspace {
                 tr("Settings, writing to workspace")
             } else {

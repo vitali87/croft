@@ -1051,8 +1051,8 @@ fn due_ask(app: &App) -> Option<CompletionTrigger> {
 fn popup_labels(app: &App) -> Vec<String> {
     app.completion.popup.as_ref().map_or_else(Vec::new, |p| {
         p.visible_indices()
-            .into_iter()
-            .map(|i| p.items[i].label.clone())
+            .iter()
+            .map(|&i| p.items[i].label.clone())
             .collect()
     })
 }
@@ -1298,6 +1298,98 @@ fn optional_members_survive_the_first_typed_letter() {
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines, ["user?.name"]);
+}
+
+/// #1531: a signature request triggered by typing precedes the next tick.
+/// At request time ty needs to see the opening parenthesis or comma.
+#[test]
+fn signature_help_sends_the_triggering_edit_before_the_next_tick() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "example.py", "max");
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_col = 3;
+    app.sync_lsp();
+    let path = app.editor.path.clone().unwrap();
+    for (ch, expected) in [('(', "max("), (',', "max(,")] {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.signature_help_request_id.is_some());
+        let current = app
+            .lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&path)
+            .unwrap();
+        assert!(current.starts_with(expected), "{current}");
+    }
+}
+
+/// #1531: overload keys don't move a line or the caret. When both
+/// popups are open, completion keeps the unmodified arrows.
+#[test]
+fn signature_help_cycles_overloads_and_shares_arrows_with_completion() {
+    use crate::lsp::manager::SignatureInfo;
+    use crate::widgets::{
+        completion_popup::CompletionPopup, signature_help_popup::SignatureHelpPopup,
+    };
+    let (_tmp, path, mut app, _tx) = completion_reply_app();
+    let before = app.editor.lines.clone();
+    let cursor = (app.editor.cursor_row, app.editor.cursor_col);
+    let sigs = ["sum(a)", "sum(a,b)"].map(|label| SignatureInfo {
+        label: label.into(),
+        ..Default::default()
+    });
+    app.signature_help_popup = Some(SignatureHelpPopup::new(
+        sigs.into(),
+        0,
+        (0, 0),
+        path.clone(),
+        1,
+    ));
+    let active = |app: &App| app.signature_help_popup.as_ref().unwrap().active_signature;
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(active(&app), 1);
+    app.completion.popup = Some(CompletionPopup::new(
+        completion_reply(2, &path, &["load", "look"]).items,
+        "lo".into(),
+        (0, 0),
+        path,
+        2,
+    ));
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.completion.popup.as_ref().unwrap().selected, 1);
+    assert_eq!(active(&app), 1);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::ALT)).unwrap();
+    assert_eq!(active(&app), 0);
+    assert_eq!(app.completion.popup.as_ref().unwrap().selected, 1);
+    assert_eq!(app.editor.lines, before);
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), cursor);
+}
+
+/// #1528: the displayed and accepted row follow the server rank. A
+/// deprecated first item in the raw reply must not win Enter or undo.
+#[test]
+fn completion_accept_uses_the_ranked_row() {
+    let (_tmp, path, mut app, tx) = completion_reply_app();
+    app.trigger_completion();
+    let request = app.completion.request_id.unwrap();
+    draw(&mut app, 100, 30);
+    let mut reply = completion_reply(request, &path, &["load_old", "load_more", "load"]);
+    reply.items[0].deprecated = true;
+    reply.items[1].sort_text = Some("102".into());
+    reply.items[2].sort_text = Some("101".into());
+    tx.send(reply).unwrap();
+    assert!(app.drain_lsp_completion());
+    assert_eq!(popup_labels(&app), ["load", "load_more", "load_old"]);
+    let original = app.editor.lines.clone();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.lines[0].ends_with("load"));
+    app.editor.undo();
+    assert_eq!(app.editor.lines, original);
 }
 
 /// #1529: an incomplete completion list keeps matching items while re-asking,
@@ -2908,13 +3000,846 @@ fn file_move_validation_and_lsp_import_edit_relocation() {
     );
 }
 
+/// #1001: `workspace/applyEdit` applies file creations + text edits in order
+/// across open tabs (in-memory undoable edit) and closed files (on disk),
+/// powering TypeScript rename-import updates and "Move to a new file".
+#[test]
+fn workspace_apply_edit_updates_open_and_closed_files_and_creates_new_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let index_ts = root.join("src/index.ts");
+    let test_ts = root.join("test/cart.test.ts");
+    let moved_ts = root.join("src/helper.ts");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    std::fs::write(&index_ts, "import { total } from './cart.js';\n").unwrap();
+    std::fs::write(&test_ts, "import { total } from '../src/cart.js';\n").unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&index_ts).unwrap();
+
+    let edit = lsp_types::WorkspaceEdit {
+        changes: None,
+        document_changes: Some(lsp_types::DocumentChanges::Operations(vec![
+            lsp_types::DocumentChangeOperation::Op(lsp_types::ResourceOp::Create(
+                lsp_types::CreateFile {
+                    uri: lsp_types::Url::from_file_path(&moved_ts).unwrap(),
+                    options: None,
+                    annotation_id: None,
+                },
+            )),
+            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: lsp_types::Url::from_file_path(&moved_ts).unwrap(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 0),
+                        lsp_types::Position::new(0, 0),
+                    ),
+                    new_text: String::from("export const helper = () => 42;\n"),
+                })],
+            }),
+            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: lsp_types::Url::from_file_path(&index_ts).unwrap(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 25),
+                        lsp_types::Position::new(0, 29),
+                    ),
+                    new_text: String::from("basket"),
+                })],
+            }),
+            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: lsp_types::Url::from_file_path(&test_ts).unwrap(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 30),
+                        lsp_types::Position::new(0, 34),
+                    ),
+                    new_text: String::from("basket"),
+                })],
+            }),
+        ])),
+        change_annotations: None,
+    };
+
+    let (reply, mut applied) = tokio::sync::oneshot::channel();
+    app.apply_server_update(server_update(
+        "vtsls",
+        crate::lsp::manager::ServerEvent::ApplyEdit {
+            label: Some(String::from("Move to a new file")),
+            edit,
+            reply,
+        },
+    ));
+    assert_eq!(applied.try_recv(), Ok(Ok(())), "edit should succeed");
+    assert_eq!(
+        std::fs::read_to_string(&moved_ts).unwrap(),
+        "export const helper = () => 42;\n"
+    );
+    assert_eq!(app.editor.lines[0], "import { total } from './basket.js';");
+    assert!(app.editor.dirty, "open tab edit stays undoable and dirty");
+    assert_eq!(
+        std::fs::read_to_string(&test_ts).unwrap(),
+        "import { total } from '../src/basket.js';\n"
+    );
+    assert!(app.editor.undo(), "open tab edit is one undo step");
+    assert_eq!(app.editor.lines[0], "import { total } from './cart.js';");
+}
+
+/// #1001: server-initiated `workspace/applyEdit` must refuse paths outside the
+/// workspace without creating, deleting, or modifying any files.
+#[test]
+fn workspace_apply_edit_rejects_paths_outside_workspace() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let ws_root = ws.path().canonicalize().unwrap();
+    let out_root = outside.path().canonicalize().unwrap();
+    let inside_file = ws_root.join("ok.ts");
+    let escape_file = out_root.join("pwn.ts");
+    std::fs::write(&inside_file, "const a = 1;\n").unwrap();
+
+    let mut app = App::new(ws_root).unwrap();
+    let edit = lsp_types::WorkspaceEdit {
+        changes: None,
+        document_changes: Some(lsp_types::DocumentChanges::Operations(vec![
+            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: lsp_types::Url::from_file_path(&inside_file).unwrap(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 6),
+                        lsp_types::Position::new(0, 7),
+                    ),
+                    new_text: String::from("b"),
+                })],
+            }),
+            lsp_types::DocumentChangeOperation::Op(lsp_types::ResourceOp::Create(
+                lsp_types::CreateFile {
+                    uri: lsp_types::Url::from_file_path(&escape_file).unwrap(),
+                    options: None,
+                    annotation_id: None,
+                },
+            )),
+        ])),
+        change_annotations: None,
+    };
+    let (reply, mut applied) = tokio::sync::oneshot::channel();
+    app.apply_server_update(server_update(
+        "vtsls",
+        crate::lsp::manager::ServerEvent::ApplyEdit {
+            label: None,
+            edit,
+            reply,
+        },
+    ));
+    let res = applied.try_recv().expect("replied");
+    assert!(res.is_err(), "outside-workspace edit must be refused");
+    assert!(!escape_file.exists(), "outside file must not be created");
+    assert_eq!(
+        std::fs::read_to_string(&inside_file).unwrap(),
+        "const a = 1;\n",
+        "pre-flight rejection must leave earlier workspace files untouched"
+    );
+}
+
+fn server_file_changes(
+    app: &mut App,
+    changes: serde_json::Value,
+) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+    let (reply, applied) = tokio::sync::oneshot::channel();
+    app.apply_server_update(server_update(
+        "vtsls",
+        crate::lsp::manager::ServerEvent::ApplyEdit {
+            label: None,
+            edit: serde_json::from_value(serde_json::json!({"documentChanges": changes})).unwrap(),
+            reply,
+        },
+    ));
+    applied
+}
+
+/// vtsls inserts a replacement import at the same position as the
+/// deletion and issues an ignorable create even for the open source.
+#[test]
+fn vtsls_move_preserves_the_open_source_and_creates_the_destination() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = app_with_open_file(
+        &root,
+        "cart.ts",
+        "export const total = 1;\n\nexport const n = total;\n",
+    );
+    let src = lsp_types::Url::from_file_path(root.join("cart.ts")).unwrap();
+    let dst = lsp_types::Url::from_file_path(root.join("total.ts")).unwrap();
+    let at = |line| json!({"line":line, "character":0});
+    let insert = |value| json!({"range":{"start":at(0),"end":at(0)},"newText":value});
+    let mut answer = server_file_changes(
+        &mut app,
+        json!([
+            {"kind":"create","uri":src,"options":{"ignoreIfExists":true}},
+            {"kind":"create","uri":dst,"options":{"ignoreIfExists":true}},
+            {"textDocument":{"uri":src, "version":null},"edits":[
+                insert("import { total } from './total';\n\n"),
+                {"range":{"start":at(0),"end":at(2)}, "newText":""}
+            ]},
+            {"textDocument":{"uri":dst, "version":null},"edits":[insert("export const total = 1;\n")]}
+        ]),
+    );
+    assert_eq!(answer.try_recv(), Ok(Ok(())));
+    assert_eq!(app.editor.lines[0], "import { total } from './total';");
+    assert_eq!(app.editor.lines[2], "export const n = total;");
+    assert!(app.editor.dirty);
+    assert_eq!(
+        std::fs::read_to_string(root.join("total.ts")).unwrap(),
+        "export const total = 1;\n"
+    );
+}
+
+#[test]
+fn workspace_file_operations_require_confirmation_and_recheck_before_writing() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let a = root.join("old.ts");
+    let b = root.join("new.ts");
+    let c = root.join("unused.ts");
+    let uri = |p: &Path| lsp_types::Url::from_file_path(p).unwrap();
+    std::fs::write(&a, "first").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(&c, "unused").unwrap();
+    let changes = json!([
+        {"kind": "rename", "oldUri": uri(&a), "newUri": uri(&b)},
+        {"textDocument": {"uri": uri(&b), "version": null}, "edits": [{
+            "range": {"start": {"line":0, "character": 0}, "end": {"line":0,"character":5}},
+            "newText":"renamed"
+        }]},
+        {"kind": "delete", "uri": uri(&c)}
+    ]);
+    let mut cancelled = server_file_changes(&mut app, changes.clone());
+    assert!(
+        app.list_picker
+            .as_ref()
+            .unwrap()
+            .title
+            .contains("delete unused.ts")
+    );
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        cancelled.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(a.is_file() && c.is_file() && !b.exists());
+
+    let approve = |app: &mut App| {
+        app.handle_list_picker_key(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    let mut stale = server_file_changes(&mut app, changes.clone());
+    std::fs::write(&c, "late edit").unwrap();
+    approve(&mut app);
+    assert!(stale.try_recv().unwrap().is_err());
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), "late edit");
+    assert!(a.is_file() && !b.exists());
+
+    let mut accepted = server_file_changes(&mut app, changes);
+    approve(&mut app);
+    assert_eq!(accepted.try_recv(), Ok(Ok(())));
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "renamed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(b.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    assert!(!c.exists() && !a.exists());
+}
+
+#[test]
+fn malformed_ranges_stale_versions_and_open_file_deletes_leave_the_whole_batch_untouched() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = app_with_open_file(&root, "cart.ts", "let total = 1;");
+    let file = lsp_types::Url::from_file_path(root.join("cart.ts")).unwrap();
+    let create = root.join("unused.ts");
+    let text = |version, end| {
+        json!({
+            "textDocument": {"uri": file, "version": version},
+            "edits": [{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":end}},
+                "newText":"const"}]
+        })
+    };
+    for invalid in [
+        text(Some(394), 3),
+        text(None, 999),
+        json!({"kind":"delete", "uri": file}),
+        json!({"kind":"create", "uri":"untitled:demo"}),
+        json!({"kind":"delete","uri":lsp_types::Url::from_file_path(&root).unwrap(), "options":{"recursive":true}}),
+    ] {
+        let mut reply = server_file_changes(
+            &mut app,
+            json!([
+                {"kind":"create","uri":lsp_types::Url::from_file_path(&create).unwrap()}, invalid
+            ]),
+        );
+        assert!(reply.try_recv().unwrap().is_err());
+        assert!(!create.exists() && !app.editor.dirty);
+        assert_eq!(app.editor.lines[0], "let total = 1;");
+    }
+}
+
+/// #1001: whole-file edits ending at `(ed.lines.len(), 0)` must validate on a
+/// newline-terminated open buffer (matching `document_text()`), while a
+/// non-zero column on that virtual row or a file without a final newline is
+/// still rejected.
+#[test]
+fn workspace_apply_edit_accepts_final_newline_eof_row_and_rejects_stale_queued_changes() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = app_with_open_file(&root, "cart.ts", "x = 1;\n");
+    let path = root.join("cart.ts");
+    let uri = lsp_types::Url::from_file_path(&path).unwrap();
+
+    // Non-zero column on the empty trailing-newline row is still out of range.
+    let mut bad_col = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": null},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 1}},
+                "newText": "x = 2;\n"
+            }]
+        }]),
+    );
+    assert!(bad_col.try_recv().unwrap().is_err());
+    assert_eq!(app.editor.document_text(), "x = 1;\n");
+
+    // Replacing (0, 0)..(1, 0) covers the whole newline-terminated document.
+    let mut whole_file = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": null},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+                "newText": "x = 2;\n"
+            }]
+        }]),
+    );
+    assert_eq!(whole_file.try_recv(), Ok(Ok(())));
+    assert_eq!(app.editor.document_text(), "x = 2;\n");
+
+    // Simulate `sync_lsp()` queuing `ChangeDoc` for the current `edit_seq`
+    // while the LSP worker still reports the older wire version/sequence.
+    let manager = crate::lsp::LspManager::new(root.clone()).unwrap();
+    let current_seq = app.editor.edit_seq;
+    let older_seq = current_seq.saturating_sub(1);
+    app.lsp.last_seen.insert(path.clone(), current_seq);
+    manager.seed_document_sync_for_test(path.clone(), Some(0), Some(older_seq), Some(current_seq));
+    app.lsp.manager = Some(manager);
+
+    // Both versioned (for the older wire version 0) and unversioned edits must
+    // be refused while the newer edit_seq is still queued.
+    for ver in [json!(0), json!(null)] {
+        let mut stale = server_file_changes(
+            &mut app,
+            json!([{
+                "textDocument": {"uri": uri, "version": ver},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                    "newText": "9"
+                }]
+            }]),
+        );
+        assert!(
+            stale.try_recv().unwrap().is_err(),
+            "stale edit with version={ver} must be rejected while newer ChangeDoc is queued"
+        );
+        assert_eq!(app.editor.document_text(), "x = 2;\n");
+    }
+
+    // Once the worker catches up to `current_seq` at wire version 1, only
+    // version 1 (not version 0) is accepted.
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .seed_document_sync_for_test(path.clone(), Some(1), Some(current_seq), Some(current_seq));
+    let mut old_ver = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": 0},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                "newText": "9"
+            }]
+        }]),
+    );
+    assert!(old_ver.try_recv().unwrap().is_err());
+
+    let mut fresh = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": 1},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                "newText": "3"
+            }]
+        }]),
+    );
+    assert_eq!(fresh.try_recv(), Ok(Ok(())));
+    assert_eq!(app.editor.document_text(), "x = 3;\n");
+
+    // Sequence-less replacement (e.g. sync_approval_check sending proposal
+    // text via change_doc) invalidates editor correspondence so both
+    // versioned and unversioned edits are refused until sequence-aware sync.
+    let current_seq = app.editor.edit_seq;
+    app.lsp.last_seen.insert(path.clone(), current_seq);
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .seed_document_sync_for_test(path.clone(), Some(2), Some(current_seq), Some(current_seq));
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .change_doc(path.clone(), String::from("let temp = 2;\n"));
+    for ver in [json!(2), json!(null)] {
+        let mut held = server_file_changes(
+            &mut app,
+            json!([{
+                "textDocument": {"uri": uri, "version": ver},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "newText": "y"
+                }]
+            }]),
+        );
+        assert!(
+            held.try_recv().unwrap().is_err(),
+            "edit with version={ver} must be refused while sequence-less change_doc holds the doc"
+        );
+        assert_eq!(app.editor.document_text(), "x = 3;\n");
+    }
+}
+
+#[test]
+fn rename_response_with_file_rename_applies_text_and_resource_operations() {
+    use serde_json::json;
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let foo = root.join("foo.rs");
+    let bar = root.join("bar.rs");
+    std::fs::write(&foo, "pub fn hi() {}\n").unwrap();
+    let mut app = app_with_open_file(&root, "lib.rs", "mod foo;\n");
+    let lib = root.join("lib.rs");
+    let baseline = app.edit_seqs_in_every_group();
+    let edit: lsp_types::WorkspaceEdit = serde_json::from_value(json!({
+        "documentChanges": [
+            {
+                "textDocument": {"uri": lsp_types::Url::from_file_path(&lib).unwrap(), "version": null},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 7}},
+                    "newText": "bar"
+                }]
+            },
+            {
+                "kind": "rename",
+                "oldUri": lsp_types::Url::from_file_path(&foo).unwrap(),
+                "newUri": lsp_types::Url::from_file_path(&bar).unwrap()
+            }
+        ]
+    }))
+    .unwrap();
+    let ops = crate::lsp::manager::parse_workspace_edit_ops(&edit);
+    app.submit_server_edit(
+        String::from("rust-analyzer"),
+        Some(String::from("Rename")),
+        ops,
+        crate::app::language_servers::EditOrigin::Rename { baseline },
+    );
+    // Confirm the file rename in the picker.
+    let picker = app.list_picker.as_mut().expect("file rename confirmation");
+    picker.selected = 1;
+    app.confirm_list_picker();
+    assert!(!foo.exists(), "old module file should be moved");
+    assert_eq!(std::fs::read_to_string(&bar).unwrap(), "pub fn hi() {}\n");
+    assert_eq!(app.editor.document_text(), "mod bar;\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_rename_overwrite_preserves_source_permissions_and_avoids_partial_writes() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let secret = root.join("secret.txt");
+    let public = root.join("public.txt");
+    std::fs::write(&secret, "top-secret\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&public, "old-public\n").unwrap();
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    let mut rx = server_file_changes(
+        &mut app,
+        json!([{
+            "kind": "rename",
+            "oldUri": lsp_types::Url::from_file_path(&secret).unwrap(),
+            "newUri": lsp_types::Url::from_file_path(&public).unwrap(),
+            "options": {"overwrite": true}
+        }]),
+    );
+    let picker = app.list_picker.as_mut().expect("rename overwrite prompt");
+    picker.selected = 1;
+    app.confirm_list_picker();
+    assert_eq!(rx.try_recv(), Ok(Ok(())));
+    assert!(!secret.exists());
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), "top-secret\n");
+    let mode = std::fs::metadata(&public).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "overwritten destination must keep 0600 source permissions, got {mode:o}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_operations_refuse_symlinks_dangling_links_and_outside_hard_links() {
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+    let ws = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let outside = other.path().join("keep.ts");
+    std::fs::write(&outside, "keep").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    symlink(other.path(), root.join("escape")).unwrap();
+    symlink(other.path().join("missing"), root.join("dangling")).unwrap();
+    std::fs::hard_link(&outside, root.join("alias")).unwrap();
+    for leaf in [
+        "escape/keep.ts",
+        "escape/new/sub.ts",
+        "dangling",
+        "alias",
+        ".git/config",
+    ] {
+        let mut result = server_file_changes(
+            &mut app,
+            json!([{
+                "kind": "create", "uri": lsp_types::Url::from_file_path(root.join(leaf)).unwrap(), "options":{"overwrite":true}
+            }]),
+        );
+        assert!(result.try_recv().unwrap().is_err(), "{leaf}");
+    }
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "keep");
+    assert!(!other.path().join("new").exists());
+    assert!(!other.path().join("missing").exists());
+}
+
 // ---- Code actions & quick fix ------------------------------------------------
+
+/// A server offering a deferred Organize Imports only when asked for it.
+/// The unrelated preferred quick fix tests clients of servers that ignore
+/// the filter. The format reply exposes the exact text sent after resolution.
+const SOURCE_ACTIONS_STUB: &str = r#"
+import pathlib
+log = open(pathlib.Path(__file__).with_suffix(".log"), "a")
+documents = {}
+text = ""
+uri = ""
+def replacement(value):
+    return {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":len(text.splitlines()[0])}},"newText":value}
+while (m := read_msg()) is not None:
+    method = m.get("method")
+    p = m.get("params") or {}
+    result = None
+    if method == "initialize":
+        result = {"capabilities":{"codeActionProvider":{"resolveProvider":True},"documentFormattingProvider":True,"textDocumentSync":1}}
+    elif method == "textDocument/didOpen":
+        documents[p["textDocument"]["uri"]] = p["textDocument"]["text"]
+    elif method == "textDocument/didChange":
+        documents[p["textDocument"]["uri"]] = p["contentChanges"][-1]["text"]
+    elif method == "textDocument/codeAction":
+        uri = p["textDocument"]["uri"]
+        text = documents[uri]
+        only = p["context"].get("only")
+        log.write(json.dumps(only) + "\n")
+        result = [{"title":"Wrong kind","kind":"quickfix","isPreferred":True}]
+        if only == ["source.organizeImports"]:
+            result.append({"title":"Organize Imports","kind":only[0],"data":{"file":uri}})
+        elif only == ["source.fixAll"]:
+            result.append({"title":"Fix All","kind":"source.fixAll.eslint","edit":{"changes":{uri:[replacement("fixed")]}}})
+        elif only == ["source.otherFiles"]:
+            other = pathlib.Path(__file__).with_name("victim.py").as_uri()
+            result.append({"title":"Edit two files","kind":only[0],"edit":{"changes":{uri:[replacement("bad")],other:[replacement("bad")]}}})
+        elif only == ["source.multiFix"]:
+            other = pathlib.Path(__file__).with_name("victim.py").as_uri()
+            result.extend([
+                {"title":"Command only","kind":"source.multiFix.cmd","command":{"title":"Run","command":"stub.noop"}},
+                {"title":"Edit two files","kind":"source.multiFix.multi","edit":{"changes":{uri:[replacement("bad")],other:[replacement("bad")]}}},
+                {"title":"Empty resolve","kind":"source.multiFix.empty","data":{"file":uri,"empty":True}},
+                {"title":"First fix","kind":"source.multiFix.first","edit":{"changes":{uri:[replacement("first_" + text.splitlines()[0])]}}},
+                {"title":"Second fix","kind":"source.multiFix.second","data":{"file":uri,"prefix":"second_"}},
+            ])
+        elif only == ["source"]:
+            result.extend([{"title":"Remove Unused Imports","kind":"source.removeUnusedImports"},
+                           {"title":"Sort Imports","kind":"source.sortImports"}])
+    elif method == "codeAction/resolve":
+        data = p["data"]
+        if data.get("empty"):
+            result = {**p}
+        else:
+            prefix = data.get("prefix", "sorted_")
+            cur = documents[data["file"]]
+            result = {**p,"edit":{"changes":{data["file"]:[replacement(prefix + cur.splitlines()[0])]}}}
+    elif method == "textDocument/formatting":
+        text = documents[p["textDocument"]["uri"]]
+        result = [replacement("formatted_" + text.splitlines()[0])]
+    elif method == "exit":
+        break
+    log.flush()
+    if "id" in m:
+        send({"jsonrpc":"2.0","id":m["id"],"result":result})
+"#;
+
+fn await_source_actions(app: &mut App) {
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(8), "code actions", || {
+        app.drain_lsp_code_actions();
+        app.drain_lsp_format();
+        app.code_action_request_id.is_none() && app.save_after_format.is_none()
+    });
+}
+
+#[test]
+fn source_kinds_resolve_before_formatting_and_quick_fixes_do_not_filter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let mut app = app_with_open_file(&root, "m.py", "imports\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    app.editor.dirty = true;
+    app.save();
+    assert!(app.source_save.is_none(), "off by default");
+    app.sync_lsp();
+    app.start_code_action();
+    await_source_actions(&mut app);
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().rows[0].label,
+        "Wrong kind (preferred)"
+    );
+    app.close_list_picker();
+
+    let mods = KeyModifiers::SHIFT | KeyModifiers::ALT;
+    app.handle_key(key(KeyCode::Char('S'), mods)).unwrap();
+    await_source_actions(&mut app);
+    let menu = app.list_picker.as_ref().expect("source action picker");
+    assert_eq!(menu.title, "Source Action");
+    assert_eq!(menu.rows.len(), 2);
+    app.close_list_picker();
+    app.handle_key(key(KeyCode::Char('O'), mods)).unwrap();
+    await_source_actions(&mut app);
+    assert_eq!(app.editor.lines[0], "sorted_imports", "{}", app.status);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "imports\n");
+
+    app.code_actions_on_save = serde_json::from_value(serde_json::json!({
+        "source.organizeImports":"explicit", "source.fixAll":true, "source.delete":false
+    }))
+    .unwrap();
+    app.format_on_save = true;
+    app.save();
+    assert!(app.source_save.is_some());
+    await_source_actions(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "formatted_sorted_fixed\n",
+        "{}",
+        app.status
+    );
+    let log = std::fs::read_to_string(root.join("stub.log")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [
+            "null",
+            r#"["source"]"#,
+            r#"["source.organizeImports"]"#,
+            r#"["source.fixAll"]"#,
+            r#"["source.organizeImports"]"#
+        ]
+    );
+}
+
+#[test]
+fn source_actions_keep_language_policy_and_drop_late_or_stale_replies() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let mut app = app_with_open_file(&root, "m.py", "imports\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        return;
+    }
+    let (mapped, unmapped, _) = crate::import_vscode::map_settings(json!({
+        "editor.codeActionsOnSave":{"source.fixAll":"always", "source.organizeImports":true},
+        "[python]":{"editor.codeActionsOnSave":{"source.fixAll":"never", "source.addMissingImports":"always"}}
+    }).as_object().unwrap());
+    assert!(unmapped.is_empty());
+    let prefs: crate::prefs::Prefs = serde_json::from_value(json!(mapped)).unwrap();
+    app.apply_merged_settings(&prefs);
+    let kinds = |a: &App, auto| {
+        a.save_action_kinds(&a.editor, auto)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kinds(&app, false),
+        ["source.addMissingImports", "source.organizeImports"]
+    );
+    assert_eq!(kinds(&app, true), ["source.addMissingImports"]);
+    app.editor.insert_char('a');
+    app.save();
+    assert!(app.source_save.is_some());
+    app.editor.insert_char('b');
+    await_source_actions(&mut app);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "abimports\n");
+    app.editor.insert_char('c');
+    app.save();
+    let deadline = app.format_save_deadline.unwrap();
+    assert!(app.drain_lsp_format_at(deadline));
+    assert!(app.source_save.is_none() && app.code_action_request_id.is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcimports\n");
+}
+
+#[test]
+fn save_all_runs_explicit_actions_in_the_background_and_refuses_multi_file_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let active = root.join("other.py");
+    let other = root.join("victim.py");
+    std::fs::write(&active, "active\n").unwrap();
+    std::fs::write(&other, "keepme\n").unwrap();
+    let mut app = app_with_open_file(&root, "m.py", "prior\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        return;
+    }
+    app.code_actions_on_save = serde_json::from_value(serde_json::json!({
+        "source.fixAll":"explicit", "source.otherFiles":true,
+    }))
+    .unwrap();
+    app.editor.insert_char('1');
+    app.editor.open_pinned(&active).unwrap();
+    app.editor.insert_char('2');
+    app.save_all();
+    assert_eq!(app.auto_format_save_queue.len(), 1);
+    assert!(
+        app.status.contains("running source actions"),
+        "{}",
+        app.status
+    );
+    await_source_actions(&mut app);
+    for path in [&active, &file] {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "fixed\n",
+            "{}",
+            app.status
+        );
+    }
+    assert_eq!(app.editor.path.as_deref(), Some(active.as_path()));
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keepme\n");
+    assert_eq!(app.unsaved_count(), 0);
+}
+
+#[test]
+fn source_save_runs_every_matching_action_and_skips_unsupported_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let other = root.join("victim.py");
+    std::fs::write(&other, "keepme\n").unwrap();
+    let mut app = app_with_open_file(&root, "m.py", "start\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    app.code_actions_on_save = serde_json::from_value(serde_json::json!({
+        "source.multiFix": true,
+    }))
+    .unwrap();
+    app.editor.dirty = true;
+    app.save();
+    assert!(app.source_save.is_some());
+    await_source_actions(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "second_first_start\n",
+        "{}",
+        app.status
+    );
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keepme\n");
+}
 
 fn quick_fix_renaming_total(file: &Path) -> crate::lsp::manager::CodeActionItem {
     crate::lsp::manager::CodeActionItem {
         title: String::from("Rename to sum"),
+        kind: None,
         server: String::from("slowrename"),
-        edits: rename_total_to_sum(file),
+        edits: Ok(rename_total_to_sum(file)
+            .into_iter()
+            .map(
+                |(path, edits)| crate::lsp::manager::WorkspaceEditOp::TextEdits {
+                    path,
+                    edits,
+                    version: None,
+                },
+            )
+            .collect()),
         command: None,
         needs_resolve: false,
         resolve_action: None,
@@ -3061,8 +3986,9 @@ fn apply_code_action_guards_baseline_and_reports_edits_or_commands() {
     let (mut app, _file) = app_with_calc_open(&tmp);
     app.apply_code_action(crate::lsp::manager::CodeActionItem {
         title: String::from("Browse gopls feature documentation"),
+        kind: None,
         server: String::from("gopls"),
-        edits: Vec::new(),
+        edits: Ok(Vec::new()),
         command: Some(crate::lsp::manager::CodeActionCommand {
             command: String::from("gopls.doc.features"),
             arguments: Vec::new(),
@@ -4400,6 +5326,11 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     let file = a.path().join("a.rs");
     app.lsp.last_seen.insert(file.clone(), 3);
     app.sync_lsp();
+    // The old root's settings are replaced by the new configuration.
+    app.lsp.settings = std::sync::Arc::new(std::collections::BTreeMap::from([(
+        "old".into(),
+        serde_json::json!({}),
+    )]));
     assert!(app.lsp.synced.is_some());
     app.lsp.last_seen.insert(file.clone(), 3);
     app.lsp.semantic_generation_seen.insert(file.clone(), 500);
@@ -4428,7 +5359,9 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     );
     let crate::app::language_servers::LspState {
         manager,
+        settings,
         last_seen,
+        last_seen_tab,
         synced,
         semantic_generation_seen,
         diagnostics,
@@ -4437,12 +5370,14 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         question,
         paused_for_build,
     } = &app.lsp;
+    assert!(!settings.contains_key("old"));
     assert_eq!(
         manager.as_ref().map(|m| m.workspace_root().to_path_buf()),
         Some(b.path().to_path_buf()),
         "a manager runs at the new root"
     );
     assert!(last_seen.is_empty());
+    assert!(last_seen_tab.is_empty());
     assert!(synced.is_none(), "the new servers have been sent nothing");
     assert!(semantic_generation_seen.is_empty());
     assert!(
@@ -5216,12 +6151,11 @@ fn after_delay_skips_format_and_failing_focus_formatter_still_saves() {
     );
 }
 
-/// #1089: when the same file is open in two splits — dirty in an inactive
-/// split and clean in the focused split — focus-change auto-save must format
-/// and save the dirty split instead of being shadowed by the clean copy.
+/// #1089: focus-change auto-save formats the inactive split even when
+/// the focused copy sharing its file is skipped (#1020).
 #[cfg(unix)]
 #[test]
-fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_split() {
+fn focus_change_auto_save_formats_dirty_inactive_split_beside_focused_split() {
     let tmp = prettier_project(true, PRETTIER_STUB);
     let file = tmp.path().join("app.ts");
 
@@ -5233,13 +6167,12 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
     // Prime focus before editing.
     assert!(!app.tick_auto_save());
 
-    // Edit the first split, then split the editor: the new focused split reads
-    // the clean on-disk copy while the dirty copy moves to the inactive split.
+    // Split after editing. Both tabs show the unsaved text.
     app.editor.lines[1] = String::from("export const b = \"dirty\";");
     app.editor.mark_dirty();
     let dirty_buf_id = app.editor.tab_id;
     app.split_editor();
-    assert!(!app.editor.dirty, "focused split holds clean disk copy");
+    assert!(app.editor.dirty, "split inherits unsaved edits");
     assert_ne!(
         app.editor.tab_id, dirty_buf_id,
         "split must create a distinct buffer_id"
@@ -5252,10 +6185,9 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
         "inactive split still holds the dirty buffer"
     );
 
-    // Leaving the focused split triggers focus-change auto-save on the dirty
-    // inactive split without the clean focused copy shadowing it.
-    app.focus_pane(Pane::Terminal);
-    assert!(app.tick_auto_save());
+    // Run the focus-change sweep while the new split is focused. The
+    // previous tab must format once on behalf of both views.
+    assert!(app.sweep_auto_save(false));
     assert_eq!(app.save_after_format.as_deref(), Some(file.as_path()));
     assert_eq!(app.save_after_format_buffer, Some(dirty_buf_id));
     wait_for_prettier(&mut app);
@@ -5276,11 +6208,8 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
     );
 }
 
-/// An app with `file` open in two splits, a dirty copy in the inactive split
-/// and its clean on-disk copy focused, and focus-change auto-save's LSP
-/// format-on-save in flight for the dirty copy (#1089). The language server
-/// is told to format Rust, so no real one has to answer first. Returns the
-/// app and the dirty copy's `buffer_id`.
+/// Start the first view's format-on-save with another split focused,
+/// so the server must hold the request's text until its reply (#1089).
 fn split_format_on_save_in_flight(tmp: &tempfile::TempDir, file: &std::path::Path) -> (App, u64) {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let lsp = crate::lsp::LspManager::new(tmp.path().to_path_buf()).unwrap();
@@ -5292,25 +6221,20 @@ fn split_format_on_save_in_flight(tmp: &tempfile::TempDir, file: &std::path::Pat
     app.focus_pane(Pane::Editor);
     assert!(!app.tick_auto_save());
 
-    // Edit the first split, then split so the focused split holds the clean
-    // on-disk copy while the dirty copy moves to the inactive split.
+    // The newly focused copy shares this edit.
     app.editor.lines[0] = String::from("fn main() { let dirty = 2; }");
     app.editor.mark_dirty();
     let dirty_buf_id = app.editor.tab_id;
     app.split_editor();
-    assert!(!app.editor.dirty);
-
-    // Focus change triggers LSP format-on-save targeting `dirty_buf_id`.
-    app.focus_pane(Pane::Terminal);
-    assert!(app.tick_auto_save());
+    assert!(app.editor.dirty);
+    // Leaving the first pane triggers LSP format-on-save for its tab.
+    assert!(app.sweep_auto_save(false));
     assert_eq!(app.format_request_buffer, Some(dirty_buf_id));
     (app, dirty_buf_id)
 }
 
-/// #1089: when LSP formatting targets a dirty inactive split behind a clean
-/// focused split of the same file, `sync_lsp()` must hold that path back until
-/// the format request settles so the clean focused split cannot overwrite the
-/// server's text mid-format and cause `land_format` to clobber unsaved edits.
+/// #1089: an inactive view's request holds the path until formatting
+/// completes. The server then sees the text just saved in both splits.
 #[test]
 fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5334,7 +6258,7 @@ fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
     );
 
     // Calling `sync_lsp()` while formatting is still in flight must NOT
-    // overwrite the server with the clean focused split's text.
+    // overwrite the server with the focused split's text.
     app.sync_lsp();
     assert_eq!(
         app.lsp
@@ -5344,7 +6268,7 @@ fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
             .synced_text_for_test(&file)
             .as_deref(),
         Some("fn main() { let dirty = 2; }\n"),
-        "sync_lsp must not clobber the server's text with the clean split mid-format"
+        "sync_lsp must not clobber the server's text with the other split mid-format"
     );
 
     // Once formatting lands, the hold releases and the next `sync_lsp()`
@@ -5359,7 +6283,7 @@ fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
             .unwrap()
             .synced_text_for_test(&file)
             .as_deref(),
-        Some("fn main() { let clean = 1; }\n")
+        Some("fn main() { let dirty = 2; }\n")
     );
 }
 
@@ -5390,7 +6314,7 @@ fn restarting_language_servers_mid_split_format_releases_its_hold() {
     app.sync_lsp();
     assert_eq!(
         server_text(&app, &file).as_deref(),
-        Some("fn main() { let clean = 1; }\n"),
+        Some("fn main() { let dirty = 2; }\n"),
         "the restarted servers get the file's primary copy"
     );
 }

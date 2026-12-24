@@ -28,10 +28,26 @@ pub(super) fn go_cmd<S: AsRef<std::ffi::OsStr>>(root: &Path, args: &[S]) -> Comm
 pub(super) fn run_go<S: AsRef<str>>(tx: &EpochTx, root: &Path, args: &[S]) -> Option<bool> {
     let modules = crate::testing::gotest::Modules::of(root);
     let cmd = go_cmd(root, &modules.expand(args));
+    let mut pending = BTreeMap::new();
     run_streaming_shown(tx, cmd, crate::testing::gotest::shown, |line| {
-        crate::testing::gotest::parse_event(&modules, line)
-            .into_iter()
-            .collect()
+        if let Some((name, output)) = crate::testing::gotest::assertion_output(&modules, line) {
+            pending.insert(name, output);
+        }
+        if let Some(case) = crate::testing::gotest::parse_event(&modules, line) {
+            let output = pending.remove(&case.name);
+            if case.status == TestStatus::Failed
+                && let Some(detail) = output
+                    .as_deref()
+                    .and_then(|s| crate::testing::failure_site::Failure::read(root, s))
+            {
+                let name = case.name.clone();
+                tx.send(TestResponse::Case(case));
+                tx.send(TestResponse::Failure(name, detail));
+                return Vec::new();
+            }
+            return vec![case];
+        }
+        Vec::new()
     })
 }
 
