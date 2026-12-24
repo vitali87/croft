@@ -273,7 +273,11 @@ impl Editor {
             }
             // Media (#183): header-probed info card; junk with a media
             // extension falls through to the binary path.
-            if crate::media::extension_is_media(ext) && self.open_media_preview(path).is_ok() {
+            // A TypeScript source must not pay for a media probe. Transport
+            // streams use the signature check below on the normal read.
+            let media_ext =
+                crate::media::extension_is_media(ext) && !ext.eq_ignore_ascii_case("ts");
+            if media_ext && self.open_media_preview(path).is_ok() {
                 return Ok(());
             }
             // SQLite (#182): by extension here, by magic below.
@@ -395,6 +399,14 @@ impl Editor {
             // BINARY file opens fine (#172). Only text — which the
             // editor genuinely must hold in memory — keeps the guard.
             let head = read_file_head(path)?;
+            if !self.force_text
+                && crate::media::has_media_magic(&head)
+                && self
+                    .open_media_preview_from_bytes(path, &head, meta.len())
+                    .is_ok()
+            {
+                return Ok(());
+            }
             // A gzip is judged by what it decompresses to, not by its own
             // size (#1469): a 60 MiB rotated log can hold far less than
             // the decompressed-size cap.
@@ -440,6 +452,14 @@ impl Editor {
             anyhow::bail!("File too large ({} bytes)", meta.len());
         }
         let bytes = std::fs::read(path)?;
+        if !self.force_text
+            && crate::media::has_media_magic(&bytes)
+            && self
+                .open_media_preview_from_bytes(path, &bytes, bytes.len() as u64)
+                .is_ok()
+        {
+            return Ok(());
+        }
         // Content routing (#174): the extension gave no answer, or lied
         // and fell through above. Try the sniffed kind's viewer; any
         // failure falls back to the text/binary path below, whose hex
@@ -726,6 +746,7 @@ impl Editor {
         // the bump the server keeps analysing the old text and never sends
         // fresh semantic tokens — codeberg issue #39).
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         // A same-path reload diffs the marks across the new text; opening a
         // different file only clamps its marks and seeds its shadow.
         self.sync_bookmarks_to_buffer();
@@ -998,6 +1019,7 @@ impl Editor {
         self.git_baseline_for = None;
         self.git_index_for = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         self.sync_bookmarks_to_buffer();
         self.recompute_highlights();
         Ok(())
@@ -1454,6 +1476,17 @@ impl Editor {
     }
 
     pub(super) fn save_to_disk_for(&mut self, reason: SaveReason) -> Result<SaveOutcome> {
+        let _sync_lock = self
+            .path
+            .as_deref()
+            .filter(|p| crate::config_sync::is_syncable_config_path(p))
+            .map(|p| {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                crate::config_sync::lock_file(p)
+            })
+            .transpose()?;
         if self.disk_changed_externally() {
             // A file deleted on disk holds no external edit to clobber, so an
             // explicit save puts it back, as VS Code does (#900). Auto save
@@ -1478,6 +1511,17 @@ impl Editor {
     /// buffer with both problems still reports `EncodingLoss` here and needs
     /// `lossy_save_armed` on top.
     pub fn save_to_disk_force(&mut self) -> Result<SaveOutcome> {
+        let _sync_lock = self
+            .path
+            .as_deref()
+            .filter(|p| crate::config_sync::is_syncable_config_path(p))
+            .map(|p| {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                crate::config_sync::lock_file(p)
+            })
+            .transpose()?;
         self.write_buffer_to_disk(SaveReason::Explicit)
     }
 
@@ -1691,6 +1735,14 @@ impl Editor {
     }
 
     pub(super) fn write_buffer_to_disk(&mut self, reason: SaveReason) -> Result<SaveOutcome> {
+        if self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| md.notebook_editing.is_some())
+            && !self.commit_notebook_edit()
+        {
+            anyhow::bail!("Could not save the edited notebook cell");
+        }
         // Preview tabs (image/PDF, sheet, diff, hex) hold the whole-
         // buffer-swap PLACEHOLDER in `lines`, not the file's content:
         // serialising it truncated the previewed file to nothing (#185).
@@ -1806,6 +1858,14 @@ impl Editor {
     /// fixes applied to the buffer first, as a save applies them. None when
     /// writing them would lose characters (see `SaveOutcome::EncodingLoss`).
     pub fn prepare_bytes_for_save(&mut self) -> Option<Vec<u8>> {
+        if self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| md.notebook_editing.is_some())
+            && !self.commit_notebook_edit()
+        {
+            return None;
+        }
         self.apply_editorconfig_on_save(SaveReason::Explicit);
         let content = self.content_for_disk();
         let (encoded, had_errors) = self.encode_for_disk(&content);

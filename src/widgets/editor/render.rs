@@ -2617,6 +2617,33 @@ impl RowCells {
         }
     }
 
+    /// Buffer boundary nearest a box edge, with ties going right. A
+    /// point inside a hint belongs to its anchor. A grapheme's trailing
+    /// scalars share one cell boundary and must stay with its first scalar.
+    pub(super) fn nearest_col(&self, cell: usize, end: usize) -> usize {
+        if self.before.is_empty() && self.hints.is_empty() {
+            return (self.start + cell).min(end);
+        }
+        let (mut lo, mut hi) = (self.start.min(end), end);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.cell(mid) < cell {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo > self.start
+            && cell.saturating_sub(self.cell(lo - 1)) < self.caret(lo).saturating_sub(cell)
+        {
+            return lo - 1;
+        }
+        while lo < end && self.text_before(lo + 1) == self.text_before(lo) {
+            lo += 1;
+        }
+        lo
+    }
+
     /// The first cell of the character at `col`: right of a hint anchored at
     /// or before it.
     pub(super) fn cell(&self, col: usize) -> usize {

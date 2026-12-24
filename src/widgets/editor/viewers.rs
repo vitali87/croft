@@ -1333,22 +1333,42 @@ impl Editor {
         Ok(())
     }
 
-    /// Media info view (#183): header-probed properties rendered as a
-    /// markdown card, with an ffmpeg poster frame when available. On the
-    /// launch path before the first frame, extra seeks past the 512 KiB head
-    /// window are deferred to a background job so startup stays non-blocking
-    /// (#1111).
+    /// Show the bounded Rust header card immediately. Any extra reads,
+    /// stream details and poster extraction run after the first frame.
     pub(super) fn open_media_preview(&mut self, path: &Path) -> Result<()> {
-        let (info, needs_full_probe) =
-            crate::media::probe_deferred(path, crate::startup_gate::first_frame_pending())
-                .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        let (info, needs_full_probe) = crate::media::probe_deferred(path, true)
+            .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        self.install_media_preview(path, info, needs_full_probe)
+    }
+
+    /// Like [`Self::open_media_preview`], building the initial card from bytes
+    /// already read by the opener so content-sniffed files never reopen or
+    /// reread disk before the first frame (#1590).
+    pub(super) fn open_media_preview_from_bytes(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        file_len: u64,
+    ) -> Result<()> {
+        let (info, needs_full_probe) = crate::media::probe_bytes(bytes, file_len)
+            .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        self.install_media_preview(path, info, needs_full_probe)
+    }
+
+    fn install_media_preview(
+        &mut self,
+        path: &Path,
+        info: crate::media::MediaInfo,
+        needs_full_probe: bool,
+    ) -> Result<()> {
         let (md_text, scratch) = Self::media_card_markdown(path, &info);
         let width = self.preview_table_width();
+        let allow_inline_images = !self.cell_images;
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md_text,
             self.theme,
             &mut self.registry,
-            scratch.as_deref(),
+            scratch.as_deref().filter(|_| allow_inline_images),
             width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
@@ -1366,6 +1386,11 @@ impl Editor {
             wrap_key: (0, 0),
             last_area: Rect::default(),
             notebook: false,
+            notebook_cells: Vec::new(),
+            notebook_selected: 0,
+            notebook_editing: None,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
             media: true,
             source_map: Vec::new(),
@@ -1375,39 +1400,34 @@ impl Editor {
             follows: None,
             built_width: width,
             has_tables,
-            table_source: has_tables.then_some(md_text),
+            table_source: Some(md_text),
+            built_inline_images: allow_inline_images,
         });
-        if needs_full_probe {
-            let owned = path.to_path_buf();
-            self.media_probe = crate::jobs::Job::spawn(
-                "media-probe",
-                crate::jobs::Start::AfterFirstFrame,
-                move || {
-                    let info = crate::media::probe(&owned);
-                    (owned, info)
-                },
-            )
-            .ok();
-        }
+        let owned = path.to_path_buf();
+        self.media_probe = crate::jobs::Job::spawn_stoppable(
+            "media-probe",
+            crate::jobs::Start::AfterFirstFrame,
+            move |unwanted| {
+                let details = crate::media::details(&owned, info, needs_full_probe, unwanted);
+                (owned, details)
+            },
+        )
+        .ok();
         self.status = format!("Opened media info {}", path.display());
         Ok(())
     }
 
-    /// The media card's markdown and the scratch directory its poster
-    /// frame goes to: only video containers extract one, so audio
-    /// containers never touch the temp directory.
+    /// Use the worker's poster directory when resolving image paths.
     fn media_card_markdown(
         path: &Path,
         info: &crate::media::MediaInfo,
     ) -> (String, Option<PathBuf>) {
-        let scratch = if info.width.is_some() {
-            crate::paths::media_scratch_dir().ok()
-        } else {
-            None
-        };
-        let md_text =
-            crate::media::to_markdown(path, info, scratch.as_deref().unwrap_or(Path::new("")));
-        (md_text, scratch)
+        let scratch = info
+            .poster
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned);
+        (crate::media::to_markdown(path, info), scratch)
     }
 
     /// Apply a completed deferred media probe once it lands after the first
@@ -1427,12 +1447,13 @@ impl Editor {
                 }
                 let (md_text, scratch) = Self::media_card_markdown(&probe_path, &info);
                 let width = self.preview_table_width();
+                let allow_inline_images = !self.cell_images;
                 let (lines, images, has_tables) =
                     crate::markdown::render_markdown_with_images_at_width(
                         &md_text,
                         self.theme,
                         &mut self.registry,
-                        scratch.as_deref(),
+                        scratch.as_deref().filter(|_| allow_inline_images),
                         width.map(usize::from),
                     );
                 if let Some(md) = self.markdown_preview.as_mut() {
@@ -1441,7 +1462,8 @@ impl Editor {
                     md.wrap_key = (0, 0);
                     md.built_width = width;
                     md.has_tables = has_tables;
-                    md.table_source = has_tables.then_some(md_text);
+                    md.table_source = Some(md_text);
+                    md.built_inline_images = allow_inline_images;
                 }
                 true
             }
@@ -1470,12 +1492,13 @@ impl Editor {
         })
         .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
         let width = self.preview_table_width();
+        let allow_inline_images = !self.cell_images;
         let (lines, images, _, _, links, has_tables) =
             crate::markdown::render_markdown_mapped_at_width(
                 &md,
                 self.theme,
                 &mut self.registry,
-                scratch.as_deref(),
+                scratch.as_deref().filter(|_| allow_inline_images),
                 crate::markdown::BlockOutputs::new(),
                 width.map(usize::from),
             );
@@ -1494,6 +1517,11 @@ impl Editor {
             wrap_key: (0, 0),
             last_area: Rect::default(),
             notebook: false,
+            notebook_cells: Vec::new(),
+            notebook_selected: 0,
+            notebook_editing: None,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
             media: false,
             source_map: Vec::new(),
@@ -1503,7 +1531,8 @@ impl Editor {
             follows: None,
             built_width: width,
             has_tables,
-            table_source: has_tables.then_some(md),
+            table_source: Some(md),
+            built_inline_images: allow_inline_images,
         });
         self.status = format!("Opened document {}", path.display());
         Ok(())
@@ -2065,7 +2094,6 @@ impl Editor {
                 );
                 std::fs::write(&path, &bytes)
                     .map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
-                view.dirty = false;
                 view.cell_edits.clear();
                 self.status = format!("Saved {}", path.display());
             }
@@ -2141,7 +2169,6 @@ impl Editor {
                 view.warning_revision = view.confirm_formulas.then_some(report.revision);
                 if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
                     view.cell_edits.clear();
-                    view.dirty = false;
                     self.status = format!(
                         "Saved {} ({} cell{})",
                         path.display(),
@@ -2163,7 +2190,6 @@ impl Editor {
                                 || report.array_blocked.contains(&address)
                         })
                     });
-                    view.dirty = true;
                     self.status = format!(
                         "Saved {} cell{}; {} formula cell{} kept ({}) - Cmd+S again overwrites the formulas",
                         report.written,
@@ -2205,6 +2231,7 @@ impl Editor {
                     .map(|(si, s)| (s.name.as_str(), si))
                     .collect();
                 let mut shown: std::collections::BTreeMap<usize, Vec<_>> = Default::default();
+                let mut skipped = Vec::new();
                 for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
                     let Some(&si) = index.get(sheet_name.as_str()) else {
                         continue;
@@ -2218,17 +2245,41 @@ impl Editor {
                         continue;
                     };
                     let row = r.checked_sub(1);
-                    if row.is_some_and(|r| view.cell_edits.contains(&(si, r, c))) {
+                    if let Some(r) = row
+                        && view.cell_edits.contains(&(si, r, c))
+                    {
+                        skipped.push(((si, r, c), formula));
                         continue;
                     }
                     let display = crate::sheet::formula_display(formula);
                     shown.entry(si).or_default().push((row, c, display));
+                }
+                let mut overwritten = Vec::new();
+                for (sheet_name, row_1based, col_1based, formula) in report.overwritten_formulas {
+                    let Some(&si) = index.get(sheet_name.as_str()) else {
+                        continue;
+                    };
+                    let (top, left) = view.sheets[si].origin;
+                    let (Some(r), Some(c)) = (
+                        row_1based.checked_sub(top + 2).map(|v| v as usize),
+                        col_1based.checked_sub(left + 1).map(|v| v as usize),
+                    ) else {
+                        continue;
+                    };
+                    overwritten.push(((si, r, c), formula));
+                }
+                for (cell, formula) in skipped {
+                    view.refresh_undo_formula(cell, formula);
+                }
+                for (cell, formula) in overwritten {
+                    view.record_overwritten_formula(cell, formula);
                 }
                 for (si, cells) in shown {
                     view.sheets[si].set_cells(cells);
                 }
             }
         }
+        view.saved_grid();
         self.overwrite_protected_armed = false;
         let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);
         self.disk_stamp = Self::disk_stamp_of(&path);
@@ -2245,7 +2296,12 @@ impl Editor {
         let edit = view.editing.as_ref()?;
         let data = view.sheets.get(view.current_sheet)?;
         let (r, c) = (data.cur_row, data.cur_col);
-        (data.cell(r, c) != edit.value).then_some((view.current_sheet, r, c, edit.value.as_str()))
+        (data.cell_value(r, c) != edit.value).then_some((
+            view.current_sheet,
+            r,
+            c,
+            edit.value.as_str(),
+        ))
     }
 
     /// What hot exit and the update relaunch keep of a grid's unsaved
@@ -2317,6 +2373,33 @@ impl Editor {
         }
     }
 
+    /// Restored xlsx formulas queued for save alongside [`Self::sheet_backup`],
+    /// so hot exit and update relaunch keep formula definitions and attributes
+    /// instead of saving them back as literal strings.
+    pub fn sheet_formula_backup(&self) -> Vec<crate::sheet::SheetFormulaEdit> {
+        let Some(view) = self.sheet.as_ref() else {
+            return Vec::new();
+        };
+        if view.kind != crate::sheet::SheetKind::Xlsx {
+            return Vec::new();
+        }
+        let pending = self.sheet_pending_cell();
+        view.cell_edits
+            .iter()
+            .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
+            .filter_map(|&(s, r, c)| {
+                let data = view.sheets.get(s)?;
+                let formula = data.formulas.get(&(r, c))?;
+                Some((
+                    data.name.clone(),
+                    r + data.origin.0 as usize,
+                    c + data.origin.1 as usize,
+                    formula.clone(),
+                ))
+            })
+            .collect()
+    }
+
     /// Put a grid's backed-up edits (#1593) over the file just opened in
     /// it, as unsaved edits: a CSV/TSV's text re-read into the grid, an
     /// xlsx's cells set again and queued for its save. Returns the xlsx
@@ -2327,6 +2410,18 @@ impl Editor {
         &mut self,
         text: Option<&str>,
         cells: &[SheetCellEdit],
+        workbook_coordinates: bool,
+    ) -> Vec<SheetCellEdit> {
+        self.restore_sheet_edits_with_formulas(text, cells, &[], workbook_coordinates)
+    }
+
+    /// Like [`Self::restore_sheet_edits`], also restoring any queued xlsx
+    /// [`crate::sheet::SavedFormula`] metadata attached to recovered cells.
+    pub fn restore_sheet_edits_with_formulas(
+        &mut self,
+        text: Option<&str>,
+        cells: &[SheetCellEdit],
+        formulas: &[crate::sheet::SheetFormulaEdit],
         workbook_coordinates: bool,
     ) -> Vec<SheetCellEdit> {
         let Some(view) = self.sheet.as_mut() else {
@@ -2357,7 +2452,7 @@ impl Editor {
             }
             (crate::sheet::SheetKind::Xlsx, _) if !cells.is_empty() => {
                 for cell in cells {
-                    let (name, r, c, value) = cell;
+                    let (name, orig_r, orig_c, value) = cell;
                     let Some((s, r, c)) = view.sheets.iter().enumerate().find_map(|(s, data)| {
                         if data.name != *name {
                             return None;
@@ -2367,10 +2462,10 @@ impl Editor {
                         } else {
                             data.value_origin?
                         };
-                        let r = r
+                        let r = orig_r
                             .checked_add(old.0 as usize)?
                             .checked_sub(data.origin.0 as usize)?;
-                        let c = c
+                        let c = orig_c
                             .checked_add(old.1 as usize)?
                             .checked_sub(data.origin.1 as usize)?;
                         (r < data.rows.len() && c < data.col_widths.len()).then_some((s, r, c))
@@ -2379,6 +2474,12 @@ impl Editor {
                         continue;
                     };
                     view.sheets[s].set_cell(r, c, value.clone());
+                    if let Some((_, _, _, saved)) = formulas
+                        .iter()
+                        .find(|(fnm, fr, fc, _)| fnm == name && fr == orig_r && fc == orig_c)
+                    {
+                        view.sheets[s].formulas.insert((r, c), saved.clone());
+                    }
                     if !view.cell_edits.contains(&(s, r, c)) {
                         view.cell_edits.push((s, r, c));
                     }
@@ -2783,16 +2884,18 @@ impl Editor {
         // md.images pointing at anchors into the REPLACED lines, and
         // the wrap-key recompute then sliced with stale first_line
         // values - an out-of-range panic on a theme switch.
+        let allow_inline_images = !self.cell_images;
         let base = self
             .path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            .as_deref()
+            .filter(|_| allow_inline_images)
+            .and_then(Path::parent);
         let (lines, images, runnables, source_map, links, has_tables) =
             crate::markdown::render_markdown_mapped_at_width(
                 text,
                 self.theme,
                 &mut self.registry,
-                base.as_deref(),
+                base,
                 self.md_outputs.clone(),
                 width.map(usize::from),
             );
@@ -2806,7 +2909,8 @@ impl Editor {
             md.follows = follows;
             md.built_width = width;
             md.has_tables = has_tables;
-            md.table_source = (follows.is_some() && has_tables).then(|| text.to_string());
+            md.table_source = follows.is_some().then(|| text.to_string());
+            md.built_inline_images = allow_inline_images;
             // The visual-row caches (images, play glyphs, scroll sync) are
             // keyed on `(built_seq, width)`, and a preview following another
             // pane rebuilds with its own `built_seq` unchanged (#1605
@@ -2817,17 +2921,19 @@ impl Editor {
         }
     }
 
-    /// Re-render a preview containing tables when the pane width changes
-    /// (#1056), keeping side-preview and docx/media sources intact.
-    fn refit_markdown_preview_tables(&mut self, width: u16) {
+    /// Re-render a preview when table fit width or inline-image capability
+    /// changes (#1056, #970), keeping side-preview and docx/media sources intact.
+    fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
         let Some(md) = self.markdown_preview.as_ref() else {
             return;
         };
+        let allow_inline_images = !self.cell_images;
         if md.doc_path.is_some() {
             let is_media = md.media;
             let Some(source) = md.table_source.clone() else {
                 if let Some(md) = self.markdown_preview.as_mut() {
-                    md.built_width = Some(width);
+                    md.built_width = width;
+                    md.built_inline_images = allow_inline_images;
                 }
                 return;
             };
@@ -2841,9 +2947,9 @@ impl Editor {
                     &source,
                     self.theme,
                     &mut self.registry,
-                    scratch.as_deref(),
+                    scratch.as_deref().filter(|_| allow_inline_images),
                     crate::markdown::BlockOutputs::new(),
-                    Some(usize::from(width)),
+                    width.map(usize::from),
                 );
             if let Some(md) = self.markdown_preview.as_mut() {
                 md.lines = lines;
@@ -2852,21 +2958,23 @@ impl Editor {
                 }
                 md.images = images;
                 md.has_tables = has_tables;
-                md.built_width = Some(width);
+                md.built_width = width;
+                md.built_inline_images = allow_inline_images;
                 md.wrap_key = (0, 0);
             }
             return;
         }
         if let Some(follows) = md.follows {
             if let Some(source) = md.table_source.clone() {
-                self.rebuild_markdown_preview_from_at_width(&source, Some(follows), Some(width));
+                self.rebuild_markdown_preview_from_at_width(&source, Some(follows), width);
             } else if let Some(md) = self.markdown_preview.as_mut() {
-                md.built_width = Some(width);
+                md.built_width = width;
+                md.built_inline_images = allow_inline_images;
             }
             return;
         }
         let text = self.lines.join("\n");
-        self.rebuild_markdown_preview_from_at_width(&text, None, Some(width));
+        self.rebuild_markdown_preview_from_at_width(&text, None, width);
     }
 
     /// Whether this buffer is a plain `.log` file shown as text (#1537): no
@@ -2928,6 +3036,7 @@ impl Editor {
     /// Markdown: Toggle Preview (Cmd/Ctrl+Shift+V). Returns false when the
     /// active tab is not a Markdown text buffer (the caller reports why).
     pub fn toggle_markdown_preview(&mut self) -> bool {
+        self.commit_notebook_edit();
         if let Some(md) = self.markdown_preview.take() {
             // Back to the source where the preview was (#619).
             if let Some(line) = md.source_line_at_top() {
@@ -2952,17 +3061,19 @@ impl Editor {
             return false;
         }
         let text = self.lines.join("\n");
+        let allow_inline_images = !self.cell_images;
         let base = self
             .path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            .as_deref()
+            .filter(|_| allow_inline_images)
+            .and_then(Path::parent);
         let width = self.preview_table_width();
         let (lines, images, runnables, source_map, links, has_tables) =
             crate::markdown::render_markdown_mapped_at_width(
                 &text,
                 self.theme,
                 &mut self.registry,
-                base.as_deref(),
+                base,
                 self.md_outputs.clone(),
                 width.map(usize::from),
             );
@@ -2982,6 +3093,11 @@ impl Editor {
             wrap_key: (0, 0),
             last_area: Rect::default(),
             notebook: false,
+            notebook_cells: Vec::new(),
+            notebook_selected: 0,
+            notebook_editing: None,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: None,
             media: false,
             source_map,
@@ -2992,8 +3108,133 @@ impl Editor {
             built_width: width,
             has_tables,
             table_source: None,
+            built_inline_images: allow_inline_images,
         });
         true
+    }
+
+    /// Include a pending cell in hot-exit recovery without closing its editor.
+    pub(crate) fn text_with_notebook_edit(&self) -> String {
+        let text = self.lines.join("\n");
+        if let Some(ed) = self
+            .markdown_preview
+            .as_ref()
+            .and_then(|m| m.notebook_editing.as_ref())
+            && ed.dirty
+            && let Some((mut next, _)) = crate::notebook_edit::apply_cell_editor(&text, ed)
+        {
+            // The editor tracks the final newline separately from its lines.
+            if next.ends_with('\n') {
+                next.pop();
+            }
+            return next;
+        }
+        text
+    }
+
+    /// Pending dirty inline cell draft when the backing JSON is temporarily
+    /// invalid and cannot overlay it, so session capture can preserve it
+    /// separately rather than dropping pending source (#1048).
+    pub(crate) fn unapplied_notebook_draft(&self) -> Option<String> {
+        let ed = self
+            .markdown_preview
+            .as_ref()
+            .and_then(|m| m.notebook_editing.as_ref())?;
+        if !ed.dirty {
+            return None;
+        }
+        let text = self.lines.join("\n");
+        crate::notebook_edit::apply_cell_editor(&text, ed)
+            .is_none()
+            .then(|| ed.text())
+    }
+
+    /// Commit one source change on top of the latest outputs, not the JSON
+    /// that was current when the user entered the cell.
+    pub(crate) fn commit_notebook_edit(&mut self) -> bool {
+        let Some(ed) = self
+            .markdown_preview
+            .as_mut()
+            .and_then(|md| md.notebook_editing.take())
+        else {
+            return false;
+        };
+        let mut committed_idx = None;
+        if ed.dirty {
+            let text = self.lines.join("\n");
+            let Some((next, idx)) = crate::notebook_edit::apply_cell_editor(&text, &ed) else {
+                self.markdown_preview.as_mut().unwrap().notebook_editing = Some(ed);
+                return false;
+            };
+            committed_idx = Some(idx);
+            // The undo snapshot should restore the state of the backing file.
+            self.set_dirty(ed.backing_dirty);
+            self.replace_all_lines(next.lines().map(str::to_string).collect());
+        }
+        self.rebuild_notebook_preview();
+        if let (Some(idx), Some(md)) = (committed_idx, self.markdown_preview.as_mut())
+            && !md.notebook_cells.is_empty()
+        {
+            md.notebook_selected = idx.min(md.notebook_cells.len() - 1);
+        }
+        true
+    }
+
+    /// Rehighlight the cell on a keystroke. Re-parsing the notebook and
+    /// decoding all its image outputs for every character is prohibitive.
+    pub(crate) fn refresh_notebook_edit(&mut self) {
+        let Some(md) = self.markdown_preview.as_mut() else {
+            return;
+        };
+        let Some(ed) = md.notebook_editing.as_mut() else {
+            return;
+        };
+        let start = ed.first_edit_line;
+        let end = start + ed.rendered_len;
+        let new = ed.render_lines(self.theme, &mut self.registry);
+        if new.len() != ed.rendered_len {
+            let shift = |line: &mut usize| {
+                if *line >= end {
+                    *line = *line - ed.rendered_len + new.len();
+                }
+            };
+            for (a, b) in &mut md.notebook_cells {
+                shift(a);
+                shift(b);
+            }
+            for img in &mut md.images {
+                shift(&mut img.first_line);
+            }
+            for run in &mut md.runnables {
+                shift(&mut run.first_line);
+            }
+        }
+        ed.rendered_len = new.len();
+        md.lines.splice(start..end, new);
+        md.wrap_key = (0, 0);
+        ed.reveal_caret = true;
+        ed.dirty = ed.text() != ed.original;
+        ed.edit_rev = ed.edit_rev.wrapping_add(1);
+        ed.last_edit_at = Some(std::time::Instant::now());
+        let dirty = ed.dirty || ed.backing_dirty;
+        self.set_dirty(dirty);
+    }
+
+    /// Replace the notebook's backing JSON lines while an inline cell editor
+    /// may be open (kernel outputs, kernelspec selection): records the backing
+    /// file as dirty independently of the draft so reverting the draft or
+    /// undoing a source commit never clears an unsaved backing change (#1048).
+    pub(crate) fn replace_notebook_backing_lines(&mut self, lines: Vec<String>) {
+        if let Some(ed) = self
+            .markdown_preview
+            .as_mut()
+            .and_then(|md| md.notebook_editing.as_mut())
+        {
+            let before = ed.backing_dirty;
+            ed.backing_dirty = true;
+            self.set_dirty(before);
+        }
+        self.replace_all_lines(lines);
     }
 
     /// Build (or rebuild) the rendered notebook view (#180) over the
@@ -3012,7 +3253,7 @@ impl Editor {
     pub(crate) fn apply_notebook_outputs(&mut self, doc: &serde_json::Value, running: Vec<usize>) {
         let text = crate::notebook_kernel::render(doc);
         self.notebook_running = running;
-        self.replace_all_lines(text.split('\n').map(str::to_string).collect());
+        self.replace_notebook_backing_lines(text.lines().map(str::to_string).collect());
         if let Some(scroll) = self
             .markdown_preview
             .as_ref()
@@ -3026,6 +3267,49 @@ impl Editor {
     }
 
     fn show_notebook(&mut self, doc: &serde_json::Value, has_images: bool) -> bool {
+        let prev_selected = self
+            .markdown_preview
+            .as_ref()
+            .filter(|m| m.notebook)
+            .map_or(0, |m| m.notebook_selected);
+        let mut prev_editing = self
+            .markdown_preview
+            .as_mut()
+            .filter(|m| m.notebook)
+            .and_then(|m| m.notebook_editing.take());
+        let prev_area = self
+            .markdown_preview
+            .as_ref()
+            .filter(|m| m.notebook)
+            .map_or(Rect::default(), |m| m.last_area);
+        let cell_total = doc
+            .get("cells")
+            .and_then(|cs| cs.as_array())
+            .map_or(0, Vec::len);
+        let mut selected = if cell_total == 0 {
+            0
+        } else {
+            prev_selected.min(cell_total - 1)
+        };
+        if let Some(ed) = prev_editing.as_mut() {
+            match crate::notebook_edit::reconcile_cell_target(doc, ed) {
+                crate::notebook_edit::CellTarget::Index(new_idx) => {
+                    ed.cell_index = new_idx;
+                    ed.original_cell_count = cell_total;
+                    ed.detached = false;
+                    selected = new_idx;
+                }
+                crate::notebook_edit::CellTarget::Detached { insert_at } => {
+                    if ed.dirty {
+                        ed.detached = true;
+                        ed.cell_index = insert_at;
+                        ed.original_cell_count = cell_total;
+                    } else {
+                        prev_editing = None;
+                    }
+                }
+            }
+        }
         let base = self
             .path
             .as_ref()
@@ -3038,16 +3322,24 @@ impl Editor {
         } else {
             None
         };
-        let Some((lines, images, runnables)) = crate::notebook::render_value(
-            doc,
-            self.theme,
-            &mut self.registry,
-            base.as_deref(),
-            scratch.as_deref().unwrap_or(Path::new("")),
-            &self.notebook_running,
-        ) else {
+        let Some((lines, images, runnables, notebook_cells, edit_first_line)) =
+            crate::notebook::render_with_cells(
+                doc,
+                self.theme,
+                &mut self.registry,
+                base.as_deref(),
+                scratch.as_deref().unwrap_or(Path::new("")),
+                &self.notebook_running,
+                (cell_total > 0).then_some(selected),
+                prev_editing.as_ref(),
+            )
+        else {
             return false;
         };
+        if let (Some(ed), Some(line)) = (prev_editing.as_mut(), edit_first_line) {
+            ed.first_edit_line = line;
+            ed.rendered_len = ed.lines.len();
+        }
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
             rows: Vec::new(),
             selection: None,
@@ -3060,8 +3352,13 @@ impl Editor {
             runnables,
             run_rows: Vec::new(),
             wrap_key: (0, 0),
-            last_area: Rect::default(),
+            last_area: prev_area,
             notebook: true,
+            notebook_cells,
+            notebook_selected: selected,
+            notebook_editing: prev_editing,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: None,
             media: false,
             source_map: Vec::new(),
@@ -3072,15 +3369,16 @@ impl Editor {
             built_width: None,
             has_tables: false,
             table_source: None,
+            built_inline_images: !self.cell_images,
         });
         true
     }
 
     /// Rebuild the notebook view (#180) from the buffer, keeping its
-    /// scroll. A document that no longer parses drops to the raw text
-    /// (#199 review): keeping the stale render would repaint and re-fail
-    /// every frame.
-    pub(super) fn rebuild_notebook_preview(&mut self) {
+    /// scroll, selected cell, and active inline cell editor (#1048). A
+    /// document that no longer parses drops to the raw text (#199 review):
+    /// keeping the stale render would repaint and re-fail every frame.
+    pub fn rebuild_notebook_preview(&mut self) {
         let scroll = self.markdown_preview.as_ref().map_or(0, |m| m.scroll);
         if self.build_notebook_preview() {
             if let Some(md) = self.markdown_preview.as_mut() {
@@ -3427,11 +3725,21 @@ impl Editor {
             ..inner
         };
         let target_width = (text_area.width > 0).then_some(text_area.width);
+        let inline_images = !self.cell_images;
         let stale = self
             .markdown_preview
             .as_ref()
             .is_some_and(|md| md.built_seq != self.edit_seq);
         let is_nb = self.markdown_preview.as_ref().is_some_and(|md| md.notebook);
+        let inline_changed = self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| !md.notebook && md.built_inline_images != inline_images);
+        let width_changed = target_width.is_some_and(|w| {
+            self.markdown_preview
+                .as_ref()
+                .is_some_and(|md| !md.notebook && md.has_tables && md.built_width != Some(w))
+        });
         if stale && is_nb {
             // A JSON made invalid by the edit drops to the raw text.
             self.rebuild_notebook_preview();
@@ -3440,13 +3748,8 @@ impl Editor {
             // images list pointing at STALE anchors after a live edit.
             let text = self.lines.join("\n");
             self.rebuild_markdown_preview_from_at_width(&text, None, target_width);
-        } else if let Some(w) = target_width
-            && self
-                .markdown_preview
-                .as_ref()
-                .is_some_and(|md| !md.notebook && md.has_tables && md.built_width != Some(w))
-        {
-            self.refit_markdown_preview_tables(w);
+        } else if inline_changed || width_changed {
+            self.refit_markdown_preview_layout(target_width);
         }
         let Some(md) = self.markdown_preview.as_mut() else {
             return;
@@ -3454,7 +3757,15 @@ impl Editor {
         if text_area.width == 0 {
             return;
         }
-        let para = Paragraph::new(Text::from(md.lines.clone())).wrap(Wrap { trim: false });
+        let mut painted = md.lines.clone();
+        if let Some(ed) = &md.notebook_editing {
+            let start = ed.first_edit_line;
+            ed.fit_lines(
+                &mut painted[start..start + ed.rendered_len],
+                text_area.width,
+            );
+        }
+        let para = Paragraph::new(Text::from(painted)).wrap(Wrap { trim: false });
         let total = para.line_count(text_area.width);
         let max_scroll = total.saturating_sub(inner.height as usize) as u16;
         md.scroll = md.scroll.min(max_scroll);
@@ -3463,32 +3774,22 @@ impl Editor {
         // (built_seq, width) - blank lines never wrap, so the prefix
         // line_count is exact.
         if md.wrap_key != (md.built_seq, text_area.width) {
-            let visual_row = |first_line: usize| {
-                let prefix: Vec<Line> = md.lines[..first_line].to_vec();
-                Paragraph::new(Text::from(prefix))
-                    .wrap(Wrap { trim: false })
-                    .line_count(text_area.width)
-            };
-            md.anchor_rows = md
-                .images
-                .iter()
-                .map(|img| visual_row(img.first_line))
-                .collect();
-            // Same mapping for the play glyphs (#353); a glyph line can
-            // wrap, but its first visual row is where the glyph paints.
-            md.run_rows = md
-                .runnables
-                .iter()
-                .map(|r| visual_row(r.first_line))
-                .collect();
             // Scroll sync (#619): each built line's first visual row. A
             // paragraph wraps line by line, so per-line counts sum exactly.
             let mut row = 0usize;
             md.row_of_line = md
                 .lines
                 .iter()
-                .map(|l| {
+                .enumerate()
+                .map(|(i, l)| {
                     let here = row;
+                    // Editing lines are clipped horizontally to one visual row.
+                    if md.notebook_editing.as_ref().is_some_and(|ed| {
+                        (ed.first_edit_line..ed.first_edit_line + ed.rendered_len).contains(&i)
+                    }) {
+                        row += 1;
+                        return here;
+                    }
                     row += Paragraph::new(Text::from(vec![l.clone()]))
                         .wrap(Wrap { trim: false })
                         .line_count(text_area.width)
@@ -3496,7 +3797,30 @@ impl Editor {
                     here
                 })
                 .collect();
+            let visual_row = |i: usize| md.row_of_line.get(i).copied().unwrap_or(row);
+            md.anchor_rows = md
+                .images
+                .iter()
+                .map(|img| visual_row(img.first_line))
+                .collect();
+            md.run_rows = md
+                .runnables
+                .iter()
+                .map(|run| visual_row(run.first_line))
+                .collect();
             md.wrap_key = (md.built_seq, text_area.width);
+        }
+        if let Some(idx) = md.notebook_pending_reveal.take() {
+            md.reveal_notebook_cell(idx, usize::from(text_area.height), max_scroll);
+        }
+        if let Some(ed) = md.notebook_editing.as_mut()
+            && (std::mem::take(&mut ed.reveal_caret) || md.last_area != text_area)
+            && let Some(&row) = md.row_of_line.get(ed.first_edit_line + ed.cursor_row)
+        {
+            let height = usize::from(text_area.height).max(1);
+            md.scroll = usize::from(md.scroll)
+                .clamp((row + 1).saturating_sub(height), row)
+                .min(usize::from(max_scroll)) as u16;
         }
         if let Some(line) = md.scroll_to_source.take()
             && let Some(row) = md.row_for_source_line(line)

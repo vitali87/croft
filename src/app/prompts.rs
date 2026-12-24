@@ -1229,9 +1229,18 @@ impl App {
             ListPurpose::LaunchInput => {
                 self.answer_input(row.id.clone());
             }
-            ListPurpose::StepInTarget => {
+            ListPurpose::StepInTarget { inspection } => {
                 if let Ok(target) = row.id.parse::<i64>() {
-                    self.debug_step_into(Some(target));
+                    if self
+                        .debug
+                        .sessions
+                        .focused()
+                        .is_some_and(|s| s.matches_step_in_inspection(inspection))
+                    {
+                        self.debug_step_into(Some(target));
+                    } else {
+                        self.status = "The paused frame changed. Reopen Step Into Target.".into();
+                    }
                 }
             }
             ListPurpose::DebugConfigRequest => {
@@ -1436,7 +1445,31 @@ impl App {
                     self.set_quick_input_position(*pos);
                 }
             }
+            ListPurpose::SettingChoice => {
+                if let Some(key) = self
+                    .settings_editor
+                    .as_ref()
+                    .and_then(|editor| editor.selected_row())
+                    .map(|row| row.key.clone())
+                {
+                    self.submit_setting_value(&key, &row.id);
+                }
+            }
             ListPurpose::Settings => {
+                if row.id == "cmd:open_settings_editor" {
+                    self.open_settings_editor();
+                    return;
+                }
+                if let Some(key) = row.id.strip_prefix("setting:") {
+                    self.open_settings_editor();
+                    if let Some(editor) = self.settings_editor.as_mut() {
+                        editor.set_query(key.into());
+                        if editor.selected_row().is_some_and(|row| row.key == key) {
+                            self.edit_selected_setting(false);
+                        }
+                    }
+                    return;
+                }
                 if !self.try_toggle_higher_layer_setting(&row.id) {
                     match row.id.as_str() {
                         "toggle:format_on_save" => self.toggle_format_on_save(),

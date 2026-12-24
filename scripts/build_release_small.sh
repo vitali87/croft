@@ -210,6 +210,8 @@ def run_tui(name, target, extra_args, keys=None):
         env["XDG_CACHE_HOME"] = os.path.join(td, "cache")
         env["XDG_STATE_HOME"] = os.path.join(td, "state")
         env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env["TERM_PROGRAM"] = "ghostty"
         m, s = pty.openpty()
         fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
         p = subprocess.Popen(
@@ -222,7 +224,7 @@ def run_tui(name, target, extra_args, keys=None):
             preexec_fn=os.setsid,
         )
         os.close(s)
-        buf = b""; ans = False; sent = False; last_quit_at = 0.0
+        buf = b""; ans = False; sent = False; last_quit_at = 0.0; quit_retries = 0
         try:
             while time.monotonic() - t0 < 12.0:
                 if p.poll() is not None:
@@ -238,20 +240,42 @@ def run_tui(name, target, extra_args, keys=None):
                             break
                         ans = True
                 now = time.monotonic()
-                if not sent and len(buf) > 512 and now - t0 > 0.35:
+                if not sent and len(buf) > 512 and now - t0 > 0.55:
                     sent = True
                     for k in (keys or []):
                         if not safe_write(m, k):
                             break
-                        time.sleep(0.03)
-                    time.sleep(0.15)
+                        pause = 0.15 if k in (b"\x1b", b"\r", b"\x0a") else 0.03
+                        dl = time.monotonic() + pause
+                        while True:
+                            rem = dl - time.monotonic()
+                            if rem <= 0 or p.poll() is not None:
+                                break
+                            rl, _, _ = select.select([m], [], [], min(rem, 0.02))
+                            if rl:
+                                try:
+                                    if not os.read(m, 65536):
+                                        break
+                                except OSError:
+                                    break
+                    dl = time.monotonic() + 0.25
+                    while True:
+                        rem = dl - time.monotonic()
+                        if rem <= 0 or p.poll() is not None:
+                            break
+                        rl, _, _ = select.select([m], [], [], min(rem, 0.02))
+                        if rl:
+                            try:
+                                if not os.read(m, 65536):
+                                    break
+                            except OSError:
+                                break
                     safe_write(m, b"\x11")
                     last_quit_at = time.monotonic()
                 elif sent and p.poll() is None and now - last_quit_at >= 0.35:
-                    # A first-run message card (e.g. UNSUPPORTED TERMINAL under
-                    # xterm-256color) consumes the first keystroke to dismiss;
-                    # re-sending Ctrl+Q exits promptly instead of stalling 12s.
-                    if not safe_write(m, b"\x11"):
+                    quit_retries += 1
+                    retry_key = b"\x1b" if quit_retries % 2 == 1 else b"\x11"
+                    if not safe_write(m, retry_key):
                         break
                     last_quit_at = now
             if p.poll() is None:
@@ -285,15 +309,22 @@ def run_tui(name, target, extra_args, keys=None):
         raise RuntimeError(f"TUI PGO workload {name!r} produced no non-empty .profraw")
 
 scroll = list(ct.SCROLL_KEYS)
-interactive = scroll + [b"\x06", b"f", b"n", b" ", b"\x1b", b"\x10", b"m", b"o", b"d", b"\x1b"]
+interactive = list(ct.INTERACTIVE_KEYS)
+edit_undo = list(ct.EDIT_AND_UNDO_KEYS)
+workspace = list(ct.WORKSPACE_KEYS)
 with tempfile.TemporaryDirectory() as fx_dir:
     fx = ct.make_fixtures(fx_dir, ct.Path(repo_root))
     for wname, target, extra, keys in [
         ("empty_zen", fx["empty_ws"], ["--zen"], None),
         ("empty_norm", fx["empty_ws"], [], None),
-        ("large_rs", fx["large_rs"], ["--zen"], interactive),
+        ("workspace_ws", fx["workspace_ws"], [], workspace),
+        ("large_rs", fx["large_rs"], ["--zen"], edit_undo),
         ("large_cs", fx["large_cs"], ["--zen"], scroll),
         ("large_cpp", fx["large_cpp"], ["--zen"], scroll),
+        ("large_py", fx["large_py"], ["--zen"], interactive),
+        ("large_ts", fx["large_ts"], ["--zen"], interactive),
+        ("large_json", fx["large_json"], ["--zen"], scroll),
+        ("large_go", fx["large_go"], ["--zen"], scroll),
         ("large_md", fx["large_md"], ["--zen"], interactive),
         ("sqlite", fx["sqlite"], ["--zen"], None),
         ("csv", fx["csv"], ["--zen"], None),

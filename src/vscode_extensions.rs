@@ -148,13 +148,13 @@ pub const TABLE: &[Mapping] = &[
         vscode: "ms-vscode.vscode-typescript-next",
         croft: "lsp-typescript",
         status: Status::Builtin,
-        note: "typescript-language-server ships built in",
+        note: "vtsls provides TypeScript and JavaScript support",
     },
     Mapping {
         vscode: "dbaeumer.vscode-eslint",
-        croft: "",
-        status: Status::None,
-        note: "type diagnostics come from the TypeScript language server; eslint itself is not run",
+        croft: "lsp-typescript",
+        status: Status::Builtin,
+        note: "allow project ESLint for diagnostics and fixes alongside vtsls",
     },
     Mapping {
         vscode: "esbenp.prettier-vscode",

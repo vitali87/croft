@@ -1,1 +1,0 @@
-fix: Read-only terminal and browser participants now see a View only banner and feedback when input is ignored. Request write control with `Ctrl+K A`, `Cmd+K A` or the browser button. The holder can grant or deny the request (#1044).

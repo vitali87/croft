@@ -1,3 +1,5 @@
+mod repl;
+
 use crate::widgets::drawn_rows::follow;
 use crate::widgets::scrollbar;
 use crate::widgets::surface::put_clipped;
@@ -593,6 +595,7 @@ pub struct RunDebugPanel {
     pub console_tail: Vec<crate::ansi_text::AnsiLine>,
     /// Current REPL input line, rendered as a `❯` prompt at the panel bottom.
     pub repl_input: String,
+    repl: repl::ReplState,
     /// Caret inside `repl_input` as a char index; `None` follows the end (#2009).
     repl_caret: Option<usize>,
     /// The `❯` prompt's row painted this frame (#2748): a click there gives
@@ -643,6 +646,7 @@ impl RunDebugPanel {
             replaced_debug_rows: None,
             console_tail: Vec::new(),
             repl_input: String::new(),
+            repl: repl::ReplState::default(),
             repl_caret: None,
             last_prompt_area: Rect::default(),
             last_icon_cell: None,
@@ -659,20 +663,18 @@ impl RunDebugPanel {
 
     /// Move the REPL caret with `step(input, caret)`.
     pub fn move_repl_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        self.dismiss_repl_completions();
         crate::widgets::line_edit::walk_opt(&self.repl_input, &mut self.repl_caret, step);
     }
 
     /// Insert `c` at the REPL caret.
     pub fn push_repl_char(&mut self, c: char) {
-        let mut buf = [0u8; 4];
-        let s = c.encode_utf8(&mut buf);
-        crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
-            crate::widgets::line_edit::insert_at(t, at, s)
-        });
+        self.insert_repl(c.encode_utf8(&mut [0u8; 4]));
     }
 
     /// Delete one cluster (or word) before the REPL caret.
     pub fn backspace_repl(&mut self, word: bool) {
+        self.dismiss_repl_completions();
         crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
             crate::widgets::line_edit::delete_before(t, at, word)
         });
@@ -680,6 +682,7 @@ impl RunDebugPanel {
 
     /// Delete one cluster (or word) at the REPL caret.
     pub fn delete_repl(&mut self, word: bool) {
+        self.dismiss_repl_completions();
         crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
             crate::widgets::line_edit::delete_at(t, at, word)
         });
@@ -687,6 +690,8 @@ impl RunDebugPanel {
 
     /// Clear the REPL prompt and reset its caret.
     pub fn clear_repl(&mut self) {
+        self.dismiss_repl_completions();
+        self.repl.recall = None;
         self.repl_input.clear();
         self.repl_caret = None;
     }
@@ -1123,8 +1128,15 @@ impl RunDebugPanel {
         let input_h: u16 = 2;
         let console_avail = bottom.saturating_sub(y).saturating_sub(input_h + 2);
         let console_w = inner.width.saturating_sub(2);
-        let console_rows = self.console_rows(console_w as usize, console_avail.min(6) as usize);
-        let console_h = console_rows.len() as u16;
+        // Completion choices temporarily take the console rows. They never
+        // cover debug controls or become click targets in the tree.
+        let choices = self.repl.items.len().min(6).min(console_avail as usize);
+        let console_rows = if choices > 0 {
+            Vec::new()
+        } else {
+            self.console_rows(console_w as usize, console_avail.min(6) as usize)
+        };
+        let console_h = console_rows.len().max(choices) as u16;
         let rows_bottom = bottom.saturating_sub(input_h + console_h);
         let rows_area_h = rows_bottom.saturating_sub(y) as usize;
         // A resize, arriving console output or a collapsed subtree can
@@ -1536,13 +1548,27 @@ impl RunDebugPanel {
             );
         }
 
+        let label = if choices > 0 {
+            self.render_repl_completions(
+                cx,
+                buf,
+                Rect::new(inner.x, console_y0, inner.width, console_h),
+            );
+            format!(
+                "COMPLETIONS  {}/{}",
+                self.repl.selected + 1,
+                self.repl.items.len()
+            )
+        } else {
+            String::from("DEBUG CONSOLE")
+        };
         // "DEBUG CONSOLE" label above the field.
         put_clipped(
             buf,
             inner.x + 1,
             label_y,
             right,
-            "DEBUG CONSOLE",
+            &label,
             Style::default()
                 .fg(cx.theme.ui(DBG_LOC))
                 .add_modifier(Modifier::BOLD),
@@ -1601,8 +1627,11 @@ impl RunDebugPanel {
             let avail = usize::from(right.saturating_sub(caret_end));
             if avail > 0 {
                 let caret_idx = self.repl_caret();
-                let win = crate::widgets::line_edit::window(&self.repl_input, caret_idx, avail);
-                let shown = crate::widgets::line_edit::visible_slice(&self.repl_input, win);
+                // Keep pasted line breaks and tabs in the adapter input. Each
+                // is shown by one visible character on the single prompt row.
+                let display = self.repl_display();
+                let win = crate::widgets::line_edit::window(&display, caret_idx, avail);
+                let shown = crate::widgets::line_edit::visible_slice(&display, win);
                 put_clipped(
                     buf,
                     caret_end,
@@ -1675,6 +1704,7 @@ impl RunDebugPanel {
         self.last_config_area = Rect::default();
         self.last_icon_cell = None;
         self.last_debug_rows_shown = 0;
+        self.repl.area = Rect::default();
         self.last_scrollbar = Rect::default();
         if inner.height == 0 || inner.width == 0 {
             return;
@@ -2330,6 +2360,31 @@ mod tests {
         panel.console_tail = plain_lines([format!("❯ {}", "e".repeat(20))]);
         let rows = panel.console_rows(10, 6);
         assert!(rows.len() > 1 && rows.iter().all(|(_, echo)| *echo));
+    }
+
+    #[test]
+    fn repl_history_is_bounded_deduplicated_and_scoped_to_the_workspace() {
+        let mut panel = RunDebugPanel::new();
+        let root = std::path::Path::new("/project/a");
+        let other = std::path::Path::new("/other/a");
+        for i in 0..105 {
+            panel.remember_repl(root, &format!("x{i}"));
+        }
+        panel.remember_repl(root, "x100");
+        panel.recall_repl(other, true);
+        assert!(panel.repl_input.is_empty());
+        panel.recall_repl(root, true);
+        assert_eq!(panel.repl_input, "x100");
+        panel.recall_repl(root, true);
+        assert_eq!(panel.repl_input, "x104");
+        for _ in 0..110 {
+            panel.recall_repl(root, true);
+        }
+        assert_eq!(panel.repl_input, "x5");
+        panel.clear_repl();
+        panel.remember_repl(other, "y");
+        panel.recall_repl(other, true);
+        assert_eq!(panel.repl_input, "y");
     }
 
     /// #867 / #1501: debug console and REPL rendering — empty ghost placeholder,
