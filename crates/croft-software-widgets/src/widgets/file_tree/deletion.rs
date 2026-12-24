@@ -242,7 +242,7 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<TrashReceipt> {
     }
     #[cfg(target_os = "android")]
     {
-        let (path, info) = android_trash::trash_one(path)?;
+        let (path, info) = freedesktop_trash::trash_one(path)?;
         Ok(TrashReceipt::at(path, Some(info)))
     }
     #[cfg(target_os = "ios")]

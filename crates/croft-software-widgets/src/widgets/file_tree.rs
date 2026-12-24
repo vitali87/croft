@@ -309,8 +309,9 @@ impl FileTree {
 /// `$XDG_DATA_HOME/Trash/files/<name>` plus an `info/<name>.trashinfo` record
 /// preserves the same recoverable semantics croft has on macOS/Linux instead
 /// of permanently unlinking the file. See the freedesktop Trash spec v1.0.
-#[cfg(target_os = "android")]
-mod android_trash;
+/// The same folder takes what must not be copied on its way there (#984).
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+mod freedesktop_trash;
 
 #[cfg(test)]
 mod tests;

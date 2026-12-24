@@ -312,8 +312,23 @@ fn trash_source(source: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(&dir)?;
         std::fs::rename(source, unique_destination_in(&dir, source))
     }
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    super::move_to_trash(source).map(drop)
+    // Renamed there or refused: the `trash` crate copies what is on another
+    // filesystem, and would then delete a save it didn't see.
+    #[cfg(all(
+        not(any(test, feature = "test-hooks")),
+        unix,
+        not(any(target_os = "macos", target_os = "ios"))
+    ))]
+    {
+        super::freedesktop_trash::trash_by_rename(source).map(drop)
+    }
+    #[cfg(all(
+        not(any(test, feature = "test-hooks")),
+        any(not(unix), target_os = "macos", target_os = "ios")
+    ))]
+    {
+        super::move_to_trash(source).map(drop)
+    }
 }
 
 /// What [`settled_copy`] learned about the files it read.
