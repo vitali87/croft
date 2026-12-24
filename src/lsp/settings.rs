@@ -317,7 +317,7 @@ fn cached_schema(
     }
     match download().and_then(checked) {
         Ok(text) => {
-            let _ = crate::paths::write_private_no_follow(dir, &path, text.as_bytes());
+            let _ = crate::paths::replace_private_no_follow(dir, &path, text.as_bytes());
             Ok(text)
         }
         Err(e) => cache.map(|(text, _)| text).ok_or(e),
@@ -469,6 +469,19 @@ mod tests {
         assert_eq!(
             load(r#"{"refreshed":true}"#).unwrap(),
             r#"{"refreshed":true}"#
+        );
+        assert_eq!(
+            cached_schema(&dir, "package.json", || panic!("cached")).unwrap(),
+            r#"{"refreshed":true}"#
+        );
+        std::fs::write(dir.join("package.json"), "not json").unwrap();
+        assert_eq!(
+            load(r#"{"repaired":true}"#).unwrap(),
+            r#"{"repaired":true}"#
+        );
+        assert_eq!(
+            cached_schema(&dir, "package.json", || panic!("cached")).unwrap(),
+            r#"{"repaired":true}"#
         );
     }
 }

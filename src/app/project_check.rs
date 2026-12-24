@@ -126,7 +126,16 @@ impl App {
         {
             let start = tools.len();
             for (name, args) in [
-                ("ruff", &["check", "--output-format=concise", "."][..]),
+                (
+                    "ruff",
+                    &[
+                        "check",
+                        "--no-fix",
+                        "--no-fix-only",
+                        "--output-format=concise",
+                        ".",
+                    ][..],
+                ),
                 ("ty", &["check", "--output-format", "concise", "."][..]),
             ] {
                 if let Some(program) = Self::resolve_python_tool(root, name) {
@@ -137,7 +146,13 @@ impl App {
                 tools.push(ProjectCheckTool::single(
                     "ruff",
                     "ruff".into(),
-                    &["check", "--output-format=concise", "."],
+                    &[
+                        "check",
+                        "--no-fix",
+                        "--no-fix-only",
+                        "--output-format=concise",
+                        ".",
+                    ],
                     Vec::new(),
                 ));
             }

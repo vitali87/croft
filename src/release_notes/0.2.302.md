@@ -1,0 +1,1 @@
+feature: Incremental O(edit) single-line LSP sync, off-UI-thread semantic token cache I/O, lower-latency hosted terminal forwarding/startup, native Git ref/discovery fast paths with persistent `git cat-file --batch` blob reads, and expanded PGO/PGSO release training including Linux musl builds.

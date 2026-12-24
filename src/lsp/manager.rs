@@ -61,6 +61,7 @@ pub use completion::InlineCompletionResult;
 pub use completion::InlineItem;
 pub use completion::ListedItem;
 pub use completion::SignatureInfo;
+pub use completion::SignatureSource;
 use completion::*;
 pub use decorations::ColorItem;
 pub use decorations::DocumentLinkItem;
@@ -194,6 +195,7 @@ enum Cmd {
         language: Option<Language>,
         edit_seq: Option<u64>,
         epoch: u64,
+        cache_generation: Option<u64>,
     },
     /// Stop and start again the servers that serve `path` (#1621), leaving
     /// every other language's servers running.
@@ -239,6 +241,14 @@ enum Cmd {
         seq: u64,
         generation: u64,
     },
+    /// Persist a full semantic-token batch to the on-disk cache off the UI
+    /// thread using the worker's already-synced `DocState::last_text`.
+    StoreSemanticCache {
+        path: PathBuf,
+        seq: u64,
+        legend: Arc<Vec<String>>,
+        data: Vec<u32>,
+    },
     RequestInlayHints {
         path: PathBuf,
         start_line: u32,
@@ -275,6 +285,15 @@ enum Cmd {
         edit_seq: Option<u64>,
         epoch: u64,
     },
+    /// Single-line in-place edit patch, avoiding a whole-document join on the
+    /// UI thread and full-document diff on the worker.
+    ChangeDocLine {
+        path: PathBuf,
+        row: usize,
+        line: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
+    },
     SaveDoc {
         path: PathBuf,
         text: String,
@@ -299,6 +318,7 @@ enum Cmd {
         path: PathBuf,
         line: u32,
         character: u32,
+        previous: Option<(SignatureSource, usize)>,
     },
     RequestHover {
         request_id: u64,
@@ -1085,6 +1105,10 @@ struct DocState {
     server_language: Language,
     project_root: PathBuf,
     version: i32,
+    /// Editor `edit_seq` matching `last_text` when opened or edited via
+    /// sequence-tracked sync (`open_doc_seq` / `change_doc_seq` /
+    /// `change_doc_line_seq`); `None` after an untracked replacement.
+    last_seq: Option<u64>,
     /// Last full text transmitted to servers for this document, used to compute
     /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
     last_text: String,

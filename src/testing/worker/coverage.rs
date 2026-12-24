@@ -80,6 +80,25 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
                     filter.to_string(),
                 ];
             }
+            if let Some(target) = cargo_selection(name) {
+                let mut args = target
+                    .flags
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if !target.filter.is_empty() {
+                    args.push(String::from("--"));
+                    args.push(if scope.suite {
+                        crate::testing::suite_pattern(target.filter)
+                    } else {
+                        target.filter.to_owned()
+                    });
+                    if scope.exact {
+                        args.push(String::from("--exact"));
+                    }
+                }
+                return args;
+            }
             let name = if scope.suite {
                 crate::testing::suite_pattern(name)
             } else {
@@ -100,7 +119,9 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
             }
         }
         // Refused before any argv is built (see run_coverage).
-        Runner::Dotnet | Runner::Codeql => Vec::new(),
+        Runner::Dotnet | Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
+            Vec::new()
+        }
     }
 }
 
@@ -149,6 +170,7 @@ pub(super) fn coverage_args(runner: Runner, dir: &Path) -> Vec<String> {
         Runner::Cargo => {
             let mut a = v(&[
                 "llvm-cov",
+                "test",
                 "--no-fail-fast",
                 "--color=never",
                 "--lcov",
@@ -159,13 +181,94 @@ pub(super) fn coverage_args(runner: Runner, dir: &Path) -> Vec<String> {
         }
         // A Go cover profile, turned into `report` once the run ends.
         Runner::Go => vec![format!("-coverprofile={}", go_cover_profile(dir).display())],
-        Runner::Dotnet | Runner::Codeql => Vec::new(),
+        Runner::Dotnet | Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
+            Vec::new()
+        }
     }
 }
 
 /// Where a Go coverage run writes its native profile.
 pub(super) fn go_cover_profile(dir: &Path) -> PathBuf {
     dir.join("cover.out")
+}
+
+/// Install pytest-cov in the environment selected by the pytest runner.
+/// Never offer a global pip install. It can modify a different interpreter
+/// and is refused by externally managed Python installations (#973).
+pub(super) fn pytest_cov_install(root: &Path, uv: Option<&Path>) -> String {
+    // The terminal will execute this text. Quote off-PATH installations
+    // (including Croft's managed uv) and exclude terminal control bytes.
+    let uv = uv
+        .and_then(Path::to_str)
+        .filter(|path| !path.chars().any(char::is_control))
+        .and_then(|path| shlex::try_quote(path).ok());
+    if root.join("uv.lock").is_file() {
+        return format!("{} add --dev pytest-cov", uv.as_deref().unwrap_or("uv"));
+    }
+    let Some(local) = crate::python_env::venv_python_in(root) else {
+        // Reserve the name first. A broken venv, symlink or folder the
+        // user created after seeing the offer must never be overwritten.
+        return match uv {
+            Some(uv) => format!(
+                "mkdir .venv && {uv} venv .venv && {uv} pip install --python .venv/bin/python pytest pytest-cov"
+            ),
+            None => String::from(
+                "mkdir .venv && python3 -m venv .venv && .venv/bin/python -m pip install pytest pytest-cov",
+            ),
+        };
+    };
+
+    // One project may have several venvs, only one with pytest. Restrict
+    // the relative shell path to the runner's fixed list of venv names.
+    let (selected, _) = pytest_launch_on(root, std::env::var_os("PATH").as_deref());
+    let venv = crate::python_env::VENV_NAMES
+        .into_iter()
+        .find(|name| root.join(name).join("bin/python") == selected)
+        .or_else(|| {
+            crate::python_env::VENV_NAMES
+                .into_iter()
+                .find(|name| root.join(name).join("bin/python") == local)
+        })
+        .expect("venv_python_in uses VENV_NAMES");
+    let dir = root.join(venv);
+    let python = format!("{venv}/bin/python");
+    let pkgs = if dir.join("bin/pytest").is_file() {
+        "pytest-cov"
+    } else {
+        "pytest pytest-cov"
+    };
+    let pip = format!("{python} -m pip install {pkgs}");
+    let has_pip = ["bin/pip", "bin/pip3"]
+        .iter()
+        .any(|name| dir.join(name).is_file());
+    let made_by_uv = std::fs::read_to_string(dir.join("pyvenv.cfg")).is_ok_and(|cfg| {
+        cfg.lines().any(|line| {
+            line.split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "uv")
+        })
+    });
+    if (made_by_uv || !has_pip)
+        && let Some(uv) = uv
+    {
+        format!("{uv} pip install --python {python} {pkgs}")
+    } else if !has_pip {
+        format!("{python} -m ensurepip && {pip}")
+    } else {
+        pip
+    }
+}
+
+/// Recompute the install command for `tool` against the current files in
+/// `root` so retrying a failed setup picks up a `.venv` created by the first
+/// attempt instead of re-running `mkdir .venv` (#973).
+pub(crate) fn refresh_coverage_install(tool: &str, root: &Path) -> Option<String> {
+    let runner = match tool {
+        "cargo-llvm-cov" => Runner::Cargo,
+        "pytest-cov" => Runner::Pytest,
+        "@vitest/coverage-v8" => Runner::Vitest,
+        _ => return None,
+    };
+    coverage_install(runner, root).map(|(_, command)| command)
 }
 
 /// What installs a runner's coverage tool, picked from the project's own
@@ -179,13 +282,7 @@ pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static 
         )),
         Runner::Pytest => Some((
             "pytest-cov",
-            if has("uv.lock") {
-                String::from("uv add --dev pytest-cov")
-            } else if has(".venv") {
-                String::from(".venv/bin/python -m pip install pytest-cov")
-            } else {
-                String::from("python3 -m pip install pytest-cov")
-            },
+            pytest_cov_install(root, crate::lsp::install::uv_program().as_deref()),
         )),
         Runner::Vitest => Some((
             "@vitest/coverage-v8",
@@ -197,8 +294,14 @@ pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static 
                 String::from("npm install -D @vitest/coverage-v8")
             },
         )),
-        // Coverage is built into `go test`; CodeQL and .NET have no LCOV runner here.
-        Runner::Jest | Runner::Go | Runner::Dotnet | Runner::Codeql => None,
+        // Coverage is built into `go test`; CodeQL, .NET and lightweight JS runners have none to install.
+        Runner::Jest
+        | Runner::Go
+        | Runner::Dotnet
+        | Runner::Codeql
+        | Runner::NodeTest
+        | Runner::Mocha
+        | Runner::NpmScript => None,
     }
 }
 
@@ -218,7 +321,13 @@ pub(super) fn coverage_tool_present(runner: Runner, root: &Path) -> bool {
                 .iter()
                 .any(|p| dir.join("node_modules/@vitest").join(p).is_dir())
         }),
-        Runner::Jest | Runner::Go | Runner::Dotnet | Runner::Codeql => true,
+        Runner::Jest
+        | Runner::Go
+        | Runner::Dotnet
+        | Runner::Codeql
+        | Runner::NodeTest
+        | Runner::Mocha
+        | Runner::NpmScript => true,
     }
 }
 
@@ -240,13 +349,15 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
         tx.send(TestResponse::Refused);
         return;
     };
-    // A query test has no source lines of its own to cover; .NET emits
-    // Cobertura XML via coverlet rather than LCOV.
-    if matches!(runner, Runner::Codeql | Runner::Dotnet) {
-        let label = match runner {
-            Runner::Dotnet => ".NET tests",
-            _ => "CodeQL tests",
-        };
+    // Runners without an integrated LCOV emitter say so cleanly.
+    if let Some(label) = match runner {
+        Runner::Dotnet => Some(".NET tests"),
+        Runner::Codeql => Some("CodeQL tests"),
+        Runner::NodeTest => Some("node:test"),
+        Runner::Mocha => Some("Mocha"),
+        Runner::NpmScript => Some("npm test"),
+        _ => None,
+    } {
         tx.send(TestResponse::Coverage(Err(CoverageError::Unsupported {
             runner: label,
         })));
@@ -307,12 +418,20 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
             let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             run_vitest(tx, root, &args)
         }
-        Runner::Jest => run_streaming(tx, js_cmd(root, "jest", &args), |line| {
-            parse_jest_json(root, line)
-        }),
-        Runner::Cargo => run_streaming(tx, cargo_cmd(root, &args), one(parse_test_line)),
+        Runner::Jest => run_jest(tx, root, js_cmd(root, "jest", &args)),
+        Runner::Cargo => run_cargo(
+            root,
+            tx,
+            &args,
+            false,
+            scope
+                .and_then(|s| cargo_selection(&s.name))
+                .map(|s| s.target),
+        ),
         Runner::Go => run_go(tx, root, &args),
-        Runner::Dotnet | Runner::Codeql => None,
+        Runner::Dotnet | Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
+            None
+        }
     }
     .unwrap_or(false);
     let lcov = if runner == Runner::Go {
