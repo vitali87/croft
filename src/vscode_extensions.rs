@@ -34,6 +34,16 @@ pub struct Mapping {
     pub note: &'static str,
 }
 
+/// A built-in language server and the VS Code extension it covers.
+const fn builtin_lsp(vscode: &'static str, croft: &'static str, note: &'static str) -> Mapping {
+    Mapping {
+        vscode,
+        croft,
+        status: Status::Builtin,
+        note,
+    }
+}
+
 /// The curated table.
 pub const TABLE: &[Mapping] = &[
     Mapping {
@@ -137,12 +147,6 @@ pub const TABLE: &[Mapping] = &[
         croft: "",
         status: Status::None,
         note: "no CMake syntax support yet",
-    },
-    Mapping {
-        vscode: "ms-vscode.makefile-tools",
-        croft: "",
-        status: Status::None,
-        note: "no Makefile integration; run make through tasks.json or the terminal",
     },
     Mapping {
         vscode: "ms-vscode.vscode-typescript-next",
@@ -270,30 +274,33 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no PowerShell support",
     },
-    Mapping {
-        vscode: "ms-dotnettools.csharp",
-        croft: "",
-        status: Status::None,
-        note: "no C# language server bundled",
-    },
-    Mapping {
-        vscode: "ms-dotnettools.csdevkit",
-        croft: "",
-        status: Status::None,
-        note: "no C# language server bundled",
-    },
-    Mapping {
-        vscode: "redhat.java",
-        croft: "",
-        status: Status::None,
-        note: "no Java language server bundled",
-    },
-    Mapping {
-        vscode: "vscjava.vscode-java-pack",
-        croft: "",
-        status: Status::None,
-        note: "no Java language server bundled",
-    },
+    // Built-in integrations with language servers discovered on PATH.
+    builtin_lsp(
+        "ms-vscode.makefile-tools",
+        "lsp-makefile",
+        "Makefile editing via make-ls on PATH. Run make through tasks or the terminal.",
+    ),
+    builtin_lsp(
+        "ms-azuretools.vscode-docker",
+        "lsp-docker",
+        "Dockerfile editing via docker-langserver on PATH. Use the terminal to manage containers.",
+    ),
+    builtin_lsp(
+        "ms-dotnettools.csharp",
+        "lsp-csharp",
+        "C# editing via csharp-ls on PATH.",
+    ),
+    builtin_lsp(
+        "ms-dotnettools.csdevkit",
+        "lsp-csharp",
+        "C# editing via csharp-ls on PATH. The project manager is separate.",
+    ),
+    builtin_lsp("redhat.java", "lsp-java", "Java editing via jdtls on PATH."),
+    builtin_lsp(
+        "vscjava.vscode-java-pack",
+        "lsp-java",
+        "Java editing via jdtls on PATH. Other tools in the pack are separate.",
+    ),
     Mapping {
         vscode: "dart-code.dart-code",
         croft: "",
@@ -317,12 +324,6 @@ pub const TABLE: &[Mapping] = &[
         croft: "",
         status: Status::None,
         note: "no Kubernetes integration",
-    },
-    Mapping {
-        vscode: "ms-azuretools.vscode-docker",
-        croft: "",
-        status: Status::None,
-        note: "no Docker integration; the terminal is one keystroke away",
     },
     Mapping {
         vscode: "ms-vscode-remote.remote-ssh",

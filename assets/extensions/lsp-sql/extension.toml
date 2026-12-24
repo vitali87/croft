@@ -1,0 +1,16 @@
+id = "lsp-sql"
+name = "SQL (sqls)"
+description = "SQL language support via sqls on PATH."
+builtin = true
+api_version = 1
+
+[[languages]]
+id = "sql"
+extensions = ["sql"]
+
+[[language_servers]]
+name = "sqls"
+command = "sqls"
+args = []
+language = "sql"
+priority = 0

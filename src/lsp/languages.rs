@@ -256,6 +256,31 @@ pub fn root_markers(lang: Language) -> &'static [&'static str] {
         .unwrap_or(&[])
 }
 
+/// Match literal markers with a single metadata lookup as before. For
+/// project names like `Demo.csproj`, read only this directory, once for
+/// all suffixes. A folder with that suffix is not a project file.
+pub(crate) fn has_root_marker(dir: &std::path::Path, markers: &[&str]) -> bool {
+    let mut patterns = false;
+    for marker in markers {
+        if marker.starts_with("*.") {
+            patterns = true;
+        } else if dir.join(marker).exists() {
+            return true;
+        }
+    }
+    patterns
+        && std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                markers
+                    .iter()
+                    .filter(|m| m.starts_with("*."))
+                    .any(|m| name.as_encoded_bytes().ends_with(&m.as_bytes()[1..]))
+                    && entry.path().is_file()
+            })
+        })
+}
+
 /// Languages whose project-root markers sit directly in `dir` — the
 /// workspace-open equivalent of VS Code's `workspaceContains` activation.
 /// Used to pre-warm the evident language servers at startup so their cold
@@ -267,11 +292,7 @@ pub fn languages_evident_in(dir: &std::path::Path) -> Vec<Language> {
         .records
         .keys()
         .filter_map(|id| resolve(id))
-        .filter(|&lang| {
-            root_markers(lang)
-                .iter()
-                .any(|marker| dir.join(marker).exists())
-        })
+        .filter(|&lang| has_root_marker(dir, root_markers(lang)))
         .collect();
     // The table is a HashMap; a stable order keeps spawn logs and tests
     // deterministic.
