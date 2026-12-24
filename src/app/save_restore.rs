@@ -1857,7 +1857,7 @@ impl App {
     /// deferred save slot was freed.
     fn cancel_pending_format_save_for(&mut self, path: &Path, buffer_id: u64) -> bool {
         self.auto_format_save_queue
-            .retain(|(id, p)| *id != buffer_id && p != path);
+            .retain(|(id, p, _)| *id != buffer_id && p != path);
         let matches_pending = self.pending_format_save_matches(path, Some(buffer_id));
         if matches_pending {
             self.abandon_format_request();
