@@ -1834,6 +1834,8 @@ pub struct App {
     /// that lands once another repository is shown (a workspace switch, or
     /// another folder's) leaves the line under the commit box alone (#2901).
     git_net_job: Option<(String, PathBuf, std::sync::mpsc::Receiver<GitNetDone>)>,
+    /// Only the live, private terminal can yield its input to a signing worker.
+    git_signing: Option<crate::git::signing::Terminal>,
     /// A read-only git view being computed off the UI thread (a TIMELINE
     /// commit diff, a COMMITS patch): a large repo's `git show` or rename
     /// walk froze the editor when run inline. A newer click replaces it.
@@ -4202,6 +4204,7 @@ impl App {
             git_gutter_gen: 0,
             git_gutter_in_flight: std::collections::HashMap::new(),
             git_net_job: None,
+            git_signing: None,
             git_view_job: None,
             git_file_lookup: None,
             git_file_queue: std::collections::VecDeque::new(),
@@ -6525,6 +6528,8 @@ fn main_loop(
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
+    let mut signing_requests: Option<std::sync::mpsc::Receiver<crate::git::signing::Request>> =
+        None;
     // Force the very first frame to render so the user sees the UI even
     // before the first event arrives or any timer fires.
     let mut needs_redraw = true;
@@ -6587,6 +6592,12 @@ fn main_loop(
             fps_window_start = std::time::Instant::now();
         }
         let iter_start = std::time::Instant::now();
+        if let Some(requests) = &signing_requests
+            && let Ok(request) = requests.try_recv()
+        {
+            yield_to_pinentry(app, terminal, request)?;
+            needs_redraw = true;
+        }
         // If the user dropped files onto the Remote Explorer, suspend the
         // alt-screen and run scp in the host shell so the user sees its
         // progress, can answer password / FIDO / known_hosts prompts,
@@ -6881,6 +6892,14 @@ fn main_loop(
                 crate::startup_trace::mark("first frame on screen");
                 // The work held back for the frame starts now.
                 crate::startup_gate::open();
+                // TTY validation reads device metadata. Do it only once the
+                // frame is visible, and never for a shared session's PTY.
+                if app.session_channel.is_none()
+                    && let Some((signing, requests)) = crate::git::signing::Terminal::current()
+                {
+                    app.git_signing = Some(signing);
+                    signing_requests = Some(requests);
+                }
                 // Pre-warm the workspace's evident language servers
                 // (Cargo.toml -> rust-analyzer, and so on), VS Code's
                 // `workspaceContains` activation: the cold indexing overlaps

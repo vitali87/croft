@@ -2456,8 +2456,7 @@ impl App {
         let Some(op) = self.git_operation_or_say() else {
             return;
         };
-        let r = crate::git::continue_operation(&self.scm_root(), op);
-        self.report_git_operation_step(op, r, "Continued");
+        self.spawn_git_step(op, crate::git::continue_operation, "Continued", |_| {});
     }
 
     /// Skip the commit the rebase, cherry-pick or revert stopped on
@@ -2469,8 +2468,12 @@ impl App {
         let Some(op) = self.git_operation_or_say() else {
             return;
         };
-        let r = crate::git::skip_operation(&self.scm_root(), op);
-        self.report_git_operation_step(op, r, "Skipped a commit of");
+        self.spawn_git_step(
+            op,
+            crate::git::skip_operation,
+            "Skipped a commit of",
+            |_| {},
+        );
     }
 
     /// Mark the commit a bisect is on good or bad (#1356).
@@ -2503,18 +2506,48 @@ impl App {
         self.run_scm_op(op.command(), r, &done, &format!("Git {}", op.command()));
     }
 
+    /// Continuing or skipping can sign the next commit. Keep the same
+    /// worker and terminal rules as a new commit. Never start the next
+    /// push or sync in a repository selected during the operation.
+    fn spawn_git_step(
+        &mut self,
+        op: crate::git::RepoOp,
+        step: fn(&std::path::Path, crate::git::RepoOp) -> Result<String, String>,
+        verb: &'static str,
+        then: impl FnOnce(&mut App) + Send + 'static,
+    ) {
+        let root = self.scm_root();
+        self.spawn_git_net(op.command(), move || {
+            let result = step(&root, op);
+            Box::new(move |app| {
+                let success = result.is_ok();
+                app.report_git_operation_step(op, result, verb);
+                if success && app.scm_root() == root {
+                    then(app);
+                }
+            })
+        });
+    }
+
     /// After a commit made from Source Control mid-rebase (#1356, the #989
     /// path): carry on with the rebase, as VS Code's Commit button does
     /// there, instead of leaving HEAD detached with the rest unapplied.
-    pub(super) fn continue_rebase_after_commit(&mut self) -> bool {
-        let root = self.scm_root();
-        let Some(op @ crate::git::RepoOp::Rebase { .. }) = crate::git::repo_operation(&root) else {
-            return true;
+    pub(super) fn continue_rebase_after_commit(
+        &mut self,
+        then: impl FnOnce(&mut App) + Send + 'static,
+    ) {
+        let Some(op @ crate::git::RepoOp::Rebase { .. }) =
+            crate::git::repo_operation(&self.scm_root())
+        else {
+            then(self);
+            return;
         };
-        let r = crate::git::continue_operation(&root, op);
-        let continued = r.is_ok();
-        self.report_git_operation_step(op, r, "Committed and continued");
-        continued
+        self.spawn_git_step(
+            op,
+            crate::git::continue_operation,
+            "Committed and continued",
+            then,
+        );
     }
 
     /// Run an immediate git operation: log it, surface its summary or error
@@ -2577,7 +2610,11 @@ impl App {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let signing = self.git_signing.clone();
         std::thread::spawn(move || {
+            if let Some(terminal) = signing {
+                terminal.install_for_worker();
+            }
             let _ = tx.send(job());
         });
         self.git_net_job = Some((what.to_string(), self.active_scm_root.clone(), rx));
@@ -2960,7 +2997,7 @@ impl App {
                 let committed = r.is_ok();
                 app.run_scm_op("commit -m", r, "Committed staged", "Commit staged");
                 if committed {
-                    app.continue_rebase_after_commit();
+                    app.continue_rebase_after_commit(|_| {});
                 }
             },
         );
@@ -2992,7 +3029,7 @@ impl App {
                 let committed = r.is_ok();
                 app.run_scm_op("commit (all)", r, "Committed all", "Commit all");
                 if committed {
-                    app.continue_rebase_after_commit();
+                    app.continue_rebase_after_commit(|_| {});
                 }
             },
         );
@@ -3079,10 +3116,7 @@ impl App {
                     return;
                 }
                 // Mid-rebase, sync only once the rebase is back on its branch.
-                if !app.continue_rebase_after_commit() {
-                    return;
-                }
-                app.sync_source_control();
+                app.continue_rebase_after_commit(App::sync_source_control);
             },
         );
     }
@@ -3465,16 +3499,18 @@ impl App {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::merge_branch(&self.scm_root(), &branch_ref);
-                self.run_scm_op("merge", r, "Merged", "Merge");
+                self.spawn_scm_op("merge", "Merged", "Merge", move |root| {
+                    crate::git::merge_branch(root, &branch_ref)
+                });
             }
             BranchPurpose::Rebase => {
                 let Some(branch_ref) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::rebase_branch(&self.scm_root(), &branch_ref);
-                self.run_scm_op("rebase", r, "Rebased", "Rebase");
+                self.spawn_scm_op("rebase", "Rebased", "Rebase", move |root| {
+                    crate::git::rebase_branch(root, &branch_ref)
+                });
             }
         }
     }
@@ -3631,17 +3667,16 @@ impl App {
                 };
                 // Mid-rebase, push only once the rebase is back on its
                 // branch, never from the detached HEAD it works on.
-                if !app.continue_rebase_after_commit() {
-                    return;
-                }
-                let root = app.scm_root();
-                app.spawn_git_net("push", move || {
-                    let r = crate::git::push_or_publish(&root);
-                    Box::new(move |app: &mut App| app.finish_commit_and_push(commit_summary, r))
+                app.continue_rebase_after_commit(move |app| {
+                    let root = app.scm_root();
+                    app.spawn_git_net("push", move || {
+                        let r = crate::git::push_or_publish(&root);
+                        Box::new(move |app: &mut App| app.finish_commit_and_push(commit_summary, r))
+                    });
+                    app.active_git_bypass_debounce();
+                    app.refresh_git_status_debounced();
+                    app.refresh_source_control();
                 });
-                app.active_git_bypass_debounce();
-                app.refresh_git_status_debounced();
-                app.refresh_source_control();
             },
         );
     }
@@ -4228,7 +4263,7 @@ impl App {
                         app.active_git_bypass_debounce();
                         app.refresh_git_status_debounced();
                         app.refresh_source_control();
-                        app.continue_rebase_after_commit();
+                        app.continue_rebase_after_commit(|_| {});
                     }
                     Err(err) => app.report_commit_failure(&err),
                 }

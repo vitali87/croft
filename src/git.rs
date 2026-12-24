@@ -17,6 +17,7 @@ mod native;
 mod operations;
 mod patches;
 mod remotes;
+pub(crate) mod signing;
 mod staging;
 mod stash;
 mod state_watch;
@@ -413,14 +414,14 @@ fn run_mutation_inner(
         crate::output::OutputLevel::Info,
         &format!("> git {}", args.join(" ")),
     );
-    let output = Git::new()
+    let command = Git::new()
         .at(path_str)
         .args(args)
         .envs(envs.iter().copied())
         .never_prompting()
-        .into_command()
-        .output()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
+        .into_command();
+    let output =
+        signing::output(root, args, command).map_err(|e| format!("failed to spawn git: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.success() {
