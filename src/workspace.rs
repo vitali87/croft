@@ -279,6 +279,7 @@ pub struct WorkspaceFile {
 }
 
 /// Return just the resolved folder list, in file order (#163).
+#[cfg(test)]
 pub fn parse_workspace_file(path: &Path) -> Result<Vec<PathBuf>, String> {
     read_workspace_file(path).map(|w| w.folders)
 }
