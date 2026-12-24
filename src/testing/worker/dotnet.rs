@@ -10,7 +10,7 @@ pub(super) fn dotnet_binary() -> PathBuf {
 
 /// `dotnet <args>` in `root` (#2021).
 pub(super) fn dotnet_cmd<S: AsRef<std::ffi::OsStr>>(root: &Path, args: &[S]) -> Command {
-    let mut cmd = Command::new(dotnet_binary());
+    let mut cmd = crate::proc::command_at("dotnet", dotnet_binary());
     cmd.args(args)
         // Keep VSTest's headers and result labels predictable in this child.
         .env("DOTNET_CLI_UI_LANGUAGE", "en-US")
