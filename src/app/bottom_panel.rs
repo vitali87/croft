@@ -1444,6 +1444,9 @@ impl App {
         let mut touched: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut changed = false;
         for u in updates {
+            if self.reported_by_retired_route(&u) {
+                continue;
+            }
             // While a proposal is being checked (#347), what the servers say
             // about its file is about the proposal, not the buffer.
             if let Some(check) = self.approval_check.as_mut()

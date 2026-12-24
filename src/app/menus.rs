@@ -154,7 +154,6 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         | MenuAction::CommitAction { .. }
         | MenuAction::ToggleExplorerView(_)
         | MenuAction::SetMinimapSide(_)
-        | MenuAction::SetLanguage(_)
         | MenuAction::SetLineEnding(_)
         | MenuAction::SetEncoding(_)
         | MenuAction::SaveWithEncoding(_)
@@ -1651,10 +1650,6 @@ impl App {
             }
             MenuAction::ToggleMinimap => self.toggle_minimap(),
             MenuAction::SetMinimapSide(side) => self.set_minimap_side(side),
-            MenuAction::SetLanguage(lang) => {
-                self.editor.pick_language(lang);
-                self.status = format!("Language Mode: {}", self.editor.language_label());
-            }
             MenuAction::SetLineEnding(eol) => {
                 self.editor.set_line_ending(eol);
                 self.status = format!("End of Line: {}", eol.label());
@@ -1772,27 +1767,121 @@ impl App {
         });
     }
 
-    /// Status-bar "Change Language Mode" picker. Editor-level only: it re-runs
-    /// tree-sitter highlighting / indentation / comment rules under the chosen
-    /// grammar. The LSP stays routed by file extension.
-    pub(super) fn open_status_language_menu(&mut self, col: u16, row: u16) {
+    /// Apply a manual Language Mode override (#1066): re-highlight under the
+    /// chosen grammar, clear stale LSP decorations, and re-sync the document
+    /// on the new language's server (or close it on the old one for Plain Text).
+    /// The mode is the file's, as in VS Code: every split showing it follows,
+    /// since the file is open on one server at a time.
+    pub(super) fn set_editor_language(&mut self, id: &str) {
+        // The server holds a proposal's text for this file while an approval
+        // check reads it (#347). Closing it there would end the check's hold
+        // with the proposal still on the server.
+        if let Some(check) = self.approval_check.as_ref()
+            && self.editor.path.as_ref() == Some(&check.path)
+        {
+            self.status =
+                String::from("Language Mode waits: an approval check is reading this file");
+            return;
+        }
+        let old_mode = self.editor.language();
+        let was_manual = self.editor.language_picked_by_hand();
+        let prev_lsp = tab_lsp_language(&self.editor);
+        match id {
+            "auto" => {
+                let lang = self.editor.path.as_deref().and_then(|path| {
+                    crate::highlight::lang_for_path_and_first_line(
+                        path,
+                        self.editor.lines.first().map(String::as_str),
+                    )
+                });
+                self.editor.set_language(lang);
+            }
+            "plaintext" => self.editor.pick_language(None),
+            _ => {
+                let Some(lang) = crate::highlight::lang_for_language_id(id) else {
+                    return;
+                };
+                self.editor.pick_language(Some(lang));
+            }
+        }
+        let (mode, by_hand) = (
+            self.editor.language(),
+            self.editor.language_picked_by_hand(),
+        );
+        if let Some(path) = self.editor.path.clone() {
+            for tab in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|group| group.editors.iter_mut())
+                .filter(|tab| tab.path.as_ref() == Some(&path) && !tab.has_non_text_view())
+                .filter(|tab| (tab.language(), tab.language_picked_by_hand()) != (mode, by_hand))
+            {
+                if by_hand {
+                    tab.pick_language(mode);
+                } else {
+                    tab.set_language(mode);
+                }
+            }
+        }
+        self.status = format!("Language Mode: {}", self.editor.language_label());
+        let next_lsp = tab_lsp_language(&self.editor);
+        if old_mode != self.editor.language() || prev_lsp != next_lsp {
+            // The outline key normally changes on an edit. A switch of
+            // language can leave both the path and edit sequence unchanged.
+            self.outline_synced = None;
+            self.outline_parsed_for = None;
+            self.outline_parse = None;
+            self.outline.clear();
+        }
+        if prev_lsp == next_lsp {
+            // Pinning the detected language (or releasing it) still affects
+            // the next extension reload. Re-send the mode without a close.
+            if was_manual != self.editor.language_picked_by_hand()
+                && let Some(path) = self.editor.path.as_ref()
+            {
+                self.lsp.last_seen.remove(path);
+                self.sync_lsp();
+            }
+        } else if let Some(path) = self.editor.path.clone() {
+            self.retire_language_route(&path);
+            self.sync_lsp();
+        }
+    }
+
+    /// Filterable "Change Language Mode" picker (#1066), opened from either
+    /// the status-bar language segment or the `Change Language Mode` palette
+    /// command.
+    pub(super) fn open_language_mode_picker(&mut self) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
         let check = |on: bool| if on { "\u{2713} " } else { "  " };
         let current = self.editor.language();
-        let mut items = vec![MenuEntry::Item {
+        let mut rows = vec![ListRow {
+            id: String::from("plaintext"),
             label: format!("{}Plain Text", check(current.is_none())),
-            action: MenuAction::SetLanguage(None),
         }];
+        let mut selected = 0usize;
         for &lang in crate::widgets::editor::SELECTABLE_LANGUAGES {
-            items.push(MenuEntry::Item {
+            if current == Some(lang) {
+                selected = rows.len();
+            }
+            rows.push(ListRow {
+                id: crate::widgets::editor::language_scope_id(Some(lang)).to_string(),
                 label: format!(
                     "{}{}",
                     check(current == Some(lang)),
                     crate::highlight::language_label(Some(lang))
                 ),
-                action: MenuAction::SetLanguage(Some(lang)),
             });
         }
-        self.open_status_menu(col, row, items);
+        if self.editor.language_picked_by_hand() {
+            rows.push(ListRow {
+                id: String::from("auto"),
+                label: String::from("  Auto Detect"),
+            });
+        }
+        let mut picker = ListPicker::new(ListPurpose::LanguageMode, "Change Language Mode", rows);
+        picker.selected = selected;
+        self.open_list_picker(picker, "No languages available");
     }
 
     /// Status-bar EOL picker (LF / CRLF). Converts on the next save.

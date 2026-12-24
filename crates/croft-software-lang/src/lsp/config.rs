@@ -58,6 +58,16 @@ impl Language {
         Some(lang)
     }
 
+    /// [`Self::from_path`], falling back to the file's first line (shebang,
+    /// #1066) when neither filename nor extension matched.
+    pub fn from_path_and_first_line(
+        path: &std::path::Path,
+        first_line: Option<&str>,
+    ) -> Option<Self> {
+        Self::from_path(path)
+            .or_else(|| first_line.and_then(crate::lsp::languages::from_first_line))
+    }
+
     /// The LSP `languageId` sent in `initialize`/`didOpen`.
     pub fn lsp_id(&self) -> &'static str {
         self.0

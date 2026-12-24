@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::lsp::config::Language;
 use crate::lsp::manifest;
@@ -23,10 +23,31 @@ struct LangRecord {
     family: Option<&'static str>,
 }
 
+/// A manifest's `first_line` regex, compiled when a file first needs it.
+struct FirstLinePattern {
+    source: String,
+    compiled: OnceLock<Option<regex::Regex>>,
+}
+
+impl FirstLinePattern {
+    /// Whether it matches `line`. A pattern that does not compile never does.
+    fn is_match(&self, line: &str) -> bool {
+        self.compiled
+            .get_or_init(|| regex::Regex::new(&self.source).ok())
+            .as_ref()
+            .is_some_and(|re| re.is_match(line))
+    }
+}
+
 struct LangTable {
     by_ext: HashMap<String, Language>,
     /// File-name patterns, split on `/`, checked before `by_ext`.
     by_name: Vec<(Vec<String>, Language)>,
+    /// First-line regexes (e.g. `#!` shebangs, #1066), checked after `by_name`
+    /// and `by_ext`. Each compiles on its first lookup: the table is built
+    /// before the first frame, which must not wait on a regex no open file
+    /// needs.
+    by_first_line: Vec<(FirstLinePattern, Language)>,
     records: HashMap<&'static str, LangRecord>,
 }
 
@@ -55,6 +76,7 @@ impl LangTable {
     fn from_sources(sources: &[&str]) -> Self {
         let mut by_ext = HashMap::new();
         let mut by_name = Vec::new();
+        let mut by_first_line = Vec::new();
         let mut records = HashMap::new();
         for src in sources {
             let Ok(m) = manifest::parse_shared(src) else {
@@ -70,6 +92,13 @@ impl LangTable {
                     let parts = pattern.split('/').map(str::to_string).collect();
                     by_name.push((parts, lang));
                 }
+                if let Some(pat) = decl.first_line.as_deref() {
+                    let pattern = FirstLinePattern {
+                        source: pat.to_string(),
+                        compiled: OnceLock::new(),
+                    };
+                    by_first_line.push((pattern, lang));
+                }
                 records.insert(
                     id,
                     LangRecord {
@@ -82,6 +111,7 @@ impl LangTable {
         LangTable {
             by_ext,
             by_name,
+            by_first_line,
             records,
         }
     }
@@ -175,6 +205,27 @@ pub fn from_path(path: &Path) -> Option<Language> {
                 .and_then(|e| e.to_str())
                 .and_then(from_extension)
         })
+}
+
+/// The language whose `first_line` pattern matches the opening line of a file
+/// (such as a `#!` shebang, #1066), or `None`. Bounded to the first 512 bytes
+/// so a huge single-line file never slows detection.
+pub fn from_first_line(first_line: &str) -> Option<Language> {
+    // Bound both the search for a newline and the regex input, including
+    // on a file whose first line is several megabytes of minified text.
+    let line = first_line.trim_start_matches('\u{feff}');
+    let prefix = line[..line.floor_char_boundary(512)]
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or("");
+    if prefix.is_empty() {
+        return None;
+    }
+    table()
+        .by_first_line
+        .iter()
+        .find(|(pattern, _)| pattern.is_match(prefix))
+        .map(|(_, lang)| *lang)
 }
 
 /// Whether `name` matches `pattern`, where `*` stands for any run of
@@ -419,5 +470,78 @@ root_markers = ["build.zig", "build.zig.zon"]
         assert!(!wildcard_match("tsconfig.*.json", "tsconfig.json"));
         assert!(!wildcard_match("a*b*c", "a-c-b"));
         assert!(!wildcard_match(".babelrc", ".babelrc.js"));
+    }
+
+    /// #1066: shell dotfiles, `.zsh`, and `#!` shebangs resolve to their
+    /// language ids through the manifest table, with filename/extension taking
+    /// precedence over `first_line`.
+    #[test]
+    fn shell_dotfiles_and_shebangs_resolve_to_languages() {
+        for path in [
+            "/home/u/.bashrc",
+            "/home/u/.bash_profile",
+            "/home/u/.profile",
+            "/home/u/.zshrc",
+            "/home/u/.zshenv",
+            "/repo/.envrc",
+            "/repo/init.zsh",
+        ] {
+            assert_eq!(from_path(Path::new(path)), Some(Language::BASH), "{path}");
+        }
+        assert_eq!(
+            Language::from_path_and_first_line(Path::new("/repo/bin/deploy"), Some("#!/bin/bash")),
+            Some(Language::BASH)
+        );
+        assert_eq!(
+            Language::from_path_and_first_line(
+                Path::new("/repo/bin/deploy"),
+                Some("#!/usr/bin/env -S bash -eu")
+            ),
+            Some(Language::BASH)
+        );
+        assert_eq!(
+            Language::from_path_and_first_line(
+                Path::new("/repo/bin/run"),
+                Some("#!/usr/bin/env python3")
+            ),
+            Some(Language::PYTHON)
+        );
+        assert_eq!(
+            Language::from_path_and_first_line(
+                Path::new("/repo/bin/cli"),
+                Some("#!/usr/bin/env node")
+            ),
+            Some(Language::JAVASCRIPT)
+        );
+        assert_eq!(
+            Language::from_path_and_first_line(
+                Path::new("/repo/bin/cli"),
+                Some("#!/usr/bin/env tsx")
+            ),
+            Some(Language::TYPESCRIPT)
+        );
+        assert_eq!(
+            Language::from_path_and_first_line(
+                Path::new("/repo/bin/tool"),
+                Some("#!/usr/bin/env lua")
+            ),
+            Some(Language::LUA)
+        );
+        // Extension beats shebang, and non-matching shebangs stay None.
+        assert_eq!(
+            Language::from_path_and_first_line(Path::new("/repo/main.rs"), Some("#!/bin/bash")),
+            Some(Language::RUST)
+        );
+        assert_eq!(
+            Language::from_path_and_first_line(
+                Path::new("/repo/notes"),
+                Some("#!/usr/bin/env pythonic")
+            ),
+            None
+        );
+        assert_eq!(
+            Language::from_path_and_first_line(Path::new("/repo/notes"), Some("just plain text")),
+            None
+        );
     }
 }

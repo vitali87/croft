@@ -229,23 +229,7 @@ impl LspManager {
     }
 
     pub fn open_doc(&self, path: PathBuf, text: String) {
-        #[cfg(any(test, feature = "test-hooks"))]
-        self.record_synced_text(&path, &text);
-        let mut epoch = 0;
-        if let Ok(mut support) = self.capability_support.lock() {
-            let state = support.document_versions.entry(path.clone()).or_default();
-            state.queue_epoch = state.queue_epoch.saturating_add(1);
-            epoch = state.queue_epoch;
-            state.synced_seq = None;
-            state.untracked_epoch = Some(epoch);
-        }
-        let _ = self.cmd_tx.send(Cmd::OpenDoc {
-            path,
-            text,
-            edit_seq: None,
-            epoch,
-            cache_generation: None,
-        });
+        self.open_doc_with_language(path, text, None, None);
     }
 
     /// Open `path` at editor sequence `edit_seq`, recording it as queued
@@ -254,20 +238,48 @@ impl LspManager {
     /// generation so the worker can asynchronously load cached tokens off the
     /// UI thread while guaranteeing any live server reply supersedes them.
     pub fn open_doc_seq(&self, path: PathBuf, text: String, edit_seq: u64) {
+        self.open_doc_with_language(path, text, None, Some(edit_seq));
+    }
+
+    /// Queue the document's language override and edit sequence together.
+    /// Unpinned documents follow path and first-line detection (#1066).
+    /// Record the queue state before dispatch so stale server edits cannot
+    /// slip in while the worker is opening this document (#1001).
+    pub fn open_doc_with_language(
+        &self,
+        path: PathBuf,
+        text: String,
+        language: Option<Language>,
+        edit_seq: Option<u64>,
+    ) {
         #[cfg(any(test, feature = "test-hooks"))]
-        self.record_synced_text(&path, &text);
-        let cache_generation = Some(self.next_semantic_generation());
+        {
+            self.record_synced_text(&path, &text);
+            if let Ok(mut langs) = self.synced_languages.lock() {
+                let resolved =
+                    language.or_else(|| path_and_first_line_to_language(&path, Some(&text)));
+                langs.insert(path.clone(), resolved);
+            }
+        }
+        let cache_generation =
+            (language.is_none() && edit_seq.is_some()).then(|| self.next_semantic_generation());
         let mut epoch = 0;
         if let Ok(mut support) = self.capability_support.lock() {
             let state = support.document_versions.entry(path.clone()).or_default();
             state.queue_epoch = state.queue_epoch.saturating_add(1);
             epoch = state.queue_epoch;
-            state.queued_seq = Some(edit_seq);
+            if let Some(seq) = edit_seq {
+                state.queued_seq = Some(seq);
+            } else {
+                state.synced_seq = None;
+                state.untracked_epoch = Some(epoch);
+            }
         }
         let _ = self.cmd_tx.send(Cmd::OpenDoc {
             path,
             text,
-            edit_seq: Some(edit_seq),
+            language,
+            edit_seq,
             epoch,
             cache_generation,
         });
@@ -367,6 +379,10 @@ impl LspManager {
     }
 
     pub fn close_doc(&self, path: PathBuf) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Ok(mut langs) = self.synced_languages.lock() {
+            langs.remove(&path);
+        }
         if let Ok(mut support) = self.capability_support.lock()
             && let Some(state) = support.document_versions.get_mut(&path)
         {
@@ -375,6 +391,12 @@ impl LspManager {
             state.untracked_epoch = None;
         }
         let _ = self.cmd_tx.send(Cmd::CloseDoc { path });
+    }
+
+    /// Test hook: the language the last open sent for `path` (#1066).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn synced_language_for_test(&self, path: &Path) -> Option<Option<Language>> {
+        self.synced_languages.lock().ok()?.get(path).copied()
     }
 
     /// Test hook: the text the last open or change sent for `path`, as
@@ -461,7 +483,17 @@ impl WorkerState {
 
     #[cfg(test)]
     pub(super) async fn open_doc(&mut self, path: PathBuf, text: String) {
-        self.open_doc_with_seq(path, text, None, 0, None, None)
+        self.open_doc_with_language(path, text, None).await;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn open_doc_with_language(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        language: Option<Language>,
+    ) {
+        self.open_doc_with_seq(path, text, language, None, 0, None)
             .await;
     }
 
@@ -469,49 +501,55 @@ impl WorkerState {
         &mut self,
         path: PathBuf,
         text: String,
+        language: Option<Language>,
         edit_seq: Option<u64>,
         epoch: u64,
-        cache_generation: Option<u64>,
-        semantic_tokens_tx: Option<&std_mpsc::Sender<SemanticTokensUpdate>>,
+        semantic_cache: Option<(u64, &std_mpsc::Sender<SemanticTokensUpdate>)>,
     ) {
         self.reconcile_eslint().await;
+        match language {
+            Some(lang) => self.picked_languages.insert(path.clone(), lang),
+            None => self.picked_languages.remove(&path),
+        };
+        let resolved = language.or_else(|| path_and_first_line_to_language(&path, Some(&text)));
         // The app re-sends every tab after a restart (#694). A document whose
         // servers did not restart is still open there, and a second didOpen
-        // would break the protocol, so it goes out as a full-text change.
-        if self.docs.contains_key(&path) {
-            self.change_doc_with_seq(path, text, edit_seq, epoch).await;
-            return;
+        // would break the protocol, so it goes out as a full-text change —
+        // UNLESS its language mode changed (#1066), in which case close it on
+        // the old server first and re-open it on the new one.
+        if let Some(existing) = self.docs.get_mut(&path) {
+            if resolved == Some(existing.language) {
+                existing.language_by_hand = language.is_some();
+                self.change_doc_with_seq(path, text, edit_seq, epoch).await;
+                return;
+            }
+            self.close_doc(path.clone()).await;
         }
-        self.open_untracked_doc_with_seq(
-            path,
-            text,
-            edit_seq,
-            epoch,
-            cache_generation,
-            semantic_tokens_tx,
-        )
-        .await;
+        self.open_untracked_doc_with_seq(path, text, language, edit_seq, epoch, semantic_cache)
+            .await;
     }
 
     async fn open_untracked_doc_with_seq(
         &mut self,
         path: PathBuf,
         text: String,
+        language: Option<Language>,
         edit_seq: Option<u64>,
         epoch: u64,
-        cache_generation: Option<u64>,
-        semantic_tokens_tx: Option<&std_mpsc::Sender<SemanticTokensUpdate>>,
+        semantic_cache: Option<(u64, &std_mpsc::Sender<SemanticTokensUpdate>)>,
     ) {
-        let Some(lang) = path_to_language(&path) else {
+        let Some(lang) = language.or_else(|| path_and_first_line_to_language(&path, Some(&text)))
+        else {
+            self.sent_languages.remove(&path);
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         };
+        self.sent_languages.insert(path.clone(), lang);
         // Load cached semantic tokens on Tokio's blocking pool BEFORE
         // `ensure_clients` (which may spend hundreds of ms booting a cold
         // server), keeping disk I/O and hashing off the UI thread while
         // painting cached colours on the very next frame.
-        if let (Some(seq), Some(generation), Some(sem_tx)) =
-            (edit_seq, cache_generation, semantic_tokens_tx)
+        if let (Some(seq), Some((generation, sem_tx))) = (edit_seq, semantic_cache)
             && text.len() <= crate::lsp::semantic_cache::MAX_CACHE_TEXT_BYTES
         {
             let cache_path = path.clone();
@@ -551,10 +589,16 @@ impl WorkerState {
             .iter()
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
+        let version = self
+            .capability_support
+            .lock()
+            .ok()
+            .and_then(|support| support.document_next_versions.get(&path).copied())
+            .unwrap_or(0);
         let mut all_ok = true;
         for (name, client_arc) in arcs {
             let mut client = client_arc.lock().await;
-            if let Err(e) = client.did_open(uri.clone(), lang.lsp_id(), 0, text.clone()) {
+            if let Err(e) = client.did_open(uri.clone(), lang.lsp_id(), version, text.clone()) {
                 all_ok = false;
                 log_file::log(&format!("lsp[{name}] did_open failed: {e}"));
             }
@@ -596,9 +640,16 @@ impl WorkerState {
             support
                 .document_roots
                 .insert(path.clone(), project_root.clone());
+            support.document_languages.insert(path.clone(), lang);
         }
         if all_ok {
-            Self::mark_doc_synced(&self.capability_support, &path, Some(0), edit_seq, epoch);
+            Self::mark_doc_synced(
+                &self.capability_support,
+                &path,
+                Some(version),
+                edit_seq,
+                epoch,
+            );
         } else {
             Self::invalidate_doc_sync(
                 &self.capability_support,
@@ -610,9 +661,10 @@ impl WorkerState {
             path,
             DocState {
                 language: lang,
+                language_by_hand: language.is_some(),
                 server_language,
                 project_root,
-                version: 0,
+                version,
                 last_seq: edit_seq,
                 last_text: text,
                 force_full_sync: !all_ok,
@@ -625,14 +677,28 @@ impl WorkerState {
         self.change_doc_with_seq(path, text, None, 0).await;
     }
 
+    /// The language of a file with no `docs` entry: the one it was last sent
+    /// under, else what its name gives.
+    pub(super) fn last_language(&self, path: &Path) -> Option<Language> {
+        let sent = self.sent_languages.get(path).copied();
+        sent.or_else(|| path_to_language(path))
+    }
+
     /// Whether a `ChangeDoc` for an untracked `path` should promote to an open:
     /// true when its `(server_language, project_root)` now has running servers,
     /// or when a previous server on that key failed to respawn and still has
     /// restart budget left (so an open tab whose resent `didOpen` also failed
     /// reconnects once the server becomes available without re-probing
-    /// languages that never had a server installed) (#1013).
-    fn should_reopen_missing_doc(&self, path: &Path) -> bool {
-        let Some(lang) = path_to_language(path) else {
+    /// languages that never had a server installed) (#1013). `text` is the
+    /// document from its first line on, or `None` when the edit left that
+    /// line alone, so the language it was last sent under still holds.
+    fn should_reopen_missing_doc(&self, path: &Path, text: Option<&str>) -> bool {
+        let picked = self.picked_languages.get(path).copied();
+        let detected = || match text {
+            Some(text) => path_and_first_line_to_language(path, Some(text)),
+            None => self.last_language(path),
+        };
+        let Some(lang) = picked.or_else(detected) else {
             return false;
         };
         let root = project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
@@ -654,9 +720,10 @@ impl WorkerState {
         epoch: u64,
     ) {
         if !self.docs.contains_key(&path) {
-            if self.should_reopen_missing_doc(&path) {
+            if self.should_reopen_missing_doc(&path, Some(&text)) {
                 self.reconcile_eslint().await;
-                self.open_untracked_doc_with_seq(path, text, edit_seq, epoch, None, None)
+                let picked = self.picked_languages.get(&path).copied();
+                self.open_untracked_doc_with_seq(path, text, picked, edit_seq, epoch, None)
                     .await;
                 return;
             }
@@ -781,7 +848,7 @@ impl WorkerState {
         epoch: u64,
     ) {
         let Some(doc) = self.docs.get(&path) else {
-            if self.should_reopen_missing_doc(&path) {
+            if self.should_reopen_missing_doc(&path, (row == 0).then_some(line.as_str())) {
                 self.restarts.restarted.store(true, Ordering::Relaxed);
             }
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
@@ -923,7 +990,8 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        if doc.last_seq != Some(seq)
+        if doc.language_by_hand
+            || doc.last_seq != Some(seq)
             || doc.last_text.len() > crate::lsp::semantic_cache::MAX_CACHE_TEXT_BYTES
         {
             return;
@@ -987,6 +1055,9 @@ impl WorkerState {
             support.document_servers.remove(&path);
             support.document_clients.remove(&path);
             support.document_roots.remove(&path);
+            support
+                .document_next_versions
+                .insert(path.clone(), doc.version.saturating_add(1));
             if let Some(state) = support.document_versions.get_mut(&path) {
                 if state.queued_seq.is_none() && state.untracked_epoch.is_none() {
                     support.document_versions.remove(&path);
@@ -995,6 +1066,7 @@ impl WorkerState {
                     state.synced_seq = None;
                 }
             }
+            support.document_languages.remove(&path);
         }
         let Ok(uri) = Url::from_file_path(&path) else {
             return;

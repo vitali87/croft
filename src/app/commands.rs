@@ -2504,6 +2504,7 @@ impl App {
             Cmd::CompareActiveFileWithClipboard => self.compare_active_file_with_clipboard(),
             Cmd::ReopenWithEncoding => self.open_palette_encoding_menu(false),
             Cmd::SaveWithEncoding => self.open_palette_encoding_menu(true),
+            Cmd::ChangeLanguageMode => self.open_language_mode_picker(),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),
             Cmd::RerunLastTask => self.rerun_last_task(),

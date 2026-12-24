@@ -3736,6 +3736,32 @@ fn lsp_inline_completions_ghost_replacement_strikeout_and_staleness() {
     );
 }
 
+/// #1066: a proposal for a file is checked under the mode picked for it, and
+/// is not sent anywhere when that mode is Plain Text.
+#[test]
+fn a_proposal_check_honours_the_picked_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    app.set_editor_language("plaintext");
+    app.sync_lsp();
+    let _hook = queue_edit_proposal(&mut app, root.path(), &path, "1", "2");
+    app.sync_approval_check();
+    assert!(app.approval_check.is_none());
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+
+    app.set_editor_language("shellscript");
+    app.sync_approval_check();
+    assert!(app.approval_check.is_some());
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(
+        lsp.synced_language_for_test(&path),
+        Some(Some(crate::lsp::Language::BASH))
+    );
+}
+
 /// #347, #915: proposal LSP checking sends proposed text while queued and
 /// restores a buffer held in an inactive split group when the check ends;
 /// diagnostics for a checked proposal go to the popup (annotated on the
