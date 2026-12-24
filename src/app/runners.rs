@@ -515,12 +515,9 @@ impl App {
         let (tool, stored) = self.coverage_install.clone()?;
         let refreshed =
             crate::testing::worker::refresh_coverage_install(tool, &self.active_test_root);
-        // An interpreter picked since the offer may have no environment to
-        // install into. The stored command names the one it replaced.
-        if refreshed.is_none()
-            && tool == "pytest-cov"
-            && crate::python_env::explicit_interpreter(&self.active_test_root).is_some()
-        {
+        // The interpreter pytest runs on since the offer may have no
+        // environment to install into. The stored command names another one.
+        if refreshed.is_none() && tool == "pytest-cov" {
             self.coverage_install = None;
             return None;
         }
@@ -1515,7 +1512,8 @@ impl App {
     /// Tasks: Rerun Last Task.
     pub fn rerun_last_task(&mut self) {
         match self.last_task.clone() {
-            Some(mut task) => {
+            Some(task) => {
+                let mut task = crate::tasks::refreshed(task, &self.active_workspace_root());
                 // The last run's `${input:…}` answers are asked again rather
                 // than reused, as VS Code does (#1424).
                 if let Some(v) = task.vscode.as_mut() {
@@ -1576,13 +1574,13 @@ impl App {
     /// [`Self::load_saved_python_interpreter_for_root`] and the folder's status
     /// label, once a launch has drawn its first frame.
     pub(super) fn restore_python_interpreter_for(&mut self, root: &Path) {
-        crate::python_env::add_workspace_folder(root);
         if crate::startup_gate::first_frame_pending() {
             if !self.python_roots_deferred.iter().any(|r| r == root) {
                 self.python_roots_deferred.push(root.to_path_buf());
             }
             return;
         }
+        crate::python_env::add_workspace_folder(root);
         self.load_saved_python_interpreter_for_root(root);
         self.cache_python_status_for(root);
     }
@@ -1631,17 +1629,19 @@ impl App {
             self.restore_python_interpreter_for(root);
         }
         if !cfg!(test) {
-            let active = self.active_workspace_root();
-            self.kick_python_interpreter_discovery_for(&active);
+            for root in &roots {
+                self.kick_python_interpreter_discovery_for(root);
+            }
         }
         self.restart_python_language_servers();
     }
 
     /// Discover Poetry / Pipenv / Hatch / pyenv / conda / venv interpreters
-    /// for `root` off the UI thread (#1373).
+    /// for `root` off the UI thread (#1373), beside any still under way for
+    /// the other workspace folders.
     pub(super) fn kick_python_interpreter_discovery_for(&mut self, root: &Path) {
-        let root = root.to_path_buf();
-        let saved = crate::python_env::explicit_interpreter(&root);
+        let key = root.to_path_buf();
+        let root = key.clone();
         let user_setting = self
             .python_interpreter_setting
             .as_deref()
@@ -1651,38 +1651,44 @@ impl App {
             "python-env",
             crate::jobs::Start::AfterFirstFrame,
             move || {
-                let list = crate::python_env::discover_interpreters(
+                let saved = crate::python_env::explicit_interpreter(&root);
+                crate::python_env::discover_interpreters(
                     &root,
                     saved.as_deref(),
                     user_setting.as_deref(),
                     &env,
-                );
-                (root, list)
+                )
             },
         ) {
-            self.python_interpreter_job = Some(job);
+            self.python_interpreter_jobs.insert(key, job);
         }
     }
 
     /// Drain finished background Python interpreter discovery (#1373).
     pub(super) fn poll_python_interpreters(&mut self) -> bool {
         let restored = self.restore_deferred_python_interpreters();
-        self.land_python_discovery() || restored
+        let mut landed = Vec::new();
+        self.python_interpreter_jobs
+            .retain(|root, job| match job.poll() {
+                crate::jobs::Poll::Done(list) => {
+                    landed.push((root.clone(), list));
+                    false
+                }
+                crate::jobs::Poll::Pending => true,
+                crate::jobs::Poll::Died => false,
+            });
+        let mut changed = restored;
+        for (root, list) in landed {
+            changed |= self.land_python_discovery(root, list);
+        }
+        changed
     }
 
-    fn land_python_discovery(&mut self) -> bool {
-        let Some(job) = self.python_interpreter_job.as_ref() else {
-            return false;
-        };
-        let (root, mut list) = match job.poll() {
-            crate::jobs::Poll::Done(result) => result,
-            crate::jobs::Poll::Pending => return false,
-            crate::jobs::Poll::Died => {
-                self.python_interpreter_job = None;
-                return false;
-            }
-        };
-        self.python_interpreter_job = None;
+    fn land_python_discovery(
+        &mut self,
+        root: PathBuf,
+        mut list: Vec<crate::python_env::PythonInterpreter>,
+    ) -> bool {
         if !self.roots.iter().any(|r| r == root) {
             return false;
         }
@@ -1692,8 +1698,13 @@ impl App {
             crate::python_env::lsp_env_for_root(&root),
             crate::python_env::discovered_interpreter(&root),
         );
+        // Found through files of the repository, an environment inside it is
+        // only offered in the picker. Its `.venv` is looked up by name.
         let discovered_external = list.iter().find_map(|interp| {
             use crate::python_env::InterpreterSource as Src;
+            if interp.path.starts_with(&root) {
+                return None;
+            }
             matches!(
                 interp.source,
                 Src::Poetry | Src::Pipenv | Src::Hatch | Src::Pyenv | Src::Conda | Src::VirtualEnv
@@ -1790,7 +1801,7 @@ impl App {
         let root = self.active_workspace_root();
         self.python_picker_root = Some(root.clone());
         // Keep the path entry usable even if an environment tool hangs.
-        if !cfg!(test) && self.python_interpreter_job.is_none() {
+        if !cfg!(test) && !self.python_interpreter_jobs.contains_key(&root) {
             self.kick_python_interpreter_discovery_for(&root);
         }
         let rows = self.python_interpreter_rows_for(&root);
@@ -1843,9 +1854,6 @@ impl App {
             .python_picker_root
             .take()
             .unwrap_or_else(|| self.active_workspace_root());
-        let notebooks = self.notebook_kernels.keys();
-        let owned = notebooks.filter(|p| self.roots.owning_root(p) == Some(root.as_path()));
-        self.stale_python_kernels.extend(owned.cloned());
         match chosen {
             Some(path) => {
                 if !crate::proc::find::runnable(&path) {
@@ -1863,6 +1871,7 @@ impl App {
                     }
                 }
                 crate::python_env::set_workspace_explicit(&root, Some(path.clone()));
+                self.mark_python_kernels_stale(&root);
                 let desc = crate::python_env::describe_interpreter(
                     path.clone(),
                     crate::python_env::InterpreterSource::SavedWorkspace,
@@ -1889,6 +1898,7 @@ impl App {
                     }
                 }
                 crate::python_env::set_workspace_explicit(&root, None);
+                self.mark_python_kernels_stale(&root);
                 self.python_interpreters_by_root.remove(&root);
                 self.cache_python_status_for(&root);
                 self.restart_python_language_servers();
@@ -1898,6 +1908,14 @@ impl App {
                 self.status = String::from("Python interpreter: auto-detect");
             }
         }
+    }
+
+    /// Have the running notebooks of the workspace folder `root` start a new
+    /// session on their next restart, on the interpreter it now has.
+    fn mark_python_kernels_stale(&mut self, root: &Path) {
+        let notebooks = self.notebook_kernels.keys();
+        let owned = notebooks.filter(|p| self.roots.owning_root(p) == Some(root));
+        self.stale_python_kernels.extend(owned.cloned());
     }
 
     /// Resolve a user-typed interpreter path (accepting `~/...`, relative
@@ -2653,7 +2671,7 @@ impl App {
         let starting = !self.notebook_kernels.contains_key(&path);
         if starting {
             let text = self.editor.lines.join("\n");
-            let session = self.start_kernel_session(&path, &kernel_name(&text));
+            let session = self.start_kernel_session(&path, &kernel_name(&text), None);
             self.notebook_kernels
                 .insert(path.clone(), NotebookRun::new(session));
         }
@@ -2797,24 +2815,33 @@ impl App {
             self.status = String::from("Select Kernel works on a notebook's rendered view");
             return;
         };
-        let listing = self.start_kernel_session(&path, crate::notebook_kernel::LIST_KERNELS);
+        let listing = self.start_kernel_session(&path, crate::notebook_kernel::LIST_KERNELS, None);
         self.kernel_listing = Some((path, listing));
         self.status = String::from("Looking for installed kernels…");
     }
 
-    /// A kernel bridge for the notebook at `path`, run in its folder.
+    /// The workspace folder whose Python runs the notebook at `path` (#1373).
+    pub(super) fn notebook_root(&self, path: &Path) -> &Path {
+        self.roots
+            .owning_root(path)
+            .unwrap_or_else(|| self.workspace_root())
+    }
+
+    /// A kernel bridge for the notebook at `path`, run in its folder on the
+    /// Python of the workspace folder it is in, once `replaced` has stopped.
     pub(super) fn start_kernel_session(
         &self,
         path: &Path,
         kernel: &str,
+        replaced: Option<crate::notebook_kernel::KernelSession>,
     ) -> crate::notebook_kernel::KernelSession {
         #[cfg(test)]
         if let Some(start) = &self.kernel_start_override {
             return start(kernel);
         }
-        let root = self.workspace_root();
+        let root = self.notebook_root(path);
         let dir = path.parent().unwrap_or(root);
-        crate::notebook_kernel::KernelSession::start(root, dir, kernel)
+        crate::notebook_kernel::KernelSession::start(root, dir, kernel, replaced)
     }
 
     /// The installed kernels arriving for Select Kernel.
@@ -2903,7 +2930,7 @@ impl App {
             self.status = format!("Kernel: {} (starts on the next run)", spec.display);
             return;
         }
-        let session = self.start_kernel_session(&path, &spec.name);
+        let session = self.start_kernel_session(&path, &spec.name, None);
         if let Some(run) = self.notebook_kernels.get_mut(&path) {
             run.restart_with(session);
             self.editor.set_notebook_running(run.running_indices());
@@ -2952,11 +2979,12 @@ impl App {
         {
             return;
         }
-        self.notebook_kernels.remove(&path);
+        let replaced = self.notebook_kernels.remove(&path);
         self.editor.set_notebook_running(Vec::new());
         if restart {
             let text = self.editor.lines.join("\n");
-            let session = self.start_kernel_session(&path, &kernel_name(&text));
+            let replaced = replaced.map(NotebookRun::into_session);
+            let session = self.start_kernel_session(&path, &kernel_name(&text), replaced);
             self.notebook_kernels
                 .insert(path, NotebookRun::new(session));
             self.status = String::from("Starting kernel…");

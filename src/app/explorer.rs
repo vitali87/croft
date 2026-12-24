@@ -2419,6 +2419,9 @@ impl App {
         self.tree.add_root(path.clone());
         crate::file_encoding::set_workspace_default(&path, self.files_encoding);
         self.restore_python_interpreter_for(&path);
+        if !cfg!(test) {
+            self.kick_python_interpreter_discovery_for(&path);
+        }
         self.reload_project_snippets();
         self.git_extra
             .push((path.clone(), GitWorker::spawn(path.clone())));
@@ -2714,7 +2717,7 @@ impl App {
         self.python_interpreters_by_root.clear();
         self.python_interpreter_statuses.clear();
         self.python_interpreter_status = String::from(" python3 ");
-        self.python_interpreter_job = None;
+        self.python_interpreter_jobs.clear();
         self.roots.replace_primary(new_root.clone());
         // The old repository's snippets go, the new one's apply (#1484).
         self.reload_project_snippets();

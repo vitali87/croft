@@ -1746,9 +1746,12 @@ pub struct App {
     /// Discovered/selected Python interpreters cached per workspace root (#1373).
     pub(super) python_interpreters_by_root:
         std::collections::HashMap<PathBuf, Vec<crate::python_env::PythonInterpreter>>,
-    /// Off-UI-thread Python interpreter discovery job for `(root, list)` (#1373).
-    python_interpreter_job:
-        Option<crate::jobs::Job<(PathBuf, Vec<crate::python_env::PythonInterpreter>)>>,
+    /// Off-UI-thread Python interpreter discovery, one job per workspace
+    /// folder (#1373).
+    python_interpreter_jobs: std::collections::HashMap<
+        PathBuf,
+        crate::jobs::Job<Vec<crate::python_env::PythonInterpreter>>,
+    >,
     /// User-level `python_interpreter` setting as last applied (#1373).
     python_interpreter_setting: Option<String>,
     /// Interpreter paths backing the open `ListPurpose::PythonInterpreter` picker.
@@ -4161,7 +4164,7 @@ impl App {
             python_interpreter_status: String::from(" python3 "),
             python_interpreter_statuses: std::collections::HashMap::new(),
             python_interpreters_by_root: std::collections::HashMap::new(),
-            python_interpreter_job: None,
+            python_interpreter_jobs: std::collections::HashMap::new(),
             python_interpreter_setting: None,
             pending_python_interpreters: Vec::new(),
             python_picker_root: None,

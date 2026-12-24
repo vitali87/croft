@@ -123,17 +123,46 @@ pub struct KernelSession {
     events: Receiver<Event>,
 }
 
+/// How long a kernel being replaced has to stop.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl KernelSession {
-    pub fn start(workspace: &Path, cwd: &Path, kernel: &str) -> Self {
+    /// Start `kernel`, once `replaced`, the session it takes over from, has
+    /// stopped.
+    pub fn start(workspace: &Path, cwd: &Path, kernel: &str, replaced: Option<Self>) -> Self {
         let (req_tx, req_rx) = channel::<Request>();
         let (ev_tx, ev_rx) = channel::<Event>();
         let workspace = workspace.to_path_buf();
         let cwd = cwd.to_path_buf();
         let kernel = kernel.to_string();
-        std::thread::spawn(move || run_bridge(&workspace, &cwd, &kernel, req_rx, ev_tx));
+        std::thread::spawn(move || {
+            if replaced.is_some_and(|old| !old.stop()) {
+                let _ = ev_tx.send(Event::Error {
+                    message: "the old kernel did not stop; run a cell to start the new one".into(),
+                });
+                return;
+            }
+            run_bridge(&workspace, &cwd, &kernel, req_rx, ev_tx)
+        });
         Self {
             requests: req_tx,
             events: ev_rx,
+        }
+    }
+
+    /// Shut the kernel down and wait until its bridge has gone, so nothing it
+    /// was running goes on beside the kernel that takes its place. False when
+    /// it is still there after [`STOP_TIMEOUT`].
+    fn stop(self) -> bool {
+        let _ = self.requests.send(Request::Shutdown);
+        let deadline = std::time::Instant::now() + STOP_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.events.recv_timeout(left) {
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
+            }
         }
     }
 
@@ -168,15 +197,22 @@ impl Drop for KernelSession {
 
 /// Pythons worth trying, most specific first: the workspace's own venv
 /// (where a project's kernel and its dependencies live), the active venv,
-/// then whatever `python3` is on PATH.
-pub fn python_candidates(workspace: &Path, virtual_env: Option<&Path>) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    if let Some(py) = crate::python_env::explicit_interpreter(workspace) {
-        return vec![py];
+/// then whatever `python3` is on PATH. The default `kernel` runs on the
+/// `explicit` choice or not at all (#1373); listing the kernels, or running a
+/// named one, only needs a Python that can host the bridge.
+pub fn python_candidates(
+    workspace: &Path,
+    virtual_env: Option<&Path>,
+    explicit: Option<&Path>,
+    kernel: &str,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = explicit.map(Path::to_path_buf).into_iter().collect();
+    if explicit.is_some() && kernel.eq_ignore_ascii_case("python3") {
+        return out;
     }
-    // Explicit/discovered workspace interpreter comes first (#1373).
     if let Some(selected) = crate::python_env::active_project_python(workspace)
         && crate::proc::find::runnable(&selected)
+        && !out.contains(&selected)
     {
         out.push(selected);
     }
@@ -215,7 +251,10 @@ fn run_bridge(
 ) {
     use std::io::{BufRead, Write};
     let venv = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
-    let Some(python) = python_candidates(workspace, venv.as_deref())
+    // Read once: the interpreter tried and the one the kernel is pinned to
+    // stay the same choice if another is made meanwhile.
+    let explicit = crate::python_env::explicit_interpreter(workspace);
+    let Some(python) = python_candidates(workspace, venv.as_deref(), explicit.as_deref(), kernel)
         .into_iter()
         .find(|p| has_jupyter(p))
     else {
@@ -229,11 +268,7 @@ fn run_bridge(
         .arg(BRIDGE)
         .arg(kernel)
         .arg(cwd)
-        .args(
-            crate::python_env::explicit_interpreter(workspace)
-                .is_some()
-                .then_some("--own-python"),
-        )
+        .args((explicit.as_ref() == Some(&python)).then_some("--own-python"))
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -392,6 +427,11 @@ impl NotebookRun {
     /// Whether the kernel failed to start or its bridge exited (#878).
     pub fn ended(&self) -> bool {
         self.ended
+    }
+
+    /// The run's session alone, for the kernel that replaces it.
+    pub fn into_session(self) -> KernelSession {
+        self.session
     }
 
     /// Run on `session`'s kernel from now on: the old one is shut down and
@@ -1183,7 +1223,7 @@ mod tests {
         std::fs::write(&py, "").unwrap();
         std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            python_candidates(dir.path(), None),
+            python_candidates(dir.path(), None, None, "python3"),
             [py, PathBuf::from("python3")]
         );
 
@@ -1197,9 +1237,35 @@ mod tests {
         std::fs::write(&env_py, "").unwrap();
         std::fs::set_permissions(&env_py, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            python_candidates(dir2.path(), None),
-            [env_py, PathBuf::from("python3")]
+            python_candidates(dir2.path(), None, None, "python3"),
+            [env_py.clone(), PathBuf::from("python3")]
         );
+
+        // #1373: the default kernel runs on the chosen interpreter alone;
+        // the kernel list and a named kernel can use any that has Jupyter.
+        let chosen = Path::new("/envs/chosen/bin/python");
+        let candidates = |kernel: &str| python_candidates(dir2.path(), None, Some(chosen), kernel);
+        assert_eq!(candidates("Python3"), [chosen]);
+        for kernel in [LIST_KERNELS, "ir"] {
+            assert_eq!(
+                candidates(kernel),
+                [chosen, env_py.as_path(), Path::new("python3")]
+            );
+        }
+    }
+
+    /// #1373: a kernel being replaced is told to shut down and waited for, so
+    /// the new one never runs beside it.
+    #[test]
+    fn a_replaced_session_is_waited_for() {
+        let (old, events, requests) = KernelSession::for_test();
+        let bridge = std::thread::spawn(move || {
+            let last = requests.recv().unwrap();
+            events.send(Event::Exited).unwrap();
+            last
+        });
+        assert!(old.stop());
+        assert!(matches!(bridge.join().unwrap(), Request::Shutdown));
     }
 
     /// Runs a real kernel. Set `CROFT_TEST_JUPYTER_PYTHON` to the `python`
@@ -1213,7 +1279,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let venv = python.parent().and_then(Path::parent).unwrap();
         std::os::unix::fs::symlink(venv, dir.path().join(".venv")).unwrap();
-        let k = KernelSession::start(dir.path(), dir.path(), "python3");
+        let k = KernelSession::start(dir.path(), dir.path(), "python3", None);
         let wait = |pred: &dyn Fn(&Event) -> bool| -> Vec<Event> {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut seen = Vec::new();

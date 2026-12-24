@@ -738,7 +738,7 @@ fn select_python_interpreter_overrides_venv_persists_and_shows_status_chip() {
         "clicking the interpreter chip opens Python: Select Interpreter"
     );
     assert_eq!(
-        crate::notebook_kernel::python_candidates(&ws, None),
+        crate::notebook_kernel::python_candidates(&ws, None, Some(&external_py), "Python3"),
         std::slice::from_ref(&external_py)
     );
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))

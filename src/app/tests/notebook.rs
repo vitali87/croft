@@ -1720,3 +1720,17 @@ fn notebook_split_committed_dirty_edit_is_preserved_and_retires_positional_targe
         "clean inline editor synced with an unsaved split edit must remain dirty"
     );
 }
+
+/// #1373: a notebook runs on the Python of the workspace folder it is in, not
+/// the primary one's.
+#[test]
+fn a_notebook_belongs_to_its_own_workspace_folder() {
+    let primary = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let folder = second.path().canonicalize().unwrap();
+    let mut app = App::new(primary.path().to_path_buf()).unwrap();
+    app.add_workspace_folder(folder.clone());
+    assert_eq!(app.notebook_root(&folder.join("sub/a.ipynb")), folder);
+    let elsewhere = Path::new("/elsewhere/a.ipynb");
+    assert_eq!(app.notebook_root(elsewhere), app.workspace_root());
+}

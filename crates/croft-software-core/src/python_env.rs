@@ -627,21 +627,35 @@ fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
     path.to_path_buf()
 }
 
+/// The entries of `path` a discovery tool may look programs up in, itself
+/// included: absolute ones outside `root`. An empty or relative entry is the
+/// folder the tool runs in, so a repository could supply its `bash`. `None`
+/// when nothing is left, since an empty `PATH` means that folder too.
+fn path_outside(root: &Path, path: &OsStr) -> Option<std::ffi::OsString> {
+    let real_root = canonical_key(root);
+    let kept: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|dir| {
+            dir.is_absolute()
+                && !dir.starts_with(root)
+                && !canonical_key(dir).starts_with(&real_root)
+        })
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
+}
+
 fn run_tool_stdout(root: &Path, tool: &str, args: &[&str], env: &DiscoveryEnv) -> Option<String> {
-    let program = crate::proc::find::on_path_in(tool, env.path.as_deref())?;
     use crate::proc::{Apart, Bounded, Keep};
-    // Do not resolve a discovery tool against a workspace PATH entry.
-    if !program.is_absolute()
-        || program.starts_with(root)
-        || canonical_key(&program).starts_with(canonical_key(root))
-    {
+    let path = path_outside(root, env.path.as_deref()?)?;
+    let program = crate::proc::find::on_path_in(tool, Some(&path))?;
+    // A link on `PATH` can still lead into the workspace.
+    if canonical_key(&program).starts_with(canonical_key(root)) {
         return None;
     }
     let mut cmd = crate::proc::command_at(tool, &program);
-    cmd.args(args).current_dir(root);
-    if let Some(path) = &env.path {
-        cmd.env("PATH", path);
-    }
+    cmd.args(args).current_dir(root).env("PATH", path);
     if let Some(home) = &env.home {
         cmd.env("HOME", home);
     }
@@ -907,6 +921,42 @@ mod tests {
         assert_eq!(first.version.as_deref(), Some("3.11"));
         assert_eq!(first.env_name.as_deref(), Some("oproj-py3.11"));
         assert_eq!(first.status_label(), "3.11 (oproj-py3.11)");
+    }
+
+    /// A tool started by discovery never finds a program in the workspace it
+    /// runs in, though the user's `PATH` has an entry meaning that folder.
+    #[cfg(unix)]
+    #[test]
+    fn discovery_tools_get_no_workspace_path_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("project");
+        let tools = tmp.path().join("tools");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".python-version"), "3.99.0\n").unwrap();
+        let py = make_fake_venv(&tmp.path().join("versions/3.99.0"), "3.99.0");
+        make_fake_exec(&ws.join("helper"), "#!/bin/sh\ntouch ran-from-workspace\n");
+        make_fake_exec(
+            &tools.join("pyenv"),
+            &format!("#!/bin/sh\nhelper\necho '{}'\n", py.display()),
+        );
+        let discover = |path: String| {
+            let env = DiscoveryEnv {
+                path: Some(path.into()),
+                home: Some(tmp.path().join("home")),
+                ..Default::default()
+            };
+            discover_pyenv(&ws, &env)
+        };
+        let (tools, ws) = (tools.display(), ws.display());
+        for path in [
+            format!("{tools}:/usr/bin:/bin:."),
+            format!(":{tools}:/usr/bin:/bin"),
+            format!("{ws}:{tools}:/usr/bin:/bin"),
+        ] {
+            assert_eq!(discover(path), Some(py.clone()));
+        }
+        assert_eq!(discover(String::from(".:")), None);
+        assert!(!tmp.path().join("project/ran-from-workspace").exists());
     }
 
     #[cfg(unix)]

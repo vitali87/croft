@@ -1560,6 +1560,21 @@ fn cmake_condition_holds(c: &serde_json::Value, preset_name: &str) -> bool {
     }
 }
 
+/// The [`Task::source`] of what a `pyproject.toml` declares.
+const PYPROJECT_SOURCE: &str = "pyproject.toml";
+
+/// `task` as it runs now: a Python project's command names the interpreter
+/// that was selected when it was found (#1373).
+pub fn refreshed(task: Task, root: &Path) -> Task {
+    if task.source != PYPROJECT_SOURCE {
+        return task;
+    }
+    pyproject_tasks(root)
+        .into_iter()
+        .find(|now| now.label == task.label)
+        .unwrap_or(task)
+}
+
 fn pyproject_tasks(root: &Path) -> Vec<Task> {
     let on_path = |tool: &str| crate::proc::find::on_path(tool).is_some();
     pyproject_tasks_on(root, &on_path)
@@ -1597,15 +1612,13 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
     // A manually chosen interpreter takes precedence over auto-detected
     // tools. Other PDM tasks are runner-specific, not Python entry points.
     let chosen = crate::python_env::explicit_interpreter(root);
-    let pdm_runs = pdm_runs && chosen.is_none();
-    let (script_prefix, pytest) = if let Some(py) = chosen.as_deref() {
-        let Some((python, bin)) = crate::python_env::quote_path(py)
-            .zip(py.parent().and_then(crate::python_env::quote_path))
-        else {
-            return Vec::new();
-        };
-        (format!("{bin}/"), format!("{python} -m pytest"))
-    } else if uv_runs {
+    let plain = !uv_runs && !poetry_runs && !pdm_runs && venv.is_none() && !uv_on_path;
+    let interpreter = chosen.clone().or_else(|| {
+        plain
+            .then(crate::python_env::user_default_interpreter)
+            .flatten()
+    });
+    let (label_prefix, pytest_label) = if uv_runs {
         (String::from("uv run "), String::from("uv run pytest"))
     } else if poetry_runs {
         (
@@ -1624,6 +1637,19 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
     } else {
         (String::new(), String::from("python3 -m pytest"))
     };
+    // A task keeps the label the project's own setup gives it whichever
+    // interpreter runs it: a launch configuration names it by that.
+    let (script_prefix, pytest) = match interpreter.as_deref() {
+        Some(py) => {
+            let Some((python, bin)) = crate::python_env::quote_path(py)
+                .zip(py.parent().and_then(crate::python_env::quote_path))
+            else {
+                return Vec::new();
+            };
+            (format!("{bin}/"), format!("{python} -m pytest"))
+        }
+        None => (label_prefix.clone(), pytest_label.clone()),
+    };
     // `[project.scripts]` and Poetry's scripts are entry points installed
     // into the venv's `bin/`, so any runner reaches them. `[tool.pdm.scripts]`
     // are PDM's own task definitions (`lint = "ruff check ."`), which only
@@ -1634,7 +1660,7 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
         tool("poetry").and_then(|p| p.get("scripts")),
         tool("pdm")
             .and_then(|p| p.get("scripts"))
-            .filter(|_| pdm_runs),
+            .filter(|_| pdm_runs && chosen.is_none()),
     ];
     let mut names: Vec<&String> = Vec::new();
     for scripts in script_tables
@@ -1648,10 +1674,10 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
             }
         }
     }
-    let task = |command: String| Task {
-        label: command.clone(),
+    let task = |label: String, command: String| Task {
+        label,
         command,
-        source: "pyproject.toml".to_string(),
+        source: PYPROJECT_SOURCE.to_string(),
         is_build: false,
         is_default: false,
         problem_matcher: None,
@@ -1668,11 +1694,14 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
             } else {
                 name.clone()
             };
-            task(format!("{script_prefix}{word}"))
+            task(
+                format!("{label_prefix}{word}"),
+                format!("{script_prefix}{word}"),
+            )
         })
         .collect();
     if text.contains("pytest") {
-        out.push(task(pytest));
+        out.push(task(pytest_label, pytest));
     }
     out
 }
@@ -1786,10 +1815,15 @@ mod tests {
 
     /// The commands with only `tools` on PATH.
     fn py_commands_with(root: &Path, tools: &[&str]) -> Vec<String> {
+        let selected = crate::python_env::explicit_interpreter(root)
+            .or_else(crate::python_env::user_default_interpreter)
+            .is_some();
         pyproject_tasks_on(root, &|tool: &str| tools.contains(&tool))
             .into_iter()
             .map(|t| {
-                assert_eq!(t.label, t.command);
+                if !selected {
+                    assert_eq!(t.label, t.command);
+                }
                 t.command
             })
             .collect()
@@ -2798,7 +2832,34 @@ after:
             shlex::split(&commands[1]).unwrap(),
             [py.display().to_string(), "-m".into(), "pytest".into()]
         );
+        // A launch configuration names a task by its label, so that stays, and
+        // a task run again follows the interpreter selected since (#1373).
+        let all = |_: &str| true;
+        let chosen = pyproject_tasks_on(root, &all);
         crate::python_env::clear_workspace(root);
+        let detected = pyproject_tasks_on(root, &all);
+        let labels = |tasks: &[Task]| tasks.iter().map(|t| t.label.clone()).collect::<Vec<_>>();
+        assert_eq!(labels(&chosen), labels(&detected));
+        assert_ne!(chosen[0].command, detected[0].command);
+        let before = pyproject_tasks(root).remove(0);
+        crate::python_env::set_workspace_explicit(root, Some(py.clone()));
+        let again = refreshed(before.clone(), root);
+        assert_eq!(again.label, before.label);
+        assert_eq!(
+            shlex::split(&again.command).unwrap(),
+            [py.with_file_name("calc").display().to_string()]
+        );
+        crate::python_env::clear_workspace(root);
+
+        // The user's fallback comes before a bare `python3`, not before the
+        // project's own runner.
+        crate::python_env::set_user_default(Some(py.clone()));
+        assert_eq!(
+            shlex::split(&py_commands(root, false)[1]).unwrap()[0],
+            py.display().to_string()
+        );
+        assert_eq!(py_commands(root, true)[1], "poetry run pytest");
+        crate::python_env::set_user_default(None);
     }
 
     /// #1296: `pyproject.toml` picks uv, Poetry, or PDM from lockfiles/tables
