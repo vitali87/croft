@@ -2512,9 +2512,6 @@ fn readonly_chords_and_overlay_behave_per_role() {
 
 #[test]
 fn observer_banner_never_interrupts_a_split_glyph_or_control_sequence() {
-    let tmux_iterm2 =
-        crate::iterm2_inline::tmux_passthrough_wrap("\x1b]1337;File=inline=1:DATA\x07");
-    let tmux_kitty = crate::iterm2_inline::tmux_passthrough_wrap("\x1b_Ga=t;payload\x1b\\");
     let samples = [
         "🐚",
         "é",
@@ -2528,8 +2525,9 @@ fn observer_banner_never_interrupts_a_split_glyph_or_control_sequence() {
         "\x1bPqdata\x07more\x1b\\",
         "\x1bP\x1b\\",
         "\x1bPtm_other\x1b\\",
-        tmux_iterm2.as_str(),
-        tmux_kitty.as_str(),
+        // tmux DCS passthrough doubles ESC within the iTerm2 and Kitty payloads.
+        "\x1bPtmux;\x1b\x1b]1337;File=inline=1:DATA\x07\x1b\\",
+        "\x1bPtmux;\x1b\x1b_Ga=t;payload\x1b\x1b\\\x1b\\",
     ];
     let prefix = b"\x1b[1;2Hrepaint\x1b[0m";
     let banner = read_only_overlay_seq(80, ReadOnlyOverlay::ReadOnly);
