@@ -1,0 +1,29 @@
+# Bundled croft extension: Angular language support (#2276).
+# Activates alongside HTML and TypeScript in Angular workspaces (detected by
+# angular.json / .angular-cli.json or @angular/core in package.json).
+# croft owns an npm-installed copy pinned for local/remote parity; a global
+# ngserver on PATH is the fallback (see src/lsp/install.rs).
+id = "lsp-angular"
+name = "Angular (@angular/language-server)"
+description = "Angular template and inline-component language support via @angular/language-server."
+builtin = true
+api_version = 1
+
+[[language_servers]]
+name = "angular-language-server"
+command = "ngserver"
+args = [
+  "--stdio",
+  "--tsProbeLocations",
+  "{node_modules}",
+  "--ngProbeLocations",
+  "{node_modules}",
+]
+# The four JS/TS language IDs share one client pool. The Angular server
+# decides which components and templates it can answer for.
+languages = ["html", "typescript", "typescriptreact", "javascript", "javascriptreact"]
+priority = 2
+additive = true
+workspace_markers = ["angular.json", ".angular-cli.json"]
+package_deps = ["@angular/core"]
+provision = { kind = "npm", package = "@angular/language-server", version = "22.3.2", bin = "ngserver" }

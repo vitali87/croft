@@ -271,40 +271,50 @@ impl WorkerState {
         character: u32,
         tx: &std_mpsc::Sender<DefinitionResult>,
     ) {
-        let (server_name, client_arc) =
-            match self.pick_server(&path, |c| c.supports_definition).await {
-                Ok(picked) => picked,
-                Err(NoServer::Unsupported) => {
-                    let _ = tx.send_to_ui(DefinitionResult {
-                        request_id,
-                        target: None,
-                    });
-                    return;
-                }
-                Err(NoServer::Unknown) => return,
-            };
+        let servers = match self.pick_servers(&path, |c| c.supports_definition).await {
+            Ok(picked) => picked,
+            Err(NoServer::Unsupported) => {
+                let _ = tx.send_to_ui(DefinitionResult {
+                    request_id,
+                    target: None,
+                });
+                return;
+            }
+            Err(NoServer::Unknown) => return,
+        };
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
         };
         let tx = tx.clone();
+        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
         log_file::log(&format!(
-            "definition request id={request_id} server={server_name} path={} line={line} char={character}",
+            "definition request id={request_id} servers={names:?} path={} line={line} char={character}",
             path.display()
         ));
         tokio::spawn(async move {
-            let mut client = client_arc.lock().await.requests();
-            let resp = client.definition(uri, line, character).await;
-            drop(client);
-            let target = match resp {
-                Ok(Some(r)) => def_location(&r),
-                Ok(None) => None,
-                Err(e) => {
-                    log_file::log(&format!("lsp[{server_name}] definition error: {e:#}"));
-                    None
-                }
-            };
+            let results =
+                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+                    let uri = uri.clone();
+                    async move {
+                        let mut client = client_arc.lock().await.requests();
+                        let resp = client.definition(uri, line, character).await;
+                        drop(client);
+                        match resp {
+                            Ok(Some(r)) => def_location(&r),
+                            Ok(None) => None,
+                            Err(e) => {
+                                log_file::log(&format!(
+                                    "lsp[{server_name}] definition error: {e:#}"
+                                ));
+                                None
+                            }
+                        }
+                    }
+                }))
+                .await;
+            let target = results.into_iter().flatten().next();
             log_file::log(&format!(
-                "definition response id={request_id} server={server_name} has_target={}",
+                "definition response id={request_id} servers={names:?} has_target={}",
                 target.is_some()
             ));
             let _ = tx.send_to_ui(DefinitionResult { request_id, target });
@@ -374,8 +384,8 @@ impl WorkerState {
         character: u32,
         tx: &std_mpsc::Sender<TypeDefinitionResult>,
     ) {
-        let (server_name, client_arc) = match self
-            .pick_server(&path, |c| c.supports_type_definition)
+        let servers = match self
+            .pick_servers(&path, |c| c.supports_type_definition)
             .await
         {
             Ok(picked) => picked,
@@ -393,26 +403,37 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
+        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
         log_file::log(&format!(
-            "type_definition request id={request_id} server={server_name} path={} line={line} char={character}",
+            "type_definition request id={request_id} servers={names:?} path={} line={line} char={character}",
             path.display()
         ));
         tokio::spawn(async move {
-            let mut client = client_arc.lock().await.requests();
-            let resp = client.type_definition(uri, line, character).await;
-            drop(client);
-            let target = match resp {
-                Ok(Some(r)) => def_location(&r),
-                Ok(None) => None,
-                // `{e:#}` prints the full anyhow chain (the underlying JSON-RPC
-                // error), not just the "type_definition" context label.
-                Err(e) => {
-                    log_file::log(&format!("lsp[{server_name}] type_definition error: {e:#}"));
-                    None
-                }
-            };
+            let results =
+                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+                    let uri = uri.clone();
+                    async move {
+                        let mut client = client_arc.lock().await.requests();
+                        let resp = client.type_definition(uri, line, character).await;
+                        drop(client);
+                        match resp {
+                            Ok(Some(r)) => def_location(&r),
+                            Ok(None) => None,
+                            // `{e:#}` prints the full anyhow chain (the underlying JSON-RPC
+                            // error), not just the "type_definition" context label.
+                            Err(e) => {
+                                log_file::log(&format!(
+                                    "lsp[{server_name}] type_definition error: {e:#}"
+                                ));
+                                None
+                            }
+                        }
+                    }
+                }))
+                .await;
+            let target = results.into_iter().flatten().next();
             log_file::log(&format!(
-                "type_definition response id={request_id} server={server_name} has_target={}",
+                "type_definition response id={request_id} servers={names:?} has_target={}",
                 target.is_some()
             ));
             let _ = tx.send_to_ui(TypeDefinitionResult {
@@ -486,43 +507,60 @@ impl WorkerState {
         character: u32,
         tx: &std_mpsc::Sender<ReferencesResult>,
     ) {
-        let (server_name, client_arc) =
-            match self.pick_server(&path, |c| c.supports_references).await {
-                Ok(picked) => picked,
-                Err(NoServer::Unsupported) => {
-                    let _ = tx.send_to_ui(ReferencesResult {
-                        request_id,
-                        targets: Vec::new(),
-                        unsupported: true,
-                    });
-                    return;
-                }
-                Err(NoServer::Unknown) => return,
-            };
+        let servers = match self.pick_servers(&path, |c| c.supports_references).await {
+            Ok(picked) => picked,
+            Err(NoServer::Unsupported) => {
+                let _ = tx.send_to_ui(ReferencesResult {
+                    request_id,
+                    targets: Vec::new(),
+                    unsupported: true,
+                });
+                return;
+            }
+            Err(NoServer::Unknown) => return,
+        };
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
         };
         let tx = tx.clone();
+        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
         log_file::log(&format!(
-            "references request id={request_id} server={server_name} path={} line={line} char={character}",
+            "references request id={request_id} servers={names:?} path={} line={line} char={character}",
             path.display()
         ));
         tokio::spawn(async move {
-            let mut client = client_arc.lock().await.requests();
-            let resp = client.references(uri, line, character).await;
-            drop(client);
-            let targets = match resp {
-                Ok(Some(locs)) => reference_locations(&locs),
-                Ok(None) => Vec::new(),
-                // `{e:#}` prints the full anyhow chain (the underlying JSON-RPC
-                // error), not just the "references" context label.
-                Err(e) => {
-                    log_file::log(&format!("lsp[{server_name}] references error: {e:#}"));
-                    Vec::new()
+            let batches =
+                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+                    let uri = uri.clone();
+                    async move {
+                        let mut client = client_arc.lock().await.requests();
+                        let resp = client.references(uri, line, character).await;
+                        drop(client);
+                        match resp {
+                            Ok(Some(locs)) => reference_locations(&locs),
+                            Ok(None) => Vec::new(),
+                            // `{e:#}` prints the full anyhow chain (the underlying JSON-RPC
+                            // error), not just the "references" context label.
+                            Err(e) => {
+                                log_file::log(&format!(
+                                    "lsp[{server_name}] references error: {e:#}"
+                                ));
+                                Vec::new()
+                            }
+                        }
+                    }
+                }))
+                .await;
+            let mut targets = Vec::new();
+            for batch in batches {
+                for loc in batch {
+                    if !targets.contains(&loc) {
+                        targets.push(loc);
+                    }
                 }
-            };
+            }
             log_file::log(&format!(
-                "references response id={request_id} server={server_name} count={}",
+                "references response id={request_id} servers={names:?} count={}",
                 targets.len()
             ));
             let _ = tx.send_to_ui(ReferencesResult {

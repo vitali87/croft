@@ -1,0 +1,1 @@
+feature: add bundled Angular (`@angular/language-server`) and Tailwind CSS (`@tailwindcss/language-server`) language support with workspace-scoped activation and additive multi-server completion, hover, definition, references, and colour swatch merging (#2276).

@@ -6472,6 +6472,302 @@ fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold()
     assert!(manager.document_version_matches(&path, 3, 5));
 }
 
+/// #2276: `{node_modules}` in server args (Angular's `--tsProbeLocations` /
+/// `--ngProbeLocations`) expands to the project root's `node_modules`, the
+/// hoisted workspace root's `node_modules` when distinct, and the server's own
+/// install `node_modules`.
+#[test]
+fn expand_server_args_substitutes_node_modules_for_root_workspace_and_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("monorepo");
+    let app = ws.join("apps").join("web");
+    let managed_bin = tmp
+        .path()
+        .join("servers")
+        .join("angular-language-server")
+        .join("node_modules")
+        .join(".bin")
+        .join("ngserver");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+    std::fs::write(&managed_bin, "#!/bin/sh\n").unwrap();
+
+    let mut cfg = ServerConfig {
+        name: "angular-language-server",
+        command: managed_bin.to_string_lossy().into_owned(),
+        args: vec![
+            "--stdio".into(),
+            "--tsProbeLocations".into(),
+            "{node_modules}".into(),
+            "--ngProbeLocations".into(),
+            "{node_modules}".into(),
+        ],
+        language: Language::HTML,
+        initialization_options: None,
+        provision: None,
+    };
+    expand_server_args(&mut cfg, &app, &ws);
+    let expected = format!(
+        "{},{},{}",
+        app.join("node_modules").display(),
+        ws.join("node_modules").display(),
+        tmp.path()
+            .join("servers")
+            .join("angular-language-server")
+            .join("node_modules")
+            .display()
+    );
+    assert_eq!(
+        cfg.args,
+        vec![
+            "--stdio",
+            "--tsProbeLocations",
+            expected.as_str(),
+            "--ngProbeLocations",
+            expected.as_str(),
+        ]
+    );
+
+    // Servers without `{node_modules}` stay untouched.
+    let mut plain = ServerConfig::vtsls();
+    expand_server_args(&mut plain, &app, &ws);
+    assert_eq!(plain.args, vec!["--stdio"]);
+}
+
+/// Parameterised fake LSP server for additive multi-server fan-out tests (#2276).
+/// Pass `role` on argv[1]: `primary`, `fallback`, or `additive`.
+const FAKE_LSP_ADDITIVE: &str = r#"
+import json, sys
+
+role = sys.argv[1]
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1])
+    if length is None:
+        return None
+    return json.loads(sys.stdin.buffer.read(length))
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body))
+    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method", "")
+    if "id" in msg:
+        if method == "initialize":
+            triggers = {"primary": ["<"], "fallback": ["!"], "additive": ["-"]}[role]
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {
+                "completionProvider": {"triggerCharacters": triggers, "resolveProvider": True},
+                "hoverProvider": True,
+                "definitionProvider": True,
+                "colorProvider": True,
+            }}})
+        elif method == "textDocument/completion":
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": [
+                {"label": f"{role}-item", "data": {"from": role}}
+            ]})
+        elif method == "completionItem/resolve":
+            item = dict(msg["params"])
+            item["detail"] = f"resolved-by-{role}"
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": item})
+        elif method == "textDocument/hover":
+            if role == "fallback":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": "fallback-hover"}})
+            else:
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": f"{role}-hover"}})
+        elif method == "textDocument/definition":
+            if role == "additive":
+                uri = msg["params"]["textDocument"]["uri"]
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "uri": uri,
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 8}},
+                }})
+            else:
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        elif method == "textDocument/documentColor":
+            col = {"primary": (1.0, 0.0, 0.0, 1.0), "fallback": (0.0, 1.0, 0.0, 1.0), "additive": (0.0, 0.0, 1.0, 1.0)}[role]
+            line = {"primary": 0, "fallback": 1, "additive": 2}[role]
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": [{
+                "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 5}},
+                "color": {"red": col[0], "green": col[1], "blue": col[2], "alpha": col[3]},
+            }]})
+        else:
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    if method == "exit":
+        break
+"#;
+
+/// #2276: an additive framework server (Angular / Tailwind CSS) fans out
+/// alongside the primary language server for completions, completionItem/resolve,
+/// completion triggers, hover, definition fallthrough, and document colours,
+/// while a non-additive fallback server stays behind primary (ty/basedpyright)
+/// and workspace markers gate whether the additive server spawns at all.
+#[test]
+fn additive_server_merges_completion_resolve_hover_definition_colors_and_triggers() {
+    if !is_on_path("python3") {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("index.html");
+    std::fs::write(&file, "<div class=\"bg-blue-500\"></div>\n").unwrap();
+    let script = root.join("fake_additive_lsp.py");
+    std::fs::write(&script, FAKE_LSP_ADDITIVE).unwrap();
+
+    let make_registry = || {
+        let mut registry = ServerRegistry::new();
+        for (name, role, activation) in [
+            (
+                "fake-primary",
+                "primary",
+                crate::lsp::manifest::ServerActivation::default(),
+            ),
+            (
+                "fake-fallback",
+                "fallback",
+                crate::lsp::manifest::ServerActivation::default(),
+            ),
+            (
+                "fake-additive",
+                "additive",
+                crate::lsp::manifest::ServerActivation {
+                    additive: true,
+                    workspace_markers: vec!["tailwind.config.ts".into()],
+                    package_deps: Vec::new(),
+                },
+            ),
+        ] {
+            registry.register_with_activation(
+                Language::HTML,
+                ServerConfig {
+                    name,
+                    command: "python3".into(),
+                    args: vec![script.display().to_string(), role.into()],
+                    language: Language::HTML,
+                    initialization_options: None,
+                    provision: None,
+                },
+                activation,
+            );
+        }
+        registry
+    };
+
+    let make_state = |registry| test_worker(&root, registry);
+
+    let runtime = LspRuntime::new().expect("runtime");
+
+    // 1. Without the marker file, the gated additive server does NOT spawn.
+    let mut plain_state = make_state(make_registry());
+    runtime.handle().clone().block_on(async {
+        plain_state
+            .open_doc(file.clone(), "<div class=\"bg-blue-500\"></div>\n".into())
+            .await;
+    });
+    let spawned_plain: Vec<&str> = plain_state
+        .clients
+        .get(&(Language::HTML, root.clone()))
+        .unwrap()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(spawned_plain, vec!["fake-primary", "fake-fallback"]);
+    runtime
+        .handle()
+        .clone()
+        .block_on(plain_state.shutdown_all());
+
+    // 2. With the marker file, the additive server spawns and fans out.
+    std::fs::write(root.join("tailwind.config.ts"), "export default {}\n").unwrap();
+    let mut state = make_state(make_registry());
+    let (comp_tx, comp_rx) = std_mpsc::channel();
+    let (hover_tx, hover_rx) = std_mpsc::channel();
+    let (def_tx, def_rx) = std_mpsc::channel();
+    let (col_tx, col_rx) = std_mpsc::channel();
+
+    runtime.handle().clone().block_on(async {
+        state
+            .open_doc(file.clone(), "<div class=\"bg-blue-500\"></div>\n".into())
+            .await;
+        state
+            .request_completion(1, file.clone(), 0, 12, CompletionTrigger::Invoked, &comp_tx)
+            .await;
+        state.request_hover(2, file.clone(), 0, 12, &hover_tx).await;
+        state
+            .request_definition(3, file.clone(), 0, 12, &def_tx)
+            .await;
+        state
+            .request_document_colors(file.clone(), 1, &col_tx)
+            .await;
+    });
+
+    // Trigger characters merge primary (`<`) + additive (`-`), excluding fallback (`!`).
+    let triggers = state
+        .capability_support
+        .lock()
+        .unwrap()
+        .completion_triggers
+        .get(&(Language::HTML, root.clone()))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(triggers, "<-");
+
+    // Completions merge primary + additive and exclude non-additive fallback.
+    let comp = comp_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let labels: Vec<&str> = comp.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, vec!["primary-item", "additive-item"]);
+
+    // Resolving the additive item routes back to `fake-additive`, not `fake-primary`.
+    let additive_wire = comp.items[1]
+        .resolve
+        .clone()
+        .expect("additive item kept for resolve");
+    runtime.handle().clone().block_on(async {
+        state
+            .resolve_completion(4, file.clone(), additive_wire, &comp_tx)
+            .await;
+    });
+    let resolved = comp_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(resolved.items.len(), 1);
+    assert_eq!(
+        resolved.items[0].detail.as_deref(),
+        Some("resolved-by-additive")
+    );
+
+    // Hover merges primary + additive (excluding fallback).
+    let hover = hover_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        hover.text.as_ref().map(|part| part.value.as_str()),
+        Some("primary-hover\n\n---\n\nadditive-hover")
+    );
+
+    // Definition falls through from primary's None to additive's location.
+    let def = def_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(def.target, Some((file.clone(), 2, 4)));
+
+    // Document colours merge primary + additive swatches (excluding fallback).
+    let colors = col_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let lines: Vec<u32> = colors.colors.iter().map(|c| c.line).collect();
+    assert_eq!(lines, vec![0, 2]);
+
+    runtime.handle().clone().block_on(state.shutdown_all());
+}
+
 #[test]
 fn restart_key_notifies_restarted_when_respawn_is_empty() {
     let Some(python) = python_for_stub_server() else {

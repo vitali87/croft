@@ -1,16 +1,19 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::manifest;
+use crate::lsp::manifest::{self, ServerActivation};
 
 pub struct ServerRegistry {
     by_language: HashMap<Language, Vec<ServerConfig>>,
+    activations: HashMap<Language, Vec<ServerActivation>>,
 }
 
 impl ServerRegistry {
     pub fn new() -> Self {
         Self {
             by_language: HashMap::new(),
+            activations: HashMap::new(),
         }
     }
 
@@ -84,13 +87,29 @@ impl ServerRegistry {
         entries.sort_by_key(|e| e.priority);
         let mut r = Self::new();
         for entry in entries {
-            r.register(entry.language, entry.config);
+            r.register_with_activation(entry.language, entry.config, entry.activation);
         }
         r
     }
 
+    #[cfg(test)]
     pub fn register(&mut self, language: Language, config: ServerConfig) {
+        self.register_with_activation(language, config, ServerActivation::default());
+    }
+
+    /// Register `config` for `language` with an explicit [`ServerActivation`]
+    /// policy (additive fan-out and/or project-root gating, #2276).
+    pub(super) fn register_with_activation(
+        &mut self,
+        language: Language,
+        config: ServerConfig,
+        activation: ServerActivation,
+    ) {
         self.by_language.entry(language).or_default().push(config);
+        self.activations
+            .entry(language)
+            .or_default()
+            .push(activation);
     }
 
     /// Languages in a family share a process only when the entire ordered
@@ -101,6 +120,7 @@ impl ServerRegistry {
         if lang != family
             && !self.for_language(lang).is_empty()
             && self.for_language(lang) == self.for_language(family)
+            && self.activations.get(&lang) == self.activations.get(&family)
         {
             family
         } else {
@@ -120,6 +140,80 @@ impl ServerRegistry {
             .get(&language)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// The servers for `language` that activate for `root`, paired with their
+    /// `additive` flag (#2276). Unconditional servers always match; conditional
+    /// servers (Angular, Tailwind CSS) match only when `root` has one of their
+    /// workspace markers or package dependencies.
+    #[cfg(test)]
+    pub fn configs_for_root(&self, language: Language, root: &Path) -> Vec<(ServerConfig, bool)> {
+        self.configs_for_root_within(language, root, root)
+    }
+
+    /// Like [`configs_for_root`], walking ancestors from `root` up to `bound`
+    /// (inclusive) so hoisted workspace configs (e.g. root `angular.json` /
+    /// `package.json` in an Nx or Angular CLI monorepo) activate for
+    /// sub-projects rooted at a nested `tsconfig.json` (#2276).
+    pub fn configs_for_root_within(
+        &self,
+        language: Language,
+        root: &Path,
+        bound: &Path,
+    ) -> Vec<(ServerConfig, bool)> {
+        let configs = self.for_language(language);
+        let acts = self
+            .activations
+            .get(&language)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        configs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cfg)| {
+                let act = acts.get(i);
+                let matches = act.is_none_or(|a| a.matches_within(root, bound));
+                let additive = act.is_some_and(|a| a.additive);
+                matches.then(|| (cfg.clone(), additive))
+            })
+            .collect()
+    }
+
+    /// Nearest ancestor between `path.parent()` and `bound` (inclusive) that
+    /// satisfies any conditional server registered for `language` (#2276).
+    /// Used when `language` has no `root_markers` of its own (e.g. HTML/CSS in
+    /// a monorepo whose Angular/Tailwind app lives in a subfolder).
+    /// A manifest reload can change its activation rules alone.
+    pub(super) fn activation_changed(&self, previous: &Self, lang: Language) -> bool {
+        self.activations.get(&lang) != previous.activations.get(&lang)
+    }
+
+    pub fn conditional_root_for(
+        &self,
+        language: Language,
+        path: &Path,
+        bound: &Path,
+    ) -> Option<PathBuf> {
+        let acts = self.activations.get(&language)?;
+        let conditional: Vec<&ServerActivation> =
+            acts.iter().filter(|a| a.is_conditional()).collect();
+        if conditional.is_empty() {
+            return None;
+        }
+        let mut dir = path.parent();
+        while let Some(d) = dir {
+            if !d.starts_with(bound) {
+                break;
+            }
+            if conditional.iter().any(|a| a.matches_root(d)) {
+                return Some(d.to_path_buf());
+            }
+            if d == bound {
+                break;
+            }
+            dir = d.parent();
+        }
+        None
     }
 
     #[cfg(test)]
@@ -187,7 +281,7 @@ mod tests {
         let r = ServerRegistry::with_defaults();
         let py_names: Vec<_> = r.for_extension("py").iter().map(|s| s.name).collect();
         assert_eq!(py_names, ["ty", "basedpyright", "ruff"]);
-        assert_eq!(r.for_extension("tsx").len(), 2);
+        assert_eq!(r.for_extension("tsx").len(), 4);
         assert_eq!(r.for_extension("tsx")[0].name, "vtsls");
         assert_eq!(r.for_extension("rs")[0].name, "rust-analyzer");
         assert_eq!(r.for_extension("go")[0].name, "gopls");
@@ -215,8 +309,10 @@ mod tests {
             Language::JSX,
         ] {
             let servers = r.for_language(lang);
-            assert_eq!(servers.len(), 2);
+            assert_eq!(servers.len(), 4);
             assert_eq!(servers[0], ServerConfig::vtsls());
+            assert_eq!(servers[2].name, "angular-language-server");
+            assert_eq!(servers[3].name, "tailwindcss-language-server");
             let eslint = &servers[1];
             assert_eq!(eslint.name, "vscode-eslint-language-server");
             assert_eq!(eslint.command, eslint.name);
@@ -253,7 +349,15 @@ mod tests {
             (Language::CSS, "css", "vscode-css-language-server"),
         ] {
             let servers = r.for_language(lang);
-            assert_eq!(servers.len(), 1, "exactly one server for {ext}");
+            assert_eq!(
+                servers.len(),
+                match ext {
+                    "html" => 3,
+                    "css" => 2,
+                    _ => 1,
+                },
+                "registered servers for {ext}"
+            );
             let s = &servers[0];
             assert_eq!(s.name, server_bin);
             assert_eq!(s.command, server_bin);
@@ -290,7 +394,7 @@ mod tests {
         // #1532: CSS server serves SCSS and LESS (in CSS family), not indented SASS.
         for ext in ["scss", "less"] {
             let servers = r.for_extension(ext);
-            assert_eq!(servers.len(), 1, "one server for .{ext}");
+            assert_eq!(servers.len(), 2, "registered servers for .{ext}");
             assert_eq!(servers[0].name, "vscode-css-language-server", ".{ext}");
             let lang = Language::from_extension(ext).unwrap();
             assert_eq!(lang.lsp_id(), ext, "didOpen says {ext}");
@@ -559,5 +663,223 @@ priority = 0
             .map(|s| s.name)
             .collect();
         assert_eq!(py_names, ["ty", "basedpyright", "ruff"]);
+    }
+
+    /// #2276: Angular language server activates as an additive server on HTML
+    /// and TypeScript only in Angular workspaces (angular.json, .angular-cli.json,
+    /// or `@angular/core` in package.json), and stays silent in plain workspaces.
+    #[test]
+    fn bundled_manifest_gates_angular_language_server_by_workspace() {
+        let r = ServerRegistry::with_defaults();
+        let plain = tempfile::tempdir().unwrap();
+        let plain_html: Vec<&str> = r
+            .configs_for_root(Language::HTML, plain.path())
+            .into_iter()
+            .map(|(c, _)| c.name)
+            .collect();
+        assert_eq!(plain_html, vec!["vscode-html-language-server"]);
+
+        let ng_marker = tempfile::tempdir().unwrap();
+        std::fs::write(ng_marker.path().join("angular.json"), "{}").unwrap();
+        let html_active = r.configs_for_root(Language::HTML, ng_marker.path());
+        assert_eq!(
+            html_active
+                .iter()
+                .map(|(c, add)| (c.name, *add))
+                .collect::<Vec<_>>(),
+            vec![
+                ("vscode-html-language-server", false),
+                ("angular-language-server", true),
+            ]
+        );
+        let ts_active = r.configs_for_root(Language::TYPESCRIPT, ng_marker.path());
+        assert_eq!(
+            ts_active
+                .iter()
+                .map(|(c, add)| (c.name, *add))
+                .collect::<Vec<_>>(),
+            vec![
+                ("vtsls", false),
+                ("vscode-eslint-language-server", false),
+                ("angular-language-server", true)
+            ]
+        );
+        let ng = &html_active[1].0;
+        assert_eq!(ng.command, "ngserver");
+        assert!(ng.args.contains(&"--stdio".to_string()));
+        assert!(ng.args.contains(&"--tsProbeLocations".to_string()));
+        assert!(ng.args.contains(&"--ngProbeLocations".to_string()));
+        assert!(matches!(
+            ng.provision,
+            Some(crate::lsp::install::Provision::Npm {
+                package: "@angular/language-server",
+                bin: "ngserver",
+                ..
+            })
+        ));
+
+        // package.json `@angular/core` also activates without angular.json
+        // (e.g. library packages or Vite/Analog Angular apps).
+        let ng_pkg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            ng_pkg.path().join("package.json"),
+            r#"{"dependencies":{"@angular/core":"^21.0.0"}}"#,
+        )
+        .unwrap();
+        assert!(
+            r.configs_for_root(Language::HTML, ng_pkg.path())
+                .iter()
+                .any(|(c, add)| c.name == "angular-language-server" && *add)
+        );
+
+        // Disabling `lsp-angular` drops it even inside an Angular project.
+        let mut disabled = std::collections::BTreeSet::new();
+        disabled.insert("lsp-angular".to_string());
+        let filtered = ServerRegistry::with_user_extensions_filtered(&[], &disabled);
+        assert!(
+            !filtered
+                .configs_for_root(Language::HTML, ng_marker.path())
+                .iter()
+                .any(|(c, _)| c.name == "angular-language-server")
+        );
+    }
+
+    /// Keep framework probes inside the owning workspace. Missing or malformed
+    /// manifests and folders with marker names must not opt the user in.
+    #[test]
+    fn framework_detection_is_bounded_and_uses_exact_dependencies() {
+        let root = tempfile::tempdir().unwrap();
+        let inner = root.path().join("site");
+        std::fs::create_dir_all(inner.join("tailwind.config.js")).unwrap();
+        std::fs::write(root.path().join("angular.json"), "{}").unwrap();
+        let registry = ServerRegistry::with_defaults();
+        for contents in [
+            "{",
+            r#"{"scripts":{"build":"tailwindcss"},"devDependencies":{"tailwindcss-animate":"*"}} "#,
+        ] {
+            std::fs::write(inner.join("package.json"), contents).unwrap();
+            assert_eq!(registry.configs_for_root(Language::HTML, &inner).len(), 1);
+            assert_eq!(
+                registry
+                    .configs_for_root_within(Language::HTML, root.path(), &inner)
+                    .len(),
+                1
+            );
+        }
+        std::fs::write(
+            inner.join("package.json"),
+            r#"{"optionalDependencies":{"tailwindcss":"4"}}"#,
+        )
+        .unwrap();
+        let enabled = registry.configs_for_root(Language::HTML, &inner);
+        assert_eq!(enabled.len(), 2);
+        assert_eq!(enabled[1].0.name, "tailwindcss-language-server");
+        let disabled = BTreeSet::from(["lsp-tailwindcss".to_owned()]);
+        let filtered = ServerRegistry::with_user_extensions_filtered(&[], &disabled);
+        assert_eq!(filtered.configs_for_root(Language::HTML, &inner).len(), 1);
+    }
+
+    /// #2276: Tailwind CSS language server activates as an additive server on
+    /// HTML/CSS/SCSS/LESS/JS/JSX/TS/TSX/Vue/Svelte when `tailwind.config.*` or
+    /// a `tailwindcss` package dependency exists (covering v3 and v4), and
+    /// supports monorepo ancestor rooting.
+    #[test]
+    fn bundled_manifest_gates_tailwindcss_language_server_for_v3_v4_and_monorepos() {
+        let r = ServerRegistry::with_defaults();
+        let plain = tempfile::tempdir().unwrap();
+        assert!(
+            !r.configs_for_root(Language::CSS, plain.path())
+                .iter()
+                .any(|(c, _)| c.name == "tailwindcss-language-server")
+        );
+
+        // Tailwind v3 via tailwind.config.ts
+        let tw3 = tempfile::tempdir().unwrap();
+        std::fs::write(tw3.path().join("tailwind.config.ts"), "export default {}").unwrap();
+        for lang in [
+            Language::HTML,
+            Language::CSS,
+            Language("scss"),
+            Language("less"),
+            Language::JAVASCRIPT,
+            Language::JSX,
+            Language::TYPESCRIPT,
+            Language::TSX,
+            Language("vue"),
+            Language("svelte"),
+        ] {
+            let active = r.configs_for_root(lang, tw3.path());
+            let tw = active
+                .iter()
+                .find(|(c, _)| c.name == "tailwindcss-language-server")
+                .unwrap_or_else(|| panic!("tailwind missing for {}", lang.lsp_id()));
+            assert!(tw.1, "tailwind must be additive for {}", lang.lsp_id());
+            assert!(matches!(
+                tw.0.provision,
+                Some(crate::lsp::install::Provision::Npm {
+                    package: "@tailwindcss/language-server",
+                    bin: "tailwindcss-language-server",
+                    ..
+                })
+            ));
+        }
+
+        // Tailwind v4 via package.json (`tailwindcss` / `@tailwindcss/vite`, no config file)
+        let tw4 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tw4.path().join("package.json"),
+            r#"{"devDependencies":{"@tailwindcss/vite":"^4.0.0"}}"#,
+        )
+        .unwrap();
+        assert!(
+            r.configs_for_root(Language::TSX, tw4.path())
+                .iter()
+                .any(|(c, add)| c.name == "tailwindcss-language-server" && *add)
+        );
+
+        // Angular + Tailwind together on HTML: primary HTML + Angular + Tailwind.
+        let both = tempfile::tempdir().unwrap();
+        std::fs::write(both.path().join("angular.json"), "{}").unwrap();
+        std::fs::write(
+            both.path().join("package.json"),
+            r#"{"dependencies":{"@angular/core":"^21.0.0","tailwindcss":"^4.0.0"}}"#,
+        )
+        .unwrap();
+        let names: Vec<(&str, bool)> = r
+            .configs_for_root(Language::HTML, both.path())
+            .into_iter()
+            .map(|(c, add)| (c.name, add))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("vscode-html-language-server", false),
+                ("angular-language-server", true),
+                ("tailwindcss-language-server", true),
+            ]
+        );
+
+        // Monorepo: sub-app `apps/web` has angular.json while workspace root doesn't;
+        // conditional_root_for anchors HTML inside apps/web, and hoisted root
+        // matches via configs_for_root_within.
+        let mono = tempfile::tempdir().unwrap();
+        let web = mono.path().join("apps").join("web");
+        let tpl = web.join("src").join("app.component.html");
+        std::fs::create_dir_all(tpl.parent().unwrap()).unwrap();
+        std::fs::write(web.join("angular.json"), "{}").unwrap();
+        assert_eq!(
+            r.conditional_root_for(Language::HTML, &tpl, mono.path()),
+            Some(web.clone())
+        );
+
+        let hoisted = tempfile::tempdir().unwrap();
+        let pkg = hoisted.path().join("projects").join("admin");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(hoisted.path().join("angular.json"), "{}").unwrap();
+        assert!(
+            r.configs_for_root_within(Language::TYPESCRIPT, &pkg, hoisted.path())
+                .iter()
+                .any(|(c, _)| c.name == "angular-language-server")
+        );
     }
 }

@@ -796,6 +796,9 @@ type SemanticPrevCache = Arc<TokioMutex<HashMap<PathBuf, (String, Vec<u32>)>>>;
 
 struct ManagedClient {
     name: String,
+    /// Additive (framework / supplementary) server (#2276): fans out alongside
+    /// the primary server instead of acting as a first-registered-wins fallback.
+    additive: bool,
     /// Child process id captured at spawn for live RSS reporting (#694).
     pid: Option<u32>,
     /// Shared with [`LspClient`]'s main-loop task; flipped to `true` when the
@@ -969,6 +972,7 @@ impl ManagedClient {
         let exited = client.exited_flag();
         Self {
             name,
+            additive: false,
             pid,
             exited,
             client: Arc::new(TokioMutex::new(client)),
@@ -1021,6 +1025,12 @@ impl ManagedClient {
             did_rename,
         }
     }
+
+    /// Mark whether this server is an additive framework server (#2276).
+    fn with_additive(mut self, additive: bool) -> Self {
+        self.additive = additive;
+        self
+    }
 }
 
 /// Servers are keyed by language AND the file's project root, not language
@@ -1047,7 +1057,7 @@ struct WorkerState {
     workspace_root: PathBuf,
     /// Secondary workspace roots (multi-root, #147). Servers stay one
     /// instance per (language, project root); these only widen the bound
-    /// `project_root_for_roots` walks within, so a file under a secondary root
+    /// `project_root_for` walks within, so a file under a secondary root
     /// spawns its servers AT that root instead of falling back to the
     /// primary — the per-root-instance model every server supports.
     extra_roots: Vec<PathBuf>,

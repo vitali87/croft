@@ -505,8 +505,9 @@ impl WorkerState {
         seq: u64,
         tx: &std_mpsc::Sender<DocumentColorsUpdate>,
     ) {
-        let Ok((server_name, client_arc)) =
-            self.pick_server(&path, |c| c.supports_document_color).await
+        let Ok(servers) = self
+            .pick_servers(&path, |c| c.supports_document_color)
+            .await
         else {
             return;
         };
@@ -516,16 +517,26 @@ impl WorkerState {
         let tx = tx.clone();
         let path_key = path.clone();
         self.spawn_latest_decoration(path_key, "document_colors", async move {
-            let mut client = client_arc.lock().await.requests();
-            let resp = client.document_color(uri).await;
-            drop(client);
-            let colors = match resp {
-                Ok(infos) => infos.iter().map(color_item).collect(),
-                Err(e) => {
-                    log_file::log(&format!("lsp[{server_name}] documentColor error: {e:#}"));
-                    Vec::new()
-                }
-            };
+            let batches =
+                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+                    let uri = uri.clone();
+                    async move {
+                        let mut client = client_arc.lock().await.requests();
+                        let resp = client.document_color(uri).await;
+                        drop(client);
+                        match resp {
+                            Ok(infos) => infos.iter().map(color_item).collect::<Vec<_>>(),
+                            Err(e) => {
+                                log_file::log(&format!(
+                                    "lsp[{server_name}] documentColor error: {e:#}"
+                                ));
+                                Vec::new()
+                            }
+                        }
+                    }
+                }))
+                .await;
+            let colors: Vec<ColorItem> = batches.into_iter().flatten().collect();
             let _ = tx.send_to_ui(DocumentColorsUpdate { path, seq, colors });
         });
     }
@@ -546,8 +557,9 @@ impl WorkerState {
                 presentations: Vec::new(),
             });
         };
-        let Ok((server_name, client_arc)) =
-            self.pick_server(&path, |c| c.supports_document_color).await
+        let Ok(servers) = self
+            .pick_servers(&path, |c| c.supports_document_color)
+            .await
         else {
             empty(tx);
             return;
@@ -564,38 +576,46 @@ impl WorkerState {
         };
         let tx = tx.clone();
         tokio::spawn(async move {
-            let mut client = client_arc.lock().await.requests();
-            let resp = client.color_presentations(uri, lsp_color, start, end).await;
-            drop(client);
-            let presentations = match resp {
-                Ok(ps) => ps
-                    .into_iter()
-                    .map(|p| {
-                        // A presentation without an explicit edit means
-                        // "replace the color's range with the label".
-                        let mut edits: Vec<TextSpanEdit> = Vec::new();
-                        match &p.text_edit {
-                            Some(te) => edits.push(text_edit_to_span(te)),
-                            None => edits.push(TextSpanEdit {
-                                start: (start.0 as usize, start.1 as usize),
-                                end: (end.0 as usize, end.1 as usize),
-                                new_text: p.label.clone(),
-                                utf16: true,
-                            }),
+            let batches =
+                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+                    let uri = uri.clone();
+                    async move {
+                        let mut client = client_arc.lock().await.requests();
+                        let resp = client.color_presentations(uri, lsp_color, start, end).await;
+                        drop(client);
+                        match resp {
+                            Ok(ps) => ps
+                                .into_iter()
+                                .map(|p| {
+                                    // A presentation without an explicit edit means
+                                    // "replace the color's range with the label".
+                                    let mut edits: Vec<TextSpanEdit> = Vec::new();
+                                    match &p.text_edit {
+                                        Some(te) => edits.push(text_edit_to_span(te)),
+                                        None => edits.push(TextSpanEdit {
+                                            start: (start.0 as usize, start.1 as usize),
+                                            end: (end.0 as usize, end.1 as usize),
+                                            new_text: p.label.clone(),
+                                            utf16: true,
+                                        }),
+                                    }
+                                    for te in p.additional_text_edits.iter().flatten() {
+                                        edits.push(text_edit_to_span(te));
+                                    }
+                                    (p.label, edits)
+                                })
+                                .collect::<Vec<_>>(),
+                            Err(e) => {
+                                log_file::log(&format!(
+                                    "lsp[{server_name}] colorPresentation error: {e:#}"
+                                ));
+                                Vec::new()
+                            }
                         }
-                        for te in p.additional_text_edits.iter().flatten() {
-                            edits.push(text_edit_to_span(te));
-                        }
-                        (p.label, edits)
-                    })
-                    .collect(),
-                Err(e) => {
-                    log_file::log(&format!(
-                        "lsp[{server_name}] colorPresentation error: {e:#}"
-                    ));
-                    Vec::new()
-                }
-            };
+                    }
+                }))
+                .await;
+            let presentations = batches.into_iter().flatten().collect();
             let _ = tx.send_to_ui(ColorPresentationsResult {
                 request_id,
                 presentations,

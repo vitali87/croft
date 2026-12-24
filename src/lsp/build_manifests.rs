@@ -29,6 +29,8 @@ const BUNDLED_PATHS: &[&str] = &[
     "assets/extensions/lsp-json/extension.toml",
     "assets/extensions/lsp-html/extension.toml",
     "assets/extensions/lsp-css/extension.toml",
+    "assets/extensions/lsp-angular/extension.toml",
+    "assets/extensions/lsp-tailwindcss/extension.toml",
     "assets/extensions/lsp-bash/extension.toml",
     "assets/extensions/lsp-toml/extension.toml",
     "assets/extensions/lsp-cpp/extension.toml",
@@ -255,6 +257,12 @@ struct LanguageServerDecl {
     languages: Vec<String>,
     #[serde(default)]
     priority: i64,
+    #[serde(default)]
+    additive: bool,
+    #[serde(default)]
+    workspace_markers: Vec<String>,
+    #[serde(default)]
+    package_deps: Vec<String>,
     #[serde(default)]
     provision: Option<ProvisionDecl>,
     #[serde(default)]
@@ -733,6 +741,11 @@ fn emit_manifest(out: &mut String, m: &Manifest) {
             out.push_str(", languages: ");
             emit_str_vec(out, &s.languages);
             write!(out, ", priority: {}", s.priority).unwrap();
+            write!(out, ", additive: {}", s.additive).unwrap();
+            out.push_str(", workspace_markers: ");
+            emit_str_vec(out, &s.workspace_markers);
+            out.push_str(", package_deps: ");
+            emit_str_vec(out, &s.package_deps);
             out.push_str(", provision: ");
             emit_opt_provision(out, &s.provision);
             out.push_str(", initialization_options: ");
