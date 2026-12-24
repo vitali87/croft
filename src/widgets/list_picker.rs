@@ -67,12 +67,18 @@ pub enum ListPurpose {
     /// Second step: `id` is `launch` or `attach`.
     DebugConfigRequest,
     /// Debug: Step Into Target (#1543): the calls on the paused line, `id`
-    /// the adapter's `targetId`.
-    StepInTarget,
+    /// the adapter's `targetId`, bound to `inspection` so a stale picker
+    /// cannot step a newer stop.
+    StepInTarget {
+        inspection: u64,
+    },
     /// The searchable Settings hub (Preferences: Open Settings). Rows toggle a
-    /// boolean setting (`id` = `toggle:<field>`) or run a follow-up command
+    /// boolean setting (`id` = `toggle:<field>`), open a typed setting
+    /// (`setting:<key>`), or run a follow-up command
     /// (`id` = `cmd:<command_id>`, e.g. open a JSON file or the theme picker).
     Settings,
+    /// A choice in Settings (UI). The row id holds the JSON string, empty for unset.
+    SettingChoice,
     /// Preferences: Open Keyboard Shortcuts (#612): one row per command,
     /// `id` = `kb:<command id>`; choosing one records its new chord.
     KeyboardShortcuts,
@@ -227,12 +233,19 @@ impl ListPicker {
     /// query (case-insensitive substring); an empty query matches everything.
     fn matches(&self) -> Vec<usize> {
         let needle = self.query.trim().to_lowercase();
-        self.rows
+        let settings = self.purpose == ListPurpose::Settings && !needle.is_empty();
+        let key = settings.then(|| needle.replace(['.', ' '], "_"));
+        let mut matches: Vec<_> = self
+            .rows
             .iter()
             .enumerate()
             .filter(|(i, r)| {
                 needle.is_empty()
                     || r.label.to_lowercase().contains(&needle)
+                    || key.as_ref().is_some_and(|key| {
+                        (r.id.starts_with("setting:") || r.id.starts_with("toggle:"))
+                            && r.id.contains(key)
+                    })
                     || self
                         .groups
                         .get(*i)
@@ -241,7 +254,12 @@ impl ListPicker {
                         && r.id.to_lowercase().contains(&needle))
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        if settings {
+            // A setting's title outranks a mention in someone else's help.
+            matches.sort_by_key(|&i| !self.rows[i].label.to_lowercase().starts_with(&needle));
+        }
+        matches
     }
 
     /// Build the visual display rows for `matches`, inserting a non-selectable
@@ -434,10 +452,14 @@ pub fn render_list_picker(
     };
     Widget::render(Clear, rect, buf);
     let title = Span::styled(
-        format!(
-            " {} — Esc to close, ↑/↓ navigate, Enter select ",
-            picker.title
-        ),
+        if picker.purpose == ListPurpose::KeyboardShortcuts {
+            format!(" {} — Enter record, Del reset, Esc close ", picker.title)
+        } else {
+            format!(
+                " {} — Esc to close, ↑/↓ navigate, Enter select ",
+                picker.title
+            )
+        },
         Style::default()
             .fg(theme.ui(Color::Rgb(0xff, 0xff, 0xff)))
             .add_modifier(Modifier::BOLD),

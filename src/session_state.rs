@@ -22,6 +22,10 @@ pub struct OpenTabState {
     /// its edits as `unsaved_text` instead, the text its save would write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheet_cells: Vec<crate::sheet::SheetCellEdit>,
+    /// Restored xlsx formulas queued for save alongside `sheet_cells`, so hot
+    /// exit and update relaunch keep formula definitions across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_formulas: Vec<crate::sheet::SheetFormulaEdit>,
     /// Cell offsets include the worksheet origin (row zero is Excel row 2
     /// since row 1 is the header). Old saves were relative to the value range.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -130,6 +134,7 @@ impl SessionState {
             tab.dirty = false;
             tab.unsaved_text = None;
             tab.sheet_cells.clear();
+            tab.sheet_formulas.clear();
         }
         self.active_tab = active
             .and_then(|p| self.tabs.iter().position(|t| t.path.as_ref() == Some(&p)))
@@ -179,15 +184,21 @@ fn relocate_marks(
 /// backup) carry unsaved text, and a crash mid-write must not leave half.
 /// Creates `path`'s directory as needed.
 pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish_private(path, bytes, true)
+    publish_private(path, bytes, true, 0o600)
 }
 
 /// Publish a complete private file only if nothing else won the name.
 pub(crate) fn create_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish_private(path, bytes, false)
+    publish_private(path, bytes, false, 0o600)
 }
 
-fn publish_private(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+/// Publish a verified executable with owner-only access, without ever
+/// replacing an existing file or following a destination symlink.
+pub(crate) fn create_executable_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_private(path, bytes, false, 0o700)
+}
+
+fn publish_private(path: &Path, bytes: &[u8], replace: bool, mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -205,7 +216,7 @@ fn publish_private(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(mode);
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -353,6 +364,7 @@ mod tests {
                     dirty: false,
                     unsaved_text: None,
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 },
                 OpenTabState {
@@ -364,6 +376,7 @@ mod tests {
                     dirty: true,
                     unsaved_text: Some(String::from("edited\nbody")),
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 },
             ],

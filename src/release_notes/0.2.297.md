@@ -1,0 +1,1 @@
+feature: add `tab_size`, `insert_spaces`, and `detect_indentation` settings with per-language `languages.<id>` overrides (also for save-cleanup settings) and `.vscode/settings.json` / `croft import-vscode` mapping (#1553)

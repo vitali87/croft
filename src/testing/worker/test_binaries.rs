@@ -127,7 +127,14 @@ pub fn build_test_binary(
     name: &str,
     source: Option<&Path>,
 ) -> std::io::Result<PathBuf> {
-    let out = cargo_cmd(root, &["test", "--no-run", "--message-format=json"]).output()?;
+    let mut args = vec!["test", "--no-run", "--message-format=json"];
+    let name = if let Some(scope) = cargo_selection(name) {
+        args.extend(scope.flags);
+        scope.filter
+    } else {
+        name
+    };
+    let out = cargo_cmd(root, &args).output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         return Err(std::io::Error::other(format!(

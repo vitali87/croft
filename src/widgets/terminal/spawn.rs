@@ -553,10 +553,14 @@ impl PtyTerminal {
             let mut watch_marks: Vec<(usize, bool)> = Vec::new();
             let mut stops: Vec<(usize, ReadStop)> = Vec::new();
             loop {
-                // A dev-server URL that ended the last read is held back in
-                // case the next read extends it; when the output goes quiet
-                // instead, it is sent as it stands (#1449).
-                let ready = if port_sniffer.has_pending() {
+                // Drain already-decoded `HostedReader` bytes (e.g. a redraw
+                // chunk or greeting payload) before waiting on the kernel fd.
+                let ready = if reader.has_buffered_or_eof() {
+                    true
+                } else if port_sniffer.has_pending() {
+                    // A dev-server URL that ended the last read is held back in
+                    // case the next read extends it; when the output goes quiet
+                    // instead, it is sent as it stands (#1449).
                     match poll_pty(pty_fd, &shutdown_r, PORT_URL_SETTLE_MS) {
                         PtyWait::Ready => true,
                         PtyWait::Closed => false,
@@ -591,9 +595,10 @@ impl PtyTerminal {
                 if !ready {
                     break;
                 }
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
+                match reader.read_chunk(&mut buf) {
+                    Ok(Some(0)) => break,
+                    Ok(None) => continue,
+                    Ok(Some(n)) => {
                         port_sniffer.sniff(&buf[..n], &port_tx);
                         // Shell-integration marks: split the advance at each
                         // OSC 133 so the cursor can be sampled exactly where

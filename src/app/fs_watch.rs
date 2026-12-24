@@ -40,6 +40,7 @@ type FsWatcherInit = (
 #[derive(Default)]
 pub struct FsPoll {
     pub open_file_changed: bool,
+    pub editorconfig_changed: bool,
     pub dirs_changed: bool,
     pub finder_relevant: bool,
     /// A dependency manifest or lockfile registered with
@@ -83,6 +84,7 @@ pub struct FsDrain {
 /// actually changes. Git metadata and the target list have separate deadlines.
 struct BgPollState {
     open_files: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+    editorconfigs: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
     manifests: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
     dirs: BTreeMap<PathBuf, Option<SystemTime>>,
     stop: bool,
@@ -96,12 +98,14 @@ struct BgPoll {
 impl BgPoll {
     fn spawn(
         open_files: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+        editorconfigs: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
         manifests: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
         dirs: BTreeMap<PathBuf, Option<SystemTime>>,
     ) -> Option<Self> {
         let state = std::sync::Arc::new((
             std::sync::Mutex::new(BgPollState {
                 open_files,
+                editorconfigs,
                 manifests,
                 dirs,
                 stop: false,
@@ -115,7 +119,7 @@ impl BgPoll {
             .name(String::from("croft-fs-fallback"))
             .spawn(move || {
                 loop {
-                    let (open_files, manifests, dirs) = {
+                    let (open_files, editorconfigs, manifests, dirs) = {
                         let g = state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
                         if g.stop {
                             return;
@@ -129,6 +133,7 @@ impl BgPoll {
                         }
                         (
                             guard.open_files.clone(),
+                            guard.editorconfigs.clone(),
                             guard.manifests.clone(),
                             guard.dirs.clone(),
                         )
@@ -139,14 +144,20 @@ impl BgPoll {
                     let open_moved = open_files
                         .iter()
                         .any(|(p, old)| FsWatch::file_stamp(p) != *old);
+                    let ec_moved = !open_moved
+                        && editorconfigs
+                            .iter()
+                            .any(|(p, old)| FsWatch::file_stamp(p) != *old);
                     let manifest_moved = !open_moved
+                        && !ec_moved
                         && manifests
                             .iter()
                             .any(|(p, old)| FsWatch::file_stamp(p) != *old);
                     let dir_moved = !open_moved
+                        && !ec_moved
                         && !manifest_moved
                         && dirs.iter().any(|(p, old)| FsWatch::dir_modified(p) != *old);
-                    if open_moved || manifest_moved || dir_moved {
+                    if open_moved || ec_moved || manifest_moved || dir_moved {
                         dirty_bg.store(true, std::sync::atomic::Ordering::Release);
                         crate::idle_wait::notify();
                     }
@@ -159,11 +170,13 @@ impl BgPoll {
     fn sync(
         &self,
         open_files: &BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+        editorconfigs: &BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
         manifests: &BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
         dirs: &BTreeMap<PathBuf, Option<SystemTime>>,
     ) {
         if let Ok(mut g) = self.state.0.lock() {
             g.open_files = open_files.clone();
+            g.editorconfigs = editorconfigs.clone();
             g.manifests = manifests.clone();
             g.dirs = dirs.clone();
         }
@@ -212,6 +225,10 @@ pub struct FsWatch {
     /// not move its parent dir's mtime, so this stat is the only thing that can
     /// see it change. Bounded by the number of open tabs, once per poll tick.
     poll_open_files: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+    /// Per-path stamps for ancestor `.editorconfig` files (#992), kept separate
+    /// from `poll_open_files` so ordinary file reloads never wipe pending
+    /// config changes and startup defers statting them until after first frame.
+    poll_editorconfigs: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
     /// Stamps of the workspace root's dependency manifests and lockfiles
     /// (#1074), missing ones included so a new one is seen. They sit directly
     /// in the root, which is a boundary dir on macOS (no watch at all), and an
@@ -259,6 +276,7 @@ impl FsWatch {
             poll_interval: FS_POLL_INTERVAL,
             poll_dir_mtimes: Self::snapshot_expanded_dir_mtimes(tree),
             poll_open_files: BTreeMap::new(),
+            poll_editorconfigs: BTreeMap::new(),
             poll_manifests: BTreeMap::new(),
             watch_root: root.to_path_buf(),
             canon_watch_root: canon_of(root),
@@ -282,6 +300,7 @@ impl FsWatch {
             poll_interval: FS_POLL_INTERVAL,
             poll_dir_mtimes: BTreeMap::new(),
             poll_open_files: BTreeMap::new(),
+            poll_editorconfigs: BTreeMap::new(),
             poll_manifests: BTreeMap::new(),
             watch_root: root.to_path_buf(),
             // Secondary roots are canonicalized by the workspace loader.
@@ -344,6 +363,7 @@ impl FsWatch {
         if let Some(bg) = self.bg_poll.as_ref() {
             bg.sync(
                 &self.poll_open_files,
+                &self.poll_editorconfigs,
                 &self.poll_manifests,
                 &self.poll_dir_mtimes,
             );
@@ -364,6 +384,7 @@ impl FsWatch {
                     if !self.event_only && self.bg_poll.is_none() {
                         self.bg_poll = BgPoll::spawn(
                             self.poll_open_files.clone(),
+                            self.poll_editorconfigs.clone(),
                             self.poll_manifests.clone(),
                             self.poll_dir_mtimes.clone(),
                         );
@@ -382,6 +403,32 @@ impl FsWatch {
     pub fn sync_open_file_mtime(&mut self, open_paths: &[PathBuf]) {
         self.poll_open_files = Self::stamp_all(open_paths);
         self.sync_bg_poll_targets();
+    }
+
+    /// Baseline any newly-relevant ancestor `.editorconfig` paths and prune
+    /// closed ones WITHOUT overwriting existing stamps, so ordinary file
+    /// reloads never hide a pending `.editorconfig` edit (#992).
+    pub fn ensure_editorconfig_baseline(&mut self, paths: &[PathBuf]) {
+        let wanted: std::collections::BTreeSet<&PathBuf> = paths.iter().collect();
+        self.poll_editorconfigs.retain(|p, _| wanted.contains(p));
+        for p in paths {
+            self.poll_editorconfigs
+                .entry(p.clone())
+                .or_insert_with(|| Self::file_stamp(p));
+        }
+        self.sync_bg_poll_targets();
+    }
+
+    /// Rebaseline all watched ancestor `.editorconfig` paths after open tabs
+    /// have already refreshed their `.editorconfig` rules (#992).
+    pub fn sync_editorconfig_mtimes(&mut self, paths: &[PathBuf]) {
+        self.poll_editorconfigs = Self::stamp_all(paths);
+        self.sync_bg_poll_targets();
+    }
+
+    #[cfg(test)]
+    pub(super) fn editorconfig_baseline_is_empty(&self) -> bool {
+        self.poll_editorconfigs.is_empty()
     }
 
     /// Rebaseline only the open paths just reloaded in-app (such as Search
@@ -664,16 +711,28 @@ impl FsWatch {
             .saturating_sub(self.poll_last_check.elapsed())
     }
 
-    fn same_targets(&self, tree: &FileTree, open_paths: &[PathBuf]) -> bool {
+    fn same_targets(
+        &self,
+        tree: &FileTree,
+        open_paths: &[PathBuf],
+        editorconfig_paths: &[PathBuf],
+    ) -> bool {
         let files: std::collections::BTreeSet<_> = open_paths.iter().collect();
+        let editorconfigs: std::collections::BTreeSet<_> = editorconfig_paths.iter().collect();
         files.into_iter().eq(self.poll_open_files.keys())
+            && editorconfigs.into_iter().eq(self.poll_editorconfigs.keys())
             && Self::expanded_dirs(tree)
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .eq(self.poll_dir_mtimes.keys().map(PathBuf::as_path))
     }
 
-    pub fn poll(&mut self, tree: &mut FileTree, open_paths: &[PathBuf]) -> FsPoll {
+    pub fn poll(
+        &mut self,
+        tree: &mut FileTree,
+        open_paths: &[PathBuf],
+        editorconfig_paths: &[PathBuf],
+    ) -> FsPoll {
         let mut out = FsPoll::default();
         if !self.poll_due() {
             return out;
@@ -681,12 +740,13 @@ impl FsWatch {
         let poll_start = Instant::now();
         self.poll_last_check = poll_start;
         if let Some(bg) = self.bg_poll.as_ref() {
-            if !bg.is_dirty() && self.same_targets(tree, open_paths) {
+            if !bg.is_dirty() && self.same_targets(tree, open_paths, editorconfig_paths) {
                 return out;
             }
             bg.clear_dirty();
         }
         out.open_file_changed = self.poll_open_file_change(open_paths);
+        out.editorconfig_changed = self.poll_editorconfig_change(editorconfig_paths);
         out.manifest_changed = self.poll_manifest_change();
         let current = Self::snapshot_expanded_dir_mtimes(tree);
         let changed_dirs: Vec<PathBuf> = current
@@ -728,6 +788,18 @@ impl FsWatch {
             |(path, stamp)| matches!(self.poll_open_files.get(path), Some(old) if old != stamp),
         );
         self.poll_open_files = current;
+        changed
+    }
+
+    /// Observe whether any previously baselined ancestor `.editorconfig`
+    /// changed (including creation or deletion), baselining new paths without
+    /// treating them as edits (#992).
+    fn poll_editorconfig_change(&mut self, editorconfig_paths: &[PathBuf]) -> bool {
+        let current = Self::stamp_all(editorconfig_paths);
+        let changed = current.iter().any(
+            |(path, stamp)| matches!(self.poll_editorconfigs.get(path), Some(old) if old != stamp),
+        );
+        self.poll_editorconfigs = current;
         changed
     }
 
@@ -1021,16 +1093,23 @@ fn clean_background_poller_still_checks_git_deadlines_and_new_targets() {
     let mut tree = FileTree::new(root.clone());
     let mut watch = FsWatch::spawn(&root, &tree);
     watch.disable();
-    watch.bg_poll = BgPoll::spawn(Default::default(), Default::default(), Default::default());
+    watch.bg_poll = BgPoll::spawn(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
     assert!(!watch.bg_poll.as_ref().unwrap().is_dirty());
     watch.poll_dir_mtimes.clear();
     watch.force_poll_due();
     assert!(watch.poll_due());
     assert!(watch.time_until_poll().is_zero());
     let open = vec![root.join("diff-right")];
-    watch.poll(&mut tree, &open);
+    let ecs = vec![root.join(".editorconfig")];
+    watch.poll(&mut tree, &open, &ecs);
     let targets = watch.bg_poll.as_ref().unwrap().state.0.lock().unwrap();
     assert!(targets.open_files.contains_key(&open[0]));
+    assert!(targets.editorconfigs.contains_key(&ecs[0]));
     assert!(targets.dirs.contains_key(&root));
 }
 

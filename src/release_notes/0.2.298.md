@@ -1,0 +1,1 @@
+feature: run Python, Rust, Go, ESLint and TypeScript checks together from Problems: Check Whole Project. Show results per tool, request workspace diagnostics from ty, and distinguish a pending report from a clean workspace (#1013).

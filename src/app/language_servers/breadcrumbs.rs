@@ -36,6 +36,13 @@ impl App {
                 });
             }
         }
+        // An absolute path outside all roots keeps its leading separator.
+        // Do not add a crumb: indices must still match breadcrumb_targets.
+        if rel.is_absolute()
+            && let Some(first) = crumbs.first_mut()
+        {
+            first.label.insert(0, std::path::MAIN_SEPARATOR);
+        }
         // The file crumb wears its Explorer icon (drawn on a `surfaces`
         // theme only); the folders before it stay plain.
         if let Some(file) = crumbs.last_mut() {
