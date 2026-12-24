@@ -115,8 +115,8 @@ impl InnerChannel {
         ok
     }
 
-    #[cfg(test)]
-    pub(crate) fn control_request_queued(&self) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn control_request_queued(&self) -> bool {
         !self.pending_control_requests.is_empty()
     }
 

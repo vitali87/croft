@@ -1,7 +1,7 @@
 use std::path::Path;
 
 mod history;
-pub(crate) use history::StructureEdit;
+pub use history::StructureEdit;
 
 /// An xlsx grid's edited cell as hot exit keeps it (#1593):
 /// `(sheet name, row, col, value)`. The worksheet goes by its name, which
@@ -425,10 +425,7 @@ pub(crate) fn parse_sep_directive(bytes: &[u8]) -> Option<(u8, String, &[u8])> {
 
 /// Detect UTF-8 BOM, delimiter, optional Excel `sep=` directive, and the body
 /// slice to parse for a delimited grid (#1003).
-pub(crate) fn detect_delimited_format(
-    bytes: &[u8],
-    kind: SheetKind,
-) -> (bool, u8, Option<String>, &[u8]) {
+pub fn detect_delimited_format(bytes: &[u8], kind: SheetKind) -> (bool, u8, Option<String>, &[u8]) {
     let (has_utf8_bom, body) = match bytes.strip_prefix(b"\xef\xbb\xbf") {
         Some(rest) => (true, rest),
         None => (false, bytes),
@@ -551,7 +548,7 @@ pub fn parse_delimited(bytes: &[u8], delim: u8, sheet_name: &str) -> Result<Shee
 
 /// Read the quoting convention of the file type. A tab-delimited CSV still
 /// supports quoted newlines, unlike a plain .tsv export.
-pub(crate) fn parse_grid_records(
+pub fn parse_grid_records(
     bytes: &[u8],
     delim: u8,
     sheet_name: &str,

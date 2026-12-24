@@ -22,7 +22,7 @@ use ureq::unversioned::transport::{
 };
 
 mod cancel;
-pub(crate) use cancel::RequestCancel;
+pub use cancel::RequestCancel;
 
 /// Builder for a [`ureq::Agent`] wired with croft's proxy selection and
 /// combined Mozilla + platform CA trust store.
@@ -54,7 +54,7 @@ impl AgentBuilder {
     }
 
     /// Give a single-request client a way to interrupt blocked socket I/O.
-    pub(crate) fn cancellable(mut self, cancel: RequestCancel) -> Self {
+    pub fn cancellable(mut self, cancel: RequestCancel) -> Self {
         self.cancel = Some(cancel);
         self
     }

@@ -287,16 +287,16 @@ pub(super) fn run_host(
 
 /// Shared shutdown signal for host background watchers and kill-escalation timers.
 #[derive(Clone, Default)]
-pub(crate) struct ShutdownSignal(Arc<(Mutex<bool>, std::sync::Condvar)>);
+pub struct ShutdownSignal(Arc<(Mutex<bool>, std::sync::Condvar)>);
 
 impl ShutdownSignal {
     /// Create an untriggered shutdown signal.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Mark the host as shutting down and wake every waiting thread.
-    pub(crate) fn trigger(&self) {
+    pub fn trigger(&self) {
         let (lock, cv) = &*self.0;
         let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
         *stopped = true;
@@ -304,7 +304,7 @@ impl ShutdownSignal {
     }
 
     /// Wait up to `duration` for shutdown; returns `true` if shutdown was triggered.
-    pub(crate) fn wait_timeout(&self, duration: Duration) -> bool {
+    pub fn wait_timeout(&self, duration: Duration) -> bool {
         let (lock, cv) = &*self.0;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (guard, _) = cv
@@ -316,7 +316,7 @@ impl ShutdownSignal {
 
 /// Accept connections from `listener` until `wake_r` closes or signals shutdown,
 /// leaving `listener`'s file status flags untouched for exec handoff.
-pub(crate) fn accept_loop(
+pub fn accept_loop(
     listener: std::os::unix::net::UnixListener,
     wake_r: std::io::PipeReader,
     mut on_client: impl FnMut(UnixStream),

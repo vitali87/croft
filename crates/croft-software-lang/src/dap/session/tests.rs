@@ -1,5 +1,6 @@
 //! The debug session's own tests, moved out of session.rs (#2062).
 
+use super::tests::{FAKE_DAP, goto_targets_session, launch_fake_dap_paused};
 use super::*;
 
 /// #264: an adapter that refuses `launch` (delve rejecting a Go too old
@@ -755,63 +756,6 @@ fn breakpoint_reports_parsing_folding_and_incremental_updates() {
     assert!(inc.is_empty());
 }
 
-/// A fake debug adapter (#611): logs every request it receives, one
-/// JSON object per line, to the path in argv[1]; advertises function and
-/// data breakpoints; stops once on configurationDone and again on each
-/// continue; answers dataBreakpointInfo with a data id.
-const FAKE_DAP: &str = r#"
-import json, sys
-log = open(sys.argv[1], "a")
-seq = [1000]
-def read():
-    length = None
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        line = line.strip()
-        if not line:
-            break
-        if line.lower().startswith(b"content-length:"):
-            length = int(line.split(b":")[1])
-    return json.loads(sys.stdin.buffer.read(length))
-def send(msg):
-    seq[0] += 1
-    msg["seq"] = seq[0]
-    body = json.dumps(msg).encode()
-    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
-    sys.stdout.buffer.flush()
-def reply(req, body=None):
-    send({"type": "response", "request_seq": req["seq"], "success": True,
-          "command": req["command"], "body": body or {}})
-def stopped():
-    send({"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 1}})
-while True:
-    req = read()
-    if req is None:
-        break
-    log.write(json.dumps({"command": req["command"], "arguments": req.get("arguments")}) + "\n")
-    log.flush()
-    c = req["command"]
-    if c == "initialize":
-        reply(req, {"supportsFunctionBreakpoints": True, "supportsDataBreakpoints": True,
-                    "supportsHitConditionalBreakpoints": True})
-        send({"type": "event", "event": "initialized"})
-    elif c == "configurationDone":
-        reply(req)
-        stopped()
-    elif c == "continue":
-        reply(req)
-        stopped()
-    elif c == "dataBreakpointInfo":
-        reply(req, {"dataId": "var:" + req["arguments"]["name"], "description": "x"})
-    elif c == "disconnect":
-        reply(req)
-        break
-    else:
-        reply(req)
-"#;
-
 fn python3_missing() -> bool {
     std::process::Command::new("python3")
         .arg("--version")
@@ -1470,32 +1414,6 @@ fn an_older_stops_exception_reply_does_not_overwrite_the_newer_ones() {
     let seen = exception_info_after(&mut session, &log, DapSession::continue_execution);
     session.disconnect();
     assert_eq!(seen, ["ValueError: new"]);
-}
-
-/// Write a customized fake DAP script into `dir`, launch it, and poll until
-/// it pauses with at least one stack frame.
-fn launch_fake_dap_paused(dir: &std::path::Path, script: &str) -> (PathBuf, DapSession) {
-    let path = dir.join("fake_dap.py");
-    std::fs::write(&path, script).unwrap();
-    let log = dir.join("requests.jsonl");
-    let mut session = DapSession::launch_with(
-        "python3",
-        &[path.display().to_string(), log.display().to_string()],
-        dir,
-        json!({"type": "request", "command": "launch", "arguments": {}}),
-        BTreeMap::new(),
-    )
-    .expect("fake adapter spawns");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the fake never paused"
-        );
-        session.poll();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    (log, session)
 }
 
 /// A fake adapter paused at frame 7 of thread 1 on a line with three
@@ -2324,50 +2242,6 @@ fn evaluate_response_preserves_variables_reference() {
             },
         ]
     );
-}
-
-/// Fake adapter advertising `supportsGotoTargetsRequest` (or not) and answering
-/// `gotoTargets` / `goto` with a `stopped` (`reason: "goto"`) event at line 7
-/// (#1403).
-pub(crate) fn goto_targets_session(
-    supported: bool,
-    empty_targets: bool,
-) -> (tempfile::TempDir, PathBuf, PathBuf, DapSession) {
-    let targets_json = if empty_targets {
-        "[]"
-    } else {
-        r#"[{"id": 42, "label": "line 7", "line": 7}, {"id": 43, "label": "other"}]"#
-    };
-    let tmp = tempfile::tempdir().unwrap();
-    let src = tmp.path().join("app.py");
-    std::fs::write(&src, "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\n").unwrap();
-    let src_s = src.display().to_string().replace('\\', "\\\\");
-    let handler = format!(
-        r#"    elif c == "stackTrace":
-        cur_line = globals().get("_goto_line", 1)
-        reply(req, {{"stackFrames": [{{"id": 7, "name": "<module>", "line": cur_line, "column": 1, "source": {{"path": "{src_s}"}}}}], "totalFrames": 1}})
-    elif c == "gotoTargets":
-        line = req["arguments"]["line"]
-        targets = [] if line == 5 else ([{{"id": 43}}] if line == 6 else {targets_json})
-        reply(req, {{"targets": targets}})
-    elif c == "goto":
-        if req["arguments"]["targetId"] == 43:
-            send({{"type":"response","request_seq":req["seq"],"command":c,"success":False,"message":"invalid jump"}})
-        else:
-            reply(req)
-            globals()["_goto_line"] = 7
-            send({{"type": "event", "event": "stopped", "body": {{"reason": "goto", "threadId": 1}}}})
-    elif c == "dataBreakpointInfo":"#
-    );
-    let mut script = FAKE_DAP.replace("    elif c == \"dataBreakpointInfo\":", &handler);
-    if supported {
-        script = script.replace(
-            r#""supportsHitConditionalBreakpoints": True"#,
-            r#""supportsHitConditionalBreakpoints": True, "supportsGotoTargetsRequest": True"#,
-        );
-    }
-    let (log, session) = launch_fake_dap_paused(tmp.path(), &script);
-    (tmp, src, log, session)
 }
 
 /// #1403: Jump to Cursor sends `gotoTargets` with `{source.path, line: 7}`,

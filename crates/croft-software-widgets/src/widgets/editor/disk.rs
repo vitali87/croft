@@ -1608,7 +1608,7 @@ impl Editor {
 
     /// Whether [`Self::document_text`] ends in a newline: the file has one
     /// and the buffer is not empty, which a save writes as nothing.
-    pub(crate) fn sends_final_newline(&self) -> bool {
+    pub fn sends_final_newline(&self) -> bool {
         self.final_newline
             && (self.lines.len() > 1 || self.lines.first().is_some_and(|l| !l.is_empty()))
     }

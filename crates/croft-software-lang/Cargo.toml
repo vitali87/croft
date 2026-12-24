@@ -8,9 +8,10 @@ repository = "https://github.com/vitali87/croft"
 homepage = "https://croft.software"
 
 [features]
-test-hooks = ["croft-software-core/test-hooks"]
+test-hooks = ["croft-software-core/test-hooks", "dep:tempfile"]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 croft-software-core = { workspace = true }
 croft-software-ts-pack = { workspace = true }
 anyhow = { workspace = true }

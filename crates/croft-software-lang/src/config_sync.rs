@@ -248,7 +248,7 @@ fn is_syncable_filename(path: &std::path::Path) -> bool {
 
 /// Whether `path` points to a syncable config file inside the user's croft
 /// config directory or a profile directory (#1209).
-pub(crate) fn is_syncable_config_path(path: &std::path::Path) -> bool {
+pub fn is_syncable_config_path(path: &std::path::Path) -> bool {
     if !is_syncable_filename(path) {
         return false;
     }
@@ -262,7 +262,7 @@ pub(crate) fn is_syncable_config_path(path: &std::path::Path) -> bool {
 /// Acquire an exclusive sibling `.lock` file (`<stem>.lock`, matching
 /// `workspace::update_json_store`) to coordinate writes to `path` between
 /// running editors and `croft devcontainer --receive-config` (#1209).
-pub(crate) fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let lock_path = path.with_extension("lock");
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(false).write(true);

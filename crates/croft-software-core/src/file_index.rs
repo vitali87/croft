@@ -310,7 +310,7 @@ pub fn is_path_under_noise_dir(path: &Path) -> bool {
 ///      log files DO get opened (the user's lsp.log lives at
 ///      `~/.croft/lsp.log` but `~/Library/Logs/*` is a reasonable
 ///      Cmd+P target too).
-pub(crate) fn macos_blocked_paths() -> Vec<PathBuf> {
+pub fn macos_blocked_paths() -> Vec<PathBuf> {
     match std::env::var_os("HOME") {
         Some(home) => macos_blocked_paths_for(&PathBuf::from(home)),
         None => Vec::new(),
@@ -408,7 +408,7 @@ impl Drop for ThreadCollector {
 /// directory, or a link to a workspace ancestor such as `/`, turn one repo's
 /// index or search into a walk of the user's entire machine. The walker
 /// handles loops inside a linked directory.
-pub(crate) fn linked_target(path: &Path, root: &Path, blocked: &[PathBuf]) -> Option<PathBuf> {
+pub fn linked_target(path: &Path, root: &Path, blocked: &[PathBuf]) -> Option<PathBuf> {
     let target = path.canonicalize().ok()?;
     if target.parent().is_none()
         || root.starts_with(&target)
@@ -431,12 +431,12 @@ const MAX_LINKED_DIR_PER_TARGET: usize = 4;
 const MAX_LINKED_DIR_EXPANSIONS: usize = 2_048;
 
 /// Thread-safe traversal budget for followed symlinked directories (#985).
-pub(crate) struct LinkedDirBudget {
+pub struct LinkedDirBudget {
     state: Mutex<(std::collections::HashMap<PathBuf, usize>, usize)>,
 }
 
 impl LinkedDirBudget {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new((std::collections::HashMap::new(), 0)),
         })
@@ -445,7 +445,7 @@ impl LinkedDirBudget {
     /// Admit a canonical symlink target into traversal. File symlinks are
     /// leaves and always admitted; directory symlinks are bounded both per
     /// canonical target and globally across the walk.
-    pub(crate) fn admit(&self, target: &Path) -> bool {
+    pub fn admit(&self, target: &Path) -> bool {
         if !target.is_dir() {
             return true;
         }

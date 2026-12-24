@@ -1717,7 +1717,7 @@ impl Editor {
 
     /// Recreate the fallback message even when Quick Open or `croft view`
     /// activated an existing tab whose own status has since changed.
-    pub(crate) fn fallback_open_status(&self, label: impl std::fmt::Display) -> Option<String> {
+    pub fn fallback_open_status(&self, label: impl std::fmt::Display) -> Option<String> {
         if let Some(why) = self.hex_routed_because() {
             Some(format!("Opened {label} in the hex viewer: {why}"))
         } else {
@@ -3114,7 +3114,7 @@ impl Editor {
     }
 
     /// Include a pending cell in hot-exit recovery without closing its editor.
-    pub(crate) fn text_with_notebook_edit(&self) -> String {
+    pub fn text_with_notebook_edit(&self) -> String {
         let text = self.lines.join("\n");
         if let Some(ed) = self
             .markdown_preview
@@ -3135,7 +3135,7 @@ impl Editor {
     /// Pending dirty inline cell draft when the backing JSON is temporarily
     /// invalid and cannot overlay it, so session capture can preserve it
     /// separately rather than dropping pending source (#1048).
-    pub(crate) fn unapplied_notebook_draft(&self) -> Option<String> {
+    pub fn unapplied_notebook_draft(&self) -> Option<String> {
         let ed = self
             .markdown_preview
             .as_ref()
@@ -3151,7 +3151,7 @@ impl Editor {
 
     /// Commit one source change on top of the latest outputs, not the JSON
     /// that was current when the user entered the cell.
-    pub(crate) fn commit_notebook_edit(&mut self) -> bool {
+    pub fn commit_notebook_edit(&mut self) -> bool {
         let Some(ed) = self
             .markdown_preview
             .as_mut()
@@ -3182,7 +3182,7 @@ impl Editor {
 
     /// Rehighlight the cell on a keystroke. Re-parsing the notebook and
     /// decoding all its image outputs for every character is prohibitive.
-    pub(crate) fn refresh_notebook_edit(&mut self) {
+    pub fn refresh_notebook_edit(&mut self) {
         let Some(md) = self.markdown_preview.as_mut() else {
             return;
         };
@@ -3224,7 +3224,7 @@ impl Editor {
     /// may be open (kernel outputs, kernelspec selection): records the backing
     /// file as dirty independently of the draft so reverting the draft or
     /// undoing a source commit never clears an unsaved backing change (#1048).
-    pub(crate) fn replace_notebook_backing_lines(&mut self, lines: Vec<String>) {
+    pub fn replace_notebook_backing_lines(&mut self, lines: Vec<String>) {
         if let Some(ed) = self
             .markdown_preview
             .as_mut()

@@ -160,7 +160,7 @@ impl Editor {
 
     /// A preview following Markdown, a merge and a symbol tab each have
     /// their own synchronisation and save rules.
-    pub(crate) fn split_text(&self) -> bool {
+    pub fn split_text(&self) -> bool {
         !self.has_non_text_view()
             && !self.scratch
             && self.markdown_preview.is_none()
@@ -182,7 +182,7 @@ impl Editor {
         }
     }
 
-    pub(crate) fn same_document(&self, other: &Editor) -> bool {
+    pub fn same_document(&self, other: &Editor) -> bool {
         !self.has_non_text_view()
             && !other.has_non_text_view()
             && self.lines == other.lines
@@ -194,17 +194,17 @@ impl Editor {
 
     /// None for a newly opened view. Once attached, a caret motion or
     /// scroll leaves both counters and the file's save metadata alone.
-    pub(crate) fn split_changed(&self) -> Option<bool> {
+    pub fn split_changed(&self) -> Option<bool> {
         self.split_revision.map(|rev| rev != self.split_revision())
     }
 
-    pub(crate) fn mark_split_current(&mut self) {
+    pub fn mark_split_current(&mut self) {
         self.split_revision = Some(self.split_revision());
     }
 
     /// Start a split from the live editor, even if the file has never
     /// been saved or has disappeared since opening. No disk read.
-    pub(crate) fn open_split(&mut self, src: &mut Editor) {
+    pub fn open_split(&mut self, src: &mut Editor) {
         self.path.clone_from(&src.path);
         self.lang = src.lang;
         self.language_by_hand = src.language_by_hand;
@@ -226,7 +226,7 @@ impl Editor {
     /// Share the document and its save point. Carets, selections, folds
     /// and scroll belong to each view. Undoing from another view continues
     /// through the same history.
-    pub(crate) fn sync_split_from(&mut self, src: &Editor) {
+    pub fn sync_split_from(&mut self, src: &Editor) {
         let new_step = self.split_revision.is_none()
             || self.undo_step_id != src.undo_step_id
             || self.save_seq != src.save_seq;

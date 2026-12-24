@@ -74,8 +74,8 @@ pub use roster::sole_detach_target;
 pub use roster::stale_client_notice;
 pub use roster::stale_client_notice_on_change;
 use roster::*;
-pub(crate) use server::ShutdownSignal;
-pub(crate) use server::accept_loop;
+pub use server::ShutdownSignal;
+pub use server::accept_loop;
 pub use server::serve_with_options;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use server::serve_with_token;

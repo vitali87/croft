@@ -17,10 +17,10 @@ struct State {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RequestCancel(Arc<Mutex<State>>);
+pub struct RequestCancel(Arc<Mutex<State>>);
 
 impl RequestCancel {
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         let mut state = self.0.lock().unwrap();
         state.cancelled = true;
         if let Some(socket) = state.socket.upgrade() {

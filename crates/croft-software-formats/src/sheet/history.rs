@@ -4,7 +4,7 @@
 use super::{SavedFormula, SheetData, SheetKind, SheetView};
 use std::collections::VecDeque;
 
-pub(crate) enum StructureEdit {
+pub enum StructureEdit {
     InsertRow,
     DeleteRow,
     InsertCol,
@@ -55,7 +55,7 @@ enum Change {
 
 impl SheetView {
     /// Scroll far enough to reveal the caret after moving or restoring it.
-    pub(crate) fn follow_cursor(&mut self, idx: usize, visible: usize) {
+    pub fn follow_cursor(&mut self, idx: usize, visible: usize) {
         let body_w = self.grid.body_w.max(8) as usize;
         let Some(data) = self.sheets.get_mut(idx) else {
             return;
@@ -153,7 +153,7 @@ impl SheetView {
 
     /// Record the grid's current row or column operation, including ragged
     /// rows that did not reach a deleted column.
-    pub(crate) fn change_structure(&mut self, action: StructureEdit) -> bool {
+    pub fn change_structure(&mut self, action: StructureEdit) -> bool {
         if !matches!(self.kind, SheetKind::Csv | SheetKind::Tsv) {
             return false;
         }
@@ -209,7 +209,7 @@ impl SheetView {
     }
 
     /// A sort that moves no rows leaves the dirty flag and redo history alone.
-    pub(crate) fn sort_rows(&mut self, col: usize) -> bool {
+    pub fn sort_rows(&mut self, col: usize) -> bool {
         let data = &mut self.sheets[self.current_sheet];
         let before = (data.cur_row, data.cur_col);
         let (ascending, order) = data.sort_with_order(col);
@@ -223,7 +223,7 @@ impl SheetView {
     /// Called after a successful save with only the skipped cells still
     /// queued. Each step leading away from a saved value now makes it dirty.
     /// A skipped formula retains its previous clean point.
-    pub(crate) fn saved_grid(&mut self) {
+    pub fn saved_grid(&mut self) {
         self.dirty = !self.cell_edits.is_empty();
         for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
             if !self
@@ -237,7 +237,7 @@ impl SheetView {
 
     /// An XLSX save may invalidate cached results behind a still-pending
     /// overwrite. Undo should then show the formula, not an obsolete total.
-    pub(crate) fn refresh_undo_formula(&mut self, cell: (usize, usize, usize), formula: &str) {
+    pub fn refresh_undo_formula(&mut self, cell: (usize, usize, usize), formula: &str) {
         for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
             if !step.pending
                 && (step.sheet, step.before.0, step.before.1) == cell
@@ -253,11 +253,7 @@ impl SheetView {
     /// `<f>` definition to the clean-side history step so undoing across the
     /// save and saving again restores the formula instead of a constant or
     /// inline string.
-    pub(crate) fn record_overwritten_formula(
-        &mut self,
-        cell: (usize, usize, usize),
-        saved: SavedFormula,
-    ) {
+    pub fn record_overwritten_formula(&mut self, cell: (usize, usize, usize), saved: SavedFormula) {
         let display = super::formula_display(&saved.text);
         for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
             if !step.pending
@@ -289,7 +285,7 @@ impl SheetView {
 
     /// Undo first cancels an unfinished entry. An existing redo never
     /// overwrites a cell being typed.
-    pub(crate) fn step_history(&mut self, redo: bool) -> bool {
+    pub fn step_history(&mut self, redo: bool) -> bool {
         if self.editing.is_some() {
             if redo {
                 return false;

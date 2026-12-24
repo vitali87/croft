@@ -276,11 +276,7 @@ pub fn write_private_no_follow(scratch: &Path, path: &Path, bytes: &[u8]) -> std
 /// no-follow semantics: verifies `scratch` is a private (`0o700`), owner-owned
 /// real directory, refuses symlinks or non-regular files at `path`, writes to a
 /// fresh private (`0o600` on unix) temporary sibling, and renames it into place.
-pub(crate) fn replace_private_no_follow(
-    scratch: &Path,
-    path: &Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
+pub fn replace_private_no_follow(scratch: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     private_scratch_file_exists(scratch, path)?;
     let pid = std::process::id();
     let mut last_err = None;

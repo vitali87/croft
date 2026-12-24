@@ -582,7 +582,7 @@ pub struct RunDebugPanel {
     pub last_debug_scroll: usize,
     /// Changes only when a rebuilt row is actually painted. A stationary
     /// pointer can now be over a different object or an updated value.
-    pub(crate) hint_revision: u64,
+    pub hint_revision: u64,
     /// The tree's scrollbar lane, empty while the rows fit (#962).
     pub last_scrollbar: Rect,
     /// The rows those were, when a rebuild has replaced them since (#2751):
