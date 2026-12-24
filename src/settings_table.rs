@@ -122,6 +122,7 @@ pub static SETTINGS: &[Setting] = &[
     user("build_column_unit").values(Values::OneOf(&["auto", "display", "byte", "char", "utf16"])),
     user("column_select_mode").values(Values::OneOf(&["vscode", "shift_alt"])),
     user("diff_ignore_whitespace").values(Values::OneOf(&["off", "leading", "all"])),
+    user("push_follow_tags"),
     user("disabled_extensions").applies(Applies::NextStart),
     user("tour_done").applies(Applies::NextStart),
     user("mcp_consented"),
@@ -238,6 +239,7 @@ disable_paste_reindent | Reindent pasted text | Align pasted lines with the inde
 disable_quick_suggestions | Quick suggestions | Show completion suggestions while typing.
 disable_inline_values | Inline debug values | Show variable values in the editor while paused in the debugger.
 disable_save_before_debug | Save before debugging | Save edited files before starting a debug session.
+push_follow_tags | Follow tags on push | Push missing annotated tags that point to the commits you push.
 quick_open_preview | Quick Open preview | Preview a file before confirming your choice in Go to File.
 vim_mode | Vim mode | Use modal editing and Vim key bindings.
 multi_cursor_persist | Keep multiple cursors | Keep all carets when moving through a file.
@@ -371,7 +373,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 73);
+        assert_eq!(seen.len(), 74);
     }
 
     /// An optional setting is `null` by default and a declared optional

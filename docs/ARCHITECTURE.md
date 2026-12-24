@@ -69,7 +69,7 @@ src/
 │   ├── messages.rs       one-line summaries of git's output: results, conflicts, errors and refusals
 │   ├── operations.rs     a merge, rebase, cherry-pick, revert or bisect in progress; continuing, skipping or aborting it
 │   ├── patches.rs        applying a hunk or line patch to the index or working tree, CRLF endings kept
-│   ├── remotes.rs        pull, push, publish, fetch and clone; add and remove remotes; a file's web link
+│   ├── remotes.rs        pull, push with optional annotated tags, publish, fetch and clone; add and remove remotes; a file's web link
 │   ├── signing.rs        let a signing worker use GPG_TTY while the private terminal yields to pinentry
 │   ├── staging.rs        stage, unstage, remove and discard paths, one or all
 │   ├── stash.rs          stash, list, show, apply, pop and drop stashes

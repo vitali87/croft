@@ -1705,6 +1705,51 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
     assert_eq!(app.status, "Delete remote tag: no remote to push tags to");
 }
 
+/// #1582: explicit tag actions choose a destination, including remotes
+/// other than the default, and preserve the separate delete confirmation.
+#[test]
+fn tag_remote_picker_preselects_the_default_and_guards_repo_changes() {
+    use crate::widgets::scm_menu::ScmAction;
+    let (tmp, remotes) = unpublished_topic_repo(&["backup", "origin"]);
+    let root = tmp.path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    git_ok(root, &["tag", "v1"]);
+    app.dispatch_scm_action(ScmAction::PushTags);
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.selected_row().unwrap().id, "origin");
+    assert!(app.git_net_job.is_none());
+    type_keys(&mut app, "backup");
+    app.confirm_list_picker();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "v1");
+    assert_eq!(git_ok(remotes[1].path(), &["tag"]), "");
+
+    git_ok(root, &["config", "remote.pushDefault", "backup"]);
+    app.dispatch_scm_action(ScmAction::DeleteRemoteTag);
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.selected_row().unwrap().id, "backup");
+    app.confirm_list_picker();
+    wait_for_git_net(&mut app);
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().title,
+        "Delete Remote Tag from backup"
+    );
+    app.confirm_list_picker();
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "v1");
+    app.submit_input_prompt();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "");
+    assert_eq!(git_ok(root, &["tag"]), "v1");
+
+    for action in [ScmAction::PushTags, ScmAction::DeleteRemoteTag] {
+        app.dispatch_scm_action(action);
+        app.remote_tag_root = Some(remotes[0].path().to_path_buf());
+        app.confirm_list_picker();
+        assert!(app.git_net_job.is_none());
+        assert!(app.status.contains("another repository"), "{}", app.status);
+    }
+}
+
 /// #1582: the remote-tag deletion stays bound to the repository whose
 /// remote was listed. When Source Control has moved to another root by
 /// the time the listing lands, the picker is chosen from, or the
@@ -2207,6 +2252,66 @@ fn unpublished_topic_repo(remotes: &[&str]) -> (tempfile::TempDir, Vec<tempfile:
     std::fs::write(tmp.path().join("seed.txt"), b"two\n").unwrap();
     git_stdout(tmp.path(), &["commit", "-qam", "two"]);
     (tmp, bares)
+}
+
+/// #1582: the user can follow annotated tags without publishing every tag.
+#[test]
+fn push_follow_tags_respects_reachability_and_the_applied_user_setting() {
+    let (tmp, bares) = unpublished_topic_repo(&["origin"]);
+    let root = tmp.path();
+    let remote = bares[0].path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    git_ok(root, &["tag", "local"]);
+    git_ok(root, &["tag", "-am", "Release", "v1"]);
+    let other = git_ok(root, &["commit-tree", "HEAD^{tree}", "-m", "Unpublished"]);
+    git_ok(root, &["tag", "-am", "Private", "private", &other]);
+
+    // An ordinary push obeys Git's configuration, even on first publication.
+    git_ok(root, &["config", "push.followTags", "false"]);
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert!(
+        !app.source_control.commit_feedback_is_error,
+        "{}",
+        app.status
+    );
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "");
+
+    // Reload the opt-in and push again with no new commits (#1582's repro).
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        push_follow_tags: true,
+        ..Default::default()
+    });
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1");
+    assert_eq!(git_ok(remote, &["cat-file", "-t", "v1"]), "tag");
+
+    git_ok(root, &["tag", "-am", "Sync", "v2"]);
+    app.sync_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2");
+
+    // Commit & Push also follows tags when it has to set an upstream.
+    git_ok(root, &["checkout", "-qb", "next"]);
+    git_ok(root, &["tag", "-am", "Publish", "v3"]);
+    std::fs::write(root.join("seed.txt"), "three\n").unwrap();
+    app.source_control.message = String::from("three");
+    app.commit_and_push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2\nv3");
+    assert_eq!(
+        git_ok(remote, &["log", "-1", "--format=%s", "next"]),
+        "three"
+    );
+
+    // Turning the setting off leaves a user's own Git preference alone.
+    app.apply_merged_settings(&crate::prefs::Prefs::default());
+    git_ok(root, &["config", "push.followTags", "true"]);
+    git_ok(root, &["tag", "-am", "Configured", "v4"]);
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2\nv3\nv4");
 }
 
 /// #1245 / #858: Push, Commit & Push, and Sync on unpublished branches each

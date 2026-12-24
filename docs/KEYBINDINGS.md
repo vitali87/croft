@@ -584,7 +584,9 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 * View Changes vs `<default>` leaves out the default branch's own later commits.
 
-* Push Tags and Delete Remote Tag use the remote Publish Branch would; Delete Remote Tag picks from that remote's tags. Click a submenu row to fly it out.
+* Set `push_follow_tags` to `true` in user settings to include reachable annotated tags on Push, Sync and Commit & Push. Use Push Tags to send lightweight tags too.
+
+* Push Tags and Delete Remote Tag ask which remote to use when there are several. The initial selection follows Publish Branch when it has a default. Delete Remote Tag then lists that remote's tags for confirmation. Click a submenu row to fly it out.
 
 * COMMITS menu: Revert uses `--no-edit` (git's own message).
 

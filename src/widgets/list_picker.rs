@@ -18,6 +18,13 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
 
+/// The tag operation for which the user is choosing a remote (#1582).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagAction {
+    Push,
+    Delete,
+}
+
 /// Why the picker is open, so the App dispatches the right git op on Enter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListPurpose {
@@ -40,6 +47,7 @@ pub enum ListPurpose {
     /// A tag on the push remote to delete there (#1582); each row's id is
     /// `<remote>\t<tag>`, a tab being no part of a ref name.
     DeleteRemoteTag,
+    TagRemote(TagAction),
     PushToRemote,
     /// LSP Quick Fix: the rows are the code actions at the cursor; the App
     /// reads back the chosen row's `id` as an index into its pending actions.

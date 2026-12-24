@@ -2448,8 +2448,8 @@ pub struct App {
     /// unsaved edits (#1438). The write records the files on disk, so the
     /// modal asks first: save them all, go ahead without them, or cancel.
     pending_unsaved_scm: Option<PendingUnsavedScm>,
-    /// The repository the open Delete Remote Tag picker listed (#1582),
-    /// so the deletion stays bound to it if Source Control moves.
+    /// The repository the remote or tag picker listed (#1582), so a push
+    /// or deletion stays bound to it if Source Control moves.
     remote_tag_root: Option<PathBuf>,
     /// Set for the one call that runs a write the prompt already cleared.
     scm_unsaved_cleared: bool,
