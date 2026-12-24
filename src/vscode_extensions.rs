@@ -148,11 +148,6 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no CMake syntax support yet",
     },
-    builtin_lsp(
-        "ms-vscode.makefile-tools",
-        "lsp-makefile",
-        "Makefile editing via make-ls on PATH. Run make through tasks or the terminal.",
-    ),
     Mapping {
         vscode: "ms-vscode.vscode-typescript-next",
         croft: "lsp-typescript",
@@ -207,18 +202,16 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no Svelte language server bundled",
     },
-    Mapping {
-        vscode: "angular.ng-template",
-        croft: "lsp-angular",
-        status: Status::Builtin,
-        note: "angular-language-server ships built in and activates in Angular projects",
-    },
-    Mapping {
-        vscode: "bradlc.vscode-tailwindcss",
-        croft: "lsp-tailwindcss",
-        status: Status::Builtin,
-        note: "tailwindcss-language-server ships built in and activates in Tailwind projects",
-    },
+    builtin_lsp(
+        "angular.ng-template",
+        "lsp-angular",
+        "angular-language-server ships built in and activates in Angular projects",
+    ),
+    builtin_lsp(
+        "bradlc.vscode-tailwindcss",
+        "lsp-tailwindcss",
+        "tailwindcss-language-server ships built in and activates in Tailwind projects",
+    ),
     Mapping {
         vscode: "dsznajder.es7-react-js-snippets",
         croft: "snippets",
@@ -285,6 +278,17 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no PowerShell support",
     },
+    // Built-in integrations with language servers discovered on PATH.
+    builtin_lsp(
+        "ms-vscode.makefile-tools",
+        "lsp-makefile",
+        "Makefile editing via make-ls on PATH. Run make through tasks or the terminal.",
+    ),
+    builtin_lsp(
+        "ms-azuretools.vscode-docker",
+        "lsp-docker",
+        "Dockerfile editing via docker-langserver on PATH. Use the terminal to manage containers.",
+    ),
     builtin_lsp(
         "ms-dotnettools.csharp",
         "lsp-csharp",
@@ -325,11 +329,6 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no Kubernetes integration",
     },
-    builtin_lsp(
-        "ms-azuretools.vscode-docker",
-        "lsp-docker",
-        "Dockerfile editing via docker-langserver on PATH. Use the terminal to manage containers.",
-    ),
     Mapping {
         vscode: "ms-vscode-remote.remote-ssh",
         croft: "croft remote",
