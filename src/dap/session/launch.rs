@@ -42,12 +42,14 @@ impl DapSession {
         let transport = DapTransport::spawn(adapter_program, adapter_args, cwd)?;
         transport.send(initialize_request(false))?;
         let attached = is_attach(&launch_request);
+        let no_debug = is_no_debug(&launch_request);
         let pytest_test = is_pytest_module_launch(&launch_request);
         transport.send(launch_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
         session.zero_based_completions = adapter_args.iter().any(|a| a.contains("debugpy"));
-        if pytest_test {
+        session.no_debug = no_debug;
+        if pytest_test && !no_debug {
             // #1397: pytest catches test assertions itself, so debugpy's
             // `userUnhandled` filter is what pauses at the failing assertion
             // in user code; `skip_pytest_system_exit` suppresses the trailing
@@ -121,9 +123,13 @@ impl DapSession {
         let transport =
             DapTransport::connect_tcp_server(node, &args, cwd, host, port, node_dir.as_deref())?;
         transport.send(initialize_request(true))?;
+        let attached = is_attach(&start_request);
+        let no_debug = is_no_debug(&start_request);
         transport.send(start_request)?;
         let mut session =
             Self::new_with_transport(transport, breakpoints, Some((host.to_string(), port)));
+        session.attached = attached;
+        session.no_debug = no_debug;
         session.zero_based_completions = true;
         Ok(session)
     }
@@ -160,9 +166,11 @@ impl DapSession {
             )?;
         transport.send(initialize_request(false))?;
         let attached = is_attach(&start_request);
+        let no_debug = is_no_debug(&start_request);
         transport.send(with_remote_output(start_request))?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
+        session.no_debug = no_debug;
         session.build_dir = build_dir;
         Ok(session)
     }
@@ -233,6 +241,7 @@ impl DapSession {
             data_breakpoints: Vec::new(),
             pending_data_info: std::collections::HashMap::new(),
             attached: false,
+            no_debug: false,
             skip_pytest_system_exit: false,
             pending_pytest_exception_stop: None,
             build_dir: None,

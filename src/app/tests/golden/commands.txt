@@ -522,6 +522,7 @@
 519 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
 520 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
 521 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
+522 | DebugRunWithoutDebugging | debug_run_without_debugging | Debug: Run Without Debugging |  | Alt+F5 | Alt+F5 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

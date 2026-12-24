@@ -284,7 +284,7 @@ src/
 │   │   ├── debug_test.rs       Debug Test: the test at the caret or by name, its build, launch and failure breakpoint
 │   │   ├── events.rs           the sessions' events, drained each frame: stops, output and endings
 │   │   ├── inline_values.rs    inline values beside the paused lines
-│   │   ├── launch.rs           F5 and launching a configuration: saving first, resolving, spawning, installing
+│   │   ├── launch.rs           F5 and Run Without Debugging share saving, resolving configurations, spawning and installing
 │   │   ├── python.rs           which Python a debugged program runs under, and the note on an old one
 │   │   ├── view.rs             the view: its keys, button, paused-state tree, clicks, row menu and errors
 │   │   ├── watches.rs          watch expressions: adding, removing and evaluating them
@@ -367,7 +367,7 @@ src/
 │   │   ├── exceptions.rs        the exception filters an adapter offers, breaking on raised exceptions, and what was thrown
 │   │   ├── inspection.rs        threads, the call stack, frame-scoped variable reads and writes, evaluate, and locals for inline values
 │   │   ├── launch.rs            spawning or reaching each adapter, delve's build folder, the fresh session, and disconnecting
-│   │   ├── messages.rs          the per-frame poll: the handshake, each message's effect on the session, and the adapter's capabilities
+│   │   ├── messages.rs          the per-frame poll, the handshake (skipping breakpoints for `noDebug` launches), message handling and adapter capabilities
 │   │   ├── running_set.rs       the sessions in flight: their names, console streams and backlogs, and which one is focused
 │   │   ├── session_set_tests.rs the tests of the set of debug sessions in flight
 │   │   ├── start_requests.rs    `initialize`, each adapter family's `launch`, `configurationDone` and `disconnect`

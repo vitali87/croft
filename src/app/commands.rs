@@ -2265,6 +2265,7 @@ impl App {
                 }
             },
             Cmd::StartDebugging => self.debug_start_or_continue(),
+            Cmd::DebugRunWithoutDebugging => self.debug_run_without_debugging(),
             Cmd::SelectDebugConfig => self.open_debug_config_picker(),
             Cmd::AddDebugConfig => self.open_add_debug_config(),
             Cmd::StopDebugging => self.debug_stop_by_user(),

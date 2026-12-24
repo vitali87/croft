@@ -93,6 +93,9 @@ impl DapSession {
     /// the change takes effect mid-session (debugpy accepts it at any time).
     pub fn set_exception_filters(&mut self, filters: Vec<String>) {
         self.exception_filters = filters;
+        if self.no_debug {
+            return;
+        }
         // The active connection: for js-debug that is the child session,
         // where the debuggee runs; the parent ignores exception filters.
         let _ = self

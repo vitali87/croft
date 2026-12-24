@@ -40,6 +40,9 @@ pub struct ResolvedConfig {
     /// by the user stopping it or the debuggee finishing, not on relaunch.
     pub post_debug_task: Option<String>,
     pub stop_on_entry: bool,
+    /// Run Without Debugging (#1404): launch with DAP `noDebug: true`,
+    /// overriding `stopOnEntry` and skipping breakpoints.
+    pub no_debug: bool,
     pub port: Option<u16>,
     pub process_id: Option<i64>,
     /// `"processId": "${command:pickProcess}"` (#250): the user chooses the
@@ -211,6 +214,8 @@ pub fn resolve(cfg: &DebugConfig, ctx: &SubstCtx) -> Result<ResolvedConfig, Stri
     if kind == AdapterKind::Delve && cfg.request == RequestKind::Launch {
         resolve_go_auto_mode(&mut extra, &mut program, ctx.file.as_deref());
     }
+    let no_debug = cfg.request == RequestKind::Launch
+        && (cfg.no_debug || obj.get("noDebug").and_then(Value::as_bool) == Some(true));
     Ok(ResolvedConfig {
         name: cfg.name.clone(),
         kind,
@@ -227,11 +232,13 @@ pub fn resolve(cfg: &DebugConfig, ctx: &SubstCtx) -> Result<ResolvedConfig, Stri
             .or_else(|| cfg.root.clone()),
         pre_launch_task: get_str("preLaunchTask"),
         post_debug_task: get_str("postDebugTask"),
-        stop_on_entry: obj
-            .get("stopOnEntry")
-            .or_else(|| obj.get("stopAtEntry").filter(|_| cppdbg))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        stop_on_entry: !no_debug
+            && obj
+                .get("stopOnEntry")
+                .or_else(|| obj.get("stopAtEntry").filter(|_| cppdbg))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        no_debug,
         port,
         process_id,
         pick_process,
@@ -264,7 +271,12 @@ pub(super) fn base_arguments(rc: &ResolvedConfig) -> Map<String, Value> {
     if let Some(c) = &rc.cwd {
         args.insert("cwd".into(), json!(c.to_string_lossy()));
     }
-    args.insert("stopOnEntry".into(), json!(rc.stop_on_entry));
+    if rc.no_debug && rc.request == RequestKind::Launch {
+        args.insert("noDebug".into(), json!(true));
+        args.insert("stopOnEntry".into(), json!(false));
+    } else {
+        args.insert("stopOnEntry".into(), json!(rc.stop_on_entry));
+    }
     args
 }
 

@@ -3027,6 +3027,14 @@ commands! {
         title: "Debug: Jump to Cursor",
         hint: "Ctrl+Shift+F10",
     }
+    /// Run the selected `launch.json` configuration (or compound) without
+    /// debugging (`noDebug: true`), or run the active file when none is
+    /// selected (#1404).
+    DebugRunWithoutDebugging {
+        id: "debug_run_without_debugging",
+        title: "Debug: Run Without Debugging",
+        hint: "Alt+F5",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

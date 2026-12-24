@@ -2671,6 +2671,80 @@ fn jump_to_cursor_without_capability_sends_nothing() {
     session.disconnect();
 }
 
+/// #1404: a `noDebug: true` session skips every breakpoint request — neither
+/// `setBreakpoints`, `setFunctionBreakpoints`, `setExceptionBreakpoints`, nor
+/// mid-session updates or `run_to_cursor` are sent, while `configurationDone`
+/// still completes the handshake.
+#[test]
+fn no_debug_session_skips_all_breakpoint_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let init_ev = r#"{"seq":1,"type":"event","event":"initialized"}"#;
+    let script = format!(
+        "printf 'Content-Length: %d\\r\\n\\r\\n%s' {} '{}'; cat > '{}'",
+        init_ev.len(),
+        init_ev,
+        log.display()
+    );
+    let mut bps = BTreeMap::new();
+    bps.insert(PathBuf::from("/app.py"), vec![SourceBreakpoint::plain(5)]);
+    let launch = json!({
+        "type": "request",
+        "command": "launch",
+        "arguments": { "program": "/app.py", "noDebug": true }
+    });
+    let mut session =
+        DapSession::launch_with("sh", &[String::from("-c"), script], tmp.path(), launch, bps)
+            .expect("sh spawns");
+    assert!(session.no_debug);
+    session.set_function_breakpoints(vec![String::from("main")]);
+    session.set_exception_filters(vec![String::from("uncaught")]);
+
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "noDebug session reaches Running after initialized",
+        || {
+            session.poll();
+            session.phase == SessionPhase::Running
+        },
+    );
+    // Mid-session breakpoint / exception / run-to-cursor calls must stay silent.
+    session.update_breakpoints(Path::new("/app.py"), &[SourceBreakpoint::plain(9)]);
+    session.set_function_breakpoints(vec![String::from("helper")]);
+    session.set_exception_filters(vec![String::from("raised")]);
+    session.run_to_cursor(Path::new("/app.py"), 12);
+    session.disconnect();
+    drop(session);
+
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "requests log flushed",
+        || {
+            std::fs::read_to_string(&log)
+                .map(|s| s.contains("disconnect"))
+                .unwrap_or(false)
+        },
+    );
+    let wire = std::fs::read_to_string(&log).unwrap();
+    assert!(wire.contains("\"command\":\"launch\""), "{wire}");
+    assert!(wire.contains("\"noDebug\":true"), "{wire}");
+    assert!(wire.contains("\"command\":\"configurationDone\""), "{wire}");
+    assert!(
+        !wire.contains("setBreakpoints"),
+        "noDebug session must never send setBreakpoints: {wire}"
+    );
+    assert!(!wire.contains("setDataBreakpoints"), "{wire}");
+    assert!(!wire.contains("continue"), "{wire}");
+    assert!(
+        !wire.contains("setFunctionBreakpoints"),
+        "noDebug session must never send setFunctionBreakpoints: {wire}"
+    );
+    assert!(
+        !wire.contains("setExceptionBreakpoints"),
+        "noDebug session must never send setExceptionBreakpoints: {wire}"
+    );
+}
+
 /// #1403: when `gotoTargets` returns no targets, `DapEvent::GotoRejected` is
 /// emitted and no `goto` request is sent.
 #[test]
@@ -2740,6 +2814,68 @@ fn delve_leaves_no_debug_binary_in_the_package() {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(leftovers().is_empty(), "left behind: {:?}", leftovers());
     }
+}
+
+/// #1404: exercise the configured working directory, environment file and
+/// arguments through a real adapter, with a breakpoint on the print line.
+#[test]
+#[ignore = "requires ~/.croft/debug-venv (uv + debugpy on CPython 3.14)"]
+fn launches_debugpy_without_debugging() {
+    use crate::dap::configs::{SubstCtx, debugpy_request, parse_launch_json, resolve};
+    let python = crate::dap::install::ensure_debug_venv().expect("provision debug venv");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let script = root.join("work.py");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(root.join("data/count"), "49").unwrap();
+    std::fs::write(root.join(".env"), "MODE=dev\n").unwrap();
+    std::fs::write(
+        &script,
+        "import os, sys\nprint(os.environ['MODE'], sys.argv[1], open('count').read())\n",
+    )
+    .unwrap();
+    let mut cfg = parse_launch_json(
+        r#"[{"name":"Work","type":"debugpy","program":"${workspaceFolder}/work.py",
+             "cwd":"data","envFile":".env","args":["two words"],"stopOnEntry":true}]"#,
+        ".vscode/launch.json",
+    )
+    .remove(0);
+    cfg.no_debug = true;
+    let rc = resolve(
+        &cfg,
+        &SubstCtx {
+            workspace_folder: root.clone(),
+            file: Some(script.clone()),
+            inputs: Default::default(),
+            folders: Vec::new(),
+        },
+    )
+    .unwrap();
+    let mut session = DapSession::launch_with(
+        &python.to_string_lossy(),
+        &["-m".into(), "debugpy.adapter".into()],
+        &root,
+        debugpy_request(&rc, &python),
+        BTreeMap::from([(script, vec![SourceBreakpoint::plain(2)])]),
+    )
+    .unwrap();
+    let mut output = String::new();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "debugpy exits without stopping",
+        || {
+            for event in session.poll() {
+                match event {
+                    DapEvent::Stopped { .. } => panic!("noDebug launch stopped"),
+                    DapEvent::Output { text, .. } => output.push_str(&text),
+                    _ => {}
+                }
+            }
+            session.phase == SessionPhase::Terminated
+        },
+    );
+    assert!(output.contains("dev two words 49"), "{output}");
+    session.disconnect();
 }
 
 /// End-to-end against a real debugpy adapter: launch a script with a

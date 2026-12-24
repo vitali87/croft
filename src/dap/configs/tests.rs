@@ -1899,3 +1899,82 @@ fn an_lldb_config_debugs_rust_for_cargo_builds_and_cargo_projects_only() {
         "a non-Rust target gets no Rust formatters"
     );
 }
+
+/// #1404: Run Without Debugging sets `noDebug: true`, clears `stopOnEntry`,
+/// preserves `args` and `env` across every adapter family, and propagates
+/// through compounds.
+#[test]
+fn run_without_debugging_sets_no_debug_and_clears_stop_on_entry() {
+    let mut py = config(
+        r#"[{
+            "name": "App (dev)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/app.py",
+            "args": ["--port", "8000"],
+            "env": { "APP_MODE": "dev" },
+            "stopOnEntry": true
+        }]"#,
+    );
+    py.no_debug = true;
+    let rc = resolve(&py, &ctx()).unwrap();
+    assert!(rc.no_debug);
+    assert!(!rc.stop_on_entry);
+    let req = debugpy_request(&rc, Path::new("/usr/bin/python3"));
+    assert_eq!(req["command"], "launch");
+    assert_eq!(req["arguments"]["noDebug"], true);
+    assert_eq!(req["arguments"]["stopOnEntry"], false);
+    assert_eq!(req["arguments"]["args"], json!(["--port", "8000"]));
+    assert_eq!(req["arguments"]["env"]["APP_MODE"], "dev");
+
+    // Works across lldb, delve and js-debug too.
+    for (type_name, prog) in [
+        ("lldb", "${workspaceFolder}/app"),
+        ("go", "${workspaceFolder}"),
+        ("node", "${workspaceFolder}/index.js"),
+    ] {
+        let mut cfg = config(&format!(
+            r#"[{{ "name": "Run {type_name}", "type": "{type_name}", "request": "launch", "program": "{prog}", "stopOnEntry": true }}]"#
+        ));
+        cfg.no_debug = true;
+        let rc = resolve(&cfg, &ctx()).unwrap();
+        let req = match rc.kind {
+            AdapterKind::LldbDap => lldb_request(&rc),
+            AdapterKind::Delve => delve_request(&rc),
+            AdapterKind::JsDebug => js_request(&rc),
+            AdapterKind::Debugpy => unreachable!(),
+        };
+        assert_eq!(req["arguments"]["noDebug"], true, "type {type_name}");
+        assert_eq!(req["arguments"]["stopOnEntry"], false, "type {type_name}");
+    }
+
+    // Normal debugging does not inject `noDebug`.
+    let normal = config(r#"[{ "name": "Normal", "type": "debugpy", "program": "/a.py" }]"#);
+    let normal_rc = resolve(&normal, &ctx()).unwrap();
+    assert!(!normal_rc.no_debug);
+    let normal_req = debugpy_request(&normal_rc, Path::new("/usr/bin/python3"));
+    assert!(normal_req["arguments"].get("noDebug").is_none());
+
+    // Compound propagation.
+    let body = r#"{
+        "configurations": [
+            { "name": "API", "type": "debugpy", "program": "/api.py" },
+            { "name": "Web", "type": "node", "program": "/web.js" }
+        ],
+        "compounds": [
+            { "name": "Full Stack", "configurations": ["API", "Web"] }
+        ]
+    }"#;
+    let cfgs = parse_launch_json(body, ".vscode/launch.json");
+    let mut compound = parse_compounds(body, ".vscode/launch.json").remove(0);
+    compound.no_debug = true;
+    let members = resolve_compound(&compound, &cfgs, &[]).unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().all(|m| m.no_debug));
+    let mut mixed = cfgs;
+    mixed[1].request = RequestKind::Attach;
+    let error = resolve_compound(&compound, &mixed, &[]).unwrap_err();
+    assert!(error.contains("Web") && error.contains("attach"), "{error}");
+    compound.no_debug = false;
+    assert!(resolve_compound(&compound, &mixed, &[]).is_ok());
+}

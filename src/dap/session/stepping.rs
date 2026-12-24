@@ -215,7 +215,8 @@ impl DapSession {
     /// Identify a paused frame so an old editor menu cannot act on another
     /// stop even if the adapter reuses its thread and frame ids.
     pub fn paused_inspection(&self) -> Option<u64> {
-        (self.phase == SessionPhase::Stopped
+        (!self.no_debug
+            && self.phase == SessionPhase::Stopped
             && self.stopped_thread.is_some()
             && self.selected_frame.is_some())
         .then_some(self.inspection)

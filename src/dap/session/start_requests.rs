@@ -329,6 +329,12 @@ pub(super) fn is_attach(request: &Value) -> bool {
     request["command"] == "attach"
 }
 
+/// Whether a start request launches without debugging (`noDebug: true`, #1404).
+pub(super) fn is_no_debug(request: &Value) -> bool {
+    request["command"] == "launch"
+        && request["arguments"].get("noDebug").and_then(Value::as_bool) == Some(true)
+}
+
 /// `disconnect`, ending the debuggee only when the session launched it.
 pub(super) fn disconnect_request(attached: bool) -> Value {
     json!({
