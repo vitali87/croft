@@ -49,7 +49,7 @@ impl ReplacedFileUndo {
             &self.path,
             before_bytes,
             |id, now| {
-                self.after_inode.is_none_or(|want| Some(want) == id)
+                self.after_inode.is_none_or(|want| want == id)
                     && now.len() as u64 == self.after_len
                     && digest(now) == self.after_hash
             },
