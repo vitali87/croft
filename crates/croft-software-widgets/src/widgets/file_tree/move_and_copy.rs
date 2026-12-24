@@ -113,6 +113,9 @@ thread_local! {
     /// to go there.
     pub static TRASH_FAILS: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
+    /// Make the next deletion of a parked source fail, after running this on it.
+    pub static RETIRE_FAILS: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
     /// Runs once between the copy of a cross-device move and the removal of
     /// its source, given the source.
     pub static AFTER_CROSS_DEVICE_COPY: std::cell::Cell<Option<fn(&Path)>> =
@@ -242,13 +245,7 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
     };
     if let Err(err) = published {
         let _ = remove_recursive(&dest_stage);
-        if new_and_rename::rename_noreplace(&src_stage, source).is_err() {
-            return Err(std::io::Error::other(format!(
-                "{err}; the original is in {}",
-                src_stage.display()
-            )));
-        }
-        return Err(err);
+        return Err(unpark(&src_stage, source, err));
     }
     if source_files.maybe_open {
         // Under its own name again, so that is what the Trash shows.
@@ -256,52 +253,41 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
             .map_err(|e| std::io::Error::other(format!("{e}; {}", src_stage.display())))
             .and_then(|()| trash_source(source));
         return match trashed {
-            Err(err) if std::fs::symlink_metadata(source).is_ok() => {
-                Err(withdraw_copy(dest, source, err))
-            }
+            Err(err) if std::fs::symlink_metadata(source).is_ok() => Err(withdraw_copy(dest, err)),
             other => other,
         };
     }
-    if let Err(err) = std::fs::remove_file(&src_stage) {
-        let err = withdraw_copy(dest, &src_stage, err);
-        if new_and_rename::rename_noreplace(&src_stage, source).is_err() {
-            return Err(std::io::Error::other(format!(
-                "{err}; the original is in {}",
-                src_stage.display()
-            )));
-        }
-        return Err(err);
-    }
-    Ok(())
+    remove_parked(&src_stage).map_err(|err| unpark(&src_stage, source, withdraw_copy(dest, err)))
 }
 
-/// Take back the copy published at `dest`, as its `original` could not be
-/// retired with `err`. By now others can have changed or replaced what is
-/// there: it is deleted only while it still holds what `original` does with no
-/// program known to write to it, and otherwise goes to the Trash or stays.
-fn withdraw_copy(dest: &Path, original: &Path, err: std::io::Error) -> std::io::Error {
-    let Ok(stage) = unique_stage_path(dest) else {
-        return copy_left(err, dest);
-    };
-    if new_and_rename::rename_noreplace(dest, &stage).is_err() {
-        return copy_left(err, dest);
-    }
-    let mut files = SourceFiles::default();
-    if settled_copy(&stage, original, &mut files).unwrap_or(false) && !files.maybe_open {
-        let _ = remove_recursive(&stage);
-        return err;
-    }
-    if new_and_rename::rename_noreplace(&stage, dest).is_err() {
-        return copy_left(err, &stage);
-    }
+/// Take back the copy published at `dest`, as its original could not be retired
+/// with `err`. By now others can have changed or replaced what is there, and
+/// could again after any check, so it is never deleted: it goes to the Trash,
+/// or stays where Trash would lose what a program still writes.
+fn withdraw_copy(dest: &Path, err: std::io::Error) -> std::io::Error {
     if trash_keeps_open_files() && trash_source(dest).is_ok() {
         return err;
     }
-    copy_left(err, dest)
+    std::io::Error::other(format!("{err}; the copy is in {}", dest.display()))
 }
 
-fn copy_left(err: std::io::Error, at: &Path) -> std::io::Error {
-    std::io::Error::other(format!("{err}; the copy is in {}", at.display()))
+/// Give the parked source its name back after `err`. With the name taken, the
+/// error says where the original is.
+fn unpark(parked: &Path, source: &Path, err: std::io::Error) -> std::io::Error {
+    if new_and_rename::rename_noreplace(parked, source).is_ok() {
+        return err;
+    }
+    std::io::Error::other(format!("{err}; the original is in {}", parked.display()))
+}
+
+/// Delete the parked source once nothing needs it any more.
+fn remove_parked(parked: &Path) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(hook) = RETIRE_FAILS.take() {
+        hook(parked);
+        return Err(std::io::Error::other("can't delete it (in a test)"));
+    }
+    std::fs::remove_file(parked)
 }
 
 /// Whether a file moved to the Trash stays the one a program has open. Croft's

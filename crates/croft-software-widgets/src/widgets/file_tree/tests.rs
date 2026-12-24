@@ -1615,6 +1615,39 @@ fn a_cross_device_move_taken_back_keeps_work_on_the_copy() {
     fs::remove_dir_all(trashed).unwrap();
 }
 
+/// #984: when a source can be neither deleted nor given its name back, the error
+/// says where it is, and what has replaced the copy meanwhile is in the Trash.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cross_device_move_that_cant_be_taken_back_names_the_original() {
+    let tmp = TempDir::new().unwrap();
+    let name = tmp.path().file_name().unwrap().to_owned();
+    let mut copy = name.clone();
+    copy.push(".copy");
+    let (src, dest) = (tmp.path().join(&name), tmp.path().join(&copy));
+    fs::write(&src, "one").unwrap();
+    RETIRE_FAILS.set(Some(|parked| {
+        // Both names get another file.
+        let src = parked.with_file_name(parked.parent().unwrap().file_name().unwrap());
+        let mut dest = src.clone().into_os_string();
+        dest.push(".copy");
+        fs::write(&src, "new at the source").unwrap();
+        fs::remove_file(&dest).unwrap();
+        fs::write(&dest, "new at the copy").unwrap();
+    }));
+    let err = move_exact_cross_device(&src, &dest)
+        .unwrap_err()
+        .to_string();
+    let parked = err.split("the original is in ").nth(1).expect(&err);
+    assert_eq!(fs::read_to_string(parked).unwrap(), "one");
+    assert_eq!(fs::read_to_string(&src).unwrap(), "new at the source");
+    let trashed = std::env::temp_dir()
+        .join(format!("croft-test-trash-{}", std::process::id()))
+        .join(copy);
+    assert_eq!(fs::read_to_string(&trashed).unwrap(), "new at the copy");
+    fs::remove_file(trashed).unwrap();
+}
+
 /// #984: a copy is no more open than what it is of.
 #[cfg(unix)]
 #[test]
