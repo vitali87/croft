@@ -340,7 +340,11 @@ impl Cli {
                 path,
                 config,
                 rebuild,
+                receive_config,
             }) => {
+                if receive_config {
+                    return crate::devcontainer::config::receive();
+                }
                 let root = path.unwrap_or_else(|| std::path::PathBuf::from("."));
                 crate::devcontainer::up_and_attach(&root, config.as_deref(), rebuild)
             }
@@ -357,6 +361,7 @@ impl Cli {
                 max_tokens,
                 reasoning,
                 timeout,
+                sampler,
                 off,
                 repl,
             }) => {
@@ -452,6 +457,13 @@ impl Cli {
                             .then(|| current.as_ref().and_then(|r| r.context))
                             .flatten()
                     });
+                macro_rules! recorded {
+                    ($field:ident) => {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.$field))
+                            .flatten()
+                    };
+                }
                 let tuning = crate::session::PairTuning {
                     api: api
                         .or(listed.as_ref().and_then(|p| p.tuning.api.clone()))
@@ -481,6 +493,31 @@ impl Cli {
                                 .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
                                 .flatten()
                         }),
+                    // Flag, else the server's entry, else the recorded value.
+                    temperature: sampler
+                        .temperature
+                        .or(listed.as_ref().and_then(|p| p.tuning.temperature))
+                        .or_else(|| recorded!(temperature)),
+                    top_p: sampler
+                        .top_p
+                        .or(listed.as_ref().and_then(|p| p.tuning.top_p))
+                        .or_else(|| recorded!(top_p)),
+                    top_k: sampler
+                        .top_k
+                        .or(listed.as_ref().and_then(|p| p.tuning.top_k))
+                        .or_else(|| recorded!(top_k)),
+                    seed: sampler
+                        .seed
+                        .or(listed.as_ref().and_then(|p| p.tuning.seed))
+                        .or_else(|| recorded!(seed)),
+                    presence_penalty: sampler
+                        .presence_penalty
+                        .or(listed.as_ref().and_then(|p| p.tuning.presence_penalty))
+                        .or_else(|| recorded!(presence_penalty)),
+                    frequency_penalty: sampler
+                        .frequency_penalty
+                        .or(listed.as_ref().and_then(|p| p.tuning.frequency_penalty))
+                        .or_else(|| recorded!(frequency_penalty)),
                 };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;
@@ -635,12 +672,14 @@ impl Cli {
             Some(CliCommand::Status) => crate::cloud::auth::status(),
             Some(CliCommand::Daemon) => crate::cloud::daemon::run(),
             None => {
-                let path = self
-                    .path
-                    .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
                 let cwd = std::env::current_dir().context("reading the current directory")?;
-                let (path, open_file, open_at) = split_launch_location(&path, self.open_file, &cwd);
-                let (path, open_file, workspace) = resolve_workspace(&path, open_file)?;
+                let path = self.path.unwrap_or_else(|| cwd.clone());
+                let LaunchWorkspace {
+                    root: path,
+                    open_file,
+                    workspace,
+                    open_at,
+                } = resolve_launch_workspace(&path, self.open_file, &cwd)?;
                 if !self.inner_hosted
                     && open_at.is_none()
                     && workspace.is_none()

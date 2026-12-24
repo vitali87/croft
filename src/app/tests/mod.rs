@@ -324,8 +324,6 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_go_to_type_definition_key,
         is_go_to_implementation_key,
         is_vim_toggle_key,
-        is_editor_line_home_key,
-        is_editor_line_end_key,
         is_editor_kill_to_eol_key,
         is_editor_kill_to_bol_key,
         is_editor_open_line_below_key,
@@ -479,6 +477,11 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         Some(&root.join("selected-for-compare.rs")),
     );
     all.extend(tree.into_iter().map(|(_, a)| a));
+    let mut node = file_node(root);
+    node.is_dir = true;
+    let folder =
+        build_tree_context_menu_items(Some(&node), root, &[root.to_path_buf()], root, None, None);
+    all.extend(folder.into_iter().map(|(_, a)| a));
     let (row, col, line) = (0, 0, 0);
     let path = file.to_path_buf();
     all.extend([
@@ -827,6 +830,7 @@ fn file_node(path: &Path) -> crate::widgets::file_tree::Node {
         expanded: false,
         loaded: false,
         folded: 0,
+        symlink: None,
     }
 }
 
@@ -843,7 +847,7 @@ fn type_into_sheet(app: &mut App, text: &str) {
 fn prices_xlsx_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("prices.xlsx");
-    let mut book = umya_spreadsheet::new_file();
+    let mut book = crate::sheet::test_xlsx::new_file();
     let ws = book.sheet_mut(0).unwrap();
     ws.cell_mut((1u32, 1u32)).set_value("item");
     ws.cell_mut((2u32, 1u32)).set_value("price");
@@ -851,7 +855,7 @@ fn prices_xlsx_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
         ws.cell_mut((1u32, row as u32 + 2)).set_value(*item);
         ws.cell_mut((2u32, row as u32 + 2)).set_value_number(*price);
     }
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    crate::sheet::test_xlsx::write(&book, &p).unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();
     assert!(app.editor.sheet.is_some());
@@ -869,7 +873,7 @@ fn sheet_cell_on_screen(app: &App, row: usize, col: usize) -> (u16, u16) {
 }
 
 fn xlsx_value(p: &std::path::Path, col: u32, row: u32) -> String {
-    let book = umya_spreadsheet::reader::xlsx::read(p).unwrap();
+    let book = crate::sheet::test_xlsx::read(p).unwrap();
     book.sheet(0)
         .unwrap()
         .cell((col, row))

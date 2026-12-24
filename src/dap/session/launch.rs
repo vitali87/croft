@@ -49,6 +49,7 @@ impl DapSession {
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
         session.terminal_root = terminal_root;
+        session.zero_based_completions = adapter_args.iter().any(|a| a.contains("debugpy"));
         session.no_debug = no_debug;
         if pytest_test && !no_debug {
             // #1397: pytest catches test assertions itself, so debugpy's
@@ -77,6 +78,7 @@ impl DapSession {
         transport.send(attach_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = true;
+        session.zero_based_completions = true;
         Ok(session)
     }
 
@@ -132,6 +134,7 @@ impl DapSession {
         session.attached = attached;
         session.terminal_root = terminal_root;
         session.no_debug = no_debug;
+        session.zero_based_completions = true;
         Ok(session)
     }
 
@@ -225,15 +228,16 @@ impl DapSession {
             selected_frame: None,
             pending_var_refs: std::collections::HashMap::new(),
             pending_completion: None,
+            zero_based_completions: false,
             pending_evals: std::collections::HashMap::new(),
             inspection: 0,
             pending_scopes: None,
             pending_sets: std::collections::HashMap::new(),
             watches_dirty: false,
             exception_info_seq: None,
-            step_in_targets_seq: None,
+            step_in_targets_pending: None,
             goto_targets_pending: None,
-            goto_seq: None,
+            goto_state: GotoState::Idle,
             exception_filters: vec![String::from("uncaught")],
             pending_raised: None,
             known_thread: None,

@@ -294,6 +294,15 @@ impl PtyTerminal {
         pair_decorations(&self.marks_snapshot())
     }
 
+    /// [`Self::command_decorations`] against an already-locked `term` so
+    /// rendering does not acquire `self.term` a second time.
+    pub(super) fn command_decorations_locked(
+        &self,
+        term: &mut Term<VoidListener>,
+    ) -> Vec<CommandDecoration> {
+        pair_decorations(&self.marks_snapshot_locked(term))
+    }
+
     /// Finished commands since the last drain: (exit code, duration). Feeds
     /// the status-bar notification for long commands in unfocused panes.
     pub fn drain_finished_commands(&self) -> Vec<FinishedCommand> {

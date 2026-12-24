@@ -24,6 +24,9 @@ pub enum SearchProgress {
     Running,
     /// It looked at every file: the list is the whole answer.
     Finished,
+    /// It stopped at the multi-line hit cap: the list is partial, so Replace
+    /// All refuses to run until the query is narrowed.
+    Truncated,
     /// It was stopped before it looked at every file, when the panel left
     /// Search, or the workspace's folders changed after it ran: the list is
     /// not the whole answer, and coming back to Search runs it again.
@@ -155,6 +158,18 @@ pub struct SearchPanel {
     /// redraws never rescan all hits (#1075 review).
     hits_revision: u64,
     path_labels_cache: Option<PathLabelCache>,
+    counts_cache: std::cell::RefCell<Option<ResultCountsCache>>,
+}
+
+pub(super) struct ResultCountsCache {
+    pub(super) revision: u64,
+    pub(super) hits_len: usize,
+    pub(super) hits_ptr: usize,
+    pub(super) first_matches: usize,
+    pub(super) last_matches: usize,
+    pub(super) first_path: Option<PathBuf>,
+    pub(super) last_path: Option<PathBuf>,
+    pub(super) counts: (usize, usize),
 }
 
 pub(super) struct PathLabelCache {
@@ -247,6 +262,7 @@ impl SearchPanel {
             caret_cell: None,
             hits_revision: 0,
             path_labels_cache: None,
+            counts_cache: std::cell::RefCell::new(None),
         }
     }
 }

@@ -592,12 +592,16 @@ impl App {
         };
         match row.kind.clone() {
             DebugRowKind::Thread { id, .. } => {
-                if let Some(session) = self.debug.sessions.focused_mut() {
-                    session.select_thread(id);
+                if self
+                    .debug
+                    .sessions
+                    .focused_mut()
+                    .is_some_and(|session| session.select_thread(id))
+                {
+                    self.clear_debug_handles();
+                    self.debug.revealed_stop = None;
+                    self.clear_all_stop_lines();
                 }
-                self.clear_debug_handles();
-                self.debug.revealed_stop = None;
-                self.clear_all_stop_lines();
             }
             DebugRowKind::Frame { id, .. } => {
                 let loc = self.debug.sessions.focused_mut().and_then(|session| {
