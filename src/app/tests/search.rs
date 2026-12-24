@@ -1739,13 +1739,8 @@ fn search_replace_all_snapshots_local_history_preserves_undo_and_supports_one_sh
         );
         assert_eq!(std::fs::read(&snaps[0].file).unwrap(), expected_before);
         let rows = crate::history::to_timeline_entries(&snaps, super::now_millis());
-        assert!(
-            rows[0]
-                .summary
-                .starts_with("Before Replace All: def (\\w+)\\((\\w+) \u{2192} def ${1}_v2($2"),
-            "TIMELINE should show the Replace All checkpoint label; got {:?}",
-            rows[0].summary
-        );
+        // Neither text typed is kept with the snapshot.
+        assert_eq!(rows[0].summary, "Before Replace All");
     }
 
     // 2. Ctrl+Z in the reloaded open tab restores the old text, and redo puts
@@ -1902,7 +1897,7 @@ fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() 
     let snaps = crate::history::entries_in(hist.path(), &alias);
     assert_eq!(snaps.len(), 1, "aliased tab must see canonical checkpoint");
     let rows = crate::history::to_timeline_entries(&snaps, super::now_millis());
-    assert_eq!(rows[0].summary, "Before Replace All: alpha \u{2192} beta");
+    assert_eq!(rows[0].summary, "Before Replace All");
 
     app.open_timeline_diff(alias.clone(), rows[0].short_hash.clone());
     assert!(
@@ -1926,7 +1921,7 @@ fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() 
         &other_canon,
         b"other snapshot\n",
         snap_ms,
-        "Before Replace All: alpha \u{2192} beta",
+        "Before Replace All",
     )
     .unwrap();
     app.timeline_fetched = Some(alias.clone());
@@ -1963,7 +1958,7 @@ fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() 
     app.timeline_fetch = Some(
         crate::jobs::Job::spawn("test-timeline-pending", crate::jobs::Start::Now, || {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            (PathBuf::new(), PathBuf::new(), Vec::new())
+            (PathBuf::new(), None, Vec::new())
         })
         .unwrap(),
     );

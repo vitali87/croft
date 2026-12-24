@@ -1798,11 +1798,9 @@ fn local_history_covers_out_of_root_non_utf8_and_copied_files() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert_eq!(
-        target,
-        Some((outside_file, "local:1000".to_string())),
-        "the out-of-root file's snapshot never reached the TIMELINE"
-    );
+    let (file, row) = target.expect("the out-of-root file's snapshot in the TIMELINE");
+    assert_eq!(file, outside_file);
+    assert_eq!(crate::history::snapshot_millis(&row), Some(1_000));
 
     // Saving a Windows-1252 file records a byte-exact snapshot.
     app.editor.open(&latin).unwrap();

@@ -453,7 +453,7 @@ pub(super) fn read_pre_agent_baseline(
             && read.before_hash.is_none_or(|want| hash == want)
     };
     let capture = |bytes: &[u8]| {
-        App::record_review_baseline(store, &read.path, bytes)
+        App::record_agent_copy(store, &read.path, bytes)
             .map_or(PreAgentBaseline::Unavailable, |millis| {
                 PreAgentBaseline::Captured { millis }
             })
@@ -471,7 +471,7 @@ pub(super) fn read_pre_agent_baseline(
         .cutoff
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    for snap in crate::history::entries_in(history_root, &read.path) {
+    for snap in crate::history::candidates_in(history_root, &read.path) {
         let timely = u128::from(snap.millis) < cutoff.as_millis();
         if !timely && read.before_hash.is_none() {
             continue;
@@ -489,7 +489,7 @@ pub(super) fn read_pre_agent_baseline(
         {
             // A normal save can replace this timeline entry. Archive the
             // exact bytes just checked before handing the row its anchor.
-            return App::record_review_baseline(store, &read.path, &bytes).map_or(
+            return App::record_agent_copy(store, &read.path, &bytes).map_or(
                 PreAgentBaseline::Unavailable,
                 |copy_millis| PreAgentBaseline::HistoryCopy {
                     millis: snap.millis,
@@ -4002,29 +4002,34 @@ impl App {
                     path.display()
                 ));
             };
-            let Some(snap_file) = crate::history::snapshot_file_in(history_root, path, millis)
-            else {
+            let holds = |file: &Path| {
+                let content = std::fs::read(file).ok()?;
+                (crate::agent_lane::content_hash(&content) == expected_hash).then_some(content)
+            };
+            // By its place in Local History, and when the path has come to
+            // name another file since, by the copy kept under the path itself.
+            let content = crate::history::snapshot_file_in(history_root, path, millis)
+                .and_then(|file| holds(&file))
+                .or_else(|| {
+                    let store = agent_baseline_store(history_root);
+                    crate::history::entries_in_resolved(&store, path, path)
+                        .iter()
+                        .find_map(|snap| holds(&snap.file))
+                });
+            let Some(content) = content else {
                 return Err(format!(
                     "The snapshot {} was reviewed against is no longer available",
                     path.display()
                 ));
             };
-            let Ok(content) = std::fs::read(&snap_file) else {
-                return Err(format!(
-                    "Could not read the reviewed snapshot of {}",
-                    path.display()
-                ));
-            };
-            if crate::agent_lane::content_hash(&content) != expected_hash {
-                return Err(format!(
-                    "The snapshot {} was reviewed against is no longer available",
-                    path.display()
-                ));
-            }
             return Ok((content, true, Some(millis)));
         }
+        // croft's own copies go by the path as the row has it, wherever a link
+        // in it leads by now.
         let read = |root: &Path, millis: u64| {
-            crate::history::snapshot_file_in(root, path, millis)
+            let own = (root != history_root)
+                .then(|| crate::history::snapshot_file_in_resolved(root, path, path, millis));
+            own.unwrap_or_else(|| crate::history::snapshot_file_in(root, path, millis))
                 .and_then(|file| std::fs::read(file).ok())
                 .ok_or_else(|| {
                     format!(
@@ -4258,6 +4263,20 @@ impl App {
             .map(|s| s.millis)
     }
 
+    /// Keep `bytes` in croft's own `store` under `path` exactly as spelled, so
+    /// the copy is found again whatever a link in it leads to (#983).
+    pub(super) fn record_agent_copy(store: &Path, path: &Path, bytes: &[u8]) -> Option<u64> {
+        crate::history::record_kept_resolved_in(store, path, bytes, now_millis()).ok()
+    }
+
+    /// Record what `path` held when it was reviewed: in Local History, and a
+    /// copy of croft's own that a redirected link doesn't hide.
+    fn record_reviewed(history_root: &Path, path: &Path, bytes: &[u8]) -> Option<u64> {
+        let store = agent_baseline_store(history_root);
+        let _ = Self::record_agent_copy(&store, path, bytes);
+        Self::record_review_baseline(history_root, path, bytes)
+    }
+
     /// Agents: Review a Changed File (#345): every lane's files in a picker,
     /// labelled as the AGENT LANE section labels them; Enter opens the
     /// chosen file's diff since review, as a click on its row does.
@@ -4453,7 +4472,7 @@ impl App {
         match std::fs::read(path) {
             Ok(bytes) => {
                 let hash = crate::agent_lane::content_hash(&bytes);
-                let snap = Self::record_review_baseline(&self.history_root, path, &bytes);
+                let snap = Self::record_reviewed(&self.history_root, path, &bytes);
                 self.agent_ledger.mark_reviewed(agent, path, hash, snap)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -4483,7 +4502,7 @@ impl App {
             match std::fs::read(path) {
                 Ok(bytes) => (
                     crate::agent_lane::Baseline::Hash(crate::agent_lane::content_hash(&bytes)),
-                    Self::record_review_baseline(&root, path, &bytes),
+                    Self::record_reviewed(&root, path, &bytes),
                 ),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     (crate::agent_lane::Baseline::Gone, None)

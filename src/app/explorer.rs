@@ -411,6 +411,10 @@ pub(super) fn zoxide_jump_status(jump: &crate::widgets::zoxide_jump::ZoxideJump)
     format!("Jump: {}", msg.lines().next().unwrap_or_default())
 }
 
+/// What a TIMELINE lookup brings back: the file, the canonical target its rows
+/// are for (`None` when a link in it moved on during the lookup), and the rows.
+pub(super) type TimelineFetched = (PathBuf, Option<PathBuf>, Vec<crate::git::FileHistoryEntry>);
+
 impl App {
     /// The Explorer's right-click menu (see [`build_tree_context_menu_items`]),
     /// with the viewer row read from the extensions under the app's config
@@ -838,12 +842,7 @@ impl App {
             match self.editor.path.clone() {
                 Some(path) => {
                     if self.timeline_fetched.as_ref() != Some(&path) {
-                        let resolved = crate::history::resolved_path(&path);
                         self.timeline_fetched = Some(path.clone());
-                        if self.timeline_target.as_deref() != Some(resolved.as_path()) {
-                            self.timeline_target = None;
-                            self.timeline.clear();
-                        }
                         self.timeline.begin_loading(path.clone());
                         changed = true;
                         let timeline_root = self
@@ -868,6 +867,7 @@ impl App {
                                 // history only exists inside the workspace, but
                                 // snapshots are path-keyed and repo-free, so a
                                 // file outside the root still lists its versions.
+                                let resolved = crate::history::resolved_path(&abs);
                                 let commits = rel
                                     .map(|rel| crate::git::file_history(&root, &rel, 50))
                                     .unwrap_or_default();
@@ -877,7 +877,11 @@ impl App {
                                     &resolved,
                                 );
                                 let entries = crate::history::merged_timeline(commits, &snaps, now);
-                                (path, resolved, entries)
+                                // A link that moved on meanwhile is listed
+                                // again. Asked here, as the first frame can
+                                // wait for neither (#983).
+                                let settled = crate::history::resolved_path(&abs) == resolved;
+                                (path, settled.then_some(resolved), entries)
                             },
                         );
                         // A lookup still running, for this file or the one
@@ -1009,7 +1013,7 @@ impl App {
             match reply {
                 Some((path, resolved, entries)) => {
                     if self.editor.path.as_deref() == Some(path.as_path())
-                        && crate::history::resolved_path(&path) == resolved
+                        && let Some(resolved) = resolved
                     {
                         self.timeline_target = Some(resolved);
                         self.timeline.set_history(path, entries);
@@ -1193,12 +1197,17 @@ impl App {
                 self.status = String::from("TIMELINE is still refreshing; try again once loaded");
                 return;
             }
-            let Some(snap_file) = crate::history::snapshot_file_in_resolved(
-                &self.history_root,
-                &path,
-                &current_target,
-                millis,
-            ) else {
+            // The very snapshot the row was made from, when the row says so.
+            let snap_file = crate::history::snapshot_file_of_row(&self.history_root, &hash)
+                .unwrap_or_else(|| {
+                    crate::history::snapshot_file_in_resolved(
+                        &self.history_root,
+                        &path,
+                        &current_target,
+                        millis,
+                    )
+                });
+            let Some(snap_file) = snap_file else {
                 self.status = String::from("Snapshot no longer available");
                 return;
             };
@@ -1305,9 +1314,14 @@ impl App {
         // reverted tab has just had its map cleared, and an unreverted one
         // still describes the text the restore replaced. A snapshot with no
         // sidecar restores every line unknown, which is what it knows.
-        let seats =
-            crate::history::seats_for_resolved(&self.history_root, &file, &current_target, millis)
-                .unwrap_or_default();
+        let seats = crate::history::seats_of_content(
+            &self.history_root,
+            &file,
+            &current_target,
+            millis,
+            &content,
+        )
+        .unwrap_or_default();
         // If that file is the active tab (the snapshot diff opened it), reload
         // so the editor shows the restored contents and the disk stamp resyncs.
         // `holds_exactly` re-checks rather than assuming the reload landed the

@@ -531,25 +531,6 @@ impl App {
             .collect()
     }
 
-    /// Build a bounded single-line TIMELINE label for a pre-Replace-All local
-    /// history snapshot (#983).
-    fn replace_all_snapshot_label(query: &str, replace: &str) -> String {
-        fn snippet(s: &str) -> String {
-            let mut chars = s.chars().map(|c| if c.is_control() { ' ' } else { c });
-            let taken: String = chars.by_ref().take(40).collect();
-            if chars.next().is_some() {
-                format!("{taken}…")
-            } else {
-                taken
-            }
-        }
-        format!(
-            "Before Replace All: {} \u{2192} {}",
-            snippet(query),
-            snippet(replace)
-        )
-    }
-
     /// Reload clean open tabs whose paths were rewritten in-app (Replace All
     /// or Undo Replace All), rebaseline the file watcher so the delayed FS
     /// event does not overwrite the summary, and refresh TIMELINE when the
@@ -605,17 +586,21 @@ impl App {
             return;
         }
         let dirty = self.dirty_open_paths();
-        let label = Self::replace_all_snapshot_label(
-            crate::search::as_typed(&self.search.query),
-            &self.search.replace,
-        );
         let history_root = self.history_root.clone();
         let millis = now_millis();
         let report = self
             .search
             .replace_all_skipping_with_snapshot(&dirty, |path, before| {
-                crate::history::record_kept_labeled_in(&history_root, path, before, millis, &label)
-                    .ok()
+                // Without the texts typed: they may be in no file, and would
+                // stay behind in the history folder.
+                crate::history::record_kept_labeled_in(
+                    &history_root,
+                    path,
+                    before,
+                    millis,
+                    "Before Replace All",
+                )
+                .ok()
             });
         if !report.undo_files.is_empty() {
             self.search.last_replace_all = Some(crate::widgets::search::LastReplaceAll {
@@ -724,7 +709,10 @@ impl App {
             };
             use crate::widgets::search::Restore;
             match entry.restore_if_unchanged(&before_bytes, &self.history_root) {
-                Ok(Restore::Restored) => restored.push(entry.path),
+                Ok(Restore::Restored { stranded: left }) => {
+                    restored.push(entry.path);
+                    stranded.extend(left);
+                }
                 Ok(Restore::Changed) => skipped_changed.push(entry.path),
                 Ok(Restore::Stranded(left)) => {
                     skipped_changed.push(entry.path);

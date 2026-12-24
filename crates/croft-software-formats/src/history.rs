@@ -65,7 +65,7 @@ pub fn to_timeline_entries(
     snaps
         .iter()
         .map(|s| crate::git::FileHistoryEntry {
-            short_hash: format!("{LOCAL_PREFIX}{}", s.millis),
+            short_hash: row_hash(s),
             summary: label_for_snapshot(&s.file).unwrap_or_else(|| "Local snapshot".to_string()),
             author: "You".to_string(),
             age_secs: (now_millis.saturating_sub(s.millis) / 1000) as i64,
@@ -91,7 +91,29 @@ pub fn merged_timeline(
 /// The snapshot millis encoded in a TIMELINE row's `short_hash`, or `None`
 /// when the row is an ordinary git commit.
 pub fn snapshot_millis(short_hash: &str) -> Option<u64> {
-    short_hash.strip_prefix(LOCAL_PREFIX)?.parse().ok()
+    let row = short_hash.strip_prefix(LOCAL_PREFIX)?;
+    row.split('@').next()?.parse().ok()
+}
+
+/// A TIMELINE row's `short_hash`: when its snapshot was taken, then the store
+/// it was listed from, so the row stays that snapshot whatever the path comes
+/// to name (#983).
+fn row_hash(snap: &Snapshot) -> String {
+    let store = snap.file.parent().and_then(Path::file_name);
+    let store = store.map(|s| s.to_string_lossy()).unwrap_or_default();
+    format!("{LOCAL_PREFIX}{}@{store}", snap.millis)
+}
+
+/// The `.snap` file a TIMELINE row was made from, if it is still there. `None`
+/// in the outer option when the row doesn't say which store it came from.
+pub fn snapshot_file_of_row(root_dir: &Path, short_hash: &str) -> Option<Option<PathBuf>> {
+    let millis = snapshot_millis(short_hash)?;
+    let (_, store) = short_hash.split_once('@')?;
+    if store.is_empty() || !store.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let file = root_dir.join(store).join(format!("{millis}.{SNAP_EXT}"));
+    Some(file.is_file().then_some(file))
 }
 
 /// The `.snap` file for `abs_path` at `millis` under `root_dir`, if it exists.
@@ -225,7 +247,9 @@ pub fn record_in(
     content: &[u8],
     millis: u64,
 ) -> std::io::Result<()> {
-    record_impl(root_dir, abs_path, content, millis, false, None).map(|_| ())
+    let resolved = resolve_path(abs_path);
+    let _lock = lock_stores(root_dir)?;
+    record_impl(root_dir, abs_path, &resolved, content, millis, false, None).map(|_| ())
 }
 
 /// Record `content` as a snapshot the merge window neither merges into nor
@@ -239,24 +263,88 @@ pub fn record_kept_in(
     content: &[u8],
     millis: u64,
 ) -> std::io::Result<()> {
-    record_impl(root_dir, abs_path, content, millis, true, None).map(|_| ())
+    record_kept_resolved_in(root_dir, &resolve_path(abs_path), content, millis).map(|_| ())
+}
+
+/// [`record_kept_in`] for a file whose key is `key` exactly: a canonical path
+/// the caller has already checked, which a link swapped in since must not
+/// change, or a name that has to keep finding it wherever it leads. Returns
+/// the time the snapshot holding `content` is kept under.
+pub fn record_kept_resolved_in(
+    root_dir: &Path,
+    key: &Path,
+    content: &[u8],
+    millis: u64,
+) -> std::io::Result<u64> {
+    let _lock = lock_stores(root_dir)?;
+    record_impl(root_dir, key, key, content, millis, true, None)
 }
 
 /// Record `content` as a kept snapshot with a human-readable TIMELINE label
-/// (for example `"Before Replace All: foo → bar"`, #983), returning the
-/// millisecond key of the snapshot holding `content`. Unlike an ordinary save,
+/// (for example `"Before Replace All"`, #983), returning the
+/// millisecond key of the snapshot holding `content`. `key` is the file's
+/// canonical path, used as it is (see [`record_kept_resolved_in`]). Unlike an
+/// ordinary save,
 /// a labelled checkpoint is never coalesced into an earlier unlabelled save so
 /// TIMELINE always shows a fresh recovery point right before the operation.
 pub fn record_kept_labeled_in(
     root_dir: &Path,
-    abs_path: &Path,
+    key: &Path,
     content: &[u8],
     millis: u64,
     label: &str,
 ) -> std::io::Result<u64> {
     let clean = sanitize_label(label);
     let label = (!clean.is_empty()).then_some(clean.as_str());
-    record_impl(root_dir, abs_path, content, millis, true, label)
+    let _lock = lock_stores(root_dir)?;
+    record_impl(root_dir, key, key, content, millis, true, label)
+}
+
+/// Held while snapshots are recorded, merged, pruned or moved. A save's worker
+/// that picked the newest snapshot to merge into would otherwise delete a
+/// checkpoint recorded in that place meanwhile, here or in another croft.
+struct StoresLock {
+    _file: Option<std::fs::File>,
+    _here: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Lock every store under `root_dir`. Recording takes milliseconds, so one
+/// that is still locked after [`LOCK_PATIENCE`] is held by a croft that is
+/// stopped, and waiting longer would stop this one too.
+fn lock_stores(root_dir: &Path) -> std::io::Result<StoresLock> {
+    const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+    static HERE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let here = HERE.lock().unwrap_or_else(|e| e.into_inner());
+    if !root_dir.is_dir() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(root_dir)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(root_dir.join(".lock"))?;
+    let since = std::time::Instant::now();
+    let locked = loop {
+        match file.try_lock() {
+            Ok(()) => break true,
+            Err(std::fs::TryLockError::WouldBlock) if since.elapsed() < LOCK_PATIENCE => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::other("local history is locked"));
+            }
+            // A filesystem without locks: only this croft can be told.
+            Err(std::fs::TryLockError::Error(_)) => break false,
+        }
+    };
+    Ok(StoresLock {
+        _file: locked.then_some(file),
+        _here: here,
+    })
 }
 
 /// Whether the snapshot at `millis` in `dir` is kept (see [`record_kept_in`]).
@@ -305,6 +393,7 @@ fn sanitize_label(raw: &str) -> String {
 fn record_impl(
     root_dir: &Path,
     abs_path: &Path,
+    resolved: &Path,
     content: &[u8],
     millis: u64,
     keep: bool,
@@ -313,8 +402,8 @@ fn record_impl(
     if !keep && too_large_to_snapshot(content.len() as u64) {
         return Ok(millis);
     }
-    let dir = dir_for(root_dir, abs_path);
-    let alias_dir = alias_dir_for(root_dir, abs_path);
+    let dir = raw_dir_for(root_dir, resolved);
+    let alias_dir = alias_dir_for_resolved(root_dir, abs_path, resolved);
     // First, so the merge path below and a directory an older build made
     // (or a migrated legacy one) are owner-only too.
     create_private_dir(&dir)?;
@@ -567,14 +656,14 @@ const SEATS_EXT: &str = "seats";
 /// touched) should not grow the history dir.
 fn record_seats_in(
     root_dir: &Path,
-    abs_path: &Path,
+    resolved: &Path,
     millis: u64,
     seats: &crate::provenance::Provenance,
 ) -> std::io::Result<()> {
     if seats.attributed() == 0 {
         return Ok(());
     }
-    let dir = dir_for(root_dir, abs_path);
+    let dir = raw_dir_for(root_dir, resolved);
     let json = serde_json::to_vec(seats).map_err(std::io::Error::other)?;
     create_private_dir(&dir)?;
     write_staged(&dir, millis, SEATS_EXT, &json)
@@ -616,13 +705,15 @@ fn record_seated(
     if !keep && too_large_to_snapshot(content.len() as u64) {
         return Ok(());
     }
-    let holder_millis = record_impl(root_dir, abs_path, content, millis, keep, None)?;
+    let resolved = resolve_path(abs_path);
+    let _lock = lock_stores(root_dir)?;
+    let holder_millis = record_impl(root_dir, abs_path, &resolved, content, millis, keep, None)?;
     // Nothing attributed writes nothing (see `record_seats_in`), so skip the
     // sidecar write.
     if seats.attributed() == 0 {
         return Ok(());
     }
-    record_seats_in(root_dir, abs_path, holder_millis, seats)
+    record_seats_in(root_dir, &resolved, holder_millis, seats)
 }
 
 /// The seats recorded beside the snapshot taken at `millis`, if any (#349).
@@ -649,6 +740,24 @@ pub fn seats_for_resolved(
 ) -> Option<crate::provenance::Provenance> {
     let snap = snapshot_file_in_resolved(root_dir, abs_path, resolved, millis)?;
     let bytes = std::fs::read(snap.with_extension(SEATS_EXT)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The seats recorded beside the snapshot at `millis` that holds exactly
+/// `content`. A snapshot pruned since it was read has none, and another one
+/// taken at the same time never lends its own (#983).
+pub fn seats_of_content(
+    root_dir: &Path,
+    abs_path: &Path,
+    resolved: &Path,
+    millis: u64,
+    content: &[u8],
+) -> Option<crate::provenance::Provenance> {
+    let snap = candidates_in_resolved(root_dir, abs_path, resolved)
+        .into_iter()
+        .filter(|s| s.millis == millis)
+        .find(|s| std::fs::read(&s.file).is_ok_and(|held| held == content))?;
+    let bytes = std::fs::read(snap.file.with_extension(SEATS_EXT)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -691,6 +800,23 @@ pub fn entries_in_resolved(root_dir: &Path, abs_path: &Path, resolved: &Path) ->
         out.sort_by_key(|s| std::cmp::Reverse(s.millis));
     }
     out
+}
+
+/// [`entries_in_resolved`], with both snapshots where the canonical store and
+/// the one kept under the link's own name each have one from the same time.
+fn candidates_in_resolved(root_dir: &Path, abs_path: &Path, resolved: &Path) -> Vec<Snapshot> {
+    let mut out = entries_in_dir(&raw_dir_for(root_dir, resolved));
+    if let Some(alias) = alias_dir_for_resolved(root_dir, abs_path, resolved) {
+        out.extend(entries_in_dir(&alias));
+        out.sort_by_key(|s| std::cmp::Reverse(s.millis));
+    }
+    out
+}
+
+/// Every snapshot that may hold an earlier version of `abs_path`, newest
+/// first, for a caller that checks the contents (#1051, #983).
+pub fn candidates_in(root_dir: &Path, abs_path: &Path) -> Vec<Snapshot> {
+    candidates_in_resolved(root_dir, abs_path, &resolve_path(abs_path))
 }
 
 /// Snapshots of `abs_path` under `root_dir`, newest first.
@@ -762,6 +888,16 @@ fn move_dir_contents(from: &Path, to: &Path) {
 /// already has are kept: on a clash at the same instant the target's wins,
 /// with its own sidecars. Best-effort, like recording.
 pub fn move_path(root_dir: &Path, old: &Path, new: &Path) {
+    // Nothing recorded yet, nothing to carry.
+    if !root_dir.is_dir() {
+        return;
+    }
+    if let Ok(_lock) = lock_stores(root_dir) {
+        move_path_locked(root_dir, old, new);
+    }
+}
+
+fn move_path_locked(root_dir: &Path, old: &Path, new: &Path) {
     let meta = std::fs::symlink_metadata(new).ok();
     if meta.as_ref().is_some_and(|m| m.is_dir()) {
         let Ok(read) = std::fs::read_dir(new) else {
@@ -769,7 +905,7 @@ pub fn move_path(root_dir: &Path, old: &Path, new: &Path) {
         };
         for entry in read.filter_map(|e| e.ok()) {
             let name = entry.file_name();
-            move_path(root_dir, &old.join(&name), &new.join(&name));
+            move_path_locked(root_dir, &old.join(&name), &new.join(&name));
         }
         return;
     }
@@ -790,10 +926,27 @@ pub fn move_path(root_dir: &Path, old: &Path, new: &Path) {
     // legacy snapshots to the destination's canonical history (#983).
     if let Some(alias) = alias_dir_for(root_dir, old) {
         let new_raw = raw_dir_for(root_dir, new);
-        if new_raw != to {
+        // At a destination with no name but its canonical one, they join its
+        // store when they are known to be this file's: one holds text the file
+        // or its own history has too. Any others stay where they are.
+        if new_raw != to || shares_a_version(&alias, &to, new) {
             move_dir_contents(&alias, &new_raw);
         }
     }
+}
+
+/// Whether a snapshot in the store `alias` holds what `file` does now, or what
+/// one in the store `own` holds.
+fn shares_a_version(alias: &Path, own: &Path, file: &Path) -> bool {
+    let contents = |dir: &Path| -> std::collections::HashSet<Vec<u8>> {
+        entries_in_dir(dir)
+            .iter()
+            .filter_map(|s| std::fs::read(&s.file).ok())
+            .collect()
+    };
+    let legacy = contents(alias);
+    std::fs::read(file).is_ok_and(|now| legacy.contains(&now))
+        || !legacy.is_disjoint(&contents(own))
 }
 
 #[cfg(test)]
@@ -1311,14 +1464,14 @@ mod tests {
             f,
             b"def foo(x):\n",
             3_601_000,
-            "Before Replace All: foo -> bar",
+            "Before Replace All",
         )
         .unwrap();
         assert_eq!(snap_ms, 3_601_000);
         let snaps = entries_in(hist.path(), f);
         assert_eq!(snaps.len(), 2);
         let rows = to_timeline_entries(&snaps, 3_601_500);
-        assert_eq!(rows[0].summary, "Before Replace All: foo -> bar");
+        assert_eq!(rows[0].summary, "Before Replace All");
         assert_eq!(rows[0].age_secs, 0);
         assert_eq!(rows[1].summary, "Local snapshot");
     }
@@ -1455,5 +1608,89 @@ mod tests {
             .expect("newly written checkpoint must survive pruning");
         assert_eq!(std::fs::read(snap).unwrap(), b"before replace\n");
         assert_eq!(entries_in(hist.path(), f).len(), MAX_SNAPSHOTS_PER_FILE);
+    }
+
+    /// #983: recording waits for whoever else is recording, so a save's worker
+    /// can't delete the snapshot a checkpoint is being kept as.
+    #[test]
+    fn recording_waits_for_the_lock_on_the_stores() {
+        let hist = tempfile::tempdir().unwrap();
+        let f = Path::new("/work/busy.py");
+        let held = lock_stores(hist.path()).unwrap();
+        let root = hist.path().to_owned();
+        let saver = std::thread::spawn(move || record_in(&root, f, b"b\n", 1_000));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(entries_in(hist.path(), f).is_empty());
+        drop(held);
+        saver.join().unwrap().unwrap();
+        assert_eq!(snap_millis(hist.path(), f), [1_000]);
+
+        // Saves and checkpoints of one instant, over and over: every
+        // checkpoint outlives them.
+        for round in 0..40u64 {
+            let millis = 10_000_000 * (round + 1);
+            let root = hist.path().to_owned();
+            let saver = std::thread::spawn(move || {
+                record_in(&root, f, format!("save {round}\n").as_bytes(), millis + 1).unwrap();
+            });
+            let kept = format!("checkpoint {round}\n");
+            let at =
+                record_kept_labeled_in(hist.path(), f, kept.as_bytes(), millis, "Kept").unwrap();
+            saver.join().unwrap();
+            let snap = snapshot_file_in(hist.path(), f, at).expect("the checkpoint");
+            assert_eq!(std::fs::read(snap).unwrap(), kept.as_bytes());
+        }
+    }
+
+    /// #983: a TIMELINE row leads to the snapshot it was made from, also once
+    /// another file is behind the path and has a snapshot from the same time.
+    #[test]
+    fn a_timeline_row_keeps_the_store_it_was_listed_from() {
+        let hist = tempfile::tempdir().unwrap();
+        let (a, b) = (Path::new("/work/a.py"), Path::new("/work/b.py"));
+        record_in(hist.path(), a, b"a\n", 1_000).unwrap();
+        record_in(hist.path(), b, b"b\n", 1_000).unwrap();
+        let row = |f| {
+            to_timeline_entries(&entries_in(hist.path(), f), 2_000)[0]
+                .short_hash
+                .clone()
+        };
+        for (f, held) in [(a, b"a\n"), (b, b"b\n")] {
+            assert_eq!(snapshot_millis(&row(f)), Some(1_000));
+            let snap = snapshot_file_of_row(hist.path(), &row(f)).unwrap().unwrap();
+            assert_eq!(&std::fs::read(snap).unwrap(), held);
+        }
+        std::fs::remove_dir_all(dir_for(hist.path(), a)).unwrap();
+        assert_eq!(
+            snapshot_file_of_row(hist.path(), &format!("local:1000@{}", key_for(a))),
+            Some(None)
+        );
+        assert_eq!(snapshot_file_of_row(hist.path(), "local:1000"), None);
+        assert_eq!(snapshot_file_of_row(hist.path(), "local:1000@../x"), None);
+    }
+
+    /// #983: a file moved out of a folder reached by a link takes the history
+    /// kept under the link along when a version in it is the file's, and
+    /// leaves one that isn't.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_out_of_a_linked_folder_takes_only_the_files_own_history() {
+        let hist = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let work = work.path().canonicalize().unwrap();
+        let (real, link) = (work.join("real"), work.join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for (name, legacy, moved) in [("own", b"v1\n", true), ("other", b"xx\n", false)] {
+            let (old, new) = (link.join(name), work.join(name));
+            let store = raw_dir_for(hist.path(), &old);
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(store.join("1000.snap"), legacy).unwrap();
+            std::fs::write(&new, b"v1\n").unwrap();
+            move_path(hist.path(), &old, &new);
+            let expected: &[u64] = if moved { &[1_000] } else { &[] };
+            assert_eq!(snap_millis(hist.path(), &new), expected, "{name}");
+            assert_eq!(store.exists(), !moved, "{name}");
+        }
     }
 }

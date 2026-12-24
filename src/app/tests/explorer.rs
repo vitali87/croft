@@ -2982,7 +2982,7 @@ fn explorer_timeline_lookup_crash_and_stale_drop() {
         crate::jobs::Job::spawn(
             "timeline",
             crate::jobs::Start::Now,
-            || -> (PathBuf, PathBuf, Vec<crate::git::FileHistoryEntry>) {
+            || -> super::explorer::TimelineFetched {
                 panic!("the lookup crashed (on purpose, in a test)")
             },
         )
@@ -3004,7 +3004,7 @@ fn explorer_timeline_lookup_crash_and_stale_drop() {
     let resolved = crate::history::resolved_path(&file);
     app.timeline_fetch = Some(crate::jobs::Job::finished((
         file,
-        resolved,
+        Some(resolved),
         vec![crate::git::FileHistoryEntry {
             short_hash: "0ld0ld0".into(),
             summary: "an older list".into(),

@@ -14,12 +14,20 @@ pub struct ReplacedFileUndo {
     before_hash: [u8; 32],
     after_len: u64,
     after_hash: [u8; 32],
-    after_inode: Option<(u64, u64)>,
+    /// The file croft put there, so another with the same text is not taken
+    /// for it.
+    after_id: crate::guarded_replace::FileId,
 }
 
 impl ReplacedFileUndo {
     pub fn original_bytes(&self, history_root: &Path) -> Option<Vec<u8>> {
-        let path = crate::history::snapshot_file_in(history_root, &self.path, self.snapshot)?;
+        // By the path as it was: a link put there since names another file.
+        let path = crate::history::snapshot_file_in_resolved(
+            history_root,
+            &self.path,
+            &self.path,
+            self.snapshot,
+        )?;
         let bytes = std::fs::read(path).ok()?;
         (digest(&bytes) == self.before_hash).then_some(bytes)
     }
@@ -49,7 +57,7 @@ impl ReplacedFileUndo {
             &self.path,
             before_bytes,
             |id, now| {
-                self.after_inode.is_none_or(|want| want == id)
+                self.after_id == id
                     && now.len() as u64 == self.after_len
                     && digest(now) == self.after_hash
             },
@@ -57,11 +65,12 @@ impl ReplacedFileUndo {
                 let millis = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
-                crate::history::record_kept_in(history_root, &self.path, theirs, millis).is_ok()
+                crate::history::record_kept_resolved_in(history_root, &self.path, theirs, millis)
+                    .is_ok()
             },
         )?;
         Ok(match outcome {
-            Outcome::Replaced => Restore::Restored,
+            Outcome::Replaced { stranded, .. } => Restore::Restored { stranded },
             Outcome::Changed { stranded: None } => Restore::Changed,
             Outcome::Changed {
                 stranded: Some(left),
@@ -74,7 +83,9 @@ impl ReplacedFileUndo {
 /// What Undo Replace All did with one file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Restore {
-    Restored,
+    /// Restored. When another program opened the replaced version meanwhile and
+    /// may still write to it, it is in the file named here.
+    Restored { stranded: Option<PathBuf> },
     /// Changed, moved or replaced since Replace All. Left alone.
     Changed,
     /// Changed while Undo was running, and one version is only in this file.
@@ -93,23 +104,6 @@ pub fn file_inode(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
-}
-
-/// On Unix, the `(dev, ino)` identity of `path` without following a leaf
-/// symlink, recorded right after Replace All writes so Undo never overwrites a
-/// different successor file that happens to hold identical bytes (#983).
-fn post_write_inode(path: &Path) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        meta.is_file().then_some((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -143,8 +137,9 @@ pub struct ReplaceAllReport {
     /// Hit files left as they were because they can't be swapped safely, with
     /// the reason (other hard links, another owner).
     pub refused: Vec<(PathBuf, &'static str)>,
-    /// Files holding a version someone saved during the replacement that
-    /// could be neither put back nor kept in local history.
+    /// Files holding a version someone saved during the replacement that could
+    /// be neither put back nor kept in local history, or a replaced one that
+    /// another program has open.
     pub stranded: Vec<PathBuf>,
 }
 
@@ -293,7 +288,14 @@ impl SearchPanel {
         let snapshot = |path: &Path, bytes: &[u8]| snapshot_before_write.borrow_mut()(path, bytes);
         let mut report = ReplaceAllReport::default();
         for path in self.replacement_targets(skip, &mut report) {
-            let Ok(content) = std::fs::read_to_string(&path) else {
+            // Through no link: `path` is the target that was checked, and one
+            // swapped in since could lead out of the workspace, and what is
+            // read here goes into local history.
+            let Some(content) = crate::guarded_replace::read(&path)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            else {
                 report.failed.push(path);
                 continue;
             };
@@ -311,13 +313,16 @@ impl SearchPanel {
                 continue;
             };
             use crate::guarded_replace::Outcome;
-            match crate::guarded_replace::replace_if(
+            let after_id = match crate::guarded_replace::replace_if(
                 &path,
                 replacement.as_bytes(),
                 |_, now| now == content.as_bytes(),
                 |theirs| snapshot(&path, theirs).is_some(),
             ) {
-                Ok(Outcome::Replaced) => {}
+                Ok(Outcome::Replaced { id, stranded }) => {
+                    report.stranded.extend(stranded);
+                    id
+                }
                 Ok(Outcome::Refused(why)) => {
                     report.refused.push((path, why));
                     continue;
@@ -331,8 +336,7 @@ impl SearchPanel {
                     report.failed.push(path);
                     continue;
                 }
-            }
-            let after_inode = post_write_inode(&path);
+            };
             report.replaced += n;
             report.rewritten.push(path.clone());
             report.undo_files.push(ReplacedFileUndo {
@@ -341,7 +345,7 @@ impl SearchPanel {
                 before_hash: digest(content.as_bytes()),
                 after_len: replacement.len() as u64,
                 after_hash: digest(replacement.as_bytes()),
-                after_inode,
+                after_id,
             });
         }
         report

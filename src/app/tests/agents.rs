@@ -2371,6 +2371,47 @@ fn agent_lane_verifies_the_prior_bytes_even_in_the_same_clock_tick() {
     assert_eq!(std::fs::read(copy).unwrap(), b"first");
 }
 
+/// #983: the prior text of a file reached by a link is found in the history
+/// kept under the link too, and croft's copy of it stays found once the link
+/// leads to another file.
+#[cfg(unix)]
+#[test]
+fn agent_lane_baselines_survive_a_redirected_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let path = dir.path().join("link");
+    std::fs::write(&path, "second").unwrap();
+    crate::history::record_in(hist.path(), &path, b"first", 42).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for name in ["real", "other"] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, "second").unwrap();
+        crate::history::record_in(hist.path(), &file, b"not it", 42).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.path().join("real"), &path).unwrap();
+    let read = crate::app::agents_collab::PreAgentRead {
+        path: path.clone(),
+        token: 1,
+        written_hash: crate::agent_lane::content_hash(b"second"),
+        before_hash: Some(crate::agent_lane::content_hash(b"first")),
+        prior_millis: Some(42),
+        buffer: None,
+        created: false,
+        cutoff: std::time::UNIX_EPOCH + std::time::Duration::from_millis(42),
+    };
+    let baseline =
+        crate::app::agents_collab::read_pre_agent_baseline(hist.path(), store.path(), &read);
+    let crate::agent_lane::PreAgentBaseline::HistoryCopy { copy_millis, .. } = baseline else {
+        panic!("expected a verified copy of the first write, got {baseline:?}");
+    };
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("other"), &path).unwrap();
+    let copy =
+        crate::history::snapshot_file_in_resolved(store.path(), &path, &path, copy_millis).unwrap();
+    assert_eq!(std::fs::read(copy).unwrap(), b"first");
+}
+
 /// #345: reviewing an agent-written file records a fresh snapshot of the
 /// reviewed bytes rather than adopting an older unrelated save, opens diffs
 /// against that reviewed baseline, and updates `+added −removed` counts in the
