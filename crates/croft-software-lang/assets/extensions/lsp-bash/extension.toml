@@ -15,7 +15,24 @@ api_version = 1
 
 [[languages]]
 id = "shellscript"
-extensions = ["sh", "bash"]
+extensions = ["sh", "bash", "zsh"]
+filenames = [
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".bash_aliases",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
+    ".kshrc",
+    ".shrc",
+    ".envrc",
+]
+first_line = '^#!\s*/\S*/(?:env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?(?:ba|z|k|da|a)?sh(?:\s|$)'
 
 [[language_servers]]
 name = "bash-language-server"

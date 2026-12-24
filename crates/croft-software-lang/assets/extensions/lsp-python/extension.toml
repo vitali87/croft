@@ -12,6 +12,7 @@ api_version = 1
 [[languages]]
 id = "python"
 extensions = ["py", "pyi"]
+first_line = '^#!\s*/\S*/(?:env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?python[0-9.]*(?:\s|$)'
 root_markers = ["pyproject.toml", "setup.py", "setup.cfg", "pyrightconfig.json", ".venv"]
 
 [[language_servers]]

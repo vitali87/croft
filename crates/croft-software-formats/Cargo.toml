@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-formats"
-version = "0.2.307"
+version = "0.2.308"
 edition = "2024"
 description = "Document, spreadsheet, archive, media, SVG, inline-image, and utility format engines for croft-software"
 license = "MIT"
