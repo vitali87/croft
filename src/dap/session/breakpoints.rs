@@ -219,7 +219,7 @@ impl DapSession {
     /// Run to Cursor (#611): add a one-stop breakpoint at 1-based `line` of
     /// `path` and resume.
     pub fn run_to_cursor(&mut self, path: &Path, line: u32) {
-        if self.no_debug {
+        if self.no_debug || self.has_pending_jump() || self.stopped_thread.is_none() {
             return;
         }
         // A second Run to Cursor before the first stopped withdraws the

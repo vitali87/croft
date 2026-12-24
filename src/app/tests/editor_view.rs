@@ -575,7 +575,7 @@ fn wrapped_navigation_arrows_shift_end_and_readline_ctrl_a_e() {
         .unwrap();
     assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 0));
 
-    // #1569: Shift+End selects one wrapped row then full line; Ctrl+A/E hit logical ends.
+    // #1569: Shift+End selects one wrapped row then full line. On macOS Ctrl+A/E hit logical ends.
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("long.txt");
     let words: Vec<String> = (0..60).map(|i| format!("word{i}")).collect();
@@ -609,6 +609,14 @@ fn wrapped_navigation_arrows_shift_end_and_readline_ctrl_a_e() {
 
     wrap_app.editor.selection = None;
     wrap_app.editor.cursor_col = row_start + 3;
+    if !cfg!(target_os = "macos") {
+        wrap_app.handle_editor_key(ctrl('a'));
+        assert_eq!(
+            wrap_app.editor.selection_text(),
+            wrap_app.editor.lines.join("\n")
+        );
+        return;
+    }
     wrap_app.handle_editor_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL));
     assert_eq!(
         wrap_app.editor.cursor_col,
@@ -1197,7 +1205,13 @@ fn provenance_syncs_splits_and_records_inactive_save_without_crediting_stale_tab
             std::fs::read(&snaps[0].file).unwrap(),
             std::fs::read(&f).unwrap()
         );
-        assert!(!app.editor.dirty && app.editor.lines == ["one"]);
+        // The plain split follows the save (#1020). Inject a stale
+        // snapshot explicitly to exercise the attribution guard (#349).
+        assert!(!app.editor.dirty && app.editor.lines == ["nav", "one"]);
+        assert_eq!(app.editor.provenance.seat(0), Some(&Seat::Navigator));
+        app.editor.replace_all_lines(vec!["one".into()]);
+        app.editor.dirty = false;
+        app.editor.provenance = crate::provenance::Provenance::new();
         app.sync_provenance();
         assert_eq!(
             app.editor.provenance.attributed(),

@@ -138,6 +138,13 @@ impl FileTree {
         if idx >= self.nodes.len() {
             return None;
         }
+        if self.nodes[idx].symlink == Some(LinkState::Pending) {
+            self.resolve_pending_symlink(idx);
+        }
+        let idx = self.selected;
+        if idx >= self.nodes.len() {
+            return None;
+        }
         if self.nodes[idx].is_dir {
             if self.nodes[idx].expanded {
                 self.collapse(idx);
@@ -152,6 +159,13 @@ impl FileTree {
     }
 
     pub fn expand_selected(&mut self) {
+        let idx = self.selected;
+        if idx >= self.nodes.len() {
+            return;
+        }
+        if self.nodes[idx].symlink == Some(LinkState::Pending) {
+            self.resolve_pending_symlink(idx);
+        }
         let idx = self.selected;
         if idx >= self.nodes.len() || !self.nodes[idx].is_dir || self.nodes[idx].expanded {
             return;
@@ -231,6 +245,19 @@ impl FileTree {
         self.marked.clear();
         self.make_selected_visible();
         true
+    }
+
+    /// A nested creation or move may have added several directories.
+    /// Refresh the nearest listed ancestor before walking down to the leaf.
+    pub fn refresh_and_reveal(&mut self, path: &Path) {
+        if let Some(idx) = path
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| self.index_of_dir(dir))
+        {
+            self.refresh_children(idx);
+        }
+        self.reveal_path(path);
     }
 
     /// Scroll so the currently-selected row is in view. Caller invokes this

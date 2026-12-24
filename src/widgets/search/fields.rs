@@ -203,8 +203,19 @@ impl SearchPanel {
         self.edit_active(|t, at| crate::widgets::line_edit::delete_at(t, at, word))
     }
 
+    /// Ctrl+Enter deliberately inserts a line break, unlike an ordinary
+    /// single-row paste which strips terminal control characters.
+    pub fn insert_query_break(&mut self) {
+        self.delete_active_selection();
+        self.edit_active(|text, at| {
+            let mut out = text.to_owned();
+            out.insert(crate::widgets::line_edit::byte_of(text, at), '\n');
+            (out, at + 1)
+        });
+    }
+
     /// Insert `s` into the focused field, replacing the selection and stripping
-    /// newlines (all Search inputs are single-line).
+    /// newlines from ordinary pastes.
     pub fn insert_str(&mut self, s: &str) {
         self.delete_active_selection();
         self.edit_active(|t, at| crate::widgets::line_edit::insert_at(t, at, s));

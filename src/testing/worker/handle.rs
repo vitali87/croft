@@ -244,6 +244,10 @@ impl TestWorker {
                 }
                 TestResponse::Started(activity) => panel.on_busy_started(activity),
                 TestResponse::Case(case) => panel.apply_case(case),
+                TestResponse::CargoTarget(target, source) => {
+                    panel.record_cargo_target(target, source)
+                }
+                TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
                 TestResponse::Progress(line) => panel.set_progress(line),
                 TestResponse::Finished { .. } | TestResponse::Refused
                     if std::mem::take(&mut self.cancel_pending) =>

@@ -1,8 +1,7 @@
-//! LSP Signature Help (parameter hints): a floating one-line popup showing the
-//! active call's signature with the current parameter bolded, anchored to the
-//! cursor. Auto-triggered when typing `(` or `,` inside a call; dismissed on
-//! `)` or Esc. Purely informational — it never captures editing keys.
+//! LSP parameter hints. The active argument stays visible while long
+//! signatures wrap. Up and Down cycle overloads without moving the caret.
 
+use std::cell::OnceCell;
 use std::path::PathBuf;
 
 use ratatui::{
@@ -10,17 +9,24 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap},
 };
 
-use crate::lsp::manager::SignatureInfo;
+use super::popup_docs;
+use crate::lsp::manager::{SignatureInfo, SignatureSource};
+use unicode_width::UnicodeWidthStr;
 
 const MIN_WIDTH: u16 = 20;
 const MAX_WIDTH: u16 = 100;
+const LABEL_ROWS: usize = 4;
+const DOC_ROWS: u16 = 5;
 
 pub struct SignatureHelpPopup {
     pub signatures: Vec<SignatureInfo>,
     pub active_signature: usize,
+    pub source: Option<SignatureSource>,
+    chosen: bool,
+    docs: OnceCell<Vec<popup_docs::Row>>,
     pub anchor: (u16, u16),
     pub path: PathBuf,
     pub request_id: u64,
@@ -40,6 +46,9 @@ impl SignatureHelpPopup {
         Self {
             signatures,
             active_signature,
+            source: None,
+            chosen: false,
+            docs: OnceCell::new(),
             anchor,
             path,
             request_id,
@@ -55,88 +64,178 @@ impl SignatureHelpPopup {
         self.signatures.get(self.active_signature)
     }
 
-    /// The popup rect, anchored to the cursor. Prefers sitting ABOVE the caret
-    /// (VS Code's parameter hints), so a completion popup below the caret and
-    /// the signature above don't fight for the same row; flips below only when
-    /// there's no room above.
-    pub fn area_for(&self, viewport: Rect) -> Rect {
-        let label_w = self
-            .active()
-            .map(|s| s.label.chars().count() as u16)
-            .unwrap_or(MIN_WIDTH);
-        // +1 each side of padding, +2 border.
-        let width = label_w.saturating_add(4).clamp(MIN_WIDTH, MAX_WIDTH);
-        let height = 3; // one content row + top/bottom border
-        let (cx, cy) = self.anchor;
-        let mut x = cx;
-        if x.saturating_add(width) > viewport.right() {
-            x = viewport.right().saturating_sub(width);
+    /// Return false for one signature so normal caret motion still works.
+    pub fn cycle(&mut self, backwards: bool) -> bool {
+        let len = self.signatures.len();
+        if len < 2 {
+            return false;
         }
-        // Back inside the pane's own left edge. The overflow clamp above pushes
-        // a wide signature left without a floor, and the width clamp below
-        // cannot repair it: `x - viewport.x` saturates to 0 once x is left of
-        // the pane, so the popup kept its full width and painted over the
-        // sidebar (or the other split). Same clamp `hover_popup` already has.
-        if x < viewport.x {
-            x = viewport.x;
-        }
-        // Above the caret if it fits, else below.
-        let y = if cy >= viewport.y + height {
-            cy - height
-        } else {
-            cy.saturating_add(1)
-        };
-        Rect {
-            x,
-            y,
-            width: width.min(viewport.width.saturating_sub(x.saturating_sub(viewport.x))),
-            height: height.min(viewport.height.saturating_sub(y.saturating_sub(viewport.y))),
+        let delta = if backwards { len - 1 } else { 1 };
+        self.active_signature = (self.active_signature + delta) % len;
+        self.chosen = true;
+        self.docs.take();
+        true
+    }
+
+    /// A server may reorder the overloads or ignore the selected index in
+    /// a retrigger. Preserve a manual choice only while it still exists.
+    pub fn keep_choice(&mut self, previous: &Self) {
+        if previous.chosen
+            && self.path == previous.path
+            && let Some(old) = previous.active()
+            && let Some(index) = self.signatures.iter().position(|s| s.label == old.label)
+        {
+            self.active_signature = index;
+            self.chosen = true;
+            self.docs.take();
         }
     }
+
+    fn docs(&self) -> &[popup_docs::Row] {
+        self.docs.get_or_init(|| {
+            let Some(sig) = self.active() else {
+                return Vec::new();
+            };
+            let mut rows = Vec::new();
+            for doc in [sig.parameter_doc.as_ref(), sig.documentation.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                let body = popup_docs::parse(doc, self.theme, None);
+                if !rows.is_empty() && !body.is_empty() {
+                    rows.push(popup_docs::Row::Rule);
+                }
+                rows.extend(body);
+            }
+            rows
+        })
+    }
+
+    fn docs_paragraph(&self, inner: u16) -> Paragraph<'static> {
+        let lines = self
+            .docs()
+            .iter()
+            .map(|r| r.line(self.theme, inner))
+            .collect::<Vec<_>>();
+        Paragraph::new(lines).wrap(Wrap { trim: false })
+    }
+
+    /// Prefer the space above a call so the completion list below stays
+    /// usable. In a short pane use the larger side and clip the docs first.
+    pub fn area_for(&self, viewport: Rect) -> Rect {
+        let Some(sig) = self.active() else {
+            return Rect::default();
+        };
+        let label = sig.label.width().saturating_add(4);
+        let docs = self
+            .docs()
+            .iter()
+            .map(|r| r.line(self.theme, 1).width())
+            .max()
+            .unwrap_or(0);
+        let width = label
+            .max(docs.saturating_add(2).min(72))
+            .clamp(MIN_WIDTH as usize, MAX_WIDTH as usize) as u16;
+        let width = width.min(viewport.width);
+        let inner = width.saturating_sub(2).max(1);
+        let lines = signature_segments(sig, width).len().min(LABEL_ROWS);
+        let docs = if docs > 0 {
+            self.docs_paragraph(inner)
+                .line_count(inner)
+                .min(DOC_ROWS as usize)
+        } else {
+            0
+        };
+        let height = (2 + lines + docs) as u16;
+        let (cx, cy) = self.anchor;
+        let x = cx
+            .min(viewport.right().saturating_sub(width))
+            .max(viewport.x);
+        let cy = cy.max(viewport.y).min(viewport.bottom().saturating_sub(1));
+        let above = cy.saturating_sub(viewport.y);
+        let below = viewport.bottom().saturating_sub(cy.saturating_add(1));
+        if above >= height || above >= below {
+            let h = height.min(above);
+            Rect::new(x, cy.saturating_sub(h), width, h)
+        } else {
+            Rect::new(x, cy.saturating_add(1), width, height.min(below))
+        }
+    }
+
+    /// Keep the complete active parameter when it fits. If it alone
+    /// exceeds the row budget, show its name first.
+    fn label_lines(&self, sig: &SignatureInfo, area: Rect) -> Vec<Line<'static>> {
+        let segments = signature_segments(sig, area.width);
+        let limit = LABEL_ROWS.min(area.height.saturating_sub(2) as usize);
+        let chars: Vec<_> = sig.label.chars().collect();
+        let active = sig.active_param.filter(|&(a, b)| a < b && b <= chars.len());
+        let start = active.map_or(0, |(a, b)| {
+            let first = segments.partition_point(|&(_, end)| end <= a);
+            let last = segments.partition_point(|&(begin, _)| begin < b);
+            last.saturating_sub(limit).min(first)
+        });
+        let name_end = chars.iter().position(|&c| c == '(').unwrap_or(chars.len());
+        let tones = crate::theme::tones(self.theme);
+        let base = Style::default()
+            .fg(tones.map_or_else(|| self.theme.ui(Color::Rgb(0xc8, 0xce, 0xda)), |t| t.text()));
+        let muted = tones.map_or(base, |t| Style::default().fg(t.muted()));
+        let hot = Style::default()
+            .fg(tones.map_or_else(|| self.theme.ui(Color::White), |t| t.accent()))
+            .add_modifier(Modifier::BOLD);
+        segments
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(limit)
+            .map(|(i, &(a, b))| {
+                let (s, e) = active.map_or((b, b), |(s, e)| (s.clamp(a, b), e.clamp(a, b)));
+                let name = name_end.clamp(a, s);
+                let part = |lo: usize, hi: usize| chars[lo..hi].iter().collect::<String>();
+                let left = if i == start && i > 0 { "…" } else { " " };
+                let right = if i + 1 == start + limit && i + 1 < segments.len() {
+                    "…"
+                } else {
+                    " "
+                };
+                Line::from(vec![
+                    Span::styled(format!("{left}{}", part(a, name)), base),
+                    Span::styled(part(name, s), muted),
+                    Span::styled(part(s, e), hot),
+                    Span::styled(format!("{}{right}", part(e, b)), muted),
+                ])
+            })
+            .collect()
+    }
+}
+
+fn signature_segments(sig: &SignatureInfo, width: u16) -> Vec<(usize, usize)> {
+    super::editor::wrap_segments(&sig.label, width.saturating_sub(4).max(1) as usize)
 }
 
 impl Widget for &SignatureHelpPopup {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let Some(sig) = self.active() else {
+        let Some(sig) = self.active() else { return };
+        if area.width < 3 || area.height < 3 {
             return;
-        };
-        // Split the label into (before, active param, after) so the active
-        // parameter renders bold-and-bright while the rest stays dim.
-        let base = Style::default().fg(self.theme.ui(Color::Rgb(0xc8, 0xce, 0xda)));
-        let active = Style::default()
-            .fg(self.theme.ui(Color::Rgb(0xff, 0xff, 0xff)))
-            .add_modifier(Modifier::BOLD);
-        let chars: Vec<char> = sig.label.chars().collect();
-        let tones = crate::theme::tones(self.theme);
-        let spans: Vec<Span<'static>> = match (tones, sig.active_param) {
-            (Some(t), active_param) => surfaces_spans(&chars, active_param, t),
-            (None, active_param) => plain_spans(&chars, active_param, &sig.label, base, active),
-        };
-
-        // A "2 of 3" counter when the server offers overloads, like VS Code.
-        let mut title_spans = Vec::new();
-        if self.signatures.len() > 1 {
-            let fg = tones.map_or_else(
-                || self.theme.ui(Color::Rgb(0x88, 0xc0, 0xd0)),
-                |t| t.muted(),
-            );
-            title_spans.push(Span::styled(
-                format!(" {}/{} ", self.active_signature + 1, self.signatures.len()),
-                Style::default().fg(fg),
-            ));
         }
-
+        let tones = crate::theme::tones(self.theme);
+        let bg = tones.map_or_else(
+            || self.theme.ui(Color::Rgb(0x1e, 0x21, 0x2a)),
+            |t| t.raised(),
+        );
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff))))
-            .title(Line::from(title_spans))
-            .style(Style::default().bg(self.theme.ui(Color::Rgb(0x1e, 0x21, 0x2a))));
-
+            .style(Style::default().bg(bg));
         Widget::render(Clear, area, buf);
-        Widget::render(Paragraph::new(Line::from(spans)).block(block), area, buf);
+        let lines = self.label_lines(sig, area);
+        let y = area.y + 1 + lines.len() as u16;
+        Paragraph::new(lines).block(block).render(area, buf);
+        if y < area.bottom() - 1 && !self.docs().is_empty() {
+            let docs = Rect::new(area.x + 1, y, area.width - 2, area.bottom() - 1 - y);
+            self.docs_paragraph(docs.width).render(docs, buf);
+        }
         if tones.is_some() {
-            // A parameter hint never takes the keyboard: no accent lip. It
-            // sits just above the caret, so its shadow spares that line.
             crate::widgets::surface::paint_anchored_frame(
                 buf,
                 area,
@@ -147,56 +246,18 @@ impl Widget for &SignatureHelpPopup {
         } else if self.theme.framed_overlays() {
             crate::widgets::surface::paint_overlay_frame(buf, area, self.theme);
         }
-    }
-}
-
-/// The boxed themes' label: everything in `base`, the active parameter in
-/// `active`, a pad cell each side.
-fn plain_spans(
-    chars: &[char],
-    active_param: Option<(usize, usize)>,
-    label: &str,
-    base: Style,
-    active: Style,
-) -> Vec<Span<'static>> {
-    match active_param {
-        Some((s, e)) if s < e && e <= chars.len() => {
-            let take = |r: std::ops::Range<usize>| chars[r].iter().collect::<String>();
-            vec![
-                Span::styled(format!(" {}", take(0..s)), base),
-                Span::styled(take(s..e), active),
-                Span::styled(format!("{} ", take(e..chars.len())), base),
-            ]
+        // Frames replace border cells, so paint the counter last.
+        if self.signatures.len() > 1 {
+            let count = format!(" {}/{} ", self.active_signature + 1, self.signatures.len());
+            let fg = tones.map_or_else(
+                || self.theme.ui(Color::Rgb(0x88, 0xc0, 0xd0)),
+                |t| t.strong(),
+            );
+            if count.len() + 2 <= area.width as usize {
+                buf.set_string(area.x + 1, area.y, count, Style::default().fg(fg).bg(bg));
+            }
         }
-        _ => vec![Span::styled(format!(" {label} "), base)],
     }
-}
-
-/// A `surfaces` theme's label, ranked by ink: the callee's name (up to the
-/// first `(`) in body text, the other parameters and punctuation muted,
-/// and the parameter being typed in the accent, bold, the one thing the
-/// eye should land on. The same cells as [`plain_spans`].
-fn surfaces_spans(
-    chars: &[char],
-    active_param: Option<(usize, usize)>,
-    t: crate::theme::Tones,
-) -> Vec<Span<'static>> {
-    let name_end = chars.iter().position(|&c| c == '(').unwrap_or(chars.len());
-    let (s, e) = match active_param {
-        Some((s, e)) if s < e && e <= chars.len() => (s, e),
-        _ => (chars.len(), chars.len()),
-    };
-    let name_end = name_end.min(s);
-    let take = |a: usize, b: usize| chars[a..b].iter().collect::<String>();
-    let text = Style::default().fg(t.text());
-    let muted = Style::default().fg(t.muted());
-    let hot = Style::default().fg(t.accent()).add_modifier(Modifier::BOLD);
-    vec![
-        Span::styled(format!(" {}", take(0, name_end)), text),
-        Span::styled(take(name_end, s), muted),
-        Span::styled(take(s, e), hot),
-        Span::styled(format!("{} ", take(e, chars.len())), muted),
-    ]
 }
 
 #[cfg(test)]
@@ -207,6 +268,99 @@ mod tests {
         SignatureInfo {
             label: label.to_string(),
             active_param: active,
+            ..Default::default()
+        }
+    }
+
+    /// #1531: keeping an active argument visible takes priority over the
+    /// start of the label, even in a narrow split at the bottom of a pane.
+    #[test]
+    fn a_long_wrapped_signature_includes_the_active_parameter() {
+        let prefix = format!("configure({}", "database_connection_url: str, ".repeat(7));
+        let label = format!("{prefix}enable_statement_logging: bool)");
+        let mut p = SignatureHelpPopup::new(
+            vec![sig(&label, Some((prefix.len(), label.len() - 1)))],
+            0,
+            (115, 30),
+            "f.py".into(),
+            1,
+        );
+        for width in [92, 39] {
+            let vp = Rect::new(32, 1, width, 32);
+            p.theme = crate::theme::Theme::BLACK;
+            let area = p.area_for(vp);
+            assert!(area.height > 3 && area.bottom() <= 30);
+            assert!(area.x >= vp.x && area.right() <= vp.right());
+            let mut buf = Buffer::empty(vp);
+            p.render(area, &mut buf);
+            let hot: String = buf
+                .content()
+                .iter()
+                .filter(|c| c.modifier.contains(Modifier::BOLD))
+                .map(|c| c.symbol())
+                .collect();
+            assert!(hot.contains("enable_statement_logging"), "{hot}");
+        }
+    }
+
+    /// #1531: docs, counters and their updates survive both frame styles.
+    #[test]
+    fn overloads_cycle_keep_selection_and_refresh_their_documentation() {
+        for theme in [crate::theme::Theme::BLACK, crate::theme::Theme::LOCH] {
+            let mut one = sig("sum(numbers)", Some((4, 11)));
+            one.parameter_doc = Some(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::Markdown,
+                value: "List of **values**".into(),
+            });
+            one.documentation = Some(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::PlainText,
+                value: "Add them up".into(),
+            });
+            let two = sig("sum(a, b)", Some((4, 5)));
+            let mut p = SignatureHelpPopup::new(
+                vec![one.clone(), two.clone()],
+                0,
+                (10, 16),
+                "f.py".into(),
+                1,
+            );
+            p.theme = theme;
+            let render = |p: &SignatureHelpPopup| {
+                let vp = Rect::new(0, 0, 90, 30);
+                let mut buf = Buffer::empty(vp);
+                let area = p.area_for(vp);
+                p.render(area, &mut buf);
+                (area.y..area.bottom())
+                    .map(|y| {
+                        (area.x..area.right())
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let lines = render(&p);
+            assert!(lines[0].contains("1/2"));
+            assert!(lines[2].contains("List of values"));
+            assert!(lines.last_chunk::<2>().unwrap()[0].contains("Add them up"));
+            assert!(p.cycle(true));
+            let next = render(&p);
+            assert!(next[0].contains("2/2"));
+            assert_eq!(next.len(), 3);
+            let mut refresh = SignatureHelpPopup::new(
+                vec![one.clone(), two.clone()],
+                0,
+                (10, 16),
+                "f.py".into(),
+                2,
+            );
+            refresh.keep_choice(&p);
+            assert_eq!(refresh.active_signature, 1);
+            let mut reordered =
+                SignatureHelpPopup::new(vec![two, one], 1, (10, 16), "f.py".into(), 3);
+            reordered.keep_choice(&refresh);
+            assert_eq!(reordered.active_signature, 0);
+            assert!(p.cycle(false));
+            assert_eq!(p.active_signature, 0);
         }
     }
 

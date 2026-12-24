@@ -1,4 +1,179 @@
-use assert_cmd::Command;
+/// Lightweight process harness over `std::process::Command` + `CARGO_BIN_EXE_croft`,
+/// replacing `assert_cmd` (which pulled in `bstr/unicode` -> `regex-automata/dfa-search`
+/// and forced Cargo to recompile shared dependencies between `cargo build` and `cargo test`).
+struct Command {
+    inner: std::process::Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Option<std::time::Duration>,
+}
+
+struct Assert {
+    output: std::process::Output,
+}
+
+fn croft_bin() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_croft"))
+}
+
+impl Command {
+    fn cargo_bin(name: &str) -> Result<Self, String> {
+        assert_eq!(name, "croft", "unexpected test binary {name}");
+        Ok(Self {
+            inner: std::process::Command::new(croft_bin()),
+            stdin_bytes: None,
+            timeout: None,
+        })
+    }
+
+    fn arg(&mut self, arg: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.inner.arg(arg);
+        self
+    }
+
+    fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.inner.args(args);
+        self
+    }
+
+    fn env(
+        &mut self,
+        key: impl AsRef<std::ffi::OsStr>,
+        val: impl AsRef<std::ffi::OsStr>,
+    ) -> &mut Self {
+        self.inner.env(key, val);
+        self
+    }
+
+    fn env_remove(&mut self, key: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.inner.env_remove(key);
+        self
+    }
+
+    fn current_dir(&mut self, dir: impl AsRef<std::path::Path>) -> &mut Self {
+        self.inner.current_dir(dir);
+        self
+    }
+
+    fn write_stdin(&mut self, data: impl Into<Vec<u8>>) -> &mut Self {
+        self.stdin_bytes = Some(data.into());
+        self
+    }
+
+    fn timeout(&mut self, dur: std::time::Duration) -> &mut Self {
+        self.timeout = Some(dur);
+        self
+    }
+
+    fn output(&mut self) -> std::io::Result<std::process::Output> {
+        use std::io::{Read as _, Write as _};
+        use std::process::Stdio;
+        self.inner.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if self.stdin_bytes.is_some() {
+            self.inner.stdin(Stdio::piped());
+        } else {
+            self.inner.stdin(Stdio::null());
+        }
+        let mut child = self.inner.spawn()?;
+        let stdin_thread = if let Some(bytes) = self.stdin_bytes.take() {
+            child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&bytes);
+                })
+            })
+        } else {
+            None
+        };
+        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+        let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+        let out_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let status = if let Some(limit) = self.timeout {
+            let deadline = std::time::Instant::now() + limit;
+            loop {
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {limit:?}"),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        } else {
+            child.wait()?
+        };
+        if let Some(t) = stdin_thread {
+            let _ = t.join();
+        }
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn assert(&mut self) -> Assert {
+        let output = self.output().expect("failed to execute test command");
+        Assert { output }
+    }
+}
+
+impl Assert {
+    fn success(self) -> Self {
+        assert!(
+            self.output.status.success(),
+            "expected success, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            self.output.status,
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn failure(self) -> Self {
+        assert!(
+            !self.output.status.success(),
+            "expected failure, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            self.output.status,
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn code(self, expected: i32) -> Self {
+        assert_eq!(
+            self.output.status.code(),
+            Some(expected),
+            "unexpected exit code\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn get_output(&self) -> &std::process::Output {
+        &self.output
+    }
+}
 
 /// #282: smoke-test `--help`, `setup-terminal --help`, `--build-info`, bare
 /// `--version`, and failing cleanly on a nonexistent workspace path.
@@ -156,7 +331,15 @@ case "$1" in
   esac ;;
   top) [ "$DOCKER_TOP" = fail ] && exit 1
     echo 'UID PID PPID C STIME TTY TIME CMD'; echo "$DOCKER_TOP" ;;
-  exec) case "$*" in *uname*) echo x86_64 ;; *fail-hook*) exit 23 ;; esac ;;
+  exec) case "$*" in
+    *uname*) echo x86_64 ;;
+    *fail-hook*) exit 23 ;;
+    *--receive-config)
+      [ "$DOCKER_TOP" = fail-sync ] && exit 27
+      export HOME="$HOME/container home"
+      export XDG_CONFIG_HOME="$HOME/custom config"
+      exec "$CROFT_DEVCONTAINER_BINARY" devcontainer --receive-config ;;
+  esac ;;
 esac
 "#,
     )
@@ -166,7 +349,7 @@ esac
 }
 
 #[cfg(unix)]
-fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> assert_cmd::assert::Assert {
+fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> Assert {
     Command::cargo_bin("croft")
         .unwrap()
         .arg("devcontainer")
@@ -177,9 +360,200 @@ fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> assert_c
         .env("DOCKER_LOG", tmp.join("docker.log"))
         .env("DOCKER_TOP", top)
         .env_remove("DOCKER_CONTENT_TRUST")
-        .env("CROFT_DEVCONTAINER_BINARY", "/bin/true")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env("CROFT_DEVCONTAINER_BINARY", env!("CARGO_BIN_EXE_croft"))
         .timeout(std::time::Duration::from_secs(30))
         .assert()
+}
+
+/// A fake Docker forwards the batch to a real receiver with a different
+/// HOME and XDG config directory. Run twice to exercise container reuse.
+#[cfg(unix)]
+#[test]
+fn devcontainer_syncs_as_remote_user_and_preserves_container_edits() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = devcontainer_with_a_stale_container();
+    let home = tmp.path();
+    fs::write(
+        home.join("ws/.devcontainer/devcontainer.json"),
+        r#"{"image":"ubuntu","remoteUser":"dev"}"#,
+    )
+    .unwrap();
+    let host = home.join(".config/croft");
+    let remote = home.join("container home/custom config/croft");
+    fs::create_dir_all(&host).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    fs::write(
+        host.join("config.json"),
+        r#"{
+        // Only the appearance should cross.
+        "theme": "light", "mcp_consented": ["private-server"],
+        "suppress_terminal_warning": true,
+        "config_sync_excluded_files": ["matchers.json"],
+    }"#,
+    )
+    .unwrap();
+    fs::write(remote.join("config.json"), "{}").unwrap();
+    fs::write(remote.join("macros.json"), "from image").unwrap();
+    for name in ["keybindings", "snippets", "macros", "matchers", "triggers"] {
+        fs::write(host.join(format!("{name}.json")), "[]\n").unwrap();
+    }
+    run_devcontainer(home, &[], "").success();
+    let read = |name: &str| fs::read_to_string(remote.join(name)).unwrap();
+    assert_eq!(read("config.json"), "{}");
+    let layer: serde_json::Value = serde_json::from_str(&read("config.synced.json")).unwrap();
+    assert_eq!(layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(read("macros.json"), "from image");
+    assert!(!remote.join("matchers.json").exists());
+    for name in ["triggers.json", "keybindings.json", "snippets.json"] {
+        assert_eq!(read(name), "[]\n");
+        assert_eq!(
+            fs::metadata(remote.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(log.contains("exec -i -u dev -w /workspaces/before-the-edit c0ffee000001 /usr/local/bin/croft devcontainer --receive-config"), "{log}");
+    assert!(
+        log.contains("exec -it -e CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+    assert!(!log.contains("private-server"));
+
+    fs::write(remote.join("snippets.json"), "container edit").unwrap();
+    fs::write(host.join("snippets.json"), "host edit").unwrap();
+    fs::write(host.join("keybindings.json"), "[{}]").unwrap();
+    run_devcontainer(home, &[], "").success();
+    assert_eq!(read("snippets.json"), "container edit");
+    assert_eq!(read("keybindings.json"), "[{}]");
+
+    fs::remove_file(remote.join("snippets.json")).unwrap();
+    fs::write(
+        host.join("config.json"),
+        r#"{"config_sync_excluded_hosts":["DevContainer"],"suppress_terminal_warning":true}"#,
+    )
+    .unwrap();
+    fs::remove_file(home.join("docker.log")).unwrap();
+    run_devcontainer(home, &[], "").success();
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(!log.contains("--receive-config") && !log.contains("DISMISS_TERMINAL_WARNING"));
+    assert!(!remote.join("snippets.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn devcontainer_config_receiver_failure_still_opens_the_workspace() {
+    let tmp = devcontainer_with_a_stale_container();
+    let host = tmp.path().join(".config/croft");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("triggers.json"), "[]").unwrap();
+    let out = run_devcontainer(tmp.path(), &[], "fail-sync").success();
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("config sync failed"));
+    let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    assert!(log.contains("exec -it"), "{log}");
+}
+
+/// #1209 review fix: `croft devcontainer` activates the selected host profile
+/// (global `<config>/profile` or workspace `.croft/profile`), sends profiled
+/// settings/shortcuts/snippets from that profile, keeps shared files from the
+/// base config dir, and honors exclusions saved in the selected profile.
+#[cfg(unix)]
+#[test]
+fn devcontainer_syncs_selected_host_profile_and_honors_its_exclusions() {
+    use std::fs;
+    let tmp = devcontainer_with_a_stale_container();
+    let home = tmp.path();
+    let host = home.join(".config/croft");
+    let work = host.join("profiles/work");
+    let optout = host.join("profiles/optout");
+    let remote = home.join("container home/custom config/croft");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&optout).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+
+    // Default profile has different values and no exclusions.
+    fs::write(host.join("config.json"), r#"{"theme":"dark"}"#).unwrap();
+    fs::write(host.join("keybindings.json"), "default-keys\n").unwrap();
+    fs::write(host.join("snippets.json"), "default-snippets\n").unwrap();
+    fs::write(host.join("triggers.json"), "shared-triggers\n").unwrap();
+
+    // Global selected profile "work" overrides profiled files and excludes snippets.
+    fs::write(host.join("profile"), "work\n").unwrap();
+    fs::write(
+        work.join("config.json"),
+        r#"{"theme":"light","suppress_terminal_warning":true,"config_sync_excluded_files":["snippets.json"]}"#,
+    )
+    .unwrap();
+    fs::write(work.join("keybindings.json"), "work-keys\n").unwrap();
+    fs::write(work.join("snippets.json"), "work-snippets\n").unwrap();
+
+    run_devcontainer(home, &[], "").success();
+    let layer: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(remote.join("config.synced.json")).unwrap())
+            .unwrap();
+    assert_eq!(layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(
+        fs::read_to_string(remote.join("keybindings.json")).unwrap(),
+        "work-keys\n"
+    );
+    assert!(
+        !remote.join("snippets.json").exists(),
+        "profile exclusion must block snippets.json"
+    );
+    assert_eq!(
+        fs::read_to_string(remote.join("triggers.json")).unwrap(),
+        "shared-triggers\n"
+    );
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(
+        log.contains("CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+
+    // When the container user also has an active profile selected, profiled
+    // files install into that profile directory while shared files stay in the
+    // base container config dir.
+    let container_prof = remote.join("profiles/cprof");
+    fs::create_dir_all(&container_prof).unwrap();
+    fs::write(remote.join("profile"), "cprof\n").unwrap();
+    fs::write(work.join("keybindings.json"), "work-keys-v2\n").unwrap();
+    run_devcontainer(home, &[], "").success();
+    let prof_layer: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(container_prof.join("config.synced.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prof_layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(
+        fs::read_to_string(container_prof.join("keybindings.json")).unwrap(),
+        "work-keys-v2\n"
+    );
+    assert!(
+        !container_prof.join("triggers.json").exists(),
+        "shared triggers.json belongs in the base container config dir"
+    );
+
+    // Workspace `.croft/profile` selecting an opt-out profile disables sync.
+    fs::write(
+        optout.join("config.json"),
+        r#"{"config_sync_excluded_hosts":["devcontainer"]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("ws/.croft")).unwrap();
+    fs::write(home.join("ws/.croft/profile"), "optout\n").unwrap();
+    fs::remove_file(home.join("docker.log")).unwrap();
+    run_devcontainer(home, &[], "").success();
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(!log.contains("--receive-config"), "{log}");
+    assert!(
+        !log.contains("CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
 }
 
 /// `postAttachCommand` runs inside the mounted workspace before `exec -it` on
@@ -1200,7 +1574,7 @@ fn import_vscode_handles_closed_stdout_for_success_and_write_failure() {
     )
     .unwrap();
 
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"))
+    let mut child = std::process::Command::new(croft_bin())
         .args(["import-vscode", "--from"])
         .arg(from.path())
         .env("XDG_CONFIG_HOME", cfg.path())
@@ -1225,7 +1599,7 @@ fn import_vscode_handles_closed_stdout_for_success_and_write_failure() {
     // Blocked XDG_CONFIG_HOME reports the failure on stderr even with stdout closed.
     let blocked = cfg.path().join("not-a-dir");
     std::fs::write(&blocked, "").unwrap();
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"))
+    let mut child = std::process::Command::new(croft_bin())
         .args(["import-vscode", "--from"])
         .arg(from.path())
         .env("XDG_CONFIG_HOME", &blocked)
@@ -1294,7 +1668,7 @@ impl PtyCroft {
             );
         }
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"));
+        let mut cmd = std::process::Command::new(croft_bin());
         cmd.args(args)
             .current_dir(dir)
             .env("HOME", dir)
@@ -1453,7 +1827,7 @@ fn typing_with_images_on_does_not_stream_images_per_keystroke() {
         );
     }
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-    let bin = assert_cmd::cargo::cargo_bin("croft");
+    let bin = croft_bin();
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("a.rs")
         .current_dir(home.path())

@@ -261,10 +261,28 @@ fn serve_openai_only(
     std::sync::Arc<Mutex<Vec<String>>>,
     std::thread::JoinHandle<()>,
 ) {
+    let (base_url, paths, _bodies, server) =
+        serve_openai_only_recording(deltas.to_vec(), connections);
+    (base_url, paths, server)
+}
+
+/// [`serve_openai_only`] that also keeps each request's `(path, body)`.
+#[allow(clippy::type_complexity)]
+fn serve_openai_only_recording(
+    deltas: Vec<&'static str>,
+    connections: usize,
+) -> (
+    String,
+    std::sync::Arc<Mutex<Vec<String>>>,
+    std::sync::Arc<Mutex<Vec<(String, Value)>>>,
+    std::thread::JoinHandle<()>,
+) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let paths = std::sync::Arc::new(Mutex::new(Vec::new()));
     let seen = paths.clone();
+    let bodies = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen_bodies = bodies.clone();
     let mut sse = String::new();
     for d in deltas {
         let ev = json!({ "choices": [{ "index": 0, "delta": { "content": d } }] });
@@ -272,9 +290,27 @@ fn serve_openai_only(
     }
     let fin = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
     sse.push_str(&format!("data: {fin}\n\ndata: [DONE]\n\n"));
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        for _ in 0..connections {
-            let (mut sock, _) = listener.accept().unwrap();
+        for i in 0..connections {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut sock = loop {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        sock.set_nonblocking(false).unwrap();
+                        break sock;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "serve_openai_only_recording timed out waiting for connection {}/{connections}",
+                            i + 1
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
             let req = drain_http_request(&mut sock);
             let text = String::from_utf8_lossy(&req);
             let path = text
@@ -284,6 +320,11 @@ fn serve_openai_only(
                 .unwrap_or("")
                 .to_string();
             seen.lock().unwrap().push(path.clone());
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+            seen_bodies.lock().unwrap().push((
+                path.clone(),
+                serde_json::from_str(body).unwrap_or(Value::Null),
+            ));
             let resp = if path == "/v1/chat/completions" {
                 format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
@@ -298,7 +339,7 @@ fn serve_openai_only(
             let _ = sock.write_all(resp.as_bytes());
         }
     });
-    (base_url, paths, server)
+    (base_url, paths, bodies, server)
 }
 
 /// A guest PairState over the harness relay plus the same pump thread
@@ -1129,6 +1170,37 @@ fn the_credential_never_rides_cleartext_to_a_remote_host() {
     ] {
         assert_eq!(&auth_for(url, key), expected, "{label}");
     }
+}
+
+#[test]
+fn model_list_and_turn_trust_the_test_ca() {
+    crate::net::tests::with_test_ca(|| {
+        let url = crate::net::tests::https_reply(r#"{"data":[{"id":"fixture"}]}"#);
+        let list = super::models::fetch(&url).unwrap();
+        assert_eq!(list[0].id, "fixture");
+
+        let base = crate::net::tests::https_reply(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        super::models::remember_failure_for_test(&base);
+        let harness = OwnerHarness::start("fixture");
+        let (state, stop, pump) = pumped_state(&harness);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut messages = vec![json!({"role":"user","content":"test"})];
+        local::stream_turn(
+            &base,
+            "fixture",
+            PAIR_SYSTEM_PROMPT,
+            &mut messages,
+            &state,
+            &tx,
+        );
+        stop.store(true, Ordering::Relaxed);
+        pump.join().unwrap();
+        let end = rx.try_recv().unwrap();
+        assert!(!end.is_error);
+        assert_eq!(messages[1]["content"], "hello");
+    });
 }
 
 /// Offline slice of the local backend: one canned `/v1/messages` SSE turn
@@ -2782,6 +2854,16 @@ fn a_small_context_window_caps_the_reply_it_asks_for() {
     assert_eq!(context::reserve(400_000, 65_536), 65_536);
 }
 
+/// The reply may use what the window has left after the prompt, not only the
+/// quarter kept for trimming: a 10k prompt in a 128k window leaves room for a
+/// 40k reply, and a window that is nearly full still keeps the reserve.
+#[test]
+fn the_reply_may_use_the_room_the_prompt_leaves() {
+    assert_eq!(context::reply_room(128_000, 10_000, 32_000), 118_000);
+    assert_eq!(context::reply_room(128_000, 100_000, 32_000), 32_000);
+    assert_eq!(context::reply_room(4096, 5000, 1024), 1024);
+}
+
 /// A failed model-list fetch does not stand forever, and the picker's list
 /// replaces it.
 #[test]
@@ -3077,6 +3159,203 @@ fn reasoning_content_becomes_one_thinking_event() {
         .collect();
     assert_eq!(thinking, ["weigh options"]);
     assert!(!messages[1].to_string().contains("weigh"), "{messages:?}");
+}
+
+fn params<'a>(
+    system: &'a str,
+    sampler: &'a crate::session::PairTuning,
+) -> local::RequestParams<'a> {
+    local::RequestParams {
+        model: "m",
+        system,
+        cap: 1000,
+        reasoning: None,
+        sampler,
+    }
+}
+
+fn convo() -> Vec<Value> {
+    vec![
+        json!({ "role": "user", "content": "q1" }),
+        json!({ "role": "assistant", "content": "a1" }),
+        json!({ "role": "user", "content": "q2" }),
+    ]
+}
+
+/// The OpenAI wire carries the system prompt as the first message and never
+/// a top-level `system`; with no prompt none is invented.
+#[test]
+fn the_openai_body_puts_the_system_prompt_in_messages() {
+    let none = crate::session::PairTuning::default();
+    let r = local::request(local::Api::OpenAi, &params("SYS", &none), &convo());
+    assert_eq!(r.path, "/v1/chat/completions");
+    assert!(r.body.get("system").is_none());
+    assert_eq!(
+        r.body["messages"][0],
+        json!({ "role": "system", "content": "SYS" })
+    );
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(r.body["max_tokens"], 1000);
+    assert!(r.headers.iter().all(|(n, _)| *n != "anthropic-version"));
+    let r = local::request(local::Api::OpenAi, &params("", &none), &convo());
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(r.body["messages"][0]["role"], "user");
+}
+
+/// The Anthropic wire: top-level `system`, only user/assistant messages, the
+/// required `max_tokens`, and `anthropic-version` as a header.
+#[test]
+fn the_anthropic_body_keeps_system_top_level() {
+    let none = crate::session::PairTuning::default();
+    let r = local::request(local::Api::Anthropic, &params("SYS", &none), &convo());
+    assert_eq!(r.path, "/v1/messages");
+    assert_eq!(r.body["system"], "SYS");
+    assert_eq!(r.body["messages"].as_array().unwrap().len(), 3);
+    assert!(
+        r.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system")
+    );
+    assert_eq!(r.body["max_tokens"], 1000);
+    assert!(
+        r.headers
+            .iter()
+            .any(|(n, v)| *n == "anthropic-version" && v == "2023-06-01")
+    );
+    assert!(r.body.get("anthropic-version").is_none());
+}
+
+/// A system message already in the conversation wins; there is exactly one
+/// system prompt on either wire.
+#[test]
+fn an_existing_system_message_wins_and_is_never_duplicated() {
+    let none = crate::session::PairTuning::default();
+    let mut msgs = convo();
+    msgs.insert(0, json!({ "role": "system", "content": "OWN" }));
+    let r = local::request(local::Api::OpenAi, &params("SYS", &none), &msgs);
+    let systems = r.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .count();
+    assert_eq!(systems, 1);
+    assert_eq!(r.body["messages"][0]["content"], "OWN");
+    let r = local::request(local::Api::Anthropic, &params("SYS", &none), &msgs);
+    assert_eq!(r.body["system"], "OWN");
+    assert!(
+        r.body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["role"] != "system")
+    );
+}
+
+/// Sampler fields are sent only when set, and each wire gets only its own.
+#[test]
+fn each_wire_receives_only_the_sampler_fields_it_supports() {
+    let none = crate::session::PairTuning::default();
+    for api in [local::Api::OpenAi, local::Api::Anthropic] {
+        let b = local::request(api, &params("S", &none), &convo()).body;
+        for k in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+        ] {
+            assert!(b.get(k).is_none(), "{k} is not sent unless set");
+        }
+    }
+    let all = crate::session::PairTuning {
+        temperature: Some(0.0),
+        top_p: Some(0.8),
+        top_k: Some(20),
+        seed: Some(7),
+        presence_penalty: Some(1.5),
+        frequency_penalty: Some(0.25),
+        ..Default::default()
+    };
+    let o = local::request(local::Api::OpenAi, &params("S", &all), &convo()).body;
+    assert_eq!(o["temperature"], 0.0);
+    assert_eq!(
+        (o["top_p"].as_f64(), o["top_k"].as_u64(), o["seed"].as_u64()),
+        (Some(0.8), Some(20), Some(7))
+    );
+    assert_eq!(
+        (
+            o["presence_penalty"].as_f64(),
+            o["frequency_penalty"].as_f64()
+        ),
+        (Some(1.5), Some(0.25))
+    );
+    // top_k on the OpenAI wire only when asked for.
+    let no_k = crate::session::PairTuning {
+        temperature: Some(0.0),
+        ..Default::default()
+    };
+    assert!(
+        local::request(local::Api::OpenAi, &params("S", &no_k), &convo())
+            .body
+            .get("top_k")
+            .is_none()
+    );
+    let a = local::request(local::Api::Anthropic, &params("S", &all), &convo()).body;
+    assert_eq!(
+        (
+            a["temperature"].as_f64(),
+            a["top_p"].as_f64(),
+            a["top_k"].as_u64()
+        ),
+        (Some(0.0), Some(0.8), Some(20))
+    );
+    for k in ["seed", "presence_penalty", "frequency_penalty"] {
+        assert!(a.get(k).is_none(), "{k} has no Anthropic field");
+    }
+    // The Anthropic wire's temperature tops out at 1.
+    let hot = crate::session::PairTuning {
+        temperature: Some(1.7),
+        ..Default::default()
+    };
+    assert_eq!(
+        local::request(local::Api::Anthropic, &params("S", &hot), &convo()).body["temperature"],
+        1.0
+    );
+}
+
+/// After the 404 on /v1/messages the second request is the OpenAI body, not
+/// the Anthropic one on a new path: the system prompt reaches the model.
+#[test]
+fn the_fallback_request_is_rebuilt_in_the_openai_shape() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let (base_url, _paths, bodies, server) = serve_openai_only_recording(vec!["hi"], 2);
+    let (turn_tx, _turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "go" })];
+    local::stream_turn(
+        &base_url,
+        "test-model",
+        "SYSTEM PROMPT",
+        &mut messages,
+        &state,
+        &turn_tx,
+    );
+    server.join().unwrap();
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies[0].0, "/v1/messages");
+    assert_eq!(bodies[0].1["system"], "SYSTEM PROMPT");
+    assert_eq!(bodies[1].0, "/v1/chat/completions");
+    assert!(bodies[1].1.get("system").is_none());
+    assert_eq!(
+        bodies[1].1["messages"][0],
+        json!({ "role": "system", "content": "SYSTEM PROMPT" })
+    );
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
 }
 
 /// An ask about a file outside the workspace is read-only prose over the
