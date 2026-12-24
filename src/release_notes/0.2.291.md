@@ -1,0 +1,1 @@
+fix: Use Ctrl+A for Select All, Ctrl+Y for Redo, Ctrl+T for workspace symbols, Ctrl+E for Quick Open and Ctrl+H for Replace in the Linux editor. Add clipboard commands to the palette and Select All to the editor menu.

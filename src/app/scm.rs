@@ -746,6 +746,8 @@ impl App {
         self.editor.overwrite = self.overwrite_mode;
         self.editor.whitespace_mode =
             whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
+        self.editor.indent_prefs = indent_prefs_in(&self.language_prefs, self.indent_prefs, scope);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         let wrap = self
             .language_prefs
             .get(scope)
@@ -3887,18 +3889,12 @@ impl App {
         let rel = self
             .repo_relative_path(&diff.right_path)
             .ok_or_else(|| String::from("File is outside the repository"))?;
-        let last = diff.rows.len().saturating_sub(1);
-        let sel = diff.selection.filter(|s| s.has_area()).and_then(|s| {
+        let sel = if let Some(s) = diff.selection.filter(|s| s.has_area()) {
             let (start, end) = s.normalized();
-            let (lo, hi) = (start.0.min(end.0), start.0.max(end.0).min(last));
-            let has_change = (lo..=hi).any(|i| {
-                !matches!(
-                    diff.rows.get(i),
-                    Some(crate::diff::DiffRow::Equal { .. }) | None
-                )
-            });
-            has_change.then_some((lo, hi))
-        });
+            diff.raw_selection(start.0, end.0)?
+        } else {
+            None
+        };
         let picked = sel
             .or_else(|| diff.hunk_range_at(diff.action_row()))
             .ok_or_else(|| String::from("No change hunk at the cursor"))?;

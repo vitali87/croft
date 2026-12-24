@@ -2801,6 +2801,197 @@ fn adding_or_editing_editorconfig_updates_already_open_tabs() {
     assert_eq!(app.editor.eol, crate::widgets::editor::LineEnding::Lf);
 }
 
+/// #1553: `.vscode/settings.json` indentation & save-cleanup settings apply to
+/// new files (2-space indent, trim trailing whitespace, final newline), and
+/// per-language `[python]` overrides apply only to Python files while
+/// `.editorconfig` still takes precedence over settings.
+#[test]
+fn vscode_indent_settings_per_language_overrides_and_editorconfig_precedence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vscode = tmp.path().join(".vscode");
+    std::fs::create_dir(&vscode).unwrap();
+    std::fs::write(
+        vscode.join("settings.json"),
+        r#"{
+            "editor.tabSize": 2,
+            "editor.insertSpaces": true,
+            "files.trimTrailingWhitespace": true,
+            "files.insertFinalNewline": true,
+            "[python]": {
+                "editor.tabSize": 4
+            },
+            "[go]": {
+                "editor.insertSpaces": false,
+                "editor.tabSize": 4
+            },
+            "[markdown]": {
+                "files.trimTrailingWhitespace": false
+            }
+        }"#,
+    )
+    .unwrap();
+    let js_file = tmp.path().join("app.js");
+    std::fs::write(&js_file, "function f() {\n").unwrap();
+    let py_file = tmp.path().join("a.py");
+    std::fs::write(&py_file, "def f():\n").unwrap();
+    let go_file = tmp.path().join("main.go");
+    std::fs::write(&go_file, "func main() {\n").unwrap();
+    let md_file = tmp.path().join("notes.md");
+    std::fs::write(&md_file, "keep two spaces  \nnext").unwrap();
+
+    let merged = crate::config_layers::load_merged_from(
+        &tmp.path().join("no-user-config"),
+        Some(tmp.path()),
+        "linux",
+    );
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.apply_merged_settings(&merged.prefs);
+
+    // JS inherits global tabSize=2, insertSpaces=true.
+    app.editor.open_pinned(&js_file).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert_eq!(app.editor.indent_style().label(), "Spaces: 2");
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = app.editor.lines[0].len();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    for ch in "return 1   ".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.save();
+    assert_eq!(
+        std::fs::read_to_string(&js_file).unwrap(),
+        "function f() {\n  return 1\n"
+    );
+
+    // Python overrides tabSize to 4 while keeping spaces + save cleanups.
+    app.editor.open_pinned(&py_file).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert_eq!(app.editor.indent_style().label(), "Spaces: 4");
+
+    // Go overrides insertSpaces to false (tabs).
+    app.editor.open_pinned(&go_file).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert_eq!(app.editor.indent_style().label(), "Tab Size: 4");
+    assert!(!app.editor.indent_style().use_spaces);
+
+    // Markdown disables trimTrailingWhitespace per language.
+    app.editor.open_pinned(&md_file).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_row = 1;
+    app.editor.cursor_col = 4;
+    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
+        .unwrap();
+    app.save();
+    assert_eq!(
+        std::fs::read_to_string(&md_file).unwrap(),
+        "keep two spaces  \nnext!\n"
+    );
+
+    // .editorconfig still overrides workspace settings for its files.
+    let sub = tmp.path().join("ec");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(
+        sub.join(".editorconfig"),
+        "root = true\n[*]\nindent_style = space\nindent_size = 3\n",
+    )
+    .unwrap();
+    let ec_js = sub.join("x.js");
+    std::fs::write(&ec_js, "function g() {\n").unwrap();
+    app.editor.open_pinned(&ec_js).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert_eq!(app.editor.indent_style().label(), "Spaces: 3");
+
+    // A change to EditorConfig takes effect over the current workspace layer.
+    std::fs::remove_file(sub.join(".editorconfig")).unwrap();
+    assert!(app.refresh_open_tabs_editorconfig());
+    assert_eq!(app.editor.indent_style().label(), "Spaces: 2");
+}
+
+/// #1553: `detect_indentation` keeps detected indentation on existing files
+/// when true (default), and lets `tab_size` / `insert_spaces` override it when
+/// set to false.
+#[test]
+fn detect_indentation_setting_controls_file_sniff_precedence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("indented.py");
+    std::fs::write(&f, "def f():\n    x = 1\n    return x\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.apply_merged_settings(
+        &serde_json::from_str(r#"{"tab_size": 2, "insert_spaces": true}"#).unwrap(),
+    );
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    assert_eq!(
+        app.editor.indent_style().label(),
+        "Spaces: 4",
+        "detect_indentation defaults to true and preserves the file's 4-space indent"
+    );
+
+    app.apply_merged_settings(
+        &serde_json::from_str(
+            r#"{"tab_size": 2, "insert_spaces": false, "detect_indentation": false}"#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        app.editor.indent_style().label(),
+        "Tab Size: 2",
+        "detect_indentation: false applies tab_size and insert_spaces over detected indent"
+    );
+    assert!(!app.editor.indent_style().use_spaces);
+}
+
+/// #1553: `import_vscode::map_settings` maps all four core VS Code formatting
+/// settings plus `editor.detectIndentation` both globally and in language
+/// blocks.
+#[test]
+fn vscode_indent_settings_and_language_blocks_import() {
+    let (settings, unmapped, _) = crate::import_vscode::map_settings(
+        serde_json::json!({
+            "editor.tabSize": 2,
+            "editor.insertSpaces": true,
+            "editor.detectIndentation": false,
+            "files.trimTrailingWhitespace": true,
+            "files.insertFinalNewline": true,
+            "[python]": {
+                "editor.tabSize": 4,
+                "editor.insertSpaces": true,
+                "files.trimTrailingWhitespace": false
+            }
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(unmapped.is_empty(), "{unmapped:?}");
+    assert_eq!(settings["tab_size"], serde_json::json!(2));
+    assert_eq!(settings["insert_spaces"], serde_json::json!(true));
+    assert_eq!(settings["detect_indentation"], serde_json::json!(false));
+    assert_eq!(
+        settings["languages"]["python"]["tab_size"],
+        serde_json::json!(4)
+    );
+    assert_eq!(
+        settings["languages"]["python"]["insert_spaces"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        settings["languages"]["python"]["trim_trailing_whitespace"],
+        serde_json::json!(false)
+    );
+    for invalid in [
+        serde_json::json!(0),
+        serde_json::json!(17),
+        serde_json::json!("auto"),
+    ] {
+        let doc = serde_json::json!({ "editor.tabSize": invalid });
+        let (mapped, _, _) = crate::import_vscode::map_settings(doc.as_object().unwrap());
+        assert!(!mapped.contains_key("tab_size"));
+    }
+}
+
 /// #1657: save clean-up settings (`insert_final_newline`,
 /// `trim_trailing_whitespace`, `trim_final_newlines`), their default-off
 /// behavior, `.editorconfig` precedence in both directions, and VS Code import.

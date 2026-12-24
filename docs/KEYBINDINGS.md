@@ -26,7 +26,7 @@ Per platform:
 | `F1` | Open the shortcuts modal; `/` or `Ctrl+F` inside it filters the list |
 | `F6` | Cycle focus across panes (tree → editor → terminal → tree) |
 | `Shift+F10` / the `Menu` key | Show Context Menu (`View: Show Context Menu`): open the right-click menu of what has the keys, just below it, as in VS Code. The text at the caret in the editor, the selected Explorer row, the picked COMMITS row, the active terminal pane, the selected capture, or the first problem shown. The menu then takes its own keys: arrows, `Enter`, `Esc`. The `Menu` key reaches croft only in a terminal that reports it on the kitty keyboard protocol; `Shift+F10` works everywhere. Command id: `show_context_menu` |
-| `Shift+F8` | Screencast Mode (`Developer: Toggle Screencast Mode`): show each key, the command it ran, and clicks. Password and shell input are never shown |
+| `Ctrl+Shift+F8` | Screencast Mode (`Developer: Toggle Screencast Mode`): show each key, the command it ran, and clicks. Password and shell input are never shown |
 | `Ctrl+b` / `Cmd+b` | Toggle the primary side bar (left pane) |
 | `Opt+Ctrl+b` / `Opt+Cmd+b` | Toggle the secondary side bar (the active file's Outline) |
 | `Ctrl+j` | Toggle the terminal pane |
@@ -49,6 +49,10 @@ Per platform:
 | `Cmd+K` `L` / `Ctrl+K` `L` | Remote: Drop to Local: disconnect and return to the local croft, asking about unsaved changes first. In a focused terminal off macOS, use the palette |
 | `Ctrl+Shift+x` / `Cmd+Shift+x` | Jump to Extensions |
 | `Ctrl+Shift+m` / `Cmd+Shift+m` | Show the PROBLEMS tab of the bottom panel |
+| `F8` / `Shift+F8` | Go to the next / previous matching problem across files. **Developer: Toggle Performance HUD** is available in the palette. |
+| `Alt+F8` / `Alt+Shift+F8` | Go to the next / previous matching problem in this file |
+| `Up` / `Down`, `PageUp` / `PageDown`, `Enter` in PROBLEMS | Select a diagnostic or related location. Enter opens it and keeps focus in the list. Type to filter. Esc clears the filter, then returns to the editor. |
+| Problems commands (palette) | **Problems: Check Whole Project** runs the [project checkers](SETTINGS.md#whole-project-checks). **Problems: Toggle Scope (Open Files / Whole Project)** changes which files appear in the panel and its badge. |
 | `Ctrl+Shift+u` / `Cmd+Shift+u` | Show the OUTPUT tab; "Output: Select Channel…" picks its channel. If the desktop's input method takes `Ctrl+Shift+u`, use "View: Show Output" |
 | `Cmd+Shift+t` | Focus the terminal pane, showing the panel and its TERMINAL tab (palette: "Terminal: Focus Terminal") |
 | `Ctrl+Alt+s` / `Cmd+Opt+s` | Save All: save every tab with unsaved edits, in every split. Tabs that cannot be saved safely are left and counted in the status line |
@@ -83,9 +87,9 @@ Per platform:
 
 * Hot exit: a failed backup write is reported in the status line and retried every 5 s. Restored tabs write nothing to their files, and the launch names any file changed on disk since.
 
-* `Shift+F8`: each key shows in a box at the bottom for a moment. Typing gathers into one run, a held key counts (`↓ ×12`), and a `Cmd+K` chord reads as one (`Ctrl+K Z`).
+* `Ctrl+Shift+F8`: each key shows in a box at the bottom for a moment. Typing gathers into one run, a held key counts (`↓ ×12`), and a `Cmd+K` chord reads as one (`Ctrl+K Z`).
 
-* `Shift+F8`: a paste shows as `Paste`, never its text. Around password or shell input only the surrounding keys show. The box moves to the top while it would cover the caret.
+* `Ctrl+Shift+F8`: a paste shows as `Paste`, never its text. Around password or shell input only the surrounding keys show. The box moves to the top while it would cover the caret.
 
 * `Cmd+\`: each column keeps its own tabs, scroll and cursor.
 
@@ -309,16 +313,16 @@ Every choice except the side-bar / panel visibility persists across launches in 
 | Preferences: Color Theme | `Cmd`+`K` `Cmd`+`T` | Pick the active color theme (also via the settings gear) |
 | Session: Participants | `Cmd`+`K` `A` | List who is attached to this multiplayer session (docs/MULTIPLAYER.md); pick one to grant/revoke write control or disconnect. The status bar shows an "N attached" badge |
 | Markdown: Run Code Block at Cursor | `Cmd`+`Enter` | Run the runnable fence under the caret in a Markdown source, after a confirm popup. Use the palette when the terminal sends `Ctrl`+`Enter` as `Enter` |
-| Select All | `Cmd`+`A` | Select the whole active editor buffer. Use the palette on Linux, where `Ctrl`+`A` is line start |
+| Select All | `Cmd`+`A` | Select the whole active editor buffer. On Linux use `Ctrl`+`A` |
 | View: Focus Left Editor Group / View: Focus Right Editor Group | `Cmd`+`Opt`+`←` / `Cmd`+`Opt`+`→` | Focus the left / right editor group while split. Use the palette on Linux, where `Ctrl`+`Alt`+arrows switch desktop workspaces |
 | Terminal: Focus Next Terminal / Terminal: Focus Previous Terminal | `Cmd`+`]` / `Cmd`+`[` | Focus the terminal pane and cycle to the next / previous terminal. Use the palette on Linux, where `Ctrl`+`[` is `Esc` |
 | Go to Implementations | `Cmd`+`F12` | Go to the implementors of the trait / interface at the caret. Use the palette on Linux, where `Ctrl`+`F12` is Go to Type Definition |
 | C/C++: Switch Header/Source | `Alt`+`O` | Open the counterpart of a C, C++ or Objective-C source or header |
-| Explorer: Jump to Directory (zoxide) | `Cmd`+`Z` in the Explorer | Open the zoxide jump popup from any pane. Use the palette on Linux, where `Ctrl`+`Z` is kept out of the Explorer |
+| Explorer: Jump to Directory (zoxide) | `Cmd`+`Z` in the Explorer | Open the zoxide jump popup from any pane. In the Explorer on Linux use `Ctrl`+`Z` |
 | Session: Detach | `Cmd`+`K` `Shift`+`Q` | Detach this client; the session keeps running. Run the same `croft attach` / `croft remote` command to reattach |
 | File: New Untitled Text File | `Cmd`+`N` (from the editor or the side bar) | A scratch tab (`Untitled-1`, `Untitled-2`, …) with no file behind it; saving asks where to write it |
 | File: New File… / File: New Folder… | palette only (`Cmd`+`F` / `Cmd`+`Shift`+`N` while the Explorer is focused) | The Explorer's create prompt from any pane: beside the active file, or in the Explorer selection when the Explorer has focus or no file is open |
-| Select All | `Cmd`+`A` | Select the whole active editor buffer. Use the palette on Linux, where `Ctrl`+`A` is line start |
+| Select All | `Cmd`+`A` | Select the whole active editor buffer. On Linux use `Ctrl`+`A` |
 | View: Show Ports / View: Show Captures | palette only | Show and focus the PORTS / CAPTURES tab of the bottom panel |
 | Output: Select Channel… | palette only | Pick an OUTPUT channel and show it |
 | View: Close Other Editors in Group | `Cmd`+`K` `Shift`+`X` | The tab menu's **Close Others**: close every other tab of the focused group except pinned tabs; other splits are untouched |
@@ -417,16 +421,20 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 | Keys | Action |
 |------|--------|
-| `↑` / `↓` | Move selection |
-| `Enter` | Open a file and focus the editor; on a folder, expand or collapse it |
+| `↑` / `↓` | Move selection. After a file preview, follow the selected file until you leave the Explorer |
+| `Enter` | Pin the file and focus the editor, or expand or collapse a folder |
 | `→` | Preview a file without leaving the tree; on a folder, expand it |
-| Click a file | Open it in the preview tab and focus the editor; double-click pins the tab. Clicking a folder expands it and keeps focus in the tree |
+| Click a file | Preview it with the keyboard still in the tree for F2, Delete and navigation. Double-click pins the tab and focuses the editor. Clicking a folder toggles it |
 | `←` | Collapse a folder |
 | `Shift`+`↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Extend multi-selection from the anchor row |
 | `Shift`+click | Extend multi-selection across a range |
 | `Alt`/`Option`+click or `Ctrl`+click | Toggle a single row in or out of the selection |
 | `Ctrl`+`A` / `Cmd`+`A` | Select every visible row |
 | `Esc` | Clear the multi-selection |
+| `Ctrl`+`Enter` on a file | Open and pin it in an adjacent editor, creating a split if needed |
+| `Shift`+`Alt`+`F` on a folder | Find in Folder. Search uses `./folder` for simple paths and an exact directory URL for multiple roots or special characters |
+| `Shift`+`Alt`+`C` / `Ctrl`+`Alt`+`C` / `Cmd`+`Opt`+`C` | Copy selected absolute paths to the system clipboard, one per line |
+| `Ctrl`+`K` `Ctrl`+`Shift`+`C` (Linux) / `Cmd`+`K` `Cmd`+`Shift`+`C` (macOS) / `Ctrl`+`Alt`+`Shift`+`C` / `Cmd`+`Opt`+`Shift`+`C` | Copy selected paths relative to each file’s workspace root |
 | `F2` | Rename the selected entry. Typing or pasting replaces the file stem or the whole folder name. Use `Ctrl`+`A` / `Cmd`+`A` to include the extension, or hold `Shift` with arrows, `Home` or `End` to adjust the selection |
 | `Ctrl`+`C` / `Cmd`+`C` | Copy selected paths to the explorer clipboard |
 | `Ctrl`+`X` / `Cmd`+`X` | Cut selected paths |
@@ -435,8 +443,8 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Ctrl`+`Shift`+`Z` / `Cmd`+`Shift`+`Z` | Redo the last undone Explorer file operation |
 | Drag a row onto a folder | Move the selection into it (`Alt`-drag to copy instead) |
 | `Delete` / `Backspace` / `Cmd`+`Backspace` | Move every selected path to the OS Trash after a confirmation popup (`Enter` to trash, `Esc` to keep) |
-| `Cmd`+`Opt`+`R` (local macOS only) | Reveal the selected entry in Finder |
-| Right-click | Context menu: Cut, Copy, Paste, Rename, Delete, Reveal in Finder (local macOS), and New File / New Folder on empty space |
+| `Cmd`+`Opt`+`R` (macOS) / `Ctrl`+`Alt`+`R` (Linux) | Reveal in Finder or open the containing folder locally |
+| Right-click | Cut, Copy, Paste, Rename, Delete, Copy Path, Copy Relative Path, Open to the Side, Find in Folder, reveal locally, or open a new integrated terminal in the selected folder or file’s parent. Empty space offers New File and New Folder |
 | New File, New Folder or Rename | Enter a relative path such as `src/api/routes.py` to create missing folders. Rename also accepts `../` within the same workspace folder |
 | Click the Explorer root-folder icons | New File, New Folder, Refresh Explorer, Collapse Folders; shown while the Explorer is focused. New File / New Folder are also `Cmd+F` / `Cmd+Shift+N` |
 | Click the `⋯` button on the EXPLORER title line | Open the "Views and More Actions" menu: toggle the Explorer's sub-views (Open Editors, Folders, Outline, Timeline, and Dependencies when the root has a recognized manifest). Choices persist across launches |
@@ -465,6 +473,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | Keys | Action |
 |------|--------|
 | Type | Live `.gitignore`-aware workspace search as you type, with no cap on matches. Unsaved buffers are searched too. The caption counts every occurrence ("4 results in 2 files") |
+| `Ctrl`+`Enter` in the query | Insert a line break (`↵`). A literal line break, an explicit regex line break such as `\n` or dotall `(?s)` searches across lines in UTF-8 files up to 50 MiB. Use `\r?\n` to include CRLF. Rows show the matched line range |
 | Click `Aa` / `ab` / `.*` (inset at the right of the search field) | Toggle case-sensitive / whole-word / regex; active toggles show an accent chip |
 | `Alt`+`C` / `Alt`+`W` / `Alt`+`R` | Same toggles from any Search input (palette: "Search: Toggle Match Case" / "Toggle Match Whole Word" / "Toggle Use Regular Expression"). On macOS the terminal must send Option as Alt |
 | `Alt`+`P` | Toggle Preserve Case for Replace: a match's capitalisation carries over to its replacement (palette: "Search: Toggle Preserve Case") |
@@ -504,10 +513,11 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Tab`, or `Down` on the message's last line | Move to the change list: `Up` / `Down` select, `Enter` opens the diff, `Space` or `S` stages, `U` unstages, `Backspace`, `Delete` or `D` discards (confirms first), `Tab` returns |
 | Command Palette "Git: Commit" / "Git: Push" / "Git: Pull" / "Git: Sync" / "Git: Checkout to…" / "Git: Stash" | The Commit button's and the menus' actions, each bindable in `keybindings.json` |
 | Command Palette "Git: Open Changes" / "Git: Stage Changes" / "Git: Unstage Changes" / "Git: Discard Changes" | Open the diff of, stage, unstage or discard (confirms first) the open file, or a diff tab's file. In the change list they act on the selected row and their keys are the list's own `Enter`, `S`, `U` and `D`. A file with changes in both sections unstages its staged part and stages, opens or discards its unstaged part |
-| Click a change row | Open that file's diff against HEAD in a read-only editor tab, reused on the next click. With unsaved edits, hunk actions ask for a save first |
-| `S` in a diff tab | Stage the change hunk under the cursor (click a row or `F7` to pick it), or only the selected lines when a selection spans rows |
-| `U` in a diff tab | Unstage the change hunk under the cursor, or only the selected lines when a selection spans rows |
-| `R` in a diff tab | Revert the change hunk under the cursor after a `Y`/`N` confirm |
+| Click a change row | Open that file's diff against HEAD in a side-by-side diff tab, reused on the next click. Click the right (working-tree) column to edit in place (live diff recomputation, `Cmd/Ctrl+S` saves, `Cmd/Ctrl+Z` undoes, `Esc` leaves editing); the left column stays read-only. With unsaved edits, hunk actions ask for a save first |
+| `Alt`+`S` (or `S` outside right-side editing) in a diff tab | Stage the change hunk under the cursor (click a row or `F7` to pick it), or only the selected lines when a selection spans rows |
+| `Alt`+`U` (or `U` outside right-side editing) in a diff tab | Unstage the change hunk under the cursor, or only the selected lines when a selection spans rows |
+| `Alt`+`R` (or `R` outside right-side editing) in a diff tab | Revert the change hunk under the cursor after a `Y`/`N` confirm |
+| `Enter` (`Cmd/Ctrl`+`Enter` while editing right side) in a diff tab | Open the file under the cursor at that line in a full editor tab |
 | `F7` / `Shift`+`F7` in a diff tab | Jump to the next / previous change hunk |
 | `F7` / `Shift`+`F7` in an editor tab | Jump to the next / previous change bar in the gutter, wrapping. In a file with conflicts, F7 hops conflicts instead |
 | Command Palette "Git: Stage Hunk" / "Git: Unstage Hunk" / "Git: Revert Hunk" in an editor tab | Act on the change bar under the caret, against HEAD, without opening a diff. Save first: the hunk is taken from the file on disk |
@@ -516,6 +526,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | Command Palette: `Git: Copy Commit Hash for Line` | Copy the full hash of the caret line's commit |
 | Rest the mouse on the inline blame | Show a card with the commit's author and email, date, short hash and whole message |
 | Command Palette: `Editor: Toggle Provenance` | Show/hide who typed each line: a gutter bar coloured per seat (you, navigator, agent, peer, generated) and the seat's name on the inline blame. Off by default, session-only |
+| Command Palette: `Diff: Toggle Ignore Whitespace` | Cycle through off, leading and all whitespace. The displayed lines realign. Hunk actions keep the original text. Turn the filter off to select one half of a realigned replacement. |
 | Command Palette: `Diff: Toggle Group by Seat` | In a working-tree diff, mark who wrote each added line: a seat-coloured bar in the right gutter and a per-seat tally in the header. Off by default, per-view |
 | `Cmd`+`A` / `Ctrl`+`A`, then `Cmd`+`S` / `Ctrl`+`S` | Select every change, then stage the selection |
 | Click `+` on a selected unstaged row | Stage that file |
@@ -600,7 +611,10 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Alt`+`↑` / `Alt`+`↓` | Move the current line (or selected block) up / down, carrying the cursor and selection |
 | `Shift`+`Alt`+`↑` / `↓` | Copy the current line (or selected block) up / down (palette: Copy Line Up / Down). Command ids: `copy_line_up` / `copy_line_down` |
 | `Cmd`/`Ctrl`+`Opt`+`↑` / `↓` | Add a cursor above / below the current one (multi-cursor) |
-| `Cmd+K` `Shift+K` | Toggle Multi-Cursor Persistence: keep every caret through arrows, Home/End, word-wise moves and Enter instead of collapsing on the first move |
+| `Cmd+K` `Shift+K` / `Ctrl+K` `Shift+K` | Toggle Multi-Cursor Persistence. By default, arrows, Home/End, page and word moves, and Enter act on every caret. Set `multi_cursor_persist` to `false` for collapse on movement. |
+| `Ctrl`/`Cmd`+`V` or terminal paste with several carets | Paste one line per caret in document order when the counts match. Otherwise insert the full text at each caret. Snippet mirrors always receive the full text. |
+| `Tab` / `Shift`+`Tab` with several carets | Align each caret to its next tab stop or outdent the selected lines. Multiline selections indent by line. |
+| `Ctrl`/`Opt`+`Backspace` / `Delete` with several carets | Delete a word to the left or right at each caret. Overlapping ranges are deleted once. |
 | `Cmd`/`Ctrl`+`Shift`+`Opt`+`↑`/`↓`/`←`/`→` / `PageUp` / `PageDown` | Column (box) selection, like `Shift`+`Opt`+drag: grow the box one row, one column or one screen, with one selection per row |
 | View: Toggle Column Selection Mode (palette) | While on, plain `Shift`+arrows and `Shift`+`PageUp` / `PageDown` grow a column selection; the status bar shows "Column Selection" beside Ln/Col |
 | `Insert` | Switch between Insert and Overwrite typing for all tabs: in Overwrite a character replaces the one under the caret. The status bar shows ⎁ and the caret becomes a block |
@@ -616,7 +630,11 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Cmd`/`Ctrl`+`Shift`+`V` | Markdown: Toggle Preview: switch the active Markdown tab between source and rendered view; arrows / PgUp / PgDn / Home / End / wheel scroll it |
 | `Cmd`+`Shift`+`\` | Go to Bracket: jump to the matching bracket; from inside a pair, to the enclosing close. Brackets in strings and comments are skipped |
 | `Cmd`+`Opt`+`\` | Select to Bracket: select the region between the matching brackets, including the brackets themselves |
-| `Ctrl`+`T` | Transpose Characters: swap the characters before and after the cursor and step right. Several cursors swap in one undo step |
+| `Ctrl`+`T` on macOS, `Alt`+`T` on Linux | Transpose the characters before and after the cursor and step right. Several cursors swap in one undo step |
+| `Ctrl`+`T` on Linux | Go to Symbol in Workspace |
+| `Ctrl`+`E` on Linux | Quick Open |
+| `Ctrl`+`H` on Linux | Replace in File. Terminals that send Backspace still delete text |
+| `Ctrl`+`Y` on Linux | Redo. Use `Super`+`Y` then `Y` to yank a line |
 | `Cmd`+`Opt`+`Shift`+`S` | Convert Indentation to Spaces: replace each tab in leading indentation with one tab width of spaces (4, or 2 in YAML) |
 | `Cmd`+`Opt`+`Shift`+`T` | Convert Indentation to Tabs: replace each leading run of one tab width of spaces with a tab, leaving any remainder |
 | `Cmd`+`Opt`+`Shift`+`N` | Trim Final Newlines: drop trailing blank lines at the end of the file (always keeping at least one line) |
@@ -653,13 +671,13 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Ctrl`+`V` / `Cmd`+`V` | Paste at the cursor (replaces any selection) |
 | `Ctrl`+`Z` / `Cmd`+`Z` | Undo (typing bursts coalesce; backspace, paste, cut, replace are each one step) |
 | `Shift`+`Ctrl`+`Z` / `Shift`+`Cmd`+`Z` | Redo the most recently undone step; a new edit after an undo discards the redo branch (palette: "Redo") |
-| `Cmd`+`A` | Select the entire buffer (on Linux `Ctrl`+`A` is line start: the Command Palette's "Select All") |
+| `Cmd`+`A` / `Ctrl`+`A` | Select the entire buffer. Also in the palette and editor context menu alongside Cut, Copy and Paste |
 | `Ctrl`+`f` / `Cmd`+`f` | Inline Find bar, pre-filled from the selection or word under the cursor: `Enter`/`F3` forward, `Shift+Enter`/`Shift+F3` back, `Esc` closes |
 | `Ctrl`+`Alt`+`f` / `Cmd`+`Opt`+`f` | Replace in File: `Tab` switches field, `Enter` in the replace row replaces the current match, `Cmd`+`Opt`+`Enter` (`Ctrl`+`Alt`+`Enter` on Linux) replaces all as one undo step; regex mode supports `$1` |
 | `Alt`+`C`, `Alt`+`W`, `Alt`+`R` in Find | Toggle Match Case, Whole Word or Regex. Editor Find, terminal Find and Search keep separate settings. Click `Aa`, `ab` or `.*` for the same actions |
 | `Alt`+`P` in Replace | Toggle Preserve Case (`AB`) for replacements |
 | `Alt`+`L` in the Find bar | Find in Selection: limit matches and replaces to the selection (the caret's line with none); a lit `≡` shows it. Palette: "Find: Toggle Find in Selection" |
-| `Ctrl`+`A` / `Ctrl`+`E` | Move to start / end of line |
+| `Ctrl`+`A` / `Ctrl`+`E` on macOS | Move to start / end of line |
 | `Ctrl`+`K` / `Ctrl`+`U` | Kill to line end / start (yanks to clipboard). On Linux (outside vim mode) and Termux `Ctrl`+`K` is the `Cmd+K` leader; use "Kill to End of Line" or bind `kill_to_end_of_line` |
 | `Cmd`+`Enter` (or `Cmd`+`o`) / `Cmd`+`Shift`+`Enter` | Insert Line Below / Above: open a new line under / over the current one, inheriting indent (in a Markdown fence `Cmd`+`Enter` runs the block instead) |
 | `Enter` in a Markdown list or quote, or a doc comment | Continue it: bullets repeat, numbered items count up, task boxes return unticked, `>` quotes and doc comments carry over. `Enter` on an empty item ends the list |
@@ -667,7 +685,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Cmd`+`g` `g` | Go to the top of the file. For line N: `Cmd`+`g` N `g`, `Cmd`+`g` N `Enter`, or `Cmd`+`N` `Cmd`+`g` `g`. `Esc` cancels the chord |
 | `Cmd`+`Shift`+`G` | Go to the bottom of the file (with a leading count, that line) |
 | `Cmd`+`Shift`+`K` / `Ctrl`+`Shift`+`K` | Delete Line: remove every line touched by a cursor or its selection; yanks to clipboard |
-| `Cmd`+`y` `y` | Yank the current line (`Cmd`+`N` `Cmd`+`y` `y` for N lines) |
+| `Cmd`+`y` `y` (Linux `Super`+`y` `y`) | Yank the current line (`Cmd`+`N` `Cmd`+`y` `y` for N lines) |
 | `Cmd`+`D` / `Ctrl`+`D` | Add Selection to Next Find Match: select the word under the cursor, then add one occurrence per press (whole words; a selection you made also matches inside other words) |
 | `Cmd`+`Shift`+`L` / `Ctrl`+`Shift`+`L` | Select All Occurrences of Find Match: a cursor on every occurrence of the selection (or the word under the cursor) |
 | `Shift`+`Alt`+`I` | Add Cursors to Line Ends: one cursor at the end of every line the selection touches |
@@ -678,6 +696,8 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Esc` | Clear the selection, or collapse multi-cursors back to one |
 | `Ctrl`+`Space` | Trigger Suggest: open the completion list at the caret; typing filters, `Enter` / `Tab` accepts, `Esc` closes. Command id: `trigger_suggest`. `"disable_quick_suggestions": true` stops it opening by itself |
 | `Cmd`+`.` / `Ctrl`+`.` | Quick Fix: pick one of the language server's code actions at the cursor (auto-import, fix-all, organize imports, refactors); also on the editor right-click menu |
+| `Shift`+`Alt`+`O` | Organize Imports in the active file |
+| `Shift`+`Alt`+`S` | Source Action… opens the language server's file-wide actions, including Fix All and Remove Unused Imports when available |
 | `Cmd`+`Enter` / `Ctrl`+`Enter` (in a `.http`/`.rest` file; iTerm2 maps `Cmd+Enter` to fullscreen and never delivers it, so use `Ctrl+Enter` there) | Send the request under the caret; the response opens as a tab. Palette: **HTTP: Send Request Under Caret**, **HTTP: Cancel Request** (`Esc` or click the status-bar `Sending` chip while in flight), **HTTP: Copy Request as curl**, **HTTP: Switch Environment**. Default timeout is 30 s; change it with `http_request_timeout_secs` (`0` = no timeout) or a per-request `# @timeout <secs>` comment |
 | `Cmd`+`.` / `Ctrl`+`.` inside a merge conflict | Resolve Merge Conflict picker: Accept Current / Accept Incoming / Accept Both (palette: "Merge Conflict: Accept Current / Incoming / Both"). Each conflict's header row has the same buttons |
 | `F7` / `Shift`+`F7` in a buffer with conflicts | Jump to the next / previous conflict, wrapping. Clicking a MERGE CONFLICTS entry in Source Control opens the three-way merge editor |
@@ -698,11 +718,13 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Cmd+K` `Cmd+Q` | Go to Last Edit Location: jump to the most recent edit across the open editors |
 | `Alt`+`F12` | Peek Definition: an excerpt popup at the caret; `Enter` jumps to the definition, `Esc` closes (palette: "Peek Definition") |
 | `Alt`+`Shift`+`F12` | Peek References: the same popup for each reference to the symbol at the caret; `Up` / `Down` step, `Enter` jumps, `Esc` closes |
-| `Ctrl`+`F10` | Debug: Run to Cursor. With the debugger paused, resume and stop once at the caret line, without leaving a breakpoint behind |
+| `Ctrl`+`F10` | Debug: Run to Cursor. With the debugger paused, resume and stop once at the caret line, without leaving a breakpoint behind (also on the editor right-click menu while paused) |
+| `Ctrl`+`Shift`+`F10` | Debug: Jump to Cursor. Move the paused execution point to the caret line without running the code in between (Set Next Statement), when the adapter supports `gotoTargets` (also on the editor right-click menu while paused) |
 | `Shift`+`F12` | Go to References (project-wide; one use jumps, several open a picker). Command id: `go_to_references` |
 | `Ctrl`+`Shift`+`F12` | Go to Declaration (where the server implements it; hidden for TypeScript). Command id: `go_to_declaration` |
 | `Ctrl`+`F12` | Go to Type Definition. Command id: `go_to_type_definition` |
 | `Cmd`+`F12` | Go to Implementations of a trait / interface. Command id: `go_to_implementations`. On Linux use `Super`+`F12` or the palette |
+| `Up` / `Down` or `Alt+Up` / `Alt+Down` during parameter hints | Cycle overloads when a call has multiple signatures. With completion also open, bare arrows move the completion selection and Alt+arrows switch the overload. `Esc` dismisses the popup. |
 | Hover or click/tap (300 ms rest) | Hover popup: any diagnostic at the point first, then type / signature info. On touch screens (Termux), tap an identifier and rest |
 | `Cmd+K` `Cmd+I` | Show or Focus Hover for the symbol or problem at the caret; the next key closes it. Command id: `show_hover`. If the terminal sends `Ctrl`+`I` as `Tab`, use the palette |
 | Hover a tab (300 ms dwell) | Tooltip with the tab's full path (tells two same-named files apart) |
@@ -735,7 +757,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 * Close Others, Close to the Right and Close All keep unsaved tabs open and say how many they kept. The tab's `✕`, its context menu's Close and View: Close Editor ask as `Ctrl`+`W` does.
 
-* `Shift`+`Down` / `Shift`+`Up` select through the ends of the file. With word wrap on, `Ctrl+A` / `Ctrl+E` always go to the line's start / end.
+* `Shift`+`Down` / `Shift`+`Up` select through the ends of the file. On macOS, `Ctrl+A` and `Ctrl+E` move to the logical ends of a wrapped line.
 
 * `Ctrl`+`Backspace` / `Ctrl`+`Delete` delete as far as `Ctrl`+`←` / `→` would move.
 
@@ -743,7 +765,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 * Linked editing drops when the caret leaves the tag or the edit stops looking like a tag name (space, `>`, newline).
 
-* Column selection: typing edits the same columns of every line. The box starts at the caret and keeps growing while the carets are the ones it made.
+* Column selection follows display cells across tabs, wide characters and emoji. A box edge inside a tab or glyph snaps to the nearer boundary, with ties going right. Short lines get a caret at the end without padding. The box starts at the caret and keeps growing while the carets are the ones it made.
 
 * Overwrite: at the end of a line a character appends; a selection is replaced as usual. The ⎁ sits after the workspace name at the status bar's left end.
 
@@ -898,6 +920,8 @@ CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd
 | `Enter` / `F2` | Edit the cell in place (caret at the end) |
 | `Enter` (while editing) | Commit and move down; `Tab` commits and moves right; `Esc` cancels |
 | `Delete` | Clear the cell |
+| `Ctrl+Z` / `Cmd+Z` | Cancel a pending cell entry or undo one grid edit, row or column change, or sort |
+| `Ctrl+Y` / `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Redo an undone grid edit |
 | `Cmd+S` | Save. CSV/TSV: unchanged rows are written back byte for byte, and changed rows are quoted the way the file is. xlsx: only the touched cells are written |
 | Click a cell | Select it; a second click on the selected cell opens the editor |
 | Palette: Sheet: Insert Row Below / Delete Row / Insert Column Right / Delete Column | Structure edits anchored on the selected cell |
@@ -956,15 +980,19 @@ A Word 97-2003 `.doc` shows its text, headings, lists and tables, without emphas
 
 Open as a rendered document (markdown cells, highlighted code with `In [n]` frames, outputs including inline images). `File: Reopen as Text` shows the raw JSON; `File: Reopen as Preview` returns to the render.
 
+Select a cell, then press `Enter` or double-click to edit its source with syntax highlighting. `Esc` commits the edit. `Shift+Enter` commits, runs code and selects the next cell. `Cmd+Enter` runs without advancing. Undo and redo work within the cell until you commit. The committed source change is one notebook undo step. Saving also commits the open edit.
+
+In command mode, `Up`/`Down` or `k`/`j` select cells. Press `a` or `b` to insert code above or below. Use `Shift+A` or `Shift+B` for Markdown. Press `d d` to delete the selected cell, `m` or `y` to change it to Markdown or code, and `Shift+Up` or `Shift+Down` to move it. `Alt+Up` and `Alt+Down` also move a cell. Press `c` to clear its outputs or `Shift+C` to clear all outputs. Change the notebook structure once the run queue is empty. Move embedded attachments out of a Markdown cell before converting it to code.
+
 Click a code cell's `▷` to run it in the notebook's kernel. The first run starts the kernel with a Python that has `jupyter_client` and `ipykernel`: the workspace's `.venv` or `venv`, then `$VIRTUAL_ENV`, then `python3`.
 
 The notebook's `metadata.kernelspec.name` picks the kernel. If this machine does not have that kernel, a picker of the installed kernels opens, and the choice is written to `metadata.kernelspec`.
 
 A running cell can ask for input. In **Notebook input**, `Enter` sends the exact line (including an empty line). `Esc` or a click outside interrupts the cell. Password prompts mask what you type. Progress bars that overwrite a line update in place, including in the saved output.
 
-A running or queued cell shows `In [*]`. Outputs are edits to the notebook: `Cmd+S` saves them and `Cmd+Z` takes them back.
+A running or queued cell shows `In [*]`. Cell edits and outputs are edits to the notebook: `Cmd+S` saves them and `Cmd+Z` takes them back.
 
-Palette: `Notebook: Run All Cells`, `Notebook: Interrupt Kernel` (stops the running cell and keeps the kernel), `Notebook: Restart Kernel` and `Notebook: Select Kernel`. Closing croft shuts the kernels down.
+Palette: `Notebook: Edit Cell`, `Notebook: Insert Code Cell Above/Below`, `Notebook: Insert Markdown Cell Above/Below`, `Notebook: Delete Cell`, `Notebook: Move Cell Up/Down`, `Notebook: Change Cell to Code/Markdown`, `Notebook: Clear Cell Outputs`, `Notebook: Clear All Outputs`, `Notebook: Run All Cells`, `Notebook: Interrupt Kernel` (stops the running cell and keeps the kernel), `Notebook: Restart Kernel` and `Notebook: Select Kernel`. Closing croft shuts the kernels down.
 
 * `File: Reopen as Text` sticks for the tab. A kernel this machine lacks (a `conda-env-…` or a venv kernel from someone else's machine) opens the picker; it starts on the kernel for the notebook's language, and Save keeps the choice.
 
@@ -1071,7 +1099,7 @@ Right-click the editor **gutter** for a breakpoint menu on that line: **Add Brea
 
 When paused, the Run and Debug panel shows the **call stack** (click a frame to inspect it), an expandable **variables** tree, and a **debug console** with a `❯` **REPL prompt** that evaluates expressions in the selected frame.
 
-Scroll the debug tree with the mouse wheel, drag its scrollbar, or press `PageUp` / `PageDown` from the prompt. `Tab` or `Shift+Tab` moves from the prompt to the first or last row. Use the arrows, `Home`, `End` and the page keys to move through rows, `Enter` to open a row and `Esc` to return to the prompt.
+Scroll the debug tree with the mouse wheel, drag its scrollbar, or press `PageUp` / `PageDown` from the prompt. `Tab` from an empty prompt or `Shift+Tab` moves to the first or last row. Use the arrows, `Home`, `End` and the page keys to move through rows, `Enter` to open a row and `Esc` to return to the prompt.
 
 The console is mirrored to the OUTPUT panel's **Debug Console** channel, where it can be searched and copied. Hovering a variable in the editor shows its current value.
 
@@ -1079,7 +1107,11 @@ The panel's rows take the keys too, as VS Code's VARIABLES, WATCH and CALL STACK
 
 | Key | Action |
 |-----|--------|
-| `Tab` / `Shift+Tab` (at the `❯` prompt) | Move the keys to the first / last row. `Tab`, `Shift+Tab`, `Esc` or a click on the prompt hand them back, and typing on a row goes to the prompt |
+| `↑` / `↓` at the prompt | Recall an expression or return to the unsent draft. The last 100 distinct expressions stay in memory per workspace |
+| `←` / `→`, `Home` / `End`, `Ctrl+A` / `Ctrl+E` at the prompt | Move the caret or go to the start or end |
+| Paste at the prompt | Insert text at the caret. `↵` marks a line break and `⇥` marks a tab. Only `Enter` runs the expression |
+| `Tab` with text at the prompt | Ask a supporting debugger for completions in the selected frame. Use `↑` / `↓` to choose, click or press `Tab` or `Enter` to insert, `Esc` to dismiss |
+| `Tab` (empty prompt or no completion support) / `Shift+Tab` | Move the keys to the first / last row. `Tab`, `Shift+Tab`, `Esc` or a click on the prompt hand them back, and typing on a row goes to the prompt |
 | `↑` / `↓`, `Home` / `End`, `PageUp` / `PageDown` | Move between rows; section headers are skipped |
 | `→` / `←` | Expand / collapse a variable or scope; `←` elsewhere steps to the row it sits under |
 | `F2` on a variable, `Enter` on a leaf | Set Value when the paused debugger supports assignment. The context menu offers the same action. Variables, watches and inline values refresh after each edit or console evaluation |

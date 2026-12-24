@@ -758,6 +758,7 @@ impl Editor {
             first.truncate(from);
             let to = char_byte(&last, ec);
             first.push_str(&last[to..]);
+            self.lsp_multiline_pending = true;
         }
         self.cursor_row = sr;
         self.cursor_col = sc;

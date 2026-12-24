@@ -868,6 +868,32 @@ fn a_clipped_name_ends_in_an_ellipsis_and_reports_its_full_name() {
     assert!((0..14).all(|y| tree.clipped_name_at_y(y).is_none()));
 }
 
+/// A symlink whose name is clipped keeps its `\u{21aa}` badge after the `…`.
+#[cfg(unix)]
+#[test]
+fn a_clipped_symlink_name_keeps_its_badge() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("target.txt"), "x\n").unwrap();
+    std::os::unix::fs::symlink("target.txt", root.join("a_very_long_link_name.txt")).unwrap();
+    let mut tree = FileTree::new(root.to_path_buf());
+    let area = Rect::new(0, 0, 14, 6);
+    let mut buf = Buffer::empty(area);
+    tree.draw(&ViewCx::default(), area, &mut buf);
+    let rows: Vec<String> = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|r| r.trim_end().ends_with("\u{2026} \u{21aa}")),
+        "{rows:#?}"
+    );
+}
+
 /// #371: while scrubbing, a row absent from the commit's tree dims its
 /// name; present files and folders, the root row, and another root the
 /// listing never covered keep the normal foreground.

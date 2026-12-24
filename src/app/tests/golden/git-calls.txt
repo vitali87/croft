@@ -79,21 +79,17 @@ git -C <repo> check-attr filter -- a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> show HEAD:a.txt
-    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> cat-file --batch
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin pipe | stdout pipe | stderr nowhere | croft's session
 ## read_bytes_at_head
 git -C <repo> check-attr filter -- a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> show HEAD:a.txt
-    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## read_file_at_rev
 git -C <repo> check-attr filter -- a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$'
-    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> show v1:./a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## read_file_at_stage
 git -C <repo> check-attr filter -- a.txt

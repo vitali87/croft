@@ -36,10 +36,12 @@ from __future__ import annotations
 import argparse
 import bisect
 import fcntl
+import json
 import os
 import pty
 import re
 import select
+import shutil
 import signal
 import sqlite3
 import struct
@@ -63,6 +65,54 @@ FAST_WORKLOADS = frozenset({"empty_ws", "empty_norm", "sqlite", "tgz", "csv", "r
 # printable keys like `j` that edit the buffer in VS Code mode and trigger
 # an unsaved-changes prompt on Ctrl+Q during PGO training.
 SCROLL_KEYS: list[bytes] = [b"\x1b[6~"] * 10 + [b"\x1b[B"] * 10
+INTERACTIVE_KEYS: list[bytes] = (
+    SCROLL_KEYS
+    + [b"\x06", b"f", b"n", b" ", b"\x1b"]
+    + [b"\x10", b"m", b"o", b"d", b"\x1b"]
+    + [b"\x10", b">", b"w", b"r", b"a", b"p", b"\x1b"]
+    + [b"\x02", b"\x02"]
+)
+EDIT_AND_UNDO_KEYS: list[bytes] = (
+    SCROLL_KEYS
+    + [b"x", b"y", b"z", b"\x7f", b"!"]
+    + [b"\x1a"] * 8
+    + [b"\x06", b"f", b"n", b"\x1b"]
+)
+WORKSPACE_KEYS: list[bytes] = [
+    b"\x1b[B",
+    b"\x1b[B",
+    b"\x1b[C",
+    b"\x1b[B",
+    b"\r",
+    b"\x10",
+    b"a",
+    b"p",
+    b"p",
+    b"\x1b",
+    b"\x10",
+    b">",
+    b"s",
+    b"h",
+    b"o",
+    b"w",
+    b" ",
+    b"s",
+    b"e",
+    b"a",
+    b"r",
+    b"c",
+    b"h",
+    b"\r",
+    b"i",
+    b"t",
+    b"e",
+    b"m",
+    b"\r",
+    b"\x1b",
+    b"\x0a",
+    b"\x0a",
+    b"\x0a",
+]
 
 
 def parse_sections(binary: str) -> dict[str, tuple[int, int]]:
@@ -444,9 +494,20 @@ def warm_home_once(
 def make_fixtures(base_dir: str, repo_root: Path) -> dict[str, str]:
     paths: dict[str, str] = {}
     ws_empty = os.path.join(base_dir, "ws_empty")
-    os.makedirs(ws_empty)
+    os.makedirs(ws_empty, exist_ok=True)
     paths["empty_ws"] = ws_empty
-    paths["large_rs"] = str(repo_root / "src/app/mod.rs")
+
+    rs_dst = os.path.join(base_dir, "app_mod.rs")
+    rs_src = repo_root / "src/app/mod.rs"
+    if rs_src.is_file():
+        shutil.copy2(rs_src, rs_dst)
+    else:
+        with open(rs_dst, "w", encoding="utf-8") as f:
+            for i in range(400):
+                f.write(
+                    f"pub fn item_{i}(x: usize) -> usize {{ x.wrapping_add({i}) }}\n"
+                )
+    paths["large_rs"] = rs_dst
 
     cs_path = os.path.join(base_dir, "big.cs")
     with open(cs_path, "w") as f:
@@ -475,7 +536,94 @@ def make_fixtures(base_dir: str, repo_root: Path) -> dict[str, str]:
             )
         f.write("}\n")
     paths["large_cpp"] = cpp_path
-    paths["large_md"] = str(repo_root / "docs/ARCHITECTURE.md")
+
+    py_path = os.path.join(base_dir, "big.py")
+    with open(py_path, "w", encoding="utf-8") as f:
+        f.write(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "from typing import Iterable\n\n"
+        )
+        for i in range(120):
+            f.write(
+                f"@dataclass\n"
+                f"class Item{i}:\n"
+                f"    id: int = {i}\n"
+                f'    name: str = "item_{i}"\n\n'
+                f"    async def score(self, weights: Iterable[float]) -> float:\n"
+                f'        tag = f"{{self.name}}:{{self.id}}"\n'
+                f"        return sum(w * (self.id + 1) for w in weights) + len(tag)\n\n"
+            )
+    paths["large_py"] = py_path
+
+    ts_path = os.path.join(base_dir, "big.ts")
+    with open(ts_path, "w", encoding="utf-8") as f:
+        f.write("export interface RecordItem<T> { id: number; name: string; payload: T; }\n\n")
+        for i in range(120):
+            f.write(
+                f"export async function computeItem{i}<T extends number>(items: RecordItem<T>[]): Promise<number> {{\n"
+                f"  let total = {i};\n"
+                f"  for (const it of items) {{ total += it.payload + it.name.length; }}\n"
+                f"  return total;\n"
+                f"}}\n\n"
+            )
+    paths["large_ts"] = ts_path
+
+    json_path = os.path.join(base_dir, "big.json")
+    payload = {
+        "name": "croft-pgo-fixture",
+        "items": [
+            {
+                "id": i,
+                "label": f"item_{i}",
+                "enabled": (i % 2 == 0),
+                "tags": [f"tag_{i % 7}", f"group_{i % 3}"],
+                "metrics": {"score": round(i * 0.25, 2), "rank": i % 100},
+            }
+            for i in range(200)
+        ],
+    }
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+    paths["large_json"] = json_path
+
+    go_path = os.path.join(base_dir, "big.go")
+    with open(go_path, "w", encoding="utf-8") as f:
+        f.write('package bench\n\nimport "fmt"\n\n')
+        for i in range(120):
+            f.write(
+                f"type Worker{i} struct {{ ID int; Name string }}\n"
+                f'func (w Worker{i}) Label() string {{ return fmt.Sprintf("%s:%d", w.Name, w.ID + {i}) }}\n\n'
+            )
+    paths["large_go"] = go_path
+
+    ws_multi = os.path.join(base_dir, "ws_multi")
+    ws_src = os.path.join(ws_multi, "src")
+    os.makedirs(ws_src, exist_ok=True)
+    shutil.copy2(py_path, os.path.join(ws_src, "app.py"))
+    shutil.copy2(ts_path, os.path.join(ws_src, "web.ts"))
+    shutil.copy2(go_path, os.path.join(ws_src, "server.go"))
+    shutil.copy2(json_path, os.path.join(ws_multi, "config.json"))
+    Path(ws_src, "main.rs").write_text(
+        'fn main() {\n    let item = "croft-workspace";\n    println!("{item}");\n}\n',
+        encoding="utf-8",
+    )
+    Path(ws_multi, "README.md").write_text(
+        "# Workspace Fixture\n\nContains `item` entries for search and tree PGO.\n",
+        encoding="utf-8",
+    )
+    paths["workspace_ws"] = ws_multi
+
+    md_dst = os.path.join(base_dir, "ARCHITECTURE.md")
+    md_src = repo_root / "docs/ARCHITECTURE.md"
+    if md_src.is_file():
+        shutil.copy2(md_src, md_dst)
+    else:
+        with open(md_dst, "w", encoding="utf-8") as f:
+            for i in range(200):
+                f.write(f"## Section {i}\n\nParagraph text with `code_{i}` and **bold**.\n\n")
+    paths["large_md"] = md_dst
 
     db_path = os.path.join(base_dir, "bench.sqlite")
     conn = sqlite3.connect(db_path)

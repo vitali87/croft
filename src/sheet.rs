@@ -1,5 +1,8 @@
 use std::path::Path;
 
+mod history;
+pub(crate) use history::StructureEdit;
+
 /// An xlsx grid's edited cell as hot exit keeps it (#1593):
 /// `(sheet name, row, col, value)`. The worksheet goes by its name, which
 /// a workbook keeps unique, so a reorder since the backup does not put the
@@ -119,29 +122,18 @@ pub struct SheetView {
     /// SQLite paging state (#182/#201): per-sheet (table name, page).
     /// Empty for every other kind.
     pub sqlite_pages: Vec<(String, usize)>,
+    history: history::History,
 }
 
 impl SheetView {
     /// Commit the cell being typed into at the current sheet's caret: the
-    /// value goes in the cell, the cell joins `cell_edits` and the view turns
+    /// value goes in the cell, an xlsx cell joins `cell_edits` and the view turns
     /// dirty. Every commit (Enter, Tab, a click elsewhere, a save) goes
     /// through here, so none can skip the record the xlsx save writes from
     /// (#1140, #1141). Returns the committed cell, or None with no edit open.
     pub fn commit_edit(&mut self) -> Option<(usize, usize)> {
-        let current = self.current_sheet;
-        let data = self.sheets.get_mut(current)?;
         let edit = self.editing.take()?;
-        let (r, c) = (data.cur_row, data.cur_col);
-        self.confirm_formulas = false;
-        self.confirm_manual = false;
-        self.warning_revision = None;
-        self.conflict_revision = None;
-        data.set_cell(r, c, edit.value);
-        if !self.cell_edits.contains(&(current, r, c)) {
-            self.cell_edits.push((current, r, c));
-        }
-        self.dirty = true;
-        Some((r, c))
+        self.edit_cell(edit.value)
     }
 
     /// Whether the grid takes edits: CSV, TSV and xlsx.
@@ -164,6 +156,40 @@ pub struct SheetGridLayout {
     pub data_rows: u16,
     pub body_x: u16,
     pub body_w: u16,
+}
+
+/// Formula definition captured from an overwritten `<f>` element so undoing
+/// across a confirmed formula overwrite restores the original formula cell
+/// rather than a cached number or plain inline string.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedFormula {
+    /// Preserved `<f>` attributes (`t="array"`, `ref="..."`, `ca="1"`, etc.),
+    /// with shared-formula `t="shared"`, `si`, and shared `ref` stripped once
+    /// expanded into a standalone formula.
+    pub attrs: Vec<(String, String)>,
+    /// Formula text without leading `=` (empty for `<f t="dataTable" .../>`).
+    pub text: String,
+}
+
+/// Restored xlsx formula queued for save alongside a [`SheetCellEdit`] in hot
+/// exit or update relaunch backups: `(sheet name, row, col, saved_formula)`.
+pub type SheetFormulaEdit = (String, usize, usize, SavedFormula);
+
+impl SavedFormula {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.text.len()
+            + self
+                .attrs
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+    }
+}
+
+/// Cell value written back to an `.xlsx` worksheet during save.
+enum XlsxCellValue {
+    Literal(String),
+    Formula(SavedFormula),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +232,10 @@ pub struct SheetData {
     /// Editing starts from it and the save writes it, so committing a cell
     /// as it was keeps the number and its format. Empty elsewhere.
     pub raw_values: std::collections::HashMap<(usize, usize), String>,
+    /// `(row, col)` of xlsx body cells whose restored formula should be
+    /// written back as `<f>` on save (after undoing a confirmed formula
+    /// overwrite). Empty elsewhere.
+    pub formulas: std::collections::HashMap<(usize, usize), SavedFormula>,
 }
 
 impl SheetData {
@@ -239,6 +269,7 @@ pub fn sheet_data_from_parts(
         revision: 0,
         null_cells: Default::default(),
         raw_values: Default::default(),
+        formulas: Default::default(),
     }
 }
 
@@ -265,6 +296,7 @@ pub fn view_from_sheets(
         conflict_revision: None,
         grid: SheetGridLayout::default(),
         sqlite_pages: Vec::new(),
+        history: history::History::default(),
     }
 }
 
@@ -328,6 +360,7 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 conflict_revision: None,
                 grid: SheetGridLayout::default(),
                 sqlite_pages: Vec::new(),
+                history: history::History::default(),
             })
         }
         SheetKind::Sqlite => Err(std::io::Error::other(
@@ -376,6 +409,7 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 conflict_revision: None,
                 grid: SheetGridLayout::default(),
                 sqlite_pages: Vec::new(),
+                history: history::History::default(),
             })
         }
     }
@@ -605,6 +639,7 @@ pub(crate) fn parse_grid_records(
         revision: 0,
         null_cells: Default::default(),
         raw_values: Default::default(),
+        formulas: Default::default(),
     })
 }
 
@@ -615,7 +650,12 @@ impl SheetData {
     /// numbers compare as numbers and come before the rest, which compare
     /// as text without case. The sort is stable, and the cursor stays on
     /// the row it was on. Returns whether the order is now ascending.
+    #[cfg(test)]
     pub fn sort_by_column(&mut self, col: usize) -> bool {
+        self.sort_with_order(col).0
+    }
+
+    fn sort_with_order(&mut self, col: usize) -> (bool, Vec<usize>) {
         self.revision += 1;
         // Numbers sort before text. Comparing a mixed pair as text instead
         // made the order cyclic (2 < 10 < "1a" < 2), and the standard sort
@@ -660,7 +700,7 @@ impl SheetData {
         if let Some(c) = cursor {
             self.cur_row = c;
         }
-        ascending
+        (ascending, order)
     }
 
     /// Overwrite one body cell (#177), growing a short row (the csv
@@ -668,9 +708,10 @@ impl SheetData {
     /// column widths so the grid re-lays-out immediately.
     pub fn set_cell(&mut self, row: usize, col: usize, value: String) {
         self.revision += 1;
+        let had_formula = self.formulas.remove(&(row, col)).is_some();
         // A formatted cell set to the number it already holds keeps showing
         // its format (#1004); any other value replaces both.
-        if self.raw_values.get(&(row, col)) == Some(&value) {
+        if !had_formula && self.raw_values.get(&(row, col)) == Some(&value) {
             return;
         }
         self.raw_values.remove(&(row, col));
@@ -1063,6 +1104,9 @@ pub struct XlsxSaveReport {
     /// its `=` and expanded for each cell of a shared formula (empty when
     /// its text is unknown), so the open grid stops showing the old totals.
     pub cleared_formulas: Vec<(String, u32, u32, String)>,
+    /// Formula cells replaced during this save, as `(sheet_name, row_1based,
+    /// col_1based, saved_formula)`, so undo across the save can restore `<f>`.
+    pub overwritten_formulas: Vec<(String, u32, u32, SavedFormula)>,
 }
 
 /// A compressed shared template can expand into a separate formula per cell.
@@ -1142,7 +1186,7 @@ pub(crate) fn save_xlsx_snapshot(
     let sheet_paths = resolve_xlsx_sheet_paths(&mut archive)?;
 
     // Group edits by target worksheet zip entry path -> row (1-based) -> col (1-based) -> value.
-    type RowCellEdits = BTreeMap<u32, BTreeMap<u32, String>>;
+    type RowCellEdits = BTreeMap<u32, BTreeMap<u32, XlsxCellValue>>;
     let mut edits_by_entry: HashMap<String, (String, RowCellEdits)> = HashMap::new();
     for &(si, r, c) in edits {
         let Some(data) = sheets.get(si) else {
@@ -1153,7 +1197,10 @@ pub(crate) fn save_xlsx_snapshot(
             .ok_or_else(|| format!("Cannot locate worksheet {:?} for saving", data.name))?;
         let col = data.origin.1 + c as u32 + 1;
         let row = data.origin.0 + r as u32 + 2;
-        let value = data.cell_value(r, c).to_string();
+        let value = match data.formulas.get(&(r, c)) {
+            Some(formula) => XlsxCellValue::Formula(formula.clone()),
+            None => XlsxCellValue::Literal(data.cell_value(r, c).to_string()),
+        };
         edits_by_entry
             .entry(entry_path.clone())
             .or_insert_with(|| (data.name.clone(), BTreeMap::new()))
@@ -1165,6 +1212,7 @@ pub(crate) fn save_xlsx_snapshot(
 
     let mut written = 0usize;
     let mut formula_skipped: Vec<String> = Vec::new();
+    let mut overwritten_formulas: Vec<(String, u32, u32, SavedFormula)> = Vec::new();
     let mut any_formula_overwritten = false;
     let mut patched_xml: HashMap<String, Vec<u8>> = HashMap::new();
 
@@ -1194,6 +1242,12 @@ pub(crate) fn save_xlsx_snapshot(
         )?;
         written += patch.written;
         formula_skipped.extend(patch.formula_skipped);
+        overwritten_formulas.extend(
+            patch
+                .overwritten_formulas
+                .into_iter()
+                .map(|(row, col, formula)| (sheet_name.clone(), row, col, formula)),
+        );
         any_formula_overwritten |= patch.formula_overwritten;
         patched_xml.insert(entry_path, patch.xml);
     }
@@ -1312,6 +1366,7 @@ pub(crate) fn save_xlsx_snapshot(
         formula_skipped,
         manual_recalculation: manual_recalculation && !cleared_formulas.is_empty(),
         cleared_formulas,
+        overwritten_formulas,
     })
 }
 
@@ -1352,7 +1407,7 @@ fn result_range(f: &quick_xml::events::BytesStart<'_>) -> Result<Option<[u32; 4]
 fn hold_array_followers(
     xml: &[u8],
     sheet: &str,
-    edits: &mut std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
+    edits: &mut std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, XlsxCellValue>>,
     overwrite_formulas: bool,
 ) -> Result<Vec<String>, String> {
     use quick_xml::events::Event;
@@ -2083,20 +2138,22 @@ fn prefixed_tag(prefix: &str, local: &str) -> String {
 
 /// Emit a single `<c>` cell element, preserving the worksheet's XML namespace
 /// prefix (`ns_prefix`) so patched cells remain in the spreadsheetml namespace.
+/// Returns `true` when a formula cell was emitted.
 fn write_xlsx_cell(
     writer: &mut quick_xml::Writer<Vec<u8>>,
     ns_prefix: &str,
     col: u32,
     row: u32,
     style: Option<&str>,
-    value: &str,
-) -> Result<(), String> {
+    value: &XlsxCellValue,
+) -> Result<bool, String> {
     use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 
     let c_tag = prefixed_tag(ns_prefix, "c");
     let v_tag = prefixed_tag(ns_prefix, "v");
     let is_tag = prefixed_tag(ns_prefix, "is");
     let t_tag = prefixed_tag(ns_prefix, "t");
+    let f_tag = prefixed_tag(ns_prefix, "f");
 
     let cell_ref = format!("{}{row}", column_letters(col));
     let mut c_start = BytesStart::new(c_tag.as_str());
@@ -2104,6 +2161,38 @@ fn write_xlsx_cell(
     if let Some(s) = style {
         c_start.push_attribute(("s", s));
     }
+
+    let value = match value {
+        XlsxCellValue::Formula(formula) => {
+            writer
+                .write_event(Event::Start(c_start))
+                .map_err(|e| e.to_string())?;
+            let mut f_start = BytesStart::new(f_tag.as_str());
+            for (k, v) in &formula.attrs {
+                f_start.push_attribute((k.as_str(), v.as_str()));
+            }
+            if formula.text.is_empty() {
+                writer
+                    .write_event(Event::Empty(f_start))
+                    .map_err(|e| e.to_string())?;
+            } else {
+                writer
+                    .write_event(Event::Start(f_start))
+                    .map_err(|e| e.to_string())?;
+                writer
+                    .write_event(Event::Text(BytesText::new(&formula.text)))
+                    .map_err(|e| e.to_string())?;
+                writer
+                    .write_event(Event::End(BytesEnd::new(f_tag.as_str())))
+                    .map_err(|e| e.to_string())?;
+            }
+            writer
+                .write_event(Event::End(BytesEnd::new(c_tag.as_str())))
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        XlsxCellValue::Literal(s) => s.as_str(),
+    };
 
     if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
         c_start.push_attribute(("t", "b"));
@@ -2172,16 +2261,17 @@ fn write_xlsx_cell(
             .write_event(Event::End(BytesEnd::new(c_tag.as_str())))
             .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Emit a newly inserted `<row>` element with all pending cells for `row`.
+/// Returns `(cells_written, wrote_any_formula)`.
 fn write_new_xlsx_row(
     writer: &mut quick_xml::Writer<Vec<u8>>,
     ns_prefix: &str,
     row: u32,
-    cols: &std::collections::BTreeMap<u32, String>,
-) -> Result<usize, String> {
+    cols: &std::collections::BTreeMap<u32, XlsxCellValue>,
+) -> Result<(usize, bool), String> {
     use quick_xml::events::{BytesEnd, BytesStart, Event};
 
     let row_tag = prefixed_tag(ns_prefix, "row");
@@ -2192,14 +2282,15 @@ fn write_new_xlsx_row(
         .write_event(Event::Start(r_start))
         .map_err(|e| e.to_string())?;
     let mut written = 0usize;
+    let mut wrote_formula = false;
     for (&col, val) in cols {
-        write_xlsx_cell(writer, ns_prefix, col, row, None, val)?;
+        wrote_formula |= write_xlsx_cell(writer, ns_prefix, col, row, None, val)?;
         written += 1;
     }
     writer
         .write_event(Event::End(BytesEnd::new(row_tag.as_str())))
         .map_err(|e| e.to_string())?;
-    Ok(written)
+    Ok((written, wrote_formula))
 }
 
 struct SharedFormulaMaster {
@@ -2229,9 +2320,25 @@ fn append_xml_ref(out: &mut String, r: &quick_xml::events::BytesRef<'_>) {
     }
 }
 
-/// Shift relative A1 cell references inside an Excel formula by `(d_col, d_row)`
-/// while leaving string literals, quoted sheet names, function names, sheet
-/// prefixes (`S1!`), and `$`-pinned components untouched.
+fn parse_col_letters(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 3 {
+        return None;
+    }
+    let mut col: u32 = 0;
+    for b in s.bytes() {
+        let up = b.to_ascii_uppercase();
+        if !up.is_ascii_uppercase() {
+            return None;
+        }
+        col = col.checked_mul(26)?.checked_add((up - b'A') as u32 + 1)?;
+    }
+    (1..=16_384).contains(&col).then_some(col)
+}
+
+/// Shift relative A1 cell references, whole-column ranges (`A:B`), and
+/// whole-row ranges (`1:2`) inside an Excel formula by `(d_col, d_row)` while
+/// leaving string literals, quoted sheet names, function names, sheet prefixes
+/// (`S1!`), and `$`-pinned components untouched.
 fn shift_excel_formula(formula: &str, d_col: i64, d_row: i64) -> String {
     if d_col == 0 && d_row == 0 {
         return formula.to_string();
@@ -2324,6 +2431,115 @@ fn shift_excel_formula(formula: &str, d_col: i64, d_row: i64) -> String {
                         i = j;
                         continue;
                     }
+                } else if !row_abs && bytes[col_end] == b':' && (i == 0 || bytes[i - 1] != b':') {
+                    let mut k = col_end + 1;
+                    let col2_abs = k < len && bytes[k] == b'$';
+                    if col2_abs {
+                        k += 1;
+                    }
+                    let col2_start = k;
+                    while k < len && bytes[k].is_ascii_alphabetic() && k - col2_start < 3 {
+                        k += 1;
+                    }
+                    let col2_end = k;
+                    let right_ok = col2_end > col2_start
+                        && (k == len || (!is_ident_right(bytes[k]) && bytes[k] != b':'));
+                    if right_ok
+                        && let Some(col1) = parse_col_letters(&formula[col_start..col_end])
+                        && let Some(col2) = parse_col_letters(&formula[col2_start..col2_end])
+                    {
+                        let new_col1 = if col_abs {
+                            col1 as i64
+                        } else {
+                            col1 as i64 + d_col
+                        };
+                        let new_col2 = if col2_abs {
+                            col2 as i64
+                        } else {
+                            col2 as i64 + d_col
+                        };
+                        if (1..=16_384).contains(&new_col1) && (1..=16_384).contains(&new_col2) {
+                            if col_abs {
+                                out.push('$');
+                            }
+                            out.push_str(&column_letters(new_col1 as u32));
+                            out.push(':');
+                            if col2_abs {
+                                out.push('$');
+                            }
+                            out.push_str(&column_letters(new_col2 as u32));
+                        } else {
+                            out.push_str("#REF!");
+                        }
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (b == b'$' || (b'1'..=b'9').contains(&b))
+            && (i == 0 || (!is_ident_left(bytes[i - 1]) && bytes[i - 1] != b':'))
+        {
+            let mut j = i;
+            let row1_abs = bytes[j] == b'$';
+            if row1_abs {
+                j += 1;
+            }
+            let row1_start = j;
+            if j < len && (b'1'..=b'9').contains(&bytes[j]) {
+                while j < len && bytes[j].is_ascii_digit() && j - row1_start < 7 {
+                    j += 1;
+                }
+                let row1_end = j;
+                if j < len && bytes[j] == b':' {
+                    let mut k = j + 1;
+                    let row2_abs = k < len && bytes[k] == b'$';
+                    if row2_abs {
+                        k += 1;
+                    }
+                    let row2_start = k;
+                    if k < len && (b'1'..=b'9').contains(&bytes[k]) {
+                        while k < len && bytes[k].is_ascii_digit() && k - row2_start < 7 {
+                            k += 1;
+                        }
+                        let row2_end = k;
+                        let right_ok = k == len || (!is_ident_right(bytes[k]) && bytes[k] != b':');
+                        if right_ok
+                            && let Ok(row1) = formula[row1_start..row1_end].parse::<u32>()
+                            && let Ok(row2) = formula[row2_start..row2_end].parse::<u32>()
+                            && (1..=1_048_576).contains(&row1)
+                            && (1..=1_048_576).contains(&row2)
+                        {
+                            let new_row1 = if row1_abs {
+                                row1 as i64
+                            } else {
+                                row1 as i64 + d_row
+                            };
+                            let new_row2 = if row2_abs {
+                                row2 as i64
+                            } else {
+                                row2 as i64 + d_row
+                            };
+                            if (1..=1_048_576).contains(&new_row1)
+                                && (1..=1_048_576).contains(&new_row2)
+                            {
+                                if row1_abs {
+                                    out.push('$');
+                                }
+                                out.push_str(&new_row1.to_string());
+                                out.push(':');
+                                if row2_abs {
+                                    out.push('$');
+                                }
+                                out.push_str(&new_row2.to_string());
+                            } else {
+                                out.push_str("#REF!");
+                            }
+                            i = k;
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -2335,23 +2551,33 @@ fn shift_excel_formula(formula: &str, d_col: i64, d_row: i64) -> String {
     out
 }
 
-/// Pre-scan `xml` for shared-formula masters (`<f t="shared" ref="..." si="N">`)
-/// sitting in cells that `pending_rows` is about to overwrite.
-fn collect_replaced_shared_masters(
+/// Pre-scan `xml` for shared-formula masters (`<f t="shared" ref="..." si="N">`),
+/// returning every master (for expanding overwritten dependents) along with the
+/// `si` keys whose master cell is itself in `pending_rows`.
+#[allow(clippy::type_complexity)]
+fn collect_shared_masters(
     xml: &[u8],
-    pending_rows: &std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
-) -> Result<std::collections::HashMap<String, SharedFormulaMaster>, String> {
+    pending_rows: &std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, XlsxCellValue>>,
+    budget: &mut FormulaBudget,
+) -> Result<
+    (
+        std::collections::HashMap<String, SharedFormulaMaster>,
+        std::collections::HashSet<String>,
+    ),
+    String,
+> {
     use quick_xml::events::Event;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     let mut masters = HashMap::new();
+    let mut replaced = HashSet::new();
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buf = Vec::new();
     let mut in_sheet_data = false;
     let mut current_row_num = 0u32;
     let mut next_col = 1u32;
     let mut current_cell: Option<(u32, u32)> = None;
-    let mut active_master: Option<(String, u32, u32, String)> = None;
+    let mut active_master: Option<(String, u32, u32, bool, String)> = None;
 
     loop {
         match reader
@@ -2408,51 +2634,53 @@ fn collect_replaced_shared_masters(
                 let will_overwrite = pending_rows
                     .get(&row)
                     .is_some_and(|cols| cols.contains_key(&col));
-                if will_overwrite {
-                    let mut is_shared = false;
-                    let mut has_ref = false;
-                    let mut si = None;
-                    for attr in e.attributes().flatten() {
-                        match attr.key.as_ref() {
-                            b"t" => {
-                                is_shared = attr
-                                    .normalized_value(NORMALIZE_XML_VERSION)
-                                    .is_ok_and(|v| v.as_ref() == "shared");
-                            }
-                            b"ref" => has_ref = true,
-                            b"si" => {
-                                si = attr
-                                    .normalized_value(NORMALIZE_XML_VERSION)
-                                    .ok()
-                                    .map(|v| v.into_owned())
-                            }
-                            _ => {}
+                let mut is_shared = false;
+                let mut has_ref = false;
+                let mut si = None;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        b"t" => {
+                            is_shared = attr
+                                .normalized_value(NORMALIZE_XML_VERSION)
+                                .is_ok_and(|v| v.as_ref() == "shared");
                         }
+                        b"ref" => has_ref = true,
+                        b"si" => {
+                            si = attr
+                                .normalized_value(NORMALIZE_XML_VERSION)
+                                .ok()
+                                .map(|v| v.into_owned())
+                        }
+                        _ => {}
                     }
-                    if is_shared
-                        && has_ref
-                        && let Some(si) = si
-                    {
-                        active_master = Some((si, col, row, String::new()));
-                    }
+                }
+                if is_shared
+                    && has_ref
+                    && let Some(si) = si
+                {
+                    active_master = Some((si, col, row, will_overwrite, String::new()));
                 }
             }
             Event::Text(ref t) if active_master.is_some() => {
                 if let Ok(s) = t.xml_content(CONTENT_XML_VERSION) {
-                    active_master.as_mut().unwrap().3.push_str(&s);
+                    active_master.as_mut().unwrap().4.push_str(&s);
                 }
             }
             Event::CData(ref c) if active_master.is_some() => {
                 if let Ok(s) = c.xml_content(CONTENT_XML_VERSION) {
-                    active_master.as_mut().unwrap().3.push_str(&s);
+                    active_master.as_mut().unwrap().4.push_str(&s);
                 }
             }
             Event::GeneralRef(ref r) if active_master.is_some() => {
-                append_xml_ref(&mut active_master.as_mut().unwrap().3, r);
+                append_xml_ref(&mut active_master.as_mut().unwrap().4, r);
             }
             Event::End(ref e) if active_master.is_some() && e.local_name().as_ref() == b"f" => {
-                let (si, col, row, formula) = active_master.take().unwrap();
+                let (si, col, row, will_overwrite, formula) = active_master.take().unwrap();
                 if !formula.is_empty() {
+                    budget.charge(formula.len())?;
+                    if will_overwrite {
+                        replaced.insert(si.clone());
+                    }
                     masters.insert(si, SharedFormulaMaster { col, row, formula });
                 }
             }
@@ -2460,7 +2688,119 @@ fn collect_replaced_shared_masters(
         }
         buf.clear();
     }
-    Ok(masters)
+    Ok((masters, replaced))
+}
+
+/// Extract the `<f>` formula definition from a buffered `<c>...</c>` element,
+/// expanding shared-formula references into standalone formulas so they can be
+/// restored independently on undo.
+fn extract_captured_formula(
+    captured: &[quick_xml::events::Event<'_>],
+    col: u32,
+    row: u32,
+    all_masters: &std::collections::HashMap<String, SharedFormulaMaster>,
+    budget: &mut FormulaBudget,
+) -> Result<Option<SavedFormula>, String> {
+    use quick_xml::events::Event;
+
+    let mut depth = 1usize;
+    let mut in_f = false;
+    let mut found = false;
+    let mut is_shared = false;
+    let mut shared_si: Option<String> = None;
+    let mut raw_attrs: Vec<(String, String)> = Vec::new();
+    let mut text = String::new();
+
+    for ev in captured.iter().skip(1) {
+        match ev {
+            Event::Start(tag) if depth == 1 && tag.local_name().as_ref() == b"f" => {
+                found = true;
+                in_f = true;
+                depth += 1;
+                for attr in tag.attributes().flatten() {
+                    let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let val = attr
+                        .normalized_value(NORMALIZE_XML_VERSION)
+                        .map_err(|e| e.to_string())?
+                        .into_owned();
+                    match attr.key.as_ref() {
+                        b"t" if val == "shared" => is_shared = true,
+                        b"si" => shared_si = Some(val.clone()),
+                        _ => {}
+                    }
+                    raw_attrs.push((key, val));
+                }
+            }
+            Event::Empty(tag) if depth == 1 && tag.local_name().as_ref() == b"f" => {
+                found = true;
+                for attr in tag.attributes().flatten() {
+                    let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let val = attr
+                        .normalized_value(NORMALIZE_XML_VERSION)
+                        .map_err(|e| e.to_string())?
+                        .into_owned();
+                    match attr.key.as_ref() {
+                        b"t" if val == "shared" => is_shared = true,
+                        b"si" => shared_si = Some(val.clone()),
+                        _ => {}
+                    }
+                    raw_attrs.push((key, val));
+                }
+                break;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                if in_f && depth == 1 {
+                    break;
+                }
+            }
+            Event::Text(t) if in_f && depth == 2 => {
+                if let Ok(s) = t.xml_content(CONTENT_XML_VERSION) {
+                    text.push_str(&s);
+                }
+            }
+            Event::CData(c) if in_f && depth == 2 => {
+                if let Ok(s) = c.xml_content(CONTENT_XML_VERSION) {
+                    text.push_str(&s);
+                }
+            }
+            Event::GeneralRef(r) if in_f && depth == 2 => {
+                append_xml_ref(&mut text, r);
+            }
+            _ => {}
+        }
+    }
+
+    if !found {
+        return Ok(None);
+    }
+
+    if is_shared && text.is_empty() {
+        let Some(si) = shared_si.as_deref() else {
+            return Ok(None);
+        };
+        let Some(master) = all_masters.get(si) else {
+            return Ok(None);
+        };
+        text = shift_excel_formula(
+            &master.formula,
+            i64::from(col) - i64::from(master.col),
+            i64::from(row) - i64::from(master.row),
+        );
+    }
+
+    let attrs = if is_shared {
+        raw_attrs
+            .into_iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "t" | "si" | "ref"))
+            .collect()
+    } else {
+        raw_attrs
+    };
+    let saved = SavedFormula { attrs, text };
+    budget.charge(saved.byte_len())?;
+    Ok(Some(saved))
 }
 
 /// Replace any surviving shared-formula dependent (`<f t="shared" si="N"/>` or
@@ -2468,7 +2808,8 @@ fn collect_replaced_shared_masters(
 /// formula shifted to that dependent's coordinate.
 fn materialize_orphaned_shared_formulas(
     xml: &[u8],
-    replaced_masters: &std::collections::HashMap<String, SharedFormulaMaster>,
+    all_masters: &std::collections::HashMap<String, SharedFormulaMaster>,
+    replaced_si: &std::collections::HashSet<String>,
     budget: &mut FormulaBudget,
 ) -> Result<Vec<u8>, String> {
     use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
@@ -2586,7 +2927,8 @@ fn materialize_orphaned_shared_formulas(
                 if in_sheet_data && current_cell.is_some() && e.local_name().as_ref() == b"f" =>
             {
                 if let Some(si) = shared_dependent_si(e)
-                    && let Some(master) = replaced_masters.get(&si)
+                    && replaced_si.contains(&si)
+                    && let Some(master) = all_masters.get(&si)
                 {
                     let (col, row) = current_cell.unwrap();
                     let shifted = shift_excel_formula(
@@ -2604,7 +2946,8 @@ fn materialize_orphaned_shared_formulas(
                 if in_sheet_data && current_cell.is_some() && e.local_name().as_ref() == b"f" =>
             {
                 if let Some(si) = shared_dependent_si(e)
-                    && let Some(master) = replaced_masters.get(&si)
+                    && replaced_si.contains(&si)
+                    && let Some(master) = all_masters.get(&si)
                 {
                     let tag_owned = e.to_owned();
                     let mut inner_text = String::new();
@@ -2666,21 +3009,28 @@ struct WorksheetPatch {
     written: usize,
     formula_skipped: Vec<String>,
     formula_overwritten: bool,
+    overwritten_formulas: Vec<(u32, u32, SavedFormula)>,
 }
 
 fn patch_worksheet_xml(
     xml: &[u8],
     sheet_name: &str,
-    mut pending_rows: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
+    mut pending_rows: std::collections::BTreeMap<
+        u32,
+        std::collections::BTreeMap<u32, XlsxCellValue>,
+    >,
     overwrite_formulas: bool,
     budget: &mut FormulaBudget,
 ) -> Result<WorksheetPatch, String> {
     use quick_xml::events::{BytesEnd, Event};
 
-    let replaced_masters = if overwrite_formulas {
-        collect_replaced_shared_masters(xml, &pending_rows)?
+    let (all_masters, replaced_si) = if overwrite_formulas {
+        collect_shared_masters(xml, &pending_rows, budget)?
     } else {
-        std::collections::HashMap::new()
+        (
+            std::collections::HashMap::new(),
+            std::collections::HashSet::new(),
+        )
     };
 
     let mut reader = quick_xml::Reader::from_reader(xml);
@@ -2688,12 +3038,13 @@ fn patch_worksheet_xml(
     let mut buf = Vec::new();
     let mut written = 0usize;
     let mut formula_skipped = Vec::new();
+    let mut overwritten_formulas = Vec::new();
     let mut formula_overwritten = false;
     let mut in_sheet_data = false;
     let mut ns_prefix = String::new();
     let mut current_row_num = 0u32;
     let mut current_col = 0u32;
-    let mut current_row_edits: Option<std::collections::BTreeMap<u32, String>> = None;
+    let mut current_row_edits: Option<std::collections::BTreeMap<u32, XlsxCellValue>> = None;
 
     loop {
         let ev = reader
@@ -2714,7 +3065,9 @@ fn patch_worksheet_xml(
                     .write_event(Event::Start(start))
                     .map_err(|e| e.to_string())?;
                 for (r, cols) in std::mem::take(&mut pending_rows) {
-                    written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                    let (n, wrote_formula) = write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                    written += n;
+                    formula_overwritten |= wrote_formula;
                 }
                 writer
                     .write_event(Event::End(BytesEnd::new(sd_tag.as_str())))
@@ -2722,7 +3075,9 @@ fn patch_worksheet_xml(
             }
             Event::End(ref e) if in_sheet_data && e.local_name().as_ref() == b"sheetData" => {
                 for (r, cols) in std::mem::take(&mut pending_rows) {
-                    written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                    let (n, wrote_formula) = write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                    written += n;
+                    formula_overwritten |= wrote_formula;
                 }
                 in_sheet_data = false;
                 writer.write_event(ev).map_err(|e| e.to_string())?;
@@ -2745,7 +3100,10 @@ fn patch_worksheet_xml(
                 let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
                 for r in earlier {
                     if let Some(cols) = pending_rows.remove(&r) {
-                        written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                        let (n, wrote_formula) =
+                            write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                        written += n;
+                        formula_overwritten |= wrote_formula;
                     }
                 }
                 current_row_edits = pending_rows.remove(&row_num);
@@ -2767,7 +3125,10 @@ fn patch_worksheet_xml(
                 let earlier: Vec<u32> = pending_rows.range(..row_num).map(|(&k, _)| k).collect();
                 for r in earlier {
                     if let Some(cols) = pending_rows.remove(&r) {
-                        written += write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                        let (n, wrote_formula) =
+                            write_new_xlsx_row(&mut writer, &ns_prefix, r, &cols)?;
+                        written += n;
+                        formula_overwritten |= wrote_formula;
                     }
                 }
                 if let Some(cols) = pending_rows.remove(&row_num) {
@@ -2776,7 +3137,8 @@ fn patch_worksheet_xml(
                         .write_event(Event::Start(e.to_owned()))
                         .map_err(|e| e.to_string())?;
                     for (col, val) in cols {
-                        write_xlsx_cell(&mut writer, &ns_prefix, col, row_num, None, &val)?;
+                        formula_overwritten |=
+                            write_xlsx_cell(&mut writer, &ns_prefix, col, row_num, None, &val)?;
                         written += 1;
                     }
                     writer
@@ -2793,7 +3155,14 @@ fn patch_worksheet_xml(
             {
                 if let Some(rem_cols) = current_row_edits.take() {
                     for (col, val) in rem_cols {
-                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
+                        formula_overwritten |= write_xlsx_cell(
+                            &mut writer,
+                            &ns_prefix,
+                            col,
+                            current_row_num,
+                            None,
+                            &val,
+                        )?;
                         written += 1;
                     }
                 }
@@ -2830,7 +3199,14 @@ fn patch_worksheet_xml(
                 let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
                 for col in earlier_cols {
                     if let Some(val) = row_map.remove(&col) {
-                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
+                        formula_overwritten |= write_xlsx_cell(
+                            &mut writer,
+                            &ns_prefix,
+                            col,
+                            current_row_num,
+                            None,
+                            &val,
+                        )?;
                         written += 1;
                     }
                 }
@@ -2872,8 +3248,17 @@ fn patch_worksheet_xml(
                     } else {
                         if is_formula {
                             formula_overwritten = true;
+                            if let Some(saved) = extract_captured_formula(
+                                &captured,
+                                c_col,
+                                c_row,
+                                &all_masters,
+                                budget,
+                            )? {
+                                overwritten_formulas.push((c_row, c_col, saved));
+                            }
                         }
-                        write_xlsx_cell(
+                        formula_overwritten |= write_xlsx_cell(
                             &mut writer,
                             &ns_prefix,
                             c_col,
@@ -2919,12 +3304,19 @@ fn patch_worksheet_xml(
                 let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
                 for col in earlier_cols {
                     if let Some(val) = row_map.remove(&col) {
-                        write_xlsx_cell(&mut writer, &ns_prefix, col, current_row_num, None, &val)?;
+                        formula_overwritten |= write_xlsx_cell(
+                            &mut writer,
+                            &ns_prefix,
+                            col,
+                            current_row_num,
+                            None,
+                            &val,
+                        )?;
                         written += 1;
                     }
                 }
                 if let Some(new_val) = row_map.remove(&c_col) {
-                    write_xlsx_cell(
+                    formula_overwritten |= write_xlsx_cell(
                         &mut writer,
                         &ns_prefix,
                         c_col,
@@ -2946,14 +3338,15 @@ fn patch_worksheet_xml(
     }
 
     let mut xml = writer.into_inner();
-    if !replaced_masters.is_empty() {
-        xml = materialize_orphaned_shared_formulas(&xml, &replaced_masters, budget)?;
+    if !replaced_si.is_empty() {
+        xml = materialize_orphaned_shared_formulas(&xml, &all_masters, &replaced_si, budget)?;
     }
     Ok(WorksheetPatch {
         xml,
         written,
         formula_skipped,
         formula_overwritten,
+        overwritten_formulas,
     })
 }
 
@@ -3505,6 +3898,7 @@ fn read_calamine_workbook(
             revision: 0,
             null_cells: Default::default(),
             raw_values,
+            formulas: Default::default(),
         });
     }
     let _ = Data::Empty; // keeps the import explicit even if unused above
@@ -4694,9 +5088,18 @@ pub(crate) mod tests {
   </x:sheetData>
 </x:worksheet>"#;
         let mut edits = BTreeMap::new();
-        edits.insert(2, BTreeMap::from([(1, String::from("Filled"))]));
-        edits.insert(3, BTreeMap::from([(1, String::from("42"))]));
-        edits.insert(4, BTreeMap::from([(1, String::from("true"))]));
+        edits.insert(
+            2,
+            BTreeMap::from([(1, XlsxCellValue::Literal(String::from("Filled")))]),
+        );
+        edits.insert(
+            3,
+            BTreeMap::from([(1, XlsxCellValue::Literal(String::from("42")))]),
+        );
+        edits.insert(
+            4,
+            BTreeMap::from([(1, XlsxCellValue::Literal(String::from("true")))]),
+        );
 
         let patch =
             patch_worksheet_xml(xml, "Sheet1", edits, false, &mut FormulaBudget::new()).unwrap();
@@ -4723,7 +5126,10 @@ pub(crate) mod tests {
         let empty_sd = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#;
         let mut sd_edits = BTreeMap::new();
-        sd_edits.insert(1, BTreeMap::from([(1, String::from("Hi"))]));
+        sd_edits.insert(
+            1,
+            BTreeMap::from([(1, XlsxCellValue::Literal(String::from("Hi")))]),
+        );
         let patch2 = patch_worksheet_xml(
             empty_sd,
             "Sheet1",
@@ -4759,9 +5165,9 @@ pub(crate) mod tests {
         edits.insert(
             2,
             BTreeMap::from([
-                (1, String::from("Bob")),
-                (3, String::from("99")),
-                (4, String::from("filled")),
+                (1, XlsxCellValue::Literal(String::from("Bob"))),
+                (3, XlsxCellValue::Literal(String::from("99"))),
+                (4, XlsxCellValue::Literal(String::from("filled"))),
             ]),
         );
 
@@ -5733,7 +6139,10 @@ pub(crate) mod tests {
   </sheetData>
 </worksheet>"#;
 
-        let edits = BTreeMap::from([(2u32, BTreeMap::from([(2u32, "999".to_string())]))]);
+        let edits = BTreeMap::from([(
+            2u32,
+            BTreeMap::from([(2u32, XlsxCellValue::Literal("999".to_string()))]),
+        )]);
         let patch =
             patch_worksheet_xml(sheet_xml, "Sheet1", edits, true, &mut FormulaBudget::new())
                 .unwrap();
@@ -5778,7 +6187,10 @@ pub(crate) mod tests {
     </row>
   </sheetData>
 </worksheet>"#;
-        let edits = BTreeMap::from([(3u32, BTreeMap::from([(1u32, "777".to_string())]))]);
+        let edits = BTreeMap::from([(
+            3u32,
+            BTreeMap::from([(1u32, XlsxCellValue::Literal("777".to_string()))]),
+        )]);
         let patch = patch_worksheet_xml(
             implicit_xml,
             "Sheet1",
@@ -5799,6 +6211,67 @@ pub(crate) mod tests {
         assert!(
             out.contains(r#"<c><f>B4*2</f><v>20</v></c>"#),
             "A4 dependent formula was not materialized accurately:\n{out}"
+        );
+    }
+
+    /// Expanding a shared formula shifts whole-column (`A:A`, `$A:B`) and
+    /// whole-row (`1:1`, `$1:2`) ranges while leaving 3D sheet prefixes
+    /// (`AB:CD!A1`) intact and clamping out-of-bounds shifts to `#REF!`.
+    #[test]
+    fn shift_excel_formula_handles_whole_column_and_whole_row_ranges() {
+        assert_eq!(shift_excel_formula("SUM(A:A)", 1, 0), "SUM(B:B)");
+        assert_eq!(shift_excel_formula("SUM($A:B)", 2, 3), "SUM($A:D)");
+        assert_eq!(
+            shift_excel_formula("SUM(Sheet1!A:$B)", 1, 0),
+            "SUM(Sheet1!B:$B)"
+        );
+        assert_eq!(shift_excel_formula("SUM(AB:CD!A1)", 1, 1), "SUM(AB:CD!B2)");
+        assert_eq!(shift_excel_formula("SUM(A:B)", -1, 0), "SUM(#REF!)");
+
+        assert_eq!(shift_excel_formula("SUM(1:1)", 0, 2), "SUM(3:3)");
+        assert_eq!(shift_excel_formula("SUM($1:2)", 1, 3), "SUM($1:5)");
+        assert_eq!(
+            shift_excel_formula("SUM(Sheet1!1:$2)", 0, 1),
+            "SUM(Sheet1!2:$2)"
+        );
+        assert_eq!(shift_excel_formula("SUM(1:2)", 0, -1), "SUM(#REF!)");
+
+        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1"><f t="shared" ref="A1:B1" si="0">SUM(A:A)</f><v>1</v></c>
+      <c r="B1"><f t="shared" si="0"/><v>2</v></c>
+    </row>
+    <row r="2">
+      <c r="A2"><f t="shared" ref="A2:A3" si="1">SUM(1:1)</f><v>3</v></c>
+    </row>
+    <row r="3">
+      <c r="A3"><f t="shared" si="1"/><v>4</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+        let edits = BTreeMap::from([
+            (
+                1u32,
+                BTreeMap::from([(1u32, XlsxCellValue::Literal("99".to_string()))]),
+            ),
+            (
+                2u32,
+                BTreeMap::from([(1u32, XlsxCellValue::Literal("88".to_string()))]),
+            ),
+        ]);
+        let patch =
+            patch_worksheet_xml(sheet_xml, "Sheet1", edits, true, &mut FormulaBudget::new())
+                .unwrap();
+        let out = String::from_utf8(patch.xml).unwrap();
+        assert!(
+            out.contains(r#"<c r="B1"><f>SUM(B:B)</f><v>2</v></c>"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"<c r="A3"><f>SUM(2:2)</f><v>4</v></c>"#),
+            "{out}"
         );
     }
 

@@ -339,6 +339,7 @@ mod tests {
             "zz-user-args-test".to_string(),
             LspServerPrefs {
                 args: vec!["--one".into(), "--two=2".into()],
+                ..Default::default()
             },
         );
         set_user_args(&lsp);
