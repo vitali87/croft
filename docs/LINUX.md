@@ -28,12 +28,17 @@ A few chords have no `Ctrl` form, or one a legacy terminal cannot send, because 
 | `Cmd`+`]` / `Cmd`+`[` next / previous terminal | `Ctrl`+`[` is `Esc` | Command Palette "Terminal: Focus Next Terminal" / "Terminal: Focus Previous Terminal" |
 | `Cmd`+`Shift`+`T` focus the terminal | `Ctrl`+`Shift`+`T` opens another terminal | `Ctrl`+`J` shows and focuses a hidden terminal (on a showing one it hides it: press it twice) |
 | `Cmd`+`C` / `Cmd`+`W` copy the selection / close the active terminal, in the terminal pane | `Ctrl`+`C` and `Ctrl`+`W` go to the shell (interrupt, delete a word) | the pane's right-click menu: Copy / Kill Terminal; or the Settings toggle Terminal: Copy on Selection, and the pane's `-` button. `Ctrl`+`Shift`+`C` / `Ctrl`+`Shift`+`W` where the host terminal passes them on (below) |
-| `Cmd`+`T` split terminal | `Ctrl`+`T` belongs to the shell and the editor | the pane's right-click menu: Split Terminal; the pane's `+` button; or Command Palette "Terminal: Create New Terminal". `Ctrl`+`Shift`+`T` where the host terminal passes it on (below) |
+| `Cmd`+`T` split terminal | `Ctrl`+`T` opens workspace symbols in the editor and goes to the shell in a terminal | the pane's right-click menu: Split Terminal; the pane's `+` button; or Command Palette "Terminal: Create New Terminal". `Ctrl`+`Shift`+`T` where the host terminal passes it on (below) |
 | `Cmd`+`F12` go to implementations | `Ctrl`+`F12` is Go to Type Definition | Command Palette "Go to Implementations" |
 | `Cmd`+`Enter` run the Markdown code block under the caret | `Ctrl`+`Enter` runs it too where the terminal reports it (the kitty keyboard protocol, tmux `extended-keys`), but a legacy terminal sends it as a bare `Enter` | Command Palette "Markdown: Run Code Block at Cursor" |
-| `Cmd`+`A` select all, in the editor | `Ctrl`+`A` is line start there, as in the shell | Command Palette "Select All" |
-| `Cmd`+`E` toggle vim mode | `Ctrl`+`E` is end of line, in the editor as in the shell | Command Palette "Toggle Vim Mode" |
+| `Cmd`+`E` toggle vim mode | `Ctrl`+`E` opens Quick Open in the editor | Command Palette "Toggle Vim Mode" |
 | `Cmd+K` chords typed in the terminal pane | `Ctrl`+`K` goes to the shell | the ones that act on the active terminal (`R`, `K`, `M`, `D`) work as `Ctrl`+`K` chords from any other pane |
+
+### Editing text
+
+In the editor, `Ctrl+A` selects all, `Ctrl+Y` redoes the last undone edit, `Ctrl+T` searches workspace symbols and `Ctrl+E` opens Quick Open. Use `Home` and `End` for line navigation, `Alt+T` to transpose characters and `Super+Y` then `Y` to yank a line. Terminal panes keep their shell bindings.
+
+`Ctrl+H` opens Replace in File when the terminal sends a Ctrl+H key event. Backspace still deletes text, including on legacy terminals configured with `stty erase ^H`. `Ctrl+Alt+F` also opens Replace. Search the palette or use the editor context menu for Cut, Copy, Paste and Select All.
 
 ### `Super` and the kitty keyboard protocol
 
@@ -41,7 +46,7 @@ A few chords have no `Ctrl` form, or one a legacy terminal cannot send, because 
 
 * kitty, Ghostty, WezTerm, and Alacritty deliver it natively, so these chords work there.
 * In GNOME Terminal, Konsole, xterm, or tmux, use the right-hand column.
-* Or give its palette command a chord of your own: pick the command in the Keyboard Shortcuts view (`Ctrl`+`K` `Ctrl`+`S`) and press the chord. croft writes it to `keybindings.json`.
+* Or give its palette command a chord of your own: pick the command in the Keyboard Shortcuts view (`Ctrl`+`K` `Ctrl`+`S`) and press the chord. Confirm with Enter to write it to `keybindings.json`.
 
 GNOME Terminal and Konsole keep `Ctrl`+`Shift`+`C`, `W` and `T` as their own Copy, Close Tab and New Tab, so there the chord never reaches croft.
 

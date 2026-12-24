@@ -96,6 +96,9 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
                     commit_characters_support: Some(false),
                     documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     deprecated_support: Some(true),
+                    tag_support: Some(lsp_types::TagSupport {
+                        value_set: vec![lsp_types::CompletionItemTag::DEPRECATED],
+                    }),
                     preselect_support: Some(true),
                     insert_replace_support: Some(false),
                     label_details_support: Some(true),
@@ -141,7 +144,7 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
             signature_help: Some(lsp_types::SignatureHelpClientCapabilities {
                 dynamic_registration: Some(false),
                 signature_information: Some(lsp_types::SignatureInformationSettings {
-                    documentation_format: Some(vec![MarkupKind::PlainText, MarkupKind::Markdown]),
+                    documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     parameter_information: Some(lsp_types::ParameterInformationSettings {
                         label_offset_support: Some(true),
                     }),

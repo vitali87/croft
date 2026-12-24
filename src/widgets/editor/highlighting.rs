@@ -198,7 +198,25 @@ impl Editor {
                 if self.highlight_job.is_none() {
                     self.start_highlight_pass(kind);
                 }
-                self.await_highlight_pass(wait);
+                // A cheap previous pass (or none yet) says nothing about
+                // this edit. Include the newlines joined for the parser and
+                // let the next tick collect large files, even on a warm tree.
+                // Explicit synchronous views still need a completed pass.
+                let over_async_limit = {
+                    let newlines = self.lines.len().saturating_sub(1);
+                    newlines >= HIGHLIGHT_ASYNC_MIN_BYTES
+                        || self
+                            .lines
+                            .iter()
+                            .try_fold(newlines, |acc, l| {
+                                let next = acc.saturating_add(l.len());
+                                (next < HIGHLIGHT_ASYNC_MIN_BYTES).then_some(next)
+                            })
+                            .is_none()
+                };
+                if wait.is_none() || !over_async_limit {
+                    self.await_highlight_pass(wait);
+                }
             }
             None => {
                 self.highlight_job = None;
@@ -211,8 +229,15 @@ impl Editor {
                 // plain text still colorize (VS Code does the same) — unless
                 // the buffer is big enough that the per-edit scan would make
                 // typing in a large log pay for every character.
-                let bytes: usize = self.lines.iter().map(String::len).sum();
-                self.bracket_colors = if bytes > BRACKET_SCAN_MAX_BYTES {
+                let over_bracket_limit = self
+                    .lines
+                    .iter()
+                    .try_fold(0usize, |acc, l| {
+                        let next = acc.saturating_add(l.len());
+                        (next <= BRACKET_SCAN_MAX_BYTES).then_some(next)
+                    })
+                    .is_none();
+                self.bracket_colors = if over_bracket_limit {
                     Vec::new()
                 } else {
                     scan_bracket_colors(&self.lines, &[])
@@ -626,6 +651,10 @@ pub(super) const HIGHLIGHT_WINDOW_MIN_BYTES: usize = 256 * 1024;
 pub(super) const HIGHLIGHT_WINDOW_MARGIN: usize = 400;
 pub(super) const HIGHLIGHT_WINDOW_REQUERY_EDGE: usize = 80;
 
+/// At 200 KB an interactive edit never waits for the syntax worker (#850).
+/// This also covers grammars with injections that cannot use a query window.
+pub(super) const HIGHLIGHT_ASYNC_MIN_BYTES: usize = 200_000;
+
 /// Scan bracket colors only within `range` of `lines` (for windowed large-file
 /// highlighting), keeping `out.len() == lines.len()` with zero allocations for
 /// lines outside the window.
@@ -726,7 +755,7 @@ pub(super) fn scan_bracket_colors_window(
     out
 }
 
-/// How long an edit waits for its background syntax pass before painting
+/// How long an edit in a small buffer waits for its background syntax pass before painting
 /// with the spans carried through it (#850). Half a 60 Hz frame: a pass that
 /// fits colors the keystroke in the same frame, as before; a longer one
 /// lands on a later tick instead of holding the keystroke.

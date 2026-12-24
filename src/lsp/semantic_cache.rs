@@ -43,6 +43,14 @@ const MAGIC: u32 = 0x53_54_43_31; // "STC1"
 /// cache at a handful of MB across a large workspace.
 const MAX_ENTRIES: usize = 4096;
 
+/// Skip caching buffers larger than 512 KiB so hashing and disk I/O stay
+/// bounded even for huge generated files.
+pub const MAX_CACHE_TEXT_BYTES: usize = 512 * 1024;
+
+/// How many stores run between prune checks, avoiding a directory scan on
+/// every single cached file write while keeping the directory near `MAX_ENTRIES`.
+const PRUNE_EVERY_N_STORES: usize = 16;
+
 fn cache_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join(".croft").join("sem-cache"))
@@ -77,6 +85,9 @@ fn entry_path(path: &Path, text: &str) -> Option<PathBuf> {
 /// `semanticTokens/full` `data` array, ready to hand to
 /// `Editor::apply_semantic_tokens` with `is_full = true`.
 pub fn load(path: &Path, text: &str) -> Option<(Arc<Vec<String>>, Vec<u32>)> {
+    if text.len() > MAX_CACHE_TEXT_BYTES {
+        return None;
+    }
     let file = entry_path(path, text)?;
     let mut buf = Vec::new();
     fs::File::open(&file).ok()?.read_to_end(&mut buf).ok()?;
@@ -88,7 +99,7 @@ pub fn load(path: &Path, text: &str) -> Option<(Arc<Vec<String>>, Vec<u32>)> {
 /// matches the content that will be read back on the next open. Failures are
 /// silently ignored: the cache is an optimisation, never required.
 pub fn store(path: &Path, text: &str, legend: &[String], data: &[u32]) {
-    if data.is_empty() {
+    if data.is_empty() || text.len() > MAX_CACHE_TEXT_BYTES {
         return;
     }
     let Some(dir) = cache_dir() else {
@@ -111,7 +122,13 @@ pub fn store(path: &Path, text: &str, legend: &[String], data: &[u32]) {
             let _ = fs::remove_file(&tmp);
         }
     }
-    prune(&dir);
+    static STORE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if STORE_COUNT
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .is_multiple_of(PRUNE_EVERY_N_STORES)
+    {
+        prune(&dir);
+    }
 }
 
 fn encode(legend: &[String], data: &[u32]) -> Vec<u8> {
@@ -165,12 +182,19 @@ fn prune(dir: &Path) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = rd
+    let paths: Vec<PathBuf> = rd
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "stc"))
-        .filter_map(|e| {
-            let m = e.metadata().ok()?.modified().ok()?;
-            Some((m, e.path()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "stc"))
+        .collect();
+    if paths.len() <= MAX_ENTRIES {
+        return;
+    }
+    let mut entries: Vec<(std::time::SystemTime, PathBuf)> = paths
+        .into_iter()
+        .filter_map(|p| {
+            let m = fs::metadata(&p).ok()?.modified().ok()?;
+            Some((m, p))
         })
         .collect();
     if entries.len() <= MAX_ENTRIES {

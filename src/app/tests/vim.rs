@@ -169,7 +169,10 @@ fn vim_normal_mode_eol_clamp_and_sticky_dollar() {
         type_keys(&mut app, "khj");
         assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (4, 3));
     }
+}
 
+#[test]
+fn vim_inclusive_operators_at_end_of_line() {
     // `d$`, `c$`, `dl` on the last char, and `v$d` stay inclusive/complete.
     {
         let (mut app, _t) = vim_app("hello world");
@@ -220,7 +223,10 @@ fn vim_normal_mode_eol_clamp_and_sticky_dollar() {
         assert_eq!(app.editor.lines, vec![""]);
         assert_eq!(app.editor.cursor_col, 0);
     }
+}
 
+#[test]
+fn vim_eol_preserves_grapheme_clusters() {
     // Multi-code-point trailing grapheme clusters (`cafe\u{0301}`, emoji with
     // skin tone) are never split by Normal-mode EOL clamping, `$`, `i`/`a`,
     // `x`, `d$`, `dl`, or `v$d` (#1041).
@@ -595,12 +601,16 @@ fn vim_search_tracks_matches_advances_and_clears_on_toggle_off() {
 /// opens an untitled tab when the side bar is focused.
 #[test]
 fn vim_toggle_and_pane_shortcut_routing() {
-    // Ctrl+E stays end-of-line and never toggles vim mode (#843).
+    // Ctrl+E never toggles vim mode (#843, #994).
     let mut app = editor_app_with_lines(&["hello world"]);
     app.editor.cursor_col = 0;
     app.handle_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL))
         .unwrap();
-    assert_eq!(app.editor.cursor_col, 11);
+    if cfg!(target_os = "macos") {
+        assert_eq!(app.editor.cursor_col, 11);
+    } else {
+        assert!(app.file_finder.is_some());
+    }
     assert!(!app.vim.enabled);
 
     // Cmd+E from a plain editor enables Normal mode, Cmd+S saves through it,

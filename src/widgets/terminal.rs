@@ -728,7 +728,7 @@ mod lock_probe {
 /// it with an fd to poll for them, and the shell's pid.
 struct PaneLink {
     writer: Box<dyn Write + Send>,
-    reader: Box<dyn Read + Send>,
+    reader: PaneReader,
     poll_fd: std::os::fd::RawFd,
     shell_pid: Option<i32>,
     osc_token: Option<String>,

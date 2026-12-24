@@ -634,6 +634,9 @@ pub(super) fn diff_header_notes(diff: &crate::widgets::diff::DiffData) -> Vec<St
     if diff.coarse {
         notes.push(String::from("large change: diff stopped early"));
     }
+    if diff.right_is_unsaved {
+        notes.push(String::from("modified"));
+    }
     notes
 }
 
@@ -878,6 +881,11 @@ pub(super) fn render_diff(
         } else {
             header
         };
+        let header = if diff.right_is_unsaved {
+            format!("{header}\u{2022} modified ")
+        } else {
+            header
+        };
         let head_bg = if diff.bytes_differ_but_lines_equal {
             theme.ui(Color::Rgb(0x8a, 0x4a, 0x10))
         } else {
@@ -911,7 +919,7 @@ pub(super) fn render_diff(
         buf[(seam_x, y)].set_style(Style::default().fg(inks.seam.1));
     }
 
-    let total = diff.rows.len();
+    let total = diff.display_rows().len();
     let viewport = body_height as usize;
     let max_scroll = total.saturating_sub(viewport);
     if diff.scroll > max_scroll {
@@ -1160,13 +1168,12 @@ pub(super) fn render_diff(
         // line's seat describes work the change did not do, and a line with
         // no record paints nothing rather than being guessed.
         // The REAL row, the basis `added_lines_by_seat` counts on: the
-        // whitespace lens reclassifies a re-indented line as Equal, and a
-        // line this change wrote must not lose its bar while the header
-        // still counts it. `display_rows` is index-for-index with `rows`.
-        let seat_row = diff.rows.get(row_idx).copied().unwrap_or(row);
+        // whitespace lens realigns and reclassifies re-indented lines as
+        // Equal, and a line this change wrote must not lose its bar while
+        // the header still counts it (#1014).
         if diff.group_by_seat
-            && matches!(seat_row, DiffRow::Added { .. } | DiffRow::Replaced { .. })
             && let Some(i) = r_right_idx
+            && diff.right_line_is_real_change(row_idx, i)
             && let Some(seat) = diff.seats.seat(i)
         {
             let (sr, sg, sb) = seat.hue();
@@ -1330,6 +1337,20 @@ pub(super) fn render_diff(
     let visible_first = diff.scroll + 1;
     let visible_last = end;
     if let Some(t) = tones {
+        let hints: &[(&str, &str)] = if diff.is_editing_right() {
+            &[
+                ("Ctrl/Cmd+S", "save"),
+                ("Alt+S/U/R", "hunk"),
+                ("F7", "next change"),
+                ("Esc", "view"),
+            ]
+        } else {
+            &[
+                ("F7", "next change"),
+                ("Shift+F7", "previous"),
+                ("PgUp PgDn", "scroll"),
+            ]
+        };
         paint_surface_diff_footer(
             buf,
             Rect {
@@ -1339,17 +1360,19 @@ pub(super) fn render_diff(
             },
             t,
             &format!("{visible_first}\u{2013}{visible_last} of {total}"),
-            &[
-                ("F7", "next change"),
-                ("Shift+F7", "previous"),
-                ("PgUp PgDn", "scroll"),
-            ],
+            hints,
         );
         return (prev_arrow, next_arrow);
     }
-    let status = format!(
-        " {visible_first}–{visible_last} of {total}  ·  ↑/↓ PgUp/PgDn  ·  ‹/› click arrows or F7 for next/prev change "
-    );
+    let status = if diff.is_editing_right() {
+        format!(
+            " {visible_first}–{visible_last} of {total}  ·  Editing right side  ·  Ctrl/Cmd+S save  ·  Alt+S/U/R hunk  ·  Esc view "
+        )
+    } else {
+        format!(
+            " {visible_first}–{visible_last} of {total}  ·  ↑/↓ PgUp/PgDn  ·  ‹/› click arrows or F7 for next/prev change "
+        )
+    };
     buf.set_string(
         inner.x,
         status_y,
@@ -1489,7 +1512,7 @@ pub fn diff_hit_test(
 
     let vis_row = (row - body_top) as usize;
     let row_idx = diff.scroll + vis_row;
-    if row_idx >= diff.rows.len() {
+    if row_idx >= diff.display_rows().len() {
         return None;
     }
 
@@ -1527,7 +1550,7 @@ pub(super) fn diff_side_line(
 ) -> &str {
     use crate::diff::DiffRow;
     use crate::widgets::diff::DiffSide;
-    let (left, right) = match diff.rows.get(row_idx) {
+    let (left, right) = match diff.display_rows().get(row_idx) {
         Some(DiffRow::Equal { left, right } | DiffRow::Replaced { left, right }) => {
             (Some(*left), Some(*right))
         }
@@ -1651,7 +1674,7 @@ pub(super) fn render_unified_deletion(
     let text_x = sign_x + 2;
     let text_w = inner.width.saturating_sub(gutter + 2);
 
-    let total = diff.rows.len();
+    let total = diff.display_rows().len();
     let viewport = body_height as usize;
     let max_scroll = total.saturating_sub(viewport);
     if diff.scroll > max_scroll {
@@ -1860,7 +1883,7 @@ impl Editor {
 }
 
 impl Editor {
-    /// Screen cell of the diff view's read-only caret (its selection head),
+    /// Screen cell of the diff view's caret (its selection head),
     /// clamped to the viewport. The exact inverse of `diff_hit_test`: feed
     /// it the same layout (`last_inner`, gutters, seam, scroll) so the
     /// blinking caret lands on the cell a click there would map back to.

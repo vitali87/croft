@@ -26,19 +26,26 @@ use crate::widgets::testing::TestingPanel;
 /// The name of the test runner's thread, which the crash notice names.
 pub const RUNNER_THREAD: &str = "test-runner";
 
+mod cargo_tests;
 mod commands;
 mod control;
 mod coverage;
+pub(crate) use coverage::refresh_coverage_install;
 mod discovery;
 mod go_and_codeql;
 mod handle;
 mod js_args;
 mod main_loop;
+mod node_runs;
 mod pytest;
 mod runners;
 mod runs;
 mod streaming;
 mod test_binaries;
+use cargo_tests::run_cargo;
+pub(crate) use cargo_tests::selection as cargo_selection;
+#[cfg(test)]
+use cargo_tests::{cargo_json_args, stream_cargo_lines};
 pub(crate) use commands::cargo_progress;
 use commands::*;
 pub use coverage::CoverageScope;
@@ -47,6 +54,7 @@ use discovery::*;
 use go_and_codeql::*;
 use js_args::*;
 use main_loop::*;
+use node_runs::*;
 use pytest::*;
 pub use runners::runner_for;
 pub use runners::runner_for_file;
@@ -66,6 +74,9 @@ pub enum Runner {
     Pytest,
     Vitest,
     Jest,
+    NodeTest,
+    Mocha,
+    NpmScript,
     Go,
     Codeql,
 }
@@ -114,6 +125,10 @@ pub enum TestRequest {
 pub enum TestResponse {
     Started(Activity),
     Case(TestCase),
+    /// A test executable and the crate root that produced it (#1364).
+    CargoTarget(String, PathBuf),
+    /// A failure from this run, matched by its full test name.
+    Failure(String, crate::testing::failure_site::Failure),
     /// A cargo build-status line (e.g. "Compiling ratatui v0.29") to show as
     /// live progress while the test binary compiles, so a multi-minute
     /// discovery doesn't look frozen behind a static "Discovering tests".

@@ -1,0 +1,1 @@
+feature: Edit Jupyter cells in place with `Enter` or a double-click. Use `Esc` to finish editing, `Shift+Enter` to run, and the notebook shortcuts or palette to insert, move, delete or convert cells and clear outputs (#1048).
