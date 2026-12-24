@@ -252,6 +252,12 @@ mod unix {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let fd = file.as_raw_fd();
+            // A program opening the file during the lease has the kernel signal
+            // croft: by default with SIGIO, which would end it. SIGURG is ignored.
+            const F_SETSIG: libc::c_int = 10;
+            if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } != 0 {
+                return false;
+            }
             if unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
                 unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
                 return false;
