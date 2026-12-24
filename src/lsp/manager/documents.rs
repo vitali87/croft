@@ -507,6 +507,10 @@ impl WorkerState {
         semantic_cache: Option<(u64, &std_mpsc::Sender<SemanticTokensUpdate>)>,
     ) {
         self.reconcile_eslint().await;
+        match language {
+            Some(lang) => self.picked_languages.insert(path.clone(), lang),
+            None => self.picked_languages.remove(&path),
+        };
         let resolved = language.or_else(|| path_and_first_line_to_language(&path, Some(&text)));
         // The app re-sends every tab after a restart (#694). A document whose
         // servers did not restart is still open there, and a second didOpen
@@ -678,7 +682,8 @@ impl WorkerState {
     /// reconnects once the server becomes available without re-probing
     /// languages that never had a server installed) (#1013).
     fn should_reopen_missing_doc(&self, path: &Path, text: Option<&str>) -> bool {
-        let Some(lang) = path_and_first_line_to_language(path, text) else {
+        let picked = self.picked_languages.get(path).copied();
+        let Some(lang) = picked.or_else(|| path_and_first_line_to_language(path, text)) else {
             return false;
         };
         let root = project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
@@ -702,7 +707,8 @@ impl WorkerState {
         if !self.docs.contains_key(&path) {
             if self.should_reopen_missing_doc(&path, Some(&text)) {
                 self.reconcile_eslint().await;
-                self.open_untracked_doc_with_seq(path, text, None, edit_seq, epoch, None)
+                let picked = self.picked_languages.get(&path).copied();
+                self.open_untracked_doc_with_seq(path, text, picked, edit_seq, epoch, None)
                     .await;
                 return;
             }

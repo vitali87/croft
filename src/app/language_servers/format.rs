@@ -211,7 +211,11 @@ impl App {
     /// for formatting (#1066), or `None` when it may: its Language Mode has no
     /// server (Plain Text), or the file is open there under another tab's.
     /// Sending it anyway would open it on the server its name suggests.
-    fn format_target_refusal(&self, path: &Path, buffer_id: Option<u64>) -> Option<&'static str> {
+    pub(super) fn format_target_refusal(
+        &self,
+        path: &Path,
+        buffer_id: Option<u64>,
+    ) -> Option<&'static str> {
         let tab = self.find_open_tab_for_format(path, buffer_id)?;
         let Some(lang) = tab_lsp_language(tab) else {
             return Some("No formatter available for this file");

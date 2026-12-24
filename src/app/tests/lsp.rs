@@ -3741,6 +3741,13 @@ fn source_actions_keep_language_policy_and_drop_late_or_stale_replies() {
     assert!(app.drain_lsp_format_at(deadline));
     assert!(app.source_save.is_none() && app.code_action_request_id.is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcimports\n");
+    // Nor does an answer land after a switch away from its server (#1066).
+    app.editor.insert_char('d');
+    app.save();
+    assert!(app.source_save.is_some());
+    app.set_editor_language("plaintext");
+    await_source_actions(&mut app);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcdimports\n");
 }
 
 #[test]
@@ -6748,6 +6755,68 @@ fn a_mode_applies_to_every_split_of_the_file() {
             .all_groups(&app.editor)
             .all(|g| g.language().is_none())
     );
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: a file opened again in another group takes the mode picked for it,
+/// so its text is not sent under the language its name suggests.
+#[test]
+fn a_file_opened_again_in_another_group_keeps_its_picked_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    let other = root.path().join("other.py");
+    std::fs::write(&other, "y = 2\n").unwrap();
+    app.sync_lsp();
+    app.set_editor_language("plaintext");
+    app.sync_lsp();
+    app.split_editor();
+    app.editor.open_pinned(&other).unwrap();
+    app.sync_lsp();
+    let idx = app.editor.find_buffer_tab(&path).unwrap();
+    app.editor.close_tab(idx);
+    app.editor.open_pinned(&path).unwrap();
+    assert!(!app.editor.language_picked_by_hand());
+    app.sync_lsp();
+    assert!(app.editor.language().is_none());
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: a formatter's answer asked for before a mode switch changes nothing
+/// after it: the save it held writes the text as typed, and a Plain Text save
+/// asks no server for source actions.
+#[test]
+fn a_mode_switch_during_a_save_writes_the_text_as_typed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x=1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.format_on_save = true;
+    app.editor.insert_char('a');
+    app.arm_deferred_save();
+    assert!(app.start_format_document_for(path.clone(), Some(app.editor.tab_id)));
+    app.set_editor_language("plaintext");
+    app.land_format(
+        Some(vec![crate::text_edit::TextSpanEdit {
+            start: (0, 0),
+            end: (0, 1),
+            new_text: String::from("late"),
+        }]),
+        false,
+        Some(path.clone()),
+        None,
+    );
+    assert!(app.save_after_format.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "ax=1\n");
+
+    // Saved as Plain Text, no action is asked for in the first place.
+    app.code_actions_on_save =
+        serde_json::from_value(serde_json::json!({"source.fixAll": "always"})).unwrap();
+    app.editor.insert_char('b');
+    app.save();
+    assert!(app.source_save.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "abx=1\n");
     let lsp = app.lsp.manager.as_ref().unwrap();
     assert_eq!(lsp.synced_language_for_test(&path), None);
 }

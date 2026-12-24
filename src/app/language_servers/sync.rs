@@ -5,6 +5,7 @@
 //! File.
 
 use super::*;
+use crate::highlight::LangKind;
 
 impl App {
     pub(in crate::app) fn scoped_lsp_settings(&self) -> crate::lsp::settings::Settings {
@@ -130,6 +131,7 @@ impl App {
         if !self.lsp_sync_has_work() {
             return;
         }
+        self.share_picked_modes();
         for path in self.switched_language_routes() {
             self.retire_language_route(&path);
         }
@@ -399,6 +401,32 @@ impl App {
             seen: self.lsp.last_seen.len(),
             buffers: self.buffer_paths().map(Path::to_path_buf).collect(),
         });
+    }
+
+    /// Give a file's hand-picked mode to its tabs that have none (#1066). A
+    /// tab opened later in another group starts on Auto Detect, and would
+    /// open a Plain Text file on the server its name suggests.
+    fn share_picked_modes(&mut self) {
+        let picked: std::collections::HashMap<PathBuf, Option<LangKind>> = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .filter(|tab| tab.language_picked_by_hand() && !tab.has_non_text_view())
+            .filter_map(|tab| Some((tab.path.clone()?, tab.language())))
+            .collect();
+        if picked.is_empty() {
+            return;
+        }
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|group| group.editors.iter_mut())
+            .filter(|tab| !tab.language_picked_by_hand() && !tab.has_non_text_view())
+        {
+            if let Some(mode) = tab.path.as_ref().and_then(|path| picked.get(path)) {
+                tab.pick_language(*mode);
+            }
+        }
     }
 
     /// The open files whose tab now asks for another language than the one

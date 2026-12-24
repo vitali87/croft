@@ -1054,6 +1054,10 @@ struct WorkerState {
     registry: ServerRegistry,
     clients: HashMap<ClientKey, Vec<ManagedClient>>,
     docs: HashMap<PathBuf, DocState>,
+    /// The language picked by hand for a file the app has open (#1066), kept
+    /// apart from `docs`: a file whose server did not start has no entry
+    /// there, and reopening it must not fall back to detection.
+    picked_languages: HashMap<PathBuf, Language>,
     capability_support: CapabilitySupport,
     // Shared with every spawned client's router; a client sets it on a
     // `workspace/semanticTokens/refresh` and the app polls + clears it.

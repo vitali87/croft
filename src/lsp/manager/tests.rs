@@ -3402,6 +3402,79 @@ fn a_reopened_document_never_reuses_a_wire_version() {
     });
 }
 
+/// #1066: a file whose picked server did not start keeps that choice. A later
+/// edit never opens it on the server its name suggests, and reaches the picked
+/// one once that runs.
+#[test]
+fn a_picked_language_survives_a_server_that_did_not_start() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("demo.py");
+    std::fs::write(&file, "x = 1\n").expect("write demo");
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, recorder_script("CAPABILITIES = {}\n")).expect("write fake server");
+    let server = |name: &'static str, language: Language, command: String| ServerConfig {
+        name,
+        command,
+        args: vec![
+            script.display().to_string(),
+            root.join(format!("{name}.log")).display().to_string(),
+        ],
+        language,
+        initialization_options: None,
+        provision: None,
+    };
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        server(
+            "fake-python",
+            Language::PYTHON,
+            python.display().to_string(),
+        ),
+    );
+    registry.register(
+        Language::BASH,
+        server(
+            "fake-bash",
+            Language::BASH,
+            root.join("gone").display().to_string(),
+        ),
+    );
+    let mut state = test_worker(&root, registry);
+    let runtime = LspRuntime::new().expect("runtime");
+    runtime.handle().clone().block_on(async {
+        let other = root.join("other.py");
+        state.open_doc(other, String::from("y = 1\n")).await;
+        state
+            .open_doc_with_language(file.clone(), String::from("x = 1\n"), Some(Language::BASH))
+            .await;
+        assert!(!state.docs.contains_key(&file));
+        state
+            .change_doc(file.clone(), String::from("x = 2\n"))
+            .await;
+        assert!(!state.docs.contains_key(&file), "opened on another server");
+
+        state.registry.register(
+            Language::BASH,
+            server("fake-bash", Language::BASH, python.display().to_string()),
+        );
+        state
+            .open_doc_with_language(root.join("run.sh"), String::new(), None)
+            .await;
+        state
+            .change_doc(file.clone(), String::from("x = 3\n"))
+            .await;
+        let doc = &state.docs[&file];
+        assert_eq!(doc.language, Language::BASH);
+        assert!(doc.language_by_hand);
+        state.shutdown_all().await;
+    });
+}
+
 /// Open, save and close one document against several recorder servers, each
 /// advertising its own `capabilities` (a Python literal), in order; returns
 /// one method log per server once every server has seen `didClose` (#854).
