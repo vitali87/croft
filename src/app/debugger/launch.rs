@@ -262,12 +262,7 @@ impl App {
         self.debug.post_tasks.clear();
         // A compound member from another workspace folder resolves, and
         // finds its preLaunchTask, there (#1425).
-        let ctx = configs::SubstCtx {
-            workspace_folder: root.clone(),
-            file: self.editor.path.clone(),
-            inputs: cfg.answers.clone(),
-            folders: self.workspace_folders(),
-        };
+        let ctx = self.subst_ctx(root.clone(), cfg.answers.clone());
         let mut rc = match configs::resolve(cfg, &ctx) {
             Ok(rc) => rc,
             Err(e) => {
@@ -298,9 +293,6 @@ impl App {
                 }
             };
             let task = with_answers(task, &cfg.answers);
-            let command = self
-                .task_command_line_in(&task, root.clone())
-                .unwrap_or_else(|_| task.command.clone());
             let after = if rc.no_debug {
                 "run starts"
             } else {
@@ -309,7 +301,6 @@ impl App {
             self.park_launch_behind(
                 task,
                 root,
-                command,
                 PendingLaunchStep::Resolved(Box::new(rc)),
                 "preLaunchTask",
                 after,

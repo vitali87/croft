@@ -5,8 +5,8 @@
 //! module reads them and turns each into a runnable shell command for the
 //! "Tasks: Run Task" picker and the `Cmd+Shift+B` default build:
 //!
-//! - `.vscode/tasks.json` (JSONC tolerated) — honoured when present so
-//!   VS Code repos work unchanged, but never required
+//! - `.vscode/tasks.json` (JSONC) with platform overrides, editor variables,
+//!   input prompts and prerequisite tasks
 //! - `Makefile` / `makefile` / `GNUmakefile` targets → `make <target>`
 //! - `justfile` / `Justfile` recipes → `just <recipe>`
 //! - `package.json` scripts → `npm|pnpm|yarn|bun run <script>` (runner
@@ -51,6 +51,25 @@ pub struct Task {
     pub vscode: Option<VscodeCommand>,
 }
 
+/// How a tasks.json entry's `dependsOn` tasks run (#967).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DependsOrder {
+    /// Run dependencies in declaration order, stopping on the first failure.
+    #[default]
+    Sequence,
+    /// Run dependencies concurrently and wait for every one to succeed.
+    Parallel,
+}
+
+/// One node in a resolved `dependsOn` execution plan (#967).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskPlanNode {
+    pub task: Task,
+    /// Indices into the plan vector that must finish with exit 0 before this
+    /// node starts.
+    pub deps: Vec<usize>,
+}
+
 /// The runnable parts of a tasks.json entry (see [`Task::command_line`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VscodeCommand {
@@ -63,14 +82,21 @@ pub struct VscodeCommand {
     pub cwd: Option<String>,
     /// `options.env`, in file order.
     pub env: Vec<(String, String)>,
-    /// Why croft can't run this entry (a provider `type` it doesn't know,
-    /// or a `dependsOn`-only compound task). The task is still listed, so
-    /// its build-default slot is never handed to another task (#1185).
+    /// Why croft can't run this entry (a provider `type` it doesn't know). The
+    /// task is still listed, so its build-default slot is never handed to
+    /// another task (#1185).
     pub unrunnable: Option<String>,
     /// tasks.json's `inputs` (#1424): what a `${input:id}` asks for.
     pub inputs: Vec<crate::dap::configs::LaunchInput>,
     /// The answers given for this run, by input id.
     pub answers: std::collections::BTreeMap<String, String>,
+    /// `dependsOn` task labels, in file order (#967).
+    pub depends_on: Vec<String>,
+    /// `dependsOrder`: `"sequence"` (default) or `"parallel"` (#967).
+    pub depends_order: DependsOrder,
+    /// True for a `dependsOn`-only compound task that has no shell command of
+    /// its own (#967): running it executes its dependencies and finishes.
+    pub compound_only: bool,
 }
 
 /// One tasks.json argument: a plain string, or VS Code's
@@ -152,6 +178,28 @@ impl TaskArg {
 }
 
 impl Task {
+    /// The labels this task declares in `dependsOn`, in file order (#967).
+    pub fn depends_on(&self) -> &[String] {
+        self.vscode
+            .as_ref()
+            .map(|v| v.depends_on.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// How this task's `dependsOn` dependencies run (#967).
+    pub fn depends_order(&self) -> DependsOrder {
+        self.vscode
+            .as_ref()
+            .map(|v| v.depends_order)
+            .unwrap_or_default()
+    }
+
+    /// True when this task is a `dependsOn`-only compound with no shell
+    /// command of its own (#967).
+    pub fn is_compound_only(&self) -> bool {
+        self.vscode.as_ref().is_some_and(|v| v.compound_only)
+    }
+
     /// The distinct `${input:id}` ids this task's command, arguments,
     /// `cwd` and `env` use, in order (#1424).
     pub fn input_refs(&self) -> Vec<String> {
@@ -199,14 +247,17 @@ impl Task {
     /// otherwise expand them to nothing and run `/scripts/build.sh`), each
     /// argument with whitespace kept one word (`"fix bug"`), and
     /// `options.cwd` / `options.env` applied in a subshell, so the pane's
-    /// own directory and environment are left alone. Err only when a
-    /// `${file}`-family variable is used with no file open.
+    /// own directory and environment are left alone. Err when a required
+    /// variable is missing or unsupported (#967).
     pub fn command_line(&self, ctx: &crate::dap::configs::SubstCtx) -> Result<String, String> {
         let Some(v) = &self.vscode else {
             return Ok(self.command.clone());
         };
         if let Some(why) = &v.unrunnable {
             return Err(why.clone());
+        }
+        if v.compound_only {
+            return Ok(String::new());
         }
         let mut answered;
         let ctx = if v.answers.is_empty() {
@@ -268,14 +319,74 @@ impl Task {
     }
 }
 
+/// Keep existing shell environment expressions such as `${HOME}` and
+/// `${CC:-gcc}`. VS Code's mixed-case placeholders must resolve or fail.
+fn is_posix_shell_var(var: &str) -> bool {
+    let name_end = var
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(var.len());
+    let name = &var[..name_end];
+    if name.is_empty()
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || !name.chars().any(|c| c.is_ascii_uppercase())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        return false;
+    }
+    let tail = &var[name_end..];
+    tail.is_empty()
+        || tail.starts_with(":-")
+        || tail.starts_with(":=")
+        || tail.starts_with(":?")
+        || tail.starts_with(":+")
+        || tail.starts_with('-')
+        || tail.starts_with('=')
+        || tail.starts_with('?')
+        || tail.starts_with('+')
+        || tail.starts_with('#')
+        || tail.starts_with('%')
+}
+
+/// An unset `${env:X}` is empty. An explicit shell parameter, on
+/// the other hand, must reach the shell literally.
+enum TaskVar {
+    Value(String),
+    Empty,
+    KeepShell,
+}
+
+fn resolve_task_var(var: &str, ctx: &crate::dap::configs::SubstCtx) -> Result<TaskVar, String> {
+    let whole = format!("${{{var}}}");
+    match crate::dap::configs::substitute(&whole, ctx) {
+        // The PTY's line editor interprets control characters as keystrokes
+        // before the shell sees its quoting. Never type those from a selection.
+        Ok(value) if var == "selectedText" && value.contains(char::is_control) => Err(
+            String::from("${selectedText}: select a single line without control characters"),
+        ),
+        Ok(value) => Ok(TaskVar::Value(value)),
+        Err(_) if var.starts_with("command:") => {
+            Err(format!("${{{var}}}: croft cannot run commands in tasks"))
+        }
+        Err(_) if var.starts_with("config:") => Err(format!(
+            "${{{var}}}: croft does not support VS Code config variables in tasks"
+        )),
+        Err(_) if var.starts_with("env:") => Ok(TaskVar::Empty),
+        Err(_) if is_posix_shell_var(var) => Ok(TaskVar::KeepShell),
+        Err(e) => Err(e),
+    }
+}
+
 /// `raw` with its `${...}` variables substituted for a shell line. A value
 /// a variable filled in is data whatever it holds, so it is quoted when it
 /// needs to be: a workspace `it's` or a file `a;touch x.rs` from a cloned
 /// repo must not reach the shell as syntax, in `python3 ${file}` as much as
-/// in an argument. A variable croft does not know (`${HOME}`) is left bare
-/// for the shell to expand rather than refusing the task; an unset
-/// `${env:X}` is empty, as in VS Code; `${input:...}` / `${command:...}`,
-/// which VS Code prompts for, refuse the task.
+/// in an argument. Uppercase POSIX shell variables (`${HOME}`) are left bare
+/// for the shell; an unset `${env:X}` is empty, as in VS Code; unsupported
+/// VS Code variables (`${config:...}`, `${command:...}`, `${execPath}`,
+/// `${x}`) refuse the task loudly instead of becoming empty strings in bash
+/// (#967).
 /// With `quote_literals`, the literal text is quoted too, so the whole
 /// result is one shell word.
 fn expand_task_text(
@@ -298,20 +409,15 @@ fn expand_task_text(
         };
         literal(&mut out, &rest[..start]);
         let var = &rest[start + 2..start + 2 + len];
-        match crate::dap::configs::substitute(&format!("${{{var}}}"), ctx) {
-            Ok(value) if needs_quote(&value) || (quote_literals && value.is_empty()) => {
+        match resolve_task_var(var, ctx)? {
+            TaskVar::Value(value)
+                if needs_quote(&value) || (quote_literals && value.is_empty()) =>
+            {
                 out.push_str(&quote_word(&value));
             }
-            Ok(value) => out.push_str(&value),
-            Err(e) if e.contains("no active file") => return Err(e),
-            // Asked for before the task runs (#1424); unanswered, bash would
-            // read `${input:x}` as a substring expansion and pass nothing.
-            Err(e) if var.starts_with("input:") => return Err(e),
-            Err(_) if var.starts_with("command:") => {
-                return Err(format!("${{{var}}}: croft cannot run commands in tasks"));
-            }
-            Err(_) if var.starts_with("env:") => {}
-            Err(_) => {
+            TaskVar::Value(value) => out.push_str(&value),
+            TaskVar::Empty => {}
+            TaskVar::KeepShell => {
                 out.push_str("${");
                 out.push_str(var);
                 out.push('}');
@@ -338,15 +444,14 @@ fn expand_task_value(raw: &str, ctx: &crate::dap::configs::SubstCtx) -> Result<S
         };
         out.push_str(&rest[..start]);
         let var = &rest[start + 2..start + 2 + len];
-        let whole = format!("${{{var}}}");
-        match crate::dap::configs::substitute(&whole, ctx) {
-            Ok(value) => out.push_str(&value),
-            Err(e) if e.contains("no active file") => return Err(e),
-            Err(_) if var.starts_with("input:") || var.starts_with("command:") => {
-                return Err(format!("${{{var}}}: croft cannot prompt for task inputs"));
+        match resolve_task_var(var, ctx)? {
+            TaskVar::Value(value) => out.push_str(&value),
+            TaskVar::Empty => {}
+            TaskVar::KeepShell => {
+                out.push_str("${");
+                out.push_str(var);
+                out.push('}');
             }
-            Err(_) if var.starts_with("env:") => {}
-            Err(_) => out.push_str(&whole),
         }
         rest = &rest[start + 2 + len + 1..];
     }
@@ -438,15 +543,8 @@ pub fn discover_tasks(root: &Path) -> Vec<Task> {
 /// (whatever runner croft uses for it, as VS Code labels pnpm, yarn and
 /// bun scripts `npm:` too). Err carries a near match to suggest, if any.
 pub fn find_task(tasks: Vec<Task>, label: &str) -> Result<Task, Option<String>> {
-    if let Some(i) = tasks.iter().position(|t| t.label == label) {
-        return Ok(tasks.into_iter().nth(i).expect("found"));
-    }
-    if let Some(script) = label.strip_prefix("npm: ")
-        && let Some(i) = tasks
-            .iter()
-            .position(|t| t.source == "package.json" && package_script(&t.label) == Some(script))
-    {
-        return Ok(tasks.into_iter().nth(i).expect("found"));
+    if let Some(task) = matching_task(&tasks, label) {
+        return Ok(task.clone());
     }
     // The last word is the script or target name in every label croft
     // and VS Code give (`npm: build`, `npm run build`, `make build`).
@@ -456,6 +554,111 @@ pub fn find_task(tasks: Vec<Task>, label: &str) -> Result<Task, Option<String>> 
         .into_iter()
         .find(|t| !want.is_empty() && last(&t.label) == want)
         .map(|t| t.label))
+}
+
+/// Match explicit labels before falling back to a detected npm script.
+fn matching_task<'a>(tasks: &'a [Task], label: &str) -> Option<&'a Task> {
+    tasks.iter().find(|t| t.label == label).or_else(|| {
+        let script = label.strip_prefix("npm: ")?;
+        tasks
+            .iter()
+            .find(|t| t.source == "package.json" && package_script(&t.label) == Some(script))
+    })
+}
+
+/// Plan every task before creating a pane. Visit children before their
+/// parent and reuse a completed node when several tasks depend on it. An
+/// explicit traversal stack also handles deeply nested input without
+/// recursively consuming the editor thread's stack.
+pub fn resolve_execution_plan(root: Task, tasks: &[Task]) -> Result<Vec<TaskPlanNode>, String> {
+    struct Visit<'a> {
+        task: &'a Task,
+        next: usize,
+        deps: Vec<usize>,
+        // The preceding sibling of this branch in a sequential group.
+        after: Option<usize>,
+    }
+    let mut stack = vec![Visit {
+        task: &root,
+        next: 0,
+        deps: Vec::new(),
+        after: None,
+    }];
+    let mut finished = std::collections::HashMap::<&str, usize>::new();
+    let mut visiting = BTreeSet::from([root.label.as_str()]);
+    let mut plan = Vec::new();
+    while let Some(parent) = stack.last_mut() {
+        if let Some(label) = parent.task.depends_on().get(parent.next) {
+            let child = matching_task(tasks, label)
+                .ok_or_else(|| format!("dependsOn task \"{label}\" was not found"))?;
+            if let Some(&idx) = finished.get(child.label.as_str()) {
+                if !parent.deps.contains(&idx) {
+                    parent.deps.push(idx);
+                }
+                parent.next += 1;
+                continue;
+            }
+            if !visiting.insert(child.label.as_str()) {
+                let mut cycle: Vec<&str> = stack
+                    .iter()
+                    .map(|f| f.task.label.as_str())
+                    .skip_while(|name| *name != child.label)
+                    .collect();
+                cycle.push(&child.label);
+                return Err(format!("circular dependsOn ({})", cycle.join(" -> ")));
+            }
+            // Delay the whole subtree, including the next sibling's own
+            // prerequisites, until the previous one has succeeded.
+            let after = match parent.task.depends_order() {
+                DependsOrder::Sequence => parent.deps.last().copied().or(parent.after),
+                DependsOrder::Parallel => parent.after,
+            };
+            stack.push(Visit {
+                task: child,
+                next: 0,
+                deps: Vec::new(),
+                after,
+            });
+            continue;
+        }
+        let mut node = stack.pop().expect("current visit");
+        visiting.remove(node.task.label.as_str());
+        if let Some(before) = node.after
+            && !node.deps.contains(&before)
+        {
+            node.deps.push(before);
+        }
+        finished.insert(&node.task.label, plan.len());
+        plan.push(TaskPlanNode {
+            task: node.task.clone(),
+            deps: node.deps,
+        });
+    }
+    Ok(plan)
+}
+
+/// Collect all distinct `${input:id}` refs and input definitions across a
+/// resolved task execution plan, in execution order (#967).
+pub fn plan_input_refs(
+    plan: &[TaskPlanNode],
+) -> (Vec<String>, Vec<crate::dap::configs::LaunchInput>) {
+    let mut refs = Vec::new();
+    let mut defs: Vec<crate::dap::configs::LaunchInput> = Vec::new();
+    for node in plan {
+        for r in node.task.input_refs() {
+            if !refs.contains(&r) {
+                refs.push(r);
+            }
+        }
+        if let Some(v) = &node.task.vscode {
+            for d in &v.inputs {
+                if !defs.iter().any(|x| x.id == d.id) {
+                    defs.push(d.clone());
+                }
+            }
+        }
+    }
+    (refs, defs)
 }
 
 /// The script a package.json task's label runs.
@@ -543,31 +746,132 @@ fn read_first(root: &Path, names: &[&str]) -> Option<String> {
         .find_map(|n| std::fs::read_to_string(root.join(n)).ok())
 }
 
+/// The VS Code platform override key for the host OS (`linux`, `osx`, `windows`).
+pub(crate) fn current_os_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "osx"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// Merge a VS Code `options` object: `env` merges key by key (override wins),
+/// every other key (`cwd`, `shell`) replaces the base value.
+fn merge_options_object(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    over: &serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::Value;
+    for (key, value) in over {
+        if let (Some(Value::Object(env)), "env", Value::Object(own_env)) =
+            (base.get_mut(key), key.as_str(), value)
+        {
+            env.extend(own_env.clone());
+        } else {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Merge the OS-specific override object (`linux` / `osx` / `windows`) over
+/// `obj`, as VS Code's tasks.json loader does (#967). Top-level and per-task
+/// objects both use this merge.
+fn apply_os_override(obj: &serde_json::Value, os_key: &str) -> serde_json::Value {
+    use serde_json::Value;
+    let mut out = obj.clone();
+    let Some(map) = out.as_object_mut() else {
+        return out;
+    };
+    let os_block = map.get(os_key).and_then(|v| v.as_object()).cloned();
+    if let Some(os_fields) = os_block {
+        for (key, value) in os_fields {
+            if key == "options"
+                && let (Some(Value::Object(base_opts)), Value::Object(over_opts)) =
+                    (map.get_mut("options"), &value)
+            {
+                merge_options_object(base_opts, over_opts);
+            } else {
+                map.insert(key, value);
+            }
+        }
+    }
+    for k in ["linux", "osx", "windows"] {
+        map.remove(k);
+    }
+    out
+}
+
+/// Reject invalid entries as a whole. Ignoring even one prerequisite could
+/// run a build against stale inputs.
+fn dependencies(t: &serde_json::Value) -> Result<(Vec<String>, DependsOrder), String> {
+    use serde_json::Value;
+    let Some(raw) = t.get("dependsOn") else {
+        return Ok((Vec::new(), DependsOrder::Sequence));
+    };
+    let labels = raw
+        .as_array()
+        .map_or_else(|| std::slice::from_ref(raw), Vec::as_slice);
+    let mut deps = Vec::with_capacity(labels.len());
+    for label in labels {
+        let Some(name) = label.as_str().filter(|s| !s.trim().is_empty()) else {
+            return Err(String::from(
+                "dependsOn expects a task label or a list of labels",
+            ));
+        };
+        deps.push(name.to_owned());
+    }
+    let order = match t.get("dependsOrder") {
+        None => DependsOrder::Sequence,
+        Some(Value::String(order)) if order == "sequence" => DependsOrder::Sequence,
+        Some(Value::String(order)) if order == "parallel" => DependsOrder::Parallel,
+        Some(_) => return Err(String::from("dependsOrder must be sequence or parallel")),
+    };
+    Ok((deps, order))
+}
+
 fn vscode_tasks(root: &Path) -> Vec<Task> {
+    vscode_tasks_for_os(root, current_os_key())
+}
+
+fn vscode_tasks_for_os(root: &Path, os_key: &str) -> Vec<Task> {
     let Some(text) = read_first(root, &[".vscode/tasks.json"]) else {
         return Vec::new();
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&crate::jsonc::strip_jsonc(&text)) else {
         return Vec::new();
     };
-    let Some(tasks) = v.get("tasks").and_then(|t| t.as_array()) else {
+    let top = apply_os_override(&v, os_key);
+    let Some(tasks) = top.get("tasks").and_then(|t| t.as_array()) else {
         return Vec::new();
     };
-    let inputs = crate::dap::configs::parse_inputs(&v);
+    let inputs = crate::dap::configs::parse_inputs(&top);
     tasks
         .iter()
-        .map(|t| with_top_level(t, &v))
+        .map(|t| {
+            let with_os = apply_os_override(t, os_key);
+            with_top_level(&with_os, &top)
+        })
         .filter_map(|t| {
             let t = &t;
-            let entry = provider_command(root, t)?;
+            let parsed = dependencies(t);
+            let error = parsed.as_ref().err().cloned();
+            let (depends_on, depends_order) = parsed.unwrap_or_default();
+            let mut entry = provider_command(root, t, &depends_on)?;
+            if let Some(reason) = error {
+                entry.unrunnable = Some(reason);
+            }
             let command = entry.command.as_str();
             let mut args: Vec<TaskArg> = entry.args;
-            args.extend(
-                t.get("args")
-                    .and_then(|a| a.as_array())
-                    .map(|a| a.iter().filter_map(TaskArg::parse).collect::<Vec<_>>())
-                    .unwrap_or_default(),
-            );
+            if !entry.compound_only {
+                args.extend(
+                    t.get("args")
+                        .and_then(|a| a.as_array())
+                        .map(|a| a.iter().filter_map(TaskArg::parse).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                );
+            }
             let options = t.get("options");
             let vscode = VscodeCommand {
                 command: command.to_string(),
@@ -581,6 +885,9 @@ fn vscode_tasks(root: &Path) -> Vec<Task> {
                 unrunnable: entry.unrunnable,
                 inputs: inputs.clone(),
                 answers: Default::default(),
+                depends_on: depends_on.clone(),
+                depends_order,
+                compound_only: entry.compound_only,
                 env: options
                     .and_then(|o| o.get("env"))
                     .and_then(|e| e.as_object())
@@ -596,9 +903,13 @@ fn vscode_tasks(root: &Path) -> Vec<Task> {
                     })
                     .unwrap_or_default(),
             };
-            let mut line = match entry.command_quoting {
-                Some(q) => q.apply(command),
-                None => command.to_string(),
+            let mut line = if entry.compound_only {
+                format!("dependsOn: {}", depends_on.join(", "))
+            } else {
+                match entry.command_quoting {
+                    Some(q) => q.apply(command),
+                    None => command.to_string(),
+                }
             };
             for a in &args {
                 line.push(' ');
@@ -676,15 +987,7 @@ fn with_top_level(t: &serde_json::Value, top: &serde_json::Value) -> serde_json:
     if let Some(Value::Object(shared)) = top.get("options") {
         let mut options = shared.clone();
         if let Some(Value::Object(own)) = task.get("options") {
-            for (key, value) in own {
-                if let (Some(Value::Object(env)), "env", Value::Object(own_env)) =
-                    (options.get_mut(key), key.as_str(), value)
-                {
-                    env.extend(own_env.clone());
-                } else {
-                    options.insert(key.clone(), value.clone());
-                }
-            }
+            merge_options_object(&mut options, own);
         }
         task.insert("options".into(), Value::Object(options));
     }
@@ -700,16 +1003,22 @@ struct ProviderCommand {
     /// VS Code's label for a provider task with none of its own.
     label: Option<String>,
     unrunnable: Option<String>,
+    compound_only: bool,
 }
 
 /// The command a tasks.json entry runs. One with a `command` runs it. One
 /// without is a provider task (`"type": "npm", "script": "compile"` is what
 /// VS Code's Configure Default Build Task writes for an npm script) or a
 /// `dependsOn`-only compound task: an npm script runs with the runner the
-/// repo's lockfile picks, from its `path` package; anything else is kept
-/// as an entry croft refuses to run, so a default build is never swapped
-/// for another task (#1185). `None` only for an entry that is not a task.
-fn provider_command(root: &Path, t: &serde_json::Value) -> Option<ProviderCommand> {
+/// repo's lockfile picks, from its `path` package; a `dependsOn`-only entry
+/// runs its dependencies in order (#967); anything else is kept as an entry
+/// croft refuses to run, so a default build is never swapped for another
+/// task (#1185). `None` only for an entry that is not a task.
+fn provider_command(
+    root: &Path,
+    t: &serde_json::Value,
+    depends_on: &[String],
+) -> Option<ProviderCommand> {
     if let Some(command) = t.get("command").and_then(TaskArg::parse) {
         return Some(ProviderCommand {
             command: command.value,
@@ -718,6 +1027,7 @@ fn provider_command(root: &Path, t: &serde_json::Value) -> Option<ProviderComman
             cwd: None,
             label: None,
             unrunnable: None,
+            compound_only: false,
         });
     }
     let kind = t.get("type").and_then(|k| k.as_str());
@@ -743,27 +1053,41 @@ fn provider_command(root: &Path, t: &serde_json::Value) -> Option<ProviderComman
                 None => format!("npm: {script}"),
             }),
             unrunnable: None,
+            compound_only: false,
         });
     }
-    let (label, why) = match kind {
-        Some(k) if k != "shell" && k != "process" => (
-            format!("{k} task"),
-            format!("it uses type \"{k}\", which croft cannot run"),
-        ),
-        _ if t.get("dependsOn").is_some() => (
-            String::from("compound task"),
-            String::from("it only runs its dependsOn tasks, which croft cannot chain yet"),
-        ),
-        _ => return None,
-    };
-    Some(ProviderCommand {
-        command: String::new(),
-        command_quoting: None,
-        args: Vec::new(),
-        cwd: None,
-        label: Some(label),
-        unrunnable: Some(why),
-    })
+    match kind {
+        Some(k) if k != "shell" && k != "process" => Some(ProviderCommand {
+            command: String::new(),
+            command_quoting: None,
+            args: Vec::new(),
+            cwd: None,
+            label: Some(format!("{k} task")),
+            unrunnable: Some(format!("it uses type \"{k}\", which croft cannot run")),
+            compound_only: false,
+        }),
+        _ if !depends_on.is_empty() => Some(ProviderCommand {
+            command: String::new(),
+            command_quoting: None,
+            args: Vec::new(),
+            cwd: None,
+            label: Some(String::from("compound task")),
+            unrunnable: None,
+            compound_only: true,
+        }),
+        _ if t.get("dependsOn").is_some() => Some(ProviderCommand {
+            command: String::new(),
+            command_quoting: None,
+            args: Vec::new(),
+            cwd: None,
+            label: Some(String::from("compound task")),
+            unrunnable: Some(String::from(
+                "its dependsOn list is empty and it has no command",
+            )),
+            compound_only: false,
+        }),
+        _ => None,
+    }
 }
 
 /// The package script runner a JS repo uses, by its lockfile.
@@ -1099,6 +1423,9 @@ fn package_json_tasks(root: &Path) -> Vec<Task> {
                     // package.json scripts have no `${input:id}` prompts.
                     inputs: Vec::new(),
                     answers: Default::default(),
+                    depends_on: Vec::new(),
+                    depends_order: DependsOrder::Sequence,
+                    compound_only: false,
                 }),
             });
         }
@@ -1740,9 +2067,7 @@ mod tests {
     fn ctx_at(root: &Path) -> crate::dap::configs::SubstCtx {
         crate::dap::configs::SubstCtx {
             workspace_folder: root.to_path_buf(),
-            file: None,
-            inputs: Default::default(),
-            folders: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1859,8 +2184,7 @@ mod tests {
         let ctx = crate::dap::configs::SubstCtx {
             workspace_folder: ws.clone(),
             file: Some(ws.join("a;touch${IFS}pwned.rs")),
-            inputs: Default::default(),
-            folders: Vec::new(),
+            ..Default::default()
         };
         let build = task("build").command_line(&ctx).unwrap();
         assert!(
@@ -1898,9 +2222,7 @@ mod tests {
         );
         let no_file = crate::dap::configs::SubstCtx {
             workspace_folder: PathBuf::from("/w"),
-            file: None,
-            inputs: Default::default(),
-            folders: Vec::new(),
+            ..Default::default()
         };
         assert!(
             task("build").command_line(&no_file).is_err(),
@@ -1993,12 +2315,9 @@ mod tests {
         );
         let tasks2 = discover_tasks(&root2);
         let both = tasks2.iter().find(|t| t.label == "both").unwrap();
-        assert!(
-            both.command_line(&ctx_at(&root2))
-                .unwrap_err()
-                .contains("dependsOn"),
-            "compound task must not inherit top-level command"
-        );
+        assert!(both.is_compound_only());
+        assert_eq!(both.depends_on(), &["mine", "bare"]);
+        assert_eq!(both.command_line(&ctx_at(&root2)).unwrap(), "");
 
         let (_tmp3, root3) = tasks_workspace(
             r#"{ "version": "2.0.0", "tasks": [
@@ -2111,11 +2430,9 @@ mod tests {
             .iter()
             .find(|t| t.label == "Build all")
             .unwrap();
-        assert!(
-            all.command_line(&ctx_at(tmp_refused.path()))
-                .unwrap_err()
-                .contains("dependsOn")
-        );
+        assert!(all.is_compound_only());
+        assert_eq!(all.depends_on(), &["lint", "compile"]);
+        assert_eq!(all.command_line(&ctx_at(tmp_refused.path())).unwrap(), "");
 
         let tmp_bare = npm_workspace(
             r#"{ "tasks": [ { "label": "nothing" }, { "label": "shell-only", "type": "shell" },
@@ -3252,6 +3569,208 @@ after:
             task.resolved_cwd(&ctx),
             Some(root.join("sub")),
             "the matcher's ${{cwd}} is the same folder"
+        );
+    }
+
+    /// #967: missing predefined variables (`${relativeFile}`, `${lineNumber}`,
+    /// `${selectedText}`, `${userHome}`, `${fileWorkspaceFolder}`,
+    /// `${fileDirnameBasename}`, `${relativeFileDirname}`, `${/}`) expand, and
+    /// unsupported variables (`${config:...}`, `${execPath}`, `${x}`) refuse
+    /// loudly instead of becoming empty strings in bash.
+    #[test]
+    fn tasks_json_expands_new_predefined_vars_and_refuses_unknown_variables() {
+        let (_tmp, root) = tasks_workspace(
+            r#"{ "version": "2.0.0", "tasks": [
+                 { "label": "vars", "type": "shell", "command": "echo",
+                   "args": [
+                     "rel=${relativeFile}",
+                     "reldir=${relativeFileDirname}",
+                     "dirbase=${fileDirnameBasename}",
+                     "ws=${fileWorkspaceFolder}",
+                     "line=${lineNumber}",
+                     "sel=${selectedText}",
+                     "sep=${/}"
+                   ] },
+                 { "label": "cfg", "type": "shell", "command": "${config:python.defaultInterpreterPath}", "args": ["app.py"] },
+                 { "label": "unknown", "type": "shell", "command": "pytest ${unknownVar}" },
+                 { "label": "bad-ws", "type": "shell", "command": "ls ${workspaceFolder:nope}" }
+               ] }"#,
+        );
+        let tasks = discover_tasks(&root);
+        let task = |label: &str| tasks.iter().find(|t| t.label == label).unwrap();
+        let ctx = crate::dap::configs::SubstCtx {
+            workspace_folder: root.clone(),
+            file: Some(root.join("sub/app.py")),
+            line_number: Some(23),
+            selected_text: Some(String::from("a b;touch pwn")),
+            ..Default::default()
+        };
+        let line = task("vars").command_line(&ctx).unwrap();
+        assert!(line.contains("rel=sub/app.py"), "{line}");
+        assert!(line.contains("reldir=sub"), "{line}");
+        assert!(line.contains("dirbase=sub"), "{line}");
+        assert!(line.contains(&format!("ws={}", root.display())), "{line}");
+        assert!(line.contains("line=23"), "{line}");
+        assert!(
+            line.contains("sel='a b;touch pwn'"),
+            "selectedText with spaces/semicolon must be shell-quoted: {line}"
+        );
+        assert!(
+            line.contains(&format!("sep={}", std::path::MAIN_SEPARATOR_STR)),
+            "{line}"
+        );
+        let cfg_err = task("cfg").command_line(&ctx).unwrap_err();
+        assert!(
+            cfg_err.contains("${config:python.defaultInterpreterPath}"),
+            "{cfg_err}"
+        );
+        let unk_err = task("unknown").command_line(&ctx).unwrap_err();
+        assert!(unk_err.contains("${unknownVar}"), "{unk_err}");
+        let ws_err = task("bad-ws").command_line(&ctx).unwrap_err();
+        assert!(ws_err.contains("${workspaceFolder:nope}"), "{ws_err}");
+    }
+
+    /// #967: OS-specific override blocks (`linux`, `osx`, `windows`) apply at
+    /// both top level and task level, merging `options.env` key by key.
+    #[test]
+    fn tasks_json_applies_os_specific_overrides_at_top_level_and_task_level() {
+        let (_tmp, root) = tasks_workspace(
+            r#"{
+                 "version": "2.0.0",
+                 "options": { "env": { "SHARED": "base", "OS": "generic" } },
+                 "linux": { "options": { "env": { "OS": "linux-top" } } },
+                 "tasks": [
+                   {
+                     "label": "os-specific",
+                     "type": "shell",
+                     "command": "echo generic",
+                     "linux": { "command": "echo on-linux", "options": { "cwd": "${workspaceFolder}/sub", "env": { "EXTRA": "1" } } },
+                     "osx": { "command": "echo on-osx" },
+                     "windows": { "command": "cmd /c build.bat" }
+                   },
+                   {
+                     "label": "linux-only",
+                     "type": "shell",
+                     "linux": { "command": "./build.sh" }
+                   }
+                 ]
+               }"#,
+        );
+        let linux = vscode_tasks_for_os(&root, "linux");
+        let t_linux = linux.iter().find(|t| t.label == "os-specific").unwrap();
+        let line = t_linux.command_line(&ctx_at(&root)).unwrap();
+        assert!(line.contains("echo on-linux"), "{line}");
+        assert!(line.contains("OS='linux-top'"), "{line}");
+        assert!(line.contains("SHARED='base'"), "{line}");
+        assert!(line.contains("EXTRA='1'"), "{line}");
+        assert!(line.contains("/sub"), "{line}");
+        assert!(
+            linux.iter().any(|t| t.label == "linux-only"),
+            "task whose command lives only in linux override is runnable on linux"
+        );
+
+        let osx = vscode_tasks_for_os(&root, "osx");
+        let t_osx = osx.iter().find(|t| t.label == "os-specific").unwrap();
+        let osx_line = t_osx.command_line(&ctx_at(&root)).unwrap();
+        assert!(osx_line.contains("echo on-osx"), "{osx_line}");
+        assert!(osx_line.contains("OS='generic'"), "{osx_line}");
+        assert!(
+            !osx.iter().any(|t| t.label == "linux-only"),
+            "linux-only task has no command on osx"
+        );
+
+        let win = vscode_tasks_for_os(&root, "windows");
+        let t_win = win.iter().find(|t| t.label == "os-specific").unwrap();
+        assert!(
+            t_win
+                .command_line(&ctx_at(&root))
+                .unwrap()
+                .contains("cmd /c build.bat")
+        );
+    }
+
+    /// #967: `resolve_execution_plan` orders sequential, parallel, and diamond
+    /// `dependsOn` graphs, deduplicates shared deps, and refuses missing labels
+    /// and cycles up front.
+    #[test]
+    fn tasks_json_resolves_depends_on_sequence_parallel_diamond_missing_and_cycles() {
+        let (_tmp, root) = tasks_workspace(
+            r#"{ "version": "2.0.0", "tasks": [
+                 { "label": "codegen", "type": "shell", "command": "echo codegen" },
+                 { "label": "lint", "type": "shell", "command": "echo lint", "dependsOn": "codegen" },
+                 { "label": "typecheck", "type": "shell", "command": "echo tc", "dependsOn": ["codegen"] },
+                 { "label": "seq-all", "dependsOn": ["lint", "typecheck"], "dependsOrder": "sequence" },
+                 { "label": "par-all", "dependsOn": ["lint", "typecheck"], "dependsOrder": "parallel" },
+                 { "label": "missing-dep", "type": "shell", "command": "echo x", "dependsOn": ["ghost"] },
+                 { "label": "cyc-a", "type": "shell", "command": "echo a", "dependsOn": ["cyc-b"] },
+                 { "label": "cyc-b", "type": "shell", "command": "echo b", "dependsOn": ["cyc-a"] }
+               ] }"#,
+        );
+        let tasks = discover_tasks(&root);
+        let find = |l: &str| tasks.iter().find(|t| t.label == l).unwrap().clone();
+
+        let seq = resolve_execution_plan(find("seq-all"), &tasks).unwrap();
+        let seq_labels: Vec<&str> = seq.iter().map(|n| n.task.label.as_str()).collect();
+        assert_eq!(seq_labels, ["codegen", "lint", "typecheck", "seq-all"]);
+        // In sequence mode, typecheck waits for lint (idx 1) as well as codegen (idx 0).
+        assert!(seq[2].deps.contains(&0) && seq[2].deps.contains(&1));
+
+        let par = resolve_execution_plan(find("par-all"), &tasks).unwrap();
+        let par_labels: Vec<&str> = par.iter().map(|n| n.task.label.as_str()).collect();
+        assert_eq!(par_labels, ["codegen", "lint", "typecheck", "par-all"]);
+        // In parallel mode, lint and typecheck both depend only on codegen (idx 0).
+        assert_eq!(par[1].deps, [0]);
+        assert_eq!(par[2].deps, [0]);
+        assert_eq!(par[3].deps, [1, 2]);
+
+        let miss = resolve_execution_plan(find("missing-dep"), &tasks).unwrap_err();
+        assert!(miss.contains("ghost"), "{miss}");
+
+        let cyc = resolve_execution_plan(find("cyc-a"), &tasks).unwrap_err();
+        assert!(cyc.contains("circular dependsOn"), "{cyc}");
+    }
+
+    /// Sequential dependencies gate their whole subtree. Invalid entries
+    /// cannot disappear and leave a build free to run by itself.
+    #[test]
+    fn task_plans_gate_nested_dependencies_and_refuse_malformed_entries() {
+        let (_tmp, root) = tasks_workspace(
+            r#"{"tasks":[
+            {"label":"lint","command":"echo lint"},
+            {"label":"generate","command":"echo generate"},
+            {"label":"compile","dependsOn":"generate","command":"echo compile"},
+            {"label":"test","dependsOn":["lint","compile"],"command":"echo test"},
+            {"label":"bad","command":"echo bad","dependsOn":["lint",{"unknown":"oops"}]},
+            {"label":"bad order","command":"echo bad","dependsOn":"lint","dependsOrder":"other"},
+            {"label":"bad env","command":"echo ok","options":{"env":{"A":"${notSupported}"}}},
+            {"label":"unsafe","command":"echo","args":["${selectedText}"]}
+        ]}"#,
+        );
+        let tasks = discover_tasks(&root);
+        let find = |label: &str| tasks.iter().find(|t| t.label == label).unwrap();
+        let plan = resolve_execution_plan(find("test").clone(), &tasks).unwrap();
+        assert_eq!(plan[1].task.label, "generate");
+        assert_eq!(plan[1].deps, [0]);
+        for (name, key) in [
+            ("bad", "dependsOn"),
+            ("bad order", "dependsOrder"),
+            ("bad env", "${notSupported}"),
+        ] {
+            assert!(
+                find(name)
+                    .command_line(&ctx_at(&root))
+                    .unwrap_err()
+                    .contains(key)
+            );
+        }
+        let mut ctx = ctx_at(&root);
+        ctx.file = Some(root.join("app.py"));
+        ctx.selected_text = Some(String::from("first\nsecond"));
+        assert!(
+            find("unsafe")
+                .command_line(&ctx)
+                .unwrap_err()
+                .contains("${selectedText}")
         );
     }
 }

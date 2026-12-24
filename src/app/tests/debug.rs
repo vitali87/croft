@@ -552,9 +552,7 @@ fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
 
     let ctx = SubstCtx {
         workspace_folder: root.clone(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let request_of = |json: &str| {
         let cfg = parse_launch_json(json, ".vscode/launch.json").remove(0);
@@ -781,9 +779,7 @@ fn launch_and_debug_test_python_interpreter_extraction() {
 
     let ctx = SubstCtx {
         workspace_folder: root.to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let base = |py: &str| {
         crate::dap::session::pytest_debug_launch_request(Path::new(py), root, "test_mode")
@@ -2322,6 +2318,70 @@ fn multi_root_parked_launches_keep_their_folder_for_compounds_and_js() {
         serde_json::json!(root.to_string_lossy()),
         "the launch carries the root the config was resolved against"
     );
+}
+
+/// A launch waits for the transitive input, then the prerequisite and
+/// finally the root command. Editor changes while it waits must not change
+/// what it runs, and a stopped launch cannot be revived by a late mark.
+#[test]
+fn chained_launch_freezes_editor_state_and_prompts_for_dependency_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let vscode = root.join(".vscode");
+    std::fs::create_dir(&vscode).unwrap();
+    let source = root.join("app.py");
+    std::fs::write(&source, "one\ntwo\n").unwrap();
+    std::fs::write(
+        vscode.join("tasks.json"),
+        r#"{
+        "inputs":[{"id":"mode","type":"promptString","description":"Build mode"}],
+        "tasks":[
+            {"label":"prepare","command":"echo ${input:mode}"},
+            {"label":"before","dependsOn":"prepare","command":"echo ${relativeFile} ${lineNumber}"}
+        ]
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        vscode.join("launch.json"),
+        r#"[{
+        "name":"Run after build","type":"debugpy","program":"${file}","preLaunchTask":"before"
+    }]"#,
+    )
+    .unwrap();
+    let mut app = App::new(root).unwrap();
+    assert!(app.open_file_at_launch(&source));
+    app.editor.cursor_row = 1;
+    launch_named_1424(&mut app, "Run after build");
+    assert_eq!(app.input_prompt.as_ref().unwrap().title, "Build mode");
+    assert!(app.pending_task_chains.is_empty());
+    app.input_prompt.as_mut().unwrap().value = String::from("fast");
+    app.submit_input_prompt();
+    assert!(app.input_prompt.is_none());
+    assert!(app.pending_debug_launch.is_none());
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.editor.cursor_row = 0;
+    let pane = app
+        .terminals
+        .iter()
+        .find(|t| t.label() == "Task: prepare")
+        .unwrap()
+        .uid();
+    assert!(app.settle_task_chains(&[(pane, String::from("echo fast"), Some(0))], &[], &[]));
+    let wait = app
+        .pending_debug_launch
+        .as_ref()
+        .expect("root starts after prepare");
+    assert_eq!(wait.command, "echo app.py 2");
+    assert!(app.pending_task_chains.is_empty());
+
+    launch_named_1424(&mut app, "Run after build");
+    app.input_prompt.as_mut().unwrap().value = String::from("other");
+    app.submit_input_prompt();
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.debug_stop_by_user();
+    assert!(app.pending_task_chains.is_empty());
+    assert!(app.pending_debug_launch.is_none());
 }
 
 /// #1424: a launch.json `inputs` workspace. "Run with args" uses
@@ -4477,9 +4537,7 @@ fn resolved_attach(json: &str) -> crate::dap::configs::ResolvedConfig {
         .expect("one config");
     let ctx = crate::dap::configs::SubstCtx {
         workspace_folder: tmp.path().to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     crate::dap::configs::resolve(&cfg, &ctx).expect("resolves")
 }

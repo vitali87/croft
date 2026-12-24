@@ -3029,8 +3029,7 @@ fn launches_debugpy_without_debugging() {
         &SubstCtx {
             workspace_folder: root.clone(),
             file: Some(script.clone()),
-            inputs: Default::default(),
-            folders: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();

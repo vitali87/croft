@@ -1175,16 +1175,17 @@ impl App {
         defs: &mut Vec<crate::dap::configs::LaunchInput>,
     ) {
         let tasks = crate::tasks::discover_tasks(root);
-        let Some(task) = tasks.into_iter().find(|t| t.label == label) else {
+        let Some(task) = tasks.iter().find(|t| t.label == label) else {
             return;
         };
-        for r in task.input_refs() {
-            if !refs.contains(&r) {
-                refs.push(r);
+        if let Ok(plan) = crate::tasks::resolve_execution_plan(task.clone(), &tasks) {
+            let (more, inputs) = crate::tasks::plan_input_refs(&plan);
+            for id in more {
+                if !refs.contains(&id) {
+                    refs.push(id);
+                }
             }
-        }
-        if let Some(v) = task.vscode {
-            defs.extend(v.inputs);
+            defs.extend(inputs);
         }
     }
 
@@ -1316,34 +1317,35 @@ impl App {
         );
     }
 
-    /// The line `run_project_task` types for `task`: tasks.json variables
-    /// expanded against the active workspace and file. The preLaunchTask
-    /// gate matches the pane's finished command against this same line.
-    #[cfg(test)]
-    pub(super) fn task_command_line(&self, task: &crate::tasks::Task) -> Result<String, String> {
-        self.task_command_line_in(task, self.active_workspace_root())
-    }
-
-    /// The task command against the workspace folder `root`: a
-    /// compound member's preLaunchTask from another folder (#1425) expands
-    /// `${workspaceFolder}` to that folder, not the active one.
-    pub(super) fn task_command_line_in(
+    /// Build a [`crate::dap::configs::SubstCtx`] for workspace folder `root`
+    /// and answered `inputs`, carrying the active editor's path, 1-based line
+    /// number, and selected text (#967).
+    pub(in crate::app) fn subst_ctx(
         &self,
-        task: &crate::tasks::Task,
         root: PathBuf,
-    ) -> Result<String, String> {
-        task.command_line(&crate::dap::configs::SubstCtx {
+        inputs: std::collections::BTreeMap<String, String>,
+    ) -> crate::dap::configs::SubstCtx {
+        let has_file = self.editor.path.is_some();
+        crate::dap::configs::SubstCtx {
             workspace_folder: root,
             file: self.editor.path.clone(),
-            inputs: Default::default(),
+            inputs,
             folders: self.workspace_folders(),
-        })
+            line_number: has_file.then_some(self.editor.cursor_row + 1),
+            selected_text: has_file.then(|| self.editor.selection_text()),
+        }
     }
 
-    /// Run `task` in its own named terminal pane. Rerunning a task whose
-    /// pane sits idle at a prompt writes the command into that pane
-    /// instead of stacking a new one; a busy pane gets a fresh sibling.
-    /// Run a task in its named pane. Returns the pane's uid so a caller can
+    /// The command for a task run from the active editor.
+    #[cfg(test)]
+    pub(super) fn task_command_line(&self, task: &crate::tasks::Task) -> Result<String, String> {
+        task.command_line(&self.subst_ctx(self.active_workspace_root(), Default::default()))
+    }
+
+    /// Run `task` in its own named terminal pane (or run its `dependsOn` chain
+    /// first, #967). Rerunning a task whose pane sits idle at a prompt writes
+    /// the command into that pane instead of stacking a new one; a busy pane
+    /// gets a fresh sibling. Returns the started pane's uid so a caller can
     /// correlate the task's FinishedCommand (the preLaunchTask gate, #250);
     /// `None` when no pane could be started (already reported in `status`).
     pub fn run_project_task(&mut self, task: crate::tasks::Task) -> Option<u64> {
@@ -1356,81 +1358,47 @@ impl App {
         task: crate::tasks::Task,
         root: PathBuf,
     ) -> Option<u64> {
-        // Its `${input:…}` values first (#1424); the task runs once they
-        // are answered.
-        let refs = task.input_refs();
-        if !refs.is_empty() {
-            let (defs, answers) = task
-                .vscode
-                .as_ref()
-                .map(|v| (v.inputs.clone(), v.answers.clone()))
-                .unwrap_or_default();
-            let label = task.label.clone();
-            match self.ask_inputs(
-                &refs,
-                &defs,
-                &answers,
-                InputThen::Task(Box::new(task.clone()), root.clone()),
-            ) {
-                Ok(true) => {}
-                Ok(false) => return None,
-                Err(e) => {
-                    self.status = format!("Task \u{201c}{label}\u{201d} not run: {e}");
-                    return None;
-                }
-            }
-        }
-        self.run_project_task_in(task, root)
+        self.start_task_chain_in(task, root, None)
     }
 
-    /// [`Self::run_project_task`] in the workspace folder `folder`: the pane
-    /// starts there and the task's variables expand against it, so a
-    /// compound member's preLaunchTask from another folder (#1425) builds
-    /// that folder's project.
-    pub(super) fn run_project_task_in(
+    /// Start a prepared command. Only the requested task owns the final
+    /// status. Dependencies report their outcomes to the chain instead.
+    pub(super) fn run_single_task_in(
         &mut self,
-        task: crate::tasks::Task,
-        folder: PathBuf,
+        task: &crate::tasks::Task,
+        folder: &Path,
+        line: &str,
+        task_cwd: Option<&Path>,
+        dependency_of: Option<&str>,
     ) -> Option<u64> {
         let pane_name = format!("Task: {}", task.label);
-        let subst_ctx = crate::dap::configs::SubstCtx {
-            workspace_folder: folder.clone(),
-            file: self.editor.path.clone(),
-            inputs: Default::default(),
-            folders: self.workspace_folders(),
-        };
         // The task's problemMatcher (#252), translated up front so both the
         // reuse and fresh-pane paths assign the same thing (or clear a
         // previous task's leftover). `${cwd}` expands to the task's resolved
         // working directory rather than always reusing the workspace root
         // (#1065).
-        let task_cwd = task.resolved_cwd(&subst_ctx);
         let matcher = task
             .problem_matcher
             .as_ref()
-            .and_then(|v| {
-                crate::problem_matchers::from_tasks_json_with_cwd(v, &folder, task_cwd.as_deref())
-            })
+            .and_then(|v| crate::problem_matchers::from_tasks_json_with_cwd(v, folder, task_cwd))
             .map(std::sync::Arc::new);
         // The line cleared first: the idle shell's line editor may hold a
         // half-typed command that would otherwise concatenate and run
         // (same rule `format_cd_command` pins for the cd seed).
-        let line = match task.command_line(&subst_ctx) {
-            Ok(line) => line,
-            Err(e) => {
-                self.status = format!("Task \u{201c}{}\u{201d} not run: {e}", task.label);
-                return None;
-            }
-        };
         let command = format!("{}{line}\r", crate::widgets::terminal::CLEAR_TYPED_LINE);
-        self.last_task = Some(task.clone());
+        let running_status = match dependency_of {
+            Some(parent) => format!("Running {} (dependency of {parent})", task.label),
+            None => format!("Running {}", task.label),
+        };
         // Reuse only a pane whose shell is standing exactly where this
         // task will run: after a re-root the old pane's label still
         // matches, and running the new project's build there builds the
         // old one. Shares `pane_is_idle_at` with the runnable-fence path
         // (#430) — this guard existed twice and only one copy was fixed,
         // which is precisely how the two defects survived a green suite.
-        let canonical = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        let canonical = folder
+            .canonicalize()
+            .unwrap_or_else(|_| folder.to_path_buf());
         if let Some(idx) = self
             .terminals
             .iter()
@@ -1449,11 +1417,13 @@ impl App {
             self.terminals[idx].write_input(command.as_bytes());
             self.show_terminal = true;
             self.focus_pane(Pane::Terminal);
-            self.status = format!("Running {}", task.label);
-            self.await_pane_outcome(uid, task.label);
+            self.status = running_status;
+            if dependency_of.is_none() {
+                self.await_pane_outcome(uid, task.label.clone());
+            }
             return Some(uid);
         }
-        match crate::widgets::terminal::PtyTerminal::new(&folder) {
+        match crate::widgets::terminal::PtyTerminal::new(folder) {
             Ok(mut term) => {
                 term.set_manual_name(Some(pane_name));
                 let uid = term.uid();
@@ -1463,8 +1433,10 @@ impl App {
                 if let Some(t) = self.terminals.iter_mut().find(|t| t.uid() == uid) {
                     t.write_input(command.as_bytes());
                 }
-                self.status = format!("Running {}", task.label);
-                self.await_pane_outcome(uid, task.label);
+                self.status = running_status;
+                if dependency_of.is_none() {
+                    self.await_pane_outcome(uid, task.label.clone());
+                }
                 Some(uid)
             }
             Err(e) => {

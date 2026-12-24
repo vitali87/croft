@@ -543,14 +543,28 @@ impl PtyTerminal {
     /// shell that speaks OSC 133.
     #[cfg(test)]
     pub fn finish_command_for_test(&self, exit: Option<i32>, dur: std::time::Duration) {
+        self.finish_command_with_output_for_test("", "", exit, dur, true);
+    }
+
+    /// Test-only: report a finished command with captured `cmd` and `output`
+    /// as the reader thread does at its `133;D` mark.
+    #[cfg(test)]
+    pub fn finish_command_with_output_for_test(
+        &self,
+        cmd: &str,
+        output: &str,
+        exit: Option<i32>,
+        dur: std::time::Duration,
+        authenticated: bool,
+    ) {
         let _ = self.finished_tx_for_test.send(FinishedCommand {
             exit,
             dur,
-            cmd: String::new(),
+            cmd: cmd.to_string(),
             cwd: None,
             host: None,
-            output: String::new(),
-            authenticated: true,
+            output: output.to_string(),
+            authenticated,
         });
     }
 
