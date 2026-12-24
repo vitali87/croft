@@ -63,6 +63,8 @@ pub const BUNDLED_MANIFESTS: &[&str] = &[
     include_str!("../../assets/extensions/test-cargo/extension.toml"),
     include_str!("../../assets/extensions/test-vitest/extension.toml"),
     include_str!("../../assets/extensions/test-jest/extension.toml"),
+    include_str!("../../assets/extensions/test-node/extension.toml"),
+    include_str!("../../assets/extensions/test-mocha/extension.toml"),
     include_str!("../../assets/extensions/test-pytest/extension.toml"),
     include_str!("../../assets/extensions/test-go/extension.toml"),
     include_str!("../../assets/extensions/test-dotnet/extension.toml"),
@@ -275,6 +277,10 @@ pub enum RunnerKindDecl {
     Vitest,
     /// jest `--json` document output (JS/TS).
     Jest,
+    /// Node.js built-in `node --test` reporter (JS/TS, #999).
+    NodeTest,
+    /// Mocha `--reporter json` output (JS/TS, #999).
+    Mocha,
     /// `go test -json` event stream (Go).
     Go,
     /// `dotnet test` with the VSTest console logger.
@@ -1010,6 +1016,8 @@ mod tests {
             "test-pytest",
             "test-vitest",
             "test-jest",
+            "test-node",
+            "test-mocha",
             "test-go",
         ] {
             assert!(ids.contains(&id), "missing {id} in {ids:?}");

@@ -5,19 +5,12 @@ name: SonarQube Cloud
 # (Rust needs a real `cargo clippy` run, which SonarQube Cloud's automatic
 # analysis cannot do), so Automatic Analysis must stay OFF in the SonarCloud
 # project settings or every scan fails with a conflict.
-#
-# Every step is gated on SONAR_TOKEN so the job is a green no-op on fork PRs
-# (secrets are withheld there) and on checkouts where the secret has not been
-# configured yet - analysis coverage degrades, CI does not break.
 
 on:
   push:
     branches: [main]
   pull_request:
 
-# The scan authenticates to SonarQube Cloud with SONAR_TOKEN and PR decoration
-# goes through SonarCloud's own GitHub App, so the workflow token only has to
-# read the checkout.
 permissions:
   contents: read
 
@@ -31,45 +24,73 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  sonarcloud:
-    name: SonarQube Cloud analysis
-    runs-on: ubuntu-latest
-    env:
-      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+  clippy:
+    name: Build the SonarQube Clippy report
+    runs-on: >-
+      ${{ vars.CI_LINUX_POOL == 'croft-aci' && github.actor == github.repository_owner &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+          format('croft-aci-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
+    timeout-minutes: 30
     steps:
-      - name: Skip without a token
-        if: env.SONAR_TOKEN == ''
-        run: echo "::notice::SONAR_TOKEN is not available (fork PR, or the secret is not configured); skipping SonarQube Cloud analysis."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.SONAR_TOKEN != ''
         with:
-          # Full history: SonarQube Cloud needs blame data to attribute issues
-          # and to tell new code from old on PRs.
-          fetch-depth: 0
-      # rust-toolchain.toml is the single source of truth; `rustup show`
-      # installs exactly the pinned channel and its components (clippy
-      # included). The scanner's own Clippy execution is disabled in
-      # sonar-project.properties precisely so this pinned run is the only one.
+          persist-credentials: false
+      # The compiler and the report must use the same pinned toolchain as CI.
       - name: Install the pinned toolchain
-        if: env.SONAR_TOKEN != ''
         run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: env.SONAR_TOKEN != ''
         with:
           key: sonarcloud
+      # Keep warnings as diagnostics for SonarQube. A compile error or an
+      # incomplete report must fail here, before the scanner receives it.
       - name: Generate the Clippy report
-        if: env.SONAR_TOKEN != ''
-        # No `-D warnings` here: the `clippy + tests` job in ci.yml is the
-        # gate. This run only produces the JSON report SonarQube imports, so
-        # warnings must land in the report, not kill the job.
-        #
-        # `|| true`: a compile error is already reported by ci.yml's gate job;
-        # failing here too would only add a second red X and skip the import
-        # of whatever diagnostics Clippy did emit before dying.
-        run: cargo clippy --all-targets --message-format=json > clippy-report.json || true
+        run: |
+          cargo clippy --locked --all-targets --message-format=json > clippy-report.json
+          tail -n 1 clippy-report.json | jq -e '.reason == "build-finished" and .success'
+      - name: Upload only the Clippy report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar-clippy
+          path: clippy-report.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  sonarcloud:
+    name: SonarQube Cloud analysis
+    needs: clippy
+    # GitHub withholds OIDC from fork and Dependabot pull requests. They
+    # still build the report above, without any credential for SonarQube.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
+    # This job only imports the report. The hosted ARM queue can run it
+    # while the x64 queue is backed up for hours.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sonar-clippy
+          path: ${{ runner.temp }}/sonar-clippy
+      - name: Restore this run's report for the scanner
+        run: cp "$RUNNER_TEMP/sonar-clippy/clippy-report.json" clippy-report.json
+      # Only this hosted job can obtain a short-lived, project-scoped token.
+      - name: Authenticate to SonarQube Cloud
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
+        with:
+          project-key: vitali87_croft
       - name: SonarQube Cloud scan
-        if: env.SONAR_TOKEN != ''
-        # Pinned to a commit, not the v8 tag: this step can read SONAR_TOKEN,
-        # and a tag can be moved to different code. .github/dependabot.yml
-        # keeps the pin current.
-        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        with:
+          args: -Dsonar.qualitygate.wait=true

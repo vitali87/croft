@@ -71,14 +71,24 @@ pub(crate) enum VisRow {
 }
 
 impl Editor {
-    /// Soft-wrap mode: long lines fold onto multiple visual rows instead of
-    /// scrolling horizontally. Matches VS Code, which ships word-wrap on by
-    /// default for Markdown only (`"[markdown]": { "editor.wordWrap": "on" }`).
-    /// `toggle_wrap` (Alt+Z) sets a per-buffer override that wins over the
-    /// language default.
+    /// Update the inherited mode. Reapplying unrelated preferences or
+    /// switching focus must leave the user's per-tab Alt+Z choice alone.
+    pub fn set_wrap_default(&mut self, mode: crate::prefs::WordWrap) {
+        if self.wrap_default != mode {
+            self.wrap_default = mode;
+            self.wrap_override = None;
+        }
+    }
+
+    /// Alt+Z takes precedence over language and global settings. Auto
+    /// keeps soft wrapping on for Markdown and off elsewhere.
     pub fn wrap_enabled(&self) -> bool {
-        self.wrap_override
-            .unwrap_or(matches!(self.lang, Some(LangKind::Markdown)))
+        use crate::prefs::WordWrap;
+        self.wrap_override.unwrap_or(match self.wrap_default {
+            WordWrap::Auto => matches!(self.lang, Some(LangKind::Markdown)),
+            WordWrap::On => true,
+            WordWrap::Off => false,
+        })
     }
 
     /// Widest line as a horizontal extent in char columns for a text column
@@ -816,7 +826,7 @@ pub(super) fn is_wrap_break_after(c: char) -> bool {
 /// so the line still occupies a row. Mirrors VS Code's monospace wrap: pick
 /// the rightmost break opportunity within the column, else split the
 /// over-long token.
-pub(super) fn wrap_segments(line: &str, width: usize) -> Vec<(usize, usize)> {
+pub(in crate::widgets) fn wrap_segments(line: &str, width: usize) -> Vec<(usize, usize)> {
     if width == 0 {
         return vec![(
             0,

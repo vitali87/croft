@@ -60,9 +60,17 @@ pub(super) async fn worker_loop(
                 language,
                 edit_seq,
                 epoch,
+                cache_generation,
             } => {
                 state
-                    .open_doc_with_seq(path, text, language, edit_seq, epoch)
+                    .open_doc_with_seq(
+                        path,
+                        text,
+                        language,
+                        edit_seq,
+                        epoch,
+                        cache_generation.map(|generation| (generation, &tx.semantic_tokens)),
+                    )
                     .await
             }
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
@@ -77,6 +85,7 @@ pub(super) async fn worker_loop(
                     let restart_ty = crate::lsp::settings::ty_diagnostic_mode(&settings)
                         != crate::lsp::settings::ty_diagnostic_mode(&state.settings);
                     state.settings = settings;
+                    state.reconcile_eslint().await;
                     let mut restart = Vec::new();
                     for (key, clients) in &state.clients {
                         if restart_ty && clients.iter().any(|c| c.name == "ty") {
@@ -156,6 +165,7 @@ pub(super) async fn worker_loop(
                     state.publish_running_servers();
                 }
                 state.extra_roots = roots;
+                state.reconcile_eslint().await;
             }
             Cmd::RequestWorkspaceDiagnostics => state.request_workspace_diagnostics(),
             Cmd::RequestSemanticTokens {
@@ -185,6 +195,12 @@ pub(super) async fn worker_loop(
                     )
                     .await
             }
+            Cmd::StoreSemanticCache {
+                path,
+                seq,
+                legend,
+                data,
+            } => state.store_semantic_cache(path, seq, legend, data),
             Cmd::RequestInlayHints {
                 path,
                 start_line,
@@ -238,6 +254,17 @@ pub(super) async fn worker_loop(
                 edit_seq,
                 epoch,
             } => state.change_doc_with_seq(path, text, edit_seq, epoch).await,
+            Cmd::ChangeDocLine {
+                path,
+                row,
+                line,
+                edit_seq,
+                epoch,
+            } => {
+                state
+                    .change_doc_line_with_seq(path, row, line, edit_seq, epoch)
+                    .await
+            }
             Cmd::SaveDoc { path, text } => state.save_doc(path, text).await,
             Cmd::CloseDoc { path } => state.close_doc(path).await,
             Cmd::RequestCompletion {
@@ -265,9 +292,17 @@ pub(super) async fn worker_loop(
                 path,
                 line,
                 character,
+                previous,
             } => {
                 state
-                    .request_signature_help(request_id, path, line, character, &tx.signature_help)
+                    .request_signature_help(
+                        request_id,
+                        path,
+                        line,
+                        character,
+                        previous,
+                        &tx.signature_help,
+                    )
                     .await
             }
             Cmd::RequestHover {

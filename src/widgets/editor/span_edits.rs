@@ -137,6 +137,13 @@ impl Editor {
         let applied = apply_char_span_edits(&mut self.lines, vec![edit]);
         let n = applied.iter().map(|(_, count)| count).sum();
         if n > 0 {
+            if let Some(ed) = self
+                .markdown_preview
+                .as_mut()
+                .and_then(|md| md.notebook_editing.as_mut())
+            {
+                ed.backing_dirty = true;
+            }
             self.follow_span_edits(&applied);
             self.mark_buffer_changed();
             self.follow_auto_closers(prev_seq, &applied);
@@ -159,6 +166,13 @@ impl Editor {
         let applied = self.apply_document_edits(edits);
         let n = applied.iter().map(|(_, count)| count).sum();
         if n > 0 {
+            if let Some(ed) = self
+                .markdown_preview
+                .as_mut()
+                .and_then(|md| md.notebook_editing.as_mut())
+            {
+                ed.backing_dirty = true;
+            }
             self.follow_span_edits(&applied);
             self.mark_buffer_changed();
             self.follow_auto_closers(prev_seq, &applied);
@@ -219,9 +233,13 @@ impl Editor {
         // completion's server resolved after it expanded (#928) would
         // otherwise send the next Tab into the import block.
         if let Some(session) = self.snippet.as_mut() {
-            session.anchor = map(session.anchor);
-            for stop in &mut session.stops {
-                (stop.0, stop.1) = map((stop.0, stop.1));
+            for span in session
+                .current
+                .iter_mut()
+                .chain(session.stops.iter_mut().flatten())
+            {
+                span.anchor = map(span.anchor);
+                span.head = map(span.head);
             }
         }
         self.clamp_cursor();
