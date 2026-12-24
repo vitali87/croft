@@ -97,7 +97,8 @@ fn check_route(route: Route, item: &str, wrong: &mut Vec<String>) {
 /// The hit-area fields of `SourceControlPanel`, read from its source: those
 /// whose type records a `Rect` a click lands on.
 fn scm_hit_fields() -> Vec<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/widgets/source_control.rs");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/croft-software-widgets/src/widgets/source_control.rs");
     let text = std::fs::read_to_string(path).unwrap();
     let start = text
         .find("pub struct SourceControlPanel {")
