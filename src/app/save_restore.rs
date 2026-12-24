@@ -774,7 +774,7 @@ impl App {
 
     /// Whether formatting `path` is supported by an active language server (#1089).
     pub(super) fn path_language_supports_formatting(&self, path: &Path) -> bool {
-        let Some(lang) = crate::lsp::Language::from_path(path) else {
+        let Some(lang) = self.lsp_language_for_path(path) else {
             return false;
         };
         self.lsp
@@ -811,7 +811,7 @@ impl App {
     /// The formatter the settings name for `path` when croft does not run it
     /// (#1499), e.g. `biomejs.biome` for a TypeScript file.
     pub(super) fn foreign_formatter_for_path(&self, path: &Path, prettier: bool) -> Option<String> {
-        let lang = crate::lsp::Language::from_path(path).map(|l| l.lsp_id());
+        let lang = self.lsp_language_for_path(path).map(|l| l.lsp_id());
         crate::default_formatter::foreign(
             self.default_formatter.as_deref(),
             &self.language_formatters,

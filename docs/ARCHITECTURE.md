@@ -436,7 +436,7 @@ src/
 │   ├── config.rs             per-language LSP config (basedpyright, ruff, ty, vtsls, rust-analyzer, gopls); the ServerConfig factories are the executable spec the bundled manifests reproduce, and Language is an open newtype so extensions can add one
 │   ├── rust_analyzer.rs      rust-analyzer's non-LSP requests (expandMacro, parentModule, openCargoToml, rebuildProcMacros, reloadWorkspace) sent as raw JSON, their params and how their answers read
 │   ├── install.rs            croft-managed server provisioning: lazy background installs into `~/.croft/servers` via four backends — npm, uv (rerouted to Termux `pkg` on Android), Binary (per-platform release download, PATH-first), and Go (`go install` with the user's toolchain, PATH-first); owns the detached, marker-based shell probe for `node` that the JavaScript debugger shares
-│   ├── languages.rs     language table: file-extension -> language, root markers, and server family, all built from extension manifests' [[languages]] blocks (replaces the old hardcoded Language enum match arms), rebuilt when an extension is added or removed
+│   ├── languages.rs     language table: filenames, extensions, first-line patterns, root markers and server family, all built from extension manifests' [[languages]] blocks (replaces the old hardcoded Language enum match arms), rebuilt when an extension is added or removed
 │   ├── settings.rs      per-server settings from the merged preferences, initial and live LSP configuration, default JSON associations and bounded offline schema cache (#1026)
 │   ├── log_file.rs      LSP stderr / debug log sink at ~/.croft/lsp.log
 │   ├── manager.rs            the language-server manager: the `LspManager` type, its constructor and the command enum, the worker's and each server's state, and the helpers several features share; each feature lives in a file in `manager/` below
@@ -1792,7 +1792,9 @@ User key bindings from `~/.config/croft/keybindings.json`. It maps a normalized 
 
 Per-language LSP config for basedpyright, ruff, ty, vtsls, rust-analyzer and gopls. The `ServerConfig` factories are the executable spec that the bundled manifests reproduce.
 
-**Language is an open newtype — an interned `lsp_id`, not a closed enum** — so an extension can contribute a new language with no Rust change. Per-language data (extensions, root markers, family) lives in the language table.
+**Language is an open newtype — an interned `lsp_id`, not a closed enum** — so an extension can contribute a new language with no Rust change. Per-language data (filenames, extensions, first-line patterns, root markers and family) lives in the language table.
+
+**Detecting a language.** An explicit file association takes priority. After filenames and known extensions, the first 512 bytes of the opening line can match a `first_line` regex on a `[[languages]]` manifest entry. For example, `first_line = '^#!/usr/bin/env python3$'` identifies an extensionless script. The built-in manifests also cover shell startup files and common `env` wrappers. The status bar and Command Palette open the same filterable **Change Language Mode** picker. A manual choice follows the tab until **Auto Detect** or reopen. The sync snapshot records the effective language alongside the edit sequence, and a change closes the previous LSP document before reopening on the selected server family. **Plain Text** suppresses the server. Manual modes bypass the path-and-content semantic cache.
 
 ### lsp/install.rs
 

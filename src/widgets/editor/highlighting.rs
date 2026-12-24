@@ -171,6 +171,7 @@ impl Editor {
     /// [`Self::recompute_highlights`], waiting at most `wait` for the syntax
     /// pass (`None`: until it finishes).
     pub(super) fn recompute_highlights_within(&mut self, wait: Option<std::time::Duration>) {
+        self.follow_first_line();
         self.highlight_requests = self.highlight_requests.wrapping_add(1);
         self.protected_current = false;
         let single_row_hint = match std::mem::replace(&mut self.carry_hint, CarryHint::None) {
@@ -537,7 +538,9 @@ impl Editor {
     /// the wrong content. Returns the same normalised (`\n`-joined) text the
     /// app sends to the server, so the key matches on both store and load.
     pub fn clean_cache_text(&self) -> Option<String> {
-        (!self.dirty).then(|| self.document_text())
+        // An override can change the meaning of identical bytes at this
+        // path. Do not publish its tokens under the file's default mode.
+        (!self.dirty && !self.language_picked_by_hand()).then(|| self.document_text())
     }
 }
 

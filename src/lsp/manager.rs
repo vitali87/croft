@@ -81,6 +81,7 @@ pub use diagnostics::diagnostics_store_key;
 pub use diagnostics::one_line;
 use diagnostics::*;
 pub(crate) use discovery::is_on_path;
+pub(crate) use discovery::path_and_first_line_to_language;
 pub(crate) use discovery::path_to_language;
 use discovery::*;
 use documents::*;
@@ -189,6 +190,9 @@ enum Cmd {
     OpenDoc {
         path: PathBuf,
         text: String,
+        /// Only a manual override is pinned. The worker can re-evaluate
+        /// automatic detection when language manifests change (#1066).
+        language: Option<Language>,
         edit_seq: Option<u64>,
         epoch: u64,
         cache_generation: Option<u64>,
@@ -535,6 +539,14 @@ struct LangCapabilitySupport {
     document_roots: HashMap<PathBuf, PathBuf>,
     /// The wire version and editor edit sequence sent for each open document (#1001).
     document_versions: HashMap<PathBuf, DocumentSyncState>,
+    /// The language each open document was opened under (#1066), so files
+    /// routed by shebang or a manual Language Mode override consult the right
+    /// server's triggers and inline-completion capabilities.
+    document_languages: HashMap<PathBuf, Language>,
+    /// The wire version each closed document's next open starts at (#1066).
+    /// A Language Mode switch reopens a file, and a late edit from the server
+    /// it left names a version the new document must never reuse.
+    document_next_versions: HashMap<PathBuf, i32>,
     /// The servers reporting on each open document, by name (#851): the
     /// built-in Markdown lint stands down for a file only while rumdl
     /// reports on it. A document the app never opened here (one shown only
@@ -575,6 +587,9 @@ pub struct LspManager {
     /// Test hook: the text each document was last opened or changed with.
     #[cfg(test)]
     synced_texts: std::sync::Mutex<HashMap<PathBuf, String>>,
+    /// Test hook: the language each document was last opened with (#1066).
+    #[cfg(test)]
+    synced_languages: std::sync::Mutex<HashMap<PathBuf, Option<Language>>>,
     capability_support: CapabilitySupport,
     semantic_refresh: Arc<AtomicBool>,
     inlay_refresh: Arc<AtomicBool>,
@@ -732,6 +747,8 @@ impl LspManager {
             reply_test_tx,
             #[cfg(test)]
             synced_texts: Default::default(),
+            #[cfg(test)]
+            synced_languages: Default::default(),
             capability_support,
             semantic_refresh,
             inlay_refresh,
@@ -1085,6 +1102,8 @@ struct ServerRestarts {
 
 struct DocState {
     language: Language,
+    /// A hand-picked mode survives changes to filename and shebang rules.
+    language_by_hand: bool,
     /// The canonical server-family language under which this document's client
     /// set lives in `WorkerState::clients` (#1061).
     server_language: Language,

@@ -57,6 +57,7 @@ pub(super) async fn worker_loop(
             Cmd::OpenDoc {
                 path,
                 text,
+                language,
                 edit_seq,
                 epoch,
                 cache_generation,
@@ -65,10 +66,10 @@ pub(super) async fn worker_loop(
                     .open_doc_with_seq(
                         path,
                         text,
+                        language,
                         edit_seq,
                         epoch,
-                        cache_generation,
-                        Some(&tx.semantic_tokens),
+                        cache_generation.map(|generation| (generation, &tx.semantic_tokens)),
                     )
                     .await
             }

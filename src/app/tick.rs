@@ -442,9 +442,19 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
                 lsp.probe_installed_servers(lang);
             }
         }
-        app.lsp
-            .last_seen
-            .retain(|path, _| !just_installed_covers_path(&just_installed, path));
+        let covered_open: std::collections::HashSet<PathBuf> = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|g| g.iter_tabs())
+            .filter_map(|tab| {
+                let path = tab.path.as_ref()?;
+                let lang = tab_lsp_language(tab)?;
+                just_installed_covers_lang(&just_installed, lang).then(|| path.clone())
+            })
+            .collect();
+        app.lsp.last_seen.retain(|path, _| {
+            !covered_open.contains(path) && !just_installed_covers_path(&just_installed, path)
+        });
     }
     voice_changed
         || zen_hint_changed

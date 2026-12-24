@@ -9,6 +9,10 @@ const FORMAT_WAITS_FOR_SAVE: &str =
     "Formatting waits: another tab's format on save is still running";
 const FORMAT_WAITS_FOR_CHECK: &str = "Formatting waits: an approval check is reading this file";
 
+/// Why a file two splits hold under different languages is not formatted.
+const FORMAT_OTHER_LANGUAGE: &str =
+    "Formatting skipped: another split has this file open in a different language";
+
 /// Compare two paths for identity, falling back to canonical paths when one
 /// side went through a symlink (such as macOS `/var` vs `/private/var`).
 pub(super) fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -180,8 +184,8 @@ impl App {
         self.sync_lsp();
         let primary = self
             .lsp_doc_tabs()
-            .find(|t| t.path.as_deref() == Some(path))
-            .map(|t| t.tab_id);
+            .find(|(t, _)| t.path.as_deref() == Some(path))
+            .map(|(t, _)| t.tab_id);
         let held = buffer_id.is_some() && primary != buffer_id;
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
@@ -201,6 +205,24 @@ impl App {
             self.lsp.last_seen_tab.remove(path);
         }
         self.format_request_held_path = held.then(|| path.to_path_buf());
+    }
+
+    /// Why the tab `(path, buffer_id)` may not be sent to a language server
+    /// for formatting (#1066), or `None` when it may: its Language Mode has no
+    /// server (Plain Text), or the file is open there under another tab's.
+    /// Sending it anyway would open it on the server its name suggests.
+    fn format_target_refusal(&self, path: &Path, buffer_id: Option<u64>) -> Option<&'static str> {
+        let tab = self.find_open_tab_for_format(path, buffer_id)?;
+        let Some(lang) = tab_lsp_language(tab) else {
+            return Some("No formatter available for this file");
+        };
+        let primary = self
+            .lsp_doc_tabs()
+            .find(|(t, _)| t.path.as_deref() == Some(path))
+            .map(|(_, lang)| lang);
+        primary
+            .is_some_and(|primary| primary != lang)
+            .then_some(FORMAT_OTHER_LANGUAGE)
     }
 
     /// Request formatting (Prettier or LSP) for an open buffer tab at `path`
@@ -250,6 +272,15 @@ impl App {
                 return true;
             }
             self.status = String::from(FORMAT_WAITS_FOR_CHECK);
+            return false;
+        }
+        if let Some(why) = self.format_target_refusal(&path, buffer_id) {
+            if self.pending_format_save_matches(&path, buffer_id) {
+                self.abandon_format_request();
+                self.complete_pending_save();
+                return true;
+            }
+            self.status = String::from(why);
             return false;
         }
         // Mirror the editor's indentation preference; servers that carry their
@@ -322,6 +353,10 @@ impl App {
         }
         if self.approval_check.as_ref().is_some_and(|c| c.path == path) {
             self.status = String::from(FORMAT_WAITS_FOR_CHECK);
+            return;
+        }
+        if let Some(why) = self.format_target_refusal(&path, Some(buffer_id)) {
+            self.status = String::from(why);
             return;
         }
         let text = self.editor.document_text();
@@ -506,7 +541,14 @@ impl App {
         // answers every request with no edits (#1511), which is not "already
         // formatted". Another formatter's empty reply is its own answer.
         let shfmt_missing = server == Some(BASH_SERVER)
-            && path.as_deref().is_some_and(is_shell_script)
+            && path.as_deref().is_some_and(|path| {
+                self.lsp_doc_tabs()
+                    .find(|(tab, _)| tab.path.as_deref() == Some(path))
+                    .map_or_else(
+                        || is_shell_script(path),
+                        |(_, lang)| lang == crate::lsp::Language::BASH,
+                    )
+            })
             && !tool_on_path("shfmt", self.tool_search_path.as_deref());
         if unsupported {
             self.status = if selection {

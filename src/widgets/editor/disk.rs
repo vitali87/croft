@@ -668,7 +668,10 @@ impl Editor {
         // save after the work is done (#1379).
         self.write_protected = write_protection(path).is_some();
         self.overwrite_protected_armed = false;
-        self.lang = crate::highlight::lang_for_path(path);
+        self.lang = crate::highlight::lang_for_path_and_first_line(
+            path,
+            self.lines.first().map(String::as_str),
+        );
         self.language_by_hand = false;
         self.wrap_override = None;
         // Folds are line numbers into the OLD file. A preview tab is reused for
@@ -903,13 +906,15 @@ impl Editor {
         // viewer so the restored unsaved text remains visible and editable.
         self.log = None;
         self.hex = None;
-        if self.lang.is_none() {
-            self.lang = self
-                .path
-                .as_deref()
-                .and_then(crate::highlight::lang_for_path);
-        }
         self.lines = text.split('\n').map(str::to_string).collect();
+        if !self.language_by_hand
+            && let Some(path) = self.path.as_deref()
+        {
+            self.lang = crate::highlight::lang_for_path_and_first_line(
+                path,
+                self.lines.first().map(String::as_str),
+            );
+        }
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
@@ -1505,7 +1510,10 @@ impl Editor {
             }
             // Named now: its `Untitled-n` is free for the next one (#1580).
             self.untitled = None;
-            let lang = crate::highlight::lang_for_path(path);
+            let lang = crate::highlight::lang_for_path_and_first_line(
+                path,
+                self.lines.first().map(String::as_str),
+            );
             if lang != self.lang {
                 self.set_language(lang);
             }

@@ -1423,6 +1423,7 @@ impl App {
                     self.apply_theme(theme);
                 }
             }
+            ListPurpose::LanguageMode => self.set_editor_language(&row.id),
             ListPurpose::HttpEnvironment => {
                 self.status = if row.id.is_empty() {
                     String::from("HTTP: no environment")
