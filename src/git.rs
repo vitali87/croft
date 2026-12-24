@@ -13,6 +13,7 @@ mod diffs;
 mod history;
 mod index_hunks;
 mod messages;
+mod native;
 mod operations;
 mod patches;
 mod remotes;
@@ -36,7 +37,11 @@ pub use branches::create_branch_from;
 pub use branches::current_branch;
 pub use branches::default_branch;
 pub use branches::delete_branch;
+pub use branches::force_delete_branch;
+pub use branches::is_unmerged_branch_error;
+pub use branches::list_branch_bases;
 pub use branches::list_branches;
+pub use branches::local_branch_tip;
 pub use branches::merge_branch;
 pub use branches::rebase_branch;
 pub use branches::rename_branch;
@@ -260,6 +265,11 @@ fn git_raw(root: &Path, args: &[&str], stdin_data: Option<&[u8]>) -> Option<Vec<
 /// toplevel regardless of `-C`; command-line pathspecs are cwd-relative,
 /// so mutations that name a repo-relative path must run `-C` here too.
 pub fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
+    match native::lookup_repo_dirs(dir) {
+        native::RepoLookup::Found(dirs) => return Some(dirs.toplevel),
+        native::RepoLookup::NotInRepo => return None,
+        native::RepoLookup::Unknown => {}
+    }
     run_git(dir, &["rev-parse", "--show-toplevel"])
         .ok()
         .filter(|s| !s.is_empty())

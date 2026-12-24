@@ -275,6 +275,10 @@ impl App {
                 if new {
                     self.status =
                         format!("New file {}: saving creates it", self.status_path(&path));
+                } else if let Some(status) =
+                    self.editor.fallback_open_status(self.status_path(&path))
+                {
+                    self.status = status;
                 }
                 // Launch is not a user focus gesture: collapsing here would
                 // hide the sidebar before the user has interacted at all
@@ -353,7 +357,12 @@ impl App {
             // disk. A relaunch carries it, or the Result would be lost.
             let dirty = ed.dirty && (keep_merge_results || ed.merge.is_none());
             let unsaved_text = if dirty {
-                Some(ed.lines.join("\n"))
+                Some(ed.text_with_notebook_edit())
+            } else {
+                None
+            };
+            let unapplied_draft = if dirty {
+                ed.unapplied_notebook_draft()
             } else {
                 None
             };
@@ -366,8 +375,23 @@ impl App {
                 dirty,
                 unsaved_text,
                 sheet_cells: Vec::new(),
+                sheet_formulas: Vec::new(),
                 workbook_coordinates: false,
             });
+            if let Some(draft) = unapplied_draft {
+                tabs.push(crate::session_state::OpenTabState {
+                    path: None,
+                    cursor_row: 0,
+                    cursor_col: 0,
+                    scroll: 0,
+                    scroll_col: 0,
+                    dirty: true,
+                    unsaved_text: Some(draft),
+                    sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
+                    workbook_coordinates: false,
+                });
+            }
         }
         // The other editor groups too: their tabs are not in `self.editor`,
         // and a relaunch dropped the unsaved text of every split but the
@@ -393,7 +417,8 @@ impl App {
                 {
                     continue;
                 }
-                let unsaved = Some(ed.lines.join("\n"));
+                let unsaved = Some(ed.text_with_notebook_edit());
+                let unapplied_draft = ed.unapplied_notebook_draft();
                 if let Some(existing) = ed
                     .path
                     .as_ref()
@@ -403,19 +428,34 @@ impl App {
                         existing.dirty = true;
                         existing.unsaved_text = unsaved;
                     }
-                    continue;
+                } else {
+                    tabs.push(crate::session_state::OpenTabState {
+                        path: ed.path.clone(),
+                        cursor_row: ed.cursor_row,
+                        cursor_col: ed.cursor_col,
+                        scroll: ed.scroll,
+                        scroll_col: ed.scroll_col,
+                        dirty: true,
+                        unsaved_text: unsaved,
+                        sheet_cells: Vec::new(),
+                        sheet_formulas: Vec::new(),
+                        workbook_coordinates: false,
+                    });
                 }
-                tabs.push(crate::session_state::OpenTabState {
-                    path: ed.path.clone(),
-                    cursor_row: ed.cursor_row,
-                    cursor_col: ed.cursor_col,
-                    scroll: ed.scroll,
-                    scroll_col: ed.scroll_col,
-                    dirty: true,
-                    unsaved_text: unsaved,
-                    sheet_cells: Vec::new(),
-                    workbook_coordinates: false,
-                });
+                if let Some(draft) = unapplied_draft {
+                    tabs.push(crate::session_state::OpenTabState {
+                        path: None,
+                        cursor_row: 0,
+                        cursor_col: 0,
+                        scroll: 0,
+                        scroll_col: 0,
+                        dirty: true,
+                        unsaved_text: Some(draft),
+                        sheet_cells: Vec::new(),
+                        sheet_formulas: Vec::new(),
+                        workbook_coordinates: false,
+                    });
+                }
             }
         }
         if let Some(path) = active_path
@@ -462,6 +502,11 @@ impl App {
             if has_cells && !unapplied.is_empty() {
                 let mut kept = tab.clone();
                 kept.sheet_cells = unapplied;
+                kept.sheet_formulas.retain(|(sheet, row, col, _)| {
+                    kept.sheet_cells
+                        .iter()
+                        .any(|(s, r, c, _)| s == sheet && r == row && c == col)
+                });
                 left.push(kept);
             }
         }
@@ -692,8 +737,12 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied =
-                ed.restore_sheet_edits(unsaved, &tab.sheet_cells, tab.workbook_coordinates);
+            let unapplied = ed.restore_sheet_edits_with_formulas(
+                unsaved,
+                &tab.sheet_cells,
+                &tab.sheet_formulas,
+                tab.workbook_coordinates,
+            );
             return Some((ed, unapplied));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
@@ -828,7 +877,7 @@ impl App {
         automatic: bool,
     ) {
         self.auto_format_save_queue
-            .retain(|(id, p)| match buffer_id {
+            .retain(|(id, p, _)| match buffer_id {
                 Some(bid) => *id != bid,
                 None => p != &path,
             });
@@ -883,12 +932,12 @@ impl App {
         }
     }
 
-    /// Start the next queued focus-change auto-format-save, writing directly
+    /// Start the next queued focus-change save or Save All action, writing directly
     /// if its formatter is no longer available so no dirty buffer is dropped
     /// (#1089). Returns true when any format request or fallback write ran.
     pub(super) fn start_next_auto_format_save(&mut self) -> bool {
         let mut progressed = false;
-        while let Some((buffer_id, path)) = self.auto_format_save_queue.pop_front() {
+        while let Some((buffer_id, path, automatic)) = self.auto_format_save_queue.pop_front() {
             let eligible = self
                 .find_open_tab_for_format(&path, Some(buffer_id))
                 .is_some_and(|e| {
@@ -905,8 +954,19 @@ impl App {
             if !eligible {
                 continue;
             }
-            self.arm_deferred_save_for(path.clone(), Some(buffer_id), true);
-            if self.start_format_document_for(path.clone(), Some(buffer_id)) {
+            self.arm_deferred_save_for(path.clone(), Some(buffer_id), automatic);
+            let prettier = crate::prettier::for_file(&path).is_some();
+            let format = self
+                .find_open_tab_for_format(&path, Some(buffer_id))
+                .is_some_and(|tab| {
+                    self.tab_format_on_save_eligible(
+                        tab,
+                        prettier || self.path_language_supports_formatting(&path),
+                    ) && self.foreign_formatter_for_path(&path, prettier).is_none()
+                });
+            if self.start_save_actions(&path, buffer_id, automatic, format)
+                || (format && self.start_format_document_for(path.clone(), Some(buffer_id)))
+            {
                 return true;
             }
             // Formatter stopped between queueing and starting: flush now so
@@ -915,7 +975,7 @@ impl App {
             self.save_after_format = None;
             self.save_after_format_buffer = None;
             self.save_after_format_auto = false;
-            self.write_tab_to_disk_for(&path, Some(buffer_id), true);
+            self.write_tab_to_disk_for(&path, Some(buffer_id), automatic);
             self.sync_symbol_views();
             progressed = true;
         }
@@ -1039,7 +1099,7 @@ impl App {
         // reports a disk conflict, as two split panes of a live file do.
         let settled = self.sync_symbol_views();
         let mirrored: Vec<PathBuf> = self
-            .symbol_view_paths()
+            .shared_buffer_paths()
             .into_iter()
             .filter(|p| !self.symbol_path_is_live(p))
             .collect();
@@ -1070,6 +1130,7 @@ impl App {
                 && !e.disk_conflict
                 // A file deleted on disk stays deleted until the user saves
                 // it (#900): a checkout or `git stash` may have meant it.
+                && !(automatic && e.markdown_preview.as_ref().is_some_and(|m| m.notebook_editing.is_some()))
                 && !(automatic && e.deleted_on_disk())
                 // A latched encoding refusal: only an explicit Cmd+S can
                 // consent to the lossy write, so retrying here would just
@@ -1094,7 +1155,7 @@ impl App {
                 // croft caused itself.
                 && !(pending_format.as_deref() == e.path.as_deref()
                     && (automatic || pending_format_buf.is_none_or(|id| id == e.tab_id)))
-                && !queued_format.iter().any(|(id, p)| {
+                && !queued_format.iter().any(|(id, p, _)| {
                     *id == e.tab_id || (automatic && e.path.as_ref() == Some(p))
                 })
                 && (!require_delay
@@ -1106,7 +1167,7 @@ impl App {
         // `afterDelay` (`require_delay == true`) deliberately skips formatting.
         let mut to_format: Vec<(u64, PathBuf)> = Vec::new();
         let mut foreign_notes: Vec<(PathBuf, String)> = Vec::new();
-        if automatic && !require_delay {
+        if !require_delay {
             let mut collect = |editors: &[crate::widgets::editor::Editor], skip: Option<usize>| {
                 for (i, e) in editors.iter().enumerate() {
                     if Some(i) == skip || !due(e) {
@@ -1122,12 +1183,18 @@ impl App {
                     {
                         continue;
                     }
-                    let prettier = crate::prettier::for_file(path).is_some();
-                    let supports = prettier || self.path_language_supports_formatting(path);
-                    if !self.tab_format_on_save_eligible(e, supports) {
+                    let actions = !self.save_action_kinds(e, automatic).is_empty();
+                    if !automatic && !actions {
                         continue;
                     }
-                    if let Some(formatter) = self.foreign_formatter_for_path(path, prettier) {
+                    let prettier = crate::prettier::for_file(path).is_some();
+                    let supports = prettier || self.path_language_supports_formatting(path);
+                    if !actions && !self.tab_format_on_save_eligible(e, supports) {
+                        continue;
+                    }
+                    if !actions
+                        && let Some(formatter) = self.foreign_formatter_for_path(path, prettier)
+                    {
                         if !foreign_notes.iter().any(|(p, _)| p == path) {
                             foreign_notes.push((path.clone(), formatter));
                         }
@@ -1148,6 +1215,7 @@ impl App {
         let mut lossy_paths: Vec<PathBuf> = Vec::new();
         let mut had_error = false;
         let cleanup = self.save_cleanup;
+        let langs = &self.language_prefs;
         let mut sweep = |editors: &mut [crate::widgets::editor::Editor], skip: Option<usize>| {
             for (i, e) in editors
                 .iter_mut()
@@ -1169,7 +1237,7 @@ impl App {
                 // `save_to_disk` re-checks the disk and flags (never
                 // overwrites) an external change; auto save must not
                 // arm the force-overwrite path an explicit Cmd+S offers.
-                e.save_cleanup = cleanup;
+                e.save_cleanup = save_cleanup_in(langs, cleanup, editor_scope_id(e));
                 let saved = if automatic {
                     e.auto_save_to_disk()
                 } else {
@@ -1270,9 +1338,10 @@ impl App {
                     && !self
                         .auto_format_save_queue
                         .iter()
-                        .any(|(id, _)| *id == buf_id)
+                        .any(|(id, _, _)| *id == buf_id)
                 {
-                    self.auto_format_save_queue.push_back((buf_id, path));
+                    self.auto_format_save_queue
+                        .push_back((buf_id, path, automatic));
                 }
             }
             if self.save_after_format.is_none() {
@@ -1305,6 +1374,24 @@ impl App {
         true
     }
 
+    /// Resolve pending notebook edits before comparing duplicate buffers or
+    /// deciding which tabs to write.
+    fn commit_notebook_edits(&mut self, only: Option<usize>) {
+        if let Some(idx) = only {
+            if let Some(ed) = self.editor.editors.get_mut(idx) {
+                ed.commit_notebook_edit();
+            }
+            return;
+        }
+        let others = self
+            .editor_layout
+            .inactive_groups_mut()
+            .flat_map(|g| g.editors.iter_mut());
+        for ed in self.editor.editors.iter_mut().chain(others) {
+            ed.commit_notebook_edit();
+        }
+    }
+
     /// File: Save All (#852, `Cmd+Opt+S` / `Ctrl+Alt+S`): the active tab
     /// saves with formatting, hex and sheet edits, but cannot confirm a
     /// workbook warning. Every other dirty buffer in every split
@@ -1312,6 +1399,7 @@ impl App {
     /// be written blind (a disk conflict, a lossy encoding, an unresolved
     /// merge, a hex or sheet edit) to its own `Cmd+S`.
     pub(super) fn save_all(&mut self) {
+        self.commit_notebook_edits(None);
         let before = self.unsaved_count();
         if before == 0 {
             self.status = String::from("Save All: nothing to save");
@@ -1333,6 +1421,19 @@ impl App {
         let left = self
             .unsaved_count()
             .saturating_sub(usize::from(pending.is_some()));
+        if self.source_save.is_some() {
+            let queued = self.auto_format_save_queue.len().min(left);
+            let skipped = left - queued;
+            self.status = if skipped == 0 {
+                format!(
+                    "Save All: running source actions for {} of {before} editors",
+                    queued + 1
+                )
+            } else {
+                format!("Save All: running source actions, {skipped} still need a manual save")
+            };
+            return;
+        }
         let active_refusal = if self.editor.dirty && !self.editor.scratch {
             active_status
         } else {
@@ -1370,6 +1471,9 @@ impl App {
     }
 
     pub(super) fn save(&mut self) {
+        if self.editor.diff.is_some() && self.save_diff_buffer() {
+            return;
+        }
         self.save_active_tab(true);
         // The saved text is every same-file tab's text: settle them now, so
         // none reads as dirty or as changed on disk before the next tick
@@ -1381,6 +1485,7 @@ impl App {
     /// Save only the active tab; its same-file siblings are left as they
     /// are. Only the explicit Save command can confirm workbook warnings.
     fn save_active_tab(&mut self, direct_save: bool) {
+        self.editor.commit_notebook_edit();
         // A hex tab with pending overwrites saves through its own byte
         // path (#173) — never `write_buffer_to_disk`, whose #185 guard
         // refuses every preview kind. Same disk-conflict double-press
@@ -1539,7 +1644,9 @@ impl App {
         // lingers past the press it was meant for.
         if std::mem::take(&mut self.force_save_armed) {
             use crate::widgets::editor::SaveOutcome;
-            self.editor.save_cleanup = self.save_cleanup;
+            let scope = editor_scope_id(&self.editor);
+            self.editor.save_cleanup =
+                save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
             match self.editor.save_to_disk_force() {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
@@ -1600,6 +1707,22 @@ impl App {
             .as_deref()
             .and_then(crate::prettier::for_file)
             .is_some();
+        if !self.save_action_kinds(&self.editor, false).is_empty()
+            && let Some(path) = self.editor.path.clone()
+        {
+            let format = self.format_on_save_eligible(prettier || supports_formatting)
+                && self.foreign_formatter(prettier).is_none();
+            self.arm_deferred_save();
+            if self.start_save_actions(&path, self.editor.tab_id, false, format) {
+                return;
+            }
+            if format {
+                self.start_format_document();
+            } else {
+                self.complete_pending_save();
+            }
+            return;
+        }
         if self.format_on_save_eligible(prettier || supports_formatting) {
             if let Some(formatter) = self.foreign_formatter(prettier) {
                 self.save_for_foreign_formatter(formatter);
@@ -1658,7 +1781,8 @@ impl App {
             self.status = String::from("Save skipped: the tab was closed");
             return;
         };
-        editor.save_cleanup = self.save_cleanup;
+        let scope = editor_scope_id(editor);
+        editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         let outcome = if automatic {
             editor.auto_save_to_disk()
         } else {
@@ -1730,14 +1854,15 @@ impl App {
 
     pub(super) fn write_current_to_disk(&mut self) {
         use crate::widgets::editor::SaveOutcome;
-        self.editor.save_cleanup = self.save_cleanup;
+        let scope = editor_scope_id(&self.editor);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         match self.editor.save_to_disk() {
             Ok(SaveOutcome::Saved) => {
                 self.status = self.editor.status.clone();
                 if let Some(path) = self.editor.path.clone() {
                     let active_buf = self.editor.tab_id;
                     self.auto_format_save_queue
-                        .retain(|(id, _)| *id != active_buf);
+                        .retain(|(id, _, _)| *id != active_buf);
                     let seats = self.editor.provenance_to_record();
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);
@@ -2061,8 +2186,10 @@ impl App {
     }
 
     /// Close the focused group's tab at `idx`: at once when it holds nothing
-    /// unsaved, through the prompt when it does.
+    /// unsaved (or another open view mirrors the same unsaved edits, #1020),
+    /// through the prompt when it does.
     pub(super) fn request_close_tab(&mut self, idx: usize) {
+        self.sync_symbol_views();
         let path = self.editor.tab_path(idx);
         self.guard_unsaved(UnsavedExit::CloseTab { idx, path });
     }
@@ -2188,16 +2315,34 @@ impl App {
         let Some(ed) = self.editor.editors.get(idx).filter(|e| holds_unsaved(e)) else {
             return false;
         };
+        if ed.unapplied_notebook_draft().is_some() {
+            return true;
+        }
+        let ed_has_nb = ed
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|m| m.notebook_editing.as_ref().is_some_and(|nb| nb.dirty));
         !self
             .editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .any(|other| {
-                !std::ptr::eq(other, ed)
-                    && other.dirty
-                    && other.path.is_some()
-                    && other.path == ed.path
-                    && other.lines == ed.lines
+                if std::ptr::eq(other, ed)
+                    || !other.dirty
+                    || other.path.is_none()
+                    || other.path != ed.path
+                {
+                    return false;
+                }
+                let other_has_nb = other
+                    .markdown_preview
+                    .as_ref()
+                    .is_some_and(|m| m.notebook_editing.as_ref().is_some_and(|nb| nb.dirty));
+                if ed_has_nb || other_has_nb {
+                    other.text_with_notebook_edit() == ed.text_with_notebook_edit()
+                } else {
+                    other.same_document(ed)
+                }
             })
     }
 
@@ -2245,6 +2390,17 @@ impl App {
             any = true;
             ed.path.hash(&mut h);
             ed.edit_seq.hash(&mut h);
+            // Inline notebook edits leave `edit_seq` untouched until commit
+            // (#1048); hash their own revision so hot exit backs up each edit.
+            if let Some(nb) = ed
+                .markdown_preview
+                .as_ref()
+                .and_then(|m| m.notebook_editing.as_ref())
+            {
+                nb.cell_index.hash(&mut h);
+                nb.edit_rev.hash(&mut h);
+                nb.dirty.hash(&mut h);
+            }
             // A grid's edits leave the text untouched (#1593), and the cell
             // being typed into is in no cell yet.
             if let Some(view) = &ed.sheet {
@@ -2297,7 +2453,14 @@ impl App {
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
             .filter(|e| holds_unsaved(e))
-            .filter_map(|e| e.last_edit_at)
+            .filter_map(|e| {
+                let nb = e
+                    .markdown_preview
+                    .as_ref()
+                    .and_then(|m| m.notebook_editing.as_ref())
+                    .and_then(|nb| nb.last_edit_at);
+                e.last_edit_at.max(nb)
+            })
             .max()
     }
 
@@ -2320,6 +2483,10 @@ impl App {
                     && e.path.is_some()
                     && !e.scratch
                     && !e.has_non_text_view()
+                    && !e
+                        .markdown_preview
+                        .as_ref()
+                        .is_some_and(|m| m.notebook_editing.is_some())
                     && !e.disk_conflict
                     && !e.deleted_on_disk()
                     && !e.encoding_loss
@@ -2332,7 +2499,7 @@ impl App {
                     && pending_format != e.path.as_deref()
                     && !queued_format
                         .iter()
-                        .any(|(id, p)| *id == e.tab_id || e.path.as_ref() == Some(p))
+                        .any(|(id, p, _)| *id == e.tab_id || e.path.as_ref() == Some(p))
             })
             .filter_map(|e| e.last_edit_at.map(|t| t + Self::AUTO_SAVE_DELAY))
             .min()?;
@@ -2613,6 +2780,12 @@ impl App {
                     let all = unapplied.len() == buffer.tab.sheet_cells.len();
                     let mut kept = buffer.clone();
                     kept.tab.sheet_cells = unapplied;
+                    kept.tab.sheet_formulas.retain(|(sheet, row, col, _)| {
+                        kept.tab
+                            .sheet_cells
+                            .iter()
+                            .any(|(s, r, c, _)| s == sheet && r == row && c == col)
+                    });
                     held.push(kept);
                     if all {
                         continue;
@@ -2736,7 +2909,9 @@ impl App {
     /// blind either, and an untitled buffer has no file to go to. Returns a
     /// line per file still unsaved; empty means everything is on disk.
     pub(super) fn save_tabs_for_exit(&mut self, only: Option<usize>) -> Vec<String> {
+        self.commit_notebook_edits(only);
         let cleanup = self.save_cleanup;
+        let langs = &self.language_prefs;
         use crate::widgets::editor::SaveOutcome;
         // The tabs of a file with a symbol tab mirror one text (#369): the
         // first write saves them all, and writing a second would read the
@@ -2835,7 +3010,7 @@ impl App {
             } else if ed.sheet.is_some() {
                 ed.sheet_save(false, false)
             } else {
-                ed.save_cleanup = cleanup;
+                ed.save_cleanup = save_cleanup_in(langs, cleanup, editor_scope_id(ed));
                 ed.save_to_disk()
             };
             let why = match outcome {
@@ -2906,6 +3081,7 @@ impl App {
         }
         match self.editor.revert_as_undo_step() {
             Ok(()) => {
+                self.sync_symbol_views();
                 self.sync_open_file_poll_mtime();
                 self.status = format!("Reverted {name}");
             }
@@ -2965,7 +3141,8 @@ impl App {
     /// error says why not, with the tab left as it was.
     pub(super) fn save_as(&mut self, path: &Path) -> Result<(), String> {
         use crate::widgets::editor::SaveOutcome;
-        self.editor.save_cleanup = self.save_cleanup;
+        let scope = path_scope_id(path);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         match self.editor.save_as(path) {
             Ok(SaveOutcome::Saved) => {
                 self.status = self.editor.status.clone();

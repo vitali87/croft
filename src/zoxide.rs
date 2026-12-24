@@ -14,11 +14,10 @@
 //!
 //! croft never installs zoxide on its own (#926). Launching croft fetches
 //! and runs nothing: when the binary is missing, the popup says so, shows
-//! the exact installer command and the rc file it would edit, and asks
-//! `[y/N]`. Only a `y` runs `install_in_background` (the official
-//! cross-platform installer, no root, installs to `~/.local/bin`; `pkg` on
-//! Termux). A failed attempt is remembered for the session with its reason,
-//! which the popup shows instead of retrying; another `y` tries again.
+//! the pinned release or Termux command and the rc file it would edit,
+//! and asks `[y/N]`. Only a `y` starts `install_in_background`. The last
+//! failure for that release and architecture survives restarts. Only
+//! another `y` retries it.
 //!
 //! The same consented step also wires zoxide's shell hook into the host's
 //! shell rc (`~/.zshrc` / `~/.bashrc`) so the terminal pane's `j` command
@@ -36,26 +35,25 @@ use std::process::Command;
 
 use crate::lsp::log_file;
 
-/// Official zoxide installer. Cross-platform (macOS + Linux), needs only
-/// `curl` + `sh`, and installs a static binary to `~/.local/bin` without
-/// root — the same destination `binary()` probes below.
-const INSTALL_SCRIPT: &str =
-    "curl -sSfL https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh | sh";
+mod installer;
 
-/// Termux installer. The official curl script can never run on a stock
-/// Termux: `curl` is not in the Termux bootstrap. `pkg` always is, zoxide
-/// is in the official Termux repo, and a `pkg` install lands in
-/// `$PREFIX/bin` — on `PATH` and exec-permitted on every Termux build
-/// (Android blocks exec from `$HOME` on some of them).
-const TERMUX_INSTALL_SCRIPT: &str = "pkg install -y zoxide";
+pub(crate) use installer::available as install_available;
 
-/// Pick the installer for this host. The popup's install offer shows it
-/// verbatim, so the user sees exactly what `y` runs.
-pub fn install_script(termux: bool) -> &'static str {
-    if termux {
-        TERMUX_INSTALL_SCRIPT
-    } else {
-        INSTALL_SCRIPT
+/// The release and destination or exact Termux command shown before
+/// consent. Unsupported targets can use their system package manager.
+pub fn install_offer(termux: bool) -> Option<String> {
+    installer::offer(termux)
+}
+
+/// Read a recorded failure only when the popup discovers that zoxide
+/// is missing. Starting croft never triggers an install or a retry.
+pub fn restore_install_failure(termux: bool) {
+    if install_state() == InstallState::Idle
+        && let Some(home) = std::env::var_os("HOME")
+        && let Some(reason) = installer::previous_failure(Path::new(&home), termux)
+    {
+        set_outcome(reason);
+        set_install_state(InstallState::Failed);
     }
 }
 
@@ -136,14 +134,12 @@ const INIT_MARKER_END: &str = "# <<< croft zoxide (managed) <<<";
 /// append again. Matches every `zoxide init <shell> …` form.
 const INIT_SENTINEL: &str = "zoxide init";
 
-/// Absolute fallbacks probed after `PATH`, covering the default install
-/// dir used by the official script (`~/.local/bin`) plus the common
-/// Homebrew / system locations. Resolving an absolute path matters
-/// because a binary the background installer drops into `~/.local/bin`
-/// is not necessarily on croft's inherited `PATH`.
+/// Probe the managed copy, older installs and common system locations
+/// after PATH, which won't include a newly installed binary yet.
 fn fallback_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
+        paths.push(PathBuf::from(&home).join(".croft/bin/zoxide"));
         paths.push(
             PathBuf::from(&home)
                 .join(".local")
@@ -377,13 +373,22 @@ pub fn add_shell_hook() -> Option<String> {
     ensure_shell_init()
 }
 
-/// The managed block croft appends for `shell`: prepend `~/.local/bin` to
-/// `PATH` (so the binary croft drops there is reachable before the eval),
-/// then install zoxide's `cd` hook and the `j` command. Wrapped in marker
-/// comments and led by a blank line so it never fuses onto existing content.
+/// Preserve any working PATH install. A shell starting after a managed
+/// install may need the new directory or the older ~/.local/bin fallback.
 fn init_block(shell: &str) -> String {
     format!(
-        "\n{INIT_MARKER_START}\nexport PATH=\"$HOME/.local/bin:$PATH\"\neval \"$(zoxide init {shell} --cmd {ZOXIDE_CMD})\"\n{INIT_MARKER_END}\n"
+        r#"
+{INIT_MARKER_START}
+if ! command -v zoxide >/dev/null 2>&1; then
+    if [ -x "$HOME/.croft/bin/zoxide" ]; then
+        export PATH="$HOME/.croft/bin:$PATH"
+    else
+        export PATH="$HOME/.local/bin:$PATH"
+    fi
+fi
+eval "$(zoxide init {shell} --cmd {ZOXIDE_CMD})"
+{INIT_MARKER_END}
+"#
     )
 }
 
@@ -399,11 +404,32 @@ fn pending_init_block(shell: &str, existing: &str) -> Option<String> {
     Some(init_block(shell))
 }
 
+/// Replace an older croft-managed hook block in `existing` with the current
+/// [`init_block`], keeping everything outside the markers untouched (#926).
+/// Returns `None` when no croft-managed block is present (preserving
+/// user-written hooks) or when the managed block is already up to date.
+fn updated_managed_init_rc(shell: &str, existing: &str) -> Option<String> {
+    let start = existing.find(INIT_MARKER_START)?;
+    let rest = &existing[start..];
+    let end = start + rest.find(INIT_MARKER_END)? + INIT_MARKER_END.len();
+    let desired = init_block(shell);
+    let desired = desired.trim();
+    if &existing[start..end] == desired {
+        return None;
+    }
+    Some(format!(
+        "{}{desired}{}",
+        &existing[..start],
+        &existing[end..]
+    ))
+}
+
 /// Wire zoxide's shell hook into the host's shell rc so the terminal `j`
 /// command and the Cmd+Z popup share one database. Best-effort and
-/// idempotent: resolves `$SHELL`/`$HOME`, skips unsupported shells, and
-/// appends only when no `zoxide init` line is already present. Returns the
-/// rc file (`~/.bashrc`) when it appended the block, so the user is told.
+/// idempotent: resolves `$SHELL`/`$HOME`, skips unsupported shells, updates
+/// an older croft-managed block in place, and otherwise appends only when no
+/// `zoxide init` line is already present. Returns the rc file (`~/.bashrc`)
+/// when it wrote the block, so the user is told.
 fn ensure_shell_init() -> Option<String> {
     let Ok(shell_path) = std::env::var("SHELL") else {
         log_file::log("zoxide: $SHELL unset, skipping shell-init wiring");
@@ -421,6 +447,20 @@ fn ensure_shell_init() -> Option<String> {
     };
     let rc = PathBuf::from(home).join(rc_file_name(shell));
     let existing = std::fs::read_to_string(&rc).unwrap_or_default();
+    if let Some(updated) = updated_managed_init_rc(shell, &existing) {
+        match std::fs::write(&rc, updated.as_bytes()) {
+            Ok(()) => {
+                log_file::log(&format!(
+                    "zoxide: updated managed `{ZOXIDE_CMD}` shell init in {rc:?}"
+                ));
+                return rc_hint(Some(&shell_path));
+            }
+            Err(e) => log_file::log(&format!(
+                "zoxide: failed to update managed init in {rc:?}: {e}"
+            )),
+        }
+        return None;
+    }
     let block = pending_init_block(shell, &existing)?;
     match std::fs::OpenOptions::new()
         .create(true)
@@ -444,7 +484,7 @@ fn ensure_shell_init() -> Option<String> {
 }
 
 /// Why a failed installer run failed, in one line: the last non-blank line
-/// of its stderr (zoxide's script ends on `Error: …`), else its exit status.
+/// of pkg stderr, or its exit status if it wrote no message.
 fn failure_reason(stderr: &str, status: &str) -> String {
     stderr
         .lines()
@@ -469,51 +509,30 @@ pub fn install_in_background() {
         return;
     }
     std::thread::spawn(|| {
-        let script = install_script(crate::iterm2_inline::detect_termux());
-        // The outcome is logged, never discarded: a host where the
-        // installer can't run (e.g. it once piped curl on a stock
-        // Termux, which has no curl) used to fail in total silence
-        // while the popup claimed "installing".
-        let failure = match Command::new("sh").arg("-c").arg(script).output() {
-            Ok(out) if out.status.success() => {
-                log_file::log(&format!("zoxide: installer `{script}` succeeded"));
-                None
+        let termux = crate::iterm2_inline::detect_termux();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Err(error) = installer::install(termux, home.as_deref()) {
+            let reason = format!("{error:#}");
+            log_file::log(&format!("zoxide: install failed: {reason}"));
+            if let Some(home) = home {
+                installer::remember_failure(&home, termux, Some(&reason));
             }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                log_file::log(&format!(
-                    "zoxide: installer `{script}` exited {}: {}",
-                    out.status,
-                    stderr.trim()
-                ));
-                Some(failure_reason(&stderr, &out.status.to_string()))
-            }
-            Err(e) => {
-                log_file::log(&format!(
-                    "zoxide: installer `{script}` could not start: {e}"
-                ));
-                Some(format!("could not start sh: {e}"))
-            }
-        };
-        // Wire the shell hook only once the binary is actually resolvable,
-        // otherwise the `eval "$(zoxide init …)"` line errors on every shell
-        // start. `binary()` finds the freshly-installed `~/.local/bin` copy
-        // even though it is not yet on the login shell's PATH — which is why
-        // the appended block prepends that dir before the eval.
-        if binary().is_some() {
-            set_outcome(match ensure_shell_init() {
-                Some(rc) => format!(
-                    "zoxide installed; added its `{ZOXIDE_CMD}` hook to {rc} between the \"{INIT_MARKER_START}\" markers"
-                ),
-                None => String::from("zoxide installed"),
-            });
-            set_install_state(InstallState::Done);
-        } else {
-            set_outcome(failure.unwrap_or_else(|| {
-                String::from("the installer finished, but no zoxide binary was found")
-            }));
+            set_outcome(reason);
             set_install_state(InstallState::Failed);
+            return;
         }
+        if let Some(home) = home {
+            installer::remember_failure(&home, termux, None);
+        }
+        let outcome = match ensure_shell_init() {
+            Some(rc) => format!(
+                "zoxide installed, added its `{ZOXIDE_CMD}` hook to {rc} between the \"{INIT_MARKER_START}\" markers"
+            ),
+            None => String::from("zoxide installed"),
+        };
+        log_file::log(&outcome);
+        set_outcome(outcome);
+        set_install_state(InstallState::Done);
     });
 }
 
@@ -661,6 +680,7 @@ mod tests {
     #[test]
     fn init_block_and_idempotent_pending_guard() {
         let bash = init_block("bash");
+        assert!(bash.contains(r#"export PATH="$HOME/.croft/bin:$PATH""#));
         assert!(
             bash.contains("zoxide init bash --cmd j"),
             "must install the cd-hook and rename the command to `j`"
@@ -688,14 +708,35 @@ mod tests {
             None,
             "croft's own block must suppress a second append"
         );
+
+        let legacy = format!(
+            "alias ll='ls -la'\n\n{INIT_MARKER_START}\nexport PATH=\"$HOME/.local/bin:$PATH\"\neval \"$(zoxide init bash --cmd {ZOXIDE_CMD})\"\n{INIT_MARKER_END}\nexport KEEP=1\n"
+        );
+        let upgraded = updated_managed_init_rc("bash", &legacy)
+            .expect("legacy croft-managed hook must be upgraded in place");
+        assert!(upgraded.starts_with("alias ll='ls -la'\n\n"));
+        assert!(upgraded.ends_with("\nexport KEEP=1\n"));
+        assert!(upgraded.contains(r#"export PATH="$HOME/.croft/bin:$PATH""#));
+        assert_eq!(
+            updated_managed_init_rc("bash", &upgraded),
+            None,
+            "upgraded managed hook must be idempotent"
+        );
+        assert_eq!(
+            updated_managed_init_rc("zsh", "eval \"$(zoxide init zsh --cmd j)\"\n"),
+            None,
+            "user-written zoxide hooks must remain untouched"
+        );
     }
 
-    /// Selects the Termux `pkg` vs cross-platform curl installer and extracts the last
+    /// Selects the Termux `pkg` route and extracts the last
     /// non-blank stderr line (or exit status fallback) when installation fails (#926).
     #[test]
     fn installer_script_and_failure_reason() {
-        assert_eq!(install_script(true), TERMUX_INSTALL_SCRIPT);
-        assert_eq!(install_script(false), INSTALL_SCRIPT);
+        assert_eq!(
+            install_offer(true).as_deref(),
+            Some("y runs: pkg install -y zoxide")
+        );
 
         let stderr = "info: downloading\n\
                       Error: zoxide has not yet been packaged for your architecture (x86_64-unknown-linux-musl)\n\n";

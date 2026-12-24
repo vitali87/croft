@@ -42,7 +42,6 @@ pub use new_and_rename::create_folder_in;
 pub use new_and_rename::create_target_dir_for;
 pub use new_and_rename::rename_in;
 pub use new_and_rename::rename_target;
-pub use new_and_rename::validate_new_name;
 #[cfg(test)]
 use new_and_rename::*;
 pub(crate) use roots::RootListing;

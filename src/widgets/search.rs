@@ -17,6 +17,8 @@ mod replace;
 mod results;
 use crate::search::*;
 pub use replace::LastReplaceAll;
+#[cfg(unix)]
+pub(crate) use replace::file_inode;
 
 /// How far the Search panel's run got (#2608).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +27,9 @@ pub enum SearchProgress {
     Running,
     /// It looked at every file: the list is the whole answer.
     Finished,
+    /// It stopped at the multi-line hit cap: the list is partial, so Replace
+    /// All refuses to run until the query is narrowed.
+    Truncated,
     /// It was stopped before it looked at every file, when the panel left
     /// Search, or the workspace's folders changed after it ran: the list is
     /// not the whole answer, and coming back to Search runs it again.

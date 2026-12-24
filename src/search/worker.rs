@@ -16,6 +16,9 @@ pub enum SearchEvent {
     /// The run looked at every file (or its query was empty): its hits are
     /// all of them, so Replace All may go ahead.
     Done(u64),
+    /// The run hit the result cap before scanning every match: the hits so
+    /// far are incomplete, so Replace All refuses to run on them.
+    Truncated(u64),
     /// The run was stopped before it looked at every file, by a request
     /// that came after it: the hits so far are not all of them.
     Cancelled(u64),
@@ -178,6 +181,7 @@ pub(super) fn search_worker_loop_with(
         let filter_for_thread = filter.clone();
         let spawned = Job::spawn("search-scan", Start::Now, move || {
             let tx_for_emit = tx_for_thread.clone();
+            let budget = Arc::new(HitBudget::new(MAX_MULTILINE_HITS));
             // First, search the unsaved buffers in-memory and collect the set
             // of their canonical paths so the disk walk skips the stale copies.
             // Dirty buffers must respect the include/exclude filter too, so a
@@ -199,15 +203,22 @@ pub(super) fn search_worker_loop_with(
                 if !filter_for_thread.is_empty() && !filter_for_thread.allows(owner, path) {
                     continue;
                 }
-                collect_matches_in_text(path, content, &query_for_thread, opts, &mut buf_hits);
+                collect_matches_in_text_bounded(
+                    path,
+                    content,
+                    &query_for_thread,
+                    opts,
+                    Some(&budget),
+                    &mut buf_hits,
+                );
             }
             if !buf_hits.is_empty() {
                 let _ = tx_for_emit.send(SearchEvent::Hits(run, buf_hits));
             }
             // Every workspace root in order: one balanced Hits stream, one
-            // Done after the last root (#147).
+            // Done (or Truncated) after the last root (#147).
             for scan_root in &roots_for_thread {
-                if cancel_for_thread.load(Ordering::Relaxed) {
+                if cancel_for_thread.load(Ordering::Relaxed) || budget.is_truncated() {
                     break;
                 }
                 scan_root_fn(
@@ -220,12 +231,16 @@ pub(super) fn search_worker_loop_with(
                     Emit {
                         tx: tx_for_emit.clone(),
                         run,
+                        budget: budget.clone(),
                     },
                 );
             }
-            // A scan stopped part-way has not looked at every file.
+            // A scan stopped part-way or capped by the hit budget has not
+            // looked at every match.
             let result = if cancel_for_thread.load(Ordering::Relaxed) {
                 SearchEvent::Cancelled(run)
+            } else if budget.is_truncated() {
+                SearchEvent::Truncated(run)
             } else {
                 SearchEvent::Done(run)
             };
@@ -302,11 +317,13 @@ fn next_request(
     }
 }
 
-/// Where a scan sends one root's hits: the run they belong to.
+/// Where a scan sends one root's hits: the run they belong to and its shared
+/// hit budget.
 #[derive(Clone)]
 pub(super) struct Emit {
     tx: std::sync::mpsc::Sender<SearchEvent>,
     run: u64,
+    budget: Arc<HitBudget>,
 }
 
 impl Emit {
@@ -330,7 +347,15 @@ fn scan_root(
     filter: &PathFilter,
     emit: Emit,
 ) {
-    search_workspace_streaming_filtered(root, query, opts, cancel, skip, filter, move |batch| {
-        emit.send(batch)
-    });
+    let budget = emit.budget.clone();
+    search_workspace_streaming_bounded(
+        root,
+        query,
+        opts,
+        cancel,
+        skip,
+        filter,
+        &budget,
+        move |batch| emit.send(batch),
+    );
 }

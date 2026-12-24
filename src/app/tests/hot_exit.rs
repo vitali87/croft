@@ -414,6 +414,23 @@ fn settings_input_prompts_and_connect_dialog_are_announced() {
     );
     app.settings_editor.as_mut().unwrap().target = crate::config_layers::LayerKind::Workspace;
     assert_eq!(app.a11y_snapshot().focus, "Settings, writing to workspace");
+
+    // Opening a choice picker over the settings editor speaks the picker and
+    // updates as the user moves through choices.
+    app.settings_editor
+        .as_mut()
+        .unwrap()
+        .set_query(String::from("locale"));
+    app.handle_settings_editor_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.list_picker.is_some() && app.settings_editor.is_some());
+    let first_choice = app.a11y_snapshot();
+    assert_eq!(first_choice.focus, "Language");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    let second_choice = app.a11y_snapshot();
+    assert_eq!(second_choice.focus, "Language");
+    assert_ne!(first_choice.item, second_choice.item);
+    app.list_picker = None;
     app.settings_editor = None;
 
     // One-line prompt does not re-read typed input.
@@ -1372,6 +1389,7 @@ fn hot_exit_holds_second_copy_of_duplicate_file_and_restores_other_buffers() {
             scroll_col: 0,
             unsaved_text: Some(String::from("zbravo\n")),
             sheet_cells: Vec::new(),
+            sheet_formulas: Vec::new(),
             workbook_coordinates: false,
         },
         disk_stamp: None,
@@ -1462,6 +1480,7 @@ fn a_backup_at_this_crofts_own_path_is_moved_aside_before_restoring() {
             scroll_col: 0,
             unsaved_text: Some(String::from("zbravo\n")),
             sheet_cells: Vec::new(),
+            sheet_formulas: Vec::new(),
             workbook_coordinates: false,
         },
         disk_stamp: None,
@@ -1827,6 +1846,81 @@ fn hot_exit_retains_unplaceable_xlsx_cells_across_missing_shrunk_renamed_and_cor
             "the missing-sheet cell stays backed up: {cells:?}"
         );
     }
+}
+
+/// Undoing a confirmed xlsx formula overwrite and then recovering via hot exit
+/// or update relaunch must preserve the restored `<f>` formula definition
+/// rather than saving it back as a literal string.
+#[test]
+fn hot_exit_preserves_restored_xlsx_formula_after_undo_of_confirmed_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path = crate::sheet::tests::formatted_report_with_grid(
+        dir.path(),
+        "formula_hot_exit.xlsx",
+        false,
+        "",
+        Some(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c><c r="B1" t="inlineStr"><is><t>Calc</t></is></c></row>
+        <row r="2"><c r="A2"><v>5</v></c><c r="B2"><f>A2*2</f><v>10</v></c></row>
+        </sheetData></worksheet>"#,
+        ),
+    );
+    let mut app = with_hot_exit(App::new(dir.path().to_path_buf()).unwrap(), cache.path());
+    app.editor.open(&path).unwrap();
+
+    // Overwrite formula B2 (body row 0, col 1) and confirm save.
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_cell(&mut app, "99");
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("formula"));
+    app.save();
+    assert!(!app.editor.dirty, "{}", app.status);
+
+    // Undo back to the formula without saving yet, then settle hot exit and
+    // capture session state for an update relaunch.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    let relaunch_state = app.capture_session_state();
+    settle_hot_exit(&mut app);
+    drop(app);
+
+    // 1. Recover via hot exit and save: B2 must be written back as a real formula.
+    let mut hot = with_hot_exit(App::new(dir.path().to_path_buf()).unwrap(), cache.path());
+    hot.restore_hot_exit();
+    assert!(tab_for(&hot, &path).dirty);
+    hot.save();
+    assert!(!hot.editor.dirty, "{}", hot.status);
+    let wb = crate::sheet::test_xlsx::read(&path).unwrap();
+    let ws = wb.sheet_by_name("Report").unwrap();
+    let b2 = ws.cell((2u32, 2u32)).unwrap();
+    assert!(b2.is_formula(), "hot-exit recovery must restore <f>");
+    assert_eq!(b2.formula(), "A2*2");
+
+    // 2. Also verify update-relaunch session state preserves the formula when
+    // the file on disk still holds the literal overwrite.
+    let mut overwrite_app = App::new(dir.path().to_path_buf()).unwrap();
+    overwrite_app.editor.open(&path).unwrap();
+    overwrite_app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_cell(&mut overwrite_app, "99");
+    overwrite_app.save();
+    overwrite_app.save();
+    drop(overwrite_app);
+
+    let mut relaunch = App::new(dir.path().to_path_buf()).unwrap();
+    assert!(relaunch.apply_session_state(&relaunch_state).is_empty());
+    assert!(tab_for(&relaunch, &path).dirty);
+    relaunch.save();
+    assert!(!relaunch.editor.dirty, "{}", relaunch.status);
+    let wb2 = crate::sheet::test_xlsx::read(&path).unwrap();
+    let ws2 = wb2.sheet_by_name("Report").unwrap();
+    let b2_relaunch = ws2.cell((2u32, 2u32)).unwrap();
+    assert!(
+        b2_relaunch.is_formula(),
+        "update-relaunch recovery must restore <f>"
+    );
+    assert_eq!(b2_relaunch.formula(), "A2*2");
 }
 
 /// A comment longer than the line on disk it replaces (#862): a restore
