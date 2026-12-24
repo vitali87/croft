@@ -106,11 +106,30 @@ impl<T: Send + 'static> Job<T> {
         start: Start,
         work: impl FnOnce(&std::sync::atomic::AtomicBool) -> T + Send + 'static,
     ) -> std::io::Result<Self> {
+        Self::spawn_cancellable(name, start, move |flag| work(&flag))
+    }
+
+    /// Like [`Job::spawn_stoppable`], handing `work` a cloned [`Arc`] flag so
+    /// parallel worker threads (such as Fleet Run) can share the cancel signal
+    /// while still returning partial results after [`Job::request_stop`] (#1040).
+    pub fn spawn_cancellable(
+        name: &str,
+        start: Start,
+        work: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
+    ) -> std::io::Result<Self> {
         let unwanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = unwanted.clone();
-        let mut job = Self::spawn(name, start, move || work(&flag))?;
+        let mut job = Self::spawn(name, start, move || work(flag))?;
         job.unwanted = Some(unwanted);
         Ok(job)
+    }
+
+    /// Signal a stoppable/cancellable job to stop early while keeping the
+    /// receiver open so any partial result it returns can still be collected.
+    pub fn request_stop(&self) {
+        if let Some(unwanted) = &self.unwanted {
+            unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// A job that has already finished with `value`: for work that failed

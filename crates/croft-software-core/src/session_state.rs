@@ -6,6 +6,34 @@ use serde::{Deserialize, Serialize};
 /// One pending cell edit in an xlsx workbook: `(sheet_name, row, col, value)`.
 pub type SheetCellEdit = (String, usize, usize, String);
 
+/// Formula definition captured from an overwritten `<f>` element so undoing
+/// across a confirmed formula overwrite restores the original formula cell
+/// rather than a cached number or plain inline string.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedFormula {
+    /// Preserved `<f>` attributes (`t="array"`, `ref="..."`, `ca="1"`, etc.),
+    /// with shared-formula `t="shared"`, `si`, and shared `ref` stripped once
+    /// expanded into a standalone formula.
+    pub attrs: Vec<(String, String)>,
+    /// Formula text without leading `=` (empty for `<f t="dataTable" .../>`).
+    pub text: String,
+}
+
+/// Restored xlsx formula queued for save alongside a [`SheetCellEdit`] in hot
+/// exit or update relaunch backups: `(sheet name, row, col, saved_formula)`.
+pub type SheetFormulaEdit = (String, usize, usize, SavedFormula);
+
+impl SavedFormula {
+    pub fn byte_len(&self) -> usize {
+        self.text.len()
+            + self
+                .attrs
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+    }
+}
+
 /// One open editor tab, captured so a re-exec into a freshly-installed
 /// croft binary can reopen the file at the same cursor + scroll position.
 /// `unsaved_text` is `Some` only when the buffer is dirty, so an in-place
@@ -25,6 +53,10 @@ pub struct OpenTabState {
     /// its edits as `unsaved_text` instead, the text its save would write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheet_cells: Vec<SheetCellEdit>,
+    /// Restored xlsx formulas queued for save alongside `sheet_cells`, so hot
+    /// exit and update relaunch keep formula definitions across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_formulas: Vec<SheetFormulaEdit>,
     /// Cell offsets include the worksheet origin (row zero is Excel row 2
     /// since row 1 is the header). Old saves were relative to the value range.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -117,6 +149,7 @@ impl SessionState {
             tab.dirty = false;
             tab.unsaved_text = None;
             tab.sheet_cells.clear();
+            tab.sheet_formulas.clear();
         }
         self.active_tab = active
             .and_then(|p| self.tabs.iter().position(|t| t.path.as_ref() == Some(&p)))
@@ -346,6 +379,7 @@ mod tests {
                     dirty: false,
                     unsaved_text: None,
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 },
                 OpenTabState {
@@ -357,6 +391,7 @@ mod tests {
                     dirty: true,
                     unsaved_text: Some(String::from("edited\nbody")),
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 },
             ],

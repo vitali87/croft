@@ -798,6 +798,18 @@ impl App {
                     move |root| crate::git::delete_remote_tag(root, &remote, &name),
                 );
             }
+            InputPurpose::ForceDeleteBranch { root, name, tip } => {
+                self.close_input_prompt();
+                if self.scm_root() != root {
+                    self.status = format!("Repository changed. Kept branch '{name}'");
+                    return;
+                }
+                if self.repo_git_busy() {
+                    return;
+                }
+                let r = crate::git::force_delete_branch(&root, &name, &tip);
+                self.run_scm_op("branch -D", r, "Deleted branch", "Delete branch");
+            }
             InputPurpose::ViewerConsent { key, path } => {
                 // The user allowed the viewer's extension; record it and
                 // resume the open that asked. The viewer is looked up first:
@@ -1000,7 +1012,13 @@ impl App {
                     && let Some(action) = q.actions.get(index).cloned()
                 {
                     self.status = format!("{}: {}", q.server, action.title);
-                    let _ = q.reply.send(Some(action));
+                    match q.reply {
+                        LspAnswer::Message(reply) => {
+                            let _ = reply.send(Some(action));
+                        }
+                        LspAnswer::Edit(edit) if index == 1 => self.commit_server_edit(*edit),
+                        LspAnswer::Edit(_) => {}
+                    }
                 }
             }
             ListPurpose::AgentLaneFile => {
@@ -1211,9 +1229,18 @@ impl App {
             ListPurpose::LaunchInput => {
                 self.answer_input(row.id.clone());
             }
-            ListPurpose::StepInTarget => {
+            ListPurpose::StepInTarget { inspection } => {
                 if let Ok(target) = row.id.parse::<i64>() {
-                    self.debug_step_into(Some(target));
+                    if self
+                        .debug
+                        .sessions
+                        .focused()
+                        .is_some_and(|s| s.matches_step_in_inspection(inspection))
+                    {
+                        self.debug_step_into(Some(target));
+                    } else {
+                        self.status = "The paused frame changed. Reopen Step Into Target.".into();
+                    }
                 }
             }
             ListPurpose::DebugConfigRequest => {
@@ -1412,7 +1439,31 @@ impl App {
                     self.set_quick_input_position(*pos);
                 }
             }
+            ListPurpose::SettingChoice => {
+                if let Some(key) = self
+                    .settings_editor
+                    .as_ref()
+                    .and_then(|editor| editor.selected_row())
+                    .map(|row| row.key.clone())
+                {
+                    self.submit_setting_value(&key, &row.id);
+                }
+            }
             ListPurpose::Settings => {
+                if row.id == "cmd:open_settings_editor" {
+                    self.open_settings_editor();
+                    return;
+                }
+                if let Some(key) = row.id.strip_prefix("setting:") {
+                    self.open_settings_editor();
+                    if let Some(editor) = self.settings_editor.as_mut() {
+                        editor.set_query(key.into());
+                        if editor.selected_row().is_some_and(|row| row.key == key) {
+                            self.edit_selected_setting(false);
+                        }
+                    }
+                    return;
+                }
                 if !self.try_toggle_higher_layer_setting(&row.id) {
                     match row.id.as_str() {
                         "toggle:format_on_save" => self.toggle_format_on_save(),
@@ -1424,6 +1475,8 @@ impl App {
                         "toggle:inline_blame" => self.toggle_inline_blame(),
                         "toggle:indent_guides" => self.toggle_indent_guides(),
                         "toggle:bracket_colors" => self.toggle_bracket_colors(),
+                        "toggle:word_wrap" => self.cycle_word_wrap_default(),
+                        "toggle:minimap" => self.toggle_minimap(),
                         "toggle:render_whitespace" => self.toggle_render_whitespace(),
                         "toggle:line_numbers" => self.cycle_line_numbers(),
                         "toggle:vim_mode" => self.toggle_vim_mode(),
@@ -1589,6 +1642,9 @@ impl App {
     }
 
     pub(super) fn handle_list_picker_key(&mut self, key: KeyEvent) {
+        if self.reset_picker_shortcut(key) {
+            return;
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => {
                 self.dismiss_list_picker();

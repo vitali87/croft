@@ -252,16 +252,16 @@ impl Editor {
             self.force_text = false;
             self.force_log = false;
         }
-        // Why a `.sarif` file is showing as text, when it is: the text path
-        // below reports it instead of a bare "Opened".
-        let mut sarif_refusal = None;
+        // Why a `.sarif` or over-grid-cap CSV/TSV file is showing as text,
+        // when it is: the text path below reports it instead of a bare "Opened".
+        let mut text_refusal = None;
         if !self.force_text {
             // SARIF results viewer (#577). A log that does not load (bad
             // JSON, another SARIF version) opens as text with the reason.
             if crate::sarif::view::extension_is_sarif(ext) {
                 match self.open_sarif(path) {
                     Ok(()) => return Ok(()),
-                    Err(e) => sarif_refusal = Some(e.to_string()),
+                    Err(e) => text_refusal = Some(e.to_string()),
                 }
             }
             // Rendered ANSI log (#257): a colour-bearing log paints through
@@ -273,7 +273,11 @@ impl Editor {
             }
             // Media (#183): header-probed info card; junk with a media
             // extension falls through to the binary path.
-            if crate::media::extension_is_media(ext) && self.open_media_preview(path).is_ok() {
+            // A TypeScript source must not pay for a media probe. Transport
+            // streams use the signature check below on the normal read.
+            let media_ext =
+                crate::media::extension_is_media(ext) && !ext.eq_ignore_ascii_case("ts");
+            if media_ext && self.open_media_preview(path).is_ok() {
                 return Ok(());
             }
             // SQLite (#182): by extension here, by magic below.
@@ -360,12 +364,30 @@ impl Editor {
                     return Ok(());
                 }
                 // Same fall-through for a workbook/CSV that does not parse
-                // as its extension claims (#174) — but ONLY for parse
-                // failures. A SIZE refusal ("too large") is a deliberate
-                // cap, and rerouting it into the text path would silently
-                // bypass the guard the cap exists to enforce (#188 review).
+                // as its extension claims (#174). Binary workbooks keep their
+                // size refusal (#188 review); plain-text CSV/TSV files over
+                // the 25 MB grid cap fall through to the text editor with an
+                // explicit notice (#1003), still bounded by the 50 MB text cap.
                 match self.open_sheet(path) {
                     Err(e) if refusal(&e) == Some(Refusal::NotItsFormat) => {}
+                    Err(e)
+                        if refusal(&e) == Some(Refusal::PastCap)
+                            && matches!(
+                                crate::sheet::sheet_kind_from_ext(ext),
+                                Some(crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv)
+                            ) =>
+                    {
+                        let kind_label = if ext.eq_ignore_ascii_case("tsv") {
+                            "TSV"
+                        } else {
+                            "CSV"
+                        };
+                        text_refusal = Some(format!(
+                            "{kind_label} over {} MB grid limit",
+                            crate::sheet::CSV_BYTES_CAP / (1024 * 1024)
+                        ));
+                        self.route_note = Some((path.to_path_buf(), e.to_string()));
+                    }
                     other => return other,
                 }
             }
@@ -377,6 +399,14 @@ impl Editor {
             // BINARY file opens fine (#172). Only text — which the
             // editor genuinely must hold in memory — keeps the guard.
             let head = read_file_head(path)?;
+            if !self.force_text
+                && crate::media::has_media_magic(&head)
+                && self
+                    .open_media_preview_from_bytes(path, &head, meta.len())
+                    .is_ok()
+            {
+                return Ok(());
+            }
             // A gzip is judged by what it decompresses to, not by its own
             // size (#1469): a 60 MiB rotated log can hold far less than
             // the decompressed-size cap.
@@ -422,6 +452,14 @@ impl Editor {
             anyhow::bail!("File too large ({} bytes)", meta.len());
         }
         let bytes = std::fs::read(path)?;
+        if !self.force_text
+            && crate::media::has_media_magic(&bytes)
+            && self
+                .open_media_preview_from_bytes(path, &bytes, bytes.len() as u64)
+                .is_ok()
+        {
+            return Ok(());
+        }
         // Content routing (#174): the extension gave no answer, or lied
         // and fell through above. Try the sniffed kind's viewer; any
         // failure falls back to the text/binary path below, whose hex
@@ -511,7 +549,7 @@ impl Editor {
             }
             _ => {}
         }
-        self.load_text(path, &bytes, sarif_refusal)
+        self.load_text(path, &bytes, text_refusal)
     }
 
     /// A file that does not exist yet, in a folder that does: an empty text
@@ -540,7 +578,7 @@ impl Editor {
         &mut self,
         path: &Path,
         bytes: &[u8],
-        sarif_refusal: Option<String>,
+        text_refusal: Option<String>,
     ) -> Result<()> {
         // Decode with the file's BOM-declared encoding if it has one, else
         // the one the user last picked for it, the `.editorconfig` charset or
@@ -589,7 +627,11 @@ impl Editor {
         self.final_newline = text.ends_with(['\n', '\r']);
         // Detect the file's line-ending style before normalisation so a save
         // preserves it (and the status bar reports it).
-        self.eol = LineEnding::detect(&text);
+        self.detected_eol = LineEnding::detect(&text);
+        if changed_file {
+            self.eol_override = None;
+            self.indent_override = None;
+        }
         self.lines = split_into_lines(&text);
         // The map described the text that was just replaced (#349). Clearing
         // is the safe direction: an unknown line is correct, a line credited
@@ -606,12 +648,7 @@ impl Editor {
         // file whose current content disagrees is exactly the case the
         // property exists to fix.
         self.editorconfig = editorconfig;
-        if let Some(eol) = self.editorconfig.eol {
-            self.eol = match eol {
-                crate::editorconfig::Eol::Lf => LineEnding::Lf,
-                crate::editorconfig::Eol::Crlf => LineEnding::Crlf,
-            };
-        }
+        self.eol = self.effective_eol();
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.scroll_sub = 0;
@@ -675,6 +712,7 @@ impl Editor {
         self.selection = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.last_edit_kind = None;
         // A same-path reload (the FS-sync sweep after another pane saves the
         // file, an agent or formatter rewriting it, a revert) keeps the
@@ -698,15 +736,17 @@ impl Editor {
         // this a restore-then-reload keeps rendering the stale diff.
         self.clear_viewers();
         self.markdown_preview = kept_preview;
-        self.status = match sarif_refusal {
-            Some(why) => format!("Opened {} as text: {why}", path.display()),
-            None => format!("Opened {}", path.display()),
-        };
+        self.route_note = None;
+        self.text_refusal = text_refusal;
+        self.status = self
+            .fallback_open_status(path.display())
+            .unwrap_or_else(|| format!("Opened {}", path.display()));
         // The buffer now matches disk; bump the edit seq so the LSP doc sync
         // sees the new content (an external reload lands here too, and without
         // the bump the server keeps analysing the old text and never sends
         // fresh semantic tokens — codeberg issue #39).
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         // A same-path reload diffs the marks across the new text; opening a
         // different file only clamps its marks and seeds its shadow.
         self.sync_bookmarks_to_buffer();
@@ -871,6 +911,7 @@ impl Editor {
         }
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.selection = None;
         self.provenance = crate::provenance::Provenance::new();
         self.folded.clear();
@@ -917,7 +958,8 @@ impl Editor {
         // new encoding must not carry the previous one's BOM answer over.
         self.bom = encoding_rs::Encoding::for_bom(&bytes).is_some();
         self.final_newline = text.ends_with(['\n', '\r']);
-        self.eol = LineEnding::detect(&text);
+        self.detected_eol = LineEnding::detect(&text);
+        self.eol = self.effective_eol();
         self.lines = split_into_lines(&text);
         // The map described the text that was just replaced (#349). Clearing
         // is the safe direction: an unknown line is correct, a line credited
@@ -931,6 +973,7 @@ impl Editor {
         // OLD encoding, silently discarding the re-decode.
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.scroll = 0;
@@ -951,6 +994,7 @@ impl Editor {
         self.git_baseline_for = None;
         self.git_index_for = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         self.sync_bookmarks_to_buffer();
         self.recompute_highlights();
         Ok(())
@@ -1381,6 +1425,17 @@ impl Editor {
     }
 
     pub(super) fn save_to_disk_for(&mut self, reason: SaveReason) -> Result<SaveOutcome> {
+        let _sync_lock = self
+            .path
+            .as_deref()
+            .filter(|p| crate::config_sync::is_syncable_config_path(p))
+            .map(|p| {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                crate::config_sync::lock_file(p)
+            })
+            .transpose()?;
         if self.disk_changed_externally() {
             // A file deleted on disk holds no external edit to clobber, so an
             // explicit save puts it back, as VS Code does (#900). Auto save
@@ -1405,6 +1460,17 @@ impl Editor {
     /// buffer with both problems still reports `EncodingLoss` here and needs
     /// `lossy_save_armed` on top.
     pub fn save_to_disk_force(&mut self) -> Result<SaveOutcome> {
+        let _sync_lock = self
+            .path
+            .as_deref()
+            .filter(|p| crate::config_sync::is_syncable_config_path(p))
+            .map(|p| {
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                crate::config_sync::lock_file(p)
+            })
+            .transpose()?;
         self.write_buffer_to_disk(SaveReason::Explicit)
     }
 
@@ -1418,6 +1484,8 @@ impl Editor {
             self.disk_stamp,
             self.disk_conflict,
             std::mem::take(&mut self.scratch),
+            self.editorconfig,
+            self.eol,
         );
         self.disk_stamp = Self::disk_stamp_of(path);
         self.disk_conflict = false;
@@ -1430,7 +1498,14 @@ impl Editor {
                 self.set_language(lang);
             }
         } else {
-            (self.path, self.disk_stamp, self.disk_conflict, self.scratch) = kept;
+            (
+                self.path,
+                self.disk_stamp,
+                self.disk_conflict,
+                self.scratch,
+                self.editorconfig,
+                self.eol,
+            ) = kept;
         }
         outcome
     }
@@ -1533,7 +1608,7 @@ impl Editor {
 
     /// Whether [`Self::document_text`] ends in a newline: the file has one
     /// and the buffer is not empty, which a save writes as nothing.
-    pub(super) fn sends_final_newline(&self) -> bool {
+    pub(crate) fn sends_final_newline(&self) -> bool {
         self.final_newline
             && (self.lines.len() > 1 || self.lines.first().is_some_and(|l| !l.is_empty()))
     }
@@ -1609,6 +1684,14 @@ impl Editor {
     }
 
     pub(super) fn write_buffer_to_disk(&mut self, reason: SaveReason) -> Result<SaveOutcome> {
+        if self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| md.notebook_editing.is_some())
+            && !self.commit_notebook_edit()
+        {
+            anyhow::bail!("Could not save the edited notebook cell");
+        }
         // Preview tabs (image/PDF, sheet, diff, hex) hold the whole-
         // buffer-swap PLACEHOLDER in `lines`, not the file's content:
         // serialising it truncated the previewed file to nothing (#185).
@@ -1680,6 +1763,7 @@ impl Editor {
         // The next keystroke opens a fresh undo step: coalescing across the
         // save point would make one Cmd+Z discard work from both sides.
         self.last_edit_kind = None;
+        self.detected_eol = self.eol;
         self.status = format!("Saved {}", path.display());
         // The buffer now matches disk, so this is the new sync point and any
         // prior conflict is resolved.
@@ -1723,6 +1807,14 @@ impl Editor {
     /// fixes applied to the buffer first, as a save applies them. None when
     /// writing them would lose characters (see `SaveOutcome::EncodingLoss`).
     pub fn prepare_bytes_for_save(&mut self) -> Option<Vec<u8>> {
+        if self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| md.notebook_editing.is_some())
+            && !self.commit_notebook_edit()
+        {
+            return None;
+        }
         self.apply_editorconfig_on_save(SaveReason::Explicit);
         let content = self.content_for_disk();
         let (encoded, had_errors) = self.encode_for_disk(&content);
@@ -1795,6 +1887,9 @@ impl Editor {
     /// noisy diff. A `.editorconfig` value wins over the global one for its
     /// file, either way, as it does for indentation.
     pub(super) fn apply_editorconfig_on_save(&mut self, reason: SaveReason) -> bool {
+        // Re-resolve `.editorconfig` at save time so a newly added or edited
+        // `.editorconfig` applies to already-open tabs immediately (#992).
+        self.refresh_editorconfig();
         let mut changed = false;
         let trim_whitespace = self
             .editorconfig
@@ -1855,6 +1950,39 @@ impl Editor {
         self.mark_buffer_changed();
         self.recompute_highlights();
         true
+    }
+
+    /// Effective line ending in precedence order: manual status-bar override,
+    /// `.editorconfig` `end_of_line`, then the last line ending read or written (#992).
+    fn effective_eol(&self) -> LineEnding {
+        self.eol_override.unwrap_or(match self.editorconfig.eol {
+            Some(crate::editorconfig::Eol::Lf) => LineEnding::Lf,
+            Some(crate::editorconfig::Eol::Crlf) => LineEnding::Crlf,
+            None => self.detected_eol,
+        })
+    }
+
+    /// Re-resolve `.editorconfig` for this buffer's path (#992). Returns `true`
+    /// when the resolved properties or effective line ending changed. Explicit
+    /// status-bar overrides (`indent_override`, `eol_override`) remain above
+    /// `.editorconfig`.
+    pub fn refresh_editorconfig(&mut self) -> bool {
+        if self.scratch || self.has_non_text_view() {
+            return false;
+        }
+        let Some(path) = self.path.as_deref() else {
+            return false;
+        };
+        let next = crate::editorconfig::for_file(path);
+        let prev_props = self.editorconfig;
+        let prev_eol = self.eol;
+        self.editorconfig = next;
+        self.eol = self.effective_eol();
+        if prev_props.indent_width != next.indent_width || prev_props.use_spaces != next.use_spaces
+        {
+            self.hscroll_content_cols = [None; 2];
+        }
+        prev_props != next || prev_eol != self.eol
     }
 
     /// The `.editorconfig` properties in force for this buffer.
@@ -1919,18 +2047,10 @@ pub fn decode_blob(bytes: &[u8], enc: &'static encoding_rs::Encoding) -> Option<
     Some(enc.decode(bytes).0.into_owned())
 }
 
-/// Open nonblocking before checking the descriptor. A replacement FIFO
-/// must never stall the editor, even if the path was a regular file earlier.
-pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Read bounded text bytes from an already-opened file descriptor, verifying
+/// it is a regular file within `MAX_FILE_BYTES`.
+pub fn read_regular_text_file(file: std::fs::File) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return Err(std::io::Error::other(
@@ -1945,6 +2065,19 @@ pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// Open nonblocking before checking the descriptor. A replacement FIFO
+/// must never stall the editor, even if the path was a regular file earlier.
+pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    read_regular_text_file(opts.open(path)?)
 }
 
 /// A file's text decoded the way the editor decodes it on open (a byte-order

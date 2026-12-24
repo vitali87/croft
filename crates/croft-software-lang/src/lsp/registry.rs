@@ -187,7 +187,7 @@ mod tests {
         let r = ServerRegistry::with_defaults();
         let py_names: Vec<_> = r.for_extension("py").iter().map(|s| s.name).collect();
         assert_eq!(py_names, ["ty", "basedpyright", "ruff"]);
-        assert_eq!(r.for_extension("tsx").len(), 1);
+        assert_eq!(r.for_extension("tsx").len(), 2);
         assert_eq!(r.for_extension("tsx")[0].name, "vtsls");
         assert_eq!(r.for_extension("rs")[0].name, "rust-analyzer");
         assert_eq!(r.for_extension("go")[0].name, "gopls");
@@ -214,7 +214,21 @@ mod tests {
             Language::JAVASCRIPT,
             Language::JSX,
         ] {
-            assert_eq!(r.for_language(lang), &[ServerConfig::vtsls()]);
+            let servers = r.for_language(lang);
+            assert_eq!(servers.len(), 2);
+            assert_eq!(servers[0], ServerConfig::vtsls());
+            let eslint = &servers[1];
+            assert_eq!(eslint.name, "vscode-eslint-language-server");
+            assert_eq!(eslint.command, eslint.name);
+            assert_eq!(eslint.args, ["--stdio"]);
+            assert!(matches!(
+                &eslint.provision,
+                Some(Provision::Npm {
+                    package: "@t1ckbase/vscode-langservers-extracted",
+                    version: Some("2.0.1"),
+                    bin: "vscode-eslint-language-server"
+                })
+            ));
         }
         assert_eq!(
             r.for_language(Language::RUST),

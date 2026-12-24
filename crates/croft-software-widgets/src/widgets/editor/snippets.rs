@@ -10,9 +10,14 @@ impl Editor {
     }
 
     /// Abandon any active snippet session (a structural key moved the caret
-    /// away, so Tab should return to its normal meaning).
+    /// away, so Tab should return to its normal meaning). Collapses any
+    /// mirror carets placed for the active repeated stop (#914).
     pub fn cancel_snippet(&mut self) {
-        self.snippet = None;
+        if let Some(sess) = self.snippet.take()
+            && sess.current.len() > 1
+        {
+            self.collapse_carets();
+        }
     }
 
     /// [`Self::expand_snippet_with`] knowing only this buffer's variables.
@@ -36,6 +41,19 @@ impl Editor {
             "TM_FILEPATH" => lossy(path.map(Path::as_os_str)),
             "TM_SELECTED_TEXT" | "SELECTION" => self.selection_text(),
             "TM_CURRENT_LINE" => self.lines.get(self.cursor_row).cloned().unwrap_or_default(),
+            "TM_CURRENT_WORD" => self
+                .word_at(self.cursor_row, self.cursor_col)
+                .or_else(|| {
+                    self.cursor_col
+                        .checked_sub(1)
+                        .and_then(|c| self.word_at(self.cursor_row, c))
+                })
+                .and_then(|(s, e)| {
+                    self.lines
+                        .get(self.cursor_row)
+                        .map(|l| l.chars().skip(s).take(e - s).collect())
+                })
+                .unwrap_or_default(),
             "TM_LINE_INDEX" => self.cursor_row.to_string(),
             "TM_LINE_NUMBER" => (self.cursor_row + 1).to_string(),
             "LINE_COMMENT" => self.line_comment_marker().unwrap_or_default().to_string(),
@@ -71,10 +89,14 @@ impl Editor {
         group: Option<u64>,
     ) {
         self.snippet = None;
+        self.collapse_carets();
         for _ in 0..prefix_len {
             self.backspace_in(group);
         }
-        let start = (self.cursor_row, self.cursor_col);
+        let start = self
+            .selection
+            .filter(|s| s.has_area())
+            .map_or((self.cursor_row, self.cursor_col), |s| s.normalised().0);
         let indent: String = self
             .lines
             .get(start.0)
@@ -123,117 +145,123 @@ impl Editor {
         self.insert_str_as_in(&inserted, crate::provenance::Seat::Generated, group);
         let end = (self.cursor_row, self.cursor_col);
 
-        let mut abs: std::collections::VecDeque<(usize, usize, usize)> = parsed
-            .stops
-            .iter()
-            .map(|s| {
-                let (ld, col) = crate::snippets::offset_to_line_col(&parsed.text, s.offset);
-                let col = col + grow * leading_tabs(body_lines[ld], col);
-                let row = start.0 + ld;
-                let c = if ld == 0 {
-                    start.1 + col
-                } else {
-                    indent_len + col
-                };
-                (row, c, s.len)
-            })
-            .collect();
-        // Per the LSP/VS Code snippet grammar, a snippet with stops but no
-        // explicit `$0` has an implicit final stop at the end of the inserted
-        // text, so Tab after the last placeholder jumps to the end instead of
-        // indenting mid-line (#1023).
-        if !abs.is_empty()
-            && !parsed.stops.iter().any(|s| s.num == 0)
-            && abs.back() != Some(&(end.0, end.1, 0))
-        {
-            abs.push_back((end.0, end.1, 0));
-        }
-        let Some(first) = abs.pop_front() else {
-            return; // no stops: leave the caret at the end of the insertion
+        let to_buf_pos = |offset: usize| -> (usize, usize) {
+            let (ld, col) = crate::snippets::offset_to_line_col(&parsed.text, offset);
+            let col = col + grow * leading_tabs(body_lines[ld], col);
+            let row = start.0 + ld;
+            let c = if ld == 0 {
+                start.1 + col
+            } else {
+                indent_len + col
+            };
+            (row, c)
         };
-        self.place_at_snippet_stop(first);
-        if !abs.is_empty() {
+        let mut stops: std::collections::VecDeque<SnippetStopGroup> = Default::default();
+        for repeated in parsed.stops.chunk_by(|a, b| a.num == b.num) {
+            let mut ranges: Vec<_> = repeated
+                .iter()
+                .map(|s| EditorSelection {
+                    anchor: to_buf_pos(s.offset),
+                    head: to_buf_pos(s.offset + s.len),
+                })
+                .collect();
+            // $0 is an exit position. Never leave extra carets behind.
+            if repeated[0].num == 0 {
+                ranges.truncate(1);
+            }
+            stops.push_back(ranges);
+        }
+        // An implicit $0 lands after the entire insertion (#1023). Even
+        // when the last repeat touches the end, Tab must exit the group.
+        let exit = EditorSelection::new(end.0, end.1);
+        if parsed.stops.last().is_some_and(|s| s.num != 0)
+            && stops.back().is_some_and(|last| last.as_slice() != [exit])
+        {
+            stops.push_back(vec![exit]);
+        }
+        self.place_next_snippet_stop(stops);
+    }
+
+    /// Place one logical stop. Repeated occurrences become selections for
+    /// the multi-cursor editor so a single undo covers all the replacements.
+    fn place_next_snippet_stop(&mut self, mut stops: std::collections::VecDeque<SnippetStopGroup>) {
+        self.collapse_carets();
+        let Some(mut current) = stops.pop_front() else {
+            return;
+        };
+        // A row may have disappeared while the session was active (#1023).
+        let clamp = |(r, c): (usize, usize)| {
+            let row = r.min(self.lines.len().saturating_sub(1));
+            (row, c.min(self.line_char_len(row)))
+        };
+        for span in &mut current {
+            span.anchor = clamp(span.anchor);
+            span.head = clamp(span.head);
+        }
+        // Keep coincident adjacent mirror stops (such as `$1$1`) as distinct
+        // logical carets instead of deduplicating them.
+        if let Some((&primary, rest)) = current.split_first() {
+            self.selection = primary.has_area().then_some(primary);
+            (self.cursor_row, self.cursor_col) = primary.head;
+            self.carets = rest.to_vec();
+        }
+        if !stops.is_empty() {
             self.snippet = Some(SnippetSession {
-                anchor: (first.0, first.1),
-                cur_len: first.2,
-                cur_text: self.span_text(first.0, first.1, first.2),
-                stops: abs,
+                current: self.caret_selections(),
+                stops,
             });
         }
     }
 
-    /// Advance to the next snippet tab stop. Later stops on the current line are
-    /// shifted by the net chars typed at the current stop first. Returns false
-    /// when no session is active (so the caller falls back to indenting).
+    /// A live caret already includes the shifts from *all* edits preceding
+    /// it. Map each endpoint from the nearest replaced range on its left
+    /// instead of adding those shifts again. This also handles multiline
+    /// pastes, edits on the same row, and enclosing placeholders (#914).
     pub fn snippet_next(&mut self) -> bool {
-        let Some(mut sess) = self.snippet.take() else {
+        let Some(mut session) = self.snippet.take() else {
             return false;
         };
-        // ponytail: only edits made at the current stop, on its own line, are
-        // tracked. Typing newlines or editing elsewhere mid-session drifts the
-        // later stops; upgrade to real markers if that workflow matters.
-        if self.cursor_row == sess.anchor.0 {
-            let typed = self.cursor_col as isize - sess.anchor.1 as isize;
-            let shift = typed - sess.cur_len as isize;
-            let now = self.span_text(sess.anchor.0, sess.anchor.1, typed.max(0) as usize);
-            if now != sess.cur_text {
-                // Stops nested inside the placeholder just replaced
-                // (`${1:foo(${2:x})}`) name text that is gone: drop them, or
-                // the next Tab selects whatever now sits at their offset,
-                // a same-length replacement included.
-                let after = sess.anchor.1 + sess.cur_len;
-                let anchor = sess.anchor;
-                sess.stops
-                    .retain(|s| !(s.0 == anchor.0 && s.1 >= anchor.1 && s.1 < after));
-            }
-            if shift != 0 {
-                let after = sess.anchor.1 + sess.cur_len;
-                for s in sess.stops.iter_mut() {
-                    if s.0 == sess.anchor.0 && s.1 >= after {
-                        s.1 = (s.1 as isize + shift).max(0) as usize;
-                    }
+        let mut live = self.caret_selections();
+        live.sort_by_key(|s| s.head);
+        let old = &session.current;
+        if old.len() != live.len() {
+            // Another gesture already changed or collapsed the selection.
+            return false;
+        }
+        if old != &live {
+            let map = |p: (usize, usize)| {
+                let count = old.partition_point(|s| s.head <= p);
+                if count == 0 {
+                    return p;
                 }
+                let from = old[count - 1].head;
+                let to = live[count - 1].head;
+                if p.0 == from.0 {
+                    (to.0, to.1 + (p.1 - from.1))
+                } else {
+                    (to.0 + (p.0 - from.0), p.1)
+                }
+            };
+            for group in &mut session.stops {
+                group.retain_mut(|next| {
+                    // A nested stop disappeared with the replaced text,
+                    // even if the replacement was exactly as long.
+                    let i = old.partition_point(|s| s.head <= next.anchor);
+                    if let Some(parent) = old.get(i)
+                        && parent.anchor <= next.anchor
+                        && next.head <= parent.head
+                    {
+                        return false;
+                    }
+                    next.anchor = map(next.anchor);
+                    next.head = map(next.head);
+                    true
+                });
             }
+            session.stops.retain(|s| !s.is_empty());
         }
-        let Some(next) = sess.stops.pop_front() else {
-            return false;
-        };
-        self.place_at_snippet_stop(next);
-        if !sess.stops.is_empty() {
-            sess.anchor = (next.0, next.1);
-            sess.cur_len = next.2;
-            sess.cur_text = self.span_text(next.0, next.1, next.2);
-            self.snippet = Some(sess);
-        }
+        self.place_next_snippet_stop(session.stops);
         true
-    }
-
-    /// `len` chars of row `row` from char column `col`, clamped to the line.
-    pub(super) fn span_text(&self, row: usize, col: usize, len: usize) -> String {
-        self.lines
-            .get(row)
-            .map(|l| l.chars().skip(col).take(len).collect())
-            .unwrap_or_default()
-    }
-
-    /// Move the caret to a resolved tab stop, selecting its placeholder text so
-    /// the next keystroke replaces it.
-    pub(super) fn place_at_snippet_stop(&mut self, stop: (usize, usize, usize)) {
-        // A stop can outlive its row (a backspace join mid-session shrinks
-        // the buffer): clamp to the live grid before planting anything —
-        // clamping only the cursor left a selection whose row indexed past
-        // the buffer end on the next edit.
-        let (row, col, len) = stop;
-        let row = row.min(self.lines.len().saturating_sub(1));
-        let line_len = self.line_char_len(row);
-        let col = col.min(line_len);
-        let end = (col + len).min(line_len);
-        self.cursor_row = row;
-        self.cursor_col = end;
-        self.selection = (end > col).then_some(EditorSelection {
-            anchor: (row, col),
-            head: (row, end),
-        });
     }
 
     /// The Emmet dialect this buffer expands into, or `None` where the chord

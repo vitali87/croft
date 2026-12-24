@@ -1057,6 +1057,271 @@ fn a_go_work_workspace_lists_and_runs_every_module() {
 // Cargo workspace args, binary probing, and harness selection
 // ---------------------------------------------------------------------------
 
+/// Discovery, the tree, single-case and suite runs must all agree on
+/// the same ids even when both the library and integration test names
+/// occur in each member. Exercise Cargo's actual artifact and banner
+/// formats, including a package whose directory is named differently.
+#[test]
+fn cargo_workspace_targets_keep_results_and_reruns_separate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=[\"alpha\",\"b\"]\nresolver=\"2\"\n",
+    )
+    .unwrap();
+    for (dir, name, ok) in [("alpha", "alpha", true), ("b", "user-beta", false)] {
+        let member = root.join(dir);
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::create_dir_all(member.join("tests")).unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            format!("[package]\nname=\"{name}\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(member.join("src/lib.rs"),format!("#[cfg(test)] mod tests {{ #[test] fn adds() {{ assert!({ok}, \"wrong sum\"); }} }}\n")).unwrap();
+        std::fs::write(member.join("tests/api.rs"), "#[test] fn adds() {}\n").unwrap();
+    }
+    let names = [
+        "alpha/lib::tests::adds",
+        "alpha/tests/api::adds",
+        "user-beta/lib::tests::adds",
+        "user-beta/tests/api::adds",
+    ];
+    let (mut listed, ok) = discovery_of(root);
+    assert_eq!(ok, Some(Some(true)));
+    listed.sort();
+    assert_eq!(listed, names);
+    let mut panel = TestingPanel::new();
+    for response in run_raw(root, None, run_all) {
+        match response {
+            TestResponse::CargoTarget(target, source) => panel.record_cargo_target(target, source),
+            TestResponse::Case(case) => panel.apply_case(case),
+            TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
+            _ => {}
+        }
+    }
+    assert_eq!(panel.counts(), (3, 1, 0));
+    assert!(panel.failure(names[0]).is_none());
+    assert!(
+        panel
+            .failure_reason(names[2])
+            .unwrap()
+            .contains("wrong sum")
+    );
+    for name in names {
+        let file = panel.cargo_source(name).unwrap();
+        assert_eq!(
+            panel.case_at_file("adds", Some(file)).as_deref(),
+            Some(name)
+        );
+    }
+    let (one, _) = collect_responses(root, None, |r, t| {
+        assert!(run_one_case_seen(r, t, Runner::Cargo, names[0]));
+    });
+    assert_eq!(one, [(names[0].to_owned(), TestStatus::Passed)]);
+    for (suite, i, status) in [
+        ("user-beta/lib::tests", 2, TestStatus::Failed),
+        ("alpha/tests/api", 1, TestStatus::Passed),
+    ] {
+        let (ran, _) = collect_responses(root, None, |r, t| run_filter_in(r, t, suite, true, None));
+        assert_eq!(ran, [(names[i].to_owned(), status)]);
+    }
+    panel.reset();
+    assert_eq!(panel.cargo_source(names[0]), None);
+}
+
+/// Explicit Cargo scopes never fan out to the full workspace (#1364).
+#[test]
+fn cargo_scoped_reruns_select_one_package_and_target() {
+    let workspace = package_and_workspace();
+    let name = "my-crate/bin/tool::module::adds";
+    let args = cargo_one_args(name);
+    assert_eq!(
+        workspace_args(workspace.path(), &args),
+        [
+            "test",
+            "--color=never",
+            "-p",
+            "my-crate",
+            "--bin",
+            "tool",
+            "--",
+            "module::adds",
+            "--exact"
+        ]
+    );
+    let scope = CoverageScope {
+        name: name.into(),
+        exact: true,
+        suite: false,
+        file: None,
+    };
+    assert_eq!(
+        coverage_scope_args(Runner::Cargo, &scope),
+        [
+            "-p",
+            "my-crate",
+            "--bin",
+            "tool",
+            "--",
+            "module::adds",
+            "--exact"
+        ]
+    );
+    assert!(cargo_selection("src/lib.rs - foo (line 4)").is_none());
+    assert!(cargo_selection("abc/tests/--all::adds").is_none());
+    assert!(cargo_selection("tests::adds").is_none());
+}
+
+/// Cargo coverage runs invoke `cargo llvm-cov test` with JSON artifact records
+/// so unscoped runs qualify every workspace package/target and scoped runs
+/// parse failure banners on bare inner names before qualifying them (#1364).
+#[test]
+fn cargo_coverage_qualifies_unscoped_targets_and_captures_scoped_failures() {
+    let workspace = package_and_workspace();
+    let dir = Path::new("/t/cov");
+    let base = coverage_args(Runner::Cargo, dir);
+    let base_refs: Vec<&str> = base.iter().map(String::as_str).collect();
+    assert_eq!(
+        workspace_args(workspace.path(), &cargo_json_args(&base_refs)),
+        [
+            "llvm-cov",
+            "test",
+            "--workspace",
+            "--message-format=json-render-diagnostics",
+            "--no-fail-fast",
+            "--color=never",
+            "--lcov",
+            "--output-path",
+            "/t/cov/lcov.info",
+        ]
+    );
+    let mut scoped = base.clone();
+    scoped.extend(coverage_scope_args(
+        Runner::Cargo,
+        &CoverageScope {
+            name: String::from("user-beta/lib::tests::adds"),
+            exact: true,
+            suite: false,
+            file: None,
+        },
+    ));
+    let scoped_refs: Vec<&str> = scoped.iter().map(String::as_str).collect();
+    assert_eq!(
+        workspace_args(workspace.path(), &cargo_json_args(&scoped_refs)),
+        [
+            "llvm-cov",
+            "test",
+            "--message-format=json-render-diagnostics",
+            "--no-fail-fast",
+            "--color=never",
+            "--lcov",
+            "--output-path",
+            "/t/cov/lcov.info",
+            "-p",
+            "user-beta",
+            "--lib",
+            "--",
+            "tests::adds",
+            "--exact",
+        ]
+    );
+
+    let run_lines = |lines: &[&str], selected: Option<&str>| -> TestingPanel {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control = RunControl::default();
+        let etx = EpochTx {
+            tx: &tx,
+            epoch: 0,
+            codeql: Path::new("codeql"),
+            extensions: Path::new(NO_EXTENSIONS),
+            control: &control,
+            request: 1,
+            owners: None,
+            tag: None,
+        };
+        stream_cargo_lines(
+            workspace.path(),
+            &etx,
+            lines.iter().map(|s| (*s).to_owned()),
+            false,
+            selected,
+        );
+        let mut panel = TestingPanel::new();
+        for (_, resp) in rx.try_iter() {
+            match resp {
+                TestResponse::CargoTarget(target, source) => {
+                    panel.record_cargo_target(target, source)
+                }
+                TestResponse::Case(case) => panel.apply_case(case),
+                TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
+                _ => {}
+            }
+        }
+        panel
+    };
+
+    let alpha_art = r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","manifest_path":"/ws/alpha/Cargo.toml","target":{"kind":["lib"],"name":"alpha","src_path":"/ws/alpha/src/lib.rs"},"profile":{"test":true},"executable":"/ws/target/llvm-cov-target/debug/deps/alpha-111"}"#;
+    let beta_art = r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/b#user-beta@0.1.0","manifest_path":"/ws/b/Cargo.toml","target":{"kind":["lib"],"name":"user_beta","src_path":"/ws/b/src/lib.rs"},"profile":{"test":true},"executable":"/ws/target/llvm-cov-target/debug/deps/user_beta-222"}"#;
+    let finished = r#"{"reason":"build-finished","success":true}"#;
+
+    // Unscoped workspace coverage keeps both libraries separate and attaches failure details.
+    let unscoped = run_lines(
+        &[
+            alpha_art,
+            beta_art,
+            finished,
+            "     Running unittests src/lib.rs (target/llvm-cov-target/debug/deps/alpha-111)",
+            "test tests::adds ... ok",
+            "     Running unittests src/lib.rs (target/llvm-cov-target/debug/deps/user_beta-222)",
+            "test tests::adds ... FAILED",
+            "failures:",
+            "---- tests::adds stdout ----",
+            "thread 'tests::adds' panicked at b/src/lib.rs:3:5:",
+            "wrong sum",
+            "failures:",
+            "    tests::adds",
+        ],
+        None,
+    );
+    assert_eq!(unscoped.counts(), (1, 1, 0));
+    assert_eq!(
+        unscoped.cargo_source("alpha/lib::tests::adds"),
+        Some(Path::new("/ws/alpha/src/lib.rs"))
+    );
+    assert!(
+        unscoped
+            .failure_reason("user-beta/lib::tests::adds")
+            .unwrap()
+            .contains("wrong sum")
+    );
+
+    // Scoped coverage parses the bare inner failure banner before qualifying Case and Failure.
+    let scoped_panel = run_lines(
+        &[
+            beta_art,
+            finished,
+            "     Running unittests src/lib.rs (target/llvm-cov-target/debug/deps/user_beta-222)",
+            "test tests::adds ... FAILED",
+            "failures:",
+            "---- tests::adds stdout ----",
+            "thread 'tests::adds' panicked at b/src/lib.rs:3:5:",
+            "wrong sum",
+            "failures:",
+            "    tests::adds",
+        ],
+        Some("user-beta/lib"),
+    );
+    assert_eq!(scoped_panel.counts(), (0, 1, 0));
+    assert!(
+        scoped_panel
+            .failure_reason("user-beta/lib::tests::adds")
+            .unwrap()
+            .contains("wrong sum")
+    );
+}
+
 /// #1508: workspace roots (mixed package+workspace and virtual) inject
 /// `--workspace` into test/build/llvm-cov commands, while solo packages,
 /// `--version` probes, malformed manifests, and missing manifests do not.
@@ -1256,6 +1521,25 @@ fn source_file_picks_matching_lib_integration_and_renamed_harness() {
     )
     .unwrap();
 
+    let (mut listed, _) = discovery_of(tmp.path());
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "dup/lib::tests::same_name",
+            "dup/tests/integ::same_name",
+            "dup/tests/renamed_harness::same_name"
+        ]
+    );
+    let picked =
+        build_test_binary(tmp.path(), "dup/tests/renamed_harness::same_name", None).unwrap();
+    assert!(
+        picked
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("renamed_harness")
+    );
     for (rel, prefix) in [
         ("tests/integ.rs", "integ"),
         ("src/lib.rs", "dup"),
@@ -1274,6 +1558,315 @@ fn source_file_picks_matching_lib_integration_and_renamed_harness() {
 // ---------------------------------------------------------------------------
 // JS arg builders, coverage args/lookup, and runner selection
 // ---------------------------------------------------------------------------
+
+/// Discovering test declarations must not evaluate a test module, its
+/// imports, pretest hooks or the project's npm test script.
+#[test]
+fn node_discovery_reads_literals_without_running_the_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("test")).unwrap();
+    std::fs::write(
+        root.join("test/cart.test.ts"),
+        r#"
+        import { describe, test } from 'node:test';
+        // test("comment", () => {})
+        describe('cart',()=>{ test("adds tax",()=>{}); test.skip(
+            'later', () => {}); test(dynamic,()=>{}); });
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        runner_for(Path::new(NO_EXTENSIONS), root),
+        Some(Runner::NodeTest)
+    );
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"pretest":"touch ran","test":"node --test dist/test/*.js"}}"#,
+    )
+    .unwrap();
+    let (ids, ok) = discovery_of(root);
+    assert_eq!(ok, Some(Some(true)));
+    assert_eq!(
+        ids,
+        [
+            "test/cart.test.ts::cart::adds tax",
+            "test/cart.test.ts::cart::later"
+        ]
+    );
+    assert!(!root.join("ran").exists());
+    let fallback = tempfile::tempdir().unwrap();
+    std::fs::write(
+        fallback.path().join("package.json"),
+        r#"{"scripts":{"test":"touch ran"}}"#,
+    )
+    .unwrap();
+    assert_eq!(discovery_of(fallback.path()).0, ["npm test"]);
+    assert!(!fallback.path().join("ran").exists());
+}
+
+/// Project glob, nested suite with a space, literal punctuation, failure
+/// cause and skip. No npm packages or network access needed.
+#[cfg(unix)]
+#[test]
+fn node_npm_script_reports_leaves_and_scopes_a_rerun_before_the_glob() {
+    if crate::proc::find::on_path("npm").is_none()
+        || Command::new("node")
+            .arg("-v")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|v| {
+                v.trim_start_matches('v')
+                    .split('.')
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .is_none_or(|major| major < 20)
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("dist/test")).unwrap();
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"type":"module","scripts":{"test":"node --test dist/test/*.js"}}"#,
+    )
+    .unwrap();
+    let code = r#"import { describe, it } from 'node:test';
+describe("shopping cart",()=>{
+    it("total [tax]",()=>{});
+    it("broken",()=>{ throw new Error("wrong sum"); });
+    it.skip("skips",()=>{});
+});
+"#;
+    for file in ["dist/test/cart.test.js", "test/cart.test.ts"] {
+        std::fs::write(root.join(file), code).unwrap();
+    }
+    let listed = discovery_of(&root).0;
+    assert_eq!(listed.len(), 3);
+    let mut panel = TestingPanel::new();
+    for response in run_raw(&root, None, run_all) {
+        match response {
+            TestResponse::Case(case) => panel.apply_case(case),
+            TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
+            _ => {}
+        }
+    }
+    assert_eq!(panel.counts(), (1, 1, 1), "{:?}", panel.cases_for_test());
+    assert!(
+        panel
+            .failure_reason(&listed[1])
+            .unwrap()
+            .contains("wrong sum")
+    );
+    assert_eq!(
+        panel.failure(&listed[1]).unwrap().site,
+        Some((root.join("dist/test/cart.test.js"), 4))
+    );
+    // A second file contains the very same full title. A row click
+    // narrows a plain Node script to its emitting file as well.
+    std::fs::write(root.join("dist/test/other.test.js"), code).unwrap();
+    let (one, ok) = collect_responses(&root, None, |r, t| run_one(r, t, &listed[0]));
+    assert_eq!(ok, Some(Some(true)), "{one:?}");
+    assert_eq!(one, [(listed[0].clone(), TestStatus::Passed)]);
+
+    std::fs::remove_file(root.join("dist/test/other.test.js")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"type":"module","scripts":{"test":"NODE_ENV=test node --test dist/test/*.js"}}"#,
+    )
+    .unwrap();
+    let (via_npm, ok) = collect_responses(&root, None, |r, t| run_one(r, t, &listed[0]));
+    assert_eq!(ok, Some(Some(true)));
+    assert_eq!(via_npm, one);
+    for (code, expected) in [(0, TestStatus::Passed), (1, TestStatus::Failed)] {
+        let script =
+            serde_json::json!({"scripts":{"test":format!("node -e \"process.exit({code})\"")}});
+        std::fs::write(root.join("package.json"), script.to_string()).unwrap();
+        std::fs::remove_dir_all(root.join("test")).ok();
+        assert_eq!(run_all_of(&root), [(String::from("npm test"), expected)]);
+    }
+}
+
+/// A real Mocha report can be preceded by console output. Pending tests
+/// are skipped, and each failure carries its own JavaScript stack.
+#[cfg(unix)]
+#[test]
+fn mocha_report_keeps_file_suite_title_and_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("test")).unwrap();
+    std::fs::write(
+        root.join("test/cart.js"),
+        "describe('cart',()=>{ it('broken',()=>{}); it.skip('later',()=>{}); })",
+    )
+    .unwrap();
+    fake_js_runner(
+        &root,
+        "mocha",
+        r#"echo 'setup'
+printf '%s\n' '{"failures":[{"file":"test/cart.js","title":"broken","fullTitle":"cart broken","err":{"stack":"Error: wrong sum\n    at Context.<anonymous> (test/cart.js:1:4)"}}],"pending":[{"file":"test/cart.js","fullTitle":"cart later","title":"later"}]}'
+exit 1"#,
+    );
+    let ids = discovery_of(&root).0;
+    assert_eq!(
+        ids,
+        ["test/cart.js::cart::broken", "test/cart.js::cart::later"]
+    );
+    let results = run_raw(&root, None, run_all);
+    assert!(
+        results
+            .iter()
+            .any(|event| matches!(event, TestResponse::Case(case)
+            if case.name == ids[1] && case.status == TestStatus::Skipped))
+    );
+    assert!(
+        results
+            .iter()
+            .any(|event| matches!(event, TestResponse::Failure(name, failure)
+            if name == &ids[0] && failure.reason.contains("wrong sum")
+                && failure.site == Some((root.join("test/cart.js"),1))))
+    );
+}
+
+/// Regression tests for review feedback on #3151:
+/// - stdout without a trailing newline does not eat the structured node:test record
+/// - NODE_ENV + pretest + delegated `npm run` scripts stay file-scoped on single reruns
+/// - Mocha discovery skips files importing Vitest/node:test
+/// - Mocha runs preserve `--require` / globs from `scripts.test` and strip `.mocharc` `spec` on file reruns
+#[cfg(unix)]
+#[test]
+fn node_and_mocha_scope_stdout_delegation_ownership_and_config_specs() {
+    // 1. Mocha static discovery skips files owned by Vitest or node:test.
+    let mixed = tempfile::tempdir().unwrap();
+    std::fs::create_dir(mixed.path().join("test")).unwrap();
+    std::fs::write(
+        mixed.path().join("test/vitest.test.js"),
+        "import { test } from 'vitest';\ntest('adds', () => {});\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mixed.path().join("test/node.test.js"),
+        "import { test } from 'node:test';\ntest('node adds', () => {});\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mixed.path().join("test/mocha.test.js"),
+        "it('mocha adds', () => {});\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::testing::nodetest::discover_js_tests(mixed.path(), true),
+        ["test/mocha.test.js::mocha adds"]
+    );
+
+    // 2. Mocha preserves scripts.test flags/globs on Run All and strips .mocharc spec on scoped reruns.
+    let mocha_dir = tempfile::tempdir().unwrap();
+    let mroot = mocha_dir.path().canonicalize().unwrap();
+    std::fs::create_dir(mroot.join("test")).unwrap();
+    std::fs::write(mroot.join("test/a.js"), "it('same', () => {});\n").unwrap();
+    std::fs::write(mroot.join("test/b.js"), "it('same', () => {});\n").unwrap();
+    let mocha_pkg = r#"{"devDependencies":{"mocha":"^11"},"scripts":{"test":"mocha --require ./setup.cjs test/**/*.js"}}"#;
+    let log_all = mroot.join("args-all.txt");
+    fake_js_runner(
+        &mroot,
+        "mocha",
+        &format!(
+            "printf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{\"passes\":[],\"failures\":[],\"pending\":[]}}'\n",
+            log_all.display()
+        ),
+    );
+    std::fs::write(mroot.join("package.json"), mocha_pkg).unwrap();
+    let _ = run_raw(&mroot, None, run_all);
+    let all_args = std::fs::read_to_string(&log_all).unwrap();
+    assert!(all_args.contains("--require\n./setup.cjs"), "{all_args}");
+    assert!(all_args.contains("test/**/*.js"), "{all_args}");
+
+    std::fs::write(
+        mroot.join(".mocharc.json"),
+        r#"{"require":"./rc-setup.cjs","spec":["test/**/*.js"]}"#,
+    )
+    .unwrap();
+    let cfg_dump = mroot.join("stripped-cfg.json");
+    let log_one = mroot.join("args-one.txt");
+    fake_js_runner(
+        &mroot,
+        "mocha",
+        &format!(
+            "printf '%s\\n' \"$@\" > \"{}\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--config\" ]; then cp \"$a\" \"{}\"; fi\n  prev=\"$a\"\ndone\nprintf '%s\\n' '{{\"passes\":[{{\"file\":\"test/a.js\",\"title\":\"same\",\"fullTitle\":\"same\"}}],\"failures\":[],\"pending\":[]}}'\n",
+            log_one.display(),
+            cfg_dump.display(),
+        ),
+    );
+    std::fs::write(mroot.join("package.json"), mocha_pkg).unwrap();
+    let _ = collect_responses(&mroot, None, |r, t| run_one(r, t, "test/a.js::same"));
+    let one_args = std::fs::read_to_string(&log_one).unwrap();
+    assert!(one_args.contains("--require\n./setup.cjs"), "{one_args}");
+    assert!(one_args.contains("./test/a.js"), "{one_args}");
+    assert!(!one_args.contains("test/**/*.js"), "{one_args}");
+    let stripped: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_dump).unwrap()).unwrap();
+    assert_eq!(stripped["require"], "./rc-setup.cjs");
+    assert!(stripped.get("spec").is_none(), "{stripped}");
+
+    // 3. Node reporter newline separation, delegated `npm run`, and file-scoped NODE_ENV + pretest.
+    if crate::proc::find::on_path("npm").is_none()
+        || Command::new("node")
+            .arg("-v")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|v| {
+                v.trim_start_matches('v')
+                    .split('.')
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .is_none_or(|major| major < 20)
+    {
+        return;
+    }
+    let node_dir = tempfile::tempdir().unwrap();
+    let nroot = node_dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(nroot.join("test")).unwrap();
+    std::fs::write(
+        nroot.join("package.json"),
+        r#"{"type":"module","scripts":{"pretest":"node -e \"require('fs').writeFileSync('pretest.ran','ok')\"","test":"npm run test:unit","test:unit":"NODE_ENV=custom_env node --test test/*.mjs"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nroot.join("test/a.mjs"),
+        r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+test('same title', () => {
+    process.stdout.write('progress without newline...');
+    assert.equal(process.env.NODE_ENV, 'custom_env');
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nroot.join("test/b.mjs"),
+        r#"import { test } from 'node:test';
+test('same title', () => {
+    throw new Error('must not run file b');
+});
+"#,
+    )
+    .unwrap();
+    let (one, ok) = collect_responses(&nroot, None, |r, t| run_one(r, t, "test/a.mjs::same title"));
+    assert_eq!(ok, Some(Some(true)), "{one:?}");
+    assert_eq!(
+        one,
+        [(String::from("test/a.mjs::same title"), TestStatus::Passed)]
+    );
+    assert!(nroot.join("pretest.ran").is_file(), "pretest hook must run");
+}
 
 /// Vitest and Jest arg builders (#1506): regex-escape titles, anchor exact
 /// single-test describe chains (including titles containing `::`), anchor
@@ -1525,12 +2118,16 @@ fn coverage_args_scopes_install_offers_and_hoisted_lookup() {
     let d = tempfile::tempdir().unwrap();
     assert_eq!(coverage_install(Runner::Jest, d.path()), None);
     assert_eq!(
-        coverage_install(Runner::Pytest, d.path()).unwrap().1,
-        "python3 -m pip install pytest-cov"
+        pytest_cov_install(d.path(), None),
+        "mkdir .venv && python3 -m venv .venv && .venv/bin/python -m pip install pytest pytest-cov"
+    );
+    assert_eq!(
+        pytest_cov_install(d.path(), Some(Path::new("uv"))),
+        "mkdir .venv && uv venv .venv && uv pip install --python .venv/bin/python pytest pytest-cov"
     );
     std::fs::write(d.path().join("uv.lock"), "").unwrap();
     assert_eq!(
-        coverage_install(Runner::Pytest, d.path()).unwrap().1,
+        pytest_cov_install(d.path(), Some(Path::new("uv"))),
         "uv add --dev pytest-cov"
     );
     assert_eq!(
@@ -1554,6 +2151,47 @@ fn coverage_args_scopes_install_offers_and_hoisted_lookup() {
     assert!(!coverage_tool_present(Runner::Vitest, &pkg));
     std::fs::create_dir_all(tmp.path().join("node_modules/@vitest/coverage-v8")).unwrap();
     assert!(coverage_tool_present(Runner::Vitest, &pkg));
+}
+
+#[cfg(unix)]
+#[test]
+fn pytest_coverage_install_targets_the_test_venv_with_or_without_uv_and_pip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let uv = Some(Path::new("uv"));
+    venv_with_pytest(root, "venv");
+    let bin = root.join("venv/bin");
+    let cfg = root.join("venv/pyvenv.cfg");
+    std::fs::write(&cfg, "home = /usr/bin\nuv = 0.8.17\n").unwrap();
+    assert_eq!(
+        pytest_cov_install(root, uv),
+        "uv pip install --python venv/bin/python pytest-cov"
+    );
+    assert_eq!(
+        pytest_cov_install(root, None),
+        "venv/bin/python -m ensurepip && venv/bin/python -m pip install pytest-cov"
+    );
+    std::fs::write(bin.join("pip"), "").unwrap();
+    assert_eq!(
+        pytest_cov_install(root, uv),
+        "uv pip install --python venv/bin/python pytest-cov"
+    );
+    std::fs::write(&cfg, "home = /usr/bin\n").unwrap();
+    assert_eq!(
+        pytest_cov_install(root, uv),
+        "venv/bin/python -m pip install pytest-cov"
+    );
+    std::fs::remove_file(bin.join("pip")).unwrap();
+    // A higher-priority environment without pytest must not win.
+    scriptless_venv(root, 1);
+    assert_eq!(
+        pytest_cov_install(root, uv),
+        "uv pip install --python venv/bin/python pytest-cov"
+    );
+    let path = "/home/some one/bin/uv";
+    let line = pytest_cov_install(root, Some(Path::new(path)));
+    assert_eq!(shlex::split(&line).unwrap()[0], path);
+    assert!(!pytest_cov_install(root, Some(Path::new("uv\rjunk"))).contains("junk"));
 }
 
 /// #1408: runner selection precedence — file's language, then owner that

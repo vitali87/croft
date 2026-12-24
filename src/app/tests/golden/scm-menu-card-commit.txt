@@ -32,7 +32,7 @@ caret: hidden
 23|    ▏                              ▕   21  │   let count = 42;                                                          |
 24|    ▏                              ▕▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁|
 25|    ▏                              ▕ PROBLEMS   OUTPUT   TERMINAL   PORTS   CAPTURES                                   |
-26|    ▏                              ▕▔No problems have been detected in the workspace.▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
+26|    ▏                              ▕▔No workspace report yet. Run Check Whole Project▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔|
 27|    ▏                              ▕                                                                                    |
 28|    ▏                              ▕                                                                                    |
 29|    ▏                              ▕                                                                                    |

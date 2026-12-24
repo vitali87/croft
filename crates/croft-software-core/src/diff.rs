@@ -186,7 +186,18 @@ pub fn build_rows_with_line_endings(
     left_raw: Option<&str>,
     right_raw: Option<&str>,
 ) -> LineEndingDiff {
-    let (mut rows, coarse) = build_diff_rows_within(left_lines, right_lines, DIFF_DEADLINE);
+    build_rows_with_budget(left_lines, right_lines, left_raw, right_raw, DIFF_DEADLINE)
+}
+
+/// Use the remaining time budget when realigning an editable diff.
+pub fn build_rows_with_budget(
+    left_lines: &[String],
+    right_lines: &[String],
+    left_raw: Option<&str>,
+    right_raw: Option<&str>,
+    budget: std::time::Duration,
+) -> LineEndingDiff {
+    let (mut rows, coarse) = build_diff_rows_within(left_lines, right_lines, budget);
     let side_meta = |raw: Option<&str>, lines: usize| -> (Vec<bool>, bool) {
         match raw {
             Some(t) => (

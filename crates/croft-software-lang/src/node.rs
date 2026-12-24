@@ -476,23 +476,39 @@ mod tests {
         // Killed and not yet reaped by whoever inherited it is gone too.
         let gone = |pid: i32| {
             let signalled = unsafe { libc::kill(pid, 0) };
-            signalled != 0
-                || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-                    stat.rsplit(')')
-                        .next()
-                        .is_some_and(|rest| rest.trim_start().starts_with('Z'))
-                })
+            if signalled != 0 {
+                return true;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // On Linux, `/proc/{pid}/stat` vanishing between `kill` and
+                // `read_to_string` means the background reaper just reaped it.
+                match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| {
+                        matches!(rest.trim_start().as_bytes().first(), Some(b'Z' | b'X'))
+                    }),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
         };
+        let mut alive = pids;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !pids.iter().all(|&p| gone(p)) && std::time::Instant::now() < deadline {
+        loop {
+            alive.retain(|&p| !gone(p));
+            if alive.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        for pid in pids {
-            assert!(
-                gone(pid),
-                "process {pid} still runs after the probe gave up"
-            );
-        }
+        assert!(
+            alive.is_empty(),
+            "process(es) {alive:?} still run after the probe gave up"
+        );
     }
 
     #[test]

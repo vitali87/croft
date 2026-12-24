@@ -11,6 +11,7 @@ pub(super) struct HitSink<'a> {
     matcher: &'a SearchMatcher,
     batch: &'a mut Vec<SearchHit>,
     cancel: Option<Arc<AtomicBool>>,
+    budget: Option<&'a HitBudget>,
 }
 
 impl<'a> Sink for HitSink<'a> {
@@ -33,7 +34,10 @@ impl<'a> Sink for HitSink<'a> {
         // match that begins in it (a query starting with whitespace) would
         // otherwise lose its highlight in the preview.
         let indent = stripped.len() - stripped.trim_start().len();
-        let (first_start, count) = match_first_and_count(stripped, self.matcher);
+        let (first_start, count, had_error) = match_first_and_count(stripped, self.matcher);
+        if had_error && let Some(b) = self.budget {
+            b.mark_truncated();
+        }
         let start = if indent == 0 {
             0
         } else {
@@ -50,6 +54,7 @@ impl<'a> Sink for HitSink<'a> {
             path: self.path.clone(),
             line_no,
             line_text: cut,
+            multiline: None,
             // A listed line is at least one result, even one whose bytes
             // are not UTF-8 and so cannot be counted.
             matches: count.max(1),
@@ -61,45 +66,172 @@ impl<'a> Sink for HitSink<'a> {
 /// Find the byte start of the first match and the total number of matches on
 /// `line` in one pass, avoiding double-matching every hit line while sharing
 /// the UTF-8 advancement and adjacent-empty-match rules of `replace_in_line`.
-fn match_first_and_count(line: &str, matcher: &SearchMatcher) -> (Option<usize>, usize) {
-    let bytes = line.as_bytes();
-    let mut first: Option<usize> = None;
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    let mut prev_end: Option<usize> = None;
-    while pos <= bytes.len() {
-        let Ok(Some(m)) = matcher.find_at(bytes, pos) else {
-            break;
-        };
-        let (start, end) = (m.start(), m.end());
-        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
-            break;
-        }
-        let adjacent_empty = start == end && prev_end == Some(start);
-        if !adjacent_empty {
-            if first.is_none() {
-                first = Some(start);
+/// Also reports whether the matcher aborted with an error (e.g. backtrack limit).
+fn match_first_and_count(line: &str, matcher: &SearchMatcher) -> (Option<usize>, usize, bool) {
+    let mut first = None;
+    let mut count = 0;
+    let mut had_error = false;
+    for span in try_match_spans(line, matcher) {
+        match span {
+            Ok(m) => {
+                if first.is_none() {
+                    first = Some(m.start());
+                }
+                count += 1;
             }
-            count += 1;
-            prev_end = Some(end);
-        }
-        pos = if start == end {
-            match line[end..].chars().next() {
-                Some(c) => end + c.len_utf8(),
-                None => break,
+            Err(()) => {
+                had_error = true;
+                break;
             }
-        } else {
-            end
-        };
+        }
     }
-    (first, count)
+    (first, count, had_error)
 }
 
-/// The query as the user typed it (#1175): spaces and tabs are part of
-/// what's searched, so `return ` skips `returned`. Only a line break at
-/// either end, the usual leftover of a paste, is dropped.
+// An explicit multi-line query needs the entire UTF-8 file. Bound each
+// worker to the same maximum size as a normal editable document.
+const MULTILINE_LIMIT: usize = 50 * 1024 * 1024;
+
+/// Maximum multi-line hits retained per search run (#1005). Broad dotall
+/// queries such as `(?s).` over a large file could otherwise allocate tens of
+/// millions of hits before the UI ever renders.
+pub(super) const MAX_MULTILINE_HITS: usize = 50_000;
+
+/// Shared hit budget across dirty buffers and parallel walker threads.
+pub(super) struct HitBudget {
+    remaining: AtomicUsize,
+    truncated: AtomicBool,
+}
+
+impl HitBudget {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(limit),
+            truncated: AtomicBool::new(false),
+        }
+    }
+
+    /// Reserve one hit slot; returns `false` and marks truncated when full.
+    pub(super) fn take(&self) -> bool {
+        let mut cur = self.remaining.load(Ordering::Relaxed);
+        loop {
+            if cur == 0 {
+                self.truncated.store(true, Ordering::Relaxed);
+                return false;
+            }
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// Record that the scan stopped early (for example, a matcher backtrack error)
+    /// so callers treat results as incomplete instead of `Done`.
+    pub(super) fn mark_truncated(&self) {
+        self.truncated.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
+    }
+}
+
+pub(super) fn multiline_text_allowed(content: &str) -> bool {
+    content.len() <= MULTILINE_LIMIT && !content.as_bytes().contains(&0)
+}
+
+fn read_multiline(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MULTILINE_LIMIT as u64 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MULTILINE_LIMIT as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// Match against full text so even assertions outside the matched lines
+/// see exactly what Replace All will see. Advance coordinates incrementally
+/// instead of recounting all preceding lines for each match.
+pub(super) fn collect_multiline(
+    path: &Path,
+    content: &str,
+    matcher: &SearchMatcher,
+    cancel: Option<&AtomicBool>,
+    budget: Option<&HitBudget>,
+    out: &mut Vec<SearchHit>,
+) {
+    if !multiline_text_allowed(content) {
+        return;
+    }
+    let (mut line_no, mut column, mut scanned, mut line_start) = (1, 0, 0, 0);
+    for span in try_match_spans(content, matcher) {
+        let Ok(m) = span else {
+            if let Some(b) = budget {
+                b.mark_truncated();
+            }
+            break;
+        };
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        if budget.is_some_and(|b| !b.take()) {
+            break;
+        }
+        let (start, end) = (m.start(), m.end());
+        for (i, c) in content[scanned..start].char_indices() {
+            if c == '\n' {
+                line_no += 1;
+                line_start = scanned + i + 1;
+                column = 0;
+            } else {
+                column += 1;
+            }
+        }
+        scanned = start;
+        // Keep a bounded amount of context even on minified lines.
+        let prefix = &content[line_start..start];
+        let from = prefix
+            .char_indices()
+            .rev()
+            .nth(MAX_LINE_LEN / 2 - 1)
+            .map_or(0, |(i, _)| i);
+        let lead = prefix[from..].trim_start();
+        let matched = &content[start..end];
+        let mut line_text = lead.to_owned();
+        line_text.extend(matched.chars().take(MAX_LINE_LEN - lead.chars().count()));
+        let preview = lead.len()..line_text.len();
+        let clipped = preview.len() != matched.len();
+        let end_line = line_no + matched.matches('\n').count();
+        out.push(SearchHit {
+            path: path.to_path_buf(),
+            line_no,
+            line_text,
+            multiline: Some(Box::new(MultilineSpan {
+                column,
+                end_line,
+                preview,
+                clipped,
+            })),
+            matches: 1,
+        });
+    }
+}
+
+/// The query as the user typed it (#1175, #1005): spaces, tabs, and deliberate
+/// line breaks inserted via Ctrl+Enter are all part of what's searched, while
+/// ordinary pastes sanitize control characters at the input boundary.
 pub fn as_typed(query: &str) -> &str {
-    query.trim_matches(|c| c == '\r' || c == '\n')
+    query
 }
 
 /// Stream every match for `query` under `root` into `on_batch`, one batch
@@ -148,7 +280,8 @@ pub fn search_workspace_streaming_skipping<F>(
 
 /// Like `search_workspace_streaming_skipping` but also honours a `PathFilter`
 /// (VS Code's "files to include" / "files to exclude" glob inputs). A file is
-/// searched only when `filter.allows(root, path)` returns true.
+/// searched only when `filter.allows(root, path)` returns true. Returns `true`
+/// if results hit the multi-line match limit and were truncated.
 pub fn search_workspace_streaming_filtered<F>(
     root: &Path,
     query: &str,
@@ -156,6 +289,25 @@ pub fn search_workspace_streaming_filtered<F>(
     cancel: &Arc<AtomicBool>,
     skip: &HashSet<PathBuf>,
     filter: &PathFilter,
+    on_batch: F,
+) -> bool
+where
+    F: FnMut(Vec<SearchHit>) + Send + Clone,
+{
+    let budget = Arc::new(HitBudget::new(MAX_MULTILINE_HITS));
+    search_workspace_streaming_bounded(root, query, opts, cancel, skip, filter, &budget, on_batch);
+    budget.is_truncated()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_workspace_streaming_bounded<F>(
+    root: &Path,
+    query: &str,
+    opts: SearchOpts,
+    cancel: &Arc<AtomicBool>,
+    skip: &HashSet<PathBuf>,
+    filter: &PathFilter,
+    budget: &Arc<HitBudget>,
     on_batch: F,
 ) where
     F: FnMut(Vec<SearchHit>) + Send + Clone,
@@ -167,15 +319,33 @@ pub fn search_workspace_streaming_filtered<F>(
     let Some(matcher) = build_matcher(q, opts) else {
         return;
     };
+    let multiline = is_multiline_query(q, opts);
     // Dotfiles are searched (#1648): `.env`, `.github/workflows` and lint
     // configs are among the files most searched, and Quick Open already
     // lists them. `hidden(true)` skipped every dot-entry, whole `.github`
     // tree included. A repository's own store stays out, as VS Code's
     // default `files.exclude` keeps it out.
+    let blocked = crate::file_index::macos_blocked_paths();
+    let link_root = root.to_path_buf();
+    let link_budget = crate::file_index::LinkedDirBudget::new();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
+        // Keep the alias in results and let `ignore` break cycles (#985).
+        .follow_links(true)
         .hidden(false)
-        .filter_entry(|entry| entry.depth() == 0 || !is_vcs_store(entry.file_name()))
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if is_vcs_store(entry.file_name()) {
+                return false;
+            }
+            if !entry.path_is_symlink() {
+                return true;
+            }
+            crate::file_index::linked_target(entry.path(), &link_root, &blocked)
+                .is_some_and(|target| !path_in_vcs_store(&target) && link_budget.admit(&target))
+        })
         .build_parallel();
     let root = root.to_path_buf();
     let skip_names: Arc<HashSet<std::ffi::OsString>> = Arc::new(
@@ -186,6 +356,7 @@ pub fn search_workspace_streaming_filtered<F>(
     walker.run(|| {
         let matcher = matcher.clone();
         let cancel = cancel.clone();
+        let budget = budget.clone();
         let skip = skip.clone();
         let skip_names = skip_names.clone();
         let filter = filter.clone();
@@ -195,14 +366,17 @@ pub fn search_workspace_streaming_filtered<F>(
         // allocating a fresh Searcher for every walked file.
         let mut searcher = build_searcher();
         Box::new(move |entry| {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) || budget.is_truncated() {
                 return WalkState::Quit;
             }
             let entry = match entry {
                 Ok(e) => e,
                 Err(_) => return WalkState::Continue,
             };
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
+            if !entry
+                .file_type()
+                .is_some_and(|t| t.is_file() || (t.is_symlink() && entry.path().is_file()))
+            {
                 return WalkState::Continue;
             }
             let path = entry.path();
@@ -212,28 +386,45 @@ pub fn search_workspace_streaming_filtered<F>(
             }
             // Dirty files are searched from their in-memory buffer elsewhere;
             // skip the stale disk copy. Only pay the canonicalize syscall when
-            // the file shares a basename with a dirty buffer.
+            // a file shares a basename with a dirty buffer or is itself a link.
             if !skip.is_empty()
                 && (skip.contains(path)
-                    || (path.file_name().is_some_and(|n| skip_names.contains(n))
+                    || ((entry.path_is_symlink()
+                        || path.file_name().is_some_and(|n| skip_names.contains(n)))
                         && path.canonicalize().is_ok_and(|canon| skip.contains(&canon))))
             {
                 return WalkState::Continue;
             }
             let mut batch: Vec<SearchHit> = Vec::new();
-            {
+            if multiline {
+                if let Some(text) = read_multiline(path) {
+                    collect_multiline(
+                        path,
+                        &text,
+                        &matcher,
+                        Some(&cancel),
+                        Some(&budget),
+                        &mut batch,
+                    );
+                }
+            } else {
                 let mut sink = HitSink {
                     path: path.to_path_buf(),
                     matcher: &matcher,
                     batch: &mut batch,
                     cancel: Some(cancel.clone()),
+                    budget: Some(&budget),
                 };
                 let _ = searcher.search_path(&matcher, path, &mut sink);
             }
             if !batch.is_empty() {
                 on_batch(batch);
             }
-            WalkState::Continue
+            if budget.is_truncated() {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
         })
     });
 }
@@ -246,6 +437,12 @@ pub(super) fn is_vcs_store(name: &std::ffi::OsStr) -> bool {
         name.to_str(),
         Some(".git" | ".hg" | ".svn" | ".bzr" | "CVS")
     )
+}
+
+/// True when any component of `path` is a VCS store directory (`.git`, `.hg`,
+/// `.svn`, `.bzr`, `CVS`), shared by search and Replace All target checks.
+pub fn path_in_vcs_store(path: &Path) -> bool {
+    path.components().any(|p| is_vcs_store(p.as_os_str()))
 }
 
 /// Aggregating wrapper around `search_workspace_streaming`. Returns every
@@ -320,11 +517,24 @@ pub fn line_may_match(line: &str, needle: &str, opts: SearchOpts) -> bool {
 /// Honours the three `SearchOpts` toggles. Used both by tests and by the
 /// dirty-aware worker to search unsaved in-memory buffers. Regex compilation
 /// failure for invalid patterns is silent: returns no matches.
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn collect_matches_in_text(
     path: &Path,
     content: &str,
     query: &str,
     opts: SearchOpts,
+    out: &mut Vec<SearchHit>,
+) {
+    let budget = HitBudget::new(MAX_MULTILINE_HITS);
+    collect_matches_in_text_bounded(path, content, query, opts, Some(&budget), out);
+}
+
+pub(super) fn collect_matches_in_text_bounded(
+    path: &Path,
+    content: &str,
+    query: &str,
+    opts: SearchOpts,
+    budget: Option<&HitBudget>,
     out: &mut Vec<SearchHit>,
 ) {
     let q = as_typed(query);
@@ -334,11 +544,16 @@ pub fn collect_matches_in_text(
     let Some(matcher) = build_matcher(q, opts) else {
         return;
     };
+    if is_multiline_query(q, opts) {
+        collect_multiline(path, content, &matcher, None, budget, out);
+        return;
+    }
     let mut sink = HitSink {
         path: path.to_path_buf(),
         matcher: &matcher,
         batch: out,
         cancel: None,
+        budget,
     };
     let mut searcher = SearcherBuilder::new()
         .line_number(true)

@@ -23,8 +23,8 @@ pub(crate) use croft_software_formats::{
 pub(crate) use croft_software_lang::{
     agent_approval, ansi_text, codeql_ast, codeql_db, codeql_evallog, codeql_model, codeql_query,
     codeql_variant, config_layers, dap, find, highlight, i18n, icons, inline_complete, log_view,
-    lsp, markdown, node, prefs, problem_matchers, sarif, search, settings_editor, symbol_range,
-    theme, view_ipc, voice, vscode_extensions, zoxide,
+    lsp, markdown, node, notebook_edit, prefs, problem_matchers, sarif, search, settings_editor,
+    symbol_range, theme, view_ipc, voice, vscode_extensions, zoxide,
 };
 #[cfg(test)]
 pub(crate) use croft_software_lang::{import_vscode, mcp, outline_syntax};

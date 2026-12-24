@@ -106,36 +106,127 @@ pub fn parse_env(s: &str) -> Option<(String, String)> {
     (!k.is_empty()).then(|| (k.to_string(), v.to_string()))
 }
 
+/// Environment variable passing an inherited pipe write fd from [`spawn`] to
+/// [`serve`] so the parent wakes immediately once the host socket is listening
+/// instead of sleep-polling `is_alive`. Removed before spawning the shell.
+const READY_FD_ENV: &str = "CROFT_PANE_READY_FD";
+
+/// Bounded capacity of the async terminal-model update queue. At 64 KiB max
+/// per PTY read, 256 chunks cap worst-case queued bursts while allowing the PTY
+/// pump to forward live output without waiting for VTE parsing.
+const MODEL_QUEUE_CAPACITY: usize = 256;
+
+/// Wait up to `timeout` for [`serve`] to signal readiness on `ready_r` (or
+/// close the pipe on startup failure), avoiding fixed sleep-polling loops.
+fn wait_for_ready_pipe(
+    ready_r: &mut std::io::PipeReader,
+    socket: &Path,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let fd = ready_r.as_raw_fd();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            if crate::session::is_alive(socket) {
+                return Ok(());
+            }
+            anyhow::bail!("the pane host did not start ({})", socket.display());
+        }
+        let timeout_ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid stack-allocated `pollfd` for 1 descriptor.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            continue;
+        }
+        let mut byte = [0u8; 1];
+        match ready_r.read(&mut byte) {
+            Ok(1) => return Ok(()),
+            Ok(0) => {
+                if crate::session::is_alive(socket) {
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "the pane host exited before listening ({})",
+                    socket.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => break,
+        }
+    }
+    if crate::session::is_alive(socket) {
+        return Ok(());
+    }
+    anyhow::bail!("the pane host did not start ({})", socket.display())
+}
+
+/// Take ownership of the inherited readiness pipe fd from [`READY_FD_ENV`] if
+/// present, immediately re-arming `FD_CLOEXEC` so the spawned shell never
+/// inherits it.
+fn take_ready_fd() -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let raw: libc::c_int = std::env::var(READY_FD_ENV).ok()?.trim().parse().ok()?;
+    if raw < 3 {
+        return None;
+    }
+    // SAFETY: `raw` was explicitly inherited via `READY_FD_ENV` from `spawn`
+    // and is only valid if `F_GETFD` succeeds.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+    if flags < 0 {
+        return None;
+    }
+    // SAFETY: Re-enable `FD_CLOEXEC` before spawning the user's shell so the
+    // shell and its jobs never hold the parent's readiness pipe open.
+    unsafe {
+        libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        Some(std::fs::File::from_raw_fd(raw))
+    }
+}
+
 /// Start a detached host for `spec` (a new session, so it outlives this
 /// process and its terminal) and wait for its socket to answer.
 pub fn spawn(spec: &PaneSpec) -> Result<()> {
     let exe = std::env::current_exe().context("resolving croft binary path")?;
+    let (mut ready_r, ready_w) = std::io::pipe().context("creating pane host readiness pipe")?;
+    let ready_w_fd = ready_w.as_raw_fd();
     let mut cmd = std::process::Command::new(exe);
     cmd.args(host_argv(spec));
     if !spec.env.is_empty() {
         cmd.env_clear().envs(spec.env.iter().map(|(k, v)| (k, v)));
     }
+    cmd.env(READY_FD_ENV, ready_w_fd.to_string());
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // SAFETY: `setsid` and `fcntl` are async-signal-safe; clearing `FD_CLOEXEC`
+    // only in the child prevents unrelated concurrent spawns from inheriting
+    // `ready_w`.
     unsafe {
         use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             libc::setsid();
+            let flags = libc::fcntl(ready_w_fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(ready_w_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            }
             Ok(())
         });
     }
     cmd.spawn().context("spawning pane host")?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut sleep_ms = 1u64;
-    while Instant::now() < deadline {
-        if crate::session::is_alive(&spec.socket) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(sleep_ms));
-        sleep_ms = (sleep_ms * 2).min(15);
-    }
-    anyhow::bail!("the pane host did not start ({})", spec.socket.display())
+    drop(ready_w);
+    wait_for_ready_pipe(&mut ready_r, &spec.socket, Duration::from_secs(5))
 }
 
 /// What the model has drawn, as bytes that draw it again on a blank
@@ -204,6 +295,22 @@ impl Model {
     }
 }
 
+/// Ordered commands processed by the dedicated model-updater thread so the PTY
+/// pump can forward bytes to an attached client first without waiting on VTE
+/// parsing, while [`ModelMsg::Redraw`] still observes every preceding chunk.
+enum ModelMsg {
+    Bytes(Vec<u8>),
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Redraw {
+        cols: u16,
+        rows: u16,
+        reply: std::sync::mpsc::SyncSender<Vec<u8>>,
+    },
+}
+
 /// Headless terminal emulator wrapper exposed to non-UI callers (such as the
 /// cloud screen mirror) so they can advance PTY bytes, resize, and capture
 /// redraw sequences without depending on UI widget modules.
@@ -255,7 +362,9 @@ struct AttachedClient {
 }
 
 struct Pane {
-    model: Mutex<Model>,
+    /// Bounded channel feeding the dedicated model-updater thread; cleared on
+    /// shutdown so the model thread exits cleanly.
+    model_tx: Mutex<Option<std::sync::mpsc::SyncSender<ModelMsg>>>,
     /// The attached client's outbound queue; replaced immediately on reattach.
     client: Mutex<Option<AttachedClient>>,
     next_client_id: AtomicU64,
@@ -267,9 +376,32 @@ struct Pane {
     /// Per-spawn OSC 133 authentication token armed on the hosted shell,
     /// returned to reattaching clients in [`Control::PaneInfo`].
     osc_token: Option<String>,
+    /// Signals host teardown to background watcher and kill-escalation threads.
+    shutdown: crate::session_host::ShutdownSignal,
 }
 
 impl Pane {
+    /// Enqueue `msg` onto the model-updater thread without holding `model_tx`'s
+    /// mutex across a blocking send.
+    fn send_model(&self, msg: ModelMsg) {
+        let tx = self.model_tx.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(msg);
+        }
+    }
+
+    /// Synchronize with the model-updater thread: drain all earlier PTY chunks,
+    /// resize the model to `(cols, rows)`, and return the rendered redraw bytes.
+    fn resize_and_redraw(&self, cols: u16, rows: u16) -> Vec<u8> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.send_model(ModelMsg::Redraw {
+            cols,
+            rows,
+            reply: reply_tx,
+        });
+        reply_rx.recv().unwrap_or_default()
+    }
+
     /// Queue `frame` for the attached client without blocking on its socket.
     /// Drops the client immediately if its outbox is dead or overflowed.
     fn send(&self, client: &mut Option<AttachedClient>, frame: Vec<u8>) {
@@ -282,23 +414,27 @@ impl Pane {
         }
     }
 
-    fn resize(&self, cols: u16, rows: u16) {
+    fn resize_pty(&self, cols: u16, rows: u16) {
         if cols == 0 || rows == 0 {
             return;
         }
-        // The model first, so output drawn for the new size lands on a
-        // model of that size. Resized as the pane's own model is, so a
-        // reattach redraws the rows it shows.
-        crate::widgets::terminal::resize_term(
-            &mut self.model.lock().unwrap().term,
-            TermSize::new(cols as usize, rows as usize),
-        );
         let _ = self.master.lock().unwrap().resize(PtySize {
             rows,
             cols,
             pixel_width: 0,
             pixel_height: 0,
         });
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        // Queue the model resize BEFORE resizing the PTY so any pre-SIGWINCH
+        // chunks already in the queue parse at the old size and post-SIGWINCH
+        // output parses at the new size.
+        self.send_model(ModelMsg::Resize { cols, rows });
+        self.resize_pty(cols, rows);
     }
 
     /// End the shell: hang up, as closing a terminal does (the kernel
@@ -313,8 +449,11 @@ impl Pane {
         unsafe {
             libc::kill(pid, libc::SIGHUP);
         }
+        let shutdown = self.shutdown.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(2));
+            if shutdown.wait_timeout(Duration::from_secs(2)) {
+                return;
+            }
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
@@ -325,6 +464,7 @@ impl Pane {
 /// Run the host for `spec` until its shell exits; the exit code is the
 /// shell's.
 pub fn serve(spec: &PaneSpec) -> Result<i32> {
+    let mut ready_fd = take_ready_fd();
     anyhow::ensure!(!spec.argv.is_empty(), "pane-host needs a command after --");
     if let Some(dir) = spec.socket.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -349,6 +489,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         .filter(|v| !v.is_empty());
     let mut cmd = CommandBuilder::new(&spec.argv[0]);
     cmd.args(&spec.argv[1..]);
+    cmd.env_remove(READY_FD_ENV);
     if let Some(cwd) = &spec.cwd {
         cmd.cwd(cwd);
     }
@@ -366,8 +507,41 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         .try_clone_reader()
         .context("cloning pty reader")?;
     let input = pair.master.take_writer().context("taking pty writer")?;
+
+    let (model_tx, model_rx) = std::sync::mpsc::sync_channel::<ModelMsg>(MODEL_QUEUE_CAPACITY);
+    let (init_cols, init_rows) = (spec.cols, spec.rows);
+    let model_thread = std::thread::spawn(move || {
+        let mut model = Model::new(init_cols, init_rows);
+        while let Ok(msg) = model_rx.recv() {
+            match msg {
+                ModelMsg::Bytes(chunk) => {
+                    let Model { term, parser } = &mut model;
+                    parser.advance(term, &chunk);
+                }
+                ModelMsg::Resize { cols, rows } => {
+                    if cols > 0 && rows > 0 {
+                        crate::widgets::terminal::resize_term(
+                            &mut model.term,
+                            TermSize::new(cols as usize, rows as usize),
+                        );
+                    }
+                }
+                ModelMsg::Redraw { cols, rows, reply } => {
+                    if cols > 0 && rows > 0 {
+                        crate::widgets::terminal::resize_term(
+                            &mut model.term,
+                            TermSize::new(cols as usize, rows as usize),
+                        );
+                    }
+                    let _ = reply.send(redraw(&model.term));
+                }
+            }
+        }
+    });
+
+    let shutdown = crate::session_host::ShutdownSignal::new();
     let pane = Arc::new(Pane {
-        model: Mutex::new(Model::new(spec.cols, spec.rows)),
+        model_tx: Mutex::new(Some(model_tx)),
         client: Mutex::new(None),
         next_client_id: AtomicU64::new(1),
         alone_since: Mutex::new(Some(Instant::now())),
@@ -375,11 +549,14 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         input: Mutex::new(input),
         pid,
         osc_token,
+        shutdown: shutdown.clone(),
     });
 
-    // Shell output: into the model, then queued onto the client's non-blocking
-    // outbox under the client lock so a client that attaches in between gets
-    // its redraw first without any socket write ever stalling the pump.
+    // Shell output: forward to the attached client's non-blocking outbox FIRST
+    // so live terminal rendering never waits on host-side VTE parsing, then
+    // enqueue the chunk to the async model thread while still holding
+    // `pane.client` so any reattaching client's `Redraw` sees every earlier
+    // chunk in exact order with no gaps or duplicates.
     let (output_done, output_finished) = std::sync::mpsc::channel::<()>();
     {
         let pane = Arc::clone(&pane);
@@ -390,70 +567,84 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let chunk = &buf[..n];
                         let mut client = pane.client.lock().unwrap();
-                        {
-                            let mut m = pane.model.lock().unwrap();
-                            let Model { term, parser } = &mut *m;
-                            parser.advance(term, &buf[..n]);
-                        }
                         if client.is_some() {
-                            pane.send(&mut client, encode_bytes_frame(&buf[..n]));
+                            pane.send(&mut client, encode_bytes_frame(chunk));
                         }
+                        pane.send_model(ModelMsg::Bytes(chunk.to_vec()));
                     }
                 }
             }
         });
     }
 
-    {
+    let (accept_wake_r, accept_wake_w) =
+        std::io::pipe().context("creating pane-host accept wake pipe")?;
+    let accept_thread = {
         let pane = Arc::clone(&pane);
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            crate::session_host::accept_loop(listener, accept_wake_r, move |stream| {
                 let pane = Arc::clone(&pane);
                 std::thread::spawn(move || client_thread(&pane, stream));
-            }
-        });
+            });
+        })
+    };
+
+    // Socket is bound, shell is running, and accept loop is spawned: wake the
+    // parent's `spawn()` immediately.
+    if let Some(mut ready) = ready_fd.take() {
+        let _ = ready.write_all(b"R");
     }
 
-    {
+    let idle_thread = {
         let pane = Arc::clone(&pane);
+        let shutdown = shutdown.clone();
         std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_secs(60));
+            while !shutdown.wait_timeout(Duration::from_secs(60)) {
                 let alone = *pane.alone_since.lock().unwrap();
                 if alone.is_some_and(|t| t.elapsed() >= IDLE_LIMIT) {
                     pane.kill();
                     return;
                 }
             }
-        });
-    }
-
-    let status = child.wait().context("waiting on the pane's shell")?;
-    let code = status.exit_code() as i32;
-    // Let the last output reach the client before the exit notice. A job
-    // the shell left running can hold the terminal open, so the wait is
-    // bounded: the output thread ends when it drops its sender.
-    let _ = output_finished.recv_timeout(Duration::from_secs(1));
-    let exit_wait = {
-        let client = pane.client.lock().unwrap();
-        client.as_ref().and_then(|c| {
-            let seq = c
-                .outbox
-                .push_owned_seq(encode_control_frame(&Control::Exit { code }))?;
-            c.outbox.close_when_drained();
-            Some((Arc::clone(&c.outbox), seq))
         })
     };
-    if let Some((outbox, seq)) = exit_wait {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !outbox.delivered_through(seq) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+
+    let wait_result = child.wait().context("waiting on the pane's shell");
+    shutdown.trigger();
+    drop(accept_wake_w);
+    let code_result = wait_result.map(|status| status.exit_code() as i32);
+    if let Ok(code) = code_result {
+        // Let the last output reach the client before the exit notice. A job
+        // the shell left running can hold the terminal open, so the wait is
+        // bounded: the output thread ends when it drops its sender.
+        let _ = output_finished.recv_timeout(Duration::from_secs(1));
+        let exit_wait = {
+            let client = pane.client.lock().unwrap();
+            client.as_ref().and_then(|c| {
+                let seq = c
+                    .outbox
+                    .push_owned_seq(encode_control_frame(&Control::Exit { code }))?;
+                c.outbox.close_when_drained();
+                Some((Arc::clone(&c.outbox), seq))
+            })
+        };
+        if let Some((outbox, seq)) = exit_wait {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !outbox.delivered_through(seq) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            outbox.kill();
         }
-        outbox.kill();
     }
+    // Release the model channel so the model-updater thread exits cleanly.
+    pane.model_tx.lock().unwrap().take();
     let _ = std::fs::remove_file(&spec.socket);
-    Ok(code)
+    let _ = accept_thread.join();
+    let _ = idle_thread.join();
+    let _ = model_thread.join();
+    code_result
 }
 
 /// One client: its Hello attaches it (replacing any other), then its bytes
@@ -473,7 +664,6 @@ fn client_thread(pane: &Pane, stream: UnixStream) {
         for frame in frames.push(&buf[..n]) {
             match frame {
                 Frame::Control(Control::Hello { cols, rows, .. }) if client_id.is_none() => {
-                    pane.resize(cols, rows);
                     let Ok(conn) = stream.try_clone() else {
                         return;
                     };
@@ -490,7 +680,7 @@ fn client_thread(pane: &Pane, stream: UnixStream) {
                     spawn_writer(Arc::clone(&tx), Arc::clone(&outbox), fd);
                     *client = Some(AttachedClient { id, tx, fd, outbox });
                     *pane.alone_since.lock().unwrap() = None;
-                    let redraw = redraw(&pane.model.lock().unwrap().term);
+                    let redraw_bytes = pane.resize_and_redraw(cols, rows);
                     let version = env!("CARGO_PKG_VERSION").to_string();
                     pane.send(
                         &mut client,
@@ -503,13 +693,20 @@ fn client_thread(pane: &Pane, stream: UnixStream) {
                             osc_token: pane.osc_token.clone(),
                         }),
                     );
-                    pane.send(&mut client, encode_bytes_frame(&redraw));
+                    pane.send(&mut client, encode_bytes_frame(&redraw_bytes));
+                    pane.resize_pty(cols, rows);
+                    drop(client);
                 }
                 Frame::Bytes(data) if client_id.is_some() => {
                     let _ = pane.input.lock().unwrap().write_all(&data);
                 }
-                Frame::Control(Control::Resize { cols, rows }) if client_id.is_some() => {
-                    pane.resize(cols, rows);
+                Frame::Control(Control::Resize { cols, rows }) => {
+                    if let Some(id) = client_id {
+                        let client = pane.client.lock().unwrap();
+                        if client.as_ref().is_some_and(|c| c.id == id) {
+                            pane.resize(cols, rows);
+                        }
+                    }
                 }
                 Frame::Control(Control::Kill) => pane.kill(),
                 Frame::Control(Control::Detach) => {
@@ -833,5 +1030,41 @@ mod tests {
         });
         assert!(!exit_frames.is_empty(), "healthy client receives Exit");
         host.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn readiness_pipe_wakes_immediately_on_ready_byte_and_fails_fast_on_early_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("never-bound.sock");
+
+        // Writing a ready byte wakes wait_for_ready_pipe immediately.
+        let (mut r, mut w) = std::io::pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            w.write_all(b"R").unwrap();
+        });
+        let t0 = Instant::now();
+        wait_for_ready_pipe(&mut r, &sock, Duration::from_secs(5)).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "ready byte should wake promptly"
+        );
+        writer.join().unwrap();
+
+        // Closing the write end without writing a ready byte fails fast instead
+        // of blocking for the full 5-second timeout.
+        let (mut r, w) = std::io::pipe().unwrap();
+        drop(w);
+        let t1 = Instant::now();
+        let err = wait_for_ready_pipe(&mut r, &sock, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "early EOF should fail fast, took {:?}",
+            t1.elapsed()
+        );
+        assert!(
+            err.to_string().contains("exited before listening"),
+            "unexpected error: {err}"
+        );
     }
 }

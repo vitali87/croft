@@ -337,6 +337,7 @@ mod tests {
                     dirty: true,
                     unsaved_text: Some(String::from("xalpha")),
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 },
                 disk_stamp: Some((SystemTime::UNIX_EPOCH, 6)),

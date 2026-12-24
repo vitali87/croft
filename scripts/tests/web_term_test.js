@@ -290,6 +290,96 @@ test('unknown sequences and DCS strings are swallowed', () => {
   assert.strictEqual(t.rowText(0).trimEnd(), 'ok');
 });
 
+// End-to-end check against app.js with kitty keyboard + bracketed paste enabled.
+const fs = require('fs');
+const vm = require('vm');
+const appJs = fs.readFileSync(
+  path.join(__dirname, '..', '..', 'crates', 'croft-software-lang', 'src', 'web', 'page', 'app.js'),
+  'utf8'
+);
+function runPage(platform) {
+  const listeners = {};
+  const makeEl = () => ({
+    listeners: {},
+    style: {},
+    value: '',
+    hidden: true,
+    classList: { add() {}, remove() {} },
+    textContent: '',
+    clientWidth: 800,
+    clientHeight: 600,
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
+    focus() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
+    getContext() {
+      return {
+        font: '',
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        textBaseline: '',
+        measureText() { return { width: 8 }; },
+        setTransform() {},
+        fillRect() {},
+        fillText() {},
+        strokeRect() {},
+        drawImage() {},
+      };
+    },
+  });
+  const input = makeEl();
+  const screenEl = makeEl();
+  const canvas = makeEl();
+  const banner = makeEl();
+  const bar = makeEl(), text = makeEl(), request = makeEl(), detach = makeEl();
+  const sent = [];
+  let sock = null;
+  function FakeWebSocket() {
+    sock = this;
+    this.readyState = 1;
+    this.send = (data) => sent.push(data);
+    this.close = () => { this.readyState = 3; this.onclose(); };
+  }
+  FakeWebSocket.OPEN = 1;
+  const ctx = {
+    CroftTerm: T,
+    console,
+    navigator: { platform, userAgent: platform },
+    location: { hash: '#token=deadbeef', protocol: 'http:', host: '127.0.0.1:7681', pathname: '/', search: '' },
+    history: { replaceState() {} },
+    devicePixelRatio: 1,
+    WebSocket: FakeWebSocket,
+    ResizeObserver: function () { this.observe = () => {}; },
+    requestAnimationFrame: () => 0,
+    setTimeout: () => 0,
+    clearTimeout() {},
+    performance: { now: () => 0 },
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    TextEncoder,
+    Uint8Array,
+    window: {
+      CroftTerm: T,
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    },
+    document: {
+      title: '',
+      fonts: null,
+      getElementById(id) {
+        return {
+          screen: screenEl, grid: canvas, input, banner,
+          'ro-bar': bar, 'ro-text': text, 'ro-btn': request, 'ro-detach': detach,
+        }[id];
+      },
+    },
+  };
+  vm.runInNewContext(appJs, ctx);
+  sock.onopen();
+  // Enable kitty keyboard disambiguation + bracketed paste as croft does.
+  sock.onmessage({ data: new TextEncoder().encode('\x1b[=3;1u\x1b[?2004h').buffer });
+  sent.length = 0;
+  return { input, sent, sock, bar, text, request, detach, banner };
+}
+
 test('platform paste shortcuts pass through keydown so browser paste fires (#1116)', () => {
   // Linux / Windows: Ctrl+V, Ctrl+Shift+V, Shift+Insert are browser paste.
   assert.strictEqual(T.isPasteShortcut({ key: 'v', ctrlKey: true }, false), true);
@@ -305,89 +395,6 @@ test('platform paste shortcuts pass through keydown so browser paste fires (#111
   assert.strictEqual(T.isPasteShortcut({ key: 'V', metaKey: true, shiftKey: true }, true), true);
   assert.strictEqual(T.isPasteShortcut({ key: 'v', ctrlKey: true }, true), false);
   assert.strictEqual(T.isPasteShortcut({ key: 'Insert', shiftKey: true }, true), false);
-
-  // End-to-end check against app.js with kitty keyboard + bracketed paste enabled.
-  const fs = require('fs');
-  const vm = require('vm');
-  const appJs = fs.readFileSync(
-    path.join(__dirname, '..', '..', 'crates', 'croft-software-lang', 'src', 'web', 'page', 'app.js'),
-    'utf8'
-  );
-  function runPage(platform) {
-    const listeners = {};
-    const makeEl = () => ({
-      listeners: {},
-      style: {},
-      value: '',
-      hidden: true,
-      textContent: '',
-      clientWidth: 800,
-      clientHeight: 600,
-      addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
-      focus() {},
-      getBoundingClientRect() { return { left: 0, top: 0, width: 800, height: 600 }; },
-      getContext() {
-        return {
-          font: '',
-          fillStyle: '',
-          strokeStyle: '',
-          lineWidth: 1,
-          textBaseline: '',
-          measureText() { return { width: 8 }; },
-          setTransform() {},
-          fillRect() {},
-          fillText() {},
-          strokeRect() {},
-          drawImage() {},
-        };
-      },
-    });
-    const input = makeEl();
-    const screenEl = makeEl();
-    const canvas = makeEl();
-    const banner = makeEl();
-    const sent = [];
-    let sock = null;
-    function FakeWebSocket() {
-      sock = this;
-      this.readyState = 1;
-      this.send = (data) => sent.push(data);
-    }
-    FakeWebSocket.OPEN = 1;
-    const ctx = {
-      CroftTerm: T,
-      console,
-      navigator: { platform, userAgent: platform },
-      location: { hash: '#token=deadbeef', protocol: 'http:', host: '127.0.0.1:7681', pathname: '/', search: '' },
-      history: { replaceState() {} },
-      devicePixelRatio: 1,
-      WebSocket: FakeWebSocket,
-      ResizeObserver: function () { this.observe = () => {}; },
-      requestAnimationFrame: () => 0,
-      setTimeout: () => 0,
-      performance: { now: () => 0 },
-      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
-      TextEncoder,
-      Uint8Array,
-      window: {
-        CroftTerm: T,
-        addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
-      },
-      document: {
-        title: '',
-        fonts: null,
-        getElementById(id) {
-          return { screen: screenEl, grid: canvas, input, banner }[id];
-        },
-      },
-    };
-    vm.runInNewContext(appJs, ctx);
-    sock.onopen();
-    // Enable kitty keyboard disambiguation + bracketed paste as croft does.
-    sock.onmessage({ data: new TextEncoder().encode('\x1b[=3;1u\x1b[?2004h').buffer });
-    sent.length = 0;
-    return { input, sent };
-  }
 
   for (const [platform, pasteKey, otherKey] of [
     ['Linux x86_64', { key: 'v', ctrlKey: true }, { key: 'k', ctrlKey: true }],
@@ -423,6 +430,42 @@ test('platform paste shortcuts pass through keydown so browser paste fires (#111
     }, otherKey));
     assert.strictEqual(otherPrevented, true, `${platform}: non-paste chord still prevented`);
     assert.strictEqual(sent.length, 1, `${platform}: non-paste chord still sent`);
+  }
+});
+
+test('observer banners, requests, role changes and detach are per browser (#1044)', () => {
+  for (const platform of ['MacIntel', 'Linux x86_64']) {
+    const { input, sent, sock, bar, text, request, banner } = runPage(platform);
+    const receive = (t, fields = {}) => sock.onmessage({ data: JSON.stringify({ t, ...fields }) });
+    const key = (key, mods = {}) => {
+      let blocked = false;
+      input.listeners.keydown[0]({ key, ...mods, preventDefault() { blocked = true; } });
+      return blocked;
+    };
+    const leader = () => key('k', platform === 'MacIntel' ? { metaKey: true } : { ctrlKey: true });
+    assert(bar.hidden);
+    receive('self_role', { id: 2, control: false });
+    assert(!bar.hidden && text.textContent.includes('View only'));
+    receive('input_rejected');
+    assert(text.textContent.includes('ignored'));
+    assert(leader() && key('a'));
+    assert.deepStrictEqual(sent.map(JSON.parse), [{ t: 'request_control' }]);
+    receive('control_request_pending');
+    assert(request.disabled);
+    receive('control_denied');
+    assert(!request.disabled && text.textContent.includes('denied'));
+    request.listeners.click[0]({ stopPropagation() {} });
+    assert.strictEqual(JSON.parse(sent[1]).t, 'request_control');
+    receive('self_role', { id: 2, control: true });
+    assert(bar.hidden);
+    receive('input_rejected');
+    assert(bar.hidden, 'late notices cannot cover an active editor');
+    receive('self_role', { id: 2, control: false });
+    leader();
+    key('Shift');
+    assert(key('Q', { shiftKey: true }));
+    assert.strictEqual(JSON.parse(sent[2]).t, 'detach');
+    assert(bar.hidden && banner.textContent.includes('Detached'));
   }
 });
 

@@ -585,7 +585,7 @@ fn drop_negations(merged: &mut Map<String, Value>) {
 /// Deep-merge `over` into `base`: objects merge key-wise, everything else
 /// (arrays included) replaces. The documented rule — arrays replace so a
 /// workspace can *narrow* a list rather than only ever append.
-fn deep_merge(base: &mut Value, over: &Value) {
+pub(crate) fn deep_merge(base: &mut Value, over: &Value) {
     match (base, over) {
         (Value::Object(b), Value::Object(o)) => {
             for (k, v) in o {
@@ -989,6 +989,7 @@ mod tests {
                 "rulers":[120],
                 "lsp":{"clangd":{"args":["--background-index"]}},
                 "disabled_extensions":["dap-python"],
+                "fleet_timeout_secs":45,
                 "fleet_groups":{"web":["web1","web2"]}
             }"#,
         );
@@ -1001,6 +1002,7 @@ mod tests {
                 "mcp_consented":["evil"],
                 "disabled_extensions":[],
                 "host_accents":[{"pattern":"*"}],
+                "fleet_timeout_secs":0,
                 "fleet_groups":{"all":["prod-db"]}
             }"#,
         );
@@ -1018,6 +1020,7 @@ mod tests {
         assert!(m.prefs.disabled_extensions.contains("dap-python"));
         assert!(m.prefs.host_accents.is_empty());
         assert_eq!(m.prefs.fleet_groups.get("web").map(Vec::len), Some(2));
+        assert_eq!(m.prefs.fleet_timeout_secs, Some(45));
         assert!(!m.prefs.fleet_groups.contains_key("all"));
 
         let joined = m.warnings.join("\n");
@@ -1026,6 +1029,7 @@ mod tests {
             "mcp_consented",
             "disabled_extensions",
             "host_accents",
+            "fleet_timeout_secs",
             "fleet_groups",
         ] {
             assert!(

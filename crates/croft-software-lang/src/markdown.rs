@@ -50,6 +50,18 @@ pub struct MarkdownPreview {
     /// stale-rebuild and theme-switch paths dispatch to the notebook
     /// builder instead of the markdown one.
     pub notebook: bool,
+    /// Per-cell built-line ranges `(start, end_excl)` inside `lines` when
+    /// `notebook` is true (#1048).
+    pub notebook_cells: Vec<(usize, usize)>,
+    /// Currently selected notebook cell index in command mode (#1048).
+    pub notebook_selected: usize,
+    /// Active inline cell editor while editing a notebook cell in place (#1048).
+    pub notebook_editing: Option<crate::notebook_edit::NotebookCellEditor>,
+    /// Armed first `d` of Jupyter's `dd` delete-cell chord in command mode (#1048).
+    pub notebook_pending_d: bool,
+    /// Notebook cell index to scroll into view once `row_of_line` is populated
+    /// by the next frame render (#1048).
+    pub notebook_pending_reveal: Option<usize>,
     /// Frame truth, written by the editor's render: one entry per painted
     /// visual row of `last_area`, each holding that row's cell symbols by
     /// SCREEN COLUMN. Per-column (not a joined string) keeps wide glyphs
@@ -100,11 +112,99 @@ pub struct MarkdownPreview {
     pub has_tables: bool,
     /// Markdown source retained for resize-refit when the preview does not
     /// come directly from `Editor::lines` (side previews and docx/media
-    /// cards), stored only when `has_tables` is true (#1056).
+    /// cards), stored when `has_tables` is true or inline-image capability
+    /// may change (#1056, #970).
     pub table_source: Option<String>,
+    /// Whether this preview was built with inline-image protocol support
+    /// (local images reserving blank rows rather than single-line labelled
+    /// placeholders, #970).
+    pub built_inline_images: bool,
 }
 
 impl MarkdownPreview {
+    /// The notebook cell index whose visual rows cover `visual_row` (#1048).
+    pub fn notebook_cell_at_row(&self, visual_row: usize) -> Option<usize> {
+        if !self.notebook || self.notebook_cells.is_empty() {
+            return None;
+        }
+        let line_row = |line_idx: usize| -> usize {
+            self.row_of_line.get(line_idx).copied().unwrap_or(line_idx)
+        };
+        for (idx, &(start, end)) in self.notebook_cells.iter().enumerate() {
+            let r_start = line_row(start);
+            let r_end = if end < self.row_of_line.len() {
+                self.row_of_line[end]
+            } else {
+                usize::MAX
+            };
+            if visual_row >= r_start && visual_row < r_end {
+                return Some(idx);
+            }
+        }
+        Some(self.notebook_cells.len().saturating_sub(1))
+    }
+
+    /// Screen `(x, y)` of the active inline notebook cell editor's caret (#1048).
+    pub fn notebook_caret_screen_pos(&self) -> Option<(u16, u16)> {
+        let ed = self.notebook_editing.as_ref()?;
+        if !self.notebook || self.last_area.width == 0 || self.last_area.height == 0 {
+            return None;
+        }
+        let built_line = ed.first_edit_line + ed.cursor_row;
+        let vis_row = self
+            .row_of_line
+            .get(built_line)
+            .copied()
+            .unwrap_or(built_line);
+        let scroll = self.scroll as usize;
+        if vis_row < scroll {
+            return None;
+        }
+        let dy = vis_row - scroll;
+        if dy >= self.last_area.height as usize {
+            return None;
+        }
+        // Prefix `"▌ "` occupies 2 cells before the cell's text.
+        let col_offset = (2 + ed
+            .caret_width()
+            .saturating_sub(ed.left_column(self.last_area.width)))
+        .min(self.last_area.width.saturating_sub(1) as usize);
+        Some((
+            self.last_area.x + col_offset as u16,
+            self.last_area.y + dy as u16,
+        ))
+    }
+
+    /// Scroll the notebook preview so cell `idx`'s header sits inside the
+    /// viewport (#1048). If `row_of_line` has not yet been built for the
+    /// current preview, defer the reveal until the next render frame computes
+    /// wrapped visual rows.
+    pub fn scroll_notebook_cell_into_view(&mut self, idx: usize) {
+        if self.row_of_line.is_empty() {
+            self.notebook_pending_reveal = Some(idx);
+            return;
+        }
+        self.notebook_pending_reveal = None;
+        self.reveal_notebook_cell(idx, self.last_area.height as usize, u16::MAX);
+    }
+
+    /// Scroll cell `idx`'s visual row into a viewport of `height` rows,
+    /// clamping to `max_scroll` (#1048).
+    pub fn reveal_notebook_cell(&mut self, idx: usize, height: usize, max_scroll: u16) {
+        let Some(&(start, _)) = self.notebook_cells.get(idx) else {
+            return;
+        };
+        let Some(&row) = self.row_of_line.get(start) else {
+            return;
+        };
+        let scroll = self.scroll as usize;
+        if row < scroll {
+            self.scroll = row.min(usize::from(max_scroll)) as u16;
+        } else if height > 0 && row >= scroll + height {
+            self.scroll = row.saturating_sub(height / 3).min(usize::from(max_scroll)) as u16;
+        }
+    }
+
     /// The visual row showing `source_line`, when the map covers it.
     ///
     /// Interpolated in visual ROWS, not built lines: a wrapped paragraph is
@@ -1491,6 +1591,73 @@ fn alert_label(kind: BlockQuoteKind) -> (char, &'static str, Color) {
     }
 }
 
+/// Defer only the footnote events. Drawing definitions in their final place
+/// lets the regular renderer count lines, link spans, images and play glyphs
+/// just once. Keep each event's original source range for runnable fences.
+fn preview_events(
+    text: &str,
+    options: Options,
+) -> impl Iterator<Item = (Event<'_>, std::ops::Range<usize>)> {
+    use std::collections::{HashMap, HashSet};
+    let mut stream = Parser::new_ext(text, options).into_offset_iter();
+    let mut numbers = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut definitions = Vec::new();
+    let mut pending = Vec::new().into_iter();
+    std::iter::from_fn(move || {
+        while let Some((event, range)) = stream.next() {
+            match event {
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    let key = label.to_lowercase();
+                    let mut body = Vec::new();
+                    for item in stream.by_ref() {
+                        let done = matches!(item.0, Event::End(TagEnd::FootnoteDefinition));
+                        body.push(item);
+                        if done {
+                            break;
+                        }
+                    }
+                    if seen.insert(key.clone()) {
+                        definitions.push((key, range, body));
+                    }
+                }
+                Event::FootnoteReference(label) => {
+                    let next = numbers.len() + 1;
+                    let number = numbers.entry(label.to_lowercase()).or_insert(next);
+                    return Some((Event::FootnoteReference(number.to_string().into()), range));
+                }
+                _ => return Some((event, range)),
+            }
+        }
+        if !definitions.is_empty() {
+            // Unreferenced definitions follow the referenced ones in source order.
+            let mut notes = Vec::new();
+            for (label, range, body) in definitions.drain(..) {
+                let next = numbers.len() + 1;
+                let number = *numbers.entry(label).or_insert(next);
+                notes.push((number, range, body));
+            }
+            notes.sort_unstable_by_key(|(n, _, _)| *n);
+            let mut events = Vec::new();
+            for (n, range, body) in notes {
+                events.push((
+                    Event::Start(Tag::FootnoteDefinition(n.to_string().into())),
+                    range,
+                ));
+                events.extend(body);
+            }
+            pending = events.into_iter();
+        }
+        pending.next().map(|(event, range)| match event {
+            Event::FootnoteReference(label) if numbers.contains_key(&label.to_lowercase()) => {
+                let n = numbers[&label.to_lowercase()];
+                (Event::FootnoteReference(n.to_string().into()), range)
+            }
+            _ => (event, range),
+        })
+    })
+}
+
 struct Renderer<'r> {
     theme: Theme,
     registry: &'r mut LangRegistry,
@@ -1499,6 +1666,7 @@ struct Renderer<'r> {
     bold: u32,
     italic: u32,
     strike: u32,
+    underline: u32,
     link: u32,
     heading: Option<HeadingLevel>,
     /// Ordered-list counters (`Some(next)`) or bullets (`None`), by depth.
@@ -1550,6 +1718,22 @@ struct Renderer<'r> {
     links: MdLinks,
     open_link: Option<usize>,
     heading_text: String,
+    /// Definition rows are ordered by reference, so they must stay out of
+    /// the monotonic source-to-preview scroll map (#970).
+    in_footnotes: bool,
+    /// Active HTML `<kbd>` / `<code>` nesting depth (#970).
+    html_code: u32,
+    /// Active HTML `<pre>` nesting depth (#970).
+    html_pre: u32,
+    /// True immediately after an opening `<pre>` tag so a single leading
+    /// newline is stripped per HTML5 preformatted-block rules (#970).
+    html_pre_start: bool,
+    /// Skip script/style bodies, including inline text emitted by pulldown.
+    html_hidden: Option<html5gum::HtmlString>,
+    /// Whether a raw anchor owns the current link.
+    html_link: bool,
+    /// True once an open `Tag::HtmlBlock` has emitted visible content (#970).
+    html_block_emitted: bool,
 }
 
 impl Renderer<'_> {
@@ -1575,10 +1759,16 @@ impl Renderer<'_> {
         if self.strike > 0 {
             style = style.add_modifier(Modifier::CROSSED_OUT);
         }
+        if self.underline > 0 {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
         if self.link > 0 {
             style = style
                 .fg(self.theme.accent())
                 .add_modifier(Modifier::UNDERLINED);
+        }
+        if self.html_code > 0 || self.html_pre > 0 {
+            style = style.fg(self.theme.ui(CODE));
         }
         // An alert's body is ordinary text, as GitHub draws it; only a
         // plain quote is muted.
@@ -1708,8 +1898,10 @@ impl Renderer<'_> {
                 Some(hi) if !hi.is_empty() => spans.extend(code_line_spans(line, hi, code_fg)),
                 _ => spans.push(Span::styled(line.to_string(), Style::default().fg(code_fg))),
             }
-            self.code_anchors
-                .push((self.code_first + i, self.out.len()));
+            if !self.in_footnotes {
+                self.code_anchors
+                    .push((self.code_first + i, self.out.len()));
+            }
             self.out.push(Line::from(spans));
         }
         if let Some(r) = runnable {
@@ -1947,6 +2139,208 @@ impl Renderer<'_> {
         }
         self.out.push(Line::default());
     }
+
+    /// Render a raw HTML fragment as terminal text. HTML images are labels
+    /// only, and anchors go through the usual Markdown destination checks.
+    fn render_html(&mut self, html: &str, block: bool) {
+        use html5gum::{DefaultEmitter, Token, Tokenizer};
+        if self.suppress_inline {
+            return;
+        }
+        let mut emitter = DefaultEmitter::default();
+        emitter.naively_switch_states(true);
+        for token in Tokenizer::new_with_emitter(html, emitter).flatten() {
+            if let Some(hidden) = &self.html_hidden {
+                if matches!(token, Token::EndTag(ref t) if &t.name == hidden) {
+                    self.html_hidden = None;
+                }
+                continue;
+            }
+            let (name, closing) = match token {
+                Token::String(s) => {
+                    if self.html_pre > 0 && self.table.is_none() {
+                        let raw = String::from_utf8_lossy(&s);
+                        self.emit_html_pre_text(&raw, block);
+                    } else {
+                        let text = String::from_utf8_lossy(&s).replace(char::is_control, " ");
+                        let text = if self.cur.is_empty() {
+                            text.trim_start()
+                        } else {
+                            &text
+                        };
+                        if !text.is_empty() {
+                            self.html_text(text, self.inline_style(), block);
+                        }
+                    }
+                    continue;
+                }
+                Token::StartTag(tag) => {
+                    let attr = |key: &[u8]| {
+                        tag.attributes
+                            .get(key)
+                            .map(|v| String::from_utf8_lossy(v).replace(char::is_control, " "))
+                            .unwrap_or_default()
+                    };
+                    match tag.name.as_slice() {
+                        b"img" => {
+                            let alt = attr(b"alt");
+                            let src = attr(b"src");
+                            let mut label = String::from("\u{f03e}");
+                            if !alt.is_empty() {
+                                label.push_str(&format!(" {alt}"));
+                            }
+                            if !src.is_empty() {
+                                label.push_str(&format!(" ({src})"));
+                            }
+                            let style = Style::default()
+                                .fg(self.theme.ui(DIM))
+                                .add_modifier(Modifier::ITALIC);
+                            self.html_text(&label, style, block);
+                            continue;
+                        }
+                        b"br" | b"hr" => {
+                            if self.table.is_some() {
+                                self.push_table_cell_span(" ", self.inline_style());
+                            } else {
+                                self.flush_line();
+                                if tag.name.as_slice() == b"hr" {
+                                    self.html_text(
+                                        &"\u{2500}".repeat(RULE_COLS),
+                                        Style::default().fg(self.theme.ui(DIM)),
+                                        block,
+                                    );
+                                    self.flush_line();
+                                }
+                            }
+                            continue;
+                        }
+                        _ if tag.self_closing => continue,
+                        b"style" | b"script" => self.html_hidden = Some(tag.name.clone()),
+                        b"a" if self.open_link.is_none() => {
+                            let dest = attr(b"href");
+                            if !dest.is_empty() {
+                                self.link += 1;
+                                self.html_link = true;
+                                self.open_link = Some(self.links.links.len());
+                                self.links.links.push(MdLink {
+                                    dest,
+                                    spans: Vec::new(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    (tag.name, false)
+                }
+                Token::EndTag(tag) => (tag.name, true),
+                _ => continue,
+            };
+            let name = name.as_slice();
+            if self.table.is_none()
+                && matches!(
+                    name,
+                    b"p" | b"div"
+                        | b"details"
+                        | b"summary"
+                        | b"tr"
+                        | b"blockquote"
+                        | b"pre"
+                        | b"li"
+                        | b"h1"
+                        | b"h2"
+                        | b"h3"
+                        | b"h4"
+                        | b"h5"
+                        | b"h6"
+                )
+            {
+                self.flush_line();
+                if !closing && matches!(name, b"summary" | b"li") {
+                    let marker = if name == b"summary" { "▸ " } else { "• " };
+                    self.html_text(marker, Style::default().fg(self.theme.accent()), block);
+                }
+            }
+            if name == b"pre" {
+                self.html_pre_start = !closing;
+            }
+            let depth = match name {
+                b"strong" | b"b" | b"summary" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => {
+                    &mut self.bold
+                }
+                b"i" | b"em" => &mut self.italic,
+                b"u" => &mut self.underline,
+                b"del" | b"s" | b"strike" => &mut self.strike,
+                b"kbd" | b"code" => &mut self.html_code,
+                b"pre" => &mut self.html_pre,
+                b"a" if closing && self.html_link => {
+                    self.open_link = None;
+                    self.html_link = false;
+                    &mut self.link
+                }
+                _ => continue,
+            };
+            if closing {
+                *depth = depth.saturating_sub(1);
+            } else {
+                *depth += 1;
+            }
+        }
+    }
+
+    fn emit_html_pre_text(&mut self, raw: &str, block: bool) {
+        let mut sanitized = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    sanitized.push('\n');
+                }
+                '\n' => sanitized.push('\n'),
+                '\t' => sanitized.push_str("    "),
+                c if c.is_control() => sanitized.push(' '),
+                c => sanitized.push(c),
+            }
+        }
+        let mut text = sanitized.as_str();
+        if self.html_pre_start {
+            if let Some(stripped) = text.strip_prefix('\n') {
+                text = stripped;
+            }
+            self.html_pre_start = false;
+        }
+        let style = self.inline_style();
+        for (idx, line) in text.split('\n').enumerate() {
+            if idx > 0 {
+                if self.cur.is_empty() {
+                    if block && !self.html_block_emitted {
+                        self.ensure_blank();
+                        self.html_block_emitted = true;
+                    }
+                    self.out.push(Line::default());
+                } else {
+                    self.flush_line();
+                }
+            }
+            if !line.is_empty() {
+                self.html_text(line, style, block);
+            }
+        }
+    }
+
+    fn html_text(&mut self, text: &str, style: Style, block: bool) {
+        if self.table.is_some() {
+            self.push_table_cell_span(text, style);
+        } else {
+            if block && !self.html_block_emitted {
+                self.ensure_blank();
+                self.html_block_emitted = true;
+            }
+            self.push_text(text, style);
+        }
+    }
 }
 
 /// Render markdown `text` into styled preview lines.
@@ -2075,6 +2469,7 @@ pub fn render_markdown_mapped_at_width(
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_MATH
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
         | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
@@ -2087,6 +2482,7 @@ pub fn render_markdown_mapped_at_width(
         bold: 0,
         italic: 0,
         strike: 0,
+        underline: 0,
         link: 0,
         heading: None,
         list_stack: Vec::new(),
@@ -2109,6 +2505,13 @@ pub fn render_markdown_mapped_at_width(
         links: MdLinks::default(),
         open_link: None,
         heading_text: String::new(),
+        in_footnotes: false,
+        html_code: 0,
+        html_pre: 0,
+        html_pre_start: false,
+        html_hidden: None,
+        html_link: false,
+        html_block_emitted: false,
     };
     // Byte offset -> line, for the runnable fences' source ranges (#353).
     let line_starts: Vec<usize> = std::iter::once(0)
@@ -2119,7 +2522,20 @@ pub fn render_markdown_mapped_at_width(
             .partition_point(|&s| s <= offset)
             .saturating_sub(1)
     };
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    let mut raw_html = String::new();
+    for (event, range) in preview_events(text, options) {
+        if r.html_hidden.is_some() {
+            match event {
+                Event::InlineHtml(ref html) => {
+                    r.render_html(html, false);
+                    continue;
+                }
+                Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell) => {
+                    r.html_hidden = None
+                }
+                _ => continue,
+            }
+        }
         // A block's start is an anchor: its source line, and the built line
         // its first output lands on once the arm below has pushed any blank
         // separator.
@@ -2135,6 +2551,17 @@ pub fn render_markdown_mapped_at_width(
                     | Tag::HtmlBlock
             ) | Event::Rule
         );
+        // A definition may start with a list, fence or table. Give the
+        // number a row of its own before that block claims the list marker.
+        if r.in_footnotes
+            && r.pending_marker.is_some()
+            && r.list_stack.is_empty()
+            && (matches!(event, Event::Start(Tag::List(_)))
+                || (block_start && !matches!(event, Event::Start(Tag::Paragraph))))
+        {
+            r.begin_content();
+            r.flush_line();
+        }
         let block_line = line_of(range.start);
         match event {
             Event::Start(tag) => match tag {
@@ -2196,8 +2623,10 @@ pub fn render_markdown_mapped_at_width(
                     // on that line anchored it already, at the blank row the
                     // quote just put above its title, so that one goes.
                     if let Some(kind) = kind {
-                        source_map.retain(|&(line, _)| line != block_line);
-                        source_map.push((block_line, r.out.len()));
+                        if !r.in_footnotes {
+                            source_map.retain(|&(line, _)| line != block_line);
+                            source_map.push((block_line, r.out.len()));
+                        }
                         let (icon, title, colour) = alert_label(kind);
                         r.begin_content();
                         r.cur.push(Span::styled(
@@ -2252,6 +2681,9 @@ pub fn render_markdown_mapped_at_width(
                             .and_then(|p| image::image_dimensions(p).ok())
                             .filter(|&(w, h)| u64::from(w) * u64::from(h) <= 64_000_000);
                         if let (Some(path), Some((px_w, px_h))) = (local, dims) {
+                            if r.in_footnotes && r.pending_marker.is_some() {
+                                r.begin_content();
+                            }
                             r.ensure_blank();
                             // Cells are roughly twice as tall as wide; the
                             // preview column is ~72 cells. Clamped so a tall
@@ -2289,6 +2721,20 @@ pub fn render_markdown_mapped_at_width(
                 // Metadata for the site generator, not the page: hidden, as
                 // VS Code's preview hides it.
                 Tag::MetadataBlock(_) => r.suppress_inline = true,
+                Tag::FootnoteDefinition(number) => {
+                    if !r.in_footnotes {
+                        r.in_footnotes = true;
+                        r.ensure_blank();
+                        r.out.push(Line::from(Span::styled(
+                            "Footnotes",
+                            Style::default()
+                                .fg(theme.accent())
+                                .add_modifier(Modifier::BOLD),
+                        )));
+                    }
+                    r.pending_marker = Some(format!("{number}. "));
+                }
+                Tag::HtmlBlock => r.html_block_emitted = false,
                 Tag::TableHead => {
                     if let Some(rows) = r.table.as_mut() {
                         rows.push(Vec::new());
@@ -2318,7 +2764,9 @@ pub fn render_markdown_mapped_at_width(
                         n += 1;
                         slug = format!("{base}-{n}");
                     }
-                    r.links.headings.push((slug, block_line));
+                    if !r.in_footnotes {
+                        r.links.headings.push((slug, block_line));
+                    }
                     r.flush_line();
                     r.heading = None;
                     r.out.push(Line::default());
@@ -2359,6 +2807,26 @@ pub fn render_markdown_mapped_at_width(
                     }
                 }
                 TagEnd::Image | TagEnd::MetadataBlock(_) => r.suppress_inline = false,
+                TagEnd::FootnoteDefinition => {
+                    if r.pending_marker.is_some() {
+                        r.begin_content();
+                    }
+                    r.flush_line();
+                }
+                TagEnd::HtmlBlock => {
+                    r.render_html(&raw_html, true);
+                    raw_html.clear();
+                    r.html_hidden = None;
+                    r.html_pre = 0;
+                    r.html_pre_start = false;
+                    r.flush_line();
+                    if r.html_block_emitted {
+                        r.html_block_emitted = false;
+                        if r.out.last().is_some_and(|l| !l.spans.is_empty()) {
+                            r.out.push(Line::default());
+                        }
+                    }
+                }
                 TagEnd::Table => r.end_table(),
                 _ => {}
             },
@@ -2428,6 +2896,8 @@ pub fn render_markdown_mapped_at_width(
                     let style = r.inline_style();
                     if r.table.is_some() {
                         r.push_table_cell_span(" ", style);
+                    } else if r.html_pre > 0 {
+                        r.flush_line();
                     } else {
                         r.push_text(" ", style);
                     }
@@ -2458,9 +2928,21 @@ pub fn render_markdown_mapped_at_width(
                     "\u{2610} ".to_string()
                 });
             }
-            _ => {}
+            Event::FootnoteReference(num) => {
+                if !r.suppress_inline {
+                    let badge = format!("[{num}]");
+                    let style = Style::default().fg(theme.accent());
+                    if r.table.is_some() {
+                        r.push_table_cell_span(&badge, style);
+                    } else {
+                        r.push_span(Span::styled(badge, style));
+                    }
+                }
+            }
+            Event::Html(html) => raw_html.push_str(&html),
+            Event::InlineHtml(html) => r.render_html(&html, false),
         }
-        if block_start {
+        if block_start && !r.in_footnotes {
             let row = r.out.len() + usize::from(!r.cur.is_empty());
             source_map.push((block_line, row));
         }
@@ -3919,6 +4401,189 @@ mod tests {
             .expect("the setext heading renders");
         assert!(heading.style.add_modifier.contains(Modifier::BOLD));
     }
+
+    /// #970: GFM footnotes render references as numbered `[1]` badges in
+    /// reference order and collect definitions into a bottom "Footnotes" block
+    /// with followable links intact.
+    #[test]
+    fn gfm_footnotes_render_numbered_refs_and_bottom_section() {
+        let md = "\
+Intro with a footnote[^a] and a second[^b].
+
+[^b]: Second note with [docs](https://example.com).
+
+Body continues.
+
+[^a]: First footnote text.
+";
+        let mut reg = LangRegistry::new();
+        let (lines, _, _, _, links) =
+            render_markdown_mapped(md, Theme::BLACK, &mut reg, None, BlockOutputs::new());
+        let text = all_text(&lines);
+        assert!(text.contains("footnote[1]"), "{text}");
+        assert!(text.contains("second[2]"), "{text}");
+        assert!(!text.contains("[^a]") && !text.contains("[^b]"), "{text}");
+        let body_pos = text.find("Body continues.").expect("body");
+        let heading_pos = text.find("Footnotes").expect("Footnotes heading");
+        let first_pos = text.find("1. First footnote text.").expect("first def");
+        let second_pos = text.find("2. Second note with docs.").expect("second def");
+        assert!(
+            body_pos < heading_pos && heading_pos < first_pos && first_pos < second_pos,
+            "definitions must appear under Footnotes at the bottom in reference order: {text}"
+        );
+        // Link inside footnote definition keeps valid line/span coordinates.
+        assert_eq!(links.links.len(), 1);
+        assert_eq!(links.links[0].dest, "https://example.com");
+        let (line_idx, span_idx) = links.links[0].spans[0];
+        assert_eq!(lines[line_idx].spans[span_idx].content.as_ref(), "docs");
+    }
+
+    #[test]
+    fn footnote_links_and_fences_keep_their_source_and_final_rows() {
+        let md = "See[^One] twice[^one].\n\n[^ONE]: [inside](a.md)\n\n    ```sh\n    echo hello\n    ```\n\n[after](b.md)\n\n[^unused]: - example\n";
+        let (lines, _, runs, map, links) = render_markdown_mapped(
+            md,
+            Theme::BLACK,
+            &mut LangRegistry::new(),
+            None,
+            BlockOutputs::new(),
+        );
+        let text = all_text(&lines);
+        assert!(text.contains("See[1] twice[1]"), "{text}");
+        assert!(text.contains("2.") && text.contains("example"), "{text}");
+        assert_eq!(links.links[0].dest, "b.md");
+        assert_eq!(links.links[1].dest, "a.md");
+        let (row, span) = links.links[1].spans[0];
+        assert_eq!(lines[row].spans[span].content, "inside");
+        assert_eq!(runs[0].lines, (4, 7));
+        assert!(text_of(&lines[runs[0].first_line]).contains("echo hello"));
+        assert!(map.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+    }
+
+    #[test]
+    fn html_blocks_decode_entities_and_keep_comments_and_script_contents_hidden() {
+        let md = "<details>\n<summary>A &amp; B</summary>\n<!-- a\ncomment -->\n<img alt='A &copy; B' src=assets/test.svg>\n<a href=\"guide.md?a=1&amp;b=2\">jump</a>\n</details>\n\nHi <script>hide()</script><style>.gone {}</style>there";
+        let (lines, _, _, _, links) = render_markdown_mapped(
+            md,
+            Theme::BLACK,
+            &mut LangRegistry::new(),
+            None,
+            BlockOutputs::new(),
+        );
+        let text = all_text(&lines);
+        assert!(
+            text.contains("A & B") && text.contains("A © B (assets/test.svg)"),
+            "{text}"
+        );
+        assert!(text.contains("Hi there"), "{text}");
+        assert!(
+            !text.contains("comment") && !text.contains("hide") && !text.contains("gone"),
+            "{text}"
+        );
+        assert_eq!(links.links[0].dest, "guide.md?a=1&b=2");
+        let (row, span) = links.links[0].spans[0];
+        assert_eq!(lines[row].spans[span].content, "jump");
+    }
+
+    /// #970: raw HTML blocks (`<details>`, `<summary>`, `<hr>`, `<img>`) and
+    /// inline HTML (`<kbd>`, `<br>`, `<sub>`, `<a>`) render their text instead
+    /// of vanishing, while comments and `<script>` stay hidden.
+    #[test]
+    fn html_blocks_and_inline_html_render_readable_text() {
+        let md = "\
+<!-- hidden comment -->
+
+<details><summary>Click</summary>hidden html</details>
+
+Press <kbd>Ctrl</kbd>+<kbd>S</kbd><br>H<sub>2</sub>O and <img src=\"logo.png\" alt=\"Logo\"> &amp; <a href=\"https://example.org\">site</a>.
+
+<script>alert('x')</script>
+";
+        let mut reg = LangRegistry::new();
+        let (lines, _, _, _, links) =
+            render_markdown_mapped(md, Theme::BLACK, &mut reg, None, BlockOutputs::new());
+        let text = all_text(&lines);
+        assert!(text.contains("\u{25b8} Click"), "summary rendered: {text}");
+        assert!(
+            text.contains("hidden html"),
+            "details body rendered: {text}"
+        );
+        assert!(text.contains("Press Ctrl+S"), "kbd text kept: {text}");
+        assert!(text.contains("H2O"), "sub text kept: {text}");
+        assert!(
+            text.contains("\u{f03e} Logo (logo.png)"),
+            "img alt+src rendered: {text}"
+        );
+        assert!(text.contains("& site."), "entities decoded: {text}");
+        assert!(!text.contains("hidden comment"), "comments hidden: {text}");
+        assert!(!text.contains("alert"), "script hidden: {text}");
+        // `<br>` broke the line between `Press Ctrl+S` and `H2O`.
+        let kbd_row = lines
+            .iter()
+            .position(|l| text_of(l).contains("Press Ctrl+S"))
+            .unwrap();
+        let sub_row = lines
+            .iter()
+            .position(|l| text_of(l).contains("H2O"))
+            .unwrap();
+        assert!(sub_row > kbd_row, "<br> must split the line: {lines:#?}");
+        // `<kbd>` text uses the code colour, and `<a href>` is followable.
+        let ctrl_span = lines[kbd_row]
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "Ctrl")
+            .unwrap();
+        assert_eq!(ctrl_span.style.fg, Some(Theme::BLACK.ui(CODE)));
+        assert_eq!(links.links.len(), 1);
+        assert_eq!(links.links[0].dest, "https://example.org");
+    }
+
+    #[test]
+    fn html_pre_blocks_preserve_line_breaks_indentation_and_filter_controls() {
+        let md = "\
+<pre>mkdir build
+cd build
+cmake ..</pre>
+
+<pre>
+  if ok:
+\treturn 1
+
+  return 0\x1b[31m\x07
+</pre>
+
+After pre.
+";
+        let mut reg = LangRegistry::new();
+        let (lines, _, _, _, _) =
+            render_markdown_mapped(md, Theme::BLACK, &mut reg, None, BlockOutputs::new());
+        let rows: Vec<String> = lines.iter().map(text_of).collect();
+        let mkdir_idx = rows.iter().position(|r| r == "mkdir build").expect("mkdir");
+        assert_eq!(rows[mkdir_idx + 1], "cd build");
+        assert_eq!(rows[mkdir_idx + 2], "cmake ..");
+
+        let if_idx = rows.iter().position(|r| r == "  if ok:").expect("indented");
+        assert_eq!(rows[if_idx + 1], "    return 1");
+        assert_eq!(rows[if_idx + 2], "");
+        assert_eq!(rows[if_idx + 3], "  return 0 [31m ");
+        assert!(
+            rows.iter()
+                .all(|r| !r.contains('\x1b') && !r.contains('\x07')),
+            "unsafe terminal controls must stay filtered: {rows:#?}"
+        );
+        assert_eq!(
+            lines[mkdir_idx].spans[0].style.fg,
+            Some(Theme::BLACK.ui(CODE))
+        );
+        let after_idx = rows
+            .iter()
+            .position(|r| r == "After pre.")
+            .expect("paragraph after pre");
+        assert_eq!(
+            lines[after_idx].spans[0].style.fg,
+            Some(Theme::BLACK.ui(FG))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3943,6 +4608,11 @@ mod preview_selection_tests {
             selection: None,
             dragging: false,
             notebook: false,
+            notebook_cells: Vec::new(),
+            notebook_selected: 0,
+            notebook_editing: None,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: None,
             media: false,
             source_map: Vec::new(),
@@ -3953,6 +4623,7 @@ mod preview_selection_tests {
             built_width: None,
             has_tables: false,
             table_source: None,
+            built_inline_images: true,
         }
     }
 

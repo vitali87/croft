@@ -868,6 +868,32 @@ fn a_clipped_name_ends_in_an_ellipsis_and_reports_its_full_name() {
     assert!((0..14).all(|y| tree.clipped_name_at_y(y).is_none()));
 }
 
+/// A symlink whose name is clipped keeps its `\u{21aa}` badge after the `…`.
+#[cfg(unix)]
+#[test]
+fn a_clipped_symlink_name_keeps_its_badge() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("target.txt"), "x\n").unwrap();
+    std::os::unix::fs::symlink("target.txt", root.join("a_very_long_link_name.txt")).unwrap();
+    let mut tree = FileTree::new(root.to_path_buf());
+    let area = Rect::new(0, 0, 14, 6);
+    let mut buf = Buffer::empty(area);
+    tree.draw(&ViewCx::default(), area, &mut buf);
+    let rows: Vec<String> = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|r| r.trim_end().ends_with("\u{2026} \u{21aa}")),
+        "{rows:#?}"
+    );
+}
+
 /// #371: while scrubbing, a row absent from the commit's tree dims its
 /// name; present files and folders, the root row, and another root the
 /// listing never covered keep the normal foreground.
@@ -1189,6 +1215,7 @@ fn validate_new_name_and_target_resolution_rules() {
         expanded: depth == 0,
         loaded: depth == 0,
         folded: 0,
+        symlink: None,
     };
 
     let dir_node = make_node(PathBuf::from("/r/a"), 1, true);
@@ -2066,4 +2093,163 @@ fn redrawing_the_file_tree_makes_no_heap_allocations() {
             .any(|y| row_text(&buf, y).contains("f00.rs")),
         "collapsed children must not remain painted"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn explorer_lists_symlinked_dirs_as_expandable_marks_links_and_survives_cycles() {
+    use std::os::unix::fs::symlink;
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("ws");
+    let shared = outer.path().join("shared_lib");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("helpers.py"), "SHARED_MARKER = 1\n").unwrap();
+    std::fs::write(root.join("target.txt"), "hello\n").unwrap();
+
+    symlink(&shared, root.join("shared")).unwrap();
+    symlink(root.join("target.txt"), root.join("link.txt")).unwrap();
+    symlink(outer.path().join("nowhere"), root.join("broken.txt")).unwrap();
+    // Single-child folder containing a symlink back to the root tests compact-folder cycle guard.
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    symlink(&root, root.join("nested").join("loop_back")).unwrap();
+
+    let mut tree = FileTree::new(root.clone());
+    let shared_idx = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("shared"))
+        .expect("symlinked folder listed");
+    assert!(
+        tree.nodes[shared_idx].is_dir,
+        "symlink to directory must be listed as a directory"
+    );
+    tree.select(shared_idx);
+    tree.activate();
+    assert!(tree.nodes[shared_idx].expanded);
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| n.path == root.join("shared").join("helpers.py")),
+        "expanding a symlinked folder lists its children"
+    );
+
+    let link_idx = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("link.txt"))
+        .expect("symlinked file listed");
+    assert!(!tree.nodes[link_idx].is_dir);
+
+    let broken_idx = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("broken.txt"))
+        .expect("dangling symlink listed");
+    assert!(!tree.nodes[broken_idx].is_dir);
+    assert_eq!(tree.nodes[broken_idx].symlink, Some(LinkState::Broken));
+
+    // Expanding `nested` (whose sole child is a symlink loop) terminates cleanly.
+    let nested_idx = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("nested"))
+        .expect("nested listed");
+    tree.select(nested_idx);
+    tree.activate();
+    assert!(tree.nodes[nested_idx].expanded);
+
+    // Draw shows the link indicator glyph on symlink rows.
+    let cx = ViewCx {
+        theme: crate::theme::Theme::default(),
+        focused: true,
+        pointer: None,
+    };
+    let area = Rect::new(0, 0, 40, 20);
+    let mut buf = Buffer::empty(area);
+    tree.draw(&cx, area, &mut buf);
+    let rendered: String = (area.y..area.bottom())
+        .map(|y| {
+            (area.x..area.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("shared \u{21aa}"),
+        "symlinked folder row must show link indicator: {rendered}"
+    );
+    assert!(
+        rendered.contains("broken.txt \u{21aa}"),
+        "broken symlink row must show link indicator: {rendered}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_symlinks_resolve_off_startup_and_resort_promoted_dirs() {
+    use std::os::unix::fs::symlink;
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("ws");
+    let shared = outer.path().join("shared_lib");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(root.join("alpha.txt"), "a\n").unwrap();
+    symlink(&shared, root.join("z_shared")).unwrap();
+    symlink(root.join("alpha.txt"), root.join("b_link.txt")).unwrap();
+    symlink(outer.path().join("missing"), root.join("c_broken.txt")).unwrap();
+
+    let mut tree = FileTree::new_deferred_symlinks(root.clone());
+    let pending = tree.take_pending_symlinks();
+    assert_eq!(pending.len(), 3);
+    assert!(!tree.has_pending_symlinks());
+
+    // Before background results land, symlink rows are marked Pending and not dirs.
+    let shared_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("z_shared"))
+        .unwrap();
+    assert!(!tree.nodes[shared_pos].is_dir);
+    assert_eq!(tree.nodes[shared_pos].symlink, Some(LinkState::Pending));
+
+    // Keep selection on `alpha.txt` across the promotion re-sort.
+    let alpha_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("alpha.txt"))
+        .unwrap();
+    tree.select(alpha_pos);
+
+    let resolved: Vec<(PathBuf, Option<bool>)> = pending
+        .into_iter()
+        .map(|p| (p.clone(), std::fs::metadata(&p).ok().map(|m| m.is_dir())))
+        .collect();
+    assert!(tree.apply_symlink_targets(&resolved));
+
+    // `z_shared` is promoted to a directory and sorted ahead of `alpha.txt`,
+    // while selection follows `alpha.txt`.
+    let new_shared_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("z_shared"))
+        .unwrap();
+    let new_alpha_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("alpha.txt"))
+        .unwrap();
+    assert!(tree.nodes[new_shared_pos].is_dir);
+    assert_eq!(tree.nodes[new_shared_pos].symlink, Some(LinkState::Linked));
+    assert!(new_shared_pos < new_alpha_pos);
+    assert_eq!(tree.selected_path(), Some(root.join("alpha.txt").as_path()));
+
+    let broken_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("c_broken.txt"))
+        .unwrap();
+    assert!(!tree.nodes[broken_pos].is_dir);
+    assert_eq!(tree.nodes[broken_pos].symlink, Some(LinkState::Broken));
 }

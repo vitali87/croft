@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software"
-version = "0.2.285"
+version = "0.2.306"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-core"
-version = "0.2.285"
+version = "0.2.306"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-formats"
-version = "0.2.285"
+version = "0.2.306"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -615,6 +615,7 @@ dependencies = [
  "cfb",
  "color_quant",
  "croft-software-core",
+ "croft-software-lang",
  "crossterm",
  "csv",
  "encoding_rs",
@@ -648,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-lang"
-version = "0.2.285"
+version = "0.2.306"
 dependencies = [
  "anyhow",
  "async-lsp",
@@ -665,6 +666,7 @@ dependencies = [
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
+ "html5gum",
  "ignore",
  "image",
  "libc",
@@ -707,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-ts-pack"
-version = "0.2.285"
+version = "0.2.306"
 dependencies = [
  "cc",
  "tree-sitter-bash",
@@ -740,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-widgets"
-version = "0.2.285"
+version = "0.2.306"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1507,6 +1509,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "html5gum"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "428502d3ec1742c35e015871aef742bc4722a9acfcb616b8ff79b519922e1c36"
+dependencies = [
+ "jetscii",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1786,6 +1797,12 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "jetscii"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47f142fe24a9c9944451e8349de0a56af5f3e7226dc46f3ed4d4ecc0b85af75e"
 
 [[package]]
 name = "jobserver"

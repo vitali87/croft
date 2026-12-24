@@ -2691,6 +2691,166 @@ fn branch_lifecycle_default_create_checkout_rename_and_delete() {
     );
 }
 
+/// #988: `force_delete_branch` refuses branches checked out in another
+/// worktree, refuses stale tips atomically, and deletes both ref and config
+/// when the confirmed tip still matches.
+#[test]
+fn force_delete_branch_checks_worktrees_and_tip_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let p = tmp.path();
+    init_repo_with_commit(p);
+
+    create_branch(p, "unmerged").unwrap();
+    std::fs::write(p.join("wip.txt"), "one\n").unwrap();
+    git_in(p, &["add", "wip.txt"]);
+    git_in(p, &["commit", "-m", "wip one"]);
+    let old_tip = local_branch_tip(p, "unmerged").unwrap();
+    git_in(p, &["config", "branch.unmerged.description", "temp"]);
+    checkout_branch(p, "main").unwrap();
+
+    // Checked out in a linked worktree: must be refused.
+    let wt_dir = TempDir::new().unwrap();
+    let wt = wt_dir.path().join("wt");
+    git_in(p, &["worktree", "add", wt.to_str().unwrap(), "unmerged"]);
+    let err = force_delete_branch(p, "unmerged", &old_tip).unwrap_err();
+    assert!(err.contains("worktree"), "{err}");
+    assert_eq!(
+        local_branch_tip(p, "unmerged").as_deref(),
+        Some(old_tip.as_str())
+    );
+
+    // Advance the branch inside the worktree, then detach/remove the worktree.
+    std::fs::write(wt.join("wip.txt"), "two\n").unwrap();
+    git_in(&wt, &["add", "wip.txt"]);
+    git_in(&wt, &["commit", "-m", "wip two"]);
+    let new_tip = local_branch_tip(p, "unmerged").unwrap();
+    assert_ne!(old_tip, new_tip);
+    git_in(p, &["worktree", "remove", wt.to_str().unwrap()]);
+
+    // Stale confirmed tip: rejected atomically without deleting the branch.
+    let err = force_delete_branch(p, "unmerged", &old_tip).unwrap_err();
+    assert!(err.contains("changed while confirming"), "{err}");
+    assert_eq!(
+        local_branch_tip(p, "unmerged").as_deref(),
+        Some(new_tip.as_str())
+    );
+
+    // Matching tip: deletes ref and cleans up branch.<name> config.
+    force_delete_branch(p, "unmerged", &new_tip).unwrap();
+    assert_eq!(local_branch_tip(p, "unmerged"), None);
+    assert!(
+        crate::test_git::test_git(p)
+            .args(["config", "--get", "branch.unmerged.description"])
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty()
+    );
+}
+
+/// #988: `force_delete_branch` refuses branches owned by an ongoing rebase or
+/// bisect (which report `detached` in `worktree list`), does not dereference
+/// a symbolic ref onto another branch, and restores the ref if another process
+/// checks out the branch between pre-check and `update-ref`.
+#[test]
+fn force_delete_branch_guards_rebase_bisect_symref_and_checkout_race() {
+    // 1. Ongoing rebase paused on conflict (`detached` in worktree list).
+    {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        init_repo_with_commit(p);
+        create_branch(p, "topic").unwrap();
+        std::fs::write(p.join("a.txt"), "topic\n").unwrap();
+        git_in(p, &["add", "a.txt"]);
+        git_in(p, &["commit", "-m", "topic change"]);
+        let topic_tip = local_branch_tip(p, "topic").unwrap();
+
+        checkout_branch(p, "main").unwrap();
+        std::fs::write(p.join("a.txt"), "main\n").unwrap();
+        git_in(p, &["add", "a.txt"]);
+        git_in(p, &["commit", "-m", "main change"]);
+
+        checkout_branch(p, "topic").unwrap();
+        let _ = crate::test_git::test_git(p)
+            .args(["rebase", "main"])
+            .output()
+            .unwrap();
+        let err = force_delete_branch(p, "topic", &topic_tip).unwrap_err();
+        assert!(err.contains("worktree"), "{err}");
+        assert_eq!(
+            local_branch_tip(p, "topic").as_deref(),
+            Some(topic_tip.as_str())
+        );
+    }
+
+    // 2. Ongoing bisect (`detached` in worktree list, `BISECT_START` names branch).
+    {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        init_repo_with_commit(p);
+        create_branch(p, "topic").unwrap();
+        std::fs::write(p.join("b.txt"), "1\n").unwrap();
+        git_in(p, &["add", "b.txt"]);
+        git_in(p, &["commit", "-m", "one"]);
+        std::fs::write(p.join("b.txt"), "2\n").unwrap();
+        git_in(p, &["add", "b.txt"]);
+        git_in(p, &["commit", "-m", "two"]);
+        let topic_tip = local_branch_tip(p, "topic").unwrap();
+        git_in(p, &["bisect", "start", "HEAD", "HEAD~2"]);
+        let err = force_delete_branch(p, "topic", &topic_tip).unwrap_err();
+        assert!(err.contains("worktree"), "{err}");
+        assert_eq!(
+            local_branch_tip(p, "topic").as_deref(),
+            Some(topic_tip.as_str())
+        );
+    }
+
+    // 3. Symbolic ref replacement must never delete the target branch.
+    {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        init_repo_with_commit(p);
+        git_in(p, &["branch", "topic"]);
+        git_in(p, &["branch", "victim"]);
+        let tip = local_branch_tip(p, "topic").unwrap();
+        git_in(
+            p,
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/victim"],
+        );
+        let _ = force_delete_branch(p, "topic", &tip);
+        assert_eq!(
+            local_branch_tip(p, "victim").as_deref(),
+            Some(tip.as_str()),
+            "victim branch must survive --no-deref deletion"
+        );
+    }
+
+    // 4. Concurrent checkout between pre-check and update-ref restores the branch.
+    {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        init_repo_with_commit(p);
+        git_in(p, &["branch", "topic"]);
+        let tip = local_branch_tip(p, "topic").unwrap();
+        let err = super::branches::force_delete_branch_with(p, "topic", &tip, || {
+            git_in(p, &["checkout", "topic"]);
+        })
+        .unwrap_err();
+        assert!(err.contains("worktree"), "{err}");
+        assert_eq!(
+            local_branch_tip(p, "topic").as_deref(),
+            Some(tip.as_str()),
+            "checked-out branch must be restored when checkout raced with deletion"
+        );
+        let head = crate::test_git::test_git(p)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(head.status.success(), "HEAD must remain valid");
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), tip);
+    }
+}
+
 /// #1582: local tags create annotated (with message) or lightweight (empty or
 /// missing message), list, and delete cleanly.
 #[test]
@@ -3856,4 +4016,176 @@ fn index_hunk_actions_refuse_a_filtered_file() {
         before,
         "index untouched"
     );
+}
+
+#[test]
+fn native_repo_discovery_and_refs_handle_subdirs_worktrees_detached_and_packed_refs() {
+    let outside = TempDir::new().unwrap();
+    assert_eq!(
+        native::lookup_repo_dirs(outside.path()),
+        native::RepoLookup::NotInRepo
+    );
+    assert_eq!(native::current_branch(outside.path()), Some(None));
+    assert_eq!(repo_toplevel(outside.path()), None);
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let canon_root = root.canonicalize().unwrap();
+    git_in(root, &["init", "-q", "-b", "main"]);
+    git_in(root, &["config", "user.email", "t@e"]);
+    git_in(root, &["config", "user.name", "t"]);
+    let sub = root.join("nested/dir");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.txt"), "hello\n").unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "init"]);
+    let tip = git_in(root, &["rev-parse", "refs/heads/main"]);
+
+    assert_eq!(repo_toplevel(&sub), Some(canon_root.clone()));
+    assert_eq!(
+        native::current_branch(&sub),
+        Some(Some(String::from("main")))
+    );
+    assert_eq!(native::default_branch(&sub), Some(String::from("main")));
+    assert_eq!(
+        native::local_branch_tip(&sub, "main"),
+        Some(Some(tip.clone()))
+    );
+    assert_eq!(native::local_branch_tip(&sub, "no-such-branch"), Some(None));
+
+    // Packed refs must resolve identically to loose refs.
+    git_in(root, &["pack-refs", "--all"]);
+    assert_eq!(
+        native::local_branch_tip(&sub, "main"),
+        Some(Some(tip.clone()))
+    );
+    assert_eq!(native::default_branch(&sub), Some(String::from("main")));
+
+    // Linked worktree with `.git` file (`gitdir:`) + `commondir`.
+    let wt_parent = TempDir::new().unwrap();
+    let wt = wt_parent.path().join("wt-feat");
+    git_in(
+        root,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    assert_eq!(repo_toplevel(&wt), Some(wt.canonicalize().unwrap()));
+    assert_eq!(
+        native::current_branch(&wt),
+        Some(Some(String::from("feat")))
+    );
+    assert_eq!(
+        native::local_branch_tip(&wt, "main"),
+        Some(Some(tip.clone()))
+    );
+
+    // Detached HEAD must resolve as `Some(None)` (definitive detached, no fork).
+    git_in(&wt, &["checkout", "-q", "--detach", &tip]);
+    assert_eq!(native::current_branch(&wt), Some(None));
+    assert_eq!(current_branch(&wt), None);
+}
+
+#[test]
+fn native_filter_attr_precheck_detects_gitattributes_and_info_attributes() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    git_in(root, &["init", "-q", "-b", "main"]);
+    git_in(root, &["config", "user.email", "t@e"]);
+    git_in(root, &["config", "user.name", "t"]);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/a.txt"), "plain\n").unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "init"]);
+
+    // Only assert the negative fast-path when the host's global/system git
+    // config does not itself declare a filter/include/attributesFile.
+    let host_has_global_filter_or_include =
+        native::config_may_contain(root, &[b"attributesfile", b"filter", b"include"]);
+    if !host_has_global_filter_or_include {
+        assert!(!native::may_have_filter_attr(root, "sub/a.txt"));
+        // Adding a non-filter .gitattributes still keeps the fast path active.
+        std::fs::write(root.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        assert!(!native::may_have_filter_attr(root, "sub/a.txt"));
+    }
+
+    // Any `filter` rule in ancestor `.gitattributes` or `.git/info/attributes`
+    // immediately disables the skip so `git check-attr` handles it accurately.
+    std::fs::write(root.join(".gitattributes"), "*.dat filter=lfs\n").unwrap();
+    assert!(native::may_have_filter_attr(root, "sub/a.txt"));
+    std::fs::remove_file(root.join(".gitattributes")).unwrap();
+
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".git/info/attributes"), "*.bin filter=custom\n").unwrap();
+    assert!(native::may_have_filter_attr(root, "sub/a.txt"));
+
+    // Parent-traversal paths conservatively fall back.
+    assert!(native::may_have_filter_attr(root, "../outside.txt"));
+}
+
+#[test]
+fn cat_file_batch_serves_head_rev_subdir_and_invalidates_on_index_mutation() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    git_in(root, &["init", "-q", "-b", "main"]);
+    git_in(root, &["config", "user.email", "t@e"]);
+    git_in(root, &["config", "user.name", "t"]);
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "sub-v1\n").unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "c1"]);
+
+    assert_eq!(read_file_at_head(root, "a.txt").as_deref(), Ok("v1\n"));
+    assert_eq!(
+        read_file_at_rev(&sub, "HEAD", "b.txt").as_deref(),
+        Ok("sub-v1\n")
+    );
+    assert_eq!(
+        read_bytes_at_index(root, "a.txt").unwrap(),
+        Some(b"v1\n".to_vec())
+    );
+    assert_eq!(read_bytes_at_index(root, "untracked.txt").unwrap(), None);
+    assert!(read_file_at_head(root, "does-not-exist.txt").is_err());
+
+    // Mutate the index while the persistent `cat-file --batch` worker is warm;
+    // the index stamp check must respawn the worker so staged bytes are fresh.
+    std::fs::write(root.join("a.txt"), "v2-staged\n").unwrap();
+    git_in(root, &["add", "a.txt"]);
+    assert_eq!(
+        read_bytes_at_index(root, "a.txt").unwrap(),
+        Some(b"v2-staged\n".to_vec())
+    );
+    assert_eq!(
+        read_file_at_stage(root, "a.txt", 0).as_deref(),
+        Ok("v2-staged\n")
+    );
+    // HEAD is still v1 until commit.
+    assert_eq!(read_file_at_head(root, "a.txt").as_deref(), Ok("v1\n"));
+
+    // Committing updates HEAD immediately on the warm worker.
+    git_in(root, &["commit", "-q", "-m", "c2"]);
+    assert_eq!(
+        read_file_at_head(root, "a.txt").as_deref(),
+        Ok("v2-staged\n")
+    );
+    assert_eq!(
+        read_file_at_rev(root, "HEAD~1", "a.txt").as_deref(),
+        Ok("v1\n")
+    );
+}
+
+#[test]
+fn native_discovery_defers_bare_repositories_to_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("repo.git");
+    std::fs::create_dir(&bare).unwrap();
+    git_in(&bare, &["init", "--bare", "-q", "-b", "main"]);
+
+    assert_eq!(native::lookup_repo_dirs(&bare), native::RepoLookup::Unknown);
+    assert_eq!(
+        native::lookup_repo_dirs(&bare.join("hooks")),
+        native::RepoLookup::Unknown
+    );
+    assert_eq!(native::current_branch(&bare), None);
+    assert_eq!(current_branch(&bare).as_deref(), Some("main"));
 }

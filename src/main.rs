@@ -34,10 +34,10 @@ pub(crate) use croft_software_lang::{
     codeql_evallog, codeql_model, codeql_qs, codeql_query, codeql_submit, codeql_variant,
     collab_agent, config_layers, config_sync, dap, find, highlight, http_file, i18n, icons,
     import_vscode, inline_complete, log_view, lsp, markdown, markdown_lint, mcp, net, node,
-    notifications, outline_syntax, pair, pair_host, prefs, prettier, problem_matchers,
-    remote_prebuilt, sarif, search, search_editor, settings_editor, settings_table, symbol_range,
-    tasks, termux, theme, view_ipc, voice, vscode_extensions, vscode_theme, web, word_suggest,
-    zoxide,
+    notebook_edit, notifications, outline_syntax, pair, pair_host, prefs, prettier,
+    problem_matchers, remote_prebuilt, sarif, search, search_editor, settings_editor,
+    settings_table, symbol_range, tasks, termux, theme, view_ipc, voice, vscode_extensions,
+    vscode_theme, web, word_suggest, zoxide,
 };
 #[allow(unused_imports)]
 pub(crate) use croft_software_ts_pack::{cold_pager, ts_pack};

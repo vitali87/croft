@@ -410,6 +410,38 @@ impl NotebookRun {
         }
     }
 
+    /// Remap positional (`cell_id == None`) finished runs after a structural
+    /// notebook edit (#1048). Returning `None` retires the display
+    /// registration and notifies the bridge so later `update_display_data`
+    /// events cannot overwrite another cell's output.
+    pub fn remap_finished_indices(&mut self, mut map: impl FnMut(usize) -> Option<usize>) {
+        let mut kept = Vec::with_capacity(self.finished.len());
+        let mut gone = Vec::new();
+        for (id, mut cell) in std::mem::take(&mut self.finished) {
+            if cell.cell_id.is_some() {
+                kept.push((id, cell));
+                continue;
+            }
+            match map(cell.index) {
+                Some(next) => {
+                    cell.index = next;
+                    kept.push((id, cell));
+                }
+                None => gone.push(id),
+            }
+        }
+        self.finished = kept;
+        if !gone.is_empty() {
+            self.session.send(Request::Forget { ids: gone });
+        }
+    }
+
+    /// Retire all positional (`cell_id == None`) finished display targets,
+    /// e.g. after a document undo/redo whose cell permutation is arbitrary.
+    pub fn forget_positional_finished(&mut self) {
+        self.remap_finished_indices(|_| None);
+    }
+
     /// Cells running or queued, for the `In [*]` marks.
     pub fn running_indices(&self) -> Vec<usize> {
         self.pending.iter().map(|(_, c)| c.index).collect()
@@ -815,15 +847,7 @@ pub fn collapse_stream_text(text: &str, final_flush: bool) -> std::borrow::Cow<'
     std::borrow::Cow::Owned(out)
 }
 
-/// Split text into nbformat's list-of-lines form, each line keeping its
-/// newline, as Jupyter writes it.
-fn lines_of(text: &str) -> Value {
-    Value::Array(
-        text.split_inclusive('\n')
-            .map(|l| Value::String(l.to_string()))
-            .collect(),
-    )
-}
+pub use croft_software_core::notebook_json::lines_of;
 
 /// An output as the kernel sent it, with its text fields in the form
 /// Jupyter saves.
@@ -996,19 +1020,7 @@ pub fn apply(doc_text: &str, cell: &CellRef, edit: CellEdit) -> Option<String> {
     apply_value(&mut doc, cell, edit).then(|| render(&doc))
 }
 
-/// One-space indentation, sorted keys and a trailing newline: nbformat's
-/// own layout, so a notebook Jupyter wrote keeps its shape.
-pub fn render(doc: &Value) -> String {
-    let mut out = Vec::new();
-    let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
-    let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
-    if doc.serialize(&mut ser).is_err() {
-        return String::new();
-    }
-    let mut text = String::from_utf8(out).unwrap_or_default();
-    text.push('\n');
-    text
-}
+pub use croft_software_core::notebook_json::render;
 
 #[cfg(test)]
 mod tests {

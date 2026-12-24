@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-lang"
-version = "0.2.285"
+version = "0.2.306"
 edition = "2024"
 description = "LSP, DAP, SARIF, tree-sitter highlighting, Markdown, search, themes, preferences, and CodeQL engines for croft-software"
 license = "MIT"
@@ -26,6 +26,7 @@ globset = { workspace = true }
 grep-matcher = { workspace = true }
 grep-regex = { workspace = true }
 grep-searcher = { workspace = true }
+html5gum = { workspace = true }
 ignore = { workspace = true }
 image = { workspace = true }
 libc = { workspace = true }

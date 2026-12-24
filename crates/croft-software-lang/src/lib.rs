@@ -46,6 +46,7 @@ pub mod markdown_lint;
 pub mod mcp;
 pub mod net;
 pub mod node;
+pub mod notebook_edit;
 pub mod notifications;
 pub mod outline_syntax;
 pub mod pair;

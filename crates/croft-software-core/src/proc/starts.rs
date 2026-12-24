@@ -168,7 +168,7 @@ fn module_name(item: &str) -> Option<&str> {
 /// (`proc::command`, `proc::Bounded`, the git, gh and ssh builders).
 #[test]
 fn direct_program_starts_only_fall() {
-    const MOST: usize = 113;
+    const MOST: usize = 112;
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     // When running from a packaged tarball (`cargo package`), workspace
     // siblings are absent; only enforce the workspace-wide ceiling in a full

@@ -60,6 +60,16 @@ pub fn parse_evaluate_result(response: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Extract an `evaluate` response's `variablesReference` (0 for leaf values or
+/// when omitted, #1405). Pure.
+pub fn parse_evaluate_variables_ref(response: &Value) -> i64 {
+    response
+        .get("body")
+        .and_then(|b| b.get("variablesReference"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+}
+
 /// Build a `scopes` request for one stack frame (locals / globals containers).
 pub fn scopes_request(frame_id: i64) -> Value {
     json!({
@@ -201,8 +211,10 @@ impl DapSession {
     pub fn evaluate(&mut self, expression: &str, context: &str) {
         let req = evaluate_request(expression, self.selected_frame, context);
         if let Ok(seq) = self.active().send(req) {
-            self.pending_evals
-                .insert(seq, (context.to_string(), expression.to_string()));
+            self.pending_evals.insert(
+                seq,
+                (context.to_string(), expression.to_string(), self.inspection),
+            );
         }
     }
 
@@ -216,10 +228,13 @@ impl DapSession {
         self.selected_frame = None;
         self.pending_var_refs.clear();
         self.pending_sets.clear();
+        self.pending_completion = None;
+        self.step_in_targets_pending = None;
+        self.goto_targets_pending = None;
         self.pending_scopes = None;
         self.watches_dirty = false;
         self.pending_evals
-            .retain(|_, (context, _)| context != "watch");
+            .retain(|_, (context, _, _)| context != "watch");
     }
 
     /// Re-fetch scopes and any expanded children after a possible mutation.
@@ -234,7 +249,7 @@ impl DapSession {
         };
         self.pending_var_refs.clear();
         self.pending_evals
-            .retain(|_, (context, _)| context != "watch");
+            .retain(|_, (context, _, _)| context != "watch");
         self.pending_scopes = self.active().send(scopes_request(id)).ok();
         let open: Vec<_> = (0..self.scopes.len())
             .filter(|&i| self.scope_open(i))
@@ -315,15 +330,17 @@ impl DapSession {
 
     /// Show another thread's stack (#264): a goroutine other than the one
     /// that hit the breakpoint. Stepping then applies to it, as in VS Code.
-    /// Only while stopped: a running thread has no stack to show.
-    pub fn select_thread(&mut self, thread_id: i64) {
+    /// Only while stopped: a running thread has no stack to show. Returns
+    /// `true` when the selected thread changed.
+    pub fn select_thread(&mut self, thread_id: i64) -> bool {
         if self.phase != SessionPhase::Stopped || self.stopped_thread == Some(thread_id) {
-            return;
+            return false;
         }
         self.stopped_thread = Some(thread_id);
         self.known_thread = Some(thread_id);
         self.clear_inspection();
         let _ = self.active().send(stack_trace_request(thread_id));
+        true
     }
 
     /// Load scopes for `frame_id` and fetch each scope's variables. Called when a
@@ -337,8 +354,11 @@ impl DapSession {
         self.variables.clear();
         self.pending_var_refs.clear();
         self.pending_sets.clear();
+        self.pending_completion = None;
+        self.step_in_targets_pending = None;
+        self.goto_targets_pending = None;
         self.pending_evals
-            .retain(|_, (context, _)| context != "watch");
+            .retain(|_, (context, _, _)| context != "watch");
         self.watches_dirty = true;
         self.pending_scopes = self.active().send(scopes_request(frame_id)).ok();
     }
@@ -394,7 +414,13 @@ impl DapSession {
     /// Request the children of an expandable variable (its `variablesReference`)
     /// unless already loaded; the response files them under that reference.
     pub fn expand_variable(&mut self, variables_reference: i64) {
-        if variables_reference > 0 && !self.variables.contains_key(&variables_reference) {
+        if variables_reference > 0
+            && !self.variables.contains_key(&variables_reference)
+            && !self
+                .pending_var_refs
+                .values()
+                .any(|&r| r == variables_reference)
+        {
             self.request_variables(variables_reference);
         }
     }

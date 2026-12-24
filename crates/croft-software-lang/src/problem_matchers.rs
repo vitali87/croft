@@ -11,6 +11,7 @@
 //!   workspace `.croft/matchers.json`) — croft-native schema with NAMED
 //!   capture groups: `(?P<file>…)`, `(?P<line>…)`, `(?P<col>…)`,
 //!   `(?P<severity>…)`, `(?P<message>…)`, `(?P<code>…)`.
+//!   `columnUnit` selects `char` (default), `byte`, `display` or `utf16`.
 //! - tasks.json `problemMatcher` — VS Code's schema: `$well-known` names
 //!   map onto the built-in table; inline pattern objects (numeric group
 //!   indices) translate into the same representation.
@@ -34,7 +35,7 @@ use std::sync::Arc;
 
 use regex::Regex;
 
-use crate::build_matchers::BuildDiag;
+use crate::build_matchers::{BuildDiag, ColumnUnit};
 use crate::lsp::manager::DiagnosticSeverity;
 
 /// Hard cap on a watch window's collected lines: a watcher that never
@@ -808,6 +809,16 @@ impl ScannedBatch {
         self.len() == 0
     }
 
+    /// Identify generic compiler rows while a finished task's command
+    /// line is still available. File resolution preserves the units.
+    pub fn identify_columns(&mut self, command: &str, preference: Option<ColumnUnit>) {
+        crate::build_matchers::identify_columns(
+            self.runs.iter_mut().flat_map(|(_, rows)| rows),
+            command,
+            preference,
+        );
+    }
+
     /// Whether [`Self::resolve`] reads the disk.
     pub fn reads_disk(&self) -> bool {
         self.runs
@@ -830,6 +841,8 @@ impl ScannedBatch {
 #[derive(Clone, Debug)]
 pub struct CompiledMatcher {
     pub name: String,
+    /// The unit used by a custom pattern's column capture.
+    column_unit: ColumnUnit,
     /// Empty ⇒ delegate batch scanning to the built-in table
     /// (`build_matchers::scan`), optionally narrowed by `builtin_filter`.
     patterns: Vec<CompiledPattern>,
@@ -1017,6 +1030,7 @@ impl CompiledMatcher {
                 file,
                 line: zero(acc.line.as_deref()),
                 col: zero(acc.col.as_deref()),
+                column_unit: Some(self.column_unit),
                 severity,
                 message,
                 source: self.name.clone(),
@@ -1110,6 +1124,8 @@ pub const TEMPLATE: &str = r##"// croft problem matchers: regexes that turn comm
 #[derive(serde::Deserialize)]
 struct MatcherRow {
     name: String,
+    #[serde(default, rename = "columnUnit", alias = "column_unit")]
+    column_unit: Option<String>,
     #[serde(default)]
     pattern: Option<String>,
     #[serde(default)]
@@ -1292,8 +1308,15 @@ fn compile_row(row: MatcherRow) -> Result<CompiledMatcher, String> {
         .into_iter()
         .filter_map(|(k, v)| parse_severity_name(&v).map(|s| (k, s)))
         .collect();
+    let column_unit = match row.column_unit.as_deref() {
+        None => ColumnUnit::Char,
+        Some(unit) => ColumnUnit::from_pref(unit).ok_or_else(|| {
+            format!("{name}: invalid columnUnit {unit:?}, expected char, byte, display or utf16")
+        })?,
+    };
     Ok(CompiledMatcher {
         name,
+        column_unit,
         patterns,
         builtin_filter: None,
         severity_map,
@@ -1320,7 +1343,8 @@ pub fn well_known(name: &str) -> Option<CompiledMatcher> {
                 name: String::from("tsc-watch"),
                 patterns: Vec::new(),
                 builtin_filter: Some("tsc"),
-                severity_map: BTreeMap::new(),
+                column_unit: ColumnUnit::Char,
+        severity_map: BTreeMap::new(),
                 applies_to: None,
                 file_location: FileLocation::Default,
                 background: Some(Background {
@@ -1340,6 +1364,7 @@ pub fn well_known(name: &str) -> Option<CompiledMatcher> {
         name: tag.to_string(),
         patterns: Vec::new(),
         builtin_filter: Some(filter),
+        column_unit: ColumnUnit::Char,
         severity_map: BTreeMap::new(),
         applies_to: None,
         file_location: FileLocation::Default,
@@ -1497,6 +1522,7 @@ fn from_vscode_object(
         name: owner.clone(),
         patterns: Vec::new(),
         builtin_filter: None,
+        column_unit: ColumnUnit::Char,
         severity_map: BTreeMap::new(),
         applies_to: None,
         file_location: FileLocation::Default,
@@ -1515,6 +1541,7 @@ fn from_vscode_object(
             patterns
         },
         builtin_filter: base.builtin_filter,
+        column_unit: base.column_unit,
         severity_map: base.severity_map,
         applies_to: None,
         file_location: file_location.unwrap_or(base.file_location),
@@ -1729,6 +1756,23 @@ mod tests {
             }
         });
         Arc::new(from_tasks_json(&json).unwrap())
+    }
+
+    #[test]
+    fn custom_column_units_are_explicit_and_do_not_depend_on_the_matcher_name() {
+        let set = MatcherSet::from_json(
+            r#"[
+            {"name":"build","pattern":"(?P<file>a):(?P<line>1):(?P<col>2)"},
+            {"name":"js","columnUnit":"utf16","pattern":"(?P<file>b):(?P<line>1):(?P<col>3)"},
+            {"name":"bad","columnUnit":"bogus","pattern":"(?P<file>c):(?P<line>1)"}
+        ]"#,
+        );
+        assert_eq!(set.warnings.len(), 1, "{:?}", set.warnings);
+        assert!(set.warnings[0].contains("columnUnit"));
+        let rows = set.scan_batch("a:1:2\nb:1:3", "clang");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].column_unit, Some(ColumnUnit::Char));
+        assert_eq!(rows[1].column_unit, Some(ColumnUnit::Utf16));
     }
 
     /// #252: `matchers.json` loads named-group single-line and multi-line looping

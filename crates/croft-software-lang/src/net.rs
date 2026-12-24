@@ -21,6 +21,9 @@ use ureq::unversioned::transport::{
     TcpConnector, Transport, TransportAdapter,
 };
 
+mod cancel;
+pub(crate) use cancel::RequestCancel;
+
 /// Builder for a [`ureq::Agent`] wired with croft's proxy selection and
 /// combined Mozilla + platform CA trust store.
 pub struct AgentBuilder {
@@ -28,6 +31,7 @@ pub struct AgentBuilder {
     timeout_global: Option<Duration>,
     timeout_connect: Option<Duration>,
     timeout_read: Option<Duration>,
+    cancel: Option<RequestCancel>,
     max_redirects: Option<u32>,
     http_status_as_error: Option<bool>,
     allow_non_standard_methods: Option<bool>,
@@ -41,11 +45,18 @@ impl AgentBuilder {
             timeout_global: None,
             timeout_connect: None,
             timeout_read: None,
+            cancel: None,
             max_redirects: None,
             http_status_as_error: None,
             allow_non_standard_methods: None,
             tls,
         }
+    }
+
+    /// Give a single-request client a way to interrupt blocked socket I/O.
+    pub(crate) fn cancellable(mut self, cancel: RequestCancel) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// Set a global end-to-end timeout for each request made on the agent.
@@ -106,6 +117,7 @@ impl AgentBuilder {
         }
         let connector = ()
             .chain(CroftProxyConnector)
+            .chain(cancel::CancelConnector(self.cancel))
             .chain(TcpConnector::default())
             .chain(ReadTimeoutConnector {
                 timeout: self.timeout_read,
@@ -948,7 +960,9 @@ pub mod tests {
             headers: vec![],
             body: None,
         };
-        let reason = crate::http_file::send(&request, Duration::from_secs(5)).unwrap_err();
+        let reason =
+            crate::http_file::send(&request, Some(Duration::from_secs(5)), Default::default())
+                .unwrap_err();
         assert!(
             reason.contains("issuer") && reason.contains("SSL_CERT_FILE"),
             "{reason}"

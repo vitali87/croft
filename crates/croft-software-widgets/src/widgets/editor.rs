@@ -57,6 +57,7 @@ mod undo;
 mod viewers;
 mod wrap;
 use crate::ansi_text::ansi_color_to_tui;
+pub use crate::prefs::IndentPrefs;
 use crate::text_edit::{
     apply_char_span_edits, char_byte, char_span_edits, map_through_span_edits,
     position_after_span_edits, view_top_after_span_edits,
@@ -74,6 +75,7 @@ pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
 pub use disk::read_regular_text_bytes;
+pub use disk::read_regular_text_file;
 pub use disk::read_text_for_listing;
 use disk::*;
 pub use gutter::GitMark;
@@ -115,6 +117,7 @@ pub use wrap::CommentBox;
 pub use wrap::CommentFocus;
 pub use wrap::CommentHit;
 pub use wrap::NAVIGATOR_ACCENT;
+pub(super) use wrap::wrap_segments;
 use wrap::*;
 
 /// An image drawn with half blocks (#1591): `rows` × `cols` cells, each a
@@ -244,7 +247,8 @@ enum EditKind {
 struct Snapshot {
     /// Packed (#1707): a step held as a `Vec<String>` cost twice its text.
     /// Shared via `Arc` so taking a snapshot right before an edit reuses the
-    /// highlighter's packed copy with zero bytes copied.
+    /// highlighter's packed copy with zero bytes copied, and splits share this
+    /// allocation until a peer rebases a step.
     lines: std::sync::Arc<PackedLines>,
     /// Whether that text ended in a newline: a language server's edit can
     /// add or remove it (#911), and an undo brings it back with the text.
@@ -278,19 +282,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// An in-progress snippet expansion: the caret is cycling the tab stops of a
-/// just-expanded snippet. See [`Editor::expand_snippet`].
+/// Each stop includes all its occurrences, in document order. Ranges
+/// use char columns and can cross line boundaries (#914).
+type SnippetStopGroup = Vec<EditorSelection>;
+
+/// The original ranges of the current stop and the stops still to visit.
+/// Changes to a group are folded into the later ranges when Tab advances.
 #[derive(Debug, Clone)]
 struct SnippetSession {
-    /// Start `(row, col)` of the current stop's placeholder.
-    anchor: (usize, usize),
-    /// Placeholder length (chars) of the current stop, selected on landing.
-    cur_len: usize,
-    /// The placeholder's text on landing, to tell an edit from a plain Tab
-    /// when the replacement happens to be the same length.
-    cur_text: String,
-    /// Remaining stops to visit, in order: `(row, col, placeholder_len)`.
-    stops: std::collections::VecDeque<(usize, usize, usize)>,
+    current: SnippetStopGroup,
+    stops: std::collections::VecDeque<SnippetStopGroup>,
 }
 
 // Counts `rebuild_hidden_ranges` calls so a test can pin that the fold lookup
@@ -340,6 +341,9 @@ pub struct Editor {
     /// reach no fresh status line clear it too - `open_hex`'s same-path
     /// refresh, and a listing that succeeds and thereby disproves it.
     route_note: Option<(std::path::PathBuf, String)>,
+    /// Reason for opening this file as text (e.g. the CSV grid size cap).
+    /// Kept apart from transient save and navigation messages (#1003).
+    text_refusal: Option<String>,
     /// The `edit_seq` at which `App::sync_provenance` last considered THIS
     /// buffer for a persisted map (#349), so the history read happens once
     /// per buffer generation rather than per tick. Per tab, because
@@ -454,8 +458,12 @@ pub struct Editor {
     /// replaces the one under the caret instead of pushing it along. Mirrored
     /// from the app's single global switch, like `auto_close_pairs`.
     pub overwrite: bool,
-    /// The global on-save clean-ups (#1657), set by the app before each save.
+    /// The global/per-language on-save clean-ups (#1657, #1553), set by the app
+    /// before each save and when settings change.
     pub save_cleanup: SaveCleanup,
+    /// Configured indentation defaults (`tab_size`, `insert_spaces`,
+    /// `detect_indentation`, #1553), synced by the app per language.
+    pub indent_prefs: IndentPrefs,
     /// Auto-closing TAGS (VS Code's `html.autoClosingTags` /
     /// `javascript.autoClosingTags`, filling the "no tag auto-close" gap
     /// in `src/vscode_extensions.rs`): typing `>` at the end of an opening
@@ -734,9 +742,10 @@ pub struct Editor {
     /// `App` can map a click on a pinned header to a jump.
     sticky_click_rows: Vec<(u16, u32)>,
     /// Anchor of an in-progress column (box) selection (VS Code's Shift+Alt+drag),
-    /// as a `(row, col)` buffer position. `Some` while the box drag is live; each
-    /// drag rebuilds `carets` from the rectangle between it and the pointer.
-    box_anchor: Option<(usize, usize)>,
+    /// as `(row, visual_col, scroll_col)` (#1118). `Some` while the box drag is
+    /// live; storing the starting `scroll_col` keeps the anchor anchored to its
+    /// original column if horizontal scrolling changes mid-drag.
+    box_anchor: Option<(usize, usize, usize)>,
     /// The keyboard column selection (#1560) the carets were last built
     /// from: the box's anchor and head, and the primary caret and caret
     /// count it left. The next column-select key grows this box while the
@@ -816,6 +825,9 @@ pub struct Editor {
     /// symbol-tab siblings. `None` = not (yet) mirrored with them, so this
     /// buffer is a copy that may predate them and never a mirror source.
     pub mirror_seq: Option<u64>,
+    /// Last revision this plain text view shared with another group.
+    /// Unlike a selection or scroll change, a line-ending change counts.
+    split_revision: Option<symbol_tabs::SplitRevision>,
     /// Id of this buffer's latest undo step (or undo/redo), 0 before any.
     /// A mirrored sibling takes one step per source step, so undo walks it
     /// back as far as the source's own undo would.
@@ -853,10 +865,17 @@ pub struct Editor {
     /// status-bar override always wins over this.
     detected_indent: Option<IndentStyle>,
     /// Properties from the `.editorconfig` files covering this buffer's
-    /// path, resolved on open. They outrank `detected_indent` (a project
-    /// that states its style must beat a guess at it) but not the manual
-    /// status-bar `indent_override`, which is the user overruling both.
+    /// path, resolved on open and refreshed on activation, save, and
+    /// `.editorconfig` changes (#992). They outrank `detected_indent` (a
+    /// project that states its style must beat a guess at it) but not the
+    /// manual status-bar `indent_override`, which is the user overruling both.
     editorconfig: crate::editorconfig::Props,
+    /// Line ending sniffed from the file's content when loaded, so removing
+    /// `end_of_line` from `.editorconfig` restores the file's own style (#992).
+    detected_eol: LineEnding,
+    /// Explicit line-ending choice made from the status bar, which outranks
+    /// `.editorconfig` the same way `indent_override` does (#992).
+    eol_override: Option<LineEnding>,
     /// Line-ending style, detected on open and applied on save. Surfaced in the
     /// status bar; the user can switch it there.
     pub eol: LineEnding,
@@ -947,9 +966,11 @@ pub struct Editor {
     /// trailers and line coverage, set by the app when a run lands. Each
     /// line paints only while it still matches the text that ran.
     pub live_run: Option<crate::live_run::View>,
+    /// User or language default, kept separate from a tab's Alt+Z override.
+    wrap_default: crate::prefs::WordWrap,
     /// Per-tab override for soft-wrap (VS Code "View: Toggle Word Wrap",
     /// Alt+Z). `None` means follow the language default (`wrap_enabled`
-    /// wraps Markdown only); `Some(true)`/`Some(false)` force it on/off for
+    /// wraps Markdown only in auto mode); `Some(true)`/`Some(false)` force it on/off for
     /// this buffer. Reset to `None` on every `open` so each file starts at
     /// its language default.
     wrap_override: Option<bool>,
@@ -979,6 +1000,15 @@ pub struct Editor {
     /// touched only a single logical line in place, letting `carry_highlights`
     /// skip the O(file) prefix/suffix scan.
     carry_hint: CarryHint,
+    /// Tracks `(base_seq, last_seq, row)` when every edit from `base_seq`
+    /// through `last_seq` modified only logical line `row` in place (with
+    /// `lines.len() > 1`, so `sends_final_newline()` cannot change), allowing
+    /// `App::sync_lsp` to send an O(line_len) single-line patch instead of
+    /// joining the entire document on every keystroke.
+    lsp_single_line_edit: Option<(u64, u64, usize)>,
+    /// Set by `delete_selection_raw` when a multiline selection is removed
+    /// prior to `insert_char_raw`, forcing the combined edit onto full sync.
+    lsp_multiline_pending: bool,
     /// Retained tree-sitter parse tree and the exact packed source text it was
     /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
     /// restyling, instant viewport window scrolling, and zero-reparse outline
@@ -1135,9 +1165,8 @@ pub struct Editor {
     /// The PDF preview's work running off the UI thread (#2824): a page
     /// being rendered, the page count, a page's links for a waiting click.
     pub pdf_jobs: PdfJobs,
-    /// Deferred media header probe spawned after the first frame when launch
-    /// opened a file whose audio metadata sits past the initial 512 KiB head
-    /// window (#1111).
+    /// Cancellable post-frame job for extra header reads, optional stream
+    /// metadata and the video poster (#1111, #1590).
     pub(super) media_probe: Option<crate::jobs::Job<(PathBuf, Option<crate::media::MediaInfo>)>>,
     /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
     /// Mutually exclusive with `image` and the text path; none of the
@@ -1267,6 +1296,7 @@ impl Editor {
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
             route_note: None,
+            text_refusal: None,
             provenance_synced_seq: None,
             breakpoints: std::collections::HashMap::new(),
             stop_line: None,
@@ -1280,6 +1310,7 @@ impl Editor {
             edit_seq: 0,
             symbol_view: None,
             mirror_seq: None,
+            split_revision: None,
             undo_step_id: 0,
             mirrored_step: None,
             mirror_caret: None,
@@ -1299,6 +1330,7 @@ impl Editor {
             auto_close_pairs: true,
             overwrite: false,
             save_cleanup: SaveCleanup::default(),
+            indent_prefs: IndentPrefs::default(),
             auto_close_tags: true,
             auto_pair_at: None,
             auto_closers: Vec::new(),
@@ -1393,6 +1425,8 @@ impl Editor {
             indent_override: None,
             detected_indent: None,
             editorconfig: crate::editorconfig::Props::default(),
+            detected_eol: LineEnding::Lf,
+            eol_override: None,
             eol: LineEnding::Lf,
             encoding: encoding_rs::UTF_8,
             bom: false,
@@ -1415,6 +1449,7 @@ impl Editor {
             diff_ws_default: crate::widgets::diff::DiffWhitespace::default(),
             inline_values: std::collections::BTreeMap::new(),
             live_run: None,
+            wrap_default: crate::prefs::WordWrap::Auto,
             wrap_override: None,
             highlights: Vec::new(),
             log_spans: std::collections::HashMap::new(),
@@ -1422,6 +1457,8 @@ impl Editor {
             highlight_requests: 0,
             highlight_base: CarryBase::default(),
             carry_hint: CarryHint::None,
+            lsp_single_line_edit: None,
+            lsp_multiline_pending: false,
             syntax_tree: None,
             highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,
@@ -1497,14 +1534,29 @@ impl Editor {
     }
 
     fn mark_buffer_changed_inner(&mut self, single_row: Option<usize>) {
+        let single_row = if std::mem::take(&mut self.lsp_multiline_pending) {
+            None
+        } else {
+            single_row
+        };
         self.mark_dirty();
         self.last_edit_at = Some(std::time::Instant::now());
         self.last_edit_pos = Some((self.cursor_row, self.cursor_col));
+        let prev_seq = self.edit_seq;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.carry_hint = match (self.carry_hint, single_row) {
             (CarryHint::None, Some(row)) => CarryHint::Single(row),
             (CarryHint::Single(prev), Some(row)) if prev == row => CarryHint::Single(row),
             _ => CarryHint::Many,
+        };
+        self.lsp_single_line_edit = match (self.lsp_single_line_edit, single_row) {
+            (Some((base, prev_last, prev_row)), Some(row))
+                if self.lines.len() > 1 && prev_last == prev_seq && prev_row == row =>
+            {
+                Some((base, self.edit_seq, row))
+            }
+            (_, Some(row)) if self.lines.len() > 1 => Some((prev_seq, self.edit_seq, row)),
+            _ => None,
         };
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
@@ -1525,6 +1577,23 @@ impl Editor {
         // Marks follow their lines through every edit (inserts, deletes,
         // pastes, joins); see `sync_bookmarks_to_buffer`.
         self.sync_bookmarks_to_buffer_inner(single_row);
+    }
+
+    /// If every edit from `prev_seq` up to `self.edit_seq` modified only a
+    /// single logical line in place (keeping `self.lines.len() > 1` so
+    /// `sends_final_newline()` cannot change), returns `(row, new_line)` so
+    /// LSP sync can send an O(line_len) patch instead of joining the entire
+    /// document on every keystroke.
+    pub fn lsp_single_line_patch(&self, prev_seq: u64) -> Option<(usize, String)> {
+        let (base, last, row) = self.lsp_single_line_edit?;
+        if last != self.edit_seq || self.lines.len() <= 1 {
+            return None;
+        }
+        let span = last.wrapping_sub(base);
+        if span == 0 || prev_seq.wrapping_sub(base) >= span {
+            return None;
+        }
+        Some((row, self.lines.get(row)?.clone()))
     }
 
     fn mark_buffer_changed(&mut self) {

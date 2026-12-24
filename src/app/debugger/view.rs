@@ -13,12 +13,19 @@ pub(in crate::app) fn push_variable_rows(
     session: &crate::dap::session::DapSession,
     expanded: &std::collections::HashSet<i64>,
     parent_ref: i64,
-    vars: &[crate::dap::session::Variable],
+    ancestors: &mut Vec<i64>,
     indent: u8,
 ) {
     use crate::widgets::run_debug::{DebugRow, DebugRowKind};
+    let Some(vars) = session.variables.get(&parent_ref) else {
+        return;
+    };
+    ancestors.push(parent_ref);
     for v in vars {
-        let expandable = v.variables_ref > 0;
+        // A dictionary can contain itself. Keep the value visible and stop
+        // at the back edge even when a watch and a local alias the object.
+        let expandable =
+            v.variables_ref > 0 && !ancestors.contains(&v.variables_ref) && indent < 64;
         let is_open = expandable && expanded.contains(&v.variables_ref);
         rows.push(DebugRow {
             indent,
@@ -33,33 +40,62 @@ pub(in crate::app) fn push_variable_rows(
                 evaluate_name: v.evaluate_name.clone(),
             },
         });
-        if is_open && let Some(children) = session.variables.get(&v.variables_ref) {
+        if is_open {
             push_variable_rows(
                 rows,
                 session,
                 expanded,
                 v.variables_ref,
-                children,
+                ancestors,
                 indent.saturating_add(1),
             );
         }
     }
+    ancestors.pop();
 }
 
 impl App {
     pub(in crate::app) fn handle_run_debug_key(&mut self, key: KeyEvent) {
         // While a session is live the panel is a REPL: text edits the prompt and
-        // Enter evaluates it. Esc leaves the view. Tab and Shift+Tab hand the
-        // keys to the rows above (#2748), which have keys of their own.
+        // Enter evaluates it. Tab completes an expression when possible.
+        // Empty Tab and Shift+Tab hand the keys to the rows above (#2748).
         if self.run_debug.debug_active {
+            if is_clipboard_paste_key(key) {
+                if let Some(text) = self.clipboard_text() {
+                    self.run_debug.insert_repl(&text);
+                } else {
+                    self.status = "Clipboard is empty or unavailable".into();
+                }
+                return;
+            }
             if self.run_debug.row_cursor.is_some() {
                 self.handle_debug_rows_key(key);
                 return;
             }
+            if self.run_debug.repl_completion_key(key.code) {
+                return;
+            }
             match key.code {
                 KeyCode::Tab => {
-                    self.run_debug.enter_rows(false);
+                    if !self.run_debug.repl_input.trim().is_empty()
+                        && let Some(session) = self.debug.sessions.focused_mut()
+                        && let Some(seq) = session
+                            .complete_repl(&self.run_debug.repl_input, self.run_debug.repl_caret())
+                    {
+                        self.run_debug.await_repl_completions(seq);
+                    } else {
+                        self.run_debug.enter_rows(false);
+                    }
                 }
+                KeyCode::Up | KeyCode::Down => self
+                    .run_debug
+                    .recall_repl(&self.tree.root, key.code == KeyCode::Up),
+                KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                    self.run_debug.move_repl_caret(|_, _| 0)
+                }
+                KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => self
+                    .run_debug
+                    .move_repl_caret(|t, _| crate::line_edit::char_len(t)),
                 KeyCode::BackTab => {
                     self.run_debug.enter_rows(true);
                 }
@@ -117,7 +153,13 @@ impl App {
                 expandable: true,
                 expanded,
                 ..
+            }
+            | DebugRowKind::Watch {
+                expandable: true,
+                expanded,
+                ..
             } => Some(*expanded),
+            DebugRowKind::ReplResult { expanded, .. } => Some(*expanded),
             DebugRowKind::Scope { open, .. } => *open,
             _ => None,
         };
@@ -202,7 +244,44 @@ impl App {
             }
             _ => {}
         }
+        let deleted = matches!(
+            key.code,
+            KeyCode::Delete | KeyCode::Backspace
+                if key.code == KeyCode::Delete || has_cmd(key.modifiers)
+        );
         self.run_debug.settle_row_cursor();
+        if !deleted {
+            self.preview_selected_debug_row();
+        }
+    }
+
+    /// Show the full value of the selected Watch or REPL result row in the
+    /// status bar when the sidebar clips long values (#1405).
+    fn preview_selected_debug_row(&mut self) {
+        use crate::widgets::run_debug::DebugRowKind;
+        let Some(idx) = self.run_debug.row_cursor else {
+            return;
+        };
+        let Some(row) = self.run_debug.debug_rows.get(idx) else {
+            return;
+        };
+        match &row.kind {
+            DebugRowKind::Watch {
+                expression,
+                value,
+                available: true,
+                pending: false,
+                ..
+            } => {
+                self.status = format!("{expression} = {value}");
+            }
+            DebugRowKind::ReplResult {
+                expression, value, ..
+            } => {
+                self.status = format!("❯ {expression} = {value}");
+            }
+            _ => {}
+        }
     }
 
     /// Keep the idle Run & Debug panel in step with the active editor file while
@@ -421,16 +500,14 @@ impl App {
             if !open {
                 continue;
             }
-            if let Some(vars) = session.variables.get(&scope.variables_ref) {
-                push_variable_rows(
-                    &mut rows,
-                    session,
-                    &self.debug.expanded,
-                    scope.variables_ref,
-                    vars,
-                    2,
-                );
-            }
+            push_variable_rows(
+                &mut rows,
+                session,
+                &self.debug.expanded,
+                scope.variables_ref,
+                &mut Vec::new(),
+                2,
+            );
         }
         rows.push(DebugRow {
             indent: 0,
@@ -446,6 +523,13 @@ impl App {
             let changed = available
                 && !pending
                 && self.watch_prev.get(expr).is_some_and(|prev| prev != &value);
+            let reference = if available && !pending {
+                self.watch_refs.get(expr).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let expandable = reference > 0;
+            let expanded = expandable && self.watch_expanded.contains(expr);
             rows.push(DebugRow {
                 indent: 1,
                 kind: DebugRowKind::Watch {
@@ -455,13 +539,57 @@ impl App {
                     available,
                     changed,
                     pending,
+                    reference,
+                    expandable,
+                    expanded,
                 },
             });
+            if expanded {
+                push_variable_rows(
+                    &mut rows,
+                    session,
+                    &self.debug.expanded,
+                    reference,
+                    &mut Vec::new(),
+                    2,
+                );
+            }
         }
         rows.push(DebugRow {
             indent: 1,
             kind: DebugRowKind::WatchAdd,
         });
+        if !self.debug.repl_results.is_empty() {
+            rows.push(DebugRow {
+                indent: 0,
+                kind: DebugRowKind::Header {
+                    title: String::from("CONSOLE RESULTS"),
+                },
+            });
+            for res in &self.debug.repl_results {
+                let expanded = res.expanded;
+                rows.push(DebugRow {
+                    indent: 1,
+                    kind: DebugRowKind::ReplResult {
+                        reference: res.variables_ref,
+                        expanded,
+                        expression: res.expression.clone(),
+                        value: res.value.clone(),
+                    },
+                });
+                let reference = res.variables_ref;
+                if expanded {
+                    push_variable_rows(
+                        &mut rows,
+                        session,
+                        &self.debug.expanded,
+                        reference,
+                        &mut Vec::new(),
+                        2,
+                    );
+                }
+            }
+        }
         // Last, so `sync_breakpoint_list` can swap it without a rebuild.
         rows.extend(breakpoint_section_rows(&self.breakpoint_items()));
         let status = self
@@ -481,12 +609,16 @@ impl App {
         };
         match row.kind.clone() {
             DebugRowKind::Thread { id, .. } => {
-                if let Some(session) = self.debug.sessions.focused_mut() {
-                    session.select_thread(id);
+                if self
+                    .debug
+                    .sessions
+                    .focused_mut()
+                    .is_some_and(|session| session.select_thread(id))
+                {
+                    self.clear_debug_handles();
+                    self.debug.revealed_stop = None;
+                    self.clear_all_stop_lines();
                 }
-                self.debug.expanded.clear();
-                self.debug.revealed_stop = None;
-                self.clear_all_stop_lines();
             }
             DebugRowKind::Frame { id, .. } => {
                 let loc = self.debug.sessions.focused_mut().and_then(|session| {
@@ -502,7 +634,7 @@ impl App {
                     target
                 });
                 // Collapse expansions: variable refs are frame-scoped.
-                self.debug.expanded.clear();
+                self.clear_debug_handles();
                 if let Some((path, line)) = loc {
                     self.debug.revealed_stop = Some((path.clone(), line));
                     self.clear_inline_values();
@@ -523,6 +655,46 @@ impl App {
                         session.expand_variable(reference);
                     }
                 }
+            }
+            DebugRowKind::Watch {
+                expression,
+                value,
+                available,
+                pending,
+                reference,
+                expandable,
+                ..
+            } => {
+                if expandable && !self.watch_expanded.remove(&expression) {
+                    self.watch_expanded.insert(expression.clone());
+                    if let Some(session) = self.debug.sessions.focused_mut() {
+                        session.expand_variable(reference);
+                    }
+                }
+                if available && !pending {
+                    self.status = format!("{expression} = {value}");
+                }
+            }
+            DebugRowKind::ReplResult {
+                reference,
+                expression,
+                value,
+                ..
+            } => {
+                if let Some(res) = self
+                    .debug
+                    .repl_results
+                    .iter_mut()
+                    .find(|res| res.expression == expression && res.variables_ref == reference)
+                {
+                    res.expanded = !res.expanded;
+                    if res.expanded
+                        && let Some(session) = self.debug.sessions.focused_mut()
+                    {
+                        session.expand_variable(reference);
+                    }
+                }
+                self.status = format!("❯ {expression} = {value}");
             }
             DebugRowKind::WatchAdd => {
                 self.open_add_watch_prompt();
@@ -613,6 +785,27 @@ impl App {
                     MenuAction::RemoveDebugWatch(*index),
                 ),
             ],
+            DebugRowKind::ReplResult {
+                expression, value, ..
+            } => vec![
+                (
+                    String::from("Copy Value"),
+                    MenuAction::CopyDebugValue {
+                        // Copy the saved result. Evaluating a REPL call
+                        // again could repeat its side effects.
+                        expression: None,
+                        value: value.clone(),
+                    },
+                ),
+                (
+                    String::from("Copy Expression"),
+                    MenuAction::CopyDebugExpression(expression.clone()),
+                ),
+                (
+                    String::from("Add to Watch"),
+                    MenuAction::AddDebugWatch(expression.clone()),
+                ),
+            ],
             DebugRowKind::Frame { .. } => {
                 vec![(String::from("Copy Call Stack"), MenuAction::CopyCallStack)]
             }
@@ -670,7 +863,15 @@ impl App {
             .focused_mut()
             .filter(|s| s.phase == crate::dap::session::SessionPhase::Stopped)
         {
-            session.refresh_variables(&self.debug.expanded);
+            let mut expanded = self.debug.expanded.clone();
+            expanded.extend(
+                self.debug
+                    .repl_results
+                    .iter()
+                    .filter(|r| r.expanded)
+                    .map(|r| r.variables_ref),
+            );
+            session.refresh_variables(&expanded);
             self.refresh_watches();
             self.refresh_inline_values();
         }

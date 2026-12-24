@@ -66,6 +66,7 @@ pub mod keymap;
 pub mod layout_prefs;
 pub mod line_edit;
 pub mod magic;
+pub mod notebook_json;
 pub mod oom;
 pub mod output;
 pub mod packed_lines;

@@ -242,6 +242,153 @@ impl Write for HostInput {
     }
 }
 
+/// Direct frame-decoding reader over a `pane-host` Unix socket, removing the
+/// intermediate demux thread and OS pipe per hosted terminal pane.
+pub(super) struct HostedReader {
+    rd: std::os::unix::net::UnixStream,
+    frames: crate::session_host::FrameReader,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    raw_buf: Vec<u8>,
+    exit: Arc<std::sync::Mutex<Option<i32>>>,
+    eof: bool,
+}
+
+impl HostedReader {
+    fn new(
+        rd: std::os::unix::net::UnixStream,
+        frames: crate::session_host::FrameReader,
+        pending: Vec<u8>,
+        exit: Arc<std::sync::Mutex<Option<i32>>>,
+        eof: bool,
+    ) -> Self {
+        Self {
+            rd,
+            frames,
+            pending,
+            pending_pos: 0,
+            raw_buf: vec![0u8; 65536],
+            exit,
+            eof,
+        }
+    }
+
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.rd.as_raw_fd()
+    }
+
+    fn has_buffered_or_eof(&self) -> bool {
+        self.pending_pos < self.pending.len() || self.eof
+    }
+
+    fn drain_pending(&mut self, dst: &mut [u8]) -> usize {
+        let avail = self.pending.len() - self.pending_pos;
+        if avail == 0 {
+            return 0;
+        }
+        let n = avail.min(dst.len());
+        dst[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+        self.pending_pos += n;
+        if self.pending_pos == self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+            if self.pending.capacity() > 256 * 1024 {
+                self.pending.shrink_to(65536);
+            }
+        }
+        n
+    }
+
+    /// Perform at most one socket `read` and return:
+    /// - `Ok(Some(n))` with `n > 0` bytes copied into `dst`
+    /// - `Ok(Some(0))` on EOF (including after `Control::Exit` + pending drain)
+    /// - `Ok(None)` when the socket chunk carried only a partial frame or a
+    ///   non-Exit control frame, so the caller should return to `poll_pty`.
+    fn read_once(&mut self, dst: &mut [u8]) -> std::io::Result<Option<usize>> {
+        use crate::session_host::{Control, Frame};
+        if dst.is_empty() {
+            return Ok(Some(0));
+        }
+        let copied = self.drain_pending(dst);
+        if copied > 0 {
+            return Ok(Some(copied));
+        }
+        if self.eof {
+            return Ok(Some(0));
+        }
+        let n = self.rd.read(&mut self.raw_buf)?;
+        if n == 0 {
+            self.eof = true;
+            return Ok(Some(0));
+        }
+        for frame in self.frames.push(&self.raw_buf[..n]) {
+            match frame {
+                Frame::Bytes(b) => self.pending.extend_from_slice(&b),
+                Frame::Control(Control::Exit { code }) => {
+                    *self.exit.lock().unwrap() = Some(code);
+                    self.eof = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let copied = self.drain_pending(dst);
+        if copied > 0 {
+            Ok(Some(copied))
+        } else if self.eof {
+            Ok(Some(0))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl Read for HostedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.read_once(buf) {
+                Ok(Some(n)) => return Ok(n),
+                Ok(None) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Output reader for either a local PTY master or a directly framed `pane-host`
+/// Unix socket.
+pub(super) enum PaneReader {
+    Local(Box<dyn Read + Send>),
+    Hosted(HostedReader),
+}
+
+impl PaneReader {
+    pub(super) fn has_buffered_or_eof(&self) -> bool {
+        match self {
+            PaneReader::Local(_) => false,
+            PaneReader::Hosted(h) => h.has_buffered_or_eof(),
+        }
+    }
+
+    pub(super) fn read_chunk(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
+        match self {
+            PaneReader::Local(r) => r.read(buf).map(Some),
+            PaneReader::Hosted(h) => h.read_once(buf),
+        }
+    }
+}
+
+impl Read for PaneReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            PaneReader::Local(r) => r.read(buf),
+            PaneReader::Hosted(h) => h.read(buf),
+        }
+    }
+}
+
 impl PaneLink {
     pub(super) fn open(source: PaneSource, cols: u16, rows: u16) -> Result<Self> {
         match source {
@@ -297,7 +444,7 @@ impl PaneLink {
             .context("pty master has no raw fd")?;
         Ok(Self {
             writer,
-            reader,
+            reader: PaneReader::Local(reader),
             poll_fd,
             shell_pid,
             osc_token: None,
@@ -308,14 +455,12 @@ impl PaneLink {
         })
     }
 
-    /// Attach to a pane host: read its greeting for the shell's pid, then
-    /// hand the pane a pipe a demux thread fills with the shell's bytes
-    /// (the redraw first), so the reader reads it exactly as it reads a
-    /// PTY. The pipe closes when the host says the shell exited or the
-    /// connection ends, which the reader sees as the PTY's EOF.
+    /// Attach to a pane host: read its greeting for the shell's pid, then wrap
+    /// the socket directly in a [`HostedReader`] (redraw bytes first), avoiding
+    /// a per-pane demux thread and OS pipe. Reaching `Control::Exit` or socket
+    /// EOF ends the stream just like a local PTY's EOF.
     pub(super) fn attach(socket: &std::path::Path, cols: u16, rows: u16) -> Result<Self> {
         use crate::session_host::{Control, Frame, FrameReader};
-        use std::os::fd::AsRawFd;
         let stream = crate::pane_host::PaneClient::connect(socket, cols, rows)?.into_stream();
         let mut rd = stream
             .try_clone()
@@ -365,50 +510,24 @@ impl PaneLink {
         }
         // On macOS, clearing SO_RCVTIMEO on a Unix socket whose peer already
         // closed returns EINVAL (os error 22). Skip it once an Exit arrived in
-        // the greeting (the demux thread never reads again), and tolerate
+        // the greeting (the reader never reads again), and tolerate
         // InvalidInput if the peer closed in the narrow window right before
-        // this call so the demux thread still flushes `pending` and hits EOF.
+        // this call so the reader still flushes `pending` and hits EOF.
         if greeting_exit.is_none()
             && let Err(e) = rd.set_read_timeout(None)
             && e.kind() != std::io::ErrorKind::InvalidInput
         {
             return Err(e.into());
         }
-        let (pipe_r, mut pipe_w) = std::io::pipe().context("pane host pipe")?;
         let exited = greeting_exit.is_some();
         let exit = Arc::new(std::sync::Mutex::new(greeting_exit));
-        let exit_for_demux = exit.clone();
-        std::thread::spawn(move || {
-            if pipe_w.write_all(&pending).is_err() || exited {
-                return;
-            }
-            let mut buf = [0u8; 65536];
-            loop {
-                let n = match rd.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => n,
-                };
-                for frame in frames.push(&buf[..n]) {
-                    match frame {
-                        Frame::Bytes(b) => {
-                            if pipe_w.write_all(&b).is_err() {
-                                return;
-                            }
-                        }
-                        Frame::Control(Control::Exit { code }) => {
-                            *exit_for_demux.lock().unwrap() = Some(code);
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        });
+        let hosted = HostedReader::new(rd, frames, pending, exit.clone(), exited);
+        let poll_fd = hosted.as_raw_fd();
         let conn = Arc::new(std::sync::Mutex::new(stream));
         Ok(Self {
             writer: Box::new(HostInput(conn.clone())),
-            poll_fd: pipe_r.as_raw_fd(),
-            reader: Box::new(pipe_r),
+            poll_fd,
+            reader: PaneReader::Hosted(hosted),
             shell_pid: pid.map(|p| p as i32),
             osc_token,
             backend: PaneBackend::Hosted {

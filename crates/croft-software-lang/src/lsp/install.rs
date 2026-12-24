@@ -408,7 +408,7 @@ fn npm_command(name: &str, bin: &str) -> Option<String> {
 /// copy is the fallback for a box that has neither. A managed copy installed
 /// under an older pin is not used, so the caller reinstalls it at the pin
 /// this build carries (#1297).
-fn uv_command(bin: &str, package: &str, version: Option<&str>) -> Option<String> {
+pub(crate) fn uv_command(bin: &str, package: &str, version: Option<&str>) -> Option<String> {
     if crate::lsp::manager::is_on_path(bin) {
         return Some(bin.to_string());
     }

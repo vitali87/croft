@@ -1,8 +1,6 @@
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
-use crate::diff::build_diff_rows_within;
-use crate::diff::{DiffRow, build_rows_with_line_endings};
+use crate::diff::{DIFF_DEADLINE, DiffRow, build_diff_rows_within, build_rows_with_budget};
 use crate::find::line_matches;
 use crate::search::SearchOpts;
 
@@ -103,16 +101,16 @@ impl DiffWhitespace {
 
     /// The comparison key for one line under this mode. Two lines are
     /// "the same" to the differ exactly when their keys match.
-    fn key(self, line: &str) -> String {
+    fn key(self, line: &str) -> std::borrow::Cow<'_, str> {
         match self {
-            // `Off` never reaches here (no normalised pass is run), but map
-            // it to identity so the function is total.
-            Self::Off => line.to_string(),
-            Self::Leading => line.trim_start().to_string(),
-            // Collapse every whitespace run to a single space and trim the
-            // ends, so `a  +  b` and `a+b` compare equal while `ab` does not
-            // collapse into `a b`.
-            Self::All => line.split_whitespace().collect::<Vec<_>>().join(" "),
+            Self::Off => line.into(),
+            Self::Leading => line.trim_start().into(),
+            Self::All if line.contains(char::is_whitespace) => line
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .into(),
+            Self::All => line.into(),
         }
     }
 }
@@ -188,6 +186,9 @@ pub struct DiffData {
     /// emit HEAD's bytes as context for a line the working tree spells
     /// differently — a patch `git apply` rejects or, worse, misapplies.
     display_rows: Option<Vec<DiffRow>>,
+    /// While realigned, the original row of each right-hand line. Keeps the
+    /// authorship bar lookup constant time even at the end of a large diff.
+    right_to_raw: Vec<usize>,
     /// Top-most row index visible in the viewport. Mirrors `Editor.scroll_y`
     /// for non-diff tabs.
     pub scroll: usize,
@@ -243,6 +244,9 @@ pub struct DiffData {
     /// refuse this view until a save (whose disk write rebuilds it) lines the
     /// two up again.
     pub right_is_unsaved: bool,
+    /// The text tab behind the editable column and the revision rendered
+    /// here. The tab alone owns undo history, dirty state and disk stamps.
+    pub right_buffer: Option<(u64, u64)>,
 
     /// The encoding both sides were decoded with: UTF-8 unless the file's tab
     /// was reopened with another (#1242). Hunk patches are built from the
@@ -346,6 +350,7 @@ pub const INTRALINE_REMOVED_BG: (u8, u8, u8) = (0x8c, 0x2f, 0x2f);
 pub const INTRALINE_ADDED_BG: (u8, u8, u8) = (0x2f, 0x7a, 0x45);
 
 impl DiffData {
+    #[cfg(test)]
     pub fn build(
         left_path: PathBuf,
         right_path: PathBuf,
@@ -369,7 +374,28 @@ impl DiffData {
         left_raw: Option<&str>,
         right_raw: Option<&str>,
     ) -> Self {
-        let computed = build_rows_with_line_endings(&left_lines, &right_lines, left_raw, right_raw);
+        Self::build_with_budget(
+            left_path,
+            right_path,
+            left_lines,
+            right_lines,
+            left_raw,
+            right_raw,
+            DIFF_DEADLINE,
+        )
+    }
+
+    fn build_with_budget(
+        left_path: PathBuf,
+        right_path: PathBuf,
+        left_lines: Vec<String>,
+        right_lines: Vec<String>,
+        left_raw: Option<&str>,
+        right_raw: Option<&str>,
+        budget: std::time::Duration,
+    ) -> Self {
+        let computed =
+            build_rows_with_budget(&left_lines, &right_lines, left_raw, right_raw, budget);
         Self {
             source: DiffSource::Static,
             seats: crate::provenance::Provenance::new(),
@@ -387,6 +413,7 @@ impl DiffData {
             rows: computed.rows,
             ws_mode: DiffWhitespace::Off,
             display_rows: None,
+            right_to_raw: Vec::new(),
             scroll: 0,
             scroll_x: 0,
             bytes_differ_but_lines_equal: computed.bytes_differ_but_lines_equal,
@@ -397,6 +424,7 @@ impl DiffData {
             nav_anchor: None,
             left_is_git_head: false,
             right_is_unsaved: false,
+            right_buffer: None,
 
             text_encoding: encoding_rs::UTF_8,
             left_crlf: computed.left_crlf,
@@ -433,6 +461,7 @@ impl DiffData {
             rows,
             ws_mode: DiffWhitespace::Off,
             display_rows: None,
+            right_to_raw: Vec::new(),
             scroll: 0,
             scroll_x: 0,
             bytes_differ_but_lines_equal: false,
@@ -443,6 +472,7 @@ impl DiffData {
             nav_anchor: None,
             left_is_git_head: false,
             right_is_unsaved: false,
+            right_buffer: None,
 
             text_encoding: encoding_rs::UTF_8,
             left_crlf: Vec::new(),
@@ -492,6 +522,7 @@ impl DiffData {
                 rows,
                 ws_mode: DiffWhitespace::Off,
                 display_rows: None,
+                right_to_raw: Vec::new(),
                 scroll: 0,
                 scroll_x: 0,
                 bytes_differ_but_lines_equal: false,
@@ -502,6 +533,7 @@ impl DiffData {
                 nav_anchor: None,
                 left_is_git_head: false,
                 right_is_unsaved: false,
+                right_buffer: None,
 
                 text_encoding: encoding_rs::UTF_8,
                 left_crlf: Vec::new(),
@@ -690,6 +722,7 @@ impl DiffData {
             rows,
             ws_mode: DiffWhitespace::Off,
             display_rows: None,
+            right_to_raw: Vec::new(),
             scroll: 0,
             scroll_x: 0,
             bytes_differ_but_lines_equal: false,
@@ -700,6 +733,7 @@ impl DiffData {
             nav_anchor: None,
             left_is_git_head: false,
             right_is_unsaved: false,
+            right_buffer: None,
 
             text_encoding: encoding_rs::UTF_8,
             left_crlf: Vec::new(),
@@ -786,7 +820,7 @@ impl DiffData {
         if needle.is_empty() {
             return out;
         }
-        for (row_idx, row) in self.rows.iter().enumerate() {
+        for (row_idx, row) in self.display_rows().iter().enumerate() {
             let left_idx = match row {
                 DiffRow::Equal { left, .. }
                 | DiffRow::Removed { left }
@@ -851,8 +885,90 @@ impl DiffData {
         }
     }
 
+    /// A raw patch can mention many files. Only whole-file comparisons
+    /// have a one-to-one mapping to a writable buffer (#1604).
+    pub fn right_is_editable(&self) -> bool {
+        !self.unified
+            && !self.right_path.as_os_str().is_empty()
+            && matches!(
+                self.source,
+                DiffSource::HeadVsWorking { .. }
+                    | DiffSource::FixedLeft { .. }
+                    | DiffSource::TwoFiles
+            )
+    }
+
+    pub fn is_editing_right(&self) -> bool {
+        self.right_is_editable() && self.selection.is_some_and(|s| s.side == DiffSide::Right)
+    }
+
+    /// Map through the visible alignment, including ignore-whitespace
+    /// modes. A deletion gap is not a position in the next line of text.
+    pub fn right_position(&self, row: usize, col: usize) -> Option<(usize, usize)> {
+        if self.right_lines.is_empty() {
+            return Some((0, 0));
+        }
+        let &right = match self.display_rows().get(row)? {
+            DiffRow::Equal { right, .. }
+            | DiffRow::Added { right }
+            | DiffRow::Replaced { right, .. } => right,
+            DiffRow::Removed { .. } => return None,
+        };
+        Some((right, col.min(self.right_lines[right].chars().count())))
+    }
+
+    pub fn right_display_row(&self, line: usize) -> usize {
+        self.display_rows()
+            .iter()
+            .position(|row| match row {
+                DiffRow::Equal { right, .. }
+                | DiffRow::Added { right }
+                | DiffRow::Replaced { right, .. } => *right == line,
+                DiffRow::Removed { .. } => false,
+            })
+            .unwrap_or(0)
+    }
+
+    /// Keep the left snapshot byte-exact across right-side edits. Use
+    /// the same comparison, newline metadata and display lenses as opening
+    /// the diff, even when saving normalises line endings.
+    pub fn replace_right(&mut self, lines: Vec<String>, text: &str, dirty: bool) {
+        let mut left = String::new();
+        for (i, line) in self.left_lines.iter().enumerate() {
+            left.push_str(line);
+            if self.left_crlf.get(i) == Some(&true) {
+                left.push('\r');
+            }
+            if i + 1 < self.left_lines.len() || !self.left_no_final_nl {
+                left.push('\n');
+            }
+        }
+        // Keep pathological replacements out of the keystroke path.
+        // Save and Undo back to clean get the full comparison budget.
+        let budget = if dirty {
+            std::time::Duration::from_millis(12)
+        } else {
+            DIFF_DEADLINE
+        };
+        let mut next = Self::build_with_budget(
+            self.left_path.clone(),
+            self.right_path.clone(),
+            self.left_lines.clone(),
+            lines,
+            Some(&left),
+            Some(text),
+            budget,
+        );
+        next.carry_view_with_budget(self, budget);
+        next.source = std::mem::replace(&mut self.source, DiffSource::Static);
+        next.text_encoding = self.text_encoding;
+        next.left_stamp = self.left_stamp;
+        next.right_stamp = self.right_stamp;
+        *self = next;
+    }
+
     pub fn start_selection(&mut self, side: DiffSide, row: usize, col: usize) {
-        let row = row.min(self.rows.len().saturating_sub(1));
+        let row = row.min(self.display_rows().len().saturating_sub(1));
         // A click is also a hunk-action/jump anchor, like a landed jump; a
         // later jump or scroll then supersedes it (see `action_row`).
         self.nav_anchor = Some(row);
@@ -866,8 +982,9 @@ impl DiffData {
     }
 
     pub fn extend_selection_to(&mut self, row: usize, col: usize) {
+        let max_row = self.display_rows().len().saturating_sub(1);
         if let Some(sel) = self.selection.as_mut() {
-            sel.head_row = row.min(self.rows.len().saturating_sub(1));
+            sel.head_row = row.min(max_row);
             sel.head_col = col;
         }
     }
@@ -884,7 +1001,7 @@ impl DiffData {
     /// or punctuation clears the selection and returns without anchoring
     /// anything, matching VS Code / standard text-editor behaviour.
     pub fn select_word_at(&mut self, side: DiffSide, row: usize, col: usize) {
-        let Some(row_data) = self.rows.get(row).copied() else {
+        let Some(row_data) = self.display_rows().get(row).copied() else {
             self.selection = None;
             return;
         };
@@ -963,7 +1080,7 @@ impl DiffData {
         };
         let mut out = String::new();
         for (emitted, row_idx) in (start.0..=end.0).enumerate() {
-            let Some(row) = self.rows.get(row_idx).copied() else {
+            let Some(row) = self.display_rows().get(row_idx).copied() else {
                 break;
             };
             let line_idx = match (sel.side, row) {
@@ -1012,7 +1129,7 @@ impl DiffData {
         if start.0 != end.0 {
             return None;
         }
-        let line_idx = match (sel.side, *self.rows.get(start.0)?) {
+        let line_idx = match (sel.side, *self.display_rows().get(start.0)?) {
             (DiffSide::Left, DiffRow::Equal { left, .. })
             | (DiffSide::Left, DiffRow::Removed { left })
             | (DiffSide::Left, DiffRow::Replaced { left, .. }) => left,
@@ -1051,7 +1168,7 @@ impl DiffData {
     }
 
     pub fn total_rows(&self) -> usize {
-        self.rows.len()
+        self.display_rows().len()
     }
 
     /// The caret cell, i.e. the head of the active selection. A single
@@ -1067,7 +1184,7 @@ impl DiffData {
     }
 
     fn row_left_text(&self, row_idx: usize) -> Option<&str> {
-        match self.rows.get(row_idx)? {
+        match self.display_rows().get(row_idx)? {
             DiffRow::Equal { left, .. }
             | DiffRow::Removed { left }
             | DiffRow::Replaced { left, .. } => self.left_lines.get(*left).map(String::as_str),
@@ -1086,23 +1203,25 @@ impl DiffData {
     /// `diff --git` header and the line from the nearest `@@` hunk header
     /// plus a count of the right-bearing rows down to `row_idx`.
     fn nearest_right_line0(&self, row_idx: usize) -> Option<usize> {
+        let rows = self.display_rows();
         let right_of = |r: &DiffRow| match r {
             DiffRow::Equal { right, .. }
             | DiffRow::Added { right }
             | DiffRow::Replaced { right, .. } => Some(*right),
             DiffRow::Removed { .. } => None,
         };
-        (row_idx + 1..self.rows.len())
-            .find_map(|i| self.rows.get(i).and_then(right_of))
+        (row_idx + 1..rows.len())
+            .find_map(|i| rows.get(i).and_then(right_of))
             .or_else(|| {
                 (0..row_idx)
                     .rev()
-                    .find_map(|i| self.rows.get(i).and_then(right_of))
+                    .find_map(|i| rows.get(i).and_then(right_of))
             })
     }
 
     pub fn jump_target(&self, row_idx: usize, root: &Path) -> Option<DiffJump> {
-        let row = *self.rows.get(row_idx)?;
+        let rows = self.display_rows();
+        let row = *rows.get(row_idx)?;
         if !self.right_path.as_os_str().is_empty() {
             let (path, line0) = match row {
                 DiffRow::Equal { right, .. }
@@ -1159,7 +1278,7 @@ impl DiffData {
         }
         let start = hunk_row.unwrap_or(row_idx);
         let right_count = (start + 1..=row_idx)
-            .filter(|&i| self.rows.get(i).is_some_and(row_has_right))
+            .filter(|&i| rows.get(i).is_some_and(row_has_right))
             .count();
         let line = if right_count == 0 {
             hunk_start
@@ -1175,7 +1294,7 @@ impl DiffData {
     }
 
     pub fn scroll_down_by(&mut self, n: usize) {
-        let max = self.rows.len();
+        let max = self.display_rows().len();
         // Clamp loosely here; render_diff also re-clamps against the live
         // viewport, so we don't need to know it at scroll time.
         self.scroll = (self.scroll + n).min(max);
@@ -1188,7 +1307,7 @@ impl DiffData {
     }
 
     pub fn scroll_end(&mut self) {
-        self.scroll = self.rows.len();
+        self.scroll = self.display_rows().len();
         self.nav_anchor = None;
     }
 
@@ -1298,6 +1417,9 @@ impl DiffData {
     /// shared backend for the diff-pane › arrow and the F7 keybinding.
     pub fn jump_next_change(&mut self) {
         if let Some(row) = self.next_change_row_wrap(self.jump_anchor()) {
+            if self.is_editing_right() {
+                self.clear_selection();
+            }
             self.scroll_to_row(row);
             self.nav_anchor = Some(row);
         }
@@ -1307,6 +1429,9 @@ impl DiffData {
     /// back to the last. Backs the ‹ arrow and Shift+F7.
     pub fn jump_prev_change(&mut self) {
         if let Some(row) = self.prev_change_row_wrap(self.jump_anchor()) {
+            if self.is_editing_right() {
+                self.clear_selection();
+            }
             self.scroll_to_row(row);
             self.nav_anchor = Some(row);
         }
@@ -1322,13 +1447,27 @@ impl DiffData {
         self.nav_anchor.unwrap_or(self.scroll)
     }
 
-    /// The rows the VIEW should paint and navigate: the whitespace-normalised
-    /// classification when the toggle is on, the real diff otherwise. Row
-    /// indices line up with [`Self::rows`] one-to-one — normalisation only
-    /// changes each row's variant, never how many rows there are or which
-    /// line each one points at — so a row index means the same thing to both.
+    /// The rows the VIEW should paint and navigate: the whitespace-realigned
+    /// diff when the toggle is on (#1014), the real diff otherwise. Staging
+    /// and hunk patches always read [`Self::rows`] (mapping display rows back
+    /// through their source line indices), so git patches stay byte-exact.
     pub fn display_rows(&self) -> &[DiffRow] {
         self.display_rows.as_deref().unwrap_or(&self.rows)
+    }
+
+    /// True when `right_idx` is an added or replaced line in the real
+    /// un-normalised diff (`Self::rows`), independent of how `display_rows`
+    /// realigns or classifies it (#1014).
+    pub fn right_line_is_real_change(&self, display_row: usize, right_idx: usize) -> bool {
+        let i = self
+            .right_to_raw
+            .get(right_idx)
+            .copied()
+            .unwrap_or(display_row);
+        matches!(
+            self.rows.get(i),
+            Some(DiffRow::Added { .. } | DiffRow::Replaced { .. })
+        )
     }
 
     /// Colour each side's code by its language (#2020), starting the pass if
@@ -1365,8 +1504,12 @@ impl DiffData {
     /// the rows are unchanged) and the find needle. A rebuild must read as "the rows updated under
     /// me", never as "the tab reopened at the first hunk".
     pub fn carry_view_from(&mut self, old: &DiffData) {
-        self.set_whitespace_mode(old.ws_mode);
-        self.scroll = old.scroll.min(self.rows.len().saturating_sub(1));
+        self.carry_view_with_budget(old, DIFF_DEADLINE);
+    }
+
+    fn carry_view_with_budget(&mut self, old: &DiffData, budget: std::time::Duration) {
+        self.set_whitespace_with_budget(old.ws_mode, budget);
+        self.scroll = old.scroll.min(self.display_rows().len().saturating_sub(1));
         self.scroll_x = old.scroll_x;
         // The hunk-navigation anchor survives only while the rows are the
         // same rows: it is the sole input to `action_row`, which `S`, `U`
@@ -1375,9 +1518,11 @@ impl DiffData {
         // that became Equal to the next change, so `R` could destroy a hunk
         // the reader never selected. Dropping it falls back to `scroll`,
         // which is what a manual scroll already does.
-        self.nav_anchor = old
-            .nav_anchor
-            .filter(|&row| row < self.rows.len() && self.rows == old.rows);
+        self.nav_anchor = old.nav_anchor.filter(|&row| {
+            row < self.display_rows().len()
+                && self.rows == old.rows
+                && self.display_rows() == old.display_rows()
+        });
         // The needle and its options survive; the active match is recomputed
         // against the new rows rather than carried, since it names a row and
         // a span of the old ones. Done here, not only by the app, so a view
@@ -1505,12 +1650,77 @@ impl DiffData {
         )
     }
 
-    /// Switch whitespace mode, recomputing the display classification.
-    /// [`Self::rows`] is never touched, so staging is unaffected.
+    fn match_source_key(&self, m: DiffMatch) -> Option<(DiffSide, usize, usize, usize)> {
+        let row = self.display_rows().get(m.row)?;
+        let line_idx = match (m.side, row) {
+            (
+                DiffSide::Left,
+                DiffRow::Equal { left, .. }
+                | DiffRow::Removed { left }
+                | DiffRow::Replaced { left, .. },
+            ) => *left,
+            (
+                DiffSide::Right,
+                DiffRow::Equal { right, .. }
+                | DiffRow::Added { right }
+                | DiffRow::Replaced { right, .. },
+            ) => *right,
+            _ => return None,
+        };
+        Some((m.side, line_idx, m.col_chars, m.len_chars))
+    }
+
+    /// Zero-based index of `self.find.active` in `find_matches`, if present.
+    pub fn active_find_index(&self) -> Option<usize> {
+        let active = self.find.active?;
+        let needle = self.find.needle.as_deref()?;
+        self.find_matches(needle, self.find.opts)
+            .iter()
+            .position(|&m| m == active)
+    }
+
+    /// Switch whitespace mode, recomputing the display alignment (#1014).
+    /// [`Self::rows`] is never touched, so staging stays byte-exact.
     pub fn set_whitespace_mode(&mut self, mode: DiffWhitespace) {
+        self.set_whitespace_with_budget(mode, DIFF_DEADLINE);
+    }
+
+    fn set_whitespace_with_budget(&mut self, mode: DiffWhitespace, budget: std::time::Duration) {
+        let prev_active_key = self.find.active.and_then(|m| self.match_source_key(m));
         self.ws_mode = mode;
-        self.display_rows =
-            Self::normalised_rows(&self.rows, &self.left_lines, &self.right_lines, mode);
+        self.display_rows = Self::normalised_rows(
+            &self.rows,
+            &self.left_lines,
+            &self.right_lines,
+            mode,
+            self.unified,
+            self.right_path.as_os_str().is_empty(),
+            budget,
+        );
+        let len = self.display_rows().len();
+        self.right_to_raw.clear();
+        if self.display_rows.is_some() {
+            self.right_to_raw.extend(
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| row_has_right(row).then_some(i)),
+            );
+            debug_assert_eq!(self.right_to_raw.len(), self.right_lines.len());
+        }
+        self.scroll = self.scroll.min(len.saturating_sub(1));
+        self.nav_anchor = None;
+        self.selection = None;
+        if let Some(needle) = self.find.needle.clone() {
+            let hits = self.find_matches(&needle, self.find.opts);
+            self.find.active = prev_active_key
+                .and_then(|key| {
+                    hits.iter()
+                        .copied()
+                        .find(|&h| self.match_source_key(h) == Some(key))
+                })
+                .or_else(|| hits.first().copied());
+        }
     }
 
     /// Who typed each ADDED line of this diff, newest-seat-first counts
@@ -1564,46 +1774,205 @@ impl DiffData {
             .join(" \u{2022} ")
     }
 
-    /// Reclassify each real row under `mode`. A `Replaced` row whose two
-    /// lines share a normalised key becomes `Equal`; everything else is
-    /// carried through untouched, so `Added`/`Removed` rows (a line with no
-    /// counterpart) always keep showing — an added blank line is a real
-    /// change, not a whitespace difference.
+    /// Recompute the display row alignment under `mode` (#1014) so wrapping
+    /// existing code in a new block (an added/removed line plus re-indented
+    /// lines) collapses the re-indented lines to `Equal` instead of showing
+    /// every shifted line as changed.
+    ///
+    /// - Two-sided file diffs run [`build_diff_rows_within`] over the
+    ///   whitespace-normalised line keys, then reuse the resulting line-index
+    ///   alignment against the original `left` / `right` lines.
+    /// - Multi-file `git diff` text views (`right_path_empty`) realign each
+    ///   contiguous non-`Equal` change run independently so `diff --git` and
+    ///   `@@` headers stay pinned as boundaries.
+    /// - Unified deletion views have no right side and keep `self.rows`.
     fn normalised_rows(
         rows: &[DiffRow],
         left: &[String],
         right: &[String],
         mode: DiffWhitespace,
+        unified: bool,
+        right_path_empty: bool,
+        budget: std::time::Duration,
     ) -> Option<Vec<DiffRow>> {
-        if mode == DiffWhitespace::Off {
+        if mode == DiffWhitespace::Off || unified {
             return None;
         }
-        Some(
-            rows.iter()
-                .map(|row| match *row {
+        if !right_path_empty {
+            let left_keys: Vec<_> = left.iter().map(|l| mode.key(l)).collect();
+            let right_keys: Vec<_> = right.iter().map(|r| mode.key(r)).collect();
+            let (realigned, _) = build_diff_rows_within(&left_keys, &right_keys, budget);
+            return Some(realigned);
+        }
+        // All hunks share one deadline. A large series of tiny patches
+        // cannot buy another 500 ms for each change run.
+        let started = std::time::Instant::now();
+        let mut out = Vec::with_capacity(rows.len());
+        let mut i = 0;
+        while i < rows.len() {
+            if matches!(rows[i], DiffRow::Equal { .. }) {
+                out.push(rows[i]);
+                i += 1;
+                continue;
+            }
+            let mut ls = Vec::new();
+            let mut rs = Vec::new();
+            while i < rows.len() && !matches!(rows[i], DiffRow::Equal { .. }) {
+                match rows[i] {
+                    DiffRow::Removed { left: l } => ls.push(l),
+                    DiffRow::Added { right: r } => rs.push(r),
                     DiffRow::Replaced { left: l, right: r } => {
-                        let same = match (left.get(l), right.get(r)) {
-                            (Some(a), Some(b)) => mode.key(a) == mode.key(b),
-                            _ => false,
-                        };
-                        if same {
-                            DiffRow::Equal { left: l, right: r }
-                        } else {
-                            *row
-                        }
+                        ls.push(l);
+                        rs.push(r);
                     }
-                    other => other,
+                    DiffRow::Equal { .. } => unreachable!(),
+                }
+                i += 1;
+            }
+            let l_keys: Vec<_> = ls.iter().map(|&idx| mode.key(&left[idx])).collect();
+            let r_keys: Vec<_> = rs.iter().map(|&idx| mode.key(&right[idx])).collect();
+            let budget = budget.saturating_sub(started.elapsed());
+            let (sub, _) = build_diff_rows_within(&l_keys, &r_keys, budget);
+            for row in sub {
+                out.push(match row {
+                    DiffRow::Equal { left: l, right: r } => DiffRow::Equal {
+                        left: ls[l],
+                        right: rs[r],
+                    },
+                    DiffRow::Removed { left: l } => DiffRow::Removed { left: ls[l] },
+                    DiffRow::Added { right: r } => DiffRow::Added { right: rs[r] },
+                    DiffRow::Replaced { left: l, right: r } => DiffRow::Replaced {
+                        left: ls[l],
+                        right: rs[r],
+                    },
+                });
+            }
+        }
+        Some(out)
+    }
+
+    /// Map a display row index (into [`Self::display_rows`]) back to the
+    /// corresponding row index in [`Self::rows`] via the source line indices
+    /// it displays (#1014).
+    fn real_row_for_display(&self, display_row: usize) -> Option<usize> {
+        let Some(disp) = self.display_rows.as_deref() else {
+            return (!self.rows.is_empty()).then(|| display_row.min(self.rows.len() - 1));
+        };
+        if disp.is_empty() || self.rows.is_empty() {
+            return None;
+        }
+        match disp[display_row.min(disp.len() - 1)] {
+            DiffRow::Equal { right, .. }
+            | DiffRow::Added { right }
+            | DiffRow::Replaced { right, .. } => self.right_to_raw.get(right).copied(),
+            DiffRow::Removed { left } => self.rows.iter().position(|r| {
+                matches!(
+                    *r,
+                    DiffRow::Equal { left: ll, .. }
+                        | DiffRow::Removed { left: ll }
+                        | DiffRow::Replaced { left: ll, .. }
+                        if ll == left
+                )
+            }),
+        }
+    }
+
+    /// Source Control stages raw rows. Both sides of the selected display
+    /// span must describe one contiguous span of those same lines. Decline
+    /// a partial replacement if its other half moved outside the selection.
+    pub fn raw_selection(&self, lo: usize, hi: usize) -> Result<Option<(usize, usize)>, String> {
+        let Some(display) = &self.display_rows else {
+            let end = hi.min(self.rows.len().saturating_sub(1));
+            return Ok((lo..=end)
+                .any(|i| {
+                    self.rows
+                        .get(i)
+                        .is_some_and(|r| !matches!(r, DiffRow::Equal { .. }))
                 })
-                .collect(),
-        )
+                .then_some((lo, end)));
+        };
+        let Some(selected) = display.get(lo..=hi.min(display.len().saturating_sub(1))) else {
+            return Ok(None);
+        };
+        // Each side is in increasing source order even when the columns
+        // align differently. Count source lines through each endpoint.
+        let counts = |rows: &[DiffRow]| {
+            let left = rows
+                .iter()
+                .filter(|r| !matches!(r, DiffRow::Added { .. }))
+                .count();
+            let right = rows.iter().filter(|r| row_has_right(r)).count();
+            (left, right)
+        };
+        let (l, r) = counts(&display[..lo]);
+        let (nl, nr) = counts(selected);
+        let ls = l..l + nl;
+        let rs = r..r + nr;
+        let mut gap = false;
+        let mut first = None;
+        let mut last = 0;
+        for (i, row) in self.rows.iter().enumerate() {
+            let picked = match *row {
+                DiffRow::Added { right } => rs.contains(&right),
+                DiffRow::Removed { left } => ls.contains(&left),
+                DiffRow::Equal { left, right } | DiffRow::Replaced { left, right } => {
+                    if ls.contains(&left) != rs.contains(&right) {
+                        return Err(
+                            "Turn off Ignore Whitespace to pick part of a realigned change".into(),
+                        );
+                    }
+                    ls.contains(&left)
+                }
+            };
+            if matches!(row, DiffRow::Equal { .. }) {
+                continue;
+            }
+            if picked {
+                if gap {
+                    return Err("Turn off Ignore Whitespace to pick disjoint changes".into());
+                }
+                first.get_or_insert(i);
+                last = i;
+            } else if first.is_some() {
+                gap = true;
+            }
+        }
+        Ok(first.map(|start| (start, last)))
     }
 
     /// Inclusive row range of the contiguous change hunk containing
-    /// `row`. A `row` sitting on context falls forward to the next hunk,
-    /// the same forgiving anchor Next Change uses. `None` when no change
-    /// hunk exists at or after `row`.
+    /// `row` (a display row index, mapped back to [`Self::rows`] when
+    /// ignore-whitespace realigned the view, #1014). A `row` sitting on
+    /// context falls forward to the next hunk, the same forgiving anchor
+    /// Next Change uses. `None` when no change hunk exists at or after `row`.
     pub fn hunk_range_at(&self, row: usize) -> Option<(usize, usize)> {
-        crate::diff::hunk_range_at(&self.rows, row)
+        let anchor = self.real_row_for_display(row)?;
+        // Normalizing repeated lines can change which copy Myers matches.
+        // If the displayed removal/addition maps to unchanged source,
+        // falling forward would stage (or revert) an unrelated hunk.
+        if self
+            .display_rows()
+            .get(row)
+            .is_some_and(|r| !matches!(r, DiffRow::Equal { .. }))
+            && matches!(self.rows[anchor], DiffRow::Equal { .. })
+        {
+            return None;
+        }
+        let is_change = |i: usize| !matches!(self.rows.get(i), Some(DiffRow::Equal { .. }) | None);
+        let start = if is_change(anchor) {
+            anchor
+        } else {
+            (anchor..self.rows.len()).find(|&i| is_change(i))?
+        };
+        let mut s = start;
+        while s > 0 && is_change(s - 1) {
+            s -= 1;
+        }
+        let mut e = start;
+        while e + 1 < self.rows.len() && is_change(e + 1) {
+            e += 1;
+        }
+        Some((s, e))
     }
 
     /// A minimal unified diff containing only the hunk at `range` plus up
@@ -2249,6 +2618,131 @@ mod tests {
         if let Err(e) = git_apply_check(&root, &patch_on) {
             panic!("git apply rejected the patch:\n{patch_on}\n{e}");
         }
+    }
+
+    /// #1014: wrapping existing code in a new block (`class Prices:` + indenting
+    /// every line below) shifts line indices by 1; under `Leading` and `All`,
+    /// ignore-whitespace must realign over normalised keys so only the inserted
+    /// wrapper line shows as changed while `self.rows` and hunk staging remain
+    /// byte-exact.
+    #[test]
+    fn ignore_whitespace_realigns_code_wrapped_in_a_new_block() {
+        let head = vec![
+            "def v1(): return 1".to_string(),
+            "def v2(): return 2".to_string(),
+            "def v3(): return 3".to_string(),
+            "def v4(): return 4".to_string(),
+            "def v5(): return 5".to_string(),
+        ];
+        let mut work = vec!["class Prices:".to_string()];
+        work.extend(head.iter().map(|l| format!("    {l}")));
+
+        let mut d = DiffData::build(
+            PathBuf::from("HEAD"),
+            PathBuf::from("pricing.py"),
+            head,
+            work,
+        );
+        fn changed(rows: &[DiffRow]) -> Vec<&DiffRow> {
+            rows.iter()
+                .filter(|r| !matches!(r, DiffRow::Equal { .. }))
+                .collect()
+        }
+        assert!(
+            changed(&d.rows).len() >= 6,
+            "raw diff marks wrapper plus every shifted/indented line"
+        );
+
+        for mode in [DiffWhitespace::Leading, DiffWhitespace::All] {
+            d.set_whitespace_mode(mode);
+            let vis = changed(d.display_rows());
+            assert_eq!(
+                vis,
+                vec![&DiffRow::Added { right: 0 }],
+                "{mode:?}: only `class Prices:` must show as changed, got {:?}",
+                d.display_rows()
+            );
+            assert_eq!(d.display_rows().len(), 6);
+            assert_eq!(d.total_rows(), 6);
+            // Jumping from a re-aligned display row opens the right-side line shown there.
+            let jump = d
+                .jump_target(2, Path::new("/tmp"))
+                .expect("jump target on re-aligned row");
+            assert_eq!(
+                jump.line, 3,
+                "display row 2 shows right line index 2 (1-based 3)"
+            );
+            // Staging still reads the real diff hunk byte-for-byte.
+            let range = d.hunk_range_at(0).expect("real hunk exists");
+            assert_eq!(range, (0, d.rows.len() - 1));
+        }
+
+        // Turning it back off restores the raw diff and row count.
+        d.set_whitespace_mode(DiffWhitespace::Off);
+        assert_eq!(d.display_rows(), d.rows.as_slice());
+    }
+
+    #[test]
+    fn ignore_whitespace_all_finds_real_changes_and_keeps_hunk_anchors_safe() {
+        let mut d = DiffData::build(
+            "HEAD".into(),
+            "f.py".into(),
+            lines(&["x+y", "keep", "before"]),
+            lines(&["wrap", "  x + y", "keep", "after"]),
+        );
+        d.set_whitespace_mode(DiffWhitespace::All);
+        assert_eq!(d.hunk_starts(), [0, 3]);
+        assert_eq!(d.find_matches("x + y", SearchOpts::default())[0].row, 1);
+        d.start_selection(DiffSide::Right, 1, 2);
+        d.extend_selection_to(1, 7);
+        assert_eq!(d.selection_text().as_deref(), Some("x + y"));
+        assert_eq!(d.raw_selection(0, 1).unwrap(), Some((0, 1)));
+        d.set_whitespace_mode(DiffWhitespace::Off);
+        assert!(d.selection.is_none());
+
+        let mut repeated = DiffData::build(
+            "HEAD".into(),
+            "f.py".into(),
+            lines(&["a", "keep", "before"]),
+            lines(&[" a", "a", "keep", "after"]),
+        );
+        repeated.set_whitespace_mode(DiffWhitespace::Leading);
+        assert!(matches!(
+            repeated.display_rows()[1],
+            DiffRow::Added { right: 1 }
+        ));
+        assert!(repeated.hunk_range_at(1).is_none());
+    }
+
+    /// #1014: multi-file `git diff` text views realign wrapped blocks inside each
+    /// hunk without crossing `diff --git` / `@@` headers.
+    #[test]
+    fn ignore_whitespace_realigns_wrapped_block_in_git_diff_text_view() {
+        let raw = "\
+diff --git a/a.py b/a.py
+--- a/a.py
++++ b/a.py
+@@ -1,2 +1,3 @@
+-def f():
+-    return 1
++if True:
++    def f():
++        return 1
+";
+        let mut d = DiffData::build_side_by_side_from_git_text(PathBuf::from("git diff"), raw);
+        d.set_whitespace_mode(DiffWhitespace::Leading);
+        let changed: Vec<&DiffRow> = d
+            .display_rows()
+            .iter()
+            .filter(|r| !matches!(r, DiffRow::Equal { .. }))
+            .collect();
+        assert_eq!(
+            changed.len(),
+            1,
+            "only `+if True:` should remain changed, got {:?}",
+            d.display_rows()
+        );
+        assert!(matches!(changed[0], DiffRow::Added { .. }));
     }
 
     /// #1232: stage the one hunk, then revert it from the work tree; the

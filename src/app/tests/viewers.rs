@@ -333,6 +333,53 @@ fn media_file_opens_as_an_info_card_and_save_refuses() {
     assert!(e.hex.is_some(), "junk media falls to hex");
 }
 
+/// #1590: identify recordings by content even when renamed or larger than
+/// the editor buffer cap. TypeScript shares the transport stream suffix.
+#[test]
+fn media_magic_routes_renamed_files_and_preserves_typescript() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut e = crate::widgets::editor::Editor::new();
+    for (name, bytes) in [
+        ("movie", b"\x1a\x45\xdf\xa3\x84webm".as_slice()),
+        ("renamed.bin", b"OggS\0\0OpusHead"),
+        ("capture.mkv", b"\x1a\x45\xdf\xa3\x88matroska"),
+        ("music.oga", b"OggS\0\0\x01vorbis"),
+        ("track.aif", b"FORM\0\0\0\0AIFF"),
+        ("large.bin", b"RIFF\0\0\0\0AVI "),
+    ] {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        if name == "large.bin" {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(64 << 20)
+                .unwrap();
+        }
+        e.open(&path).unwrap();
+        assert!(
+            e.markdown_preview.as_ref().is_some_and(|md| md.media),
+            "{name}"
+        );
+        assert!(e.save_to_disk().is_err());
+    }
+    let ts = tmp.path().join("film.ts");
+    let mut data = vec![0; 188 * 3];
+    for i in [0, 188, 376] {
+        data[i] = 0x47;
+        data[i + 3] = 0x10;
+    }
+    std::fs::write(&ts, data).unwrap();
+    e.open(&ts).unwrap();
+    assert!(e.markdown_preview.as_ref().is_some_and(|md| md.media));
+    let source = tmp.path().join("source.ts");
+    std::fs::write(&source, "export const count = 42;").unwrap();
+    e.open(&source).unwrap();
+    assert!(e.markdown_preview.is_none() && e.hex.is_none());
+    assert_eq!(e.lines[0], "export const count = 42;");
+}
+
 /// #181 / #200 / #1979: `.docx` and Word 97-2003 `.doc` open as read-only
 /// rendered previews whose saves refuse, while HTML-named `.doc` falls back to
 /// text and truncated compound `.doc` falls back to hex.
@@ -365,9 +412,11 @@ fn docx_and_word97_doc_render_read_only_and_fall_back() {
         z.write_all(
             br#"<w:document xmlns:w="x"><w:body>
 <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Memo Title</w:t></w:r></w:p>
-<w:p><w:r><w:t>memo body</w:t></w:r></w:p></w:body></w:document>"#,
+<w:p><w:hyperlink r:id="docs"><w:r><w:t>memo body</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#,
         )
         .unwrap();
+        z.start_file("word/_rels/document.xml.rels", o).unwrap();
+        z.write_all(br#"<Relationships><Relationship Id="docs" Type="word/hyperlink" Target="https://example.org/memo" TargetMode="External"/></Relationships>"#).unwrap();
         z.finish().unwrap();
     }
     app.editor.open(&docx).unwrap();
@@ -383,6 +432,10 @@ fn docx_and_word97_doc_render_read_only_and_fall_back() {
     assert!(
         all.contains("Memo Title") && all.contains("memo body"),
         "{all}"
+    );
+    assert_eq!(
+        app.editor.markdown_preview.as_ref().unwrap().links.links[0].dest,
+        "https://example.org/memo"
     );
     let before = std::fs::read(&docx).unwrap();
     assert!(app.editor.save_to_disk().is_err(), "docx save refuses");
@@ -806,6 +859,193 @@ fn csv_sheet_editing_f2_unicode_quoting_and_structure_ops() {
     term.draw(|f| app.render(f)).unwrap();
 }
 
+/// #1037: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y, and Command Palette Undo/Redo
+/// revert and reapply sheet cell edits, Delete clears, row/column structure
+/// edits, and sorts, and clear the dirty mark when returning to saved state.
+#[test]
+fn sheet_undo_and_redo_cover_cell_edits_delete_structure_ops_and_palette() {
+    use crate::widgets::command_palette::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = tmp.path().join("sales.csv");
+    std::fs::write(&csv, "region,q1,q2\nnorth,10,12\nsouth,7,9\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&csv).unwrap();
+
+    // Move to "10" at (0, 1), type "x", commit with Enter.
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "x");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Ctrl+Z restores "10", returns cursor to (0, 1), and clears dirty.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Undo");
+    {
+        let sheet = &app.editor.sheet.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.cell(0, 1), "10");
+        assert_eq!((sheet.cur_row, sheet.cur_col), (0, 1));
+    }
+    assert!(!app.editor.dirty);
+
+    // Nothing left to undo.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Nothing to undo");
+
+    // Ctrl+Y redoes "x".
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Command Palette Undo / Redo route through the sheet stack too.
+    app.run_command(Command::Undo);
+    assert_eq!(app.status, "Undo");
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+    assert!(!app.editor.dirty);
+    app.run_command(Command::Redo);
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Delete clears the cell and is undoable via Cmd+Z and redoable via Cmd+Shift+Z.
+    app.handle_sheet_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::SUPER));
+    assert_eq!(app.status, "Undo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    app.handle_sheet_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+
+    // Ctrl+Z while typing uncommitted text cancels the open cell editor first.
+    type_into_sheet(&mut app, "mistake");
+    assert!(app.editor.sheet.as_ref().unwrap().editing.is_some());
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+
+    // Revert both prior edits back to clean saved state before testing structure ops.
+    app.run_command(Command::Undo);
+    app.run_command(Command::Undo);
+    assert!(!app.editor.dirty);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+
+    // Row delete, row insert, col delete, col insert, and sort all undo cleanly.
+    app.sheet_structure_op(Command::SheetDeleteRow);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 1);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 2);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "north"
+    );
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetInsertRowBelow);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 3);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 2);
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetDeleteCol);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 2);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 3);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].headers[1],
+        "q1"
+    );
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetInsertColRight);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 4);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 3);
+    assert!(!app.editor.dirty);
+
+    app.run_command(Command::SheetSortByColumn);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "south"
+    );
+    app.run_command(Command::Undo);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "north"
+    );
+    assert!(!app.editor.dirty);
+}
+
+/// #1037: on xlsx workbooks, undoing a cell edit before saving drops it from
+/// `cell_edits` (so untouched/formula cells are never rewritten), while
+/// undoing past a save re-dirties the tab and re-queues the cell for saving.
+#[test]
+fn sheet_undo_across_save_and_xlsx_cell_edits_tracking() {
+    let (_tmp, p, mut app) = prices_xlsx_app();
+    let original = app.editor.sheet.as_ref().unwrap().sheets[0]
+        .cell(0, 1)
+        .to_string();
+
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "55");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().cell_edits,
+        vec![(0, 0, 1)]
+    );
+    assert!(app.editor.dirty);
+
+    // Undo before saving clears both `dirty` and `cell_edits`.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(!app.editor.dirty);
+    assert!(app.editor.sheet.as_ref().unwrap().cell_edits.is_empty());
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        original
+    );
+
+    // Redo re-queues the edit, then save writes "55" to disk.
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().cell_edits,
+        vec![(0, 0, 1)]
+    );
+    app.save();
+    assert!(!app.editor.dirty);
+    assert_eq!(xlsx_value(&p, 2, 2), "55");
+
+    // Undoing past the save marks the tab dirty and queues the cell so a
+    // subsequent save writes the original value back to the workbook.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().cell_edits,
+        vec![(0, 0, 1)]
+    );
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        original
+    );
+    app.save();
+    assert!(!app.editor.dirty);
+    assert_eq!(xlsx_value(&p, 2, 2), original);
+}
+
 /// #1140: saving an unedited sheet writes nothing, Esc discards an edit before
 /// save, and saving with a cell still being typed commits it whether or not
 /// prior cells were already edited.
@@ -980,6 +1220,26 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     assert_eq!(ws2.cell((2u32, 2u32)).unwrap().value(), "42");
     assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
 
+    // Undo the skipped overwrite only. The other edit is on disk, so
+    // the tab is clean again. Its save removed the obsolete cached total.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(!app.editor.dirty);
+    let view = app.editor.sheet.as_ref().unwrap();
+    assert!(view.cell_edits.is_empty());
+    assert_eq!(view.sheets[0].cell(1, 1), "=SUM(B2)");
+    assert_eq!(view.sheets[0].cell(0, 1), "42");
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().cell_edits, [(0, 1, 1)]);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(
+        app.editor.dirty,
+        "redo needs fresh confirmation: {}",
+        app.status
+    );
+    assert!(app.status.contains("formula"), "{}", app.status);
+
     // Second Cmd+S consents to overwrite the formula.
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
         .unwrap();
@@ -988,6 +1248,42 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     let ws3 = book3.sheet_by_name("Sheet1").unwrap();
     assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
     assert_eq!(ws3.cell((2u32, 3u32)).unwrap().value(), "8");
+
+    // Undo across the confirmed save and save again: restores the real <f>
+    // formula instead of writing the cached number or a plain "=SUM(B2)" string.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(1, 1),
+        "=SUM(B2)"
+    );
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty, "restored formula saved: {}", app.status);
+    let book4 = crate::sheet::test_xlsx::read(&p).unwrap();
+    let ws4 = book4.sheet_by_name("Sheet1").unwrap();
+    let restored = ws4.cell((2u32, 3u32)).unwrap();
+    assert!(restored.is_formula(), "cell must be a formula again");
+    assert_eq!(restored.formula(), "SUM(B2)");
+
+    // Redoing back to 8 sees the restored formula on disk and requires fresh consent.
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(
+        app.editor.dirty,
+        "overwriting restored formula must prompt again: {}",
+        app.status
+    );
+    assert!(app.status.contains("formula"), "{}", app.status);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty);
+    let book5 = crate::sheet::test_xlsx::read(&p).unwrap();
+    let ws5 = book5.sheet_by_name("Sheet1").unwrap();
+    assert!(!ws5.cell((2u32, 3u32)).unwrap().is_formula());
+    assert_eq!(ws5.cell((2u32, 3u32)).unwrap().value(), "8");
 
     // #1141: committing an xlsx cell by clicking another cell persists on save.
     let (_tmp2, p2, mut app) = prices_xlsx_app();
@@ -1000,6 +1296,70 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     assert_eq!(xlsx_value(&p2, 2, 2), "5", "{}", app.status);
     assert!(app.status.ends_with("(1 cell)"), "{}", app.status);
     assert!(!app.editor.dirty);
+}
+
+#[test]
+fn xlsx_undo_across_saved_overwrite_restores_uncached_and_shared_formulas() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::sheet::tests::formatted_report_with_grid(
+        dir.path(),
+        "formulas.xlsx",
+        false,
+        "",
+        Some(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c><c r="B1" t="inlineStr"><is><t>Calc</t></is></c></row>
+        <row r="2"><c r="A2"><v>5</v></c><c r="B2"><f t="shared" ref="B2:B3" si="0">A2*2</f><v>10</v></c></row>
+        <row r="3"><c r="A3"><v>7</v></c><c r="B3"><f t="shared" si="0"/><v>14</v></c></row>
+        <row r="4"><c r="A4"><v>9</v></c><c r="B4"><f>SUM(A2:A4)</f></c></row>
+        </sheetData></worksheet>"#,
+        ),
+    );
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+
+    // Overwrite shared dependent B3 (body row 1, col 1) and uncached formula B4 (body row 2, col 1).
+    {
+        let data = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+        (data.cur_row, data.cur_col) = (1, 1);
+    }
+    type_into_sheet(&mut app, "99");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    {
+        let data = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+        (data.cur_row, data.cur_col) = (2, 1);
+    }
+    type_into_sheet(&mut app, "123");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    // Confirm overwrite with two direct saves.
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("formula"));
+    app.save();
+    assert!(!app.editor.dirty, "{}", app.status);
+
+    let overwritten = crate::sheet::test_xlsx::read(&path).unwrap();
+    let ws = overwritten.sheet_by_name("Report").unwrap();
+    assert!(!ws.cell((2u32, 3u32)).unwrap().is_formula());
+    assert_eq!(ws.cell((2u32, 3u32)).unwrap().value(), "99");
+    assert!(!ws.cell((2u32, 4u32)).unwrap().is_formula());
+    assert_eq!(ws.cell((2u32, 4u32)).unwrap().value(), "123");
+
+    // Undo both overwrites and save: both cells become real formulas again.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    app.save();
+    assert!(!app.editor.dirty, "{}", app.status);
+
+    let restored = crate::sheet::test_xlsx::read(&path).unwrap();
+    let ws = restored.sheet_by_name("Report").unwrap();
+    let b3 = ws.cell((2u32, 3u32)).unwrap();
+    assert!(b3.is_formula(), "shared dependent must be restored as <f>");
+    assert_eq!(b3.formula(), "A3*2");
+    let b4 = ws.cell((2u32, 4u32)).unwrap();
+    assert!(b4.is_formula(), "uncached formula must be restored as <f>");
+    assert_eq!(b4.formula(), "SUM(A2:A4)");
 }
 
 /// #177 / #578: opening CSV/TSV sheets from Explorer (Enter or single-click)
@@ -1040,8 +1400,11 @@ fn sheet_explorer_open_navigation_wheel_sort_and_close() {
         .unwrap();
     assert!(app.editor.sheet.is_none(), "Cmd+W closes sheet tab");
 
-    // Single-click in Explorer also focuses the grid for arrow keys.
+    // Enter on a previewed sheet hands the keys to the grid.
     click_open_in_explorer(&mut app, "data.csv");
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(sheet_cursor(&app).0, 1);
@@ -1085,6 +1448,7 @@ fn sheet_preview_tab_pins_on_committed_or_in_progress_cell_edit() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "data.csv");
     assert_eq!(app.editor.preview_index(), Some(0));
+    app.focus_pane(Pane::Editor);
     app.handle_key(key(KeyCode::Char('9'), KeyModifiers::NONE))
         .unwrap();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -1099,6 +1463,7 @@ fn sheet_preview_tab_pins_on_committed_or_in_progress_cell_edit() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "data.csv");
     assert_eq!(app.editor.preview_index(), Some(0));
+    app.focus_pane(Pane::Editor);
     app.handle_key(key(KeyCode::Char('9'), KeyModifiers::NONE))
         .unwrap();
     assert!(app.editor.sheet_pending_cell().is_some());
@@ -1276,6 +1641,34 @@ fn hex_find_handles_quoted_text_column_focus_and_hex_bytes() {
     assert_eq!(app.status, "Not found: text \"no such text\"");
 }
 
+/// The editor's CSV grid fallback must reach the app status, including
+/// at launch and when revisiting a tab with a different status (#1003).
+#[test]
+fn oversized_csv_explains_text_fallback_on_each_open_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sales.csv");
+    let line = "123,2026-06-01,export,12.30\n";
+    std::fs::write(
+        &path,
+        line.repeat(crate::sheet::CSV_BYTES_CAP as usize / line.len() + 1),
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let why = "sales.csv as text: CSV over 25 MB grid limit";
+    assert!(app.open_file_at_launch(&path));
+    assert!(app.status.contains(why), "launch: {:?}", app.status);
+    assert!(app.editor.sheet.is_none() && app.editor.hex.is_none());
+    app.editor.status.clear();
+    let _ = app.apply_view_request(&path);
+    assert!(app.status.contains(why), "croft view: {:?}", app.status);
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
+        .unwrap();
+    type_keys(&mut app, "sales.csv");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains(why), "Quick Open: {:?}", app.status);
+}
+
 /// A zip past the listing cap opens as hex, and the status says why (#2711),
 /// whichever way it was opened: Quick Open and `croft <file>` from croft's
 /// terminal wrote their own "Opened big.zip" over the reason the Explorer
@@ -1402,12 +1795,16 @@ fn markdown_preview_then_one_click(
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "notes.md");
+    app.focus_pane(Pane::Editor);
     app.toggle_markdown_preview();
     assert!(
         app.editor.markdown_preview.is_some(),
         "setup: the rendered Markdown must be showing"
     );
     click_open_in_explorer(&mut app, next);
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(
         app.editor.tab_count(),
         1,
@@ -1436,6 +1833,7 @@ fn markdown_preview_images_scroll_cmd_w_and_viewer_handoff() {
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.editor.open(&tmp.path().join("doc.md")).unwrap();
     assert!(app.editor.toggle_markdown_preview());
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -1452,6 +1850,35 @@ fn markdown_preview_images_scroll_cmd_w_and_viewer_handoff() {
         }
     }
     assert!(!all.contains("(pic.png)"), "no labelled placeholder");
+
+    // #970: on a terminal without inline-image protocol (tmux, Alacritty,
+    // etc.), local images must not reserve blank rows or hide alt text; they
+    // render on one line as labelled placeholders like remote images.
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
+    term.draw(|f| app.render(f)).unwrap();
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    assert!(
+        md.images.is_empty(),
+        "no blank reserved image blocks without an inline protocol"
+    );
+    let mut plain = String::new();
+    for y in 0..30 {
+        for x in 0..100 {
+            plain.push_str(term.backend().buffer()[(x, y)].symbol());
+        }
+    }
+    assert!(
+        plain.contains("(pic.png) p"),
+        "alt text and path render on a single placeholder line: {plain}"
+    );
+
+    assert!(md.anchor_rows.is_empty());
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.editor.markdown_preview.as_ref().unwrap().images.len(),
+        1
+    );
 
     // Wheel scroll + #2069 Cmd+W closes rendered Markdown.
     let notes = tmp.path().join("notes.md");
@@ -1930,10 +2357,13 @@ fn pdf_keyboard_paging_explorer_open_overlay_rebake_and_handoff() {
         .unwrap();
     assert_eq!(current_pdf_page(&mut app), 1);
 
-    // One-click in Explorer focuses the editor so Right and Space turn pages.
+    // After Enter on the preview, Right and Space turn PDF pages.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "doc.pdf");
     assert_eq!(current_pdf_page(&mut app), 1);
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert!(matches!(app.focus, Pane::Editor));
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
@@ -3159,7 +3589,12 @@ fn an_http_file_runs_requests_and_keeps_secrets_out_of_history_and_the_tab() {
 
     // Concurrent send refused; dead worker reported on drain.
     let (dummy_tx, dummy_rx) = std::sync::mpsc::channel();
-    app.http_run = Some(dummy_rx);
+    app.http_run = Some(HttpRun {
+        rx: dummy_rx,
+        raw_line: String::from("GET {{host}}/users"),
+        started: std::time::Instant::now(),
+        cancel: crate::net::RequestCancel::default(),
+    });
     app.editor.open_pinned(&http).unwrap();
     app.editor.cursor_row = 0;
     app.send_http_request_under_caret();
@@ -3346,6 +3781,131 @@ fn http_environment_picker_handles_named_flat_and_jetbrains_env_files() {
     app.confirm_list_picker();
     let (_, resolved, _) = app.http_request_under_caret().expect("resolves");
     assert_eq!(resolved.url, "http://local.test/a");
+}
+
+/// #1086: an in-flight `.http` request shows a clickable status-bar chip and
+/// can be cancelled via HTTP: Cancel Request, `Esc`, or clicking the chip,
+/// without opening a late response tab; and a per-request `# @timeout 1`
+/// reports a timeout rather than "Network Error".
+#[test]
+fn an_in_flight_http_request_can_be_cancelled_and_timeouts_say_so() {
+    use crate::widgets::command_palette::Command;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let start = |app: &mut App| {
+        app.send_http_request_under_caret();
+        assert!(app.http_run.is_some());
+        let mut peer = None;
+        crate::test_budget::await_spawned(Duration::from_secs(2), "HTTP worker connected", || {
+            peer = listener.accept().ok();
+            peer.is_some()
+        });
+        let (stream, _) = peer.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut header = String::new();
+            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+        }
+        reader.into_inner()
+    };
+    let disconnected = |mut peer: std::net::TcpStream| {
+        let result = peer.read(&mut [0]);
+        assert!(
+            matches!(result, Ok(0))
+                || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+            "cancellation must interrupt socket I/O even with no timeout"
+        );
+    };
+
+    let http = tmp.path().join("slow.http");
+    std::fs::write(
+        &http,
+        format!("### Slow\n# @timeout 0\nGET http://127.0.0.1:{port}/slow\n### Short\n# @timeout 1\nGET http://127.0.0.1:{port}/short\n"),
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&http).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_row = 2;
+
+    // Idle cancel says nothing is in flight.
+    app.run_command(Command::CancelHttpRequest);
+    assert_eq!(app.status, "No HTTP request is in flight");
+
+    // 1. Cancel via palette command.
+    let peer = start(&mut app);
+    app.run_command(Command::CancelHttpRequest);
+    assert!(app.http_run.is_none());
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+
+    // 2. Cancel via Esc in the editor.
+    let mut peer = start(&mut app);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart")
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.http_run.is_none(),
+        "Esc must cancel the in-flight request"
+    );
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+
+    // 3. Cancel by clicking the status-bar chip.
+    let peer = start(&mut app);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let chip = app.status_hits.http;
+    assert!(chip.width > 0, "the Sending chip must be clickable");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: chip.x + 1,
+        row: chip.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.http_run.is_none(), "clicking the chip must cancel");
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.status_hits.http, ratatui::layout::Rect::default());
+
+    // 4. Letting `# @timeout 1` expire reports "timed out after 1 s".
+    app.editor.cursor_row = 5;
+    app.http_request_timeout_secs = Some(0);
+    let mut peer = start(&mut app);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart")
+        .unwrap();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "1 s HTTP timeout",
+        || {
+            app.drain_http_responses();
+            app.http_run.is_none()
+        },
+    );
+    assert!(
+        app.status.contains("timed out after 1 s"),
+        "expected explicit timeout error, got: {}",
+        app.status
+    );
+    disconnected(peer);
+    assert_eq!(app.editor.path.as_ref(), Some(&http));
 }
 
 /// #465: a viewer runs the declared program on the file in a pane of its own,

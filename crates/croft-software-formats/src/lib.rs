@@ -62,3 +62,6 @@ pub mod update_watch;
 pub mod user_menu;
 pub mod vim;
 pub mod word97;
+
+#[cfg(test)]
+use croft_software_lang::{highlight, markdown, theme};

@@ -8,7 +8,8 @@ use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 /// A Search Editor tab's label (#615): not a file on disk, so it names the
 /// query rather than a path the save path could clobber.
 pub(super) fn search_editor_label(query: &str) -> PathBuf {
-    let q: String = query.chars().take(40).collect();
+    let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
+    let q: String = single.chars().take(40).collect();
     PathBuf::from(if q.is_empty() {
         String::from("Search Editor")
     } else {
@@ -32,7 +33,8 @@ pub(super) const FILE_INDEX_THREAD: &str = "file-index";
 
 /// A query as the status line quotes it, shortened.
 pub(super) fn header_query_for_status(query: &str) -> String {
-    let q: String = query.chars().take(40).collect();
+    let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
+    let q: String = single.chars().take(40).collect();
     format!("\u{201c}{q}\u{201d}")
 }
 
@@ -109,6 +111,10 @@ impl App {
                 }
                 SearchEvent::Done(run) if run == self.search.run => {
                     self.search.progress = SearchProgress::Finished;
+                    applied = true;
+                }
+                SearchEvent::Truncated(run) if run == self.search.run => {
+                    self.search.progress = SearchProgress::Truncated;
                     applied = true;
                 }
                 SearchEvent::Cancelled(run) if run == self.search.run => {
@@ -204,6 +210,15 @@ impl App {
 
     /// Notice naming the dirty open files a pending Replace All will skip (#1052).
     pub(super) fn replace_all_skip_notice(&self, skipped: usize) -> String {
+        if !self.pending_replace_all_outside.is_empty() {
+            let outside = self.format_replace_all_paths(&self.pending_replace_all_outside);
+            let mut notice = format!("Skipping {outside} outside the workspace.");
+            if !self.pending_replace_all_skipped.is_empty() {
+                let dirty = self.format_replace_all_paths(&self.pending_replace_all_skipped);
+                notice.push_str(&format!(" Skipping {dirty} with unsaved changes."));
+            }
+            return notice;
+        }
         match self.pending_replace_all_skipped.as_slice() {
             [] => format!("{skipped} open file(s) with unsaved changes will be skipped."),
             [one] => format!(
@@ -336,6 +351,13 @@ impl App {
                     self.refresh_search_if_filtering();
                 }
             }
+            KeyCode::Enter
+                if key.modifiers == KeyModifiers::CONTROL
+                    && self.search.field == SearchField::Query =>
+            {
+                self.search.insert_query_break();
+                self.refresh_search_if_filtering();
+            }
             KeyCode::Enter => {
                 // On the Replace field, Enter runs Replace All across the
                 // current results; elsewhere it opens the selected hit.
@@ -434,6 +456,14 @@ impl App {
         }
         match self.search.progress {
             SearchProgress::Finished => {}
+            // Results stopped at the multi-line hit cap: replacing only the
+            // partial list would silently rewrite a subset of matching files.
+            SearchProgress::Truncated => {
+                self.status = String::from(
+                    "Replace All: too many matches — narrow the search before replacing",
+                );
+                return;
+            }
             // Hits stream in batches; replacing before Done would silently
             // miss files found after confirmation (#124 review).
             SearchProgress::Running => {
@@ -462,23 +492,31 @@ impl App {
         // excluded from the count too: the confirmed action skips them, and
         // counting them made the modal overpromise.
         let dirty = self.dirty_open_paths();
-        let (occurrences, files) = self.search.count_replacements(&dirty);
-        let mut skipped_seen = std::collections::HashSet::new();
-        let skipped_paths: Vec<PathBuf> = self
-            .search
-            .hits
-            .iter()
-            .map(|h| &h.path)
-            .filter(|p| dirty.contains(*p) && skipped_seen.insert((*p).clone()))
-            .cloned()
-            .collect();
-        let skipped = skipped_paths.len();
+        let preview = self.search.preview_replacements(&dirty);
+        let occurrences = preview.replaced;
+        let files = preview.rewritten.len();
+        let skipped = preview.skipped.len() + preview.outside.len();
+        if occurrences == 0 && !preview.outside.is_empty() && preview.skipped.is_empty() {
+            self.status = format!(
+                "Replace All skipped {} outside the workspace",
+                self.format_replace_all_paths(&preview.outside)
+            );
+            return;
+        }
+        if occurrences == 0 && skipped == 0 && !preview.failed.is_empty() {
+            self.status = format!(
+                "Replace All: could not process {}",
+                self.format_replace_all_paths(&preview.failed)
+            );
+            return;
+        }
         if occurrences == 0 && skipped == 0 {
             self.status = String::from("Replace All: nothing to replace");
             return;
         }
         self.pending_replace_all = Some((occurrences, files, skipped));
-        self.pending_replace_all_skipped = skipped_paths;
+        self.pending_replace_all_skipped = preview.skipped;
+        self.pending_replace_all_outside = preview.outside;
     }
 
     /// Every path open with unsaved edits, across the active group and all
@@ -498,6 +536,7 @@ impl App {
     pub(super) fn confirm_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
         self.pending_replace_all_skipped.clear();
+        self.pending_replace_all_outside.clear();
         let dirty = self.dirty_open_paths();
         let report = self.search.replace_all_skipping(&dirty);
         // Reload open clean tabs that Replace All just rewrote as an in-app
@@ -537,6 +576,12 @@ impl App {
                 self.format_replace_all_paths(&report.skipped)
             ));
         }
+        if !report.outside.is_empty() {
+            status.push_str(&format!(
+                ", skipped {} outside the workspace",
+                self.format_replace_all_paths(&report.outside)
+            ));
+        }
         if !report.failed.is_empty() {
             status.push_str(&format!(
                 "; could not rewrite {} (not UTF-8, or unwritable)",
@@ -550,6 +595,7 @@ impl App {
     pub(super) fn cancel_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
         self.pending_replace_all_skipped.clear();
+        self.pending_replace_all_outside.clear();
         self.status = String::from("Replace All cancelled");
     }
 
@@ -577,6 +623,13 @@ impl App {
                 // "current match" highlight.
                 let first_match = if needle.is_empty() {
                     None
+                } else if let Some(span) = &hit.multiline {
+                    let len = hit.line_text[span.preview.clone()]
+                        .lines()
+                        .next()
+                        .map_or(0, |s| s.chars().count());
+                    let col = span.column.min(line.chars().count());
+                    Some((col, len.min(line.chars().count() - col)))
                 } else {
                     let mut col = 0usize;
                     let mut found = None;
@@ -1028,13 +1081,11 @@ impl App {
                     // file (or one that saturated in the parser) was clamped
                     // above, and the clamped truth is the useful signal.
                     let last_line = self.editor.lines.len().max(1);
-                    self.status = if let Some(why) = self.editor.hex_routed_because() {
-                        // Its own viewer declined the file: say why, as the
-                        // Explorer does, line hint or not (#2711).
-                        format!(
-                            "Opened {} in the hex viewer: {why}",
-                            self.status_path(&path)
-                        )
+                    self.status = if let Some(status) =
+                        self.editor.fallback_open_status(self.status_path(&path))
+                    {
+                        // Explain a viewer refusal even with a line hint (#2711, #1003).
+                        status
                     } else {
                         match hint {
                             Some(hint) => match hint.end {
@@ -2123,7 +2174,7 @@ impl App {
             let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink = hits.clone();
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            crate::search::search_workspace_streaming_filtered(
+            let truncated = crate::search::search_workspace_streaming_filtered(
                 &root,
                 &query,
                 opts,
@@ -2137,7 +2188,7 @@ impl App {
                 },
             );
             let all = hits.lock().map(|h| h.clone()).unwrap_or_default();
-            let _ = tx.send(all);
+            let _ = tx.send((all, truncated));
         });
         self.search_editor_job = Some((label, header, rx));
         self.status = format!(
@@ -2151,7 +2202,7 @@ impl App {
         let Some((_, _, rx)) = self.search_editor_job.as_ref() else {
             return false;
         };
-        let Ok(hits) = rx.try_recv() else {
+        let Ok((hits, truncated)) = rx.try_recv() else {
             return false;
         };
         let (label, header, _) = self.search_editor_job.take().expect("checked");
@@ -2168,7 +2219,11 @@ impl App {
             landed = true;
         });
         if landed {
-            self.status = format!("Search Editor: {} result(s)", hits.len());
+            self.status = if truncated {
+                format!("Search Editor: {}+ result(s) (limit reached)", hits.len())
+            } else {
+                format!("Search Editor: {} result(s)", hits.len())
+            };
         }
         landed
     }

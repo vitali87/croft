@@ -366,11 +366,15 @@ pub fn seat_local(
                         context::Fit::Ok { .. } => {}
                     }
                 }
-                // The reply may not outgrow what the window kept for it (an
-                // explicit larger cap is lowered to this, never raised).
-                let ceiling = match reserve {
-                    Some(r) => (r as u64).max(1),
-                    None => u64::MAX,
+                // The reply may not outgrow what the window has left after
+                // the prompt (an explicit larger cap is lowered to this,
+                // never raised).
+                let ceiling = match (context, reserve) {
+                    (Some(l), Some(r)) => {
+                        let used = context::estimate(&system, &messages);
+                        (context::reply_room(l, used, r) as u64).max(1)
+                    }
+                    _ => u64::MAX,
                 };
                 // The turn reports its end here first: the history is
                 // committed BEFORE the host hears "done", so a REPL that
