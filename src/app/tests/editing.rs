@@ -513,7 +513,7 @@ fn up_down_arrows_keep_column_and_reach_document_ends() {
     );
 }
 
-/// #843, #909: `Ctrl+A`/`Ctrl+E` jump to line start/end (never select-all),
+/// #843, #909, #994: macOS retains readline-style `Ctrl+A`/`Ctrl+E`,
 /// `Cmd+A` selects all, and `Ctrl+Home`/`Ctrl+End` jump or select to document ends.
 #[test]
 fn editor_emacs_line_and_document_navigation_chords() {
@@ -521,12 +521,14 @@ fn editor_emacs_line_and_document_navigation_chords() {
     app.editor.cursor_col = 5;
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
         .unwrap();
-    assert_eq!(app.editor.cursor_col, 0);
-    assert!(app.editor.selection.is_none());
-
-    app.handle_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL))
-        .unwrap();
-    assert_eq!(app.editor.cursor_col, 11);
+    if cfg!(target_os = "macos") {
+        assert_eq!(app.editor.cursor_col, 0);
+        assert!(app.editor.selection.is_none());
+        app.handle_key(ctrl('e')).unwrap();
+        assert_eq!(app.editor.cursor_col, 11);
+    } else {
+        assert_eq!(app.editor.selection_text(), "hello world\nnext");
+    }
 
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::SUPER))
         .unwrap();
@@ -552,6 +554,102 @@ fn editor_emacs_line_and_document_navigation_chords() {
         .unwrap();
     assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 0));
     assert!(app.editor.selection.is_none());
+}
+
+/// #994: a symbol search must never transpose text, redo must never
+/// start a yank and Replace accepts only an actual Ctrl+H event.
+#[test]
+fn editor_platform_shortcuts_route_without_mutating_the_buffer() {
+    let mut app = editor_app_with_lines(&["float"]);
+    app.editor.cursor_col = 3;
+    app.handle_key(ctrl('t')).unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(app.editor.lines, ["flaot"]);
+        assert!(app.workspace_symbols.is_none());
+        assert!(!is_editor_replace_key(ctrl('h')));
+        assert!(is_vim_chord_y(ctrl('y')));
+        return;
+    }
+    assert!(app.workspace_symbols.is_some());
+    type_keys(&mut app, "total");
+    assert_eq!(app.editor.lines, ["float"]);
+    assert!(!app.editor.dirty);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::ALT))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["flaot"]);
+    app.handle_key(ctrl('z')).unwrap();
+    assert_eq!(app.editor.lines, ["float"]);
+    app.handle_key(ctrl('y')).unwrap();
+    assert_eq!(app.editor.lines, ["flaot"]);
+    assert_eq!(app.status, "Redo");
+    assert!(is_vim_chord_y(key(KeyCode::Char('y'), KeyModifiers::SUPER)));
+    app.handle_key(ctrl('e')).unwrap();
+    assert!(app.file_finder.is_some());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.kitty_keyboard_supported = true;
+    app.handle_key(ctrl('h')).unwrap();
+    assert!(app.editor_find.as_ref().unwrap().replace_visible);
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), false, Some(0x08)).code,
+        KeyCode::Backspace
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), true, Some(0x08)),
+        ctrl('h')
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(ctrl('h'), false, Some(0x7f)),
+        ctrl('h')
+    );
+    assert_eq!(
+        editor_erase_key_for_verase(
+            key(KeyCode::Backspace, KeyModifiers::NONE),
+            false,
+            Some(0x08)
+        )
+        .code,
+        KeyCode::Backspace
+    );
+    assert!(!is_editor_replace_key(key(
+        KeyCode::Backspace,
+        KeyModifiers::NONE
+    )));
+    assert!(!is_editor_replace_key(key(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT
+    )));
+}
+
+/// #994: the palette commands operate on the editor's current selection,
+/// using the same clipboard as their menu and keyboard counterparts.
+#[test]
+fn editor_clipboard_palette_commands_act_on_the_current_selection() {
+    use crate::command_registry::Command;
+    let mut app = editor_app_with_lines(&["draft"]);
+    app.run_command(Command::SelectAll);
+    app.run_command(Command::EditorCopy);
+    assert_eq!(app.status, "Copied 5 chars to clipboard");
+    assert_eq!(app.editor.lines, ["draft"]);
+    app.run_command(Command::EditorCut);
+    assert_eq!(app.status, "Cut 5 chars to clipboard");
+    assert_eq!(app.editor.lines, [""]);
+    app.clipboard_reader = || Some(String::from("final"));
+    app.run_command(Command::EditorPaste);
+    assert_eq!(app.editor.lines, ["final"]);
+
+    // Palette Cut and Paste must refuse edits while a history view is open.
+    app.scrub.view = Some(crate::widgets::editor::Editor::new());
+    app.editor.select_all();
+    app.run_command(Command::EditorCut);
+    assert_eq!(app.editor.lines, ["final"]);
+    assert!(app.status.contains("working tree"), "{}", app.status);
+    app.run_command(Command::EditorPaste);
+    assert_eq!(app.editor.lines, ["final"]);
+    assert!(app.status.contains("working tree"), "{}", app.status);
+    app.scrub.view = None;
 }
 
 /// #909: `Alt`/`Ctrl` arrows step and select by word, and `Ctrl`/`Alt`
@@ -836,6 +934,76 @@ fn auto_indent_from_enter_clears_on_move_or_tab_switch() {
         app.editor.editors[a_tab].lines[2], "",
         "a.py's line was left"
     );
+}
+
+/// A Russian layout sends the Cyrillic letter even with Ctrl, Alt or Cmd
+/// held: those chords mean the US key under it, while a bare letter stays
+/// text.
+#[test]
+fn a_russian_layout_reaches_the_shortcuts_of_the_us_keys() {
+    use super::super::key_input::latin_for_layout;
+    let code = |c, m| latin_for_layout(key(KeyCode::Char(c), m), false);
+    assert_eq!(
+        code('л', KeyModifiers::CONTROL),
+        key(KeyCode::Char('k'), KeyModifiers::CONTROL)
+    );
+    assert_eq!(
+        code('Л', KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+        key(
+            KeyCode::Char('K'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )
+    );
+    assert_eq!(
+        code('х', KeyModifiers::ALT),
+        key(KeyCode::Char('['), KeyModifiers::ALT)
+    );
+    assert_eq!(
+        code('ё', KeyModifiers::SUPER),
+        key(KeyCode::Char('`'), KeyModifiers::SUPER)
+    );
+    // Text stays text; so do keys that are not on the Russian layout.
+    assert_eq!(
+        code('л', KeyModifiers::NONE),
+        key(KeyCode::Char('л'), KeyModifiers::NONE)
+    );
+    assert_eq!(
+        code('é', KeyModifiers::CONTROL),
+        key(KeyCode::Char('é'), KeyModifiers::CONTROL)
+    );
+    // The second key of a `Cmd+K` chord is a command key with no modifier.
+    assert_eq!(
+        latin_for_layout(key(KeyCode::Char('т'), KeyModifiers::NONE), true),
+        key(KeyCode::Char('n'), KeyModifiers::NONE)
+    );
+}
+
+/// `Ctrl+л` (`Cmd+л` on macOS) leads and `т` answers it as `n` does (a sticky note on the
+/// line); typing Russian without a modifier still types it.
+#[test]
+fn a_russian_layout_runs_the_cmd_k_chords() {
+    // Cmd leads on macOS; elsewhere Ctrl does.
+    let lead = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
+    let mut app = editor_app_with_lines(&["one"]);
+    app.handle_key(key(KeyCode::Char('л'), lead)).unwrap();
+    assert!(app.cmd_k_leader.is_some(), "Cmd/Ctrl+л arms the leader");
+    app.handle_key(key(KeyCode::Char('т'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_none());
+    assert!(
+        !app.status.contains("is not a command"),
+        "the chord ran: {}",
+        app.status
+    );
+
+    let mut app = editor_app_with_lines(&["one"]);
+    app.handle_key(key(KeyCode::Char('ж'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "жone");
 }
 
 /// #843: `Ctrl/Cmd+Shift+K` delete the line without arming `Cmd+K`, `Ctrl+Alt+K`
@@ -1185,7 +1353,7 @@ fn editor_shift_alt_arrows_expand_and_shrink_selection() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "m.py", "foo bar\nbaz qux");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
@@ -1400,30 +1568,157 @@ fn column_selection_mode_toggle_status_bar_and_palette() {
 fn cmd_k_shift_k_toggles_multi_cursor_persist_without_taking_cmd_k_k() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "m.py", "aaa\nbbb\n");
-    assert!(!app.multi_cursor_persist);
+    assert!(app.multi_cursor_persist);
 
     // Classic terminal encoding: uppercase 'K' + SHIFT.
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('K'), KeyModifiers::SHIFT))
         .unwrap();
-    assert!(app.multi_cursor_persist, "{}", app.status);
-    assert_eq!(app.status, "Multi-Cursor Persistence: on");
+    assert!(!app.multi_cursor_persist, "{}", app.status);
+    assert_eq!(app.status, "Multi-Cursor Persistence: off");
 
     // CSI-u encoding: lowercase 'k' + SHIFT.
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SHIFT))
         .unwrap();
-    assert!(!app.multi_cursor_persist, "{}", app.status);
-    assert_eq!(app.status, "Multi-Cursor Persistence: off");
+    assert!(app.multi_cursor_persist, "{}", app.status);
+    assert_eq!(app.status, "Multi-Cursor Persistence: on");
 
     // Negative: plain Cmd+K K keeps clearing the terminal and leaves the toggle alone.
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
         .unwrap();
-    assert!(!app.multi_cursor_persist, "plain Cmd+K K must not toggle");
+    assert!(app.multi_cursor_persist, "plain Cmd+K K must not toggle");
+}
+
+/// #1022's two keyboard repros use the defaults on both desktop platforms.
+#[test]
+fn multi_cursors_survive_end_and_repeated_add_cursor_below_by_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "const a\nconst bb\nconst ccc\nconst dddd";
+    let mut app = app_with_open_file(tmp.path(), "a.txt", text);
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .unwrap();
+    }
+    assert_eq!(app.editor.carets.len(), 3);
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    for c in " // done".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(
+        app.editor.lines,
+        [
+            "const a // done",
+            "const bb // done",
+            "const ccc // done",
+            "const dddd // done"
+        ]
+    );
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines.join("\n"), text);
+
+    let mut app = app_with_open_file(tmp.path(), "b.txt", text);
+    for _ in 0..3 {
+        app.handle_key(key(
+            KeyCode::Down,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ))
+        .unwrap();
+    }
+    assert_eq!(app.editor.carets.len(), 3);
+    app.handle_paste("export ");
+    assert!(
+        app.editor
+            .lines
+            .iter()
+            .all(|s| s.starts_with("export const"))
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.has_multi_cursor());
+}
+
+/// The primary selection is the last match. Clipboard lines still run
+/// from the first document match to the last for both paste routes.
+#[test]
+fn multi_cursor_paste_replaces_every_match_in_document_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "name: 1\nname: 2\nname: 3";
+    let mut app = app_with_open_file(tmp.path(), "names.txt", text);
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Char('d'), KeyModifiers::SUPER))
+            .unwrap();
+    }
+    assert_eq!(app.editor.cursor_row, 2);
+    app.clipboard_reader = || Some("red\r\n🟢\r\nblue\r\n".to_owned());
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["red: 1", "🟢: 2", "blue: 3"]);
+    assert_eq!(app.editor.carets.len(), 2);
+    app.handle_paste("A\nB\nC");
+    assert_eq!(app.editor.lines, ["redA: 1", "🟢B: 2", "blueC: 3"]);
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, ["red: 1", "🟢: 2", "blue: 3"]);
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines.join("\n"), text);
+}
+
+/// #1022: shift-drag and keyboard boxes should accept one line per row.
+#[test]
+fn multi_cursor_box_paste_assigns_one_line_to_each_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "box.txt", "one\ntwo\nthree\nfour\nfive");
+    for _ in 0..4 {
+        app.handle_key(key(
+            KeyCode::Down,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT,
+        ))
+        .unwrap();
+    }
+    assert_eq!(app.editor.carets.len(), 4);
+    app.handle_paste("A_\nB_\nC_\nD_\nE_");
+    assert_eq!(
+        app.editor.lines,
+        ["A_one", "B_two", "C_three", "D_four", "E_five"]
+    );
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, ["one", "two", "three", "four", "five"]);
+}
+
+/// Both deletion directions, Tab and BackTab route through the editor's
+/// usual rules for each caret, including the line commands on Alt+arrows.
+#[test]
+fn multi_cursor_word_delete_indent_and_line_commands_keep_the_carets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.txt", "aa one!\nother\nb two!");
+    app.editor.cursor_col = 6;
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(2, 5)];
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::ALT))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["aa !", "other", "b !"]);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["aa  !", "other", "b   !"]);
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["  !", "other", "   !"]);
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["!", "other", "!"]);
+    app.handle_key(key(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["!", "!", "other", "!", "!"]);
+    assert_eq!(app.editor.carets.len(), 1);
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, ["!", "other", "!"]);
 }
 
 /// With `multi_cursor_persist` on, carets survive moves, typing, indented Enter,
@@ -1436,9 +1731,10 @@ fn multi_cursor_persist_moves_enter_collapse_and_add_cursors() {
             .collect()
     };
 
-    // Negative: with persist off (default), Down collapses extra carets.
+    // Negative: with persistence explicitly off, Down collapses extra carets.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "m.py", "aaa\nbbb\nccc");
+    app.apply_merged_settings(&serde_json::from_str(r#"{"multi_cursor_persist":false}"#).unwrap());
     assert!(!app.multi_cursor_persist);
     (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
     app.editor.carets = vec![
@@ -1453,7 +1749,7 @@ fn multi_cursor_persist_moves_enter_collapse_and_add_cursors() {
     // With persist on: Down, typing, Enter, and Esc collapse.
     let mut app = app_with_open_file(tmp.path(), "m2.py", "aaa\nbbb\nccc\nddd\neee");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     assert!(app.multi_cursor_persist);
@@ -1483,7 +1779,7 @@ fn multi_cursor_persist_moves_enter_collapse_and_add_cursors() {
     // Enter preserves each caret's indentation.
     let mut app = app_with_open_file(tmp.path(), "ind.py", "def f():\n    a = 1\n    b = 2");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (1, 9);
@@ -1498,7 +1794,7 @@ fn multi_cursor_persist_moves_enter_collapse_and_add_cursors() {
     // Repeating Ctrl+Alt+Down/Up accumulates carets without collapsing existing ones.
     let mut app = app_with_open_file(tmp.path(), "lines.txt", "a0\na1\na2\na3\na4\n");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (2, 1);
@@ -1525,7 +1821,7 @@ fn multi_cursor_persist_word_and_page_motions() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "m.py", "foo bar\nfoo bar\nfoo bar");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (0, 7);
@@ -1547,7 +1843,7 @@ fn multi_cursor_persist_word_and_page_motions() {
     let body: String = (0..40).map(|i| format!("line-{i:02}-abcdef\n")).collect();
     let mut app = app_with_open_file(tmp.path(), "pages.txt", &body);
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 5);
@@ -1568,7 +1864,7 @@ fn multi_cursor_persist_word_and_page_motions() {
     assert_eq!(app.editor.carets[0].normalised(), ((11, 5), (11 + page, 5)));
 
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: false,
+        multi_cursor_persist: crate::prefs::DefaultOn(false),
         ..Default::default()
     });
     app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
@@ -1598,7 +1894,7 @@ fn align_cursors_pads_selections_reports_status_and_uses_indent_settings() {
     // End + Shift+Left x2 + AlignCursors puts every selection start in column 3.
     let mut app = app_with_open_file(tmp.path(), "t2.txt", "aaa\nbbbbb\ncc\ndddddd");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
@@ -2206,6 +2502,67 @@ fn tab_expands_user_snippets_variables_scopes_and_array_prefixes() {
     assert!(!tab_after("App.jsx", "ifm").contains("__main__"));
 }
 
+/// #914: end-to-end snippet expansion with `$TM_FILENAME` and repeated `$1`
+/// mirrors typing, Backspace, and paste across both occurrences, and Tab / Esc
+/// collapses the mirror carets cleanly.
+#[test]
+fn snippet_with_variables_and_repeated_stop_mirrors_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "t.py", "");
+    app.snippets = crate::snippets::SnippetSet::from_json(
+        r#"{ "Mirror": { "prefix": "mirror", "body": "${1:x} = ${1:x} + 1  # $TM_FILENAME", "scope": "python" } }"#,
+    );
+    for c in "mirror".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "x = x + 1  # t.py");
+    assert!(app.editor.snippet_active());
+    assert!(app.editor.has_multi_cursor());
+
+    // Type `countx`, then Backspace the `x` — both occurrences mirror live.
+    for c in "countx".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "count = count + 1  # t.py");
+
+    // Tab advances to the implicit `$0` at the end and collapses mirror carets.
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.snippet_active());
+    assert!(!app.editor.has_multi_cursor());
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 25));
+
+    app.editor.lines = vec![String::new()];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    app.expand_snippet("$1 = $1 + 1", 0);
+    app.handle_paste("stock");
+    assert_eq!(app.editor.lines[0], "stock = stock + 1");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.has_multi_cursor());
+
+    // Esc mid-snippet cancels the session and collapses the mirror carets too.
+    app.editor.lines = vec![String::new()];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    for c in "mirror".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.has_multi_cursor());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.snippet_active());
+    assert!(!app.editor.has_multi_cursor());
+}
+
 /// #1484: repo snippets load from `.vscode/*.code-snippets` and
 /// `.croft/snippets.json`, respect language scope and folder rules, and reload
 /// when the workspace root changes.
@@ -2389,7 +2746,7 @@ fn workspace_path_helpers_relativize_and_sanitize() {
     );
     assert_eq!(
         relative_clipboard_text(Path::new("/ws"), Path::new("/ws")),
-        ""
+        "."
     );
 }
 

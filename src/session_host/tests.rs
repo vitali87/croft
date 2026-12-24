@@ -146,12 +146,53 @@ fn roster(frames: &[Frame]) -> Option<Vec<Participant>> {
     })
 }
 
-fn spawn_test_server(socket: PathBuf) -> std::thread::JoinHandle<i32> {
+/// RAII guard for a test session host: if the test drops the server without
+/// explicitly ending and joining it, sends a privileged `Control::Kill` and
+/// joins the host thread so finished tests never leak live child loops or
+/// host threads into the rest of the test binary.
+struct TestServer {
+    socket: PathBuf,
+    handle: Option<std::thread::JoinHandle<i32>>,
+}
+
+impl TestServer {
+    fn join(mut self) -> std::thread::Result<i32> {
+        self.handle.take().expect("server handle").join()
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        if let Ok(mut inner) = UnixStream::connect(&self.socket) {
+            let _ = inner.write_all(&encode_control_frame(&Control::Inner {
+                token: String::from(TEST_TOKEN),
+            }));
+            let _ = inner.write_all(&encode_control_frame(&Control::Kill));
+            let _ = inner.flush();
+            drop(inner);
+            let _ = handle.join();
+        } else if !std::thread::panicking() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_test_server(socket: PathBuf) -> TestServer {
     spawn_test_server_with(socket, vec![String::from("/bin/cat")])
 }
 
-fn spawn_test_server_with(socket: PathBuf, inner: Vec<String>) -> std::thread::JoinHandle<i32> {
-    std::thread::spawn(move || serve_with_token(&socket, None, &inner, TEST_TOKEN).expect("serve"))
+fn spawn_test_server_with(socket: PathBuf, inner: Vec<String>) -> TestServer {
+    let sock = socket.clone();
+    let handle = std::thread::spawn(move || {
+        serve_with_token(&sock, None, &inner, TEST_TOKEN).expect("serve")
+    });
+    TestServer {
+        socket,
+        handle: Some(handle),
+    }
 }
 
 fn wait_alive(socket: &Path) {
@@ -236,8 +277,10 @@ fn bare_host(socket: &Path) -> Arc<Host> {
         ephemeral: false,
         privileged: Mutex::new(Vec::new()),
         last_writer: Mutex::new(None),
+        pending_control_requests: Mutex::new(Vec::new()),
         swapping: AtomicBool::new(false),
         farewells: Mutex::new(Vec::new()),
+        shutdown: ShutdownSignal::new(),
     })
 }
 
@@ -1760,15 +1803,15 @@ fn client_thread_seats_normally_and_refuses_mid_swap_with_farewell() {
         }
         server.join().unwrap();
 
-        c.stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
+        // read_until already installed a timeout. macOS can reject
+        // setsockopt after the peer has hung up. Check the actual EOF
+        // and fail on a timeout instead of counting it as a close.
         let mut buf = [0u8; 32];
-        assert_eq!(
-            c.stream.read(&mut buf).unwrap_or(0),
-            0,
-            "a refused connection must be closed, not left hanging"
-        );
+        match c.stream.read(&mut buf) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("a refused connection must be closed, got {result:?}"),
+        }
     }
 }
 
@@ -2237,4 +2280,352 @@ fn ephemeral_host_exits_when_local_window_closes_but_survives_explicit_detach() 
     assert!(!crate::session::is_alive(&sock2));
     drop(guest);
     let _ = handle2.join();
+}
+
+/// #1044: read-only participants learn their role via `SelfRole`, receive
+/// `InputRejected` on actionable keystrokes (not passive mouse-motion/focus
+/// noise), can request write control via `RequestWrite` -> inner croft
+/// `WriteRequested` -> `DenyWrite`/`Grant`, and get `SelfRole { control: true }`
+/// once granted.
+#[test]
+fn readonly_participant_receives_role_input_feedback_and_can_request_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ro.mux.sock");
+    let token = "ro-test-token";
+    let sock_srv = socket.clone();
+    let server = std::thread::spawn(move || {
+        serve_with_token(&sock_srv, None, &[String::from("/bin/cat")], token)
+    });
+    wait_alive(&socket);
+
+    let mut inner = InnerChannel::connect(&socket, token).expect("inner channel connects");
+
+    // First participant gets write control (`SelfRole { control: true }`).
+    let mut owner = TestClient::connect(&socket, "owner", 80, 24);
+    let owner_frames = owner.read_until(|f| matches!(f, Frame::Control(Control::Presence { .. })));
+    assert!(
+        owner_frames
+            .iter()
+            .any(|f| matches!(f, Frame::Control(Control::SelfRole { control: true, .. }))),
+        "first participant must receive SelfRole(control=true): {owner_frames:?}"
+    );
+
+    // Second participant joins read-only (`SelfRole { control: false }`).
+    let mut guest = TestClient::connect(&socket, "browser", 80, 24);
+    let guest_frames = guest.read_until(|f| {
+        matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 2)
+    });
+    let guest_id = guest_frames
+        .iter()
+        .find_map(|f| match f {
+            Frame::Control(Control::SelfRole { id, control: false }) => Some(*id),
+            _ => None,
+        })
+        .expect("second participant must receive SelfRole(control=false)");
+
+    // Passive focus/motion noise is not actionable; actionable keys trigger InputRejected.
+    assert!(!is_actionable_input(b"\x1b[I"));
+    assert!(!is_actionable_input(b"\x1b[O"));
+    assert!(!is_actionable_input(b"\x1b[<35;10;10M"));
+    assert!(!is_actionable_input(b"\x1b[<0;10;10m"));
+    assert!(is_actionable_input(b"a"));
+    assert!(is_actionable_input(b"\x10")); // Ctrl+P
+    assert!(is_actionable_input(b"\x1b[<0;10;10M")); // left click press
+
+    guest.send(&encode_bytes_frame(b"blocked"));
+    let rej_frames = guest.read_until(|f| matches!(f, Frame::Control(Control::InputRejected)));
+    assert!(
+        rej_frames
+            .iter()
+            .any(|f| matches!(f, Frame::Control(Control::InputRejected))),
+        "read-only keystroke must produce InputRejected: {rej_frames:?}"
+    );
+
+    // Guest requests control -> host notifies inner croft and acks guest as pending.
+    guest.send(&encode_control_frame(&Control::RequestWrite));
+    let pending_frames = guest.read_until(|f| matches!(f, Frame::Control(Control::RequestPending)));
+    assert!(
+        pending_frames
+            .iter()
+            .any(|f| matches!(f, Frame::Control(Control::RequestPending))),
+        "guest must receive ControlRequestPending: {pending_frames:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_req = Vec::new();
+    while Instant::now() < deadline && got_req.is_empty() {
+        let _ = inner.drain_typing();
+        got_req.extend(inner.next_control_request());
+        if got_req.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(got_req, vec![(guest_id, String::from("browser"))]);
+
+    // Holder denies -> guest receives ControlDenied.
+    assert!(inner.deny_control(guest_id));
+    let denied_frames = guest.read_until(|f| matches!(f, Frame::Control(Control::RequestDenied)));
+    assert!(
+        denied_frames
+            .iter()
+            .any(|f| matches!(f, Frame::Control(Control::RequestDenied))),
+        "denied guest must receive ControlDenied: {denied_frames:?}"
+    );
+
+    // Holder grants -> guest receives SelfRole { control: true }.
+    assert!(inner.set_control(guest_id, true));
+    let grant_frames = guest.read_until(|f| {
+        matches!(
+            f,
+            Frame::Control(Control::SelfRole {
+                id,
+                control: true
+            }) if *id == guest_id
+        )
+    });
+    assert!(
+        grant_frames.iter().any(|f| matches!(
+            f,
+            Frame::Control(Control::SelfRole {
+                id,
+                control: true
+            }) if *id == guest_id
+        )),
+        "granted guest must receive SelfRole(control=true): {grant_frames:?}"
+    );
+
+    // Clean exit.
+    owner.send(&encode_bytes_frame(&[0x04]));
+    owner.read_until(|f| matches!(f, Frame::Control(Control::Exit { .. })));
+    let _ = server.join();
+}
+
+/// #1044: a read-only participant's `RequestWrite` sent before the inner
+/// channel finishes authenticating must be replayed once `Control::Inner`
+/// registers, and cleared once denied or granted so later channels do not
+/// receive a stale request.
+#[test]
+fn pending_control_request_replays_to_late_inner_channel_and_clears_after_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ro-late.mux.sock");
+    let token = "ro-late-token";
+    let sock_srv = socket.clone();
+    let server = std::thread::spawn(move || {
+        serve_with_token(&sock_srv, None, &[String::from("/bin/cat")], token)
+    });
+    wait_alive(&socket);
+
+    let mut owner = TestClient::connect(&socket, "owner", 80, 24);
+    owner.read_until(|f| matches!(f, Frame::Control(Control::Presence { .. })));
+
+    let mut guest = TestClient::connect(&socket, "browser", 80, 24);
+    let guest_frames = guest.read_until(|f| {
+        matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 2)
+    });
+    let guest_id = guest_frames
+        .iter()
+        .find_map(|f| match f {
+            Frame::Control(Control::SelfRole { id, control: false }) => Some(*id),
+            _ => None,
+        })
+        .expect("guest receives SelfRole(control=false)");
+
+    // Guest requests control before any inner channel has connected.
+    guest.send(&encode_control_frame(&Control::RequestWrite));
+    guest.read_until(|f| matches!(f, Frame::Control(Control::RequestPending)));
+
+    // An inner channel connecting afterward receives the pending request.
+    let mut inner = InnerChannel::connect(&socket, token).expect("late inner channel connects");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_req = Vec::new();
+    while Instant::now() < deadline && got_req.is_empty() {
+        let _ = inner.drain_typing();
+        got_req.extend(inner.next_control_request());
+        if got_req.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(got_req, vec![(guest_id, String::from("browser"))]);
+
+    // Denying clears the pending request so a subsequent inner channel sees nothing.
+    assert!(inner.deny_control(guest_id));
+    guest.read_until(|f| matches!(f, Frame::Control(Control::RequestDenied)));
+
+    let mut inner2 = InnerChannel::connect(&socket, token).expect("second inner channel connects");
+    // Synchronize on `inner2` having registered by sending typing from `owner`.
+    owner.send(&encode_bytes_frame(b"hi\n"));
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    let mut saw_typing = false;
+    while Instant::now() < deadline2 && !saw_typing {
+        if !inner2.drain_typing().is_empty() {
+            saw_typing = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_typing, "second inner channel should receive typing");
+    assert_eq!(inner2.next_control_request(), None);
+
+    owner.send(&encode_bytes_frame(&[0x04]));
+    owner.read_until(|f| matches!(f, Frame::Control(Control::Exit { .. })));
+    let _ = server.join();
+}
+
+/// #1044: read-only clients catch `Cmd+K A` and `Ctrl+K A` as `RequestWrite`
+/// (and `Ctrl+K Shift+Q` as `Detach`), while control holders keep `Cmd+K A`
+/// and `Ctrl+K` untouched; the terminal overlay saves/restores the cursor and
+/// fits narrow terminals cleanly.
+#[test]
+fn readonly_chords_and_overlay_behave_per_role() {
+    let mut chord = DetachChord::default();
+    // Control holder: `Cmd+K A` and `Ctrl+K A` pass straight to inner croft.
+    let (out, action) = chord.feed_with_role(b"\x1b[107;9ua", false);
+    assert_eq!(action, ChordAction::None);
+    assert_eq!(out, b"\x1b[107;9ua");
+    let (out, action) = chord.feed_with_role(b"\x0ba", false);
+    assert_eq!(action, ChordAction::None);
+    assert_eq!(out, b"\x0ba");
+
+    // Read-only participant: `Cmd+K A` and `Ctrl+K A` request control; `Ctrl+K Shift+Q` detaches.
+    let (out, action) = chord.feed_with_role(b"\x1b[107;9ua", true);
+    assert_eq!(action, ChordAction::RequestControl);
+    assert!(out.is_empty());
+
+    let (out, action) = chord.feed_with_role(b"\x0ba", true);
+    assert_eq!(action, ChordAction::RequestControl);
+    assert!(out.is_empty());
+
+    let (out, action) = chord.feed_with_role(b"\x0bQ", true);
+    assert_eq!(action, ChordAction::Detach);
+    assert!(out.is_empty());
+
+    // Terminal overlay preserves cursor (ESC 7 / ESC 8) and fits narrow cols.
+    assert!(read_only_overlay_seq(80, ReadOnlyOverlay::Hidden).is_empty());
+    let seq = String::from_utf8(read_only_overlay_seq(100, ReadOnlyOverlay::ReadOnly)).unwrap();
+    assert!(seq.starts_with("\x1b7\x1b[1;"));
+    assert!(seq.contains("View only"));
+    assert!(seq.ends_with("\x1b[0m\x1b8"));
+    let narrow = String::from_utf8(read_only_overlay_seq(12, ReadOnlyOverlay::Rejected)).unwrap();
+    assert!(narrow.starts_with("\x1b7\x1b[1;1H"));
+    assert!(narrow.ends_with("\x1b[0m\x1b8"));
+}
+
+#[test]
+fn observer_banner_never_interrupts_a_split_glyph_or_control_sequence() {
+    let tmux_iterm2 =
+        crate::iterm2_inline::tmux_passthrough_wrap("\x1b]1337;File=inline=1:DATA\x07");
+    let tmux_kitty = crate::iterm2_inline::tmux_passthrough_wrap("\x1b_Ga=t;payload\x1b\\");
+    let samples = [
+        "🐚",
+        "é",
+        "東",
+        "\x1b(B",
+        "\x1b[38;5;11m",
+        "\x1b]2;name\x07",
+        "\x1b]8;;link\x1b\\",
+        "\x1b_Ga=t;payload\x1b\\",
+        "\x1bPqimage\x1b\\",
+        "\x1bPqdata\x07more\x1b\\",
+        "\x1bP\x1b\\",
+        "\x1bPtm_other\x1b\\",
+        tmux_iterm2.as_str(),
+        tmux_kitty.as_str(),
+    ];
+    let prefix = b"\x1b[1;2Hrepaint\x1b[0m";
+    let banner = read_only_overlay_seq(80, ReadOnlyOverlay::ReadOnly);
+
+    for sample in samples {
+        let mut out = Vec::new();
+        let mut screen = ScreenWriter::new(true);
+        screen.write(&mut out, prefix).unwrap();
+        for byte in sample.bytes() {
+            screen.write(&mut out, &[byte]).unwrap();
+            screen
+                .flush_with_overlay(&mut out, 80, ReadOnlyOverlay::ReadOnly)
+                .unwrap();
+        }
+        assert_eq!(
+            out,
+            [prefix.as_slice(), sample.as_bytes(), &banner].concat(),
+            "byte-by-byte {sample:?}"
+        );
+
+        // Also test every two-chunk split (catches fast-path skips over ESC P tmux;).
+        let raw = sample.as_bytes();
+        for split in 1..raw.len() {
+            let mut out = Vec::new();
+            let mut screen = ScreenWriter::new(true);
+            screen.write(&mut out, prefix).unwrap();
+            screen.write(&mut out, &raw[..split]).unwrap();
+            screen
+                .flush_with_overlay(&mut out, 80, ReadOnlyOverlay::ReadOnly)
+                .unwrap();
+            screen.write(&mut out, &raw[split..]).unwrap();
+            screen
+                .flush_with_overlay(&mut out, 80, ReadOnlyOverlay::ReadOnly)
+                .unwrap();
+            assert_eq!(
+                out,
+                [prefix.as_slice(), raw, &banner].concat(),
+                "split={split} sample={sample:?}"
+            );
+        }
+    }
+}
+
+/// `poll_accept_ready` wakes for incoming connections without setting
+/// `O_NONBLOCK` on the listener, exits promptly once the wake pipe closes,
+/// and the image-replacement watcher exits promptly on shutdown instead of
+/// leaking a 30 s sleeping thread per host.
+#[test]
+fn accept_poll_and_image_watcher_exit_cleanly_on_shutdown() {
+    use std::os::fd::AsRawFd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("wake.mux.sock");
+    let listener = crate::session::bind_socket_0600(&socket).unwrap();
+    let flags_before = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags_before >= 0);
+
+    let (wake_r, wake_w) = std::io::pipe().unwrap();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_bg = Arc::clone(&accepted);
+    let accept_thread = std::thread::spawn(move || {
+        while poll_accept_ready(listener.as_raw_fd(), wake_r.as_raw_fd()) {
+            let (_stream, _) = listener.accept().unwrap();
+            accepted_bg.store(true, Ordering::SeqCst);
+        }
+        unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFL) }
+    });
+
+    let client = UnixStream::connect(&socket).unwrap();
+    crate::test_budget::await_spawned(
+        Duration::from_millis(500),
+        "poll_accept_ready to accept a client",
+        || accepted.load(Ordering::SeqCst),
+    );
+    drop(client);
+
+    let started = Instant::now();
+    drop(wake_w);
+    let flags_after = accept_thread.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "accept thread should exit promptly on wake-pipe close"
+    );
+    assert_eq!(
+        flags_after, flags_before,
+        "poll_accept_ready must preserve listener file status flags for exec handoff"
+    );
+
+    let shutdown = ShutdownSignal::new();
+    let watcher =
+        spawn_marker_only_watcher(socket, shutdown.clone()).expect("marker watcher should spawn");
+    let started = Instant::now();
+    shutdown.trigger();
+    watcher.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "image watcher should wake immediately on shutdown instead of sleeping 30s"
+    );
 }

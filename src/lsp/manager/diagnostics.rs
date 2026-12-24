@@ -274,6 +274,12 @@ impl LspManager {
         self.diagnostic_refresh.swap(false, Ordering::Relaxed)
     }
 
+    /// Only a completed workspace pull counts. A document-level response,
+    /// timeout or failed request says nothing about unopened files.
+    pub fn take_workspace_report(&self) -> Option<bool> {
+        self.replies.workspace_report.try_iter().last()
+    }
+
     /// Pull whole-project diagnostics (LSP 3.17 `workspace/diagnostic`) from
     /// every spawned server that advertises `workspaceDiagnostics` (#533).
     ///
@@ -309,12 +315,13 @@ impl WorkerState {
         spawn_workspace_pull(
             workspace_pull_targets(self.clients.values().flatten()),
             self.diagnostics_tx.clone(),
+            self.workspace_report_tx.clone(),
         );
         for (path, doc) in &self.docs {
             let Ok(uri) = Url::from_file_path(path) else {
                 continue;
             };
-            let key: ClientKey = (doc.language, doc.project_root.clone());
+            let key: ClientKey = doc.client_key();
             let pulls = self
                 .clients
                 .get(&key)
@@ -399,9 +406,38 @@ pub(super) fn workspace_pull_targets<'a>(
             client: c.client.clone(),
             identifier: c.diagnostic_identifier.clone(),
             result_ids: c.diagnostic_result_ids.clone(),
+            workspace_files: c.workspace_files.clone(),
             stalled: c.diagnostic_pull_stalled.clone(),
         })
         .collect()
+}
+
+impl ManagedClient {
+    /// A replacement server sees no previous result ids. In particular,
+    /// ty need never mention a now-clean unopened file again (#1013).
+    pub(super) fn withdraw_workspace_diagnostics(
+        &self,
+        tx: &std_mpsc::Sender<DiagnosticsUpdate>,
+        report: &std_mpsc::Sender<bool>,
+    ) {
+        if !self.supports_workspace_diagnostics {
+            return;
+        }
+        let mut files = self
+            .workspace_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.diagnostic_pull_stalled.store(true, Ordering::Relaxed);
+        for path in files.drain() {
+            let _ = tx.send_to_ui(DiagnosticsUpdate {
+                path,
+                server: self.name.clone(),
+                diagnostics: Vec::new(),
+                pulled: true,
+            });
+        }
+        let _ = report.send_to_ui(false);
+    }
 }
 
 /// Run a workspace pull against each target off the worker loop (#533).
@@ -412,8 +448,9 @@ pub(super) fn workspace_pull_targets<'a>(
 pub(super) fn spawn_workspace_pull(
     targets: Vec<WorkspacePull>,
     tx: std_mpsc::Sender<DiagnosticsUpdate>,
+    workspace_report: std_mpsc::Sender<bool>,
 ) {
-    spawn_workspace_pull_within(targets, tx, WORKSPACE_PULL_TIMEOUT);
+    spawn_workspace_pull_within(targets, tx, workspace_report, WORKSPACE_PULL_TIMEOUT);
 }
 
 /// [`spawn_workspace_pull`] with the ceiling passed in, so a test can watch
@@ -421,6 +458,7 @@ pub(super) fn spawn_workspace_pull(
 pub(super) fn spawn_workspace_pull_within(
     targets: Vec<WorkspacePull>,
     tx: std_mpsc::Sender<DiagnosticsUpdate>,
+    workspace_report: std_mpsc::Sender<bool>,
     ceiling: std::time::Duration,
 ) {
     if targets.is_empty() {
@@ -506,7 +544,19 @@ pub(super) fn spawn_workspace_pull_within(
             };
             match resp {
                 Ok(result) => {
-                    let forwarded = apply_workspace_report(&target.name, result, &mut ids, &tx);
+                    // Only publication shares a lock with retirement. The
+                    // retiring worker must never wait for a server response.
+                    let mut files = target
+                        .workspace_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if target.stalled.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let forwarded =
+                        apply_workspace_report(&target.name, result, &mut ids, &mut files, &tx);
+                    let _ = workspace_report.send_to_ui(true);
+                    drop(files);
                     log_file::log(&format!(
                         "lsp[{}] workspace/diagnostic: {forwarded} file(s) reported, {} id(s) cached",
                         target.name,
@@ -538,6 +588,7 @@ pub(super) fn apply_workspace_report(
     server: &str,
     result: lsp_types::WorkspaceDiagnosticReportResult,
     ids: &mut DiagnosticResultIds,
+    files: &mut HashSet<PathBuf>,
     tx: &std_mpsc::Sender<DiagnosticsUpdate>,
 ) -> usize {
     let items = match result {
@@ -565,6 +616,11 @@ pub(super) fn apply_workspace_report(
                 let Ok(path) = f.uri.to_file_path() else {
                     continue;
                 };
+                if report.items.is_empty() {
+                    files.remove(&path);
+                } else {
+                    files.insert(path.clone());
+                }
                 let diagnostics = report
                     .items
                     .iter()

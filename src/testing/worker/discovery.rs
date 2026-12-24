@@ -25,14 +25,26 @@ pub(super) fn discover(root: &Path, tx: &EpochTx, quiet: bool) {
     tx.send(TestResponse::Started(Activity::Discovering));
     // Each runner lists its own tests into the one tree (#1408).
     let mut ok = true;
+    let mut claimed_js_files = std::collections::HashSet::new();
     for runner in runners {
-        ok &= discover_with(runner, root, &tx.tagged(runner));
+        ok &= discover_with_claimed(runner, root, &tx.tagged(runner), &mut claimed_js_files);
     }
     tx.send(TestResponse::Finished { ok: Some(ok) });
 }
 
-/// List `runner`'s tests; whether its lister succeeded.
-pub(super) fn discover_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
+fn record_claimed_js_file(claimed: &mut std::collections::HashSet<String>, id: &str) {
+    let (file, _) = js_id_parts(id);
+    if is_js_file(file) {
+        claimed.insert(file.replace('\\', "/"));
+    }
+}
+
+fn discover_with_claimed(
+    runner: Runner,
+    root: &Path,
+    tx: &EpochTx,
+    claimed_js_files: &mut std::collections::HashSet<String>,
+) -> bool {
     let not_run = |name: String| TestCase {
         name,
         status: TestStatus::NotRun,
@@ -69,6 +81,7 @@ pub(super) fn discover_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
                 Vec::new()
             });
             for name in parse_vitest_list_json(root, &listed.borrow()) {
+                record_claimed_js_file(claimed_js_files, &name);
                 tx.send(TestResponse::Case(not_run(name)));
             }
             ok
@@ -77,7 +90,10 @@ pub(super) fn discover_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
             let cmd = js_cmd(root, "vitest", &["list", "--passWithNoTests"]);
             run_streaming(tx, cmd, |line| {
                 parse_vitest_list_line(line)
-                    .map(not_run)
+                    .map(|name| {
+                        record_claimed_js_file(claimed_js_files, &name);
+                        not_run(name)
+                    })
                     .into_iter()
                     .collect()
             })
@@ -91,17 +107,33 @@ pub(super) fn discover_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
                     .strip_prefix(root)
                     .map(|p| p.display().to_string());
                 match rel {
-                    Ok(r) if !r.is_empty() => vec![not_run(r)],
+                    Ok(r) if !r.is_empty() => {
+                        record_claimed_js_file(claimed_js_files, &r);
+                        vec![not_run(r)]
+                    }
                     _ => Vec::new(),
                 }
             })
         }
-        Runner::Cargo => {
-            let cmd = cargo_cmd(root, &["test", "--color=never", "--", "--list"]);
-            run_streaming(tx, cmd, |line| {
-                parse_list_line(line).map(not_run).into_iter().collect()
-            })
+        // Neither Node nor Mocha offers side-effect-free discovery.
+        // Read declarations without evaluating the project or its hooks.
+        Runner::NodeTest | Runner::Mocha => {
+            for id in crate::testing::nodetest::discover_js_tests_excluding(
+                root,
+                runner == Runner::Mocha,
+                claimed_js_files,
+            ) {
+                record_claimed_js_file(claimed_js_files, &id);
+                tx.send(TestResponse::Case(not_run(id)));
+            }
+            Some(true)
         }
+        // Fallback when package.json defines a custom `scripts.test` (#999).
+        Runner::NpmScript => {
+            tx.send(TestResponse::Case(not_run(String::from("npm test"))));
+            Some(true)
+        }
+        Runner::Cargo => run_cargo(root, tx, &["test","--color=never","--","--list"], true, None),
         // `go test -list` compiles each package's tests but runs none.
         Runner::Go => {
             let modules = crate::testing::gotest::Modules::of(root);

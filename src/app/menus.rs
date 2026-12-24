@@ -31,6 +31,13 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::RevealInFinder(_) => Some("⌥⌘R"),
         MenuAction::CopyTabPath(_) => Some("⌥⌘C"),
         MenuAction::CopyTabRelativePath(_) => Some("⌥⇧⌘C"),
+        MenuAction::CopyExplorerPaths {
+            relative: false, ..
+        } => Some("⌥⌘C"),
+        MenuAction::CopyExplorerPaths { relative: true, .. } => Some("⌥⇧⌘C"),
+        MenuAction::FindInFolder(_) => Some("⇧⌥F"),
+        MenuAction::OpenToSide(_) => Some("⌃Enter"),
+        MenuAction::OpenInTerminal(_) => None,
         MenuAction::RevealInExplorer(_) => Some("⌘K E"),
         MenuAction::Delete { .. } => Some("⌫"),
         MenuAction::CloseTab(_) => Some("⌘W"),
@@ -63,6 +70,8 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::GoToTypeDefinitionAt { .. } => Some("⌃F12"),
         MenuAction::GoToImplementationAt { .. } => Some("⌘F12"),
         MenuAction::ToggleBreakpointAt { .. } => Some("F9"),
+        MenuAction::DebugCursorAt { jump: false, .. } => Some("⌃F10"),
+        MenuAction::DebugCursorAt { jump: true, .. } => Some("⌃⇧F10"),
         MenuAction::EditBreakpointConditionAt { .. } => Some("⇧F9"),
         MenuAction::EditLogpointAt { .. } => Some("⇧⌥F9"),
         MenuAction::ToggleBookmarkAt { .. } => Some("⌃⌥⇧K"),
@@ -74,6 +83,7 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::CopyProblem { .. }
         | MenuAction::CopyProblemMessage(_)
         | MenuAction::FixProblemWithNavigator { .. } => None,
+        MenuAction::SetDebugVariable { .. } => Some("F2"),
         MenuAction::CopyDebugValue { .. }
         | MenuAction::CopyDebugExpression(_)
         | MenuAction::AddDebugWatch(_)
@@ -193,6 +203,9 @@ pub(super) fn menu_action_command(
         MenuAction::CopyIntoNewWindow(_) => Cmd::CopyEditorToNewWindow,
         MenuAction::RevealInExplorer(_) => Cmd::RevealActiveFileInExplorer,
         MenuAction::RunCommand(cmd) => *cmd,
+        MenuAction::EditorCopy => Cmd::EditorCopy,
+        MenuAction::EditorCut => Cmd::EditorCut,
+        MenuAction::EditorPaste => Cmd::EditorPaste,
         _ => return None,
     })
 }
@@ -1318,6 +1331,12 @@ impl App {
             }
             MenuAction::CopyTabPath(path) => self.copy_path_to_clipboard(path),
             MenuAction::CopyTabRelativePath(path) => self.copy_relative_path_to_clipboard(path),
+            MenuAction::CopyExplorerPaths { paths, relative } => {
+                self.copy_paths_to_clipboard(paths, relative)
+            }
+            MenuAction::FindInFolder(folder) => self.find_in_folder(folder),
+            MenuAction::OpenInTerminal(dir) => self.open_in_integrated_terminal(dir),
+            MenuAction::OpenToSide(file) => self.open_file_to_side(file),
             MenuAction::RevealInExplorer(path) => self.reveal_in_explorer(path),
             MenuAction::CloseTab(idx) => self.request_close_tab(idx),
             MenuAction::CloseOtherTabs(keep_idx) => self.close_other_tabs(keep_idx),
@@ -1432,6 +1451,30 @@ impl App {
                 self.focus_pane(Pane::Editor);
                 self.debug_toggle_breakpoint_line(line);
             }
+            MenuAction::DebugCursorAt {
+                path,
+                line,
+                inspection,
+                jump,
+            } => {
+                if self.editor.path.as_ref() != Some(&path)
+                    || self
+                        .debug
+                        .sessions
+                        .focused()
+                        .and_then(|s| s.paused_inspection())
+                        != Some(inspection)
+                {
+                    self.status = "The file or paused frame changed. Reopen the menu.".into();
+                    return;
+                }
+                self.focus_pane(Pane::Editor);
+                if jump {
+                    self.debug_jump_to_cursor_at(line as u32);
+                } else {
+                    self.debug_run_to_cursor_at(line as u32);
+                }
+            }
             MenuAction::EditBreakpointConditionAt { line } => {
                 self.focus_pane(Pane::Editor);
                 self.debug_edit_condition_line(line);
@@ -1475,6 +1518,9 @@ impl App {
             MenuAction::AddDebugWatch(expr) => {
                 self.add_watch_expression(expr);
                 self.refresh_debug_panel();
+            }
+            MenuAction::SetDebugVariable { target, value } => {
+                self.open_set_debug_variable_prompt(target, value);
             }
             MenuAction::RemoveDebugWatch(index) => {
                 self.remove_watch_expression(index);
@@ -1609,12 +1655,7 @@ impl App {
                 self.status = format!("Language Mode: {}", self.editor.language_label());
             }
             MenuAction::SetLineEnding(eol) => {
-                if self.editor.eol != eol {
-                    self.editor.eol = eol;
-                    // The content is unchanged but the on-disk bytes will differ:
-                    // mark dirty so the user saves to apply the new EOL.
-                    self.editor.mark_dirty();
-                }
+                self.editor.set_line_ending(eol);
                 self.status = format!("End of Line: {}", eol.label());
             }
             MenuAction::SetEncoding(enc) => {

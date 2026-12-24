@@ -211,15 +211,9 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Write `bytes` to `path` directly inside `scratch` with no-follow semantics:
-/// verifies `scratch` is a private (`0o700`), owner-owned real directory,
-/// refuses any symlink at `path`, reuses an existing owner-owned regular file,
-/// and creates new files with `O_CREAT | O_EXCL` (`0o600` on unix).
-pub(crate) fn write_private_no_follow(
-    scratch: &Path,
-    path: &Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
+/// Whether this private scratch entry can be reused. The notebook renderer
+/// can skip decoding a large plot only after the same checks as a write.
+pub(crate) fn private_scratch_file_exists(scratch: &Path, path: &Path) -> std::io::Result<bool> {
     ensure_private_dir(scratch)?;
     if path.parent() != Some(scratch) {
         return Err(std::io::Error::other(format!(
@@ -229,12 +223,10 @@ pub(crate) fn write_private_no_follow(
         )));
     }
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(std::io::Error::other(format!(
-                "refusing to follow symlink at {}",
-                path.display()
-            )));
-        }
+        Ok(m) if m.file_type().is_symlink() => Err(std::io::Error::other(format!(
+            "refusing to follow symlink at {}",
+            path.display()
+        ))),
         Ok(m) if m.is_file() => {
             #[cfg(unix)]
             {
@@ -247,16 +239,28 @@ pub(crate) fn write_private_no_follow(
                     )));
                 }
             }
-            return Ok(());
+            Ok(true)
         }
-        Ok(_) => {
-            return Err(std::io::Error::other(format!(
-                "{} exists and is not a regular file",
-                path.display()
-            )));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Ok(_) => Err(std::io::Error::other(format!(
+            "{} exists and is not a regular file",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `bytes` to `path` directly inside `scratch` with no-follow semantics:
+/// verifies `scratch` is a private (`0o700`), owner-owned real directory,
+/// refuses any symlink at `path`, reuses an existing owner-owned regular file,
+/// and creates new files with `O_CREAT | O_EXCL` (`0o600` on unix).
+pub(crate) fn write_private_no_follow(
+    scratch: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if private_scratch_file_exists(scratch, path)? {
+        return Ok(());
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -272,6 +276,59 @@ pub(crate) fn write_private_no_follow(
         return Err(e);
     }
     Ok(())
+}
+
+/// Atomically replace `path` directly inside `scratch` with `bytes`, using
+/// no-follow semantics: verifies `scratch` is a private (`0o700`), owner-owned
+/// real directory, refuses symlinks or non-regular files at `path`, writes to a
+/// fresh private (`0o600` on unix) temporary sibling, and renames it into place.
+pub(crate) fn replace_private_no_follow(
+    scratch: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    private_scratch_file_exists(scratch, path)?;
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..8 {
+        let tmp = scratch.join(format!(".tmp-{pid}-{}", random_hex_nonce()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                drop(file);
+                // Re-check target right before rename so a symlink cannot be
+                // swapped in place on platforms where rename may behave differently.
+                if let Err(e) = private_scratch_file_exists(scratch, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate temporary private file",
+        )
+    }))
 }
 
 /// Create a fresh, unpredictable, owner-only (`0o700`) scratch directory under

@@ -1,4 +1,7 @@
+mod repl;
+
 use crate::widgets::drawn_rows::follow;
+use crate::widgets::scrollbar;
 use crate::widgets::surface::put_clipped;
 use crate::widgets::view_cx::ViewCx;
 use ratatui::{
@@ -333,6 +336,8 @@ pub enum DebugRowKind {
     /// coloured by type.
     Variable {
         reference: i64,
+        /// Container that supplied this row. A leaf's own reference is zero.
+        parent_ref: i64,
         expandable: bool,
         expanded: bool,
         name: String,
@@ -345,7 +350,8 @@ pub enum DebugRowKind {
     /// A watch expression (#112). `available` false renders `<not available>`
     /// (the adapter rejected it); `changed` highlights a value that differs
     /// from the previous stop; `pending` shows a placeholder until the
-    /// evaluate response lands.
+    /// evaluate response lands; `reference > 0` (`expandable`) draws a chevron
+    /// and expands its children like a variable (#1405).
     Watch {
         /// Index into the App's expression list — carried IN the row so the
         /// remove `✕` maps to the right expression even when `debug_scroll`
@@ -357,6 +363,16 @@ pub enum DebugRowKind {
         available: bool,
         changed: bool,
         pending: bool,
+        reference: i64,
+        expandable: bool,
+        expanded: bool,
+    },
+    /// An expandable structured REPL evaluation result in the Debug Console (#1405).
+    ReplResult {
+        reference: i64,
+        expanded: bool,
+        expression: String,
+        value: String,
     },
     /// The trailing "+ Add Expression" affordance row of the WATCH section.
     WatchAdd,
@@ -408,6 +424,7 @@ enum RowKey<'a> {
     Scope(&'a str, usize),
     Variable(&'a str, Option<&'a str>, u8),
     Watch(&'a str),
+    ReplResult(&'a str, i64),
     WatchAdd,
     Breakpoint(&'a std::path::Path, usize),
 }
@@ -425,6 +442,11 @@ fn row_key(row: &DebugRow) -> RowKey<'_> {
             ..
         } => RowKey::Variable(name, evaluate_name.as_deref(), row.indent),
         K::Watch { expression, .. } => RowKey::Watch(expression),
+        K::ReplResult {
+            expression,
+            reference,
+            ..
+        } => RowKey::ReplResult(expression, *reference),
         K::WatchAdd => RowKey::WatchAdd,
         K::Breakpoint { path, line, .. } => RowKey::Breakpoint(path, *line),
     }
@@ -558,6 +580,11 @@ pub struct RunDebugPanel {
     /// against it: the screen shows it until the next frame, while a key or
     /// wheel step read in the same burst has already moved `debug_scroll`.
     pub last_debug_scroll: usize,
+    /// Changes only when a rebuilt row is actually painted. A stationary
+    /// pointer can now be over a different object or an updated value.
+    pub(crate) hint_revision: u64,
+    /// The tree's scrollbar lane, empty while the rows fit (#962).
+    pub last_scrollbar: Rect,
     /// The rows those were, when a rebuild has replaced them since (#2751):
     /// a click read before the next frame follows the row it was drawn on to
     /// where the rebuild put it, as the keyboard does, since a click on a
@@ -568,6 +595,7 @@ pub struct RunDebugPanel {
     pub console_tail: Vec<crate::ansi_text::AnsiLine>,
     /// Current REPL input line, rendered as a `❯` prompt at the panel bottom.
     pub repl_input: String,
+    repl: repl::ReplState,
     /// Caret inside `repl_input` as a char index; `None` follows the end (#2009).
     repl_caret: Option<usize>,
     /// The `❯` prompt's row painted this frame (#2748): a click there gives
@@ -613,9 +641,12 @@ impl RunDebugPanel {
             last_debug_row_y0: 0,
             last_debug_rows_shown: 0,
             last_debug_scroll: 0,
+            hint_revision: 0,
+            last_scrollbar: Rect::default(),
             replaced_debug_rows: None,
             console_tail: Vec::new(),
             repl_input: String::new(),
+            repl: repl::ReplState::default(),
             repl_caret: None,
             last_prompt_area: Rect::default(),
             last_icon_cell: None,
@@ -632,20 +663,18 @@ impl RunDebugPanel {
 
     /// Move the REPL caret with `step(input, caret)`.
     pub fn move_repl_caret(&mut self, step: impl FnOnce(&str, usize) -> usize) {
+        self.dismiss_repl_completions();
         crate::widgets::line_edit::walk_opt(&self.repl_input, &mut self.repl_caret, step);
     }
 
     /// Insert `c` at the REPL caret.
     pub fn push_repl_char(&mut self, c: char) {
-        let mut buf = [0u8; 4];
-        let s = c.encode_utf8(&mut buf);
-        crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
-            crate::widgets::line_edit::insert_at(t, at, s)
-        });
+        self.insert_repl(c.encode_utf8(&mut [0u8; 4]));
     }
 
     /// Delete one cluster (or word) before the REPL caret.
     pub fn backspace_repl(&mut self, word: bool) {
+        self.dismiss_repl_completions();
         crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
             crate::widgets::line_edit::delete_before(t, at, word)
         });
@@ -653,6 +682,7 @@ impl RunDebugPanel {
 
     /// Delete one cluster (or word) at the REPL caret.
     pub fn delete_repl(&mut self, word: bool) {
+        self.dismiss_repl_completions();
         crate::widgets::line_edit::edit_opt(&mut self.repl_input, &mut self.repl_caret, |t, at| {
             crate::widgets::line_edit::delete_at(t, at, word)
         });
@@ -660,6 +690,8 @@ impl RunDebugPanel {
 
     /// Clear the REPL prompt and reset its caret.
     pub fn clear_repl(&mut self) {
+        self.dismiss_repl_completions();
+        self.repl.recall = None;
         self.repl_input.clear();
         self.repl_caret = None;
     }
@@ -828,6 +860,10 @@ impl RunDebugPanel {
             self.cursor_row_from(0, true)
         };
         self.row_cursor = row;
+        if !last {
+            // Keep the leading CALL STACK heading when going Home.
+            self.debug_scroll = 0;
+        }
         self.scroll_row_cursor_into_view();
         row.is_some()
     }
@@ -866,6 +902,43 @@ impl RunDebugPanel {
     /// How many rows one PageUp / PageDown moves: the rows drawn last frame.
     pub fn row_page(&self) -> isize {
         self.last_debug_rows_shown.max(1) as isize
+    }
+
+    /// Scroll the tree independently of the console. If the keyboard was
+    /// on a row, keep it on the nearest visible non-header. Otherwise the
+    /// next rebuild would scroll straight back to the old cursor (#962).
+    fn scroll_to(&mut self, target: usize) {
+        let shown = self.last_debug_rows_shown;
+        if !self.debug_active || shown == 0 {
+            return;
+        }
+        let start = target.min(self.debug_rows.len().saturating_sub(shown));
+        self.debug_scroll = start;
+        let end = (start + shown).min(self.debug_rows.len());
+        if let Some(at) = self.row_cursor {
+            if at < start {
+                self.row_cursor = (start..end).find(|&i| self.takes_cursor(i));
+            } else if at >= end {
+                self.row_cursor = (start..end).rev().find(|&i| self.takes_cursor(i));
+            }
+        }
+    }
+
+    /// Mouse wheel and PageUp / PageDown from the prompt.
+    pub fn scroll_by(&mut self, rows: isize) {
+        self.scroll_to(self.debug_scroll.saturating_add_signed(rows));
+    }
+
+    /// A click or drag in the scrollbar lane, limited to complete pages.
+    pub fn scroll_to_bar_y(&mut self, y: u16) {
+        if let Some(bar) = scrollbar::vertical_metrics(
+            self.last_scrollbar,
+            self.debug_rows.len(),
+            self.last_debug_rows_shown,
+            self.debug_scroll,
+        ) {
+            self.scroll_to(scrollbar::scroll_for_y(bar, y));
+        }
     }
 
     /// Scroll so the cursor row is among the rows drawn.
@@ -1055,24 +1128,51 @@ impl RunDebugPanel {
         let input_h: u16 = 2;
         let console_avail = bottom.saturating_sub(y).saturating_sub(input_h + 2);
         let console_w = inner.width.saturating_sub(2);
-        let console_rows = self.console_rows(console_w as usize, console_avail.min(6) as usize);
-        let console_h = console_rows.len() as u16;
+        // Completion choices temporarily take the console rows. They never
+        // cover debug controls or become click targets in the tree.
+        let choices = self.repl.items.len().min(6).min(console_avail as usize);
+        let console_rows = if choices > 0 {
+            Vec::new()
+        } else {
+            self.console_rows(console_w as usize, console_avail.min(6) as usize)
+        };
+        let console_h = console_rows.len().max(choices) as u16;
         let rows_bottom = bottom.saturating_sub(input_h + console_h);
         let rows_area_h = rows_bottom.saturating_sub(y) as usize;
+        // A resize, arriving console output or a collapsed subtree can
+        // change the last page without any navigation (#962).
         self.last_debug_row_y0 = y;
+        self.last_debug_rows_shown = rows_area_h.min(self.debug_rows.len());
+        self.debug_scroll = self
+            .debug_scroll
+            .min(self.debug_rows.len().saturating_sub(rows_area_h));
+        self.scroll_row_cursor_into_view();
         self.last_debug_scroll = self.debug_scroll;
-        self.replaced_debug_rows = None;
+        if self
+            .replaced_debug_rows
+            .take()
+            .is_some_and(|old| old != self.debug_rows)
+        {
+            self.hint_revision = self.hint_revision.wrapping_add(1);
+        }
 
-        let mut shown = 0usize;
+        let bar = scrollbar::vertical_metrics(
+            Rect::new(right - 1, y, u16::from(inner.width > 1), rows_area_h as u16),
+            self.debug_rows.len(),
+            rows_area_h,
+            self.debug_scroll,
+        );
         // Breakpoint rows paint after the loop: `put_breakpoint` needs
         // `&mut self` while the loop holds `debug_rows`.
         let mut breakpoint_rows: Vec<(usize, u16, u16, u16)> = Vec::new();
-        for row in self
+        for (shown, row) in self
             .debug_rows
             .iter()
             .skip(self.debug_scroll)
             .take(rows_area_h)
+            .enumerate()
         {
+            let right = right - u16::from(bar.is_some());
             let row_y = y + shown as u16;
             match &row.kind {
                 DebugRowKind::Header { title } => {
@@ -1246,12 +1346,28 @@ impl RunDebugPanel {
                     available,
                     changed,
                     pending,
+                    expandable,
+                    expanded,
+                    ..
                 } => {
                     let indent = (row.indent as u16) * 2;
                     let mut x = inner.x + indent;
                     // Text clips three cells early: the remove `\u{2715}` owns
                     // the right edge, and a long value ran under it.
                     let right = right.saturating_sub(3);
+                    let chev = if *expandable {
+                        if *expanded { "▾ " } else { "▸ " }
+                    } else {
+                        "  "
+                    };
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        chev,
+                        Style::default().fg(cx.theme.ui(DBG_CHEV)),
+                    );
                     x = put_clipped(
                         buf,
                         x,
@@ -1309,6 +1425,56 @@ impl RunDebugPanel {
                             .push((row_y, rx, *index, expression.clone()));
                     }
                 }
+                DebugRowKind::ReplResult {
+                    expanded,
+                    expression,
+                    value,
+                    ..
+                } => {
+                    let indent = (row.indent as u16) * 2;
+                    let mut x = inner.x + indent;
+                    let chev = if *expanded { "▾ " } else { "▸ " };
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        chev,
+                        Style::default().fg(cx.theme.ui(DBG_CHEV)),
+                    );
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        "❯ ",
+                        Style::default().fg(cx.theme.ui(DBG_ACCENT)),
+                    );
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        expression,
+                        Style::default().fg(cx.theme.ui(DBG_NAME)),
+                    );
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        " = ",
+                        Style::default().fg(cx.theme.ui(DBG_EQ)),
+                    );
+                    put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        value,
+                        Style::default().fg(value_color("", cx.theme)),
+                    );
+                }
                 DebugRowKind::Breakpoint { index, .. } => {
                     let indent = (row.indent as u16) * 2;
                     breakpoint_rows.push((*index, inner.x + indent, row_y, right));
@@ -1327,12 +1493,10 @@ impl RunDebugPanel {
                     );
                 }
             }
-            shown += 1;
         }
         for (index, x, row_y, right) in breakpoint_rows {
             self.put_breakpoint(cx, buf, index, x, row_y, right);
         }
-        self.last_debug_rows_shown = shown;
         // The keyboard's row (#2748), lit as Source Control lights its list's
         // while the panel has focus.
         if cx.focused
@@ -1347,6 +1511,11 @@ impl RunDebugPanel {
                 },
                 Style::default().bg(cx.theme.ui(DBG_CURSOR_BG)),
             );
+        }
+
+        if let Some(bar) = bar {
+            self.last_scrollbar = bar.area;
+            scrollbar::render_vertical_on_chrome(buf, bar, cx.focused, cx.theme);
         }
 
         // Bottom-up: the input field is the last row, the "DEBUG CONSOLE" label
@@ -1379,13 +1548,27 @@ impl RunDebugPanel {
             );
         }
 
+        let label = if choices > 0 {
+            self.render_repl_completions(
+                cx,
+                buf,
+                Rect::new(inner.x, console_y0, inner.width, console_h),
+            );
+            format!(
+                "COMPLETIONS  {}/{}",
+                self.repl.selected + 1,
+                self.repl.items.len()
+            )
+        } else {
+            String::from("DEBUG CONSOLE")
+        };
         // "DEBUG CONSOLE" label above the field.
         put_clipped(
             buf,
             inner.x + 1,
             label_y,
             right,
-            "DEBUG CONSOLE",
+            &label,
             Style::default()
                 .fg(cx.theme.ui(DBG_LOC))
                 .add_modifier(Modifier::BOLD),
@@ -1444,8 +1627,11 @@ impl RunDebugPanel {
             let avail = usize::from(right.saturating_sub(caret_end));
             if avail > 0 {
                 let caret_idx = self.repl_caret();
-                let win = crate::widgets::line_edit::window(&self.repl_input, caret_idx, avail);
-                let shown = crate::widgets::line_edit::visible_slice(&self.repl_input, win);
+                // Keep pasted line breaks and tabs in the adapter input. Each
+                // is shown by one visible character on the single prompt row.
+                let display = self.repl_display();
+                let win = crate::widgets::line_edit::window(&display, caret_idx, avail);
+                let shown = crate::widgets::line_edit::visible_slice(&display, win);
                 put_clipped(
                     buf,
                     caret_end,
@@ -1518,6 +1704,8 @@ impl RunDebugPanel {
         self.last_config_area = Rect::default();
         self.last_icon_cell = None;
         self.last_debug_rows_shown = 0;
+        self.repl.area = Rect::default();
+        self.last_scrollbar = Rect::default();
         if inner.height == 0 || inner.width == 0 {
             return;
         }
@@ -1939,6 +2127,7 @@ mod tests {
         let variable = |indent, name: &str, reference| DebugRow {
             indent,
             kind: DebugRowKind::Variable {
+                parent_ref: 1,
                 reference,
                 expandable: reference != 0,
                 expanded: reference != 0,
@@ -2038,6 +2227,7 @@ mod tests {
         let var = |name: String| DebugRow {
             indent: 1,
             kind: DebugRowKind::Variable {
+                parent_ref: 1,
                 reference: 0,
                 expandable: false,
                 expanded: false,
@@ -2170,6 +2360,31 @@ mod tests {
         panel.console_tail = plain_lines([format!("❯ {}", "e".repeat(20))]);
         let rows = panel.console_rows(10, 6);
         assert!(rows.len() > 1 && rows.iter().all(|(_, echo)| *echo));
+    }
+
+    #[test]
+    fn repl_history_is_bounded_deduplicated_and_scoped_to_the_workspace() {
+        let mut panel = RunDebugPanel::new();
+        let root = std::path::Path::new("/project/a");
+        let other = std::path::Path::new("/other/a");
+        for i in 0..105 {
+            panel.remember_repl(root, &format!("x{i}"));
+        }
+        panel.remember_repl(root, "x100");
+        panel.recall_repl(other, true);
+        assert!(panel.repl_input.is_empty());
+        panel.recall_repl(root, true);
+        assert_eq!(panel.repl_input, "x100");
+        panel.recall_repl(root, true);
+        assert_eq!(panel.repl_input, "x104");
+        for _ in 0..110 {
+            panel.recall_repl(root, true);
+        }
+        assert_eq!(panel.repl_input, "x5");
+        panel.clear_repl();
+        panel.remember_repl(other, "y");
+        panel.recall_repl(other, true);
+        assert_eq!(panel.repl_input, "y");
     }
 
     /// #867 / #1501: debug console and REPL rendering — empty ghost placeholder,
@@ -2316,6 +2531,7 @@ mod tests {
             DebugRow {
                 indent: 2,
                 kind: DebugRowKind::Variable {
+                    parent_ref: 1,
                     reference: 0,
                     expandable: false,
                     expanded: false,
@@ -2328,6 +2544,7 @@ mod tests {
             DebugRow {
                 indent: 2,
                 kind: DebugRowKind::Variable {
+                    parent_ref: 1,
                     reference: 9,
                     expandable: true,
                     expanded: false,
@@ -2413,6 +2630,9 @@ mod tests {
                 available,
                 changed,
                 pending,
+                reference: 0,
+                expandable: false,
+                expanded: false,
             },
         };
         let mut panel = RunDebugPanel::new();
@@ -2468,7 +2688,9 @@ mod tests {
         );
 
         // #113: scrolling past the first watch keeps the first visible row's true index.
-        panel.debug_scroll = 2;
+        let area = Rect::new(0, 0, 44, 9);
+        panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
+        panel.scroll_by(2);
         panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
         let (sy, sx, sidx, ..) = panel.watch_remove_rects[0];
         assert_eq!(sidx, 1);
