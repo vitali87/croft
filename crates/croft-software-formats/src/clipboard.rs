@@ -522,7 +522,7 @@ pub mod macos {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     unsafe fn clear_inner() {
         unsafe {
             let Some(pb_class) = class(b"NSPasteboard\0") else {

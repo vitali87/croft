@@ -45,7 +45,6 @@ pub use walk::path_in_vcs_store;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use walk::search_workspace;
 pub use walk::search_workspace_streaming_filtered;
-#[cfg(test)]
 use walk::*;
 pub use worker::SearchEvent;
 pub use worker::SearchRequest;

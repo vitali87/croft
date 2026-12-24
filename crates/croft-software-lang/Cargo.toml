@@ -47,6 +47,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 shlex = { workspace = true }
 similar = { workspace = true }
+socket2 = { workspace = true }
 streaming-iterator = { workspace = true }
 sysinfo = { workspace = true }
 tailspin = { workspace = true }

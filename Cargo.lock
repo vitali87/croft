@@ -687,6 +687,7 @@ dependencies = [
  "sha2",
  "shlex",
  "similar",
+ "socket2",
  "streaming-iterator",
  "sysinfo",
  "tailspin",
