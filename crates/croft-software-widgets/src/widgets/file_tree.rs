@@ -40,7 +40,8 @@ pub use move_and_copy::move_into;
 pub use move_and_copy::unique_destination_in;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use move_and_copy::{
-    AFTER_CROSS_DEVICE_COPY, FORCE_CROSS_DEVICE_MOVE, WRITERS_UNKNOWN, move_exact_cross_device,
+    AFTER_CROSS_DEVICE_COPY, FORCE_CROSS_DEVICE_MOVE, TRASH_COPIES, WRITERS_UNKNOWN,
+    move_exact_cross_device,
 };
 pub use move_and_copy::{MoveKind, move_exact};
 pub use new_and_rename::create_file_in;

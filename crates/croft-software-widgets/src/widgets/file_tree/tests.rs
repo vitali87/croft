@@ -1550,6 +1550,28 @@ fn a_cross_device_move_trashes_the_source_when_writers_cant_be_told() {
     fs::remove_file(trashed).unwrap();
 }
 
+/// #984: with no Trash that keeps the very file a program has open, the move
+/// fails and the source stays, so a save made after the copy is not lost.
+#[test]
+fn a_cross_device_move_keeps_the_source_when_the_trash_would_copy_it() {
+    use std::io::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::write(&src, "one").unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&src).unwrap();
+    WRITERS_UNKNOWN.set(true);
+    TRASH_COPIES.set(true);
+    let moved = move_exact_cross_device(&src, &tmp.path().join("dest"));
+    WRITERS_UNKNOWN.set(false);
+    TRASH_COPIES.set(false);
+    let err = moved.unwrap_err().to_string();
+    assert!(err.contains("can't tell"), "{err}");
+    writer.write_all(b" more").unwrap();
+    assert_eq!(fs::read_to_string(&src).unwrap(), "one more");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "only src");
+}
+
 /// #984: copying a folder with a named pipe in it fails instead of waiting
 /// for the pipe's other end.
 #[cfg(unix)]

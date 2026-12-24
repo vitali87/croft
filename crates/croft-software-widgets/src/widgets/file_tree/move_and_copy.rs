@@ -106,6 +106,9 @@ thread_local! {
     /// Act as a system that can't say who has a file open.
     pub static WRITERS_UNKNOWN: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Act as a system whose Trash copies files from another filesystem.
+    pub static TRASH_COPIES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Runs once between the copy of a cross-device move and the removal of
     /// its source, given the source.
     pub static AFTER_CROSS_DEVICE_COPY: std::cell::Cell<Option<fn(&Path)>> =
@@ -171,7 +174,8 @@ fn unique_stage_path(path: &Path, tag: &str) -> std::io::Result<PathBuf> {
 /// program has any of it open for writing. One saved to during the copy goes
 /// back to its place and the move fails. Where the system can't say who has a
 /// file open (macOS, some network filesystems), the source goes to the Trash
-/// instead, so a save made through a handle opened earlier is still there.
+/// instead, so a save made through a handle opened earlier is still there; on
+/// Android, whose Trash may be on yet another filesystem, the move fails.
 pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()> {
     let source_meta = std::fs::symlink_metadata(source)?;
     let source_is_dir = source_meta.file_type().is_dir();
@@ -201,6 +205,12 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
     // it matches the copy with no writer left, it stays that way.
     let mut source_files = SourceFiles::default();
     let published = match settled_copy(&src_stage, &dest_stage, &mut source_files) {
+        Ok(true) if source_files.maybe_open && !trash_keeps_open_files() => {
+            Err(std::io::Error::other(format!(
+                "croft can't tell whether another program has {} open; copy it, then delete the original",
+                source.display()
+            )))
+        }
         Ok(true) => new_and_rename::rename_noreplace(&dest_stage, dest),
         Ok(false) => Err(std::io::Error::other(format!(
             "{} is being changed by another program",
@@ -218,8 +228,7 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
         }
         return Err(err);
     }
-    // Android has only croft's own Trash, which this very move may be filling.
-    if source_files.maybe_open && !cfg!(target_os = "android") {
+    if source_files.maybe_open {
         // Under its own name again, so that is what the Trash shows.
         let trashed = new_and_rename::rename_noreplace(&src_stage, source)
             .map_err(|e| std::io::Error::other(format!("{e}; {}", src_stage.display())))
@@ -242,6 +251,16 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
         return Err(err);
     }
     Ok(())
+}
+
+/// Whether a file moved to the Trash stays the one a program has open. Croft's
+/// own Trash on Android copies what comes from another filesystem.
+fn trash_keeps_open_files() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if TRASH_COPIES.get() {
+        return false;
+    }
+    !cfg!(target_os = "android")
 }
 
 /// Put the source of a finished cross-device move in the Trash.
