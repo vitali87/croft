@@ -540,9 +540,11 @@ impl WorkerState {
     ) {
         let Some(lang) = language.or_else(|| path_and_first_line_to_language(&path, Some(&text)))
         else {
+            self.sent_languages.remove(&path);
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         };
+        self.sent_languages.insert(path.clone(), lang);
         // Load cached semantic tokens on Tokio's blocking pool BEFORE
         // `ensure_clients` (which may spend hundreds of ms booting a cold
         // server), keeping disk I/O and hashing off the UI thread while
@@ -675,15 +677,28 @@ impl WorkerState {
         self.change_doc_with_seq(path, text, None, 0).await;
     }
 
+    /// The language of a file with no `docs` entry: the one it was last sent
+    /// under, else what its name gives.
+    pub(super) fn last_language(&self, path: &Path) -> Option<Language> {
+        let sent = self.sent_languages.get(path).copied();
+        sent.or_else(|| path_to_language(path))
+    }
+
     /// Whether a `ChangeDoc` for an untracked `path` should promote to an open:
     /// true when its `(server_language, project_root)` now has running servers,
     /// or when a previous server on that key failed to respawn and still has
     /// restart budget left (so an open tab whose resent `didOpen` also failed
     /// reconnects once the server becomes available without re-probing
-    /// languages that never had a server installed) (#1013).
+    /// languages that never had a server installed) (#1013). `text` is the
+    /// document from its first line on, or `None` when the edit left that
+    /// line alone, so the language it was last sent under still holds.
     fn should_reopen_missing_doc(&self, path: &Path, text: Option<&str>) -> bool {
         let picked = self.picked_languages.get(path).copied();
-        let Some(lang) = picked.or_else(|| path_and_first_line_to_language(path, text)) else {
+        let detected = || match text {
+            Some(text) => path_and_first_line_to_language(path, Some(text)),
+            None => self.last_language(path),
+        };
+        let Some(lang) = picked.or_else(detected) else {
             return false;
         };
         let root = project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);

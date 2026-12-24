@@ -668,11 +668,15 @@ impl Editor {
         // save after the work is done (#1379).
         self.write_protected = write_protection(path).is_some();
         self.overwrite_protected_armed = false;
-        self.lang = crate::highlight::lang_for_path_and_first_line(
-            path,
-            self.lines.first().map(String::as_str),
-        );
-        self.language_by_hand = false;
+        // A mode picked by hand (#1066) is the user's word on this file, so
+        // it outlasts a reload of it, as a picked encoding does above.
+        if changed_file || !self.language_by_hand {
+            self.lang = crate::highlight::lang_for_path_and_first_line(
+                path,
+                self.lines.first().map(String::as_str),
+            );
+            self.language_by_hand = false;
+        }
         self.wrap_override = None;
         // Folds are line numbers into the OLD file. A preview tab is reused for
         // the next single-click, so without this the incoming file arrives with
@@ -1484,7 +1488,8 @@ impl Editor {
     }
 
     /// File: Save As… (#1203): write the buffer to `path` and make this tab
-    /// that file, with the grammar its name calls for. The tab stays on its
+    /// that file, with the grammar its name calls for unless the user picked
+    /// one by hand (#1066). The tab stays on its
     /// own path, untouched, unless the bytes land. A scratch tab (#951)
     /// becomes that file too.
     pub fn save_as(&mut self, path: &Path) -> Result<SaveOutcome> {
@@ -1514,7 +1519,7 @@ impl Editor {
                 path,
                 self.lines.first().map(String::as_str),
             );
-            if lang != self.lang {
+            if !self.language_by_hand && lang != self.lang {
                 self.set_language(lang);
             }
         } else {

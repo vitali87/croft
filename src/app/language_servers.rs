@@ -36,6 +36,7 @@ pub(super) use breadcrumbs::breadcrumb_symbol_chain;
 #[cfg(test)]
 pub(super) use breadcrumbs::sibling_symbols;
 pub(super) use breadcrumbs::{BreadcrumbCacheKey, StickyCacheKey};
+pub(super) use format::prettier_for_tab;
 pub(super) use hover_text::compose_hover;
 pub(super) use hover_text::format_diagnostics;
 pub(super) use outline::syntax_kind_of;
@@ -74,6 +75,9 @@ pub(super) struct LspState {
     /// The language each file in `last_seen` was opened under (#1066). A tab
     /// that now asks for another one is closed there and opened afresh.
     pub(super) routes: std::collections::HashMap<PathBuf, crate::lsp::Language>,
+    /// The languages an open file's text no longer goes out as (#1066), so a
+    /// report their servers had already sent about it can be told apart.
+    pub(super) retired_routes: std::collections::HashMap<PathBuf, Vec<crate::lsp::Language>>,
     /// What the last full `sync_lsp` worked from and left behind (#2062):
     /// while none of it has moved, a pass has nothing to send, close or
     /// rebuild, and finds that out without copying anything.
@@ -161,6 +165,7 @@ impl LspState {
             last_seen: std::collections::HashMap::new(),
             last_seen_tab: std::collections::HashMap::new(),
             routes: std::collections::HashMap::new(),
+            retired_routes: std::collections::HashMap::new(),
             synced: None,
             semantic_generation_seen: std::collections::HashMap::new(),
             diagnostics: std::collections::HashMap::new(),

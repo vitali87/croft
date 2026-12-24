@@ -470,7 +470,13 @@ impl App {
         }
         self.lsp.last_seen.remove(path);
         self.lsp.last_seen_tab.remove(path);
-        self.lsp.routes.remove(path);
+        if let Some(lang) = self.lsp.routes.remove(path) {
+            let retired = self.lsp.retired_routes.entry(path.to_path_buf());
+            let retired = retired.or_default();
+            if !retired.contains(&lang) {
+                retired.push(lang);
+            }
+        }
         #[cfg(not(test))]
         {
             self.lsp.pending_decorations.remove(path);
@@ -494,6 +500,44 @@ impl App {
         {
             tab.leave_language_server();
         }
+    }
+
+    /// Whether `u` is what a server the open file at its path has left had to
+    /// say (#1066): it was pushed about text sent under a Language Mode no tab
+    /// of the file is in any more. A server of the current mode, a file no tab
+    /// holds, a pull (withdrawn with the document) and a withdrawal all pass.
+    pub(in crate::app) fn reported_by_retired_route(
+        &mut self,
+        u: &crate::lsp::manager::DiagnosticsUpdate,
+    ) -> bool {
+        if u.pulled || u.diagnostics.is_empty() {
+            return false;
+        }
+        let Some(retired) = self.lsp.retired_routes.get(&u.path) else {
+            return false;
+        };
+        let Some(lsp) = self.lsp.manager.as_ref() else {
+            return false;
+        };
+        let mut open = false;
+        for tab in self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.iter_tabs())
+            .filter(|tab| tab.path.as_ref() == Some(&u.path) && !tab.has_non_text_view())
+        {
+            open = true;
+            if tab_lsp_language(tab).is_some_and(|lang| lsp.server_registered(lang, &u.server)) {
+                return false;
+            }
+        }
+        if !open {
+            self.lsp.retired_routes.remove(&u.path);
+            return false;
+        }
+        retired
+            .iter()
+            .any(|&lang| lsp.server_registered(lang, &u.server))
     }
 
     /// The tabs whose text the language servers are sent, each file once

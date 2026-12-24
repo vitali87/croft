@@ -30,6 +30,7 @@ pub(super) async fn worker_loop(
         clients: HashMap::new(),
         docs: HashMap::new(),
         picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support,
         semantic_refresh,
         inlay_refresh,
@@ -269,6 +270,7 @@ pub(super) async fn worker_loop(
             Cmd::SaveDoc { path, text } => state.save_doc(path, text).await,
             Cmd::CloseDoc { path } => {
                 state.picked_languages.remove(&path);
+                state.sent_languages.remove(&path);
                 state.close_doc(path).await;
             }
             Cmd::RequestCompletion {

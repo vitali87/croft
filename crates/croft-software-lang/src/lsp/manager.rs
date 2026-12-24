@@ -1058,6 +1058,11 @@ struct WorkerState {
     /// apart from `docs`: a file whose server did not start has no entry
     /// there, and reopening it must not fall back to detection.
     picked_languages: HashMap<PathBuf, Language>,
+    /// The language each open file was last sent under, detected or picked.
+    /// Its `docs` entry goes when a restarted server can't take it back, and
+    /// a later edit to one line of a script carries no `#!` line to detect
+    /// the language from again (#1066).
+    sent_languages: HashMap<PathBuf, Language>,
     capability_support: CapabilitySupport,
     // Shared with every spawned client's router; a client sets it on a
     // `workspace/semanticTokens/refresh` and the app polls + clears it.

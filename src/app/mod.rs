@@ -5996,12 +5996,13 @@ pub fn run(
         }
     }
     crate::startup_trace::mark("session restored");
-    // A ZIP signature can identify a workbook under any extension. Do
-    // not add a pre-frame read to decide which files need deferral. Apply
-    // the file, link and tour in order after restoring the launch workspace.
+    // A ZIP signature can identify a workbook under any extension, and a file
+    // its name says nothing about has its first line matched against the
+    // languages' patterns (#1066), which compile on first use. Do not add a
+    // pre-frame read to decide which files need deferral. Apply the file,
+    // link and tour in order after restoring the launch workspace.
     let launch_focus = std::env::var("CROFT_FOCUS").ok();
-    let defer_file =
-        app.editor.csv_viewer_enabled && (open_file.is_some() || launch_focus.is_some());
+    let defer_file = open_file.is_some() || launch_focus.is_some();
     let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
         state
             .tabs

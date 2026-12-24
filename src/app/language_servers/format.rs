@@ -22,6 +22,22 @@ pub(super) fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
             .is_some_and(|ca| b.canonicalize().ok().as_deref() == Some(ca.as_path()))
 }
 
+/// The Prettier that formats `tab` (#1255), or `None` when its project has
+/// none, or when the Language Mode picked for the tab is not the one the
+/// file's name gives (#1066): Prettier goes by the name alone, so it would
+/// format a Plain Text tab as what the user said it isn't.
+pub(in crate::app) fn prettier_for_tab(tab: &crate::widgets::editor::Editor) -> Option<PathBuf> {
+    let path = tab.path.as_deref()?;
+    let by_name = || {
+        let first_line = tab.lines.first().map(String::as_str);
+        crate::highlight::lang_for_path_and_first_line(path, first_line)
+    };
+    if tab.language_picked_by_hand() && tab.language() != by_name() {
+        return None;
+    }
+    crate::prettier::for_file(path)
+}
+
 impl App {
     /// Locate the buffer tab holding `path` across the active group and all
     /// inactive split groups (#1089). When `buffer_id` is `Some`, matches only
@@ -238,13 +254,14 @@ impl App {
         path: PathBuf,
         buffer_id: Option<u64>,
     ) -> bool {
-        let Some((has_non_text, sent, indent, seq)) =
+        let Some((has_non_text, sent, indent, seq, prettier)) =
             self.find_open_tab_for_format(&path, buffer_id).map(|tab| {
                 (
                     tab.has_non_text_view(),
                     tab.document_text(),
                     tab.indent_preference(),
                     tab.edit_seq,
+                    prettier_for_tab(tab),
                 )
             })
         else {
@@ -256,7 +273,7 @@ impl App {
         // A Prettier project formats with its own Prettier and config, as
         // VS Code's Prettier extension does; tsserver's formatter knows
         // neither (#1255).
-        if let Some(bin) = crate::prettier::for_file(&path) {
+        if let Some(bin) = prettier {
             self.prettier_job = Some(crate::prettier::Job::spawn(bin, path, sent));
             self.prettier_job_buffer = buffer_id;
             self.status = String::from("Formatting document with Prettier");
@@ -407,11 +424,19 @@ impl App {
                 return true;
             }
         };
-        let buffer = self
-            .find_open_tab_for_format(&job.path, job_buf)
-            .map(|e| (e.document_text(), e.lines.clone(), e.has_final_newline()));
+        let buffer = self.find_open_tab_for_format(&job.path, job_buf).map(|e| {
+            (
+                e.document_text(),
+                e.lines.clone(),
+                e.has_final_newline(),
+                prettier_for_tab(e).is_some(),
+            )
+        });
         self.status = match buffer {
-            Some((text, lines, final_newline)) if text == job.sent => {
+            Some((.., false)) => {
+                String::from("Prettier result dropped: the Language Mode changed while it ran")
+            }
+            Some((text, lines, final_newline, _)) if text == job.sent => {
                 if formatted == job.sent {
                     String::from("Document already formatted")
                 } else {

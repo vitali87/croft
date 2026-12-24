@@ -435,14 +435,15 @@ impl WorkerState {
     }
 
     /// Restart the servers serving `path` at the user's request (#1621): the
-    /// (language, root) its document was opened under, else the one its
+    /// (language, root) its document was opened under, else the one its last
     /// language and project root would open it under, so the servers of
     /// other roots keep running. Unlike a crash restart this spends no
     /// budget and lifts a give-up, since the user asked for it.
     pub(super) async fn restart_servers_for(&mut self, path: &Path) {
         let keys: Vec<ClientKey> = match self.docs.get(path) {
             Some(doc) => vec![doc.client_key()],
-            None => path_to_language(path)
+            None => self
+                .last_language(path)
                 .map(|lang| {
                     let root =
                         project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);

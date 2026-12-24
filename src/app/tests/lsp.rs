@@ -5369,6 +5369,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         last_seen,
         last_seen_tab,
         routes,
+        retired_routes,
         synced,
         semantic_generation_seen,
         diagnostics,
@@ -5386,6 +5387,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     assert!(last_seen.is_empty());
     assert!(last_seen_tab.is_empty());
     assert!(routes.is_empty());
+    assert!(retired_routes.is_empty());
     assert!(synced.is_none(), "the new servers have been sent nothing");
     assert!(semantic_generation_seen.is_empty());
     assert!(
@@ -6820,6 +6822,86 @@ fn a_mode_switch_during_a_save_writes_the_text_as_typed() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "abx=1\n");
     let lsp = app.lsp.manager.as_ref().unwrap();
     assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: Prettier goes by a file's name, so it leaves a tab alone whose picked
+/// mode says otherwise: it never starts for one, a run a switch overtook
+/// changes nothing, and the save that held for it writes the text as typed.
+#[cfg(unix)]
+#[test]
+fn prettier_leaves_a_plain_text_tab_alone() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    let typed = app.editor.lines.clone();
+    app.start_format_document();
+    assert!(app.prettier_job.is_some());
+    app.set_editor_language("plaintext");
+    wait_for_prettier(&mut app);
+    assert_eq!(app.editor.lines, typed, "status {:?}", app.status);
+
+    std::fs::remove_file(tmp.path().join("args.txt")).unwrap();
+    app.start_format_document();
+    assert!(app.prettier_job.is_none());
+    app.format_on_save = true;
+    app.editor.insert_char('x');
+    app.save();
+    assert!(app.save_after_format.is_none() && app.prettier_job.is_none());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.starts_with("ximport { a } from \"./a\";"), "{saved}");
+    assert!(!tmp.path().join("args.txt").exists(), "Prettier never ran");
+
+    // Picking the language the name gives anyway changes nothing for it.
+    app.set_editor_language("typescript");
+    app.start_format_document();
+    assert!(app.prettier_job.is_some());
+}
+
+/// #1066: a report an old server had already sent when its file moved to
+/// another mode is not shown, nor taken for one about a proposal; the servers
+/// of the mode it is in now, and of files no tab holds, still report.
+#[test]
+fn a_report_from_the_server_a_file_has_left_is_dropped() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.lsp
+        .manager
+        .as_mut()
+        .unwrap()
+        .set_registered_servers_for_test(crate::lsp::Language::PYTHON, &["ty"]);
+    app.sync_lsp();
+    let report = |app: &mut App| {
+        app.lsp.diagnostics.clear();
+        app.apply_diagnostics_updates(vec![crate::lsp::manager::DiagnosticsUpdate {
+            path: path.clone(),
+            server: String::from("ty"),
+            diagnostics: vec![diag_on_line(0, "late")],
+            pulled: false,
+        }]);
+        app.lsp.diagnostics.contains_key(&path)
+    };
+    assert!(report(&mut app));
+    app.set_editor_language("plaintext");
+    assert!(!report(&mut app));
+
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: std::time::Instant::now(),
+        started: std::time::Instant::now(),
+        path: path.clone(),
+        opened: false,
+        by_server: std::collections::HashMap::new(),
+    });
+    report(&mut app);
+    assert!(app.approval_check.take().unwrap().by_server.is_empty());
+
+    app.set_editor_language("auto");
+    assert!(report(&mut app));
+    app.set_editor_language("plaintext");
+    let idx = app.editor.find_buffer_tab(&path).unwrap();
+    app.editor.close_tab(idx);
+    assert!(report(&mut app), "a file no tab holds is the project's");
 }
 
 /// #1066: formatting never opens a Plain Text buffer on the server its name

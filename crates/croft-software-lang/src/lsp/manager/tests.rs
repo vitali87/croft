@@ -135,6 +135,7 @@ fn test_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         clients: HashMap::new(),
         docs: HashMap::new(),
         picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -3411,6 +3412,60 @@ fn a_picked_language_survives_a_server_that_did_not_start() {
     });
 }
 
+/// #1066: a script whose server went down and did not take it back is offered
+/// again on any later edit, though a change to one body line says nothing of
+/// the `#!` line its language came from. Restarting its servers finds them too.
+#[test]
+fn an_edit_below_the_shebang_brings_a_dropped_script_back() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("deploy");
+    let text = "#!/usr/bin/env python3\nx = 1\n";
+    std::fs::write(&file, text).expect("write script");
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, recorder_script("CAPABILITIES = {}\n")).expect("write fake server");
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-recorder",
+            command: python.display().to_string(),
+            args: vec![
+                script.display().to_string(),
+                root.join("methods.log").display().to_string(),
+            ],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = test_worker(&root, registry);
+    let runtime = LspRuntime::new().expect("runtime");
+    runtime.handle().clone().block_on(async {
+        state.open_doc(file.clone(), String::from(text)).await;
+        assert_eq!(state.docs[&file].language, Language::PYTHON);
+        state.docs.remove(&file);
+        assert!(!state.restarts.restarted.swap(false, Ordering::Relaxed));
+        state
+            .change_doc_line_with_seq(file.clone(), 1, String::from("x = 2"), Some(2), 0)
+            .await;
+        assert!(state.restarts.restarted.swap(false, Ordering::Relaxed));
+
+        state.restart_servers_for(&file).await;
+        assert!(state.restarts.restarted.swap(false, Ordering::Relaxed));
+
+        // Its opening line gone, it is no script any more.
+        state
+            .change_doc_line_with_seq(file.clone(), 0, String::from("notes"), Some(3), 0)
+            .await;
+        assert!(!state.restarts.restarted.load(Ordering::Relaxed));
+        state.shutdown_all().await;
+    });
+}
+
 /// Open, save and close one document against several recorder servers, each
 /// advertising its own `capabilities` (a Python literal), in order; returns
 /// one method log per server once every server has seen `didClose` (#854).
@@ -5032,6 +5087,7 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
         clients: HashMap::new(),
         docs: HashMap::new(),
         picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -5146,6 +5202,7 @@ fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         clients: HashMap::new(),
         docs: HashMap::new(),
         picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -5437,6 +5494,7 @@ fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
         clients: HashMap::new(),
         docs: HashMap::new(),
         picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -5913,6 +5971,7 @@ fn eslint_restart_and_reconciliation_drop_ineligible_linter_without_restarting_v
         clients: HashMap::new(),
         docs: HashMap::new(),
         picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
