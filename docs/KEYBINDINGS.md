@@ -36,9 +36,11 @@ Per platform:
 | Drag an editor tab along the tab bar | Reorder the tab |
 | Command Palette: `View: Move Editor into Next Group` / `View: Move Editor into Previous Group` | Move the active tab into the next / previous group, opening one if needed. Command ids: `move_editor_to_next_group` / `move_editor_to_previous_group` |
 | `Cmd+Opt+←` / `Cmd+Opt+→` | Focus the left / right editor group (or click a column) |
-| `Ctrl+p` / `Cmd+p` | Quick Open: fuzzy-search workspace files and open one. Append `:236` for a line, `:236:7` for a column, `:236-239` to select those lines |
+| `Ctrl+p` / `Cmd+p` | Quick Open: fuzzy-search workspace files or type `/`, `~/`, `./`, `../` to open any file on disk with directory completion (`Tab` completes). Append `:236` for a line, `:236:7` for a column, `:236-239` to select those lines |
 | `Ctrl+p` / `Cmd+p`, then `#` | Go to Symbol in Workspace; Enter opens the definition |
 | `Ctrl+p` / `Cmd+p`, then `>`, `@` or `:` | The first character picks the mode: `>` runs commands, `@` goes to a symbol in the open file, `:12` goes to line 12 |
+| `Cmd+K` `Cmd+O` / `Cmd+K` `Cmd+Shift+O` | Use `File: Open File…` or `File: Open Folder…` to open a path or switch the workspace root. `Tab` completes a name or enters a directory. The command IDs are `open_file` and `open_folder`. |
+| `Ctrl+r` | `File: Open Recent…`: switch to a recently opened workspace folder or file (persisted in `~/.config/croft/recent.json`). Yields to Explorer rename, terminal history search, Search, and Vim redo. Command id: `open_recent` |
 | `Ctrl+Shift+p` / `Cmd+Shift+p` | Command Palette: fuzzy-search every command and run it; each shows its keybinding |
 | `Ctrl+Shift+e` / `Cmd+Shift+e` | Jump to the Explorer sidebar |
 | `Ctrl+Shift+f` / `Cmd+Shift+f` | Jump to the Search sidebar |

@@ -126,6 +126,7 @@ fn tick_background_results(app: &mut App) -> bool {
     let remote_changed = app.refresh_remote_if_config_changed();
     let pulls_changed = app.drain_remote_pulls() | app.drain_relay_copies();
     let finder_changed = app.sync_file_finder_open_lines()
+        | app.poll_file_finder_paths()
         | app
             .file_finder
             .as_mut()

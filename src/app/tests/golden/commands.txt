@@ -523,6 +523,9 @@
 520 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
 521 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
 522 | SearchUndoReplaceAll | search_undo_replace_all | Search: Undo Replace All |  | Cmd+K Cmd+Z | Ctrl+K Ctrl+Z |
+523 | OpenFile | open_file | File: Open File… |  | Cmd+K Cmd+O | Ctrl+K Ctrl+O |
+524 | OpenFolder | open_folder | File: Open Folder… |  | Cmd+K Cmd+Shift+O | Ctrl+K Ctrl+Shift+O |
+525 | OpenRecent | open_recent | File: Open Recent… |  | Ctrl+R | Ctrl+R |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

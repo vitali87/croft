@@ -1384,6 +1384,26 @@ impl App {
                     );
                 }
             }
+            ListPurpose::OpenRecent => {
+                if let Some((is_folder, path)) = self.pending_recent.get(index).cloned() {
+                    if is_folder {
+                        self.change_workspace_root(path);
+                    } else if path.is_file() {
+                        match self.editor.open_pinned(&path) {
+                            Ok(()) => {
+                                self.sync_open_file_poll_mtime();
+                                self.tree.reveal_path(&path);
+                                self.focus_pane(Pane::Editor);
+                                self.status = format!("Opened {}", self.status_path(&path));
+                            }
+                            Err(e) => self.status = format!("Open failed: {e}"),
+                        }
+                    } else {
+                        self.status = format!("File no longer exists: {}", path.display());
+                    }
+                }
+                self.pending_recent.clear();
+            }
             ListPurpose::Bookmark => {
                 // The row's own path, not one parsed back from text: a
                 // file name that is not UTF-8 would not survive the trip.

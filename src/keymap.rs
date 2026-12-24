@@ -400,6 +400,8 @@ fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
         KeyCode::Char('v') if shifted && plain => vec![Command::OpenAsSymbolTab],
         KeyCode::Char('p') if shifted && plain => vec![Command::KeepEditor],
         KeyCode::Char('p') if plain => vec![Command::PinEditor, Command::UnpinEditor],
+        KeyCode::Char('o') if plain && cmd_held && shifted => vec![Command::OpenFolder],
+        KeyCode::Char('o') if plain && cmd_held => vec![Command::OpenFile],
         KeyCode::Char('o') if shifted => vec![Command::MoveEditorToNewWindow],
         KeyCode::Char('o') if plain => vec![Command::CopyEditorToNewWindow],
         KeyCode::Char('z') if plain && cmd_held && !shifted => {

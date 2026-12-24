@@ -2788,6 +2788,9 @@ impl App {
         // Results from a pending link probe belong to the old workspace.
         self.tree_symlink_rx = None;
         self.tree.set_root(listing);
+        if sync_terminals {
+            self.record_recent_folder(&new_root);
+        }
         self.arm_startup_project_check();
         self.tree_clipboard = None;
         self.compare_anchor = None;

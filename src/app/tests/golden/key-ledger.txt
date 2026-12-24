@@ -188,10 +188,12 @@ editor | ctrl+k ctrl+i | status="No hover information at the caret"
 editor | ctrl+k ctrl+j | -
 editor | ctrl+k ctrl+l | caret=3:8 folded=4-7
 editor | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
+editor | ctrl+k ctrl+o | status="Open File: type /, ~/, ./ or a path — Tab completes, Enter opens, Esc closes" +quick_open("" @0 > "")
 editor | ctrl+k ctrl+q | status="No edits this session"
 editor | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
 editor | ctrl+k ctrl+shift+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
 editor | ctrl+k ctrl+shift+c | focus=side side=SourceControl scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
+editor | ctrl+k ctrl+shift+o | status="Open Folder: type /, ~/, ./ or a path — Tab drills in, Enter opens, Esc closes" +quick_open("" @0 > "")
 editor | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 editor | ctrl+k ctrl+z | status="Undo Replace All: nothing to undo"
 editor | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log"
@@ -252,7 +254,7 @@ editor | ctrl+o | tabs=*● main.rs text=16L#3947f2c8 caret=5:4 status="Opened l
 editor | ctrl+p | status="Go to File: 3 files indexed — Esc to close" +quick_open("" @0 > ".vscode/launch.json")
 editor | ctrl+p # | status="Go to Symbol in Workspace: type to search — Esc to close" +workspace_symbols("" @0 > "")
 editor | ctrl+q | +quit
-editor | ctrl+r | -
+editor | ctrl+r | +list("OpenRecent " @0 > "Folder  <root>")
 editor | ctrl+right | caret=4:13
 editor | ctrl+s | status="Saved <root>/main.rs"
 editor | ctrl+shift+- | status="No forward location"
@@ -276,7 +278,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 446 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -505,10 +507,12 @@ selection | ctrl+k ctrl+i | status="No hover information at the caret"
 selection | ctrl+k ctrl+j | -
 selection | ctrl+k ctrl+l | caret=3:11 folded=4-7
 selection | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
+selection | ctrl+k ctrl+o | status="Open File: type /, ~/, ./ or a path — Tab completes, Enter opens, Esc closes" +quick_open("" @0 > "")
 selection | ctrl+k ctrl+q | status="No edits this session"
 selection | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
 selection | ctrl+k ctrl+shift+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] sel=-
 selection | ctrl+k ctrl+shift+c | focus=side side=SourceControl scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
+selection | ctrl+k ctrl+shift+o | status="Open Folder: type /, ~/, ./ or a path — Tab drills in, Enter opens, Esc closes" +quick_open("" @0 > "")
 selection | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 selection | ctrl+k ctrl+z | status="Undo Replace All: nothing to undo"
 selection | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 sel=- status="Opened 1 scrollback lines as a rendered log"
@@ -569,7 +573,7 @@ selection | ctrl+o | tabs=*● main.rs text=16L#3947f2c8 caret=5:4 sel=- status=
 selection | ctrl+p | status="Go to File: 3 files indexed — Esc to close" +quick_open("" @0 > ".vscode/launch.json")
 selection | ctrl+p # | status="Go to Symbol in Workspace: type to search — Esc to close" +workspace_symbols("" @0 > "")
 selection | ctrl+q | +quit
-selection | ctrl+r | -
+selection | ctrl+r | +list("OpenRecent " @0 > "Folder  <root>")
 selection | ctrl+right | caret=4:19 sel=-
 selection | ctrl+s | status="Saved <root>/main.rs"
 selection | ctrl+shift+- | status="No forward location"
@@ -593,7 +597,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 446 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -821,10 +825,12 @@ explorer | ctrl+k ctrl+i | status="Broadcast input needs at least two terminal p
 explorer | ctrl+k ctrl+j | -
 explorer | ctrl+k ctrl+l | caret=3:8 folded=4-7
 explorer | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
+explorer | ctrl+k ctrl+o | status="Open File: type /, ~/, ./ or a path — Tab completes, Enter opens, Esc closes" +quick_open("" @0 > "")
 explorer | ctrl+k ctrl+q | status="No edits this session"
 explorer | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
 explorer | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
 explorer | ctrl+k ctrl+shift+c | status="Copied relative path: main.rs" clip="main.rs"
+explorer | ctrl+k ctrl+shift+o | status="Open Folder: type /, ~/, ./ or a path — Tab drills in, Enter opens, Esc closes" +quick_open("" @0 > "")
 explorer | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 explorer | ctrl+k ctrl+z | status="Undo Replace All: nothing to undo"
 explorer | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log"
@@ -909,7 +915,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 446 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -1137,10 +1143,12 @@ terminal | ctrl+k ctrl+i | typed=0:"\u{b}\t"
 terminal | ctrl+k ctrl+j | focus=editor panel=hidden typed=0:"\u{b}"
 terminal | ctrl+k ctrl+l | typed=0:"\u{b}\u{c}"
 terminal | ctrl+k ctrl+m | typed=0:"\u{b}\r"
+terminal | ctrl+k ctrl+o | typed=0:"\u{b}\u{f}"
 terminal | ctrl+k ctrl+q | typed=0:"\u{b}\u{11}"
 terminal | ctrl+k ctrl+s | status="Saved <root>/main.rs" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+\ | typed=0:"\u{b}\u{1c}"
 terminal | ctrl+k ctrl+shift+c | status="Nothing selected: drag to select first" typed=0:"\u{b}"
+terminal | ctrl+k ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" typed=0:"\u{b}" +go_to_symbol("" @0 > "")
 terminal | ctrl+k ctrl+t | typed=0:"\u{b}\u{14}"
 terminal | ctrl+k ctrl+z | typed=0:"\u{b}\u{1a}"
 terminal | ctrl+k d | typed=0:"\u{b}d"
@@ -1225,7 +1233,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 446 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1454,10 +1462,12 @@ search | ctrl+k ctrl+i | status="Broadcast input needs at least two terminal pan
 search | ctrl+k ctrl+j | -
 search | ctrl+k ctrl+l | caret=3:8 folded=4-7
 search | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
+search | ctrl+k ctrl+o | status="Open File: type /, ~/, ./ or a path — Tab completes, Enter opens, Esc closes" +quick_open("" @0 > "")
 search | ctrl+k ctrl+q | status="No edits this session"
 search | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
 search | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] search="total" hits=4@0
 search | ctrl+k ctrl+shift+c | side=SourceControl search="total" hits=4@0 scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
+search | ctrl+k ctrl+shift+o | status="Open Folder: type /, ~/, ./ or a path — Tab drills in, Enter opens, Esc closes" +quick_open("" @0 > "")
 search | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 search | ctrl+k ctrl+z | status="Undo Replace All: nothing to undo"
 search | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log" search="total" hits=4@0
@@ -1542,7 +1552,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 446 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1771,10 +1781,12 @@ scm | ctrl+k ctrl+i | status="Broadcast input needs at least two terminal panes 
 scm | ctrl+k ctrl+j | -
 scm | ctrl+k ctrl+l | caret=3:8 folded=4-7
 scm | ctrl+k ctrl+m | status="No bookmarks (Cmd+Opt+Shift+K sets one)"
+scm | ctrl+k ctrl+o | status="Open File: type /, ~/, ./ or a path — Tab completes, Enter opens, Esc closes" +quick_open("" @0 > "")
 scm | ctrl+k ctrl+q | status="No edits this session"
 scm | ctrl+k ctrl+s | +list("KeyboardShortcuts " @0 > "Move Line Up  ·  Alt+↑")
 scm | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k ctrl+shift+c | +menu("Commit & Push" > "Commit & Push")
+scm | ctrl+k ctrl+shift+o | status="Open Folder: type /, ~/, ./ or a path — Tab drills in, Enter opens, Esc closes" +quick_open("" @0 > "")
 scm | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
 scm | ctrl+k ctrl+z | status="Undo Replace All: nothing to undo"
 scm | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1835,7 +1847,7 @@ scm | ctrl+o | -
 scm | ctrl+p | status="Go to File: 4 files indexed — Esc to close" +quick_open("" @0 > ".vscode/launch.json")
 scm | ctrl+p # | status="Go to Symbol in Workspace: type to search — Esc to close" +workspace_symbols("" @0 > "")
 scm | ctrl+q | +quit
-scm | ctrl+r | -
+scm | ctrl+r | +list("OpenRecent " @0 > "Folder  <root>")
 scm | ctrl+right | -
 scm | ctrl+s | status="No change selected to stage"
 scm | ctrl+shift+- | -
@@ -1859,7 +1871,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 446 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -2089,10 +2101,12 @@ palette | ctrl+k ctrl+i | -
 palette | ctrl+k ctrl+j | -
 palette | ctrl+k ctrl+l | -
 palette | ctrl+k ctrl+m | -
+palette | ctrl+k ctrl+o | -
 palette | ctrl+k ctrl+q | -
 palette | ctrl+k ctrl+s | -
 palette | ctrl+k ctrl+shift+\ | -
 palette | ctrl+k ctrl+shift+c | -
+palette | ctrl+k ctrl+shift+o | -
 palette | ctrl+k ctrl+t | -
 palette | ctrl+k ctrl+z | -
 palette | ctrl+k d | ~palette("d" @1 > "Delete Line")
@@ -2409,10 +2423,12 @@ confirm | ctrl+k ctrl+i | -
 confirm | ctrl+k ctrl+j | -
 confirm | ctrl+k ctrl+l | -
 confirm | ctrl+k ctrl+m | -
+confirm | ctrl+k ctrl+o | -
 confirm | ctrl+k ctrl+q | -
 confirm | ctrl+k ctrl+s | -
 confirm | ctrl+k ctrl+shift+\ | -
 confirm | ctrl+k ctrl+shift+c | -
+confirm | ctrl+k ctrl+shift+o | -
 confirm | ctrl+k ctrl+t | -
 confirm | ctrl+k ctrl+z | -
 confirm | ctrl+k d | +quit -unsaved

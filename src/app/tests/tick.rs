@@ -47,6 +47,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.drain_remote_pulls",
     "app.drain_relay_copies",
     "app.sync_file_finder_open_lines",
+    "app.poll_file_finder_paths",
     "app.file_finder.as_mut",
     "app.drain_view_requests",
     "app.drain_hook_requests",

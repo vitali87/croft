@@ -234,6 +234,7 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_terminal_find_key,
         is_editor_replace_key,
         is_file_finder_key,
+        is_open_recent_key,
         is_command_palette_key,
         is_go_to_symbol_key,
         is_focus_breadcrumbs_key,
