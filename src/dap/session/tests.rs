@@ -368,8 +368,10 @@ fn start_debugging_and_reverse_request_protocol() {
     assert!(ok["message"].is_null());
 }
 
-/// DAP counts columns and replacement spans in UTF-16 units. Both
-/// one-based ranges and debugpy's zero-based ranges can start after a dot.
+/// DAP counts columns and replacement spans in UTF-16 units. Adapters use
+/// either zero-based or one-based `start` independently of where the
+/// replacement range ends, and omitted `start` replaces `length` units before
+/// the caret.
 #[test]
 fn repl_completions_preserve_suffixes_utf16_and_adapter_insert_text() {
     let req = completions_request("a\n🙂.it + 1", 6, 17);
@@ -377,27 +379,58 @@ fn repl_completions_preserve_suffixes_utf16_and_adapter_insert_text() {
         req["arguments"],
         json!({"frameId":17,"text":"a\n🙂.it + 1","line":2,"column":6})
     );
-    for start in [3, 4] {
-        let items = parse_completions(&json!({"success":true,"body":{"targets":[
-            {"label":"items(…)","text":"items()","start":start,"length":2,"selectionStart":6},
-            {"label":""},{"type":"field"}
-        ]}}));
+    for (zero_based, start) in [(true, 3), (false, 4)] {
+        let items = parse_completions(
+            &json!({"success":true,"body":{"targets":[
+                {"label":"items(…)","text":"items()","start":start,"length":2,"selectionStart":6},
+                {"label":""},{"type":"field"}
+            ]}}),
+            zero_based,
+        );
         assert_eq!(items.len(), 1);
         assert_eq!(
             items[0].apply("a\n🙂.it + 1", 6),
             Some(("a\n🙂.items() + 1".into(), 10))
         );
     }
-    let suffix =
-        parse_completions(&json!({"success":true,"body":{"targets":[{"label":"ems","text":""}]}}));
+    // Mid-identifier completion extending past the caret preserves surrounding text.
+    for (zero_based, start) in [(true, 4), (false, 5)] {
+        let items = parse_completions(
+            &json!({"success":true,"body":{"targets":[
+                {"label":"items","text":"items","start":start,"length":5}
+            ]}}),
+            zero_based,
+        );
+        assert_eq!(
+            items[0].apply("sum(items)", 6),
+            Some(("sum(items)".into(), 9))
+        );
+    }
+    // Omitted start with non-zero length (e.g. lldb-dap) replaces the prefix before the caret.
+    let prefix = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"items","length":2}]}}),
+        false,
+    );
+    assert_eq!(
+        prefix[0].apply("sum(it)", 6),
+        Some(("sum(items)".into(), 9))
+    );
+    let suffix = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"ems","text":""}]}}),
+        false,
+    );
     assert_eq!(suffix[0].apply("it+1", 2), Some(("items+1".into(), 5)));
     let bad = parse_completions(
         &json!({"success":true,"body":{"targets":[{"label":"bad","start":2,"length":1}]}}),
+        false,
     );
     assert_eq!(bad[0].apply("🙂", 1), None);
     assert!(
-        parse_completions(&json!({"success":false,"body":{"targets":[{"label":"ignored"}]}}))
-            .is_empty()
+        parse_completions(
+            &json!({"success":false,"body":{"targets":[{"label":"ignored"}]}}),
+            false,
+        )
+        .is_empty()
     );
 }
 
@@ -1542,6 +1575,32 @@ fn an_older_stops_exception_reply_does_not_overwrite_the_newer_ones() {
     assert_eq!(seen, ["ValueError: new"]);
 }
 
+/// Write a customized fake DAP script into `dir`, launch it, and poll until
+/// it pauses with at least one stack frame.
+fn launch_fake_dap_paused(dir: &std::path::Path, script: &str) -> (PathBuf, DapSession) {
+    let path = dir.join("fake_dap.py");
+    std::fs::write(&path, script).unwrap();
+    let log = dir.join("requests.jsonl");
+    let mut session = DapSession::launch_with(
+        "python3",
+        &[path.display().to_string(), log.display().to_string()],
+        dir,
+        json!({"type": "request", "command": "launch", "arguments": {}}),
+        BTreeMap::new(),
+    )
+    .expect("fake adapter spawns");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fake never paused"
+        );
+        session.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    (log, session)
+}
+
 /// A fake adapter paused at frame 7 of thread 1 on a line with three
 /// calls (#1543), advertising `supportsStepInTargetsRequest` or not.
 fn step_in_targets_session(supported: bool) -> (tempfile::TempDir, PathBuf, DapSession) {
@@ -1560,26 +1619,7 @@ fn step_in_targets_session(supported: bool) -> (tempfile::TempDir, PathBuf, DapS
         );
     }
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("fake_dap.py");
-    std::fs::write(&path, script).unwrap();
-    let log = tmp.path().join("requests.jsonl");
-    let mut session = DapSession::launch_with(
-        "python3",
-        &[path.display().to_string(), log.display().to_string()],
-        tmp.path(),
-        json!({"type": "request", "command": "launch", "arguments": {}}),
-        BTreeMap::new(),
-    )
-    .expect("fake adapter spawns");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the fake never paused"
-        );
-        session.poll();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let (log, session) = launch_fake_dap_paused(tmp.path(), &script);
     (tmp, log, session)
 }
 
@@ -1608,7 +1648,7 @@ fn step_into_target_handles_supported_no_frame_and_unsupported_adapters() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let targets = loop {
         assert!(std::time::Instant::now() < deadline, "no StepInTargets");
-        if let Some(DapEvent::StepInTargets { targets }) = session
+        if let Some(DapEvent::StepInTargets { targets, .. }) = session
             .poll()
             .into_iter()
             .find(|e| matches!(e, DapEvent::StepInTargets { .. }))
@@ -2546,23 +2586,7 @@ pub(crate) fn goto_targets_session(
             r#""supportsHitConditionalBreakpoints": True, "supportsGotoTargetsRequest": True"#,
         );
     }
-    let path = tmp.path().join("fake_dap.py");
-    std::fs::write(&path, script).unwrap();
-    let log = tmp.path().join("requests.jsonl");
-    let mut session = DapSession::launch_with(
-        "python3",
-        &[path.display().to_string(), log.display().to_string()],
-        tmp.path(),
-        json!({"type": "request", "command": "launch", "arguments": {}}),
-        BTreeMap::new(),
-    )
-    .expect("fake adapter spawns");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
-        assert!(std::time::Instant::now() < deadline, "fake never paused");
-        session.poll();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let (log, session) = launch_fake_dap_paused(tmp.path(), &script);
     (tmp, src, log, session)
 }
 
@@ -2624,7 +2648,7 @@ fn jump_to_cursor_ignores_stale_target_after_reselecting_a_frame() {
         false,
         &mut Vec::new(),
     );
-    assert!(session.goto_seq.is_none());
+    assert!(!session.goto_in_flight());
     session.capabilities = Value::Null;
     assert_eq!(
         session.request_goto_targets(&src, 7),
@@ -2636,6 +2660,105 @@ fn jump_to_cursor_ignores_stale_target_after_reselecting_a_frame() {
             .iter()
             .all(|r| r["command"] != "goto" && r["command"] != "gotoTargets")
     );
+}
+
+/// #1403: Jump to Cursor retires pending `stepInTargets` lookups, blocks
+/// overlapping Step Into Target / Run to Cursor / second jumps until the jump
+/// settles, and preserves sent `goto` refusal tracking across frame switches.
+#[test]
+fn jump_to_cursor_coordinates_step_in_targets_frame_switches_and_run_to_cursor() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, _log, mut session) = goto_targets_session(true, false);
+    session.capabilities = json!({
+        "supportsGotoTargetsRequest": true,
+        "supportsStepInTargetsRequest": true,
+    });
+
+    // Pending stepInTargets is retired when a jump is requested, and a new
+    // stepInTargets request is refused while gotoTargets is pending.
+    let orig_inspection = session.inspection;
+    session.step_in_targets_pending = Some((8100, orig_inspection));
+    assert_eq!(session.request_goto_targets(&src, 7), GotoTargetsAsk::Sent);
+    assert!(session.step_in_targets_pending.is_none());
+    assert_eq!(
+        session.request_step_in_targets(),
+        StepInTargetsAsk::JumpInProgress
+    );
+    let mut events = Vec::new();
+    session.handle_message(
+        json!({"type":"response","command":"stepInTargets","request_seq":8100,
+            "success":true,"body":{"targets":[{"id":1,"label":"f()"}]}}),
+        false,
+        &mut events,
+    );
+    assert!(events.is_empty(), "retired stepInTargets must be ignored");
+
+    // Once `goto` is sent, switching frames preserves ownership of it:
+    // overlapping jumps and Run to Cursor stay blocked, and refusal still fires.
+    session.goto_targets_pending = None;
+    session.goto_state = GotoState::AwaitingResponse { seq: 8200, line: 6 };
+    session.load_frame(7);
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::InProgress
+    );
+    assert_eq!(
+        session.request_step_in_targets(),
+        StepInTargetsAsk::JumpInProgress
+    );
+    session.run_to_cursor(&src, 4);
+    assert!(session.run_to.is_none(), "run_to must not arm during goto");
+    session.handle_message(
+        json!({"type":"response","command":"goto","request_seq":8200,
+            "success":false,"message":"invalid"}),
+        false,
+        &mut events,
+    );
+    assert!(
+        matches!(events.as_slice(), [DapEvent::GotoRejected { line: 6 }]),
+        "frame switch must not drop goto refusal: {events:?}"
+    );
+    assert!(!session.goto_in_flight());
+
+    // A successful `goto` response keeps guarding until the resulting `stopped`
+    // event reconciles the new pause, and a stale stepInTargets reply after
+    // that stop is ignored.
+    session.goto_state = GotoState::AwaitingResponse { seq: 8201, line: 7 };
+    events.clear();
+    session.handle_message(
+        json!({"type":"response","command":"goto","request_seq":8201,"success":true}),
+        false,
+        &mut events,
+    );
+    assert_eq!(session.goto_state, GotoState::AwaitingStop);
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::InProgress
+    );
+    session.run_to_cursor(&src, 4);
+    assert!(
+        session.run_to.is_none(),
+        "run_to must not arm while awaiting goto stop"
+    );
+    session.step_in_targets_pending = Some((8300, orig_inspection));
+    session.handle_message(
+        json!({"type":"event","event":"stopped","body":{"reason":"goto","threadId":1}}),
+        false,
+        &mut events,
+    );
+    assert_eq!(session.goto_state, GotoState::Idle);
+    assert!(session.step_in_targets_pending.is_none());
+    events.clear();
+    session.handle_message(
+        json!({"type":"response","command":"stepInTargets","request_seq":8300,
+            "success":true,"body":{"targets":[]}}),
+        false,
+        &mut events,
+    );
+    assert!(events.is_empty(), "post-stop stepInTargets must be ignored");
+    session.disconnect();
 }
 
 /// #1403 negative: without `supportsGotoTargetsRequest`, Jump to Cursor

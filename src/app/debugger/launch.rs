@@ -126,6 +126,10 @@ impl App {
         use crate::dap::session::SessionPhase;
         if let Some(session) = self.debug.sessions.focused_mut() {
             if session.phase == SessionPhase::Stopped {
+                if session.goto_in_flight() {
+                    self.status = String::from("Wait for Jump to Cursor to finish");
+                    return;
+                }
                 session.continue_execution();
                 self.debug.revealed_stop = None;
                 self.clear_all_stop_lines();

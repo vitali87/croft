@@ -1580,6 +1580,55 @@ fn hosted_pane_greeting_preserves_output_exit_code_and_osc_token() {
     assert_eq!(link.backend.try_exit(true), Some(Some(7)));
 }
 
+#[test]
+fn hosted_reader_handles_split_frames_small_reads_and_control_exit() {
+    use crate::session_host::{Control, encode_bytes_frame, encode_control_frame};
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("split.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let host = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut hello = [0u8; 512];
+        let _ = conn.read(&mut hello);
+        conn.write_all(&encode_control_frame(&Control::PaneInfo {
+            pid: 9001,
+            osc_token: None,
+        }))
+        .unwrap();
+        // Send a non-Exit control frame followed by a frame split mid-header
+        // and mid-payload, then an Exit frame.
+        conn.write_all(&encode_control_frame(&Control::ServerHello {
+            version: String::from("0.1.0"),
+        }))
+        .unwrap();
+        let data_frame = encode_bytes_frame(b"hello-world");
+        conn.write_all(&data_frame[..3]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        conn.write_all(&data_frame[3..8]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        conn.write_all(&data_frame[8..]).unwrap();
+        let exit_frame = encode_control_frame(&Control::Exit { code: 42 });
+        conn.write_all(&exit_frame[..2]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        conn.write_all(&exit_frame[2..]).unwrap();
+    });
+
+    let mut link = PaneLink::attach(&socket, 80, 24).unwrap();
+    let mut got = Vec::new();
+    let mut small = [0u8; 3];
+    loop {
+        match link.reader.read_chunk(&mut small).unwrap() {
+            Some(0) => break,
+            Some(n) => got.extend_from_slice(&small[..n]),
+            None => {}
+        }
+    }
+    host.join().unwrap();
+    assert_eq!(got, b"hello-world");
+    assert_eq!(link.backend.try_exit(true), Some(Some(42)));
+}
+
 /// #2553: a signal that lands while croft waits for a pane host's greeting
 /// is not the host's answer. A socket read with a timeout is never
 /// restarted, whatever the handler asks, so it failed with "Interrupted

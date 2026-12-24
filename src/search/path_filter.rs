@@ -11,6 +11,8 @@ use super::*;
 /// don't have to remember to prefix `**/`.
 #[derive(Clone, Debug, Default)]
 pub struct PathFilter {
+    /// An exact Find in Folder directory, independent of the current root.
+    folder: Option<PathBuf>,
     include: Option<GlobSet>,
     /// The include globs that name a folder (#958): those whose last part
     /// has no wildcard, such as `tests` or `src/widgets`. They also admit
@@ -43,8 +45,20 @@ pub(super) fn compile_glob(pat: &str) -> Option<Glob> {
     Glob::new(&expanded).ok()
 }
 
+/// A single directory URL is an exact scope, even if the path contains
+/// commas, glob syntax or non-UTF-8 bytes (#1028).
+fn literal_folder(raw: &str) -> Option<PathBuf> {
+    if !raw.starts_with("file:///") || !raw.ends_with('/') {
+        return None;
+    }
+    url::Url::parse(raw).ok()?.to_file_path().ok()
+}
+
 /// The entries of a glob list that don't compile, for the panel to name.
 pub fn invalid_globs(raw: &str) -> Vec<&str> {
+    if literal_folder(raw).is_some() {
+        return Vec::new();
+    }
     split_globs(raw)
         .filter(|p| compile_glob(p).is_none())
         .collect()
@@ -100,7 +114,10 @@ impl PathFilter {
     /// Compile a filter from the raw include/exclude input strings. An empty
     /// (or all-whitespace) string disables that side of the filter.
     pub fn new(include: &str, exclude: &str) -> Self {
+        let folder = literal_folder(include);
+        let include = if folder.is_some() { "" } else { include };
         Self {
+            folder,
             include: build_glob_set(include, true),
             include_dirs: build_glob_set_of(include, false, names_a_folder),
             exclude: build_glob_set(exclude, false),
@@ -110,7 +127,7 @@ impl PathFilter {
     /// True when no include and no exclude globs are active, so the walker can
     /// skip the per-file relative-path work entirely.
     pub fn is_empty(&self) -> bool {
-        self.include.is_none() && self.exclude.is_none()
+        self.folder.is_none() && self.include.is_none() && self.exclude.is_none()
     }
 
     /// Decide whether `path` (under `root`) should be searched. Matching is
@@ -123,6 +140,13 @@ impl PathFilter {
     /// is only looked for inside the workspace: a file outside it (an open
     /// buffer elsewhere) is not let in by a folder above the workspace.
     pub fn allows(&self, root: &Path, path: &Path) -> bool {
+        if self
+            .folder
+            .as_ref()
+            .is_some_and(|dir| !path.starts_with(dir))
+        {
+            return false;
+        }
         let inside = path.strip_prefix(root).ok();
         let rel = inside.unwrap_or(path);
         if let Some(inc) = &self.include

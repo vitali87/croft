@@ -17,6 +17,9 @@ impl App {
             return;
         };
         match self.debug.sessions.focused_mut() {
+            Some(session) if session.has_pending_jump() => {
+                self.status = String::from("Wait for Jump to Cursor to finish");
+            }
             Some(session) if session.stopped_thread.is_some() => {
                 session.run_to_cursor(&path, line);
                 self.status = format!("Running to line {line}");
@@ -103,6 +106,9 @@ impl App {
         }
         match session.request_step_in_targets() {
             StepInTargetsAsk::Sent => {}
+            StepInTargetsAsk::JumpInProgress => {
+                self.status = String::from("Wait for Jump to Cursor to finish");
+            }
             StepInTargetsAsk::NoFrame => {
                 self.status =
                     String::from("The paused frame is still loading; try Step Into Target again");
@@ -118,8 +124,21 @@ impl App {
 
     /// The adapter's answer to Step Into Target: nothing to choose between
     /// steps in plainly, one target steps into it, several open a picker.
-    pub(in crate::app) fn offer_step_in_targets(&mut self, targets: Vec<(i64, String)>) {
+    /// Dropped if the originating paused inspection has been superseded.
+    pub(in crate::app) fn offer_step_in_targets(
+        &mut self,
+        targets: Vec<(i64, String)>,
+        inspection: u64,
+    ) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        if !self
+            .debug
+            .sessions
+            .focused()
+            .is_some_and(|s| s.matches_step_in_inspection(inspection))
+        {
+            return;
+        }
         match targets.as_slice() {
             [] => self.debug_step_into(None),
             [(id, _)] => self.debug_step_into(Some(*id)),
@@ -132,7 +151,11 @@ impl App {
                     })
                     .collect();
                 self.open_list_picker(
-                    ListPicker::new(ListPurpose::StepInTarget, "Step Into Target", rows),
+                    ListPicker::new(
+                        ListPurpose::StepInTarget { inspection },
+                        "Step Into Target",
+                        rows,
+                    ),
                     "",
                 );
             }
@@ -144,6 +167,10 @@ impl App {
         match target {
             Some(id) => {
                 if let Some(session) = self.debug.sessions.focused_mut() {
+                    if session.goto_in_flight() {
+                        self.status = String::from("Wait for Jump to Cursor to finish");
+                        return;
+                    }
                     session.step_in_target(id);
                     self.debug.revealed_stop = None;
                     self.clear_all_stop_lines();
@@ -157,6 +184,10 @@ impl App {
     /// F10/F11/Shift+F11: step the paused thread (`next` / `stepIn` / `stepOut`).
     pub fn debug_step(&mut self, command: &str) {
         if let Some(session) = self.debug.sessions.focused_mut() {
+            if session.goto_in_flight() {
+                self.status = String::from("Wait for Jump to Cursor to finish");
+                return;
+            }
             session.step(command);
             self.debug.revealed_stop = None;
             self.clear_all_stop_lines();

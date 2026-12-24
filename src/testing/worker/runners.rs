@@ -23,9 +23,13 @@ pub(super) fn runners_of_file(file: &Path) -> &'static [Runner] {
         "rs" => &[Runner::Cargo],
         "py" => &[Runner::Pytest],
         "go" => &[Runner::Go],
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => {
-            &[Runner::Vitest, Runner::Jest]
-        }
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => &[
+            Runner::Vitest,
+            Runner::Jest,
+            Runner::NodeTest,
+            Runner::Mocha,
+            Runner::NpmScript,
+        ],
         "ql" | "qlref" | "expected" => &[Runner::Codeql],
         _ => &[],
     }

@@ -8,7 +8,8 @@
 //! pulls the image, starts a container with the workspace mounted, runs
 //! `postCreateCommand` once, installs a croft binary into it the way
 //! `croft <host>` provisions a remote (a static musl cross-build when the
-//! toolchain is there), then runs `postAttachCommand` before opening croft on this terminal.
+//! toolchain is there), syncs user settings, then runs `postAttachCommand`
+//! before opening croft on this terminal.
 //!
 //! The container is labelled with the workspace path, the config name and a
 //! hash of the config, so the next run reattaches to that config's container
@@ -26,6 +27,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+pub(crate) mod config;
 
 /// Where the binary goes inside the container.
 const CONTAINER_BINARY: &str = "/usr/local/bin/croft";
@@ -1148,14 +1151,21 @@ pub fn up_and_attach(root: &Path, name: Option<&str>, rebuild: bool) -> Result<(
         );
     }
 
+    let dismissed = config::push(&root, &dc, &container);
     run_post_attach(&dc, &root, &container)?;
 
-    let status = docker(&exec_args(
+    let mut args = exec_args(
         &dc,
         &container,
         &[CONTAINER_BINARY.into(), dc.workspace_folder.clone()],
         true,
-    ))?;
+    );
+    if dismissed {
+        // Only this TTY inherits the user's choice. Do not add a
+        // user-only preference to the shared config projection.
+        args.splice(2..2, ["-e".into(), format!("{}=1", config::DISMISS_ENV)]);
+    }
+    let status = docker(&args)?;
     step(&format!(
         "left the container running; `docker rm -f {}` removes it",
         &container[..container.len().min(12)]
