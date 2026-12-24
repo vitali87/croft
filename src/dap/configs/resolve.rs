@@ -11,6 +11,7 @@ pub fn adapter_for_type(type_name: &str) -> Option<AdapterKind> {
         "python" | "debugpy" => Some(AdapterKind::Debugpy),
         "lldb" | "lldb-dap" | "cppdbg" | "codelldb" => Some(AdapterKind::LldbDap),
         "go" => Some(AdapterKind::Delve),
+        "coreclr" | "clr" | "dotnet" | "netcoredbg" => Some(AdapterKind::Netcoredbg),
         "node" | "pwa-node" | "node-terminal" | "javascript" => Some(AdapterKind::JsDebug),
         // js-debug drives Chrome and Edge itself (#1410).
         t if browser_type(t).is_some() => Some(AdapterKind::JsDebug),
@@ -229,7 +230,10 @@ pub fn resolve(cfg: &DebugConfig, ctx: &SubstCtx) -> Result<ResolvedConfig, Stri
         post_debug_task: get_str("postDebugTask"),
         stop_on_entry: obj
             .get("stopOnEntry")
-            .or_else(|| obj.get("stopAtEntry").filter(|_| cppdbg))
+            .or_else(|| {
+                obj.get("stopAtEntry")
+                    .filter(|_| cppdbg || kind == AdapterKind::Netcoredbg)
+            })
             .and_then(Value::as_bool)
             .unwrap_or(false),
         port,

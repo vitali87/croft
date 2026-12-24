@@ -10,6 +10,7 @@
 
 pub mod codeqltest;
 pub mod coverage;
+pub mod dotnet;
 pub mod failure_site;
 pub mod gotest;
 pub mod locate;

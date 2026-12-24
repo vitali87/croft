@@ -119,7 +119,9 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
             }
         }
         // Refused before any argv is built (see run_coverage).
-        Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => Vec::new(),
+        Runner::Dotnet | Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
+            Vec::new()
+        }
     }
 }
 
@@ -179,7 +181,9 @@ pub(super) fn coverage_args(runner: Runner, dir: &Path) -> Vec<String> {
         }
         // A Go cover profile, turned into `report` once the run ends.
         Runner::Go => vec![format!("-coverprofile={}", go_cover_profile(dir).display())],
-        Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => Vec::new(),
+        Runner::Dotnet | Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
+            Vec::new()
+        }
     }
 }
 
@@ -290,9 +294,10 @@ pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static 
                 String::from("npm install -D @vitest/coverage-v8")
             },
         )),
-        // Coverage is built into `go test`; CodeQL and lightweight JS runners have none to install.
+        // Coverage is built into `go test`; CodeQL, .NET and lightweight JS runners have none to install.
         Runner::Jest
         | Runner::Go
+        | Runner::Dotnet
         | Runner::Codeql
         | Runner::NodeTest
         | Runner::Mocha
@@ -318,6 +323,7 @@ pub(super) fn coverage_tool_present(runner: Runner, root: &Path) -> bool {
         }),
         Runner::Jest
         | Runner::Go
+        | Runner::Dotnet
         | Runner::Codeql
         | Runner::NodeTest
         | Runner::Mocha
@@ -345,6 +351,7 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
     };
     // Runners without an integrated LCOV emitter say so cleanly.
     if let Some(label) = match runner {
+        Runner::Dotnet => Some(".NET tests"),
         Runner::Codeql => Some("CodeQL tests"),
         Runner::NodeTest => Some("node:test"),
         Runner::Mocha => Some("Mocha"),
@@ -422,7 +429,9 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
                 .map(|s| s.target),
         ),
         Runner::Go => run_go(tx, root, &args),
-        Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => None,
+        Runner::Dotnet | Runner::Codeql | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
+            None
+        }
     }
     .unwrap_or(false);
     let lcov = if runner == Runner::Go {

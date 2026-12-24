@@ -32,11 +32,11 @@ pub(super) type PendingTestDebug = (
     PathBuf,
 );
 
-/// A CodeLLDB `cargo` launch building its program on a background thread
+/// A CodeLLDB or .NET launch building its program on a background thread
 /// (#1392): the receiver for the executable (or the build error), the
 /// config to launch with it, the slot it launches into, and the workspace
 /// root it builds for (so a re-root mid-build discards the binary).
-pub(super) type PendingCargoLaunch = (
+pub(super) type PendingProgramLaunch = (
     std::sync::mpsc::Receiver<Result<PathBuf, String>>,
     Box<crate::dap::configs::ResolvedConfig>,
     LaunchSlot,
@@ -3812,6 +3812,11 @@ pub(super) fn file_test_suite(
                 format!("./{}", dir.replace('\\', "/"))
             })
         }
+        Runner::Dotnet => path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from),
         Runner::Cargo => {
             // Relative to the package the file belongs to: in a workspace,
             // `crates/foo/src/parse.rs` is module `parse`.

@@ -21,10 +21,11 @@ pub enum DraftField {
 
 /// The adapters the flow offers: `(type, label)`, the type as written into
 /// launch.json. One per [`AdapterKind`], so every choice resolves.
-pub const DRAFT_TYPES: [(&str, &str); 4] = [
+pub const DRAFT_TYPES: [(&str, &str); 5] = [
     ("python", "Python — debugpy"),
     ("lldb", "Rust / C / C++ — lldb-dap"),
     ("go", "Go — delve"),
+    ("coreclr", ".NET / C# — netcoredbg"),
     ("node", "JavaScript / TypeScript — Node"),
 ];
 
@@ -114,6 +115,9 @@ impl ConfigDraft {
             DraftField::Program => match adapter_for_type(&self.type_name) {
                 Some(AdapterKind::LldbDap) => String::from("${workspaceFolder}/target/debug/"),
                 Some(AdapterKind::Delve) => String::from("${workspaceFolder}"),
+                Some(AdapterKind::Netcoredbg) => {
+                    String::from("${workspaceFolder}/bin/Debug/net8.0/app.dll")
+                }
                 _ => String::from("${file}"),
             },
             DraftField::Cwd => String::from("${workspaceFolder}"),

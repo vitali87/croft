@@ -260,20 +260,21 @@ pub fn root_markers(lang: Language) -> &'static [&'static str] {
 /// project names like `Demo.csproj`, read only this directory, once for
 /// all suffixes. A folder with that suffix is not a project file.
 pub(crate) fn has_root_marker(dir: &std::path::Path, markers: &[&str]) -> bool {
-    let mut patterns = false;
-    for marker in markers {
-        if marker.starts_with("*.") {
-            patterns = true;
-        } else if dir.join(marker).exists() {
-            return true;
-        }
-    }
-    patterns
+    markers
+        .iter()
+        .any(|m| !m.starts_with("*.") && dir.join(m).exists())
+        || has_suffix_marker(dir, markers)
+}
+
+/// Check all `*.ext` file markers in one pass, shared with test discovery.
+pub(crate) fn has_suffix_marker(dir: &std::path::Path, markers: &[impl AsRef<str>]) -> bool {
+    markers.iter().any(|m| m.as_ref().starts_with("*."))
         && std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
                 let name = entry.file_name();
                 markers
                     .iter()
+                    .map(AsRef::as_ref)
                     .filter(|m| m.starts_with("*."))
                     .any(|m| name.as_encoded_bytes().ends_with(&m.as_bytes()[1..]))
                     && entry.path().is_file()

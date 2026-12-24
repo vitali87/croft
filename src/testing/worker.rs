@@ -32,6 +32,7 @@ mod control;
 mod coverage;
 pub(crate) use coverage::refresh_coverage_install;
 mod discovery;
+mod dotnet;
 mod go_and_codeql;
 mod handle;
 mod js_args;
@@ -51,6 +52,7 @@ use commands::*;
 pub use coverage::CoverageScope;
 use coverage::*;
 use discovery::*;
+use dotnet::*;
 use go_and_codeql::*;
 use js_args::*;
 use main_loop::*;
@@ -78,6 +80,7 @@ pub enum Runner {
     Mocha,
     NpmScript,
     Go,
+    Dotnet,
     Codeql,
 }
 

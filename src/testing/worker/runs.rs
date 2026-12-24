@@ -53,6 +53,7 @@ pub(super) fn run_all_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
             None,
         ),
         Runner::Go => run_go(tx, root, &[String::from("./...")]),
+        Runner::Dotnet => run_dotnet(tx, root, &crate::testing::dotnet::all_args()),
         Runner::Codeql => {
             let packs = crate::testing::codeqltest::test_packs(root, &codeql_markers());
             match crate::testing::codeqltest::all_args(root, &packs) {
@@ -307,6 +308,7 @@ pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str
             }
         }
         Runner::Go => run_go(tx, root, &crate::testing::gotest::one_args(name)),
+        Runner::Dotnet => run_dotnet(tx, root, &crate::testing::dotnet::one_args(name)),
         Runner::Codeql => run_codeql(tx, root, &crate::testing::codeqltest::select_args(name)),
     }
     .unwrap_or(false)
@@ -403,6 +405,11 @@ pub(super) fn run_filter_in(
             tx,
             root,
             &crate::testing::gotest::filter_args(pattern, suite),
+        ),
+        Runner::Dotnet => run_dotnet(
+            tx,
+            root,
+            &crate::testing::dotnet::filter_args(pattern, suite),
         ),
         // A suite is its folder; any other filter is taken as the path (or
         // id) of what to run.

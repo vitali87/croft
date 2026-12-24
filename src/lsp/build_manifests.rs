@@ -44,6 +44,7 @@ const BUNDLED_PATHS: &[&str] = &[
     "assets/extensions/dap-lldb/extension.toml",
     "assets/extensions/dap-js/extension.toml",
     "assets/extensions/dap-go/extension.toml",
+    "assets/extensions/dap-dotnet/extension.toml",
     "assets/extensions/test-cargo/extension.toml",
     "assets/extensions/test-vitest/extension.toml",
     "assets/extensions/test-jest/extension.toml",
@@ -51,6 +52,7 @@ const BUNDLED_PATHS: &[&str] = &[
     "assets/extensions/test-mocha/extension.toml",
     "assets/extensions/test-pytest/extension.toml",
     "assets/extensions/test-go/extension.toml",
+    "assets/extensions/test-dotnet/extension.toml",
     "assets/extensions/themes/extension.toml",
 ];
 
@@ -136,6 +138,7 @@ enum AdapterKindDecl {
     Lldb,
     JsDebug,
     Delve,
+    Netcoredbg,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +163,7 @@ enum RunnerKindDecl {
     Mocha,
     Go,
     Codeql,
+    Dotnet,
 }
 
 #[derive(Deserialize)]
@@ -812,6 +816,7 @@ fn emit_manifest(out: &mut String, m: &Manifest) {
                 AdapterKindDecl::Lldb => "AdapterKindDecl::Lldb",
                 AdapterKindDecl::JsDebug => "AdapterKindDecl::JsDebug",
                 AdapterKindDecl::Delve => "AdapterKindDecl::Delve",
+                AdapterKindDecl::Netcoredbg => "AdapterKindDecl::Netcoredbg",
             });
             out.push_str(", extensions: ");
             emit_str_vec(out, &d.extensions);
@@ -840,6 +845,7 @@ fn emit_manifest(out: &mut String, m: &Manifest) {
                 RunnerKindDecl::Mocha => "RunnerKindDecl::Mocha",
                 RunnerKindDecl::Go => "RunnerKindDecl::Go",
                 RunnerKindDecl::Codeql => "RunnerKindDecl::Codeql",
+                RunnerKindDecl::Dotnet => "RunnerKindDecl::Dotnet",
             });
             out.push_str(", markers: ");
             emit_str_vec(out, &r.markers);

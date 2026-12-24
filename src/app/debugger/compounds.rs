@@ -256,12 +256,12 @@ impl App {
         // `Launched` unconditionally counted members that never started and
         // made "N of M started" name an N the user does not have.
         let before = self.debug.sessions.len();
-        let building = self.pending_cargo_launches.len();
+        let building = self.pending_program_launches.len();
         let preparing = self.parked_setup_launches();
         self.launch_resolved_into_set(rc);
         if self.debug.sessions.len() > before {
             MemberOutcome::Launched
-        } else if self.pending_cargo_launches.len() > building {
+        } else if self.pending_program_launches.len() > building {
             MemberOutcome::Building
         } else if self.parked_setup_launches() > preparing {
             MemberOutcome::Preparing
