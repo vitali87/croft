@@ -265,13 +265,29 @@ where
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
 }
 
-/// Parse a VS Code-compatible `.code-workspace` file (#163): tolerant of
-/// `//` comments (the keybindings.json treatment), `folders[].path`
-/// resolved against the file's directory, `name` and `settings`/`launch`/
-/// `tasks` sections ignored (croft's settings are global). Returns the
-/// resolved folder list in file order; empty folders is an error — a
-/// workspace names at least one folder.
+/// The definition explicitly opened from a `.code-workspace` file.
+/// The first folder is the primary root, even in a single-folder file.
+#[derive(Debug, Clone)]
+pub struct WorkspaceFile {
+    pub path: PathBuf,
+    pub folders: Vec<PathBuf>,
+    /// Explicit folder labels keyed by resolved path, independent of
+    /// missing, duplicate or subsequently removed folders.
+    pub names: std::collections::BTreeMap<PathBuf, String>,
+    /// The workspace-level launch.json object, with inputs and compounds.
+    pub launch: Option<serde_json::Value>,
+}
+
+/// Return just the resolved folder list, in file order (#163).
+#[cfg(test)]
 pub fn parse_workspace_file(path: &Path) -> Result<Vec<PathBuf>, String> {
+    read_workspace_file(path).map(|w| w.folders)
+}
+
+/// Read a JSONC workspace. Resolve folder paths against its directory
+/// and retain their names and the launch block for the debugger (#1425).
+/// An empty folder list is invalid. Settings and tasks remain separate.
+pub fn read_workspace_file(path: &Path) -> Result<WorkspaceFile, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     // `crate::jsonc::strip_jsonc` walks CHARS. The copy that used to live
     // here walked BYTES and rebuilt every multi-byte character as mojibake,
@@ -289,6 +305,7 @@ pub fn parse_workspace_file(path: &Path) -> Result<Vec<PathBuf>, String> {
         .and_then(|f| f.as_array())
         .ok_or_else(|| format!("{}: no folders array", path.display()))?;
     let mut out = Vec::new();
+    let mut names = std::collections::BTreeMap::new();
     for f in folders {
         // An entry without a string `path` is a malformed FILE, not a
         // skippable row: silently dropping it would open a partial
@@ -297,12 +314,27 @@ pub fn parse_workspace_file(path: &Path) -> Result<Vec<PathBuf>, String> {
             .get("path")
             .and_then(|p| p.as_str())
             .ok_or_else(|| format!("{}: folder entry without a path", path.display()))?;
-        out.push(resolve_folder(base, p));
+        let root = resolve_folder(base, p);
+        if let Some(name) = f
+            .get("name")
+            .and_then(|n| n.as_str())
+            .filter(|n| !n.trim().is_empty())
+        {
+            names
+                .entry(root.clone())
+                .or_insert_with(|| name.to_string());
+        }
+        out.push(root);
     }
     if out.is_empty() {
         return Err(format!("{}: no folders", path.display()));
     }
-    Ok(out)
+    Ok(WorkspaceFile {
+        path: path.to_path_buf(),
+        folders: out,
+        names,
+        launch: v.get("launch").filter(|v| v.is_object()).cloned(),
+    })
 }
 
 /// A `folders[].path` as it opens: against the workspace file's directory

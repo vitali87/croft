@@ -57,7 +57,7 @@ impl Cli {
                 match crate::remote::launch_croft(&host, path.as_deref(), solo)? {
                     crate::remote::RemoteOutcome::ReturnToLocal => {
                         let cwd = std::env::current_dir().context("resolving workspace path")?;
-                        crate::app::run(cwd, None, None, None, false, Vec::new())
+                        crate::app::run(cwd, None, None, None, false, None)
                     }
                     crate::remote::RemoteOutcome::Exited => Ok(()),
                 }
@@ -196,7 +196,7 @@ impl Cli {
                 }
                 crate::pr_review::set_startup_pr(selector);
                 let cwd = std::env::current_dir()?;
-                crate::app::run(cwd, None, None, None, false, Vec::new())
+                crate::app::run(cwd, None, None, None, false, None)
             }
             Some(CliCommand::Demo { tour }) => {
                 if let Some(path) = tour {
@@ -210,7 +210,7 @@ impl Cli {
                 }
                 crate::tour::request_startup_demo();
                 let cwd = std::env::current_dir()?;
-                crate::app::run(cwd, None, None, None, false, Vec::new())
+                crate::app::run(cwd, None, None, None, false, None)
             }
             Some(CliCommand::View { path, as_ext }) => {
                 // Printed and exited here rather than returned: an `Err` out
@@ -677,12 +677,12 @@ impl Cli {
                 let LaunchWorkspace {
                     root: path,
                     open_file,
-                    folders,
+                    workspace,
                     open_at,
                 } = resolve_launch_workspace(&path, self.open_file, &cwd)?;
                 if !self.inner_hosted
                     && open_at.is_none()
-                    && folders.is_empty()
+                    && workspace.is_none()
                     && std::io::IsTerminal::is_terminal(&std::io::stdin())
                     && std::io::IsTerminal::is_terminal(&std::io::stdout())
                     && let Some(persist_on_close) = crate::cloud::auto_host_persist_on_close()
@@ -701,7 +701,7 @@ impl Cli {
                     open_file,
                     open_at,
                     self.zen,
-                    folders,
+                    workspace,
                 )
             }
         }

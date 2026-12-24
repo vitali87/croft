@@ -48,14 +48,27 @@ impl App {
         // display list and drops a lower-precedence duplicate by
         // name, which is the very entry a `.vscode` compound
         // naming that name has to bind.
-        let all = crate::dap::configs::discover_configs_all(&self.active_workspace_root());
+        let root = compound
+            .root
+            .clone()
+            .unwrap_or_else(|| self.active_workspace_root());
+        let all = if compound.source == crate::dap::configs::WORKSPACE_LAUNCH {
+            self.debug_entries().0
+        } else {
+            let mut entries = crate::dap::configs::discover_configs_all(&root);
+            for entry in &mut entries {
+                entry.root = Some(root.clone());
+            }
+            entries
+        };
         let folders = self.workspace_folders();
         // Every `${input:…}` the members and the compound's task use is asked
         // once, up front, and shared (#1424).
-        if let Ok(members) = crate::dap::configs::resolve_compound(compound, &all, &folders) {
+        let resolved = crate::dap::configs::resolve_compound(compound, &all, &folders);
+        if let Ok(members) = &resolved {
             let mut refs = Vec::new();
             let mut defs = Vec::new();
-            for m in &members {
+            for m in members {
                 for r in m.input_refs() {
                     if !refs.contains(&r) {
                         refs.push(r);
@@ -64,7 +77,7 @@ impl App {
                 defs.extend(m.inputs.iter().cloned());
             }
             if let Some(label) = &compound.pre_launch_task {
-                self.task_inputs(label, &mut refs, &mut defs);
+                self.task_inputs(&root, label, &mut refs, &mut defs);
             }
             let then = InputThen::Compound(Box::new(compound.clone()));
             match self.ask_inputs(&refs, &defs, &compound.answers, then) {
@@ -83,7 +96,7 @@ impl App {
         // multi-session limit for a one-member compound cites
         // a limitation that does not apply and tells the user
         // something false about their own launch.json.
-        match crate::dap::configs::resolve_compound(compound, &all, &folders) {
+        match resolved {
             Err(e) => self.debug_error(e),
             // A one-member compound carrying keys croft does
             // not honour is REFUSED rather than launched.
@@ -168,7 +181,7 @@ impl App {
                     // own task already gets. Chained rather
                     // than merged: the member may declare a
                     // task too, and VS Code runs both.
-                    Some(task) => self.launch_after_compound_task(&task, cfg),
+                    Some(task) => self.launch_after_compound_task(&task, cfg, root),
                     None => self.launch_debug_config(&cfg),
                 }
             }
@@ -191,6 +204,7 @@ impl App {
                 match compound.pre_launch_task.clone() {
                     Some(task) => self.launch_after_compound_task_all(
                         &task,
+                        root,
                         members,
                         label,
                         compound.stop_all,
@@ -241,7 +255,7 @@ impl App {
                 .entry("__workspaceFolder")
                 .or_insert_with(|| serde_json::json!(root.to_string_lossy()));
         }
-        self.record_post_debug_task(&rc);
+        self.record_post_debug_task(&rc, &root);
         if rc.pre_launch_task.is_some() {
             // NOT launched. Running it anyway would debug whatever the last
             // build left behind, which is exactly what the single-member path
@@ -278,13 +292,13 @@ impl App {
     pub(in crate::app) fn launch_after_compound_task_all(
         &mut self,
         task_label: &str,
+        root: PathBuf,
         members: Vec<crate::dap::configs::DebugConfig>,
         compound: String,
         stop_all: bool,
     ) {
         self.debug_stop();
         self.supersede_waiting_launches();
-        let root = self.active_workspace_root();
         let tasks = crate::tasks::discover_tasks(&root);
         let task = match crate::tasks::find_task(tasks, task_label) {
             Ok(task) => task,
@@ -302,17 +316,16 @@ impl App {
             .unwrap_or_default();
         let task = with_answers(task, &answers);
         let command = self
-            .task_command_line(&task)
+            .task_command_line_in(&task, root.clone())
             .unwrap_or_else(|_| task.command.clone());
         let step = PendingLaunchStep::Members(Box::new(CompoundLaunch {
             members,
             compound,
             stop_all,
         }));
-        let folder = self.active_workspace_root();
         self.park_launch_behind(
             task,
-            folder,
+            root,
             command,
             step,
             "compound preLaunchTask",
@@ -585,13 +598,13 @@ impl App {
         &mut self,
         task_label: &str,
         member: crate::dap::configs::DebugConfig,
+        root: PathBuf,
     ) {
         if !self.debug.sessions.is_empty() {
             self.debug_stop();
         }
         self.supersede_waiting_launches();
         self.debug.build = None;
-        let root = self.active_workspace_root();
         let tasks = crate::tasks::discover_tasks(&root);
         let task = match crate::tasks::find_task(tasks, task_label) {
             Ok(task) => task,
@@ -605,12 +618,11 @@ impl App {
         };
         let task = with_answers(task, &member.answers);
         let command = self
-            .task_command_line(&task)
+            .task_command_line_in(&task, root.clone())
             .unwrap_or_else(|_| task.command.clone());
-        let folder = self.active_workspace_root();
         self.park_launch_behind(
             task,
-            folder,
+            root,
             command,
             PendingLaunchStep::Member(Box::new(member)),
             "compound preLaunchTask",
@@ -759,11 +771,13 @@ impl App {
     pub(in crate::app) fn record_post_debug_task(
         &mut self,
         rc: &crate::dap::configs::ResolvedConfig,
+        root: &Path,
     ) {
-        if let Some(task) = &rc.post_debug_task
-            && !self.debug.post_tasks.contains(task)
-        {
-            self.debug.post_tasks.push(task.clone());
+        if let Some(task) = &rc.post_debug_task {
+            let scoped = (root.to_path_buf(), task.clone());
+            if !self.debug.post_tasks.contains(&scoped) {
+                self.debug.post_tasks.push(scoped);
+            }
         }
     }
 
@@ -772,14 +786,11 @@ impl App {
     /// same contract `preLaunchTask` has.
     pub(in crate::app) fn run_post_debug_tasks(&mut self) {
         let labels = std::mem::take(&mut self.debug.post_tasks);
-        if labels.is_empty() {
-            return;
-        }
-        let tasks = crate::tasks::discover_tasks(&self.active_workspace_root());
-        for label in labels {
-            match crate::tasks::find_task(tasks.clone(), &label) {
+        for (root, label) in labels {
+            let tasks = crate::tasks::discover_tasks(&root);
+            match crate::tasks::find_task(tasks, &label) {
                 Ok(task) => {
-                    self.run_project_task(task);
+                    self.run_project_task_for_folder(task, root);
                 }
                 Err(near) => {
                     self.status = format!(

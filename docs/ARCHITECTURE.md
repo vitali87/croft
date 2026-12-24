@@ -277,7 +277,7 @@ src/
 │   │   ├── breakpoint_list.rs  the BREAKPOINTS list: its rows, clicks and removal
 │   │   ├── breakpoints.rs      line, conditional, hit-count, function and data breakpoints, logpoints, exceptions
 │   │   ├── builds.rs           debug builds: `cargo`, C/C++ and single Rust files, then lldb-dap on the binary
-│   │   ├── compounds.rs        compounds, preLaunchTask waits, postDebugTask and switching sessions
+│   │   ├── compounds.rs        compounds, preLaunchTask waits and postDebugTask in their own folders, and switching sessions
 │   │   ├── configs.rs          Add Configuration and the Select and Start Debugging picker
 │   │   ├── console.rs          the debug console, its REPL and OUTPUT mirror, and hover-to-evaluate
 │   │   ├── controls.rs         continue, pause, stepping, Step Into Target, Run to Cursor, restart and stop
@@ -376,9 +376,9 @@ src/
 │   ├── configs.rs            launch.json, `.croft` over `.vscode`: its configurations and compounds, `inputs`, `presentation`, `${...}` variables and `envFile`, each entry resolved into its adapter's DAP request, and the entry Debug: Add Configuration… writes: what its parts share (`DebugConfig`, its `RequestKind` and its `preLaunchTask`); each part is in a file in `configs/` below
 │   ├── configs/         launch.json's feature files, beside configs.rs; each file's `//!` doc says what it holds
 │   │   ├── add_configuration.rs Debug: Add Configuration…: its fields, the entry it makes, and writing `.croft/launch.json`
-│   │   ├── compounds.rs         compounds: reading them and resolving their members
+│   │   ├── compounds.rs         reading compounds and resolving folder or workspace members without guessing between duplicates
 │   │   ├── debug_test.rs        the configuration for debugging tests, laid over croft's pytest launch
-│   │   ├── discovery.rs         finding every launch.json and what it declares, and the folders a name points at
+│   │   ├── discovery.rs         folder launch.json files and workspace launch blocks, precedence within each folder and lookup by name
 │   │   ├── env_files.rs         reading a dotenv `envFile`: quotes, escapes, comments and `${NAME}` references
 │   │   ├── go.rs                delve's requests, `auto` mode, and Connect to server
 │   │   ├── inputs.rs            the `inputs` array, the `${input:id}` ids a configuration uses, and which are still to ask
@@ -888,7 +888,7 @@ The workspace's root-folder set for multi-root support: `WorkspaceRoots`, an ord
 
 **Persistence.** The folder set persists per PRIMARY root in `~/.config/croft/workspace_folders.json`, following the terminal-session model where an empty list prunes its key. It is restored at startup and on a re-root through the normal add fan-out, with vanished folders dropped from the record.
 
-**`.code-workspace` files.** VS Code-compatible files are supported. `parse_workspace_file` is JSONC-tolerant via keymap's comment strip, resolves folders against the file's dir, and ignores settings, launch and tasks, since croft's settings are global. `write_workspace_file` writes its own dir as `.`, siblings through `..`, and absolute paths only without a shared prefix. Saving over an existing file changes only its `folders` array, edited in place through `jsonc_edit` so a team file's settings, launch and task configs, extension recommendations and comments survive, and a folder it already lists keeps its entry with its `name`; a file that is not a JSONC object is refused, never replaced. The palette asks before changing an existing file's folder list and writes nothing when it already lists the set. `croft x.code-workspace` opens one from the CLI, where the first folder is primary and the file's set replaces the auto-store restore. Palette "Workspaces: Save Workspace As" and "Open Workspace from File" round-trip in-session.
+**`.code-workspace` files.** VS Code-compatible files are supported. `read_workspace_file` parses JSONC, resolves folders relative to the file and retains explicit names and the `launch` block. Run and Debug reads the opened file again for picker and repeat launches, with the first folder as the default for workspace configurations. Returning to a directory clears the file association. Workspace-level settings and tasks are still ignored. `write_workspace_file` writes its own dir as `.`, siblings through `..`, and absolute paths only without a shared prefix. Saving over an existing file changes only its `folders` array, edited in place through `jsonc_edit` so a team file's settings, launch and task configs, extension recommendations and comments survive, and a folder it already lists keeps its entry with its `name`; a file that is not a JSONC object is refused, never replaced. The palette asks before changing an existing file's folder list and writes nothing when it already lists the set. `croft x.code-workspace` opens one from the CLI, where the first folder is primary and the file's set replaces the auto-store restore. Palette "Workspaces: Save Workspace As" and "Open Workspace from File" round-trip in-session.
 
 **Fan-out on add.** `App::add_workspace_folder` fans an added root out to: the Explorer section; a per-root `FsWatch` (the per-OS watch caps split across roots, since they bound kernel resources per PROCESS, and each instance attributes drain events against ITS root); the multi-root Cmd+P index (`build_multi_file_index`, with root-name-prefixed rels and `filename_start` shifted so filename-tier scoring holds); the search worker (`SetRoots`, one balanced Hits stream over every root, with the panel stripping display paths against the owning root, name-prefixed when multi); the LSP layer (no `didChangeWorkspaceFolders`, because croft runs a server per (language, project root), so `project_root_for_roots` just bounds its manifest walk by the OWNING root and the added root is prewarmed like a fresh workspace); and the window title's " (Workspace)" marker.
 

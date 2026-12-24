@@ -1348,6 +1348,72 @@ fn multi_root() -> (tempfile::TempDir, Vec<(String, PathBuf)>) {
     (tmp, folders)
 }
 
+/// #1425: folder precedence is local. A workspace config wins a bare
+/// reference in that same file, and duplicate bare names are ambiguous.
+#[test]
+fn workspace_launch_entries_scope_overrides_and_compound_members() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = tmp.path().join("api");
+    let web = tmp.path().join("web");
+    for root in [&api, &web] {
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/launch.json"),
+            r#"{"configurations":[
+            {"name":"Local","type":"debugpy","program":"main.py"},
+            {"name":"Common","type":"node","program":"app.js"}
+        ]}"#,
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(api.join(".croft")).unwrap();
+    std::fs::write(
+        api.join(".croft/launch.json"),
+        r#"[{"name":"Local","type":"lldb","program":"bin"}]"#,
+    )
+    .unwrap();
+    let launch = json!({
+        "configurations":[{"name":"Common","type":"debugpy","program":"${workspaceFolder:Frontend}/worker.py"}],
+        "compounds":[
+            {"name":"Pair","configurations":["Common",{"folder":"Frontend","name":"Local"}]},
+            {"name":"Ambiguous","configurations":["Local"]}
+        ]
+    });
+    let (configs, compounds) = launch_entries(
+        [api.as_path(), web.as_path()].into_iter(),
+        Some((&api, &launch)),
+    );
+    assert_eq!(configs.len(), 5);
+    assert_eq!(configs[0].type_name, "lldb");
+    let mut folders = vec![
+        ("API".into(), api.clone()),
+        ("Frontend".into(), web.clone()),
+    ];
+    let members = resolve_compound(&compounds[0], &configs, &folders).unwrap();
+    assert_eq!(members[0].source, WORKSPACE_LAUNCH);
+    assert_eq!(members[0].root.as_ref(), Some(&api));
+    assert_eq!(members[1].root.as_ref(), Some(&web));
+    assert_eq!(members[1].type_name, "debugpy");
+    assert!(
+        resolve_compound(&compounds[1], &configs, &folders)
+            .unwrap_err()
+            .contains("several folders")
+    );
+    folders.push(("Frontend".into(), api.clone()));
+    assert!(
+        resolve_compound(&compounds[0], &configs, &folders)
+            .unwrap_err()
+            .contains("Frontend")
+    );
+    let mut ambiguous = ctx();
+    ambiguous.folders = folders;
+    assert!(
+        substitute("${workspaceFolder:Frontend}", &ambiguous)
+            .unwrap_err()
+            .contains("several workspace folders")
+    );
+}
+
 /// Resolves multi-root compound folder members in their own workspace folder
 /// and refuses missing folders, missing configs, or non-string folders (#1425).
 #[test]

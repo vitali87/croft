@@ -2561,14 +2561,31 @@ impl App {
         self.roots.iter().count() - before
     }
 
+    /// Install the exact roots of an explicitly opened workspace, or
+    /// clear its identity and restore the normal per-directory folder set.
+    pub(super) fn install_workspace_folders(
+        &mut self,
+        file: Option<crate::workspace::WorkspaceFile>,
+    ) -> usize {
+        let Some(file) = file else {
+            self.workspace_file = None;
+            return self.restore_workspace_folders();
+        };
+        self.workspace_file = Some(file.path);
+        let before = self.roots.iter().count();
+        for folder in file.folders.into_iter().skip(1) {
+            self.add_workspace_folder(folder);
+        }
+        self.roots.iter().count() - before
+    }
+
     /// Apply a `.code-workspace` file (#163): re-root to its first folder
     /// and install its folder set exactly (the pending set suppresses the
     /// automatic store restore for this re-root).
     pub(super) fn open_workspace_file(&mut self, path: &Path) {
-        match crate::workspace::parse_workspace_file(path) {
-            Ok(folders) => {
-                let mut it = folders.into_iter();
-                let primary = it.next().expect("parse guarantees a folder");
+        match crate::workspace::read_workspace_file(path) {
+            Ok(file) => {
+                let primary = file.folders[0].clone();
                 if !primary.is_dir() {
                     // Refuse before touching the workspace: re-rooting
                     // into a vanished folder would strand the window
@@ -2576,7 +2593,7 @@ impl App {
                     self.status = format!("Workspace file: missing folder {}", primary.display());
                     return;
                 }
-                self.pending_workspace_folders = Some(it.collect());
+                self.pending_workspace_file = Some(file);
                 self.change_workspace_root(primary);
             }
             Err(e) => self.status = format!("Workspace file: {e}"),
@@ -2787,7 +2804,6 @@ impl App {
         // in front, re-discover right away; otherwise the now-empty panel
         // discovers on its next open.
         self.reset_testing_to(new_root.clone());
-        self.forget_workspace_launches();
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }
@@ -2826,16 +2842,9 @@ impl App {
         // The new primary's saved folder set comes back with it (#153),
         // the same way its terminal layout does: re-rooting into a
         // workspace restores that workspace's arrangement.
-        let restored = match self.pending_workspace_folders.take() {
-            Some(folders) => {
-                let before = self.roots.iter().count();
-                for folder in folders {
-                    self.add_workspace_folder(folder);
-                }
-                self.roots.iter().count() - before
-            }
-            None => self.restore_workspace_folders(),
-        };
+        let file = self.pending_workspace_file.take();
+        let restored = self.install_workspace_folders(file);
+        self.forget_workspace_launches();
         let folders_note = if restored > 0 {
             format!(
                 " (+{restored} workspace folder{})",

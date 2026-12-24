@@ -88,7 +88,7 @@ pub(super) fn expand_variable(var: &str, ctx: &SubstCtx) -> Result<String, Strin
             // `${workspaceFolder:web}` (#1425): the root of the workspace
             // folder named `web`, as multi-root configurations write it.
             if let Some(name) = var.strip_prefix("workspaceFolder:") {
-                return folder_root(&ctx.folders, name)
+                return folder_root(&ctx.folders, name)?
                     .map(|r| r.to_string_lossy().into_owned())
                     .ok_or_else(|| format!("${{{var}}}: no workspace folder is named \"{name}\""));
             }

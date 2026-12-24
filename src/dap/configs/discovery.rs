@@ -8,19 +8,9 @@ use super::*;
 /// as [`discover_configs`]: `.croft/launch.json` wins over `.vscode`, and a
 /// duplicate name from the lower-precedence file is dropped rather than
 /// listed twice.
+#[cfg(test)]
 pub fn discover_compounds(root: &Path) -> Vec<Compound> {
-    let mut out: Vec<Compound> = Vec::new();
-    for rel in [".croft/launch.json", ".vscode/launch.json"] {
-        let Ok(text) = std::fs::read_to_string(root.join(rel)) else {
-            continue;
-        };
-        for c in parse_compounds(&text, rel) {
-            if !out.iter().any(|existing| existing.name == c.name) {
-                out.push(c);
-            }
-        }
-    }
-    out
+    launch_entries(std::iter::once(root), None).1
 }
 
 /// Every configuration from every file, duplicates kept, in file-precedence
@@ -70,12 +60,17 @@ pub fn parse_launch_json(text: &str, source: &'static str) -> Vec<DebugConfig> {
     let Ok(v) = serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(text)) else {
         return Vec::new();
     };
-    let list = match (&v, v.get("configurations")) {
+    configs_from_value(&v, source)
+}
+
+/// Read an already parsed launch object, including its input definitions.
+fn configs_from_value(v: &Value, source: &'static str) -> Vec<DebugConfig> {
+    let list = match (v, v.get("configurations")) {
         (_, Some(Value::Array(a))) => a.clone(),
         (Value::Array(a), _) => a.clone(),
         _ => return Vec::new(),
     };
-    let inputs = parse_inputs(&v);
+    let inputs = parse_inputs(v);
     list.into_iter()
         .filter_map(|c| {
             let obj = c.as_object()?;
@@ -102,13 +97,65 @@ pub fn parse_launch_json(text: &str, source: &'static str) -> Vec<DebugConfig> {
         .collect()
 }
 
-/// The root of the workspace folder called `name` (#1425): VS Code names a
-/// folder by its directory name.
-pub(super) fn folder_root(folders: &[(String, PathBuf)], name: &str) -> Option<PathBuf> {
-    folders
-        .iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, root)| root.clone())
+/// A workspace launch is distinct from a launch.json in its primary
+/// folder, even when the same configuration name appears in both files.
+pub const WORKSPACE_LAUNCH: &str = ".code-workspace";
+
+/// All picker entries, scoped by declaring folder (#1425). Read each file
+/// once for both kinds of entry. Native overrides apply within one folder.
+/// A workspace-level configuration uses the primary root by default.
+pub fn launch_entries<'a>(
+    roots: impl Iterator<Item = &'a Path>,
+    workspace: Option<(&'a Path, &Value)>,
+) -> (Vec<DebugConfig>, Vec<Compound>) {
+    let mut configs = Vec::new();
+    let mut compounds = Vec::new();
+    let mut seen_configs = std::collections::HashSet::new();
+    let mut seen_compounds = std::collections::HashSet::new();
+    let mut append = |root: &'a Path, source: &'static str, v: &Value| {
+        let scope = (root, source == WORKSPACE_LAUNCH);
+        for mut cfg in configs_from_value(v, source) {
+            if seen_configs.insert((scope, cfg.name.clone())) {
+                cfg.root = Some(root.to_path_buf());
+                configs.push(cfg);
+            }
+        }
+        for mut compound in compounds_from_value(v, source) {
+            if seen_compounds.insert((scope, compound.name.clone())) {
+                compound.root = Some(root.to_path_buf());
+                compounds.push(compound);
+            }
+        }
+    };
+    for root in roots {
+        for source in [".croft/launch.json", ".vscode/launch.json"] {
+            if let Ok(text) = std::fs::read_to_string(root.join(source))
+                && let Ok(v) = serde_json::from_str(&crate::jsonc::strip_jsonc(&text))
+            {
+                append(root, source, &v);
+            }
+        }
+    }
+    if let Some((primary, launch)) = workspace {
+        append(primary, WORKSPACE_LAUNCH, launch);
+    }
+    (configs, compounds)
+}
+
+/// Resolve a folder by its declared name or directory basename. A
+/// duplicate name must never launch a configuration in the wrong folder.
+pub(super) fn folder_root(
+    folders: &[(String, PathBuf)],
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    let mut matches = folders.iter().filter(|(n, _)| n == name);
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(format!(
+            "several workspace folders are named \"{name}\". Give each folder a distinct name."
+        ));
+    }
+    Ok(first.map(|(_, root)| root.clone()))
 }
 
 /// The `(name, root)` pairs `${workspaceFolder:name}` and a compound

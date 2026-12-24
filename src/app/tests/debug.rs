@@ -75,7 +75,7 @@ fn debug_stop_clears_panel_skips_post_tasks_and_ended_session_retains_console() 
     // Internal stop before relaunch runs no post-debug cleanup task.
     let (_tmp, mut app) = app_with_cleanup_task();
     app.debug.sessions.push("A", stub_member(false));
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     app.debug_stop();
     assert_eq!(last_task_label(&app), None);
 }
@@ -2109,6 +2109,115 @@ fn add_debug_configuration_wizard_writes_launch_and_attach_entries() {
         (cfgs.len(), cfgs[0].request),
         (1, crate::dap::configs::RequestKind::Attach)
     );
+}
+
+/// #1425: read the opened file, respect display names, and repeat a
+/// selection from its own file even when another folder has that name.
+#[test]
+fn workspace_launch_picker_repeat_and_folder_tasks_follow_the_declaring_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let api = base.join("api");
+    let web = base.join("web");
+    let file = base.join("team.code-workspace");
+    for root in [&api, &web] {
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/tasks.json"),
+            r#"{"tasks":[{"label":"prepare","type":"shell","command":"true"}]}"#,
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        api.join(".vscode/launch.json"),
+        r#"[{"name":"Serve","type":"primary-adapter"}]"#,
+    )
+    .unwrap();
+    let web_launch = web.join(".vscode/launch.json");
+    let web_configs = r#"{"configurations":[
+        {"name":"Serve","type":"secondary-adapter"},
+        {"name":"Worker","type":"debugpy","program":"${workspaceFolder}/worker.py","preLaunchTask":"prepare","postDebugTask":"cleanup"}
+    ]}"#;
+    std::fs::write(&web_launch, web_configs).unwrap();
+    std::fs::write(
+        &file,
+        r#"{
+        // The alias need not be the directory's basename.
+        "folders":[{"path":"api"},{"path":"web","name":"Frontend"}],
+        "launch":{
+            "configurations":[
+                {"name":"Workspace app","type":"debugpy","program":"${workspaceFolder:Frontend}/main.py","preLaunchTask":"prepare"},
+                {"name":"Hidden","type":"debugpy","presentation":{"hidden":true}},
+            ],
+            "compounds":[{"name":"Web only","configurations":[{"folder":"Frontend","name":"Worker"}]}],
+        }
+    }"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(base.clone()).unwrap();
+    app.open_workspace_file(&file);
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 5);
+    app.open_debug_config_picker();
+    let rows = &app.list_picker.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 7);
+    assert!(
+        rows.iter().any(
+            |r| r.label.starts_with("Workspace app") && r.label.contains("team.code-workspace")
+        )
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.label.starts_with("Web only") && r.label.contains("team.code-workspace"))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.label.contains("Frontend/.vscode/launch.json"))
+    );
+    assert!(!rows.iter().any(|r| r.label.contains("Hidden")));
+    let index = rows
+        .iter()
+        .position(|r| r.label.contains("secondary-adapter"))
+        .unwrap();
+    app.list_picker.as_mut().unwrap().selected = index;
+    app.confirm_list_picker();
+    assert!(app.status.contains("secondary-adapter"), "{}", app.status);
+
+    std::fs::write(
+        &web_launch,
+        web_configs.replace("secondary-adapter", "edited-adapter"),
+    )
+    .unwrap();
+    app.start_selected_debug();
+    assert!(app.status.contains("edited-adapter"), "{}", app.status);
+    pick_debug_row(&mut app, "Workspace app");
+    let PendingLaunchStep::Resolved(rc) = &app.pending_debug_launch.as_ref().unwrap().step else {
+        panic!("workspace app")
+    };
+    assert_eq!(rc.program.as_deref(), web.join("main.py").to_str());
+    assert_eq!(rc.cwd.as_deref(), Some(api.as_path()));
+
+    pick_debug_row(&mut app, "Web only");
+    let PendingLaunchStep::Resolved(rc) = &app.pending_debug_launch.as_ref().unwrap().step else {
+        panic!("web worker")
+    };
+    assert_eq!(rc.program.as_deref(), web.join("worker.py").to_str());
+    assert_eq!(rc.cwd.as_deref(), Some(web.as_path()));
+    assert_eq!(
+        app.debug.post_tasks,
+        [(web.clone(), String::from("cleanup"))]
+    );
+
+    // Re-reading the workspace drops a removed definition. A normal
+    // directory switch also forgets all workspace-file metadata.
+    std::fs::write(&file, r#"{"folders":[{"path":"api"},{"path":"web"}]}"#).unwrap();
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 3);
+    app.change_workspace_root(web.clone());
+    assert!(app.workspace_file.is_none());
+    assert!(app.selected_debug_compound.is_none());
+    assert!(app.debug.selected_origin.is_none());
 }
 
 /// #1425, #1414: in a multi-root workspace, a compound member naming another

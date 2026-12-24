@@ -2166,7 +2166,9 @@ pub struct App {
     /// Folder set from an explicitly opened `.code-workspace` (#163):
     /// consumed by `change_workspace_root` INSTEAD of the automatic
     /// per-primary restore, so the file defines the arrangement exactly.
-    pending_workspace_folders: Option<Vec<PathBuf>>,
+    pending_workspace_file: Option<crate::workspace::WorkspaceFile>,
+    /// Opened explicitly, never inferred by scanning a folder (#1425).
+    workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
     /// commit-graph invalidation per repository (#149).
     git_head_oids: std::collections::BTreeMap<PathBuf, Option<String>>,
@@ -4311,7 +4313,8 @@ impl App {
             active_test_root: root.clone(),
             test_root_follow: None,
             test_root_pending: None,
-            pending_workspace_folders: None,
+            pending_workspace_file: None,
+            workspace_file: None,
             git_head_oids: std::collections::BTreeMap::new(),
             git,
             cursor_blink: CursorBlink::new(),
@@ -5042,10 +5045,27 @@ impl App {
             .unwrap_or_else(|| self.roots.primary())
     }
 
+    /// Reload the launch block and folder names when a command needs
+    /// them. A changed file cannot silently switch the running workspace.
+    fn workspace_definition(&self) -> Option<crate::workspace::WorkspaceFile> {
+        let file = self.workspace_file.as_deref()?;
+        crate::workspace::read_workspace_file(file)
+            .ok()
+            .filter(|w| w.folders[0] == self.workspace_root())
+    }
+
     /// Every workspace folder as `(name, root)`, for a compound member's
     /// `"folder"` and `${workspaceFolder:name}` (#1425).
     fn workspace_folders(&self) -> Vec<(String, PathBuf)> {
-        crate::dap::configs::workspace_folders(self.roots.iter())
+        let mut folders = crate::dap::configs::workspace_folders(self.roots.iter());
+        if let Some(workspace) = self.workspace_definition() {
+            for (name, root) in &mut folders {
+                if let Some(alias) = workspace.names.get(root) {
+                    name.clone_from(alias);
+                }
+            }
+        }
+        folders
     }
 
     /// The lines of every text buffer open in the active group, by path
@@ -5895,7 +5915,7 @@ pub fn run(
     open_file: Option<PathBuf>,
     open_at: Option<(usize, usize)>,
     zen: bool,
-    workspace_folders: Vec<PathBuf>,
+    workspace_file: Option<crate::workspace::WorkspaceFile>,
 ) -> Result<()> {
     // What building the editor reads that takes real work to make: the
     // built-in secret and agent-prompt regexes (bundled extension manifests
@@ -5950,15 +5970,10 @@ pub fn run(
     }
     // A launch from a .code-workspace file (#163) defines the folder set
     // exactly; otherwise the automatic per-primary store restores.
-    if workspace_folders.is_empty() {
-        let restored_folders = app.restore_workspace_folders();
-        if restored_folders > 0 {
-            app.status = format!("Restored {restored_folders} workspace folder(s)");
-        }
-    } else {
-        for folder in workspace_folders {
-            app.add_workspace_folder(folder);
-        }
+    let restore = workspace_file.is_none();
+    let restored_folders = app.install_workspace_folders(workspace_file);
+    if restore && restored_folders > 0 {
+        app.status = format!("Restored {restored_folders} workspace folder(s)");
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.
@@ -6296,7 +6311,7 @@ pub fn run(
         restore_host_terminal_state();
         match launch_result? {
             crate::remote::RemoteOutcome::ReturnToLocal => {
-                return run(root, None, None, None, false, Vec::new());
+                return run(root, None, None, None, false, None);
             }
             crate::remote::RemoteOutcome::Exited => return Ok(()),
         }

@@ -1256,11 +1256,8 @@ impl App {
             }
             ListPurpose::DebugConfig => {
                 if let Some(idx) = row.id.strip_prefix("compound:") {
-                    // Index the row straight through rather than round-tripping
-                    // via the name. `discover_compounds` dedupes by name, so a
-                    // lookup would find the same element today — but it asks a
-                    // weaker question than the one the row already answers, and
-                    // it made the not-found arm unreachable-but-present.
+                    // Different roots can declare the same name. Use the
+                    // original entry index and keep the origin for F5.
                     let found = idx
                         .parse::<usize>()
                         .ok()
@@ -1268,6 +1265,8 @@ impl App {
                     if let Some(compound) = found.cloned() {
                         self.selected_debug_config = None;
                         self.selected_debug_compound = Some(compound.name.clone());
+                        self.debug.selected_origin =
+                            compound.root.clone().map(|root| (root, compound.source));
                         self.run_debug.selected_config = Some(compound.name.clone());
                         self.launch_with_unsaved_saved(|app| app.launch_compound(&compound));
                     }
@@ -1276,6 +1275,7 @@ impl App {
                 } else if row.id == "active" {
                     self.selected_debug_config = None;
                     self.selected_debug_compound = None;
+                    self.debug.selected_origin = None;
                     self.run_debug.selected_config = None;
                     self.start_selected_debug();
                 } else if let Some(cfg) = row
@@ -1286,6 +1286,7 @@ impl App {
                     .cloned()
                 {
                     self.selected_debug_config = Some(cfg.name.clone());
+                    self.debug.selected_origin = cfg.root.clone().map(|root| (root, cfg.source));
                     self.selected_debug_compound = None;
                     self.run_debug.selected_config = Some(cfg.name.clone());
                     self.launch_with_unsaved_saved(|app| app.launch_debug_config(&cfg));
