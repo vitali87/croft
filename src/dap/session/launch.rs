@@ -8,7 +8,8 @@ impl DapSession {
     /// Spawn the adapter, send `initialize`, and stash the breakpoints to push
     /// when the `initialized` event arrives. `adapter_*` describe how to launch
     /// the DAP adapter (e.g. the debug-venv python with `-m debugpy.adapter`);
-    /// `program`/`interpreter` describe the debuggee.
+    /// `program`/`interpreter` describe the debuggee. Its working directory
+    /// is the same workspace folder as the adapter’s (#1407).
     #[allow(clippy::too_many_arguments)]
     pub fn launch(
         adapter_program: &str,
@@ -23,7 +24,7 @@ impl DapSession {
             adapter_program,
             adapter_args,
             cwd,
-            launch_request(program, interpreter, stop_on_entry),
+            launch_request(program, interpreter, cwd, stop_on_entry),
             breakpoints,
         )
     }

@@ -1010,7 +1010,7 @@ Opens as a rendered preview. `File: Reopen as Text` switches the tab to the edit
 
 Breakpoint debugging. Adapters by language:
 
-* **Python** — debugpy, set up on first use in a private `~/.croft/debug-venv` (CPython 3.14+). The program runs under the project's own interpreter (the nearest `.venv` / `venv` / `.env` in the workspace, else `python3`); a launch.json `python` overrides it.
+* **Python** — debugpy, set up on first use in a private `~/.croft/debug-venv` (CPython 3.14+). Run and F5 on the active file start in its workspace folder even when the script or its virtual environment is in a subfolder. Both use the selected interpreter, a nearby virtual environment or the configured Python fallback. A `launch.json` configuration can specify its own `python` and `cwd`.
 
 * **JavaScript / TypeScript** — under Node via **vscode-js-debug**, whose pinned `js-debug` server is downloaded to `~/.croft/js-debug` on first use. `node` must be on `PATH`, and TypeScript binds through source maps.
 

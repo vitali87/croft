@@ -294,17 +294,24 @@ fn run_spec_for_interpreters_executables_and_python_venvs() {
         );
     }
 
-    // `.venv` in file dir and in ancestor dir set cwd to the venv-owning dir.
+    // A nested venv selects the executable. Run still starts in the workspace (#1407).
     let project = tmp.path().join("project");
     let nested = project.join("src").join("pkg");
     std::fs::create_dir_all(&nested).unwrap();
+    let script = nested.join("load.py");
+    std::fs::write(&script, "print(open('data/x.csv').read())").unwrap();
+    let plain_python = App::run_spec_for(&script, tmp.path()).unwrap();
+    assert_eq!(plain_python.cwd, tmp.path());
+    assert_eq!(plain_python.program, "python3");
+    let js = App::run_spec_for(&nested.join("load.js"), tmp.path()).unwrap();
+    assert_eq!(js.cwd, nested);
     let venv_python = make_venv(&project, ".venv");
     for f in [project.join("main.py"), nested.join("main.py")] {
         std::fs::write(&f, b"").unwrap();
         let spec = App::run_spec_for(&f, tmp.path()).unwrap();
         assert_eq!(spec.program, venv_python.to_string_lossy().into_owned());
         assert_eq!(spec.args, vec![f.to_string_lossy().into_owned()]);
-        assert_eq!(spec.cwd, project);
+        assert_eq!(spec.cwd, tmp.path());
     }
 
     // Plain `venv` directory is also discovered.

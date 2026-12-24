@@ -4,17 +4,6 @@
 
 use super::*;
 
-/// The venv nearest `start`, up to and including `workspace_root`
-/// ([`crate::python_env::nearest_venv`], which Run Test asks too, #2810):
-/// `(interpreter_path, owning_dir)`, where `owning_dir` is the directory
-/// that contains the venv folder, the natural cwd for the run.
-pub(in crate::app) fn find_python_venv(
-    start: &Path,
-    workspace_root: &Path,
-) -> Option<(PathBuf, PathBuf)> {
-    crate::python_env::nearest_venv(start, workspace_root)
-}
-
 /// Resolve a workspace choice, the nearest venv up to `workspace_root`,
 /// a discovered or configured environment, then system Python. Live
 /// Run and the debugger's program both use it, so a script debugs against
