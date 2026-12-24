@@ -235,7 +235,7 @@ pub struct FileTree {
 }
 
 impl FileTree {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(root: PathBuf) -> Self {
         Self::new_inner(root, false)
     }

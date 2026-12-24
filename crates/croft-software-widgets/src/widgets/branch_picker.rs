@@ -67,7 +67,7 @@ pub struct BranchPicker {
 }
 
 impl BranchPicker {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(branches: Vec<BranchInfo>) -> Self {
         Self::for_purpose(branches, "Checkout / Create Branch", true)
     }
