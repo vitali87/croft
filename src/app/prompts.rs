@@ -361,6 +361,9 @@ impl App {
     pub(super) fn dismiss_list_picker(&mut self) {
         let purpose = self.list_picker.as_ref().map(|p| p.purpose);
         self.close_list_picker();
+        if purpose == Some(crate::widgets::list_picker::ListPurpose::NotebookSetup) {
+            self.notebook_install = None;
+        }
         if purpose == Some(crate::widgets::list_picker::ListPurpose::NotebookKernel) {
             self.kernel_choice_dismissed();
         }
@@ -1426,6 +1429,7 @@ impl App {
                     }
                 }
             },
+            ListPurpose::NotebookSetup => self.choose_notebook_setup(&row.id),
             ListPurpose::NotebookKernel => self.choose_notebook_kernel(&row.id),
             ListPurpose::NavigatorModel => self.set_navigator_model(&row.id),
             ListPurpose::OpenTab => {

@@ -2428,6 +2428,9 @@ pub struct App {
     /// One Jupyter kernel per notebook that has run a cell (#355), by path.
     /// Dropping one (the map entry going) shuts its kernel down.
     notebook_kernels: std::collections::HashMap<PathBuf, crate::notebook_kernel::NotebookRun>,
+    /// The notebook, interpreter and exact command offered when its project
+    /// environment needs ipykernel. Rechecked before opening a terminal.
+    notebook_install: Option<(PathBuf, PathBuf, String)>,
     /// Notebook: Select Kernel asking for the installed kernels (#1377):
     /// the notebook it is for and the bridge listing them.
     kernel_listing: Option<(PathBuf, crate::notebook_kernel::KernelSession)>,
@@ -4424,6 +4427,7 @@ impl App {
             approval_edit: None,
             approval_merge_into: None,
             notebook_kernels: std::collections::HashMap::new(),
+            notebook_install: None,
             kernel_listing: None,
             kernel_choice: None,
             coverage_at: None,

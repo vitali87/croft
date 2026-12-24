@@ -984,7 +984,9 @@ Select a cell, then press `Enter` or double-click to edit its source with syntax
 
 In command mode, `Up`/`Down` or `k`/`j` select cells. Press `a` or `b` to insert code above or below. Use `Shift+A` or `Shift+B` for Markdown. Press `d d` to delete the selected cell, `m` or `y` to change it to Markdown or code, and `Shift+Up` or `Shift+Down` to move it. `Alt+Up` and `Alt+Down` also move a cell. Press `c` to clear its outputs or `Shift+C` to clear all outputs. Change the notebook structure once the run queue is empty. Move embedded attachments out of a Markdown cell before converting it to code.
 
-Click a code cell's `▷` to run it in the notebook's kernel. The first run starts the kernel with a Python that has `jupyter_client` and `ipykernel`: the workspace's `.venv` or `venv`, then `$VIRTUAL_ENV`, then `python3`.
+Click a code cell's `▷` to run it in the notebook's kernel. The default `python3` kernel uses your workspace choice from `Python: Select Interpreter`, otherwise the nearest project environment, an activated or configured Python, or system `python3`. The status bar shows the running Python path. Use `Notebook: Restart Kernel` to apply a change to a running session.
+
+If that interpreter lacks `ipykernel`, Croft keeps the saved outputs and offers to switch interpreters. For a virtual environment, you can also choose **Install ipykernel**. The command runs in a terminal so you can see when it finishes. Run the cell again to start the kernel. `Esc` dismisses the offer.
 
 The notebook's `metadata.kernelspec.name` picks the kernel. If this machine does not have that kernel, a picker of the installed kernels opens, and the choice is written to `metadata.kernelspec`.
 

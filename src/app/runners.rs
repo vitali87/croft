@@ -527,10 +527,21 @@ impl App {
             self.status = String::from("No coverage tool is missing");
             return;
         };
-        match crate::widgets::terminal::PtyTerminal::new(&self.active_test_root) {
+        self.install_in_terminal(
+            self.active_test_root.clone(),
+            "coverage install",
+            tool,
+            &command,
+        );
+    }
+
+    /// Run the installation the user just picked with its command and full
+    /// output visible, and surface completion or failure in the status bar.
+    fn install_in_terminal(&mut self, cwd: PathBuf, title: &str, tool: &str, command: &str) {
+        match crate::widgets::terminal::PtyTerminal::new(&cwd) {
             Ok(mut term) => {
                 let uid = term.uid();
-                term.set_manual_name(Some(String::from("coverage install")));
+                term.set_manual_name(Some(title.to_string()));
                 term.write_input(format!("{command}\r").as_bytes());
                 self.insert_terminal(term);
                 self.show_terminal = true;
@@ -1532,11 +1543,16 @@ impl App {
     pub(super) fn notebook_kernel_chip(&self) -> Option<String> {
         let run = self.notebook_kernels.get(self.editor.path.as_ref()?)?;
         let name = run.kernel.as_deref()?;
-        Some(if run.running_indices().is_empty() {
-            format!(" kernel: {name} ")
+        let busy = if run.running_indices().is_empty() {
+            ""
         } else {
-            format!(" kernel: {name} \u{b7} busy ")
-        })
+            " · busy"
+        };
+        if let Some(python) = &run.interpreter {
+            let path = python.strip_prefix(self.workspace_root()).unwrap_or(python);
+            return Some(format!(" kernel: {}{busy} ", path.display()));
+        }
+        Some(format!(" kernel: {name}{busy} "))
     }
 
     // ---- Python interpreter discovery & selection (#1373) ----
@@ -2625,6 +2641,7 @@ impl App {
     pub(super) fn poll_notebook_kernels(&mut self) -> bool {
         let mut changed = self.poll_kernel_listing();
         let mut choice = None;
+        let mut setup = None;
         let mut failed = None;
         for (path, run) in self.notebook_kernels.iter_mut() {
             if self.editor.path.as_ref() != Some(path) || !run.collect() {
@@ -2644,6 +2661,9 @@ impl App {
             if let Some(note) = notes.last() {
                 self.status = note.clone();
             }
+            if let Some(python) = run.needs_ipykernel.take() {
+                setup = Some((path.clone(), python));
+            }
             if let Some(c) = run.choice.take() {
                 choice = Some((path.clone(), c));
             }
@@ -2659,6 +2679,11 @@ impl App {
         }
         if let Some((path, c)) = choice {
             self.open_kernel_picker(path, c.specs, Some(c.requested));
+        }
+        if let Some((path, python)) = setup
+            && !self.popup_open()
+        {
+            self.offer_notebook_setup(path, python);
         }
         self.poll_notebook_input() || changed
     }
@@ -2720,6 +2745,50 @@ impl App {
         }
         self.open_input_prompt(prompt);
         true
+    }
+
+    /// A setup failure leaves outputs in place. Enter can open the interpreter
+    /// picker, but installation requires choosing the separate install row.
+    fn offer_notebook_setup(&mut self, path: PathBuf, python: PathBuf) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let root = self.workspace_root();
+        let label = python.strip_prefix(root).unwrap_or(&python);
+        let title = format!("Missing ipykernel · {}", label.display());
+        let mut rows = vec![ListRow {
+            id: "choose".into(),
+            label: "Python: Select Interpreter…".into(),
+        }];
+        let dir = path.parent().unwrap_or(root);
+        self.notebook_install =
+            crate::notebook_kernel::current_install(root, dir, &python).map(|command| {
+                rows.push(ListRow {
+                    id: "install".into(),
+                    label: format!("Install ipykernel  {command}"),
+                });
+                (path, python, command)
+            });
+        self.open_list_picker(ListPicker::new(ListPurpose::NotebookSetup, title, rows), "");
+    }
+
+    pub(super) fn choose_notebook_setup(&mut self, id: &str) {
+        let offer = self.notebook_install.take();
+        if id == "choose" {
+            self.open_python_interpreter_picker();
+            return;
+        }
+        let Some((path, python, command)) = offer.filter(|_| id == "install") else {
+            return;
+        };
+        let root = self.workspace_root();
+        let dir = path.parent().unwrap_or(root);
+        if self.editor.path.as_ref() != Some(&path)
+            || crate::notebook_kernel::current_install(root, dir, &python).as_ref()
+                != Some(&command)
+        {
+            self.status = String::from("Notebook environment changed. Run the cell again.");
+            return;
+        }
+        self.install_in_terminal(dir.to_path_buf(), "notebook setup", "ipykernel", &command);
     }
 
     /// Notebook: Select Kernel (#1377): ask the bridge which kernels are
@@ -2878,10 +2947,12 @@ impl App {
             return;
         };
         let restart = matches!(request, Request::Restart);
+        // A Python restart must resolve the workspace choice again. Restarting
+        // the child of the old bridge would reuse its original interpreter.
         if self
             .notebook_kernels
             .get(&path)
-            .is_some_and(|run| run.send(request))
+            .is_some_and(|run| !(restart && run.interpreter.is_some()) && run.send(request))
         {
             return;
         }

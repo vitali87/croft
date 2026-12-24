@@ -142,6 +142,9 @@ pub enum ListPurpose {
     /// Python: Select Interpreter (#1373): discovered Python environments for
     /// the workspace, plus "Enter interpreter path…" and optional auto reset.
     PythonInterpreter,
+    /// Missing ipykernel in a notebook's Python. Switch interpreter or
+    /// explicitly install into the environment shown (#1376).
+    NotebookSetup,
     /// Notebook: Select Kernel (#1377): the installed kernelspecs, `id`
     /// the kernel's name.
     NotebookKernel,
