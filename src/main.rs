@@ -94,6 +94,7 @@ mod merge_editor;
 mod net;
 mod node;
 mod notebook;
+mod notebook_edit;
 mod notebook_kernel;
 mod notifications;
 mod oom;

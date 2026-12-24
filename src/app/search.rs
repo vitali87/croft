@@ -8,7 +8,8 @@ use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 /// A Search Editor tab's label (#615): not a file on disk, so it names the
 /// query rather than a path the save path could clobber.
 pub(super) fn search_editor_label(query: &str) -> PathBuf {
-    let q: String = query.chars().take(40).collect();
+    let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
+    let q: String = single.chars().take(40).collect();
     PathBuf::from(if q.is_empty() {
         String::from("Search Editor")
     } else {
@@ -32,7 +33,8 @@ pub(super) const FILE_INDEX_THREAD: &str = "file-index";
 
 /// A query as the status line quotes it, shortened.
 pub(super) fn header_query_for_status(query: &str) -> String {
-    let q: String = query.chars().take(40).collect();
+    let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
+    let q: String = single.chars().take(40).collect();
     format!("\u{201c}{q}\u{201d}")
 }
 
@@ -109,6 +111,10 @@ impl App {
                 }
                 SearchEvent::Done(run) if run == self.search.run => {
                     self.search.progress = SearchProgress::Finished;
+                    applied = true;
+                }
+                SearchEvent::Truncated(run) if run == self.search.run => {
+                    self.search.progress = SearchProgress::Truncated;
                     applied = true;
                 }
                 SearchEvent::Cancelled(run) if run == self.search.run => {
@@ -451,6 +457,14 @@ impl App {
         }
         match self.search.progress {
             SearchProgress::Finished => {}
+            // Results stopped at the multi-line hit cap: replacing only the
+            // partial list would silently rewrite a subset of matching files.
+            SearchProgress::Truncated => {
+                self.status = String::from(
+                    "Replace All: too many matches — narrow the search before replacing",
+                );
+                return;
+            }
             // Hits stream in batches; replacing before Done would silently
             // miss files found after confirmation (#124 review).
             SearchProgress::Running => {
@@ -487,6 +501,13 @@ impl App {
             self.status = format!(
                 "Replace All skipped {} outside the workspace",
                 self.format_replace_all_paths(&preview.outside)
+            );
+            return;
+        }
+        if occurrences == 0 && skipped == 0 && !preview.failed.is_empty() {
+            self.status = format!(
+                "Replace All: could not process {}",
+                self.format_replace_all_paths(&preview.failed)
             );
             return;
         }
@@ -561,12 +582,13 @@ impl App {
             // on polling fallback (#1052).
             self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
         }
-        if self
-            .timeline_fetched
-            .as_deref()
-            .is_some_and(|p| rewritten_set.contains(p))
-        {
+        if self.timeline_fetched.as_deref().is_some_and(|p| {
+            rewritten_set.contains(p)
+                || p.canonicalize()
+                    .is_ok_and(|c| rewritten_set.contains(c.as_path()))
+        }) {
             self.timeline_fetched = None;
+            self.timeline_target = None;
         }
     }
 
@@ -646,10 +668,15 @@ impl App {
             self.status = String::from("Undo Replace All: nothing to undo");
             return;
         };
-        let dirty: std::collections::HashSet<_> = self
-            .dirty_open_paths()
-            .into_iter()
-            .map(|p| p.canonicalize().unwrap_or(p))
+        let dirty_raw = self.dirty_open_paths();
+        let dirty: std::collections::HashSet<_> = dirty_raw
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        #[cfg(unix)]
+        let dirty_inodes: std::collections::HashSet<_> = dirty_raw
+            .iter()
+            .filter_map(|p| crate::widgets::search::file_inode(p))
             .collect();
         let roots: Vec<_> = self
             .search
@@ -660,9 +687,16 @@ impl App {
         let mut restored: Vec<PathBuf> = Vec::new();
         let mut skipped_dirty: Vec<PathBuf> = Vec::new();
         let mut skipped_changed: Vec<PathBuf> = Vec::new();
+        let mut skipped_busy: Vec<PathBuf> = Vec::new();
+        let mut retry_busy = Vec::new();
         let mut failed: Vec<PathBuf> = Vec::new();
         for entry in last.files {
-            if dirty.contains(&entry.path) {
+            #[cfg(unix)]
+            let inode_dirty = crate::widgets::search::file_inode(&entry.path)
+                .is_some_and(|id| dirty_inodes.contains(&id));
+            #[cfg(not(unix))]
+            let inode_dirty = false;
+            if dirty.contains(&entry.path) || inode_dirty {
                 skipped_dirty.push(entry.path);
                 continue;
             }
@@ -674,15 +708,19 @@ impl App {
                 failed.push(entry.path);
                 continue;
             };
-            if !entry.still_matches() {
-                skipped_changed.push(entry.path);
-                continue;
+            match entry.restore_if_unchanged(&before_bytes) {
+                Ok(crate::prefs::GuardedRestore::Restored) => restored.push(entry.path),
+                Ok(crate::prefs::GuardedRestore::Changed) => skipped_changed.push(entry.path),
+                Ok(crate::prefs::GuardedRestore::Busy) => {
+                    skipped_busy.push(entry.path.clone());
+                    retry_busy.push(entry);
+                }
+                Err(_) => failed.push(entry.path),
             }
-            if crate::prefs::replace_file_contents(&entry.path, &before_bytes).is_ok() {
-                restored.push(entry.path);
-            } else {
-                failed.push(entry.path);
-            }
+        }
+        if !retry_busy.is_empty() {
+            self.search.last_replace_all =
+                Some(crate::widgets::search::LastReplaceAll { files: retry_busy });
         }
         self.reload_paths_after_replace_all(&restored);
         let mut status = format!("Undo Replace All: restored {} file(s)", restored.len());
@@ -696,6 +734,12 @@ impl App {
             status.push_str(&format!(
                 "; skipped {} (modified or moved since Replace All)",
                 self.format_replace_all_paths(&skipped_changed)
+            ));
+        }
+        if !skipped_busy.is_empty() {
+            status.push_str(&format!(
+                "; skipped {} (busy/locked by another process)",
+                self.format_replace_all_paths(&skipped_busy)
             ));
         }
         if !failed.is_empty() {
@@ -1320,13 +1364,11 @@ impl App {
                     // file (or one that saturated in the parser) was clamped
                     // above, and the clamped truth is the useful signal.
                     let last_line = self.editor.lines.len().max(1);
-                    self.status = if let Some(why) = self.editor.hex_routed_because() {
-                        // Its own viewer declined the file: say why, as the
-                        // Explorer does, line hint or not (#2711).
-                        format!(
-                            "Opened {} in the hex viewer: {why}",
-                            self.status_path(&path)
-                        )
+                    self.status = if let Some(status) =
+                        self.editor.fallback_open_status(self.status_path(&path))
+                    {
+                        // Explain a viewer refusal even with a line hint (#2711, #1003).
+                        status
                     } else {
                         match hint {
                             Some(hint) => match hint.end {
@@ -2415,7 +2457,7 @@ impl App {
             let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink = hits.clone();
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            crate::search::search_workspace_streaming_filtered(
+            let truncated = crate::search::search_workspace_streaming_filtered(
                 &root,
                 &query,
                 opts,
@@ -2429,7 +2471,7 @@ impl App {
                 },
             );
             let all = hits.lock().map(|h| h.clone()).unwrap_or_default();
-            let _ = tx.send(all);
+            let _ = tx.send((all, truncated));
         });
         self.search_editor_job = Some((label, header, rx));
         self.status = format!(
@@ -2443,7 +2485,7 @@ impl App {
         let Some((_, _, rx)) = self.search_editor_job.as_ref() else {
             return false;
         };
-        let Ok(hits) = rx.try_recv() else {
+        let Ok((hits, truncated)) = rx.try_recv() else {
             return false;
         };
         let (label, header, _) = self.search_editor_job.take().expect("checked");
@@ -2460,7 +2502,11 @@ impl App {
             landed = true;
         });
         if landed {
-            self.status = format!("Search Editor: {} result(s)", hits.len());
+            self.status = if truncated {
+                format!("Search Editor: {}+ result(s) (limit reached)", hits.len())
+            } else {
+                format!("Search Editor: {} result(s)", hits.len())
+            };
         }
         landed
     }

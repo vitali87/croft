@@ -46,6 +46,7 @@ impl DapSession {
         transport.send(launch_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
+        session.zero_based_completions = adapter_args.iter().any(|a| a.contains("debugpy"));
         if pytest_test {
             // #1397: pytest catches test assertions itself, so debugpy's
             // `userUnhandled` filter is what pauses at the failing assertion
@@ -73,6 +74,7 @@ impl DapSession {
         transport.send(attach_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = true;
+        session.zero_based_completions = true;
         Ok(session)
     }
 
@@ -120,11 +122,10 @@ impl DapSession {
             DapTransport::connect_tcp_server(node, &args, cwd, host, port, node_dir.as_deref())?;
         transport.send(initialize_request(true))?;
         transport.send(start_request)?;
-        Ok(Self::new_with_transport(
-            transport,
-            breakpoints,
-            Some((host.to_string(), port)),
-        ))
+        let mut session =
+            Self::new_with_transport(transport, breakpoints, Some((host.to_string(), port)));
+        session.zero_based_completions = true;
+        Ok(session)
     }
 
     /// Launch a delve session (#264): spawn `dlv dap --listen=<host:port>`,
@@ -212,9 +213,17 @@ impl DapSession {
             variables: BTreeMap::new(),
             selected_frame: None,
             pending_var_refs: std::collections::HashMap::new(),
+            pending_completion: None,
+            zero_based_completions: false,
             pending_evals: std::collections::HashMap::new(),
+            inspection: 0,
+            pending_scopes: None,
+            pending_sets: std::collections::HashMap::new(),
+            watches_dirty: false,
             exception_info_seq: None,
-            step_in_targets_seq: None,
+            step_in_targets_pending: None,
+            goto_targets_pending: None,
+            goto_state: GotoState::Idle,
             exception_filters: vec![String::from("uncaught")],
             pending_raised: None,
             known_thread: None,

@@ -62,22 +62,24 @@ pub(super) fn plan_port_open(
 /// What a finished whole-project check job sends back to the UI thread
 /// (#256, #1105).
 pub(super) struct ProjectCheckDone {
+    pub(super) automatic: bool,
     pub(super) cwd: PathBuf,
     pub(super) outcome: ProjectCheckOutcome,
 }
 
 /// How a whole-project check job ended (#1105).
 pub(super) enum ProjectCheckOutcome {
-    /// An unasked run found nothing to check: no `tsconfig.json` at the
-    /// root, or one naming no files. It looks on its own thread, so arming
-    /// and starting one never reads the disk on the UI thread.
+    /// No applicable project marker, or an empty TypeScript project.
     NothingToCheck,
+    EmptyTsconfig,
     /// An unasked `auto` run found the workspace over the file cap and
     /// declined without invoking `tsc`. `hinted`: it sent the session's
     /// one-time size hint.
-    Declined { hinted: bool },
+    Declined {
+        hinted: bool,
+    },
     /// The checker ran, or could not be started.
-    Ran(std::io::Result<std::process::Output>),
+    Ran(Vec<ProjectCheckToolResult>),
 }
 
 impl App {
@@ -290,86 +292,42 @@ impl App {
             }
         };
         let announce = std::mem::take(&mut self.project_check_announce);
-        let result = match done.outcome {
-            ProjectCheckOutcome::Ran(result) => result,
-            unasked => {
-                if let ProjectCheckOutcome::Declined { hinted } = unasked {
-                    // The workspace passed the file cap: remember it for this
-                    // workspace so later saves do not re-walk the tree
-                    // (#1105).
+        let results = match done.outcome {
+            ProjectCheckOutcome::Ran(results) => results,
+            other => {
+                if let ProjectCheckOutcome::Declined { hinted } = other {
                     if Self::project_scope_mode(&self.problems_project_scope) == "auto" {
                         self.project_check_auto_too_large = true;
                     }
-                    // Spent by this run, so the check asked for below does
-                    // not send it a second time.
                     self.project_check_hinted |= hinted;
                 }
-                // "Check Whole Project" was asked for while this unasked run
-                // was in flight. The cap, and looking for a tsconfig.json off
-                // this thread, are for unasked runs: the asked-for check runs
-                // now and reports, instead of being lost with this result.
-                if announce {
+                if announce && done.automatic {
                     return self.start_project_check(false);
                 }
-                // The tsconfig.json went away: the rows it gave are stale.
-                if self.project_check_rows > 0 {
-                    let changed = self.ingest_project_check(Some(&done.cwd), "");
-                    let panel = self.rebuild_problems();
-                    self.refresh_problems_badge();
-                    return changed || panel;
+                if announce {
+                    self.project_check_extra.clear();
+                    self.problems.workspace_reported = false;
+                    self.status = String::from(
+                        if matches!(other, ProjectCheckOutcome::EmptyTsconfig) {
+                            "Whole-project check: tsconfig.json includes no files"
+                        } else {
+                            "No whole-project checker found. Expected a TypeScript, ESLint, Python, Cargo or Go project"
+                        },
+                    );
                 }
-                return false;
+                if !announce && self.project_check_rows == self.project_check_extra.len() {
+                    return false;
+                }
+                let changed = self.publish_project_rows(&done.cwd, Vec::new());
+                return announce || changed;
             }
         };
-        match result {
-            Err(e) => {
-                if !announce {
-                    return false;
-                }
-                // true, not false: the status changed, so the frame must be
-                // redrawn or the message waits for an unrelated repaint.
-                self.status = format!("Could not run the project checker: {e}");
-                true
-            }
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let matched_rows = self.matchers.scan_batch(&text, "tsc").len();
-                if !announce && matched_rows == 0 && !out.status.success() {
-                    // An unasked background run whose checker could not run
-                    // (e.g. tsc not installed): stay silent and keep any
-                    // existing rows rather than clobbering status on every save.
-                    return false;
-                }
-                let scan_changed = self.ingest_project_check(Some(&done.cwd), &text);
-                let panel_changed = self.rebuild_problems();
-                self.refresh_problems_badge();
-                if !announce {
-                    return scan_changed || panel_changed;
-                }
-                let n = self.project_check_count();
-                if n == 0 && !out.status.success() {
-                    // The first NON-BLANK line, from either stream. Which
-                    // stream carries the reason is not predictable: npx
-                    // reports a missing compiler on STDOUT (with an empty
-                    // stderr and a leading blank line), while tsc's own
-                    // global errors also go to stdout and a missing binary
-                    // goes to stderr. Taking `.next()` showed the blank line
-                    // and reported a failure with no reason at all.
-                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-                    let why = Self::first_meaningful_line(&stderr)
-                        .or_else(|| Self::first_meaningful_line(&text))
-                        .unwrap_or_else(|| String::from("no output"));
-                    self.status = format!("The project checker failed: {why}");
-                } else {
-                    self.status = match n {
-                        0 => String::from("Whole-project check: no problems"),
-                        1 => String::from("Whole-project check: 1 problem"),
-                        n => format!("Whole-project check: {n} problems"),
-                    };
-                }
-                true
-            }
+        if announce && done.automatic {
+            // A manual request arrived during a background TypeScript run.
+            // Discover any additional tools and reuse the finished tsc run.
+            return self.spawn_project_check(false, results);
         }
+        self.apply_project_check_results(&done.cwd, results, announce)
     }
 
     /// How long automatic whole-project checks wait after workspace open or a
@@ -471,50 +429,25 @@ impl App {
     /// (`auto == false`) or scheduled automatically on startup / save
     /// (`auto == true`) (#256, #1105). Returns true when UI state changed.
     pub(super) fn start_project_check(&mut self, auto: bool) -> bool {
-        if auto {
-            // Unasked: what there is to check is worked out on the check's
-            // own thread, so firing one reads nothing on this one.
-            if self.project_check.is_some() {
-                return false;
-            }
-            return self.spawn_project_check(None, true);
-        }
-        let root = self.workspace_root().to_path_buf();
-        match Self::project_check_command(&root) {
-            None => {
-                self.status = String::from(
-                    "No whole-project checker for this workspace (expected tsconfig.json)",
-                );
-                true
-            }
-            Some(ProjectCheck::Empty) => {
-                self.status = String::from("Whole-project check: tsconfig.json includes no files");
-                true
-            }
-            Some(_) if self.project_check.is_some() => {
-                // Promote an in-flight background auto-run so its verdict
-                // appears on the status line once it lands; one that declines
-                // starts this asked-for check then (`drain_project_check`).
+        if self.project_check.is_some() {
+            if !auto {
                 self.project_check_announce = true;
                 self.status = String::from("A whole-project check is already running");
-                true
             }
-            Some(ProjectCheck::Run(runs)) => {
-                // An explicit run supersedes any pending debounced auto-run
-                // armed before this point; later saves re-arm it.
-                self.project_check_auto_due = None;
-                self.spawn_project_check(Some(runs), false)
-            }
+            return !auto;
         }
+        if !auto {
+            self.project_check_auto_due = None;
+        }
+        self.spawn_project_check(auto, Vec::new())
     }
 
-    /// Run the whole-project check `runs` on a thread of its own, or, for an
-    /// unasked check (`runs == None`), whatever the workspace's tsconfig.json
-    /// asks for, read on that thread (#256, #1105).
+    /// Plan and run the check off the UI thread. Only explicit requests
+    /// invoke additional project commands, which can execute local code.
     fn spawn_project_check(
         &mut self,
-        runs: Option<Vec<(std::ffi::OsString, Vec<String>)>>,
         auto: bool,
+        mut results: Vec<ProjectCheckToolResult>,
     ) -> bool {
         // Off the main loop: tsc on a large project takes tens of seconds, and
         // running it inline froze input and redraw for the duration - the
@@ -538,20 +471,19 @@ impl App {
             move |unwanted| {
                 let done = |outcome| ProjectCheckDone {
                     cwd: root_for_thread.clone(),
+                    automatic: auto,
                     outcome,
                 };
-                let runs = match runs {
-                    Some(runs) => runs,
-                    None => match Self::project_check_command(&root_for_thread) {
-                        Some(ProjectCheck::Run(runs)) => runs,
-                        _ => return done(ProjectCheckOutcome::NothingToCheck),
-                    },
+                let plan = if auto {
+                    Self::tsc_project_check(&root_for_thread)
+                } else {
+                    Self::project_check_command(&root_for_thread)
                 };
-                // The cap's one-time hint (#256 criterion 5). Computed HERE,
-                // on the thread already spawned for the check, because it is a
-                // whole-workspace walk - never on the UI thread. An explicit
-                // run still proceeds; an unasked `auto` run declines without
-                // invoking `tsc` (#1105).
+                let tools = match plan {
+                    Some(ProjectCheck::Run(tools)) => tools,
+                    Some(ProjectCheck::Empty) => return done(ProjectCheckOutcome::EmptyTsconfig),
+                    None => return done(ProjectCheckOutcome::NothingToCheck),
+                };
                 let auto_allowed = Self::project_check_auto_enabled(&root_for_thread, &mode, limit);
                 let hint = !hinted && !auto_allowed && Self::project_scope_mode(&mode) == "auto";
                 if hint {
@@ -560,52 +492,16 @@ impl App {
                 if auto && !auto_allowed {
                     return done(ProjectCheckOutcome::Declined { hinted: hint });
                 }
-                let stopped = || {
-                    ProjectCheckOutcome::Ran(Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "the whole-project check was stopped",
-                    )))
-                };
-                if unwanted.load(std::sync::atomic::Ordering::Relaxed) {
-                    return done(stopped());
-                }
-                // Both streams kept, never inherited: the checker must not
-                // reach croft's TTY, or its diagnostics spray over the UI. One
-                // run per referenced project, merged: both streams
-                // concatenated, and the last failing status kept, so one
-                // failing project fails the sweep.
-                let mut merged: Option<std::io::Result<std::process::Output>> = None;
-                // tsc (or npx) is a Node program: under the node croft found
-                // off its PATH (#2809).
-                let node = crate::node::dir();
-                for (program, args) in runs {
-                    let mut cmd = std::process::Command::new(&program);
-                    cmd.args(&args).current_dir(&root_for_thread);
-                    crate::node::put(&mut cmd, node.as_deref());
-                    let Some(out) = Self::run_project_checker(&mut cmd, unwanted) else {
-                        // Let go of: nobody reads the result.
-                        return done(stopped());
-                    };
-                    merged = Some(match (merged, out) {
-                        (Some(Ok(mut acc)), Ok(o)) => {
-                            acc.stdout.extend(o.stdout);
-                            acc.stderr.extend(o.stderr);
-                            if !o.status.success() {
-                                acc.status = o.status;
-                            }
-                            Ok(acc)
-                        }
-                        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
-                        (None, Ok(o)) => Ok(o),
-                    });
-                    if matches!(merged, Some(Err(_))) {
+                for tool in tools {
+                    if results.iter().any(|r| r.label == tool.label) {
+                        continue;
+                    }
+                    if unwanted.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
+                    results.push(tool.run(&root_for_thread, unwanted));
                 }
-                // `runs` is never empty, so `merged` is always set.
-                done(ProjectCheckOutcome::Ran(merged.unwrap_or_else(|| {
-                    Err(std::io::Error::other("no checker to run"))
-                })))
+                done(ProjectCheckOutcome::Ran(results))
             },
         );
         match job {
@@ -649,7 +545,11 @@ impl App {
         self.project_check_announce = true;
         self.project_check = Some(crate::jobs::Job::finished(ProjectCheckDone {
             cwd: cwd.to_path_buf(),
-            outcome: ProjectCheckOutcome::Ran(Ok(out)),
+            automatic: false,
+            outcome: ProjectCheckOutcome::Ran(vec![ProjectCheckToolResult {
+                label: "tsc",
+                outcome: Ok(out),
+            }]),
         }));
     }
 
@@ -695,7 +595,11 @@ impl App {
         self.project_check_announce = true;
         self.project_check = Some(crate::jobs::Job::finished(ProjectCheckDone {
             cwd: cwd.to_path_buf(),
-            outcome: ProjectCheckOutcome::Ran(Ok(out)),
+            automatic: false,
+            outcome: ProjectCheckOutcome::Ran(vec![ProjectCheckToolResult {
+                label: "tsc",
+                outcome: Ok(out),
+            }]),
         }));
         self.drain_project_check();
     }
@@ -707,6 +611,7 @@ impl App {
     /// handled), the relative-path resolution, and the replace-wholesale
     /// semantics a re-run needs. `cwd` is where the checker ran, which is
     /// what its relative paths are against; `None` means the workspace root.
+    #[cfg(test)]
     pub(crate) fn ingest_project_check(&mut self, cwd: Option<&Path>, output: &str) -> bool {
         let root = self.workspace_root().to_path_buf();
         let cwd = cwd.unwrap_or(&root).to_path_buf();
@@ -859,7 +764,7 @@ impl App {
     /// never run and never "clean". Because nothing is emitted, a project
     /// importing another referenced project whose declarations were never
     /// built gets tsc's TS6305 error: reported as a problem, not hidden.
-    pub(super) fn project_check_command(root: &Path) -> Option<ProjectCheck> {
+    pub(super) fn tsc_project_check(root: &Path) -> Option<ProjectCheck> {
         let text = std::fs::read_to_string(root.join("tsconfig.json")).ok()?;
         let mut runs: Vec<Vec<String>> = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -876,15 +781,18 @@ impl App {
             } else {
                 (std::ffi::OsString::from("npx"), &["--no-install", "tsc"])
             };
-        Some(ProjectCheck::Run(
-            runs.into_iter()
+        Some(ProjectCheck::Run(vec![ProjectCheckTool {
+            label: "tsc",
+            extra_path: crate::node::dir().into_iter().collect(),
+            commands: runs
+                .into_iter()
                 .map(|args| {
                     let mut all: Vec<String> = prefix.iter().map(|a| a.to_string()).collect();
                     all.extend(args);
                     (program.clone(), all)
                 })
                 .collect(),
-        ))
+        }]))
     }
 
     /// The `tsc` runs that check the tsconfig at `rel` (`None` = the root
@@ -1006,12 +914,13 @@ impl App {
         // model), and the whole-project checker owns its own synthetic pane;
         // both replace their pane's batch wholesale.
         if self.task_matcher_by_pane.contains_key(&pane) || pane == Self::PROJECT_CHECK_ID {
-            let batch = match self.task_matcher_by_pane.get(&pane) {
+            let mut batch = match self.task_matcher_by_pane.get(&pane) {
                 Some(m) => m.scan(output),
                 None => crate::problem_matchers::ScannedBatch::resolved(
                     self.matchers.scan_batch(output, cmd),
                 ),
             };
+            batch.identify_columns(cmd, self.build_column_unit);
             let tabstop = crate::build_matchers::tabstop_from_command(cmd);
             return self.install_scanned_diags(pane, cwd, batch, tabstop);
         }
@@ -1021,7 +930,8 @@ impl App {
         // diagnostics for or actually claims (via `applies_to`, built-in tool
         // family, or rerunning the same producer command). Unrelated commands
         // (`ls`, `git status`, `cd`) leave existing PROBLEMS intact.
-        let diags = self.matchers.scan_batch(output, cmd);
+        let mut diags = self.matchers.scan_batch(output, cmd);
+        crate::build_matchers::identify_columns(diags.iter_mut(), cmd, self.build_column_unit);
         let tabstop = crate::build_matchers::tabstop_from_command(cmd);
         let cleared_sources = self.build_sources_cleared_by_command(pane, cmd, &diags);
         self.install_build_diags_scoped(pane, cwd, diags, tabstop, Some((cmd, &cleared_sources)))
@@ -1165,7 +1075,7 @@ impl App {
     }
 
     /// Install `diags` as pane `pane`'s PROBLEMS contribution (#119/#252).
-    /// The gcc/clang columns are converted here (`build_column_unit`, with
+    /// Per-tool columns are converted here (`build_column_unit` for compilers, with
     /// `tabstop` for a tab), so a watch task's batches get the same
     /// conversion as a finished command's scan, and each row gets it once.
     /// A batch for the pane still resolving its paths is stale from here on.
@@ -1197,7 +1107,7 @@ impl App {
         crate::build_matchers::convert_columns(
             &mut diags,
             cwd.unwrap_or(self.workspace_root()),
-            self.build_column_unit,
+            self.build_column_unit.unwrap_or_default(),
             tabstop,
         );
         let had_old = self
@@ -1307,9 +1217,9 @@ impl App {
                 crate::widgets::problems::ProblemItem {
                     line: d.line,
                     col: d.col,
-                    // Build tools report characters (rustc counts code
-                    // points), not the UTF-16 units an LSP position carries.
-                    col_utf16: false,
+                    // Skip a second conversion for rows already placed on disk.
+                    // For files past the read budget, translate at open time.
+                    col_utf16: d.column_unit == Some(crate::build_matchers::ColumnUnit::Utf16),
                     severity: d.severity,
                     message: d.message,
                     source: d.source.to_string(),
@@ -1377,6 +1287,7 @@ impl App {
     /// Servers, instead of keeping the old workspace's rows until a new
     /// server reports (#2896).
     pub(super) fn forget_build_problems(&mut self) {
+        self.problems.workspace_reported = false;
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
         self.build_diag_producers_by_pane.clear();
@@ -1387,12 +1298,16 @@ impl App {
         self.project_check_auto_too_large = false;
         self.project_check_hinted = false;
         self.project_check_rows = 0;
+        self.project_check_extra.clear();
         while self.project_hint_rx.try_recv().is_ok() {}
         self.rebuild_problems();
         self.refresh_problems_badge();
     }
 
     pub(super) fn clear_build_diagnostics(&mut self) {
+        self.problems.workspace_reported = false;
+        self.project_check_extra.clear();
+        self.project_check_rows = 0;
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
@@ -1507,12 +1422,17 @@ impl App {
         // Collect first so the immutable borrow of `lsp` ends before the store
         // and the editors are mutated below.
         let mut updates = Vec::new();
+        let mut report_changed = false;
         if let Some(lsp) = self.lsp.manager.as_ref() {
+            if let Some(reported) = lsp.take_workspace_report() {
+                report_changed = reported != self.problems.workspace_reported;
+                self.problems.workspace_reported = reported;
+            }
             while let Some(u) = lsp.drain_diagnostics() {
                 updates.push(u);
             }
         }
-        self.apply_diagnostics_updates(updates)
+        self.apply_diagnostics_updates(updates) || report_changed
     }
 
     /// Store a batch of servers' diagnostics and repaint what they touch:
@@ -2085,18 +2005,49 @@ impl App {
         }
     }
 
+    pub(super) fn open_problem_hit(&mut self, hit: crate::widgets::problems::ProblemHit) {
+        use crate::widgets::problems::ProblemHit;
+        match hit {
+            ProblemHit::Header(path) => self.problems.toggle_collapse(&path),
+            ProblemHit::Diagnostic {
+                path,
+                line,
+                col,
+                col_utf16,
+            } => {
+                // An LSP diagnostic's column is UTF-16. A build tool's
+                // column has already been converted to characters.
+                let opened = if col_utf16 {
+                    self.open_at_utf16(&path, line, col)
+                } else {
+                    self.open_at(&path, line as usize, col as usize)
+                };
+                if let Err(e) = opened {
+                    self.status = format!("Open failed: {e}");
+                }
+            }
+        }
+    }
+
     /// Keyboard handling for the PROBLEMS view while it owns the panel pane:
-    /// arrow / page keys scroll the list, Escape hands focus back to the editor.
-    /// Keys while the PROBLEMS tab owns the panel pane. Plain typing goes
-    /// to the free-text filter (VS Code's Problems filter box), so Esc
-    /// clears the filter first and only hands the pane back once it is
-    /// already empty, mirroring the Remote panel's filter behaviour.
+    /// arrow and page keys select a row. Enter opens its location and
+    /// keeps the panel focused. Typing edits the filter. Escape clears
+    /// that filter first, then returns focus to the editor.
     pub(super) fn handle_problems_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Up => self.problems.scroll_up(1),
-            KeyCode::Down => self.problems.scroll_down(1),
-            KeyCode::PageUp => self.problems.scroll_up(10),
-            KeyCode::PageDown => self.problems.scroll_down(10),
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                self.problems.move_selection(
+                    matches!(key.code, KeyCode::Down | KeyCode::PageDown),
+                    matches!(key.code, KeyCode::PageUp | KeyCode::PageDown),
+                );
+            }
+            KeyCode::Enter => {
+                if let Some(hit) = self.problems.selected_hit() {
+                    self.open_problem_hit(hit);
+                    // Keep Down, Enter available for the next problem.
+                    self.set_bottom_panel_tab(BottomPanelTab::Problems);
+                }
+            }
             KeyCode::Left if !self.problems.text_filter.is_empty() => {
                 self.problems.move_filter_caret(|t, c| {
                     crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))

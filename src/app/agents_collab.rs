@@ -597,12 +597,14 @@ impl App {
             // tick, over the proposal's. (A tab opened during a check of a
             // file the check had opened needs the same: the server has it
             // open already, with the proposal.)
+            self.lsp.last_seen_tab.remove(&check.path);
             self.lsp.last_seen.insert(check.path, u64::MAX);
         } else if check.opened {
             if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.close_doc(check.path.clone());
             }
             self.lsp.last_seen.remove(&check.path);
+            self.lsp.last_seen_tab.remove(&check.path);
         }
     }
 
@@ -1101,12 +1103,14 @@ impl App {
         let ok = match verb {
             ParticipantVerb::Grant => channel.set_control(id, true),
             ParticipantVerb::Revoke => channel.set_control(id, false),
+            ParticipantVerb::Deny => channel.deny_control(id),
             ParticipantVerb::Kick => channel.kick(id),
         };
         self.status = if ok {
             match verb {
                 ParticipantVerb::Grant => format!("Granted write control to {name}"),
                 ParticipantVerb::Revoke => format!("Revoked write control from {name}"),
+                ParticipantVerb::Deny => format!("Denied write control request from {name}"),
                 ParticipantVerb::Kick => format!("Disconnected {name}"),
             }
         } else {
@@ -1303,9 +1307,7 @@ impl App {
                 String::from("Reattached to the session")
             };
         } else if after > before && before > 0 {
-            self.status = format!(
-                "A participant attached read-only ({after} attached). Manage via Session: Participants (Cmd+K A)"
-            );
+            self.status = format!("A participant attached read-only ({after} attached)");
         } else if after < before && after > 0 {
             self.status = format!("A participant detached ({after} attached)");
         }
@@ -1314,23 +1316,49 @@ impl App {
         }
     }
 
-    /// Drain typing attribution from the session host: when the typing
-    /// participant changes, hand the shared cursor over (stash the previous
-    /// typist's caret, restore the new one's).
+    /// Drain typing attribution and write-control requests from the session
+    /// host: when the typing participant changes, hand the shared cursor over
+    /// (stash the previous typist's caret, restore the new one's); when a
+    /// read-only participant requests control, notify the holder and offer a
+    /// Grant / Deny picker (#1044).
     pub(super) fn poll_session_typing(&mut self) -> bool {
         let Some(channel) = self.session_channel.as_mut() else {
             return false;
         };
         let typists = channel.drain_typing();
-        if typists.is_empty() {
-            return false;
-        }
         let mut changed = false;
         for id in typists {
             if self.session_typist != Some(id) {
                 self.apply_typist_change(id);
                 changed = true;
             }
+        }
+        if !self.popup_open()
+            && let Some((id, name)) = self
+                .session_channel
+                .as_mut()
+                .and_then(|c| c.next_control_request())
+        {
+            use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+            let name: String = name.chars().filter(|c| !c.is_control()).take(48).collect();
+            // Enter may already be on its way to the editor when an unsolicited
+            // request arrives. Sharing write access needs a deliberate choice.
+            let picker = ListPicker::new(
+                ListPurpose::SessionParticipantAction,
+                format!("{name} wants write control"),
+                vec![
+                    ListRow {
+                        id: format!("deny:{id}"),
+                        label: String::from("Deny"),
+                    },
+                    ListRow {
+                        id: format!("grant:{id}"),
+                        label: String::from("Grant write control"),
+                    },
+                ],
+            );
+            self.open_list_picker(picker, "No actions");
+            changed = true;
         }
         changed
     }
@@ -3048,7 +3076,7 @@ impl App {
                 return;
             }
             if ed.lines != lines {
-                ed.replace_all_lines(lines.clone());
+                ed.replace_notebook_backing_lines(lines.clone());
             }
             ed.collab_synced_seq = ed.edit_seq;
             ed.collab_doc_gen = doc_gen;
@@ -3970,7 +3998,7 @@ impl App {
     ) -> Result<(Vec<u8>, bool, Option<u64>), String> {
         use crate::agent_lane::PreAgentBaseline;
         let path = &row.path;
-        if row.reviewed_hash.is_some() {
+        if let Some(expected_hash) = row.reviewed_hash {
             let Some(millis) = row.reviewed_millis else {
                 return Err(format!(
                     "{} was reviewed before a snapshot existed - nothing to diff against",
@@ -3990,6 +4018,12 @@ impl App {
                     path.display()
                 ));
             };
+            if crate::agent_lane::content_hash(&content) != expected_hash {
+                return Err(format!(
+                    "The snapshot {} was reviewed against is no longer available",
+                    path.display()
+                ));
+            }
             return Ok((content, true, Some(millis)));
         }
         let read = |root: &Path, millis: u64| {
@@ -4318,6 +4352,7 @@ impl App {
         // leaves the PREVIOUS diff on screen, and arming restore to that is
         // exactly the stale pairing this guards.
         self.history_restore = None;
+        self.history_restore_target = None;
         let Some(row) = self
             .agent_ledger
             .lane(agent)
@@ -4374,6 +4409,10 @@ impl App {
         self.history_restore = texts
             .restore
             .map(|(millis, content)| (path.to_path_buf(), millis, content));
+        self.history_restore_target = self
+            .history_restore
+            .as_ref()
+            .map(|(p, _, _)| crate::history::resolved_path(p));
         self.focus_pane(Pane::Editor);
         self.status = if texts.reviewed {
             format!("{rel}: changes since you last reviewed it")
@@ -4908,6 +4947,7 @@ pub(super) fn agent_ledger_key(root: &Path) -> String {
 pub(super) enum ParticipantVerb {
     Grant,
     Revoke,
+    Deny,
     Kick,
 }
 
@@ -4996,6 +5036,7 @@ pub(super) fn parse_participant_action(id: &str) -> Option<(ParticipantVerb, u64
     let verb = match verb {
         "grant" => ParticipantVerb::Grant,
         "revoke" => ParticipantVerb::Revoke,
+        "deny" => ParticipantVerb::Deny,
         "kick" => ParticipantVerb::Kick,
         _ => return None,
     };

@@ -166,7 +166,13 @@ impl App {
             Some(crate::testing::worker::Runner::Go) => {
                 self.start_delve_test_session(&root, &name, breakpoints);
             }
-            Some(crate::testing::worker::Runner::Vitest | crate::testing::worker::Runner::Jest) => {
+            Some(
+                crate::testing::worker::Runner::Vitest
+                | crate::testing::worker::Runner::Jest
+                | crate::testing::worker::Runner::NodeTest
+                | crate::testing::worker::Runner::Mocha
+                | crate::testing::worker::Runner::NpmScript,
+            ) => {
                 // No session will start, so the armed breakpoint has nothing
                 // to be cleaned up by (#373).
                 self.disarm_failure_breakpoint();
@@ -276,7 +282,12 @@ impl App {
         let breakpoints = self.collect_editor_breakpoints();
         // The bare name is libtest's substring filter (run-at-cursor has no
         // full module path); --nocapture keeps output visible.
-        let args = vec![name.to_string(), String::from("--nocapture")];
+        let mut args = if let Some(scope) = crate::testing::worker::cargo_selection(name) {
+            vec![scope.filter.to_owned(), String::from("--exact")]
+        } else {
+            vec![name.to_owned()]
+        };
+        args.push(String::from("--nocapture"));
         let request = crate::dap::session::with_lldb_init_commands(
             crate::dap::session::lldb_test_launch_request(binary, &args),
             &formatters,
@@ -317,6 +328,14 @@ impl App {
         name: &str,
     ) -> Option<crate::testing::failure_site::FailureSite> {
         use crate::testing::failure_site::is_failure_banner;
+        if let Some(failure) = self.testing.failure(name) {
+            return failure.site.as_ref().map(|(file, line)| {
+                crate::testing::failure_site::FailureSite {
+                    file: file.clone(),
+                    line: *line,
+                }
+            });
+        }
         let lines = crate::output::snapshot(crate::output::CHANNEL_TESTS)?;
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         // Walk backwards to the most recent BANNER for this test, so a

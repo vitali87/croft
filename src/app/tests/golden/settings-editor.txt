@@ -11,34 +11,34 @@ caret: hidden
 02|    ▏    s┌ Settings ────────────────────────────────────────────────────────────────────────────────────┐▔▔▔▔▔▔▔▔▔▔▔▔|
 03|   ▏  ▏   │ >                                                                                            │      ⠭⠭⠁   |
 04|    ▏  ▏   │ Writing to user (config.json) · Tab switch · Enter edit · Del reset · Esc close              │      ⢻⣿⡟⠃  |
-05|   ▏     n│                                                                                              │      ⢥⣤⣤⣤⣄⣀|
-06|    ▏     R│   auto save                      false                                      default          │      ⡠⠛⠛⠛⠛⠛|
-07|   ▏       │   auto save on focus change      false                                      default          │      ⢲⣦⣤⡤⠤⠤|
-08|    ▏       │   build column unit              (default)                                  default          │      ⠊⠉⠁   |
-09|   ▏       │   code scanning                  off                                        default          │            |
-10|    ▏       │   codeql cli path                (default)                                  default          │            |
-11|   ▏       │   color depth                    (default)                                  default          │            |
-12|    ▏       │   column select mode             vscode                                     default          │            |
-13|   ▏       │   config sync excluded files     []                                         default          │            |
-14|    ▏       │   config sync excluded hosts     []                                         default          │            |
-15|    ▏       │   copy on select                 false                                      default          │            |
-16|    ▏       │   default formatter              (default)                                  default          │            |
-17|    ▏       │   diff ignore whitespace         (default)                                  default          │            |
-18|    ▏       │   disable auto close pairs       false                                      default          │            |
-19|    ▏       │   disable bracket colors         false                                      default          │            |
-20|    ▏       │   disable compact folders        false                                      default          │            |
-21|    ▏       │   disable indent guides          false                                      default          │            |
-22|    ▏       │   disable inlay hints            false                                      default          │    ━       |
-23|    ▏       │   disable inline blame           false                                      default          │            |
-24|    ▏       │   disable inline values          false                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
-25|    ▏       │   disable log highlight          false                                      default          │           |
-26|    ▏       │   disable paste reindent         false                                      default          │▔▔▔Grouped▔▔|
-27|    ▏       │   disable proactive navigator    false                                      default          │            |
-28|    ▏       │   disable quick suggestions      false                                      default          │            |
-29|    ▏       │   disable remote offer           false                                      default          │            |
-30|    ▏       │   disable save before debug      false                                      default          │            |
-31|    ▏       │   disable secret redaction       false                                      default          │            |
-32|    ▏       │   disabled extensions            []                                         default          │            |
+05|   ▏     n│   Setting                           Value                                   Source           │      ⢥⣤⣤⣤⣄⣀|
+06|    ▏     R│   Auto save                         Off                                     default          │      ⡠⠛⠛⠛⠛⠛|
+07|   ▏       │   Auto save on focus change         Off                                     default          │      ⢲⣦⣤⡤⠤⠤|
+08|    ▏       │   Build column units                (default)                               default          │      ⠊⠉⠁   |
+09|   ▏       │   Code actions on save              {}                                      default          │            |
+10|    ▏       │   Code scanning                     off                                     default          │            |
+11|   ▏       │   CodeQL executable                 (default)                               default          │            |
+12|    ▏       │   Color depth                       Terminal default                        default          │            |
+13|   ▏       │   Column selection                  vscode                                  default          │            |
+14|    ▏       │   Files excluded from sync          []                                      default          │            |
+15|    ▏       │   Settings sync exclusions          []                                      default          │            |
+16|    ▏       │   Copy on selection                 Off                                     default          │            |
+17|    ▏       │   Default formatter                 (default)                               default          │            |
+18|    ▏       │   Detect indentation                On                                      default          │            |
+19|    ▏       │   Diff whitespace                   (default)                               default          │            |
+20|    ▏       │   Auto closing pairs                On                                      default          │            |
+21|    ▏       │   Bracket pair colors               On                                      default          │            |
+22|    ▏       │   Compact folders                   On                                      default          │    ━       |
+23|    ▏       │   Restore editors                   On                                      default          │            |
+24|    ▏       │   Indent guides                     On                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
+25|    ▏       │   Inlay hints                       On                                      default          │           |
+26|    ▏       │   Inline blame                      On                                      default          │▔▔▔Grouped▔▔|
+27|    ▏       │   Inline debug values               On                                      default          │            |
+28|    ▏       │   Log highlighting                  On                                      default          │            |
+29|    ▏       │   Reindent pasted text              On                                      default          │            |
+30|    ▏       │ auto_save · Default Off                                                                      │            |
+31|    ▏       │ Save edited files after a short pause in typing.                                             │            |
+32|    ▏       │                                                                                              │            |
 33|    ▏       └──────────────────────────────────────────────────────────────────────────────────────────────┘            |
 34|   ▏▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▕                                                                                    |
 35|    ▏ OUTLINE                     ▕                                                                                    |
@@ -167,7 +167,13 @@ r05 c005-008 fg=reset bg=#0e1011
 r05 c009-010 fg=#c9cdce bg=#0e1011
 r05 c011-011 fg=#d8dbdb bg=#0e1011
 r05 c012-012 fg=#4fb1a6 bg=#151819
-r05 c013-106 fg=reset bg=#151819
+r05 c013-015 fg=reset bg=#151819
+r05 c016-022 fg=#8f9394 bg=#151819
+r05 c023-049 fg=reset bg=#151819
+r05 c050-054 fg=#8f9394 bg=#151819
+r05 c055-089 fg=reset bg=#151819
+r05 c090-095 fg=#8f9394 bg=#151819
+r05 c096-106 fg=reset bg=#151819
 r05 c107-107 fg=#4fb1a6 bg=#151819
 r05 c108-111 fg=reset bg=#000000
 r05 c112-112 fg=reset bg=#3a4041
@@ -461,8 +467,8 @@ r30 c004-004 fg=#23282a bg=#0e1011
 r30 c005-011 fg=reset bg=#0e1011
 r30 c012-012 fg=#4fb1a6 bg=#151819
 r30 c013-013 fg=reset bg=#151819
-r30 c014-105 fg=#ecf0f1 bg=#151819
-r30 c106-106 fg=reset bg=#151819
+r30 c014-036 fg=#ecf0f1 bg=#151819 mod=BOLD
+r30 c037-106 fg=reset bg=#151819
 r30 c107-107 fg=#4fb1a6 bg=#151819
 r30 c108-119 fg=reset bg=#000000
 r31 c000-003 fg=reset bg=#0e1011
@@ -470,7 +476,7 @@ r31 c004-004 fg=#23282a bg=#0e1011
 r31 c005-011 fg=reset bg=#0e1011
 r31 c012-012 fg=#4fb1a6 bg=#151819
 r31 c013-013 fg=reset bg=#151819
-r31 c014-105 fg=#ecf0f1 bg=#151819
+r31 c014-105 fg=#8f9394 bg=#151819
 r31 c106-106 fg=reset bg=#151819
 r31 c107-107 fg=#4fb1a6 bg=#151819
 r31 c108-119 fg=reset bg=#000000
@@ -479,7 +485,7 @@ r32 c004-004 fg=#23282a bg=#0e1011
 r32 c005-011 fg=reset bg=#0e1011
 r32 c012-012 fg=#4fb1a6 bg=#151819
 r32 c013-013 fg=reset bg=#151819
-r32 c014-105 fg=#ecf0f1 bg=#151819
+r32 c014-105 fg=#8f9394 bg=#151819
 r32 c106-106 fg=reset bg=#151819
 r32 c107-107 fg=#4fb1a6 bg=#151819
 r32 c108-119 fg=reset bg=#000000

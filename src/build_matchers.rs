@@ -16,6 +16,8 @@
 //! - flake8, pylint, ruff (concise): `file:line:col: CODE msg`
 //! - ruff (default): `CODE msg` + ` --> file:line:col`
 //! - eslint (compact): `file: line N, col N, Error - msg (rule)`
+//! - eslint (unix): `file:line:col: msg [Error/rule]`
+//! - cargo (short) and ty (concise): `file:line:col: error[code] msg`
 //! - MSBuild / msCompile: `file(line,col): error CODE: msg`
 //!
 //! The go and `CODE msg` rows are loose enough to match other text, so the
@@ -27,34 +29,78 @@ use regex::Regex;
 
 use crate::lsp::manager::DiagnosticSeverity;
 
-/// What a gcc/clang-shaped `file:line:col` counts its column in. Compilers
-/// disagree, and a line with a tab or a non-ASCII character shows it:
-///
-/// - `Display`: screen cells, a tab running to the next multiple of the
-///   tab stop (8). gcc 11 and newer, by default.
-/// - `Byte`: UTF-8 bytes, a tab one byte. clang, and gcc before 11 or with
-///   `-fdiagnostics-column-unit=byte`.
-/// - `Char`: characters, as rustc and most other tools count.
-///
-/// A setting rather than a guess from the output: `make` can run either
-/// compiler and print nothing that tells them apart.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a tool counts between the start of a line and a diagnostic.
+/// Columns are zero-based by the time the matcher emits a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColumnUnit {
+    /// Terminal cells, with a tab running to the next tab stop (GCC 11+).
     #[default]
     Display,
+    /// UTF-8 bytes (Clang, older GCC and Go).
     Byte,
+    /// Unicode scalar values (rustc and the editor).
     Char,
+    /// JavaScript string offsets (TypeScript and ESLint).
+    Utf16,
 }
 
 impl ColumnUnit {
-    /// Read a `build_column_unit` value. Anything unrecognised is `Display`,
-    /// the default, so a typo behaves like no setting.
-    pub fn from_pref(raw: &str) -> Self {
+    /// An empty or unrecognised preference leaves detection enabled.
+    pub fn from_pref(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "byte" | "bytes" => Self::Byte,
-            "char" | "chars" | "character" | "characters" => Self::Char,
-            _ => Self::Display,
+            "display" => Some(Self::Display),
+            "byte" | "bytes" => Some(Self::Byte),
+            "char" | "chars" | "character" | "characters" => Some(Self::Char),
+            "utf16" | "utf-16" => Some(Self::Utf16),
+            _ => None,
         }
+    }
+
+    /// Only the generic file:line:column format needs command context.
+    /// A wrapper such as make can hide the compiler. Honour an explicit
+    /// setting for that format and fall back to modern GCC's display cells.
+    fn for_command(cmd: &str, preference: Option<Self>) -> Self {
+        if let Some(unit) = cmd.split_whitespace().rev().find_map(|word| {
+            let value = word.strip_prefix("-fdiagnostics-column-unit=")?;
+            match value {
+                "byte" => Some(Self::Byte),
+                "display" => Some(Self::Display),
+                _ => None,
+            }
+        }) {
+            return unit;
+        }
+        for exe in command_executables(cmd) {
+            let name = exe.strip_suffix(".exe").unwrap_or(&exe);
+            let (tool, version) = name
+                .rsplit_once('-')
+                .and_then(|(tool, v)| Some((tool, v.split('.').next()?.parse::<u32>().ok()?)))
+                .map_or((name, None), |(tool, v)| (tool, Some(v)));
+            match tool {
+                "cargo" | "rustc" | "clippy-driver" | "ruff" | "ty" => return Self::Char,
+                "go" => return Self::Byte,
+                "clang" | "clang++" => return preference.unwrap_or(Self::Byte),
+                "gcc" | "g++" if version.is_some_and(|v| v < 11) => {
+                    return preference.unwrap_or(Self::Byte);
+                }
+                _ => {}
+            }
+        }
+        preference.unwrap_or_default()
+    }
+}
+
+/// Resolve the generic rows before a task hands its paths to a worker or
+/// a project check pools results from multiple commands. A matcher's own
+/// units always win, even if a custom matcher calls itself "build".
+pub fn identify_columns<'a>(
+    rows: impl Iterator<Item = &'a mut BuildDiag>,
+    cmd: &str,
+    preference: Option<ColumnUnit>,
+) {
+    let detected = std::cell::LazyCell::new(|| ColumnUnit::for_command(cmd, preference));
+    for row in rows {
+        row.column_unit.get_or_insert_with(|| *detected);
     }
 }
 
@@ -81,6 +127,16 @@ fn char_col(line: &str, col: usize, unit: ColumnUnit, tabstop: usize) -> usize {
     let tabstop = tabstop.max(1);
     match unit {
         ColumnUnit::Char => col,
+        ColumnUnit::Utf16 => {
+            let mut units = 0;
+            for (i, ch) in line.chars().enumerate() {
+                units += ch.len_utf16();
+                if col < units {
+                    return i;
+                }
+            }
+            line.chars().count()
+        }
         ColumnUnit::Byte => {
             for (i, (at, c)) in line.char_indices().enumerate() {
                 if col < at + c.len_utf8() {
@@ -107,11 +163,10 @@ fn char_col(line: &str, col: usize, unit: ColumnUnit, tabstop: usize) -> usize {
     }
 }
 
-/// Rewrite the columns of the gcc/clang-shaped rows (source `build`) in
-/// `diags` from `unit` to characters, reading each row's line from its file
-/// under `base`: the file the compiler just read, so its line is the one the
-/// column counts. A row whose file cannot be read, or whose line is plain
-/// ASCII without a tab, keeps its column, which is the same in every unit.
+/// Convert a batch to character offsets using each tool's own column unit.
+/// A single file may have rows from different matchers. Preserve unresolved
+/// UTF-16 offsets so the editor can still translate them when it opens a file.
+/// The fallback covers generic watch batches with no command line.
 ///
 /// This runs on the UI thread as a batch is installed, so it is bounded: one
 /// file is read at a time and dropped before the next, a file over 8 MiB is
@@ -136,16 +191,13 @@ fn convert_columns_within(
 ) {
     /// A file bigger than this is not read just to place a caret.
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
-    if unit == ColumnUnit::Char {
-        return;
-    }
     // Each file's rows in first-seen order, so a file is read once and its
     // text dropped before the next file is read.
     let mut by_file: Vec<(std::path::PathBuf, Vec<usize>)> = Vec::new();
     let mut slot_of: std::collections::HashMap<std::path::PathBuf, usize> =
         std::collections::HashMap::new();
     for (i, d) in diags.iter().enumerate() {
-        if d.source != "build" || d.col == 0 {
+        if d.col == 0 || d.column_unit.unwrap_or(unit) == ColumnUnit::Char {
             continue;
         }
         let p = std::path::Path::new(&d.file);
@@ -177,24 +229,30 @@ fn convert_columns_within(
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
-        // A line's rows are converted together, in one walk along it
-        // (`char_cols`): thousands of rows on one long line cost one pass,
-        // not one pass each.
-        let mut keyed: Vec<(u32, usize, usize)> = rows
+        // One sweep per (line, unit), even for thousands of diagnostics.
+        let mut keyed: Vec<_> = rows
             .into_iter()
-            .map(|i| (diags[i].line, diags[i].col as usize, i))
+            .map(|i| {
+                let d = &diags[i];
+                ((d.line, d.column_unit.unwrap_or(unit)), d.col as usize, i)
+            })
             .collect();
         keyed.sort_unstable();
         for group in keyed.chunk_by(|a, b| a.0 == b.0) {
-            let Some(line) = lines.get(group[0].0 as usize) else {
+            let (row, unit) = group[0].0;
+            let Some(line) = lines.get(row as usize) else {
                 continue;
             };
             if line.is_ascii() && !line.contains('\t') {
+                for &(_, _, i) in group {
+                    diags[i].column_unit = Some(ColumnUnit::Char);
+                }
                 continue;
             }
-            let cols: Vec<usize> = group.iter().map(|g| g.1).collect();
-            for (g, c) in group.iter().zip(char_cols(line, &cols, unit, tabstop)) {
-                diags[g.2].col = c as u32;
+            let cols: Vec<_> = group.iter().map(|g| g.1).collect();
+            for (&(_, _, i), col) in group.iter().zip(char_cols(line, &cols, unit, tabstop)) {
+                diags[i].col = col as u32;
+                diags[i].column_unit = Some(ColumnUnit::Char);
             }
         }
     }
@@ -210,13 +268,14 @@ fn char_cols(line: &str, cols: &[usize], unit: ColumnUnit, tabstop: usize) -> Ve
     }
     let tabstop = tabstop.max(1);
     let mut out = Vec::with_capacity(cols.len());
-    // Bytes (Byte) or cells (Display) before the current character.
+    // Bytes, UTF-16 units or display cells before the current character.
     let mut at = 0usize;
     let mut count = 0usize;
     for (i, c) in line.chars().enumerate() {
         let end = at
             + match unit {
                 ColumnUnit::Byte => c.len_utf8(),
+                ColumnUnit::Utf16 => c.len_utf16(),
                 _ if c == '\t' => tabstop - at % tabstop,
                 _ => c.width().unwrap_or(0),
             };
@@ -265,6 +324,8 @@ pub struct BuildDiag {
     /// 0-based, like the LSP diagnostics PROBLEMS already carries.
     pub line: u32,
     pub col: u32,
+    /// None only for the generic compiler format until the command is known.
+    pub column_unit: Option<ColumnUnit>,
     pub severity: DiagnosticSeverity,
     pub message: String,
     /// Which matcher produced it: a built-in tag (`rustc`, `tsc`, …) or a
@@ -295,19 +356,24 @@ static TSC_PAREN: LazyLock<Regex> =
 static TSC_PRETTY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.+?):(\d+):(\d+) - (error|warning) (TS\d+): (.+)$").unwrap());
 static GENERIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(.+?):(\d+):(\d+):\s*(error|warning|fatal error):\s*(.+)$").unwrap()
+    Regex::new(r"^(.+?):(\d+):(\d+):\s*(error|warning|fatal error)(?:\[([^\]]+)\]:?|:)\s*(.+)$")
+        .unwrap()
 });
 static NO_COLUMN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(.+?\.[A-Za-z0-9]+):(\d+): (error|warning|note): (.+)$").unwrap()
 });
 static GO: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\S+\.go):(\d+):(\d+): (.+)$").unwrap());
-static LINT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\S+?):(\d+):(\d+): ([A-Z]+\d+):? (?:\[\*\] )?(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:vet: )?(.+?\.go):(\d+):(\d+): (.+)$").unwrap());
+static LINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(.+?):(\d+):(\d+): ([A-Z]+\d+|invalid-syntax):? (?:\[\*\] )?(.+)$").unwrap()
+});
 static RUFF_HEAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([A-Z]+\d+) (?:\[\*\] )?(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^([A-Z]+\d+|invalid-syntax):? (?:\[\*\] )?(.+)$").unwrap());
 static ESLINT_COMPACT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(.+?): line (\d+), col (\d+), (Error|Warning) - (.+)$").unwrap()
+});
+static ESLINT_UNIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(.+?):(\d+):(\d+):\s*(.+?)\s+\[(Error|Warning)(?:/([^\]]+))?\]$").unwrap()
 });
 static MS_COMPILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(.+?)\((\d+)(?:,(\d+))?\)\s*: (error|warning) ([A-Za-z]+\d+)\s*: (.+)$")
@@ -317,10 +383,11 @@ static PY_FRAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*File "(.+?)", line (\d+)"#).unwrap());
 static PY_RAISE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][\w.]*(Error|Exception|Warning)(: .*)?$").unwrap());
-static ESLINT_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\S+\.(m?[jt]sx?|vue|svelte)$").unwrap());
+static ESLINT_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\S+|(?:[A-Za-z]:)?[/\\].+)\.([cm]?[jt]sx?|vue|svelte)$").unwrap()
+});
 static ESLINT_ROW: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)\s\s+[\w@/-]+$").unwrap()
+    Regex::new(r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)(?:\s{2,}[\w@./-]+)?\s*$").unwrap()
 });
 
 /// Scan a finished command's output. `line`/`col` convert from the tools'
@@ -335,7 +402,7 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
     let mut eslint_file: Option<String> = None;
     // ruff: a `CODE msg` line, which counts only when the very next line
     // is its ` --> file:line:col` arrow.
-    let mut ruff_pending: Option<(usize, String)> = None;
+    let mut ruff_pending: Option<(usize, DiagnosticSeverity, String)> = None;
 
     let zero = |n: &str| n.parse::<u32>().unwrap_or(1).saturating_sub(1);
     for (i, line) in output.lines().enumerate() {
@@ -344,15 +411,16 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = RUSTC_ARROW.captures(line) {
-            if let Some((at, msg)) = ruff_pending.take()
+            if let Some((at, sev, msg)) = ruff_pending.take()
                 && at + 1 == i
             {
                 out.push(BuildDiag {
                     file: c[1].to_string(),
                     line: zero(&c[2]),
                     col: zero(&c[3]),
-                    severity: DiagnosticSeverity::Warning,
+                    severity: sev,
                     message: msg,
+                    column_unit: Some(ColumnUnit::Char),
                     source: String::from("ruff"),
                     needs_file: false,
                 });
@@ -365,6 +433,7 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
                     col: zero(&c[3]),
                     severity: sev,
                     message: msg,
+                    column_unit: Some(ColumnUnit::Char),
                     source: String::from("rustc"),
                     needs_file: false,
                 });
@@ -381,6 +450,7 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
                 col: zero(&c[3]),
                 severity: severity(&c[4]),
                 message: format!("{}: {}", &c[5], &c[6]),
+                column_unit: Some(ColumnUnit::Utf16),
                 source: String::from("tsc"),
                 needs_file: false,
             });
@@ -398,6 +468,7 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
                     col: 0,
                     severity: DiagnosticSeverity::Error,
                     message: line.trim().to_string(),
+                    column_unit: Some(ColumnUnit::Char),
                     source: String::from("python"),
                     needs_file: false,
                 });
@@ -416,6 +487,7 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
                     col: zero(&c[2]),
                     severity: severity(&c[3]),
                     message: c[4].trim().to_string(),
+                    column_unit: Some(ColumnUnit::Utf16),
                     source: String::from("eslint"),
                     needs_file: false,
                 });
@@ -423,12 +495,17 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
             continue;
         }
         if let Some(c) = GENERIC.captures(line) {
+            let message = match c.get(5) {
+                Some(code) => format!("{}: {}", code.as_str(), &c[6]),
+                None => c[6].to_string(),
+            };
             out.push(BuildDiag {
                 file: c[1].to_string(),
                 line: zero(&c[2]),
                 col: zero(&c[3]),
                 severity: severity(&c[4]),
-                message: c[5].to_string(),
+                message,
+                column_unit: None,
                 source: String::from("build"),
                 needs_file: false,
             });
@@ -441,6 +518,7 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
                 col: c.get(3).map_or(0, |m| zero(m.as_str())),
                 severity: severity(&c[4]),
                 message: format!("{}: {}", &c[5], &c[6]),
+                column_unit: Some(ColumnUnit::Char),
                 source: String::from("msCompile"),
                 needs_file: false,
             });
@@ -453,7 +531,25 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
                 col: zero(&c[3]),
                 severity: severity(&c[4]),
                 message: c[5].to_string(),
+                column_unit: Some(ColumnUnit::Utf16),
                 source: String::from("eslint-compact"),
+                needs_file: false,
+            });
+            continue;
+        }
+        if let Some(c) = ESLINT_UNIX.captures(line) {
+            let message = match c.get(6) {
+                Some(rule) => format!("{} ({})", &c[4], rule.as_str()),
+                None => c[4].to_string(),
+            };
+            out.push(BuildDiag {
+                file: c[1].to_string(),
+                line: zero(&c[2]),
+                col: zero(&c[3]),
+                severity: severity(&c[5]),
+                message,
+                column_unit: Some(ColumnUnit::Utf16),
+                source: String::from("eslint"),
                 needs_file: false,
             });
             continue;
@@ -465,18 +561,25 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
                 col: 0,
                 severity: severity(&c[3]),
                 message: c[4].to_string(),
+                column_unit: Some(ColumnUnit::Char),
                 source: String::from("no-column"),
                 needs_file: false,
             });
             continue;
         }
         if let Some(c) = LINT.captures(line) {
+            let sev = if &c[4] == "invalid-syntax" {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warning
+            };
             out.push(BuildDiag {
                 file: c[1].to_string(),
                 line: zero(&c[2]),
                 col: zero(&c[3]),
-                severity: DiagnosticSeverity::Warning,
+                severity: sev,
                 message: format!("{} {}", &c[4], &c[5]),
+                column_unit: Some(ColumnUnit::Char),
                 source: String::from("lint"),
                 needs_file: true,
             });
@@ -489,13 +592,19 @@ pub fn scan(output: &str) -> Vec<BuildDiag> {
                 col: zero(&c[3]),
                 severity: DiagnosticSeverity::Error,
                 message: c[4].to_string(),
+                column_unit: Some(ColumnUnit::Byte),
                 source: String::from("go"),
                 needs_file: true,
             });
             continue;
         }
         if let Some(c) = RUFF_HEAD.captures(line) {
-            ruff_pending = Some((i, format!("{} {}", &c[1], &c[2])));
+            let sev = if &c[1] == "invalid-syntax" {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warning
+            };
+            ruff_pending = Some((i, sev, format!("{} {}", &c[1], &c[2])));
             continue;
         }
         if line.trim().is_empty() {
@@ -861,6 +970,24 @@ mod tests {
     }
 
     #[test]
+    fn vet_type_errors_and_lints_keep_spaces_in_project_paths() {
+        let out = scan(
+            "vet: ./my folder/main.go:2:27: cannot use string as int\n\
+                        billing demo/invoice.py:1:8: F401 [*] unused import\n\
+                        /tmp/billing demo/checkout.cjs\n\
+                        \x20 1:1   error  'order' is not defined  no-undef\n\
+                        \x20 2:2   error  Parsing error: Unexpected token\n",
+        );
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].file, "./my folder/main.go");
+        assert!(out[0].needs_file);
+        assert_eq!(out[1].file, "billing demo/invoice.py");
+        assert_eq!(out[2].file, "/tmp/billing demo/checkout.cjs");
+        assert_eq!(out[2].message, "'order' is not defined");
+        assert_eq!(out[3].message, "Parsing error: Unexpected token");
+    }
+
+    #[test]
     fn fatal_error_counts_as_an_error() {
         let out = scan("bad.c:1:1: fatal error: 'nope.h' file not found\n");
         assert_eq!(out.len(), 1);
@@ -958,6 +1085,93 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
         assert_eq!(out[0].source, "ruff");
     }
 
+    #[test]
+    fn ruff_invalid_syntax_rows_match_as_errors() {
+        let concise = scan("broken.py:2:1: invalid-syntax: unexpected EOF while parsing\n");
+        assert_eq!(concise.len(), 1, "{concise:?}");
+        assert_eq!(
+            (
+                concise[0].file.as_str(),
+                concise[0].line,
+                concise[0].col,
+                concise[0].severity,
+                concise[0].source.as_str(),
+            ),
+            ("broken.py", 1, 0, DiagnosticSeverity::Error, "lint")
+        );
+        assert_eq!(
+            concise[0].message,
+            "invalid-syntax unexpected EOF while parsing"
+        );
+
+        let default = scan(
+            "invalid-syntax: unexpected EOF while parsing\n\
+             \x20--> broken.py:2:1\n",
+        );
+        assert_eq!(default.len(), 1, "{default:?}");
+        assert_eq!(
+            (
+                default[0].file.as_str(),
+                default[0].line,
+                default[0].col,
+                default[0].severity,
+                default[0].source.as_str(),
+            ),
+            ("broken.py", 1, 0, DiagnosticSeverity::Error, "ruff")
+        );
+    }
+
+    /// #1013: cargo `--message-format=short`, ty `--output-format concise`,
+    /// and eslint `-f unix` rows all parse into Problems diagnostics.
+    #[test]
+    fn cargo_short_ty_concise_and_eslint_unix_rows_match() {
+        let out = scan(
+            "src/main.rs:12:5: error[E0308]: mismatched types\n\
+             src/app.py:4:9: error[invalid-assignment] Object of type 'str' is not assignable to 'int'\n\
+             src/app.py:7:1: warning[unused-ignore-comment] Unused ignore\n\
+             src/web.js:3:7: 'x' is assigned a value but never used. [Error/no-unused-vars]\n",
+        );
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert_eq!(
+            (
+                out[0].file.as_str(),
+                out[0].line,
+                out[0].col,
+                out[0].severity
+            ),
+            ("src/main.rs", 11, 4, DiagnosticSeverity::Error)
+        );
+        assert_eq!(out[0].message, "E0308: mismatched types");
+        assert_eq!(
+            (
+                out[1].file.as_str(),
+                out[1].line,
+                out[1].col,
+                out[1].severity
+            ),
+            ("src/app.py", 3, 8, DiagnosticSeverity::Error)
+        );
+        assert_eq!(
+            out[1].message,
+            "invalid-assignment: Object of type 'str' is not assignable to 'int'"
+        );
+        assert_eq!(out[2].severity, DiagnosticSeverity::Warning);
+        assert_eq!(out[2].message, "unused-ignore-comment: Unused ignore");
+        assert_eq!(
+            (
+                out[3].file.as_str(),
+                out[3].line,
+                out[3].col,
+                out[3].source.as_str()
+            ),
+            ("src/web.js", 2, 6, "eslint")
+        );
+        assert_eq!(
+            out[3].message,
+            "'x' is assigned a value but never used. (no-unused-vars)"
+        );
+    }
+
     /// #1594: eslint's compact format and MSBuild's.
     #[test]
     fn eslint_compact_and_ms_compile_rows_match() {
@@ -1016,11 +1230,67 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
     }
 
     #[test]
+    fn compiler_columns_follow_the_command_without_overriding_typed_rows() {
+        use ColumnUnit::*;
+        for (cmd, expected) in [
+            ("env MODE=test /opt/llvm/bin/clang++-18 -c t.c", Byte),
+            ("clang.exe -c t.c", Byte),
+            ("gcc-10 -c t.c", Byte),
+            ("gcc-14 -c t.c", Display),
+            ("gcc -fdiagnostics-column-unit=byte", Byte),
+            ("make", Display),
+            ("cargo check --message-format=short", Char),
+            ("uv run ty check", Char),
+        ] {
+            assert_eq!(ColumnUnit::for_command(cmd, None), expected, "{cmd}");
+        }
+        assert_eq!(ColumnUnit::for_command("make", Some(Byte)), Byte);
+        assert_eq!(ColumnUnit::for_command("clang", Some(Char)), Char);
+        assert_eq!(
+            ColumnUnit::for_command(
+                "gcc -fdiagnostics-column-unit=byte -fdiagnostics-column-unit=display",
+                Some(Byte)
+            ),
+            Display
+        );
+
+        let mut rows = scan(
+            "e.ts(1,25): error TS2322: tsc\n/e.ts\n  1:25  error  lint\ne.ts: line 1, col 25, Error - compact\ne.ts:1:25: lint [Error/x]\ne.go:1:6: go\nerror: rust\n --> a.rs:1:2\n",
+        );
+        identify_columns(rows.iter_mut(), "make", Some(Display));
+        assert_eq!(
+            rows.iter()
+                .filter_map(|row| row.column_unit)
+                .collect::<Vec<_>>(),
+            [Utf16, Utf16, Utf16, Utf16, Byte, Char]
+        );
+    }
+
+    #[test]
+    fn each_tool_uses_its_own_units_even_on_the_same_line() {
+        use ColumnUnit::*;
+        let dir = tempfile::tempdir().unwrap();
+        let text = "\t日🎉x\n";
+        std::fs::write(dir.path().join("a.ts"), text).unwrap();
+        let mut rows = scan(
+            "a.ts:1:9: error: byte\na.ts:1:13: error: display\na.ts(1,5): error TS2322: utf16\nerror: char\n --> a.ts:1:4\n",
+        );
+        rows[0].column_unit = Some(Byte);
+        rows[1].column_unit = Some(Display);
+        convert_columns_within(&mut rows, dir.path(), Display, 8, text.len() as u64);
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert_eq!(row.col, 3, "{row:?}");
+            assert_eq!(row.column_unit, Some(Char));
+        }
+    }
+
+    #[test]
     fn column_unit_pref_and_tabstop_flag_parse() {
-        assert_eq!(ColumnUnit::from_pref(" Byte "), ColumnUnit::Byte);
-        assert_eq!(ColumnUnit::from_pref("chars"), ColumnUnit::Char);
-        assert_eq!(ColumnUnit::from_pref(""), ColumnUnit::Display);
-        assert_eq!(ColumnUnit::from_pref("nonsense"), ColumnUnit::Display);
+        assert_eq!(ColumnUnit::from_pref(" Byte "), Some(ColumnUnit::Byte));
+        assert_eq!(ColumnUnit::from_pref("chars"), Some(ColumnUnit::Char));
+        assert_eq!(ColumnUnit::from_pref(""), None);
+        assert_eq!(ColumnUnit::from_pref("nonsense"), None);
         assert_eq!(tabstop_from_command("make CFLAGS=-ftabstop=4"), 8);
         assert_eq!(tabstop_from_command("gcc -ftabstop=4 -c x.c"), 4);
         assert_eq!(tabstop_from_command("gcc -ftabstop=0 -c x.c"), 8);
@@ -1028,7 +1298,7 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
     }
 
     #[test]
-    fn convert_columns_rewrites_only_build_rows_with_tabs_or_non_ascii() {
+    fn convert_columns_respects_character_rows_and_ignores_plain_ascii() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("t.c"),
@@ -1041,6 +1311,7 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
             col,
             severity: DiagnosticSeverity::Warning,
             message: String::new(),
+            column_unit: (source != "build").then_some(ColumnUnit::Char),
             source: source.into(),
             needs_file: false,
         };
@@ -1076,6 +1347,7 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
             col: 10,
             severity: DiagnosticSeverity::Warning,
             message: String::new(),
+            column_unit: None,
             source: "build".into(),
             needs_file: false,
         };
@@ -1104,6 +1376,7 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
             col: 5,
             severity: DiagnosticSeverity::Error,
             message: String::from("boom"),
+            column_unit: None,
             source: String::from("build"),
             needs_file: false,
         }];
@@ -1118,7 +1391,12 @@ csrc/c.c:1:20: error: 'y' undeclared (first use in this function)\n";
     fn char_cols_matches_char_col_column_by_column() {
         let line = "\t a\u{4e2d}e\u{301}b\tc\u{1f600}d";
         let cols: Vec<usize> = (0..48).collect();
-        for unit in [ColumnUnit::Byte, ColumnUnit::Display, ColumnUnit::Char] {
+        for unit in [
+            ColumnUnit::Byte,
+            ColumnUnit::Display,
+            ColumnUnit::Char,
+            ColumnUnit::Utf16,
+        ] {
             for tabstop in [1, 4, 8] {
                 let one: Vec<usize> = cols
                     .iter()

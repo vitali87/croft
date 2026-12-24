@@ -15,6 +15,7 @@
 
 import ast
 import codecs
+import contextvars
 import io
 import json
 import os
@@ -115,6 +116,8 @@ def _note(line, label, value):
 
 def __lv_rec__(line, pairs):
     for label, value in pairs:
+        if value is _MISSING:
+            continue
         if isinstance(value, _SKIP_TYPES) and label.isidentifier():
             continue
         _note(line, label, value)
@@ -143,33 +146,81 @@ def __lv_call__(line, label, receiver, value):
     return value
 
 
-def _load(node):
-    node = ast.parse(ast.unparse(node), mode="eval").body
-    return node
+_MISSING = object()
+_RHS_STACK = contextvars.ContextVar("croft_live_run_rhs", default=())
 
 
-def _labels(target):
-    """(label, load-expression) pairs for an assignment target."""
+def _snap_path(value, path):
+    # Never iterate a generator a second time, call a user-defined __getitem__
+    # or re-evaluate an index expression to explain a destructuring assignment.
+    cur = value
+    for index in path:
+        if type(cur) is tuple or type(cur) is list:
+            if -len(cur) <= index < len(cur):
+                cur = cur[index]
+                continue
+        return _MISSING
+    return cur
+
+
+class _RhsFrame:
+    """Capture an assignment RHS and pre-store snapshots without binding a
+    name in the target scope (so Enum and custom class namespaces stay clean)."""
+
+    __slots__ = ("value", "snaps")
+
+    def __init__(self, value, paths):
+        self.value = value
+        self.snaps = tuple(_snap_path(value, path) for path in paths)
+
+    def __enter__(self):
+        _RHS_STACK.set(_RHS_STACK.get() + (self,))
+
+    def __exit__(self, exc_type, exc, tb):
+        stack = _RHS_STACK.get()
+        if stack and stack[-1] is self:
+            _RHS_STACK.set(stack[:-1])
+        else:
+            _RHS_STACK.set(tuple(frame for frame in stack if frame is not self))
+        return False
+
+
+def __lv_rhs__(value, paths):
+    return _RhsFrame(value, paths)
+
+
+def __lv_val__():
+    return _RHS_STACK.get()[-1].value
+
+
+def __lv_snap__(slot):
+    return _RHS_STACK.get()[-1].snaps[slot]
+
+
+def _labels(target, path=None, paths=None):
+    """The name just bound or the pre-store snapshot slot for a write-only target."""
     if isinstance(target, ast.Name):
         return [(target.id, ast.Name(target.id, ast.Load()))]
     if isinstance(target, (ast.Tuple, ast.List)):
         out = []
-        for elt in target.elts:
-            out.extend(_labels(elt))
+        # Positions after a starred target count from the end.
+        from_end = False
+        for i, elt in enumerate(target.elts):
+            if isinstance(elt, ast.Starred):
+                from_end = True
+                out.extend(_labels(elt.value))
+                continue
+            elt_path = None
+            if path is not None:
+                index = i - len(target.elts) if from_end else i
+                elt_path = path + (index,)
+            out.extend(_labels(elt, elt_path, paths))
         return out
-    if isinstance(target, ast.Starred):
-        return _labels(target.value)
-    if isinstance(target, (ast.Attribute, ast.Subscript)):
-        # Re-reading `obj.attr` / `d[k]` is what the line just wrote; a call
-        # inside the target could have side effects, so fall back to the root.
-        if not any(isinstance(n, (ast.Call, ast.Await, ast.Yield, ast.NamedExpr))
-                   for n in ast.walk(target)):
-            return [(ast.unparse(target), _load(target))]
-        root = target
-        while isinstance(root, (ast.Attribute, ast.Subscript)):
-            root = root.value
-        if isinstance(root, ast.Name):
-            return [(root.id, ast.Name(root.id, ast.Load()))]
+    if path is not None and paths is not None and isinstance(target, (ast.Attribute, ast.Subscript)):
+        slot = len(paths)
+        paths.append(path)
+        expr = ast.Call(ast.Name("__lv_snap__", ast.Load()), [ast.Constant(slot)], [])
+        return [(ast.unparse(target), expr)]
     return []
 
 
@@ -207,10 +258,40 @@ def _prepend(body, stmt):
 class Instrument(ast.NodeTransformer):
     def _after(self, node, targets):
         self.generic_visit(node)
-        pairs = []
-        for t in targets:
-            pairs.extend(_labels(t))
-        return [node, _rec_stmt(node.lineno, pairs)] if pairs else node
+        # Reading back an attribute or subscript runs arbitrary user code
+        # (#1069). Preserve Python's stores and snapshot safe unpacked RHS
+        # values before stores can mutate a shared container. An augmented
+        # store has no such RHS for the final value.
+        capture = not isinstance(node, ast.AugAssign) and any(
+            isinstance(part, (ast.Attribute, ast.Subscript))
+            for target in targets for part in ast.walk(target)
+        )
+        paths = [] if capture else None
+        init_path = () if capture else None
+        pairs = [pair for target in targets for pair in _labels(target, init_path, paths)]
+        if not pairs:
+            return node
+        record = ast.copy_location(_rec_stmt(node.lineno, pairs), node)
+        if not capture or not paths:
+            return [node, record]
+        path_tuple = ast.Tuple(
+            [ast.Tuple([ast.Constant(idx) for idx in p], ast.Load()) for p in paths],
+            ast.Load(),
+        )
+        ctx = ast.Call(
+            ast.Name("__lv_rhs__", ast.Load()),
+            [node.value, path_tuple],
+            [],
+        )
+        node.value = ast.copy_location(
+            ast.Call(ast.Name("__lv_val__", ast.Load()), [], []),
+            node.value,
+        )
+        guarded = ast.With(
+            items=[ast.withitem(context_expr=ctx, optional_vars=None)],
+            body=[node, record],
+        )
+        return ast.copy_location(guarded, node)
 
     def visit_Assign(self, node):
         if _is_literal(node.value):
@@ -476,6 +557,9 @@ def main():
             __file__=TARGET,
             __builtins__=__builtins__,
             __lv_rec__=__lv_rec__,
+            __lv_rhs__=__lv_rhs__,
+            __lv_val__=__lv_val__,
+            __lv_snap__=__lv_snap__,
             __lv_ret__=__lv_ret__,
             __lv_expr__=__lv_expr__,
             __lv_call__=__lv_call__,

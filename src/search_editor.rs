@@ -37,7 +37,12 @@ pub fn is_search_editor(lines: &[String]) -> bool {
 /// in line order, so the same search always reads the same way even though
 /// the walker that found them is parallel.
 pub fn render(header: &Header, hits: &[SearchHit], root: &Path) -> String {
-    let mut out = format!("{QUERY}{}\n", header.query);
+    let mut out = String::new();
+    for line in header.query.split('\n') {
+        out.push_str(QUERY);
+        out.push_str(line.strip_suffix('\r').unwrap_or(line));
+        out.push('\n');
+    }
     let mut flags = Vec::new();
     if header.opts.use_regex {
         flags.push("RegExp");
@@ -100,12 +105,18 @@ pub fn render(header: &Header, hits: &[SearchHit], root: &Path) -> String {
 /// Read the query back out of a Search Editor's header, or `None` when the
 /// first line is not one.
 pub fn parse_header(lines: &[String]) -> Option<Header> {
-    let query = lines.first()?.strip_prefix(QUERY)?.to_string();
+    let mut query = lines.first()?.strip_prefix(QUERY)?.to_string();
+    let mut rest = lines.iter().skip(1).peekable();
+    while let Some(next) = rest.peek().and_then(|l| l.strip_prefix(QUERY)) {
+        query.push('\n');
+        query.push_str(next);
+        rest.next();
+    }
     let mut header = Header {
         query,
         ..Header::default()
     };
-    for line in lines.iter().skip(1).take_while(|l| l.starts_with("# ")) {
+    for line in rest.take_while(|l| l.starts_with("# ")) {
         if let Some(flags) = line.strip_prefix(FLAGS) {
             for flag in flags.split_whitespace() {
                 match flag {
@@ -234,6 +245,33 @@ mod tests {
         let text = render(&header, &[], Path::new("/p"));
         assert!(text.contains("No results"));
         assert_eq!(parse_header(&lines(&text)), Some(header));
+    }
+
+    #[test]
+    fn multiline_header_round_trips_with_flags_and_filters() {
+        let header = Header {
+            query: String::from("cat\ndog\n"),
+            opts: SearchOpts {
+                case_sensitive: true,
+                whole_word: false,
+                use_regex: false,
+                ..SearchOpts::default()
+            },
+            include: String::from("*.rs"),
+            exclude: String::from("target"),
+        };
+        let hits = [hit("/p/src/a.rs", 4, "cat\ndog")];
+        let text = render(&header, &hits, Path::new("/p"));
+        let ls = lines(&text);
+        assert_eq!(ls[0], "# Query: cat");
+        assert_eq!(ls[1], "# Query: dog");
+        assert_eq!(ls[2], "# Query: ");
+        assert_eq!(parse_header(&ls), Some(header));
+        let row = ls.iter().position(|l| l.contains("4: cat↵dog")).unwrap();
+        assert_eq!(
+            location_at(&ls, row, Path::new("/p")),
+            Some((PathBuf::from("/p/src/a.rs"), 4))
+        );
     }
 
     #[test]

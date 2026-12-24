@@ -102,22 +102,44 @@ impl IndentStyle {
 impl Editor {
     /// The buffer's active indentation style, in precedence order: the
     /// status-bar override if set, then `.editorconfig`, then the style
-    /// detected from the file's content on open, then the language default
-    /// (2 spaces for YAML, 4 spaces otherwise).
+    /// detected from the file's content on open (when `detect_indentation` is
+    /// enabled), then configured `tab_size` / `insert_spaces` settings (per-
+    /// language override over global, #1553), then the language default (2
+    /// spaces for YAML, 4 spaces otherwise).
     ///
-    /// `.editorconfig` outranks detection because a project that STATES its
-    /// style must beat a guess at it — including on a file whose current
-    /// content is inconsistent with the rule, which is the case the property
-    /// exists to correct. The two properties are resolved independently: a
-    /// config naming only `indent_style` keeps the detected width.
+    /// `.editorconfig` outranks detection and settings because a project that
+    /// STATES its style must beat a guess or default — including on a file
+    /// whose current content is inconsistent with the rule, which is the case
+    /// the property exists to correct. The two properties are resolved
+    /// independently: a config naming only `indent_style` keeps the detected
+    /// or configured width.
     pub fn indent_style(&self) -> IndentStyle {
         if let Some(pinned) = self.indent_override {
             return pinned;
         }
-        let base = self.detected_indent.unwrap_or(IndentStyle {
-            width: indent_unit_for(self.lang).chars().count() as u32,
-            use_spaces: true,
-        });
+        let configured_width = self
+            .indent_prefs
+            .tab_size
+            .filter(|&w| (1..=16).contains(&w))
+            .unwrap_or_else(|| indent_unit_for(self.lang).chars().count() as u32);
+        let fallback = IndentStyle {
+            width: configured_width,
+            use_spaces: self.indent_prefs.insert_spaces,
+        };
+        let base = if self.indent_prefs.detect_indentation {
+            match self.detected_indent {
+                Some(d) if d.use_spaces => d,
+                // A tab-indented file carries no width of its own: keep tabs
+                // while honouring any configured `tab_size` display width.
+                Some(d) => IndentStyle {
+                    width: fallback.width,
+                    use_spaces: d.use_spaces,
+                },
+                None => fallback,
+            }
+        } else {
+            fallback
+        };
         IndentStyle {
             width: self.editorconfig.indent_width.unwrap_or(base.width),
             use_spaces: self.editorconfig.use_spaces.unwrap_or(base.use_spaces),
@@ -130,6 +152,18 @@ impl Editor {
     pub fn set_indent_style(&mut self, style: IndentStyle) {
         self.indent_override = Some(style);
         self.hscroll_content_cols = [None; 2];
+    }
+
+    /// Pin the buffer's line-ending style (status-bar LF / CRLF picker),
+    /// outranking `.editorconfig` the same way [`Self::set_indent_style`] does (#992).
+    pub fn set_line_ending(&mut self, eol: LineEnding) {
+        self.eol_override = Some(eol);
+        if self.eol != eol {
+            self.eol = eol;
+            // The content is unchanged but the on-disk bytes will differ:
+            // mark dirty so the user saves to apply the new EOL.
+            self.mark_dirty();
+        }
     }
 
     /// The indentation unit as text for the active style: N spaces or one tab.

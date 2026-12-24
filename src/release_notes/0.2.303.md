@@ -1,0 +1,1 @@
+feature: navigate Problems with F8 and Shift+F8, add Alt to stay in the current file, and open selected rows with Enter. Screencast Mode moves to Ctrl+Shift+F8 and the performance HUD is available in the palette (#1103).

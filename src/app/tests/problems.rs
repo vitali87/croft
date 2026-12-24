@@ -198,14 +198,17 @@ fn sync_markdown_lint_handles_split_panes_equal_seq_and_inactive_groups() {
     );
     assert!(!app.sync_markdown_lint(), "and it stays settled");
 
-    // Bring the left pane to the exact same edit_seq with harmless text.
+    // Make an independent edit before the next sync (#1020). Ordinary
+    // typing now mirrors, but divergent edits with matching counters are
+    // still possible when two updates arrive between ticks.
     let seq_bad = app.editor.edit_seq;
-    app.focus_editor_group(true);
-    app.editor.cursor_row = 2;
-    app.editor.cursor_col = 5;
-    while app.editor.edit_seq < seq_bad {
-        app.editor.insert_char('!');
+    let left = app.editor_layout.inactive_groups_mut().next().unwrap();
+    left.cursor_row = 2;
+    left.cursor_col = 5;
+    while left.edit_seq < seq_bad {
+        left.insert_char('!');
     }
+    app.focus_editor_group(true);
     assert_eq!(app.editor.edit_seq, seq_bad, "same seq, different text");
     assert!(!app.editor.lines.iter().any(|l| l.starts_with("#B")));
 
@@ -1010,6 +1013,71 @@ fn build_scan_builtin_and_custom_matchers_per_pane_lifecycle() {
     assert_eq!(g.items[0].source, "go");
 }
 
+/// #1106: the same caret target for a task, a terminal command and an
+/// unopened TypeScript file. The row and F8 both use character offsets.
+#[test]
+fn build_rows_jump_to_the_token_after_multibyte_wide_and_astral_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let code = "int main(void) { const char *s = \"日本語\"; int x = \"a\"; return x; }\n";
+    let ts = "const s = \"🎉🎉\"; const k: number = \"x\";\n";
+    std::fs::write(root.join("m.c"), code).unwrap();
+    std::fs::write(root.join("e.ts"), ts).unwrap();
+
+    for (command, output, file, col, token) in [
+        (
+            "clang -fsyntax-only m.c",
+            "m.c:1:51: error: int conversion",
+            "m.c",
+            45,
+            'x',
+        ),
+        (
+            "gcc -fsyntax-only m.c",
+            "m.c:1:52: warning: int conversion",
+            "m.c",
+            49,
+            '"',
+        ),
+        ("tsc", "e.ts(1,25): error TS2322: mismatch", "e.ts", 23, 'k'),
+        (
+            "eslint",
+            "e.ts:1:25: bad variable [Error/test]",
+            "e.ts",
+            23,
+            'k',
+        ),
+    ] {
+        let mut app = App::new(root.to_path_buf()).unwrap();
+        if command.starts_with("clang") {
+            let matcher = crate::problem_matchers::well_known("$gcc").unwrap();
+            app.assign_task_matcher(1, Some(std::sync::Arc::new(matcher)));
+        }
+        assert!(app.apply_build_scan(1, Some(root), command, output));
+        let row = &app.problems.groups()[0].items[0];
+        assert_eq!(row.col + 1, col, "{command}");
+        assert!(!row.col_utf16);
+        app.handle_key(key(KeyCode::F(8), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.path.as_ref(), Some(&root.join(file)));
+        assert_eq!(app.editor.cursor_col + 1, col as usize, "{command}");
+        let source = if file == "m.c" { code } else { ts };
+        assert_eq!(source.chars().nth(app.editor.cursor_col), Some(token));
+    }
+}
+
+#[test]
+fn unresolved_typescript_offsets_are_converted_when_the_file_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.apply_build_scan(1, Some(root), "tsc", "late.ts(1,5): error TS2322: type");
+    assert!(app.problems.groups()[0].items[0].col_utf16);
+    std::fs::write(root.join("late.ts"), "🎉🎉x\n").unwrap();
+    app.go_to_problem(true, false);
+    assert_eq!(app.editor.cursor_col, 2);
+}
+
 /// #1488: watch-task batches convert display columns on tabbed lines, and a
 /// build run after a screen-clearing watcher exits still reaches PROBLEMS
 /// instead of being swallowed by a stale one-shot skip.
@@ -1025,6 +1093,7 @@ fn watch_build_diags_convert_columns_and_recover_after_watcher_exit() {
         col: 28,
         severity: crate::lsp::manager::DiagnosticSeverity::Warning,
         message: String::from("unused"),
+        column_unit: None,
         source: String::from("build"),
         needs_file: false,
     };
@@ -1541,6 +1610,102 @@ fn seed_build_rows(app: &mut App, rows: &[(&std::path::Path, u32, u32, &str)]) {
     app.rebuild_problems();
 }
 
+#[test]
+fn f8_steps_through_matching_problems_and_alt_keeps_the_walk_in_one_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.c");
+    let b = tmp.path().join("b.c");
+    std::fs::write(&a, "int a;\nint b;\nint c;\n").unwrap();
+    std::fs::write(&b, "int d;\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    seed_build_rows(
+        &mut app,
+        &[
+            (&a, 0, 1, "first!"),
+            (&a, 1, 2, "skip"),
+            (&a, 2, 3, "last!"),
+            (&b, 0, 4, "elsewhere"),
+        ],
+    );
+    let step = |app: &mut App, mods| app.handle_key(key(KeyCode::F(8), mods)).unwrap();
+    step(&mut app, KeyModifiers::NONE);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 1));
+    assert!(app.perf.status_span().is_none());
+    step(&mut app, KeyModifiers::ALT | KeyModifiers::SHIFT);
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (2, 3));
+    step(&mut app, KeyModifiers::ALT);
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 1));
+    step(&mut app, KeyModifiers::SHIFT);
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert!(!app.screencast.is_on());
+    app.problems.push_filter_char('!');
+    step(&mut app, KeyModifiers::ALT);
+    assert!(app.status.contains("No matching problems in this file"));
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    step(&mut app, KeyModifiers::NONE);
+    assert!(
+        app.status.contains("Problem 1/2") && app.status.contains("first"),
+        "{}",
+        app.status
+    );
+    step(&mut app, KeyModifiers::NONE);
+    assert!(
+        app.status.contains("Problem 2/2") && app.status.contains("last"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.problems.top_diagnostic().unwrap().1.line, 2);
+    app.run_command(crate::widgets::command_palette::Command::TogglePerfHud);
+    assert!(app.perf.status_span().is_some());
+}
+
+#[test]
+fn problems_down_enter_keeps_focus_for_the_next_jump_and_opens_related_utf16_locations() {
+    use crate::lsp::manager::DiagnosticSeverity::Error;
+    use crate::widgets::problems::{ProblemGroup, ProblemRelated};
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("a.rs");
+    let other = tmp.path().join("b.rs");
+    std::fs::write(&source, "first\nsecond\n").unwrap();
+    std::fs::write(&other, "\u{1f600}abc\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    let mut first = problem(0, Error, "first");
+    first.related.push(ProblemRelated {
+        path: other.clone(),
+        rel_path: "b.rs".into(),
+        line: 0,
+        col: 3,
+        message: "defined here".into(),
+    });
+    app.problems.set_groups(vec![ProblemGroup {
+        path: source.clone(),
+        name: "a.rs".into(),
+        rel_dir: String::new(),
+        items: vec![first, problem(1, Error, "second")],
+    }]);
+    draw(&mut app, 110, 29);
+    let jump = |app: &mut App, direction| {
+        app.handle_key(key(direction, KeyModifiers::NONE)).unwrap();
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.focus == Pane::Terminal);
+        assert_eq!(app.bottom_panel_tab, BottomPanelTab::Problems);
+    };
+    jump(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(source.as_path()));
+    assert_eq!(app.editor.cursor_row, 0);
+    jump(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(other.as_path()));
+    assert_eq!(app.editor.cursor_col, 2);
+    jump(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(source.as_path()));
+    assert_eq!(app.editor.cursor_row, 1);
+    jump(&mut app, KeyCode::Up);
+    assert_eq!(app.editor.path.as_deref(), Some(other.as_path()));
+}
+
 /// Next/Previous Problem walk across files and wrap, handle empty lists and
 /// mid-file carets, step past clamped-EOL and shared positions, visit every
 /// entry once around mixed UTF-16/char columns, and skip missing files (or
@@ -1808,6 +1973,7 @@ fn workspace_switch_clears_old_problems_badge_and_pending_check() {
         col: 5,
         severity: crate::lsp::manager::DiagnosticSeverity::Warning,
         message: String::from("unused"),
+        column_unit: None,
         source: String::from("build"),
         needs_file: false,
     };
@@ -2335,4 +2501,183 @@ fn the_startup_check_looks_for_tsconfig_on_its_own_thread() {
         },
     );
     assert_eq!(app.problems.total_count(), 1);
+}
+
+/// #1013: Problems: Check Whole Project recognises Python (`pyproject.toml` /
+/// `ruff.toml` / `setup.cfg`), Rust (`Cargo.toml`), Go (`go.mod`), and ESLint
+/// (`package.json` with `eslint` dep or eslint config) workspaces, runs all
+/// matching checkers, scans stderr as well as stdout, and reports per tool.
+#[cfg(unix)]
+#[test]
+fn whole_project_check_supports_python_rust_go_eslint_and_multi_tool_reporting() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // 1. Marker detection for Rust, Go, and ESLint workspaces.
+    let rust_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        rust_dir.path().join("Cargo.toml"),
+        "[package]\nname=\"d\"\n",
+    )
+    .unwrap();
+    let Some(crate::app::ProjectCheck::Run(rust_tools)) =
+        App::project_check_command(rust_dir.path())
+    else {
+        panic!("Cargo.toml must resolve to a cargo check run");
+    };
+    assert_eq!(rust_tools.len(), 1);
+    assert_eq!(rust_tools[0].label, "cargo");
+    assert_eq!(
+        rust_tools[0].commands[0].1,
+        vec!["check", "--workspace", "--message-format=short"]
+    );
+
+    let go_dir = tempfile::tempdir().unwrap();
+    std::fs::write(go_dir.path().join("go.mod"), "module example.com/d\n").unwrap();
+    let Some(crate::app::ProjectCheck::Run(go_tools)) = App::project_check_command(go_dir.path())
+    else {
+        panic!("go.mod must resolve to go vet");
+    };
+    assert_eq!(go_tools.len(), 1);
+    assert_eq!(go_tools[0].label, "go");
+    assert_eq!(go_tools[0].commands[0].1, vec!["vet", "./..."]);
+
+    // Plain package.json without eslint must not falsely trigger ESLint.
+    let plain_js = tempfile::tempdir().unwrap();
+    std::fs::write(plain_js.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
+    assert!(App::project_check_command(plain_js.path()).is_none());
+
+    // package.json with eslint in devDependencies triggers ESLint.
+    let eslint_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        eslint_dir.path().join("package.json"),
+        r#"{"devDependencies":{"eslint":"^9.0.0"}}"#,
+    )
+    .unwrap();
+    let Some(crate::app::ProjectCheck::Run(eslint_tools)) =
+        App::project_check_command(eslint_dir.path())
+    else {
+        panic!("package.json with eslint must resolve to eslint");
+    };
+    assert_eq!(eslint_tools.len(), 1);
+    assert_eq!(eslint_tools[0].label, "eslint");
+
+    // 2. End-to-end Python workspace with both `.venv/bin/ruff` and `.venv/bin/ty`:
+    // both tools run and report per-tool counts into PROBLEMS.
+    let py_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        py_dir.path().join("pyproject.toml"),
+        "[project]\nname='p'\n",
+    )
+    .unwrap();
+    std::fs::write(py_dir.path().join("app.py"), "import os\nx: int = 'bad'\n").unwrap();
+    std::fs::write(py_dir.path().join("broken.py"), "def f(\n").unwrap();
+    let venv_bin = py_dir.path().join(".venv/bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    std::fs::write(
+        venv_bin.join("ruff"),
+        "#!/bin/sh\ncase \" $* \" in *\" --no-fix \"*) ;; *) echo \"missing --no-fix\" >&2; exit 2;; esac\ncase \" $* \" in *\" --no-fix-only \"*) ;; *) echo \"missing --no-fix-only\" >&2; exit 2;; esac\necho \"app.py:1:8: F401 [*] 'os' imported but unused\"\necho \"broken.py:2:1: invalid-syntax: unexpected EOF while parsing\"\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        venv_bin.join("ruff"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        venv_bin.join("ty"),
+        "#!/bin/sh\necho \"app.py:2:10: error[invalid-assignment] Object of type 'str' is not assignable to 'int'\"\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(venv_bin.join("ty"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(py_dir.path().to_path_buf()).unwrap();
+    app.run_command(crate::widgets::command_palette::Command::ProblemsCheckProject);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(15),
+        "python multi-tool whole-project check",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    assert_eq!(
+        app.status,
+        "Whole-project check: 3 problems (ruff: 2, ty: 1)"
+    );
+    assert_eq!(app.project_check_count(), 3);
+    assert_eq!(app.problems.total_count(), 3);
+
+    // 3. Stderr diagnostics (`cargo check --message-format=short` and `go vet`)
+    // are scanned and merged cleanly, and a failing companion tool never reads clean.
+    let multi_dir = tempfile::tempdir().unwrap();
+    std::fs::write(multi_dir.path().join("main.go"), "package main\n").unwrap();
+    std::fs::create_dir_all(multi_dir.path().join("src")).unwrap();
+    std::fs::write(multi_dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    let mut multi_app = App::new(multi_dir.path().to_path_buf()).unwrap();
+    multi_app.finish_project_check_tools_for_test(
+        multi_dir.path(),
+        vec![
+            (
+                "cargo",
+                "",
+                "src/main.rs:1:11: error[E0308]: mismatched types\n",
+                false,
+            ),
+            (
+                "go",
+                "",
+                "./main.go:1:1: fmt.Printf format %d has arg s of wrong type string\n",
+                false,
+            ),
+        ],
+    );
+    assert_eq!(
+        multi_app.status,
+        "Whole-project check: 2 problems (cargo: 1, go: 1)"
+    );
+    assert_eq!(multi_app.problems.total_count(), 2);
+
+    assert!(multi_app.problems.workspace_reported);
+    // An automatic TypeScript refresh owns only TypeScript's slice.
+    multi_app.apply_project_check_results(multi_dir.path(), Vec::new(), false);
+    assert_eq!(multi_app.project_check_count(), 2);
+    assert_eq!(multi_app.problems.total_count(), 2);
+
+    // Clean tool + failing tool with 0 total problems must not claim "no problems".
+    multi_app.finish_project_check_tools_for_test(
+        multi_dir.path(),
+        vec![
+            ("ruff", "", "", true),
+            ("ty", "", "error: invalid ty.toml\n", false),
+        ],
+    );
+    assert_eq!(
+        multi_app.status,
+        "Whole-project check finished with errors (ruff: 0, ty: failed)"
+    );
+    assert!(!multi_app.problems.workspace_reported);
+    multi_app.finish_project_check_tools_for_test(
+        multi_dir.path(),
+        vec![("ruff", "", "", true), ("ty", "", "", true)],
+    );
+    assert!(multi_app.problems.workspace_reported);
+    multi_app.forget_build_problems();
+    assert!(!multi_app.problems.workspace_reported);
+}
+
+#[test]
+fn toggling_problems_scope_reconfigures_ty_without_writing_a_user_override() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = App::new(root.path().to_path_buf()).unwrap();
+    app.problems.scope = crate::widgets::problems::ProblemScope::OpenFiles;
+    app.lsp.settings = Default::default();
+    assert!(!app.scoped_lsp_settings().contains_key("ty"));
+    app.run_command(crate::widgets::command_palette::Command::ProblemsToggleScope);
+    assert_eq!(
+        app.scoped_lsp_settings()["ty"]["ty"]["diagnosticMode"],
+        "workspace"
+    );
+    app.run_command(crate::widgets::command_palette::Command::ProblemsToggleScope);
+    assert!(!app.scoped_lsp_settings().contains_key("ty"));
+    assert!(app.lsp.settings.is_empty());
 }
