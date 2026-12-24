@@ -7717,6 +7717,7 @@ fn branch_picker_merges_the_fetched_upstream_even_with_a_local_copy() {
                 .unwrap();
         }
     }
+    wait_for_git_net(&mut app);
     assert_eq!(
         std::fs::read_to_string(clone.join("teammate.txt")).unwrap(),
         "from upstream\n"
@@ -7759,6 +7760,7 @@ fn branch_picker_disambiguates_branch_from_same_named_tag() {
     );
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
+    wait_for_git_net(&mut app);
     assert_eq!(
         std::fs::read_to_string(repo.join("release.txt")).unwrap(),
         "from branch\n"
