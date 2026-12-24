@@ -1012,6 +1012,9 @@ pub struct Editor {
     /// Set by `delete_selection_raw` when a multiline selection is removed
     /// prior to `insert_char_raw`, forcing the combined edit onto full sync.
     lsp_multiline_pending: bool,
+    /// The start of the opening line at the last highlight pass, so an edit
+    /// that changes the language detected from it is noticed (#1066).
+    first_line_seen: Option<String>,
     /// Retained tree-sitter parse tree and the exact packed source text it was
     /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
     /// restyling, instant viewport window scrolling, and zero-reparse outline
@@ -1463,6 +1466,7 @@ impl Editor {
             carry_hint: CarryHint::None,
             lsp_single_line_edit: None,
             lsp_multiline_pending: false,
+            first_line_seen: None,
             syntax_tree: None,
             highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,

@@ -14,6 +14,7 @@ api_version = 1
 [[languages]]
 id = "typescript"
 extensions = ["ts", "mts", "cts"]
+first_line = '^#!\s*/\S*/(?:env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?(?:ts-node|tsx)(?:\s|$)'
 root_markers = ["tsconfig.json", "jsconfig.json", "package.json"]
 
 [[languages]]
@@ -25,6 +26,7 @@ family = "typescript"
 [[languages]]
 id = "javascript"
 extensions = ["js", "mjs", "cjs"]
+first_line = '^#!\s*/\S*/(?:env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?(?:node|nodejs|bun|deno)(?:\s|$)'
 root_markers = ["tsconfig.json", "jsconfig.json", "package.json"]
 family = "typescript"
 

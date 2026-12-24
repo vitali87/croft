@@ -3741,6 +3741,13 @@ fn source_actions_keep_language_policy_and_drop_late_or_stale_replies() {
     assert!(app.drain_lsp_format_at(deadline));
     assert!(app.source_save.is_none() && app.code_action_request_id.is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcimports\n");
+    // Nor does an answer land after a switch away from its server (#1066).
+    app.editor.insert_char('d');
+    app.save();
+    assert!(app.source_save.is_some());
+    app.set_editor_language("plaintext");
+    await_source_actions(&mut app);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcdimports\n");
 }
 
 #[test]
@@ -5361,6 +5368,8 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         settings,
         last_seen,
         last_seen_tab,
+        routes,
+        retired_routes,
         synced,
         semantic_generation_seen,
         diagnostics,
@@ -5377,6 +5386,8 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     );
     assert!(last_seen.is_empty());
     assert!(last_seen_tab.is_empty());
+    assert!(routes.is_empty());
+    assert!(retired_routes.is_empty());
     assert!(synced.is_none(), "the new servers have been sent nothing");
     assert!(semantic_generation_seen.is_empty());
     assert!(
@@ -6612,4 +6623,493 @@ sed -e "s/\"/'/g" -e 's/;$//'
         "export const c = 'queued'\n",
         "b.ts must remain unwritten until its own formatter answers"
     );
+}
+
+#[test]
+fn the_outline_and_save_formatter_follow_language_mode_without_an_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(
+        root.path(),
+        "run",
+        "#!/usr/bin/env python3\ndef deploy():\n    pass\n",
+    );
+    let path = app.editor.path.clone().unwrap();
+    app.language_formatters
+        .insert("python".into(), "example.format".into());
+    for choice in ["auto", "plaintext", "python"] {
+        app.set_editor_language(choice);
+        app.sync_lsp();
+        app.sync_outline();
+        let python = choice != "plaintext";
+        assert_eq!(
+            app.outline.symbols().iter().any(|s| s.name == "deploy"),
+            python,
+            "outline for {choice}"
+        );
+        assert_eq!(
+            app.foreign_formatter_for_path(&path, false).is_some(),
+            python
+        );
+    }
+}
+
+/// #1066: typing over the `#!` line of an open script moves its grammar with
+/// its server, and a mode picked by hand stays.
+#[test]
+fn editing_the_shebang_switches_grammar_and_server_together() {
+    use crate::highlight::LangKind;
+    use crate::lsp::Language;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "run", "#!/bin/bash\necho hi\n");
+    let path = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    let sent = |app: &App| {
+        let lsp = app.lsp.manager.as_ref().unwrap();
+        lsp.synced_language_for_test(&path)
+    };
+    let retype = |app: &mut App, from: usize, text: &str| {
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = app.editor.lines[0].chars().count();
+        while app.editor.lines[0].chars().count() > from {
+            app.editor.backspace();
+        }
+        for c in text.chars() {
+            app.editor.insert_char(c);
+        }
+        app.sync_lsp();
+    };
+    retype(&mut app, 2, "/usr/bin/python3");
+    assert_eq!(app.editor.lines[0], "#!/usr/bin/python3");
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(sent(&app), Some(Some(Language::PYTHON)));
+    assert!(!app.editor.language_picked_by_hand());
+
+    // With no interpreter left, neither a grammar nor a server is.
+    retype(&mut app, 0, "echo");
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(sent(&app), None);
+    assert!(!app.lsp.last_seen.contains_key(&path));
+
+    app.set_editor_language("shellscript");
+    retype(&mut app, 0, "#!/usr/bin/python3");
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(sent(&app), Some(Some(Language::BASH)));
+}
+
+/// #1066: every reply is matched to a buffer by the `edit_seq` it was asked
+/// at, so a mode switch moves it on: colours, linked tags and on-type edits
+/// the old server already sent must not land in the Plain Text buffer.
+#[test]
+fn a_mode_switch_turns_away_replies_already_on_their_way() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "page.html", "<div></div>\n");
+    let path = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    let asked_at = app.editor.edit_seq;
+    let reply = crate::lsp::manager::FormatResult {
+        request_id: 7,
+        path: path.clone(),
+        edits: None,
+        unsupported: false,
+        server: None,
+    };
+    app.on_type_request = Some(FileRequest {
+        id: 7,
+        path: path.clone(),
+        seq: asked_at,
+    });
+    app.linked_request = Some(FileRequest {
+        id: 8,
+        path: path.clone(),
+        seq: asked_at,
+    });
+    assert!(matches!(
+        app.on_type_reply_disposition(&reply),
+        OnTypeReply::Apply
+    ));
+
+    app.set_editor_language("plaintext");
+    assert_ne!(app.editor.edit_seq, asked_at);
+    assert!(!app.editor.dirty, "a mode is not an edit");
+    assert!(!app.editor.has_linked_ranges());
+    assert!(app.linked_request.is_none());
+    assert!(matches!(
+        app.on_type_reply_disposition(&reply),
+        OnTypeReply::NotOurs
+    ));
+}
+
+/// #1066: a file is open on one server at a time, so its mode is the same in
+/// every split; Plain Text in one no longer reopens it from the other.
+#[test]
+fn a_mode_applies_to_every_split_of_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.split_editor();
+    app.sync_lsp();
+    app.set_editor_language("plaintext");
+    app.sync_lsp();
+    assert!(
+        app.editor_layout
+            .all_groups(&app.editor)
+            .all(|g| g.language().is_none())
+    );
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: a file opened again in another group takes the mode picked for it,
+/// so its text is not sent under the language its name suggests.
+#[test]
+fn a_file_opened_again_in_another_group_keeps_its_picked_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    let other = root.path().join("other.py");
+    std::fs::write(&other, "y = 2\n").unwrap();
+    app.sync_lsp();
+    app.set_editor_language("plaintext");
+    app.sync_lsp();
+    app.split_editor();
+    app.editor.open_pinned(&other).unwrap();
+    app.sync_lsp();
+    let idx = app.editor.find_buffer_tab(&path).unwrap();
+    app.editor.close_tab(idx);
+    app.editor.open_pinned(&path).unwrap();
+    assert!(!app.editor.language_picked_by_hand());
+    app.sync_lsp();
+    assert!(app.editor.language().is_none());
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: a formatter's answer asked for before a mode switch changes nothing
+/// after it: the save it held writes the text as typed, and a Plain Text save
+/// asks no server for source actions.
+#[test]
+fn a_mode_switch_during_a_save_writes_the_text_as_typed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x=1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.format_on_save = true;
+    app.editor.insert_char('a');
+    app.arm_deferred_save();
+    assert!(app.start_format_document_for(path.clone(), Some(app.editor.tab_id)));
+    app.set_editor_language("plaintext");
+    app.land_format(
+        Some(vec![crate::text_edit::TextSpanEdit {
+            start: (0, 0),
+            end: (0, 1),
+            new_text: String::from("late"),
+            utf16: true,
+        }]),
+        false,
+        Some(path.clone()),
+        None,
+    );
+    assert!(app.save_after_format.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "ax=1\n");
+
+    // Saved as Plain Text, no action is asked for in the first place.
+    app.code_actions_on_save =
+        serde_json::from_value(serde_json::json!({"source.fixAll": "always"})).unwrap();
+    app.editor.insert_char('b');
+    app.save();
+    assert!(app.source_save.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "abx=1\n");
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: Prettier goes by a file's name, so it leaves a tab alone whose picked
+/// mode says otherwise: it never starts for one, a run a switch overtook
+/// changes nothing, and the save that held for it writes the text as typed.
+#[cfg(unix)]
+#[test]
+fn prettier_leaves_a_plain_text_tab_alone() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    let typed = app.editor.lines.clone();
+    app.start_format_document();
+    assert!(app.prettier_job.is_some());
+    app.set_editor_language("plaintext");
+    wait_for_prettier(&mut app);
+    assert_eq!(app.editor.lines, typed, "status {:?}", app.status);
+
+    std::fs::remove_file(tmp.path().join("args.txt")).unwrap();
+    app.start_format_document();
+    assert!(app.prettier_job.is_none());
+    app.format_on_save = true;
+    app.editor.insert_char('x');
+    app.save();
+    assert!(app.save_after_format.is_none() && app.prettier_job.is_none());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.starts_with("ximport { a } from \"./a\";"), "{saved}");
+    assert!(!tmp.path().join("args.txt").exists(), "Prettier never ran");
+
+    // Picking the language the name gives anyway changes nothing for it.
+    app.set_editor_language("typescript");
+    app.start_format_document();
+    assert!(app.prettier_job.is_some());
+}
+
+/// #1066: a report an old server had already sent when its file moved to
+/// another mode is not shown, nor taken for one about a proposal; the servers
+/// of the mode it is in now, and of files no tab holds, still report.
+#[test]
+fn a_report_from_the_server_a_file_has_left_is_dropped() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.lsp
+        .manager
+        .as_mut()
+        .unwrap()
+        .set_registered_servers_for_test(crate::lsp::Language::PYTHON, &["ty"]);
+    app.sync_lsp();
+    let report = |app: &mut App| {
+        app.lsp.diagnostics.clear();
+        app.apply_diagnostics_updates(vec![crate::lsp::manager::DiagnosticsUpdate {
+            path: path.clone(),
+            server: String::from("ty"),
+            diagnostics: vec![diag_on_line(0, "late")],
+            pulled: false,
+        }]);
+        app.lsp.diagnostics.contains_key(&path)
+    };
+    assert!(report(&mut app));
+    app.set_editor_language("plaintext");
+    assert!(!report(&mut app));
+
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: std::time::Instant::now(),
+        started: std::time::Instant::now(),
+        path: path.clone(),
+        opened: false,
+        by_server: std::collections::HashMap::new(),
+    });
+    report(&mut app);
+    assert!(app.approval_check.take().unwrap().by_server.is_empty());
+
+    app.set_editor_language("auto");
+    assert!(report(&mut app));
+    app.set_editor_language("plaintext");
+    let idx = app.editor.find_buffer_tab(&path).unwrap();
+    app.editor.close_tab(idx);
+    assert!(report(&mut app), "a file no tab holds is the project's");
+}
+
+/// #1066: formatting never opens a Plain Text buffer on the server its name
+/// suggests, and a mode waits while an approval check has the file.
+#[test]
+fn plain_text_is_not_sent_for_formatting_and_a_check_holds_the_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.set_editor_language("plaintext");
+    let id = app.editor.tab_id;
+    assert!(!app.start_format_document_for(path.clone(), Some(id)));
+    assert!(app.format_request_id.is_none());
+    app.editor.select_all();
+    app.format_selection();
+    assert!(app.format_request_id.is_none());
+    assert_eq!(app.status, "No formatter available for this file");
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+
+    app.set_editor_language("python");
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: std::time::Instant::now(),
+        started: std::time::Instant::now(),
+        path,
+        opened: false,
+        by_server: std::collections::HashMap::new(),
+    });
+    app.set_editor_language("plaintext");
+    assert_eq!(
+        app.editor.language(),
+        Some(crate::highlight::LangKind::Python)
+    );
+    assert!(app.status.contains("approval check"), "{}", app.status);
+}
+
+/// #1066: extensionless shebang scripts and shell dotfiles highlight and sync
+/// to the matching language server automatically; picking a language via the
+/// filterable Change Language Mode picker re-routes the LSP layer as well.
+#[test]
+fn shebang_dotfiles_manual_override_and_filterable_language_picker() {
+    use crate::highlight::LangKind;
+    use crate::lsp::Language;
+    use crate::widgets::command_palette::Command;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let py_script = tmp.path().join("run");
+    let sh_script = tmp.path().join("deploy");
+    let bashrc = tmp.path().join(".bashrc");
+    let plain_script = tmp.path().join("no_shebang");
+    std::fs::write(&py_script, "#!/usr/bin/env python3\nimport sys\n").unwrap();
+    std::fs::write(&sh_script, "#!/bin/bash\nset -euo pipefail\necho \"$1\"\n").unwrap();
+    std::fs::write(&bashrc, "export PATH=$HOME/bin:$PATH\n").unwrap();
+    std::fs::write(&plain_script, "echo hello\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // 1. Shebang Python script -> Python highlighting + Python LSP open.
+    assert!(app.open_file_at_launch(&py_script));
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(app.editor_language(), Some(Language::PYTHON));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&py_script),
+        Some(Some(Language::PYTHON))
+    );
+
+    // 2. Shebang Bash script -> Shell Script highlighting + Bash LSP open.
+    assert!(app.open_file_at_launch(&sh_script));
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&sh_script),
+        Some(Some(Language::BASH))
+    );
+
+    // 3. Shell dotfile `.bashrc` -> Shell Script highlighting + Bash LSP open.
+    assert!(app.open_file_at_launch(&bashrc));
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&bashrc),
+        Some(Some(Language::BASH))
+    );
+
+    // 4. Extensionless plain script without shebang -> Plain Text, no LSP;
+    //    then Change Language Mode palette command opens a filterable picker,
+    //    filtering by "shell" and confirming switches BOTH highlighting AND LSP.
+    assert!(app.open_file_at_launch(&plain_script));
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(app.editor_language(), None);
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        None
+    );
+
+    app.run_command(Command::ChangeLanguageMode);
+    let picker = app
+        .list_picker
+        .as_mut()
+        .expect("Change Language Mode opens a filterable list picker");
+    assert_eq!(picker.purpose, ListPurpose::LanguageMode);
+    for ch in "shell".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(picker.visible_count(), 1);
+    assert!(
+        picker
+            .selected_row()
+            .unwrap()
+            .label
+            .contains("Shell Script")
+    );
+    app.confirm_list_picker();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::BASH)),
+        "picking Shell Script must open the document on bash-language-server"
+    );
+
+    assert!(
+        app.editor.clean_cache_text().is_none(),
+        "keep override tokens out of the disk cache"
+    );
+    app.set_editor_language("python");
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::PYTHON))
+    );
+    assert!(!app.lsp_sync_has_work());
+
+    // 5. Switching back to Plain Text closes it on the language server.
+    app.set_editor_language("plaintext");
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(app.editor_language(), None);
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        None,
+        "picking Plain Text must close the document on its language server"
+    );
+
+    // A forced Plain Text choice outlives a content restore. Auto Detect
+    // reads the modified opening line, without saving or reopening the tab.
+    app.editor
+        .restore_unsaved_text("#!/usr/bin/env python3\nprint('recovered')\n");
+    app.sync_lsp();
+    assert_eq!(app.editor_language(), None);
+    app.open_language_mode_picker();
+    let picker = app.list_picker.as_mut().unwrap();
+    for ch in "auto".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(picker.selected_row().unwrap().id, "auto");
+    app.confirm_list_picker();
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(app.editor_language(), Some(Language::PYTHON));
+    assert!(!app.editor.language_picked_by_hand());
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::PYTHON))
+    );
+    app.editor.restore_unsaved_text("#!/bin/bash\necho hello\n");
+    app.sync_lsp();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::BASH))
+    );
+    assert!(!app.lsp_sync_has_work());
 }
