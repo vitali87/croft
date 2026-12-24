@@ -595,12 +595,16 @@ fn vim_search_tracks_matches_advances_and_clears_on_toggle_off() {
 /// opens an untitled tab when the side bar is focused.
 #[test]
 fn vim_toggle_and_pane_shortcut_routing() {
-    // Ctrl+E stays end-of-line and never toggles vim mode (#843).
+    // Ctrl+E never toggles vim mode (#843, #994).
     let mut app = editor_app_with_lines(&["hello world"]);
     app.editor.cursor_col = 0;
     app.handle_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL))
         .unwrap();
-    assert_eq!(app.editor.cursor_col, 11);
+    if cfg!(target_os = "macos") {
+        assert_eq!(app.editor.cursor_col, 11);
+    } else {
+        assert!(app.file_finder.is_some());
+    }
     assert!(!app.vim.enabled);
 
     // Cmd+E from a plain editor enables Normal mode, Cmd+S saves through it,

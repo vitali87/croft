@@ -13,6 +13,7 @@ mod diffs;
 mod history;
 mod index_hunks;
 mod messages;
+mod native;
 mod operations;
 mod patches;
 mod remotes;
@@ -264,6 +265,11 @@ fn git_raw(root: &Path, args: &[&str], stdin_data: Option<&[u8]>) -> Option<Vec<
 /// toplevel regardless of `-C`; command-line pathspecs are cwd-relative,
 /// so mutations that name a repo-relative path must run `-C` here too.
 pub fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
+    match native::lookup_repo_dirs(dir) {
+        native::RepoLookup::Found(dirs) => return Some(dirs.toplevel),
+        native::RepoLookup::NotInRepo => return None,
+        native::RepoLookup::Unknown => {}
+    }
     run_git(dir, &["rev-parse", "--show-toplevel"])
         .ok()
         .filter(|s| !s.is_empty())

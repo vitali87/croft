@@ -8,6 +8,9 @@ use super::*;
 /// `--quiet` so a detached HEAD is an empty result rather than an error the
 /// caller has to distinguish from a failure.
 pub fn current_branch(root: &Path) -> Option<String> {
+    if let Some(branch) = native::current_branch(root) {
+        return branch;
+    }
     let out = run_git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
     let name = out.trim();
     (!name.is_empty()).then(|| name.to_string())
@@ -19,6 +22,9 @@ pub fn current_branch(root: &Path) -> Option<String> {
 /// `git rev-parse --verify <name>`. Returns `Err` when none resolves so
 /// the caller can surface the precise failure instead of guessing.
 pub fn default_branch(root: &Path) -> Result<String, String> {
+    if let Some(branch) = native::default_branch(root) {
+        return Ok(branch);
+    }
     let path_str = root
         .to_str()
         .ok_or_else(|| "non-utf8 workspace path".to_string())?;
@@ -239,6 +245,9 @@ pub fn delete_branch(root: &Path, name: &str) -> Result<String, String> {
 /// Record the exact local tip a force-delete prompt is about. A fetch
 /// or another client can move the branch while the prompt is open.
 pub fn local_branch_tip(root: &Path, name: &str) -> Option<String> {
+    if let Some(tip) = native::local_branch_tip(root, name) {
+        return tip;
+    }
     run_git(
         root,
         &[

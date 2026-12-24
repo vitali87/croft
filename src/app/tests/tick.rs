@@ -64,6 +64,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_collab",
     "crate::startup_trace::mark",
     "app.sync_symbol_views",
+    "app.sync_active_diff_buffer",
     "app.drain_terminal_bells",
     "app.settle_block_captures",
     "app.publish_block_outputs",
@@ -708,7 +709,7 @@ fn live_clock_phase_advances_only_for_active_codeql_or_recording() {
     );
     app.ssh_offer = None;
 
-    // Visible F8 performance HUD advances phase on each 1-second sample and
+    // Visible performance HUD advances phase on each 1-second sample and
     // returns to 0 when hidden.
     app.perf.toggle();
     let h1 = app.live_clock_phase();

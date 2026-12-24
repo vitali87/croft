@@ -2932,7 +2932,7 @@ while True:
         break
     c = req["command"]
     if c == "initialize":
-        reply(req, {{"supportsClipboardContext": CLIP}})
+        reply(req, {{"supportsClipboardContext": CLIP,"supportsCompletionsRequest": True}})
         send({{"type": "event", "event": "initialized"}})
     elif c == "configurationDone":
         reply(req)
@@ -2948,6 +2948,12 @@ while True:
     elif c == "variables":
         reply(req, {{"variables": [{{"name": "payload", "value": "'{{\"user\": \"ada\"...", "type": "str",
             "variablesReference": 0, "evaluateName": "payload"}}]}})
+    elif c == "completions":
+        args = req["arguments"]
+        assert args["frameId"] == 11 and args["column"] == 3 and args["text"] == "it"
+        reply(req, {{"targets": [
+            {{"label": "items", "start": 1, "length": 2, "sortText": "b"}},
+            {{"label": "item", "start": 1, "length": 2, "sortText": "a"}}]}})
     elif c == "evaluate":
         ctx = req["arguments"].get("context")
         expr = req["arguments"].get("expression")
@@ -3025,6 +3031,144 @@ fn run_debug_menu_entry(app: &mut App, idx: usize, label: &str) {
         .1;
     let root = app.tree.root.clone();
     app.dispatch_menu_action(action, root);
+}
+
+/// #1422: Tab asks about the selected frame and caret. Accepting an item
+/// edits the draft. Late answers and Escape must leave it alone.
+#[test]
+fn debug_repl_completion_picker_accepts_by_key_or_click_and_discards_late_replies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
+        return;
+    };
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.focus_pane(Pane::Tree);
+    app.refresh_debug_panel();
+    let open = |app: &mut App| {
+        app.run_debug.clear_repl();
+        app.handle_paste("it");
+        press_in_run_debug(app, KeyCode::Tab);
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(2),
+            "completion list",
+            || {
+                app.poll_dap();
+                draw_screen(app, 120, 32).contains("COMPLETIONS  1/2")
+            },
+        );
+    };
+    open(&mut app);
+    press_in_run_debug(&mut app, KeyCode::Down);
+    assert!(draw_screen(&mut app, 120, 32).contains("› items"));
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    assert_eq!(app.run_debug.repl_input, "items");
+    assert!(app.debug.console.is_empty());
+    open(&mut app);
+    let y = draw_screen(&mut app, 120, 32)
+        .lines()
+        .position(|line| line.contains("› item"))
+        .unwrap();
+    let x = app.run_debug.last_area.x + 4;
+    left_click(&mut app, x, y as u16);
+    assert_eq!(app.run_debug.repl_input, "item");
+    open(&mut app);
+    press_in_run_debug(&mut app, KeyCode::Esc);
+    assert_eq!(app.sidebar_view, SidebarView::RunDebug);
+    assert_eq!(app.run_debug.repl_input, "it");
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    press_in_run_debug(&mut app, KeyCode::Char('x'));
+    app.debug
+        .sessions
+        .focused_mut()
+        .unwrap()
+        .evaluate("barrier", "repl");
+    poll_until(&mut app, |a| {
+        a.debug.console.iter().any(|l| l.text.contains("barrier"))
+    });
+    assert!(app.debug.console.iter().any(|l| l.text.contains("barrier")));
+    assert!(!draw_screen(&mut app, 120, 32).contains("COMPLETIONS"));
+    assert_eq!(app.run_debug.repl_input, "itx");
+    app.debug_stop();
+}
+
+/// Recalled input keeps an unsent draft and its caret. Bracketed and
+/// clipboard pastes edit the same prompt without evaluating anything.
+#[test]
+fn debug_repl_history_paste_and_caret_share_the_live_prompt() {
+    let (_tmp, mut app, _term, log) = debug_toolbar_app(true);
+    app.focus_pane(Pane::Tree);
+    for expr in ["a", "a", "b"] {
+        app.handle_paste(expr);
+        press_in_run_debug(&mut app, KeyCode::Enter);
+    }
+    for code in [
+        KeyCode::Char('a'),
+        KeyCode::Char('b'),
+        KeyCode::Left,
+        KeyCode::Char('X'),
+    ] {
+        press_in_run_debug(&mut app, code);
+    }
+    assert_eq!(app.run_debug.repl_input, "aXb");
+    for (code, text) in [
+        (KeyCode::Up, "b"),
+        (KeyCode::Up, "a"),
+        (KeyCode::Up, "a"),
+        (KeyCode::Down, "b"),
+        (KeyCode::Down, "aXb"),
+    ] {
+        press_in_run_debug(&mut app, code);
+        assert_eq!(app.run_debug.repl_input, text);
+    }
+    assert_eq!(app.run_debug.repl_caret(), 2);
+    app.handle_paste("📦\r\n\t漢");
+    assert_eq!(app.run_debug.repl_input, "aX📦\n\t漢b");
+    // The test terminal stores a blank continuation cell after a wide glyph.
+    let screen = draw_screen(&mut app, 120, 32);
+    assert!(
+        screen
+            .lines()
+            .any(|s| s.replace(' ', "").contains("aX📦↵⇥漢b")),
+        "{screen}"
+    );
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.run_debug.repl_caret(), 0);
+    app.clipboard_reader = || Some(String::from("max(items)"));
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.run_debug.repl_input, "max(items)aX📦\n\t漢b");
+    app.handle_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(
+        app.run_debug.repl_caret(),
+        app.run_debug.repl_input.chars().count()
+    );
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named
+        .backlog
+        .push(crate::dap::session::DapEvent::Evaluated {
+            context: "repl".into(),
+            expression: "price = 7\nprice * 3".into(),
+            result: "21".into(),
+            success: true,
+            variables_ref: 0,
+        });
+    app.poll_dap();
+    let lines: Vec<_> = app.debug.console.iter().map(|l| l.text.as_str()).collect();
+    assert!(
+        lines.ends_with(&["❯ price = 7", "  price * 3", "21"]),
+        "{lines:?}"
+    );
+    app.debug_stop();
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "three requests", || {
+        std::fs::read_to_string(&log)
+            .is_ok_and(|s| s.matches("\"command\":\"evaluate\"").count() >= 3)
+    });
+    let requests = std::fs::read_to_string(log).unwrap();
+    assert_eq!(requests.matches("\"command\":\"evaluate\"").count(), 3);
+    assert!(!requests.contains("max(items)"));
 }
 
 /// #1405 review fix: clicking or activating the already-selected thread in a
@@ -4155,6 +4299,72 @@ fn exception_info_names_exception_while_stopped_and_ignores_late_answer_after_co
     assert!(!feedback.contains("KeyError"), "feedback: {feedback}");
 }
 
+/// #1403: both kinds of rejection keep the original stop. The menu
+/// uses its clicked line even if the caret is somewhere else, and an
+/// action left over from an old stop is harmless.
+#[test]
+fn jump_to_cursor_moves_the_marker_only_after_the_adapter_stops() {
+    use crate::widgets::command_palette::Command;
+    if !has_python3() {
+        return;
+    }
+    let (tmp, src, _, session) = crate::dap::session::tests::goto_targets_session(true, false);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&src));
+    app.focus_pane(Pane::Editor);
+    let title = "Debug: Jump to Cursor";
+    assert!(!run_palette_row_titled(&mut app, title));
+    app.run_command(Command::DebugJumpToCursor);
+    assert_eq!(app.status, "Jump to Cursor: no debug session");
+    app.debug.sessions.push("app.py", session);
+    let start = (src.clone(), 1);
+    poll_until(&mut app, |a| a.editor.stop_line.as_ref() == Some(&start));
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.editor.cursor_row = 4;
+    assert!(run_palette_row_titled(&mut app, title));
+    poll_until(&mut app, |a| a.status == "Can't jump to line 5");
+    assert_eq!(app.status, "Can't jump to line 5");
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.editor.cursor_row = 5;
+    app.handle_key(key(
+        KeyCode::F(10),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    poll_until(&mut app, |a| a.status == "Can't jump to line 6");
+    assert_eq!(app.status, "Can't jump to line 6");
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.open_text_menu(6, 0, (10, 10));
+    let menu = app.context_menu.take().unwrap();
+    assert!(menu_action_of(&menu.items, "Run to Cursor").is_some());
+    let action = menu_action_of(&menu.items, "Jump to Cursor")
+        .unwrap()
+        .clone();
+    app.dispatch_menu_action(action.clone(), src.clone());
+    let jumped = (src.clone(), 7);
+    poll_until(&mut app, |a| a.editor.stop_line.as_ref() == Some(&jumped));
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&jumped));
+    assert_eq!(app.run_debug.feedback.as_deref(), Some("Paused (goto)"));
+    app.dispatch_menu_action(action, src.clone());
+    assert!(app.status.contains("paused frame changed"));
+
+    app.debug.sessions.focused_mut().unwrap().capabilities = serde_json::json!({});
+    app.open_text_menu(6, 0, (10, 10));
+    let menu = app.context_menu.take().unwrap();
+    assert!(menu_action_of(&menu.items, "Run to Cursor").is_some());
+    assert!(menu_action_of(&menu.items, "Jump to Cursor").is_none());
+    assert!(!run_palette_row_titled(&mut app, title));
+    app.run_command(Command::DebugJumpToCursor);
+    assert_eq!(
+        app.status,
+        "Jump to Cursor is not supported by this debugger"
+    );
+    app.debug_stop();
+}
+
 /// #1543, #611: Continue/Step/Step Into Target commands are listed & bindable;
 /// Continue and Run to Cursor report cleanly with no session; paused Step Out
 /// sends `stepOut`, and Step Into Target opens a picker for multiple calls and
@@ -4218,11 +4428,14 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     assert!(run_palette_row_titled(&mut app, "Debug: Step Out"));
     assert!(sent("\"command\":\"stepOut\""));
 
-    app.offer_step_in_targets(vec![
-        (1, String::from("load('data.csv')")),
-        (2, String::from("scale(2)")),
-        (3, String::from("transform(...)")),
-    ]);
+    app.offer_step_in_targets(
+        vec![
+            (1, String::from("load('data.csv')")),
+            (2, String::from("scale(2)")),
+            (3, String::from("transform(...)")),
+        ],
+        0,
+    );
     let picker = app
         .list_picker
         .as_ref()
@@ -4241,9 +4454,13 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     );
 
     // One target or zero targets step immediately without opening a picker.
-    app.offer_step_in_targets(vec![(9, String::from("only()"))]);
+    app.offer_step_in_targets(vec![(9, String::from("only()"))], 0);
     assert!(app.list_picker.is_none());
-    app.offer_step_in_targets(Vec::new());
+    app.offer_step_in_targets(Vec::new(), 0);
+    assert!(app.list_picker.is_none());
+    // A reply tagged with a superseded inspection never steps or opens a picker.
+    app.offer_step_in_targets(vec![(11, String::from("stale()"))], 999);
+    app.offer_step_in_targets(Vec::new(), 999);
     assert!(app.list_picker.is_none());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut text = String::new();
@@ -4256,6 +4473,7 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     }
     app.debug_stop();
     assert!(text.contains("\"targetId\":9"), "{text}");
+    assert!(!text.contains("\"targetId\":11"), "{text}");
     assert_eq!(text.matches("\"command\":\"stepIn\"").count(), 3, "{text}");
 }
 

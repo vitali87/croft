@@ -13,6 +13,7 @@ pub(super) async fn worker_loop(
     workspace_root: PathBuf,
     registry: ServerRegistry,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<Cmd>,
+    worker: tokio_mpsc::WeakUnboundedSender<Cmd>,
     tx: ResultSenders,
     capability_support: CapabilitySupport,
     semantic_refresh: Arc<AtomicBool>,
@@ -21,6 +22,8 @@ pub(super) async fn worker_loop(
     servers_restarted: Arc<AtomicBool>,
 ) {
     let mut state = WorkerState {
+        eslint: eslint::Projects::new(worker),
+        settings: Default::default(),
         workspace_root,
         extra_roots: Vec::new(),
         registry,
@@ -31,6 +34,7 @@ pub(super) async fn worker_loop(
         inlay_refresh,
         diagnostic_refresh,
         diagnostics_tx: tx.diagnostics.clone(),
+        workspace_report_tx: tx.workspace_report.clone(),
         progress_tx: tx.progress.clone(),
         restarts: ServerRestarts::reporting_to(servers_restarted),
         in_flight_decorations: HashMap::new(),
@@ -55,11 +59,58 @@ pub(super) async fn worker_loop(
                 text,
                 edit_seq,
                 epoch,
-            } => state.open_doc_with_seq(path, text, edit_seq, epoch).await,
+                cache_generation,
+            } => {
+                state
+                    .open_doc_with_seq(
+                        path,
+                        text,
+                        edit_seq,
+                        epoch,
+                        cache_generation,
+                        Some(&tx.semantic_tokens),
+                    )
+                    .await
+            }
             Cmd::RestartLanguage { language } => {
                 state.restart_servers_for_language(language).await;
             }
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
+            Cmd::AllowEslint { project, lang } => {
+                state.enable_eslint(project, lang).await;
+            }
+            Cmd::Configure(settings) => {
+                if settings != state.settings {
+                    // ty 0.0.82 asks for its diagnostic mode once, at startup.
+                    // Restart only keys served by ty when that mode changes.
+                    // The existing restart path reopens unsaved documents.
+                    let restart_ty = crate::lsp::settings::ty_diagnostic_mode(&settings)
+                        != crate::lsp::settings::ty_diagnostic_mode(&state.settings);
+                    state.settings = settings;
+                    state.reconcile_eslint().await;
+                    let mut restart = Vec::new();
+                    for (key, clients) in &state.clients {
+                        if restart_ty && clients.iter().any(|c| c.name == "ty") {
+                            restart.push(key.clone());
+                            continue;
+                        }
+                        for client in clients {
+                            let next = state.settings.get(client.name.as_str());
+                            if let Err(e) = client.client.lock().await.configure(next) {
+                                log_file::log(&format!(
+                                    "lsp[{}] configuration failed: {e}",
+                                    client.name
+                                ));
+                            }
+                        }
+                    }
+                    for key in restart {
+                        state.restart_key(key).await;
+                    }
+                    // Pull-only diagnostics also depend on schema associations.
+                    state.diagnostic_refresh.store(true, Ordering::Relaxed);
+                }
+            }
             Cmd::ReplaceRegistry { registry } => state.replace_registry(registry).await,
             Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,
             Cmd::PrewarmWorkspace => state.prewarm_workspace().await,
@@ -116,6 +167,7 @@ pub(super) async fn worker_loop(
                     state.publish_running_servers();
                 }
                 state.extra_roots = roots;
+                state.reconcile_eslint().await;
             }
             Cmd::RequestWorkspaceDiagnostics => state.request_workspace_diagnostics(),
             Cmd::RequestSemanticTokens {
@@ -145,6 +197,12 @@ pub(super) async fn worker_loop(
                     )
                     .await
             }
+            Cmd::StoreSemanticCache {
+                path,
+                seq,
+                legend,
+                data,
+            } => state.store_semantic_cache(path, seq, legend, data),
             Cmd::RequestInlayHints {
                 path,
                 start_line,
@@ -198,6 +256,17 @@ pub(super) async fn worker_loop(
                 edit_seq,
                 epoch,
             } => state.change_doc_with_seq(path, text, edit_seq, epoch).await,
+            Cmd::ChangeDocLine {
+                path,
+                row,
+                line,
+                edit_seq,
+                epoch,
+            } => {
+                state
+                    .change_doc_line_with_seq(path, row, line, edit_seq, epoch)
+                    .await
+            }
             Cmd::SaveDoc { path, text } => state.save_doc(path, text).await,
             Cmd::CloseDoc { path } => state.close_doc(path).await,
             Cmd::RequestCompletion {
@@ -225,9 +294,17 @@ pub(super) async fn worker_loop(
                 path,
                 line,
                 character,
+                previous,
             } => {
                 state
-                    .request_signature_help(request_id, path, line, character, &tx.signature_help)
+                    .request_signature_help(
+                        request_id,
+                        path,
+                        line,
+                        character,
+                        previous,
+                        &tx.signature_help,
+                    )
                     .await
             }
             Cmd::RequestHover {
@@ -491,6 +568,7 @@ pub(super) async fn worker_loop(
                 end_line,
                 end_char,
                 diagnostics,
+                only,
             } => {
                 state
                     .request_code_action(
@@ -501,6 +579,7 @@ pub(super) async fn worker_loop(
                         end_line,
                         end_char,
                         diagnostics,
+                        only,
                         &tx.code_action,
                     )
                     .await

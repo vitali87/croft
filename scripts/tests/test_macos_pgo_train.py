@@ -80,9 +80,14 @@ class Fixtures(unittest.TestCase):
 
         expected = {
             "empty_ws",
+            "workspace_ws",
             "large_rs",
             "large_cs",
             "large_cpp",
+            "large_py",
+            "large_ts",
+            "large_json",
+            "large_go",
             "large_md",
             "sqlite",
             "csv",
@@ -91,8 +96,10 @@ class Fixtures(unittest.TestCase):
         }
         self.assertEqual(set(fx.keys()), expected)
         self.assertTrue(os.path.isdir(fx["empty_ws"]))
+        self.assertTrue(os.path.isdir(fx["workspace_ws"]))
+        self.assertTrue(os.path.isfile(os.path.join(fx["workspace_ws"], "src", "app.py")))
         # Reference files must be copied into tmp rather than pointing into repo
-        for key in ("large_rs", "large_md"):
+        for key in ("large_rs", "large_md", "large_py", "large_ts", "large_json", "large_go"):
             self.assertTrue(fx[key].startswith(tmp), f"{key} should live inside temp dir")
             self.assertGreater(os.path.getsize(fx[key]), 1000)
 
@@ -114,6 +121,26 @@ class Fixtures(unittest.TestCase):
                 key.startswith(b"\x1b["),
                 f"expected ANSI navigation sequence, got {key!r}",
             )
+
+    def test_edit_and_undo_and_workspace_keys_have_clean_exit_guards(self) -> None:
+        # Never place bare Esc immediately before an ANSI escape sequence:
+        # under slow frames `b"\x1b"` + `b"\x1b[6~"` coalesces into Alt+Esc
+        # followed by literal `[6~`, dirtying the buffer and blocking Ctrl+Q.
+        for name, seq in (
+            ("INTERACTIVE_KEYS", mpt.INTERACTIVE_KEYS),
+            ("EDIT_AND_UNDO_KEYS", mpt.EDIT_AND_UNDO_KEYS),
+            ("WORKSPACE_KEYS", mpt.WORKSPACE_KEYS),
+        ):
+            for prev, nxt in zip(seq, seq[1:]):
+                self.assertFalse(
+                    prev == b"\x1b" and nxt.startswith(b"\x1b"),
+                    f"{name} has bare Esc directly before {nxt!r}",
+                )
+        # Undo burst must exceed the number of typed edit characters so the
+        # buffer returns to clean/unmodified even without undo coalescing.
+        self.assertGreaterEqual(mpt.EDIT_AND_UNDO_KEYS.count(b"\x1a"), 5)
+        self.assertEqual(mpt.EDIT_AND_UNDO_KEYS[-1], b"\x1b")
+        self.assertEqual(mpt.WORKSPACE_KEYS.count(b"\x0a"), 3)
 
 
 class MachoParsing(unittest.TestCase):
@@ -296,8 +323,8 @@ class TrainValidation(unittest.TestCase):
         def fake_merge(cmd, check=False):
             self.assertEqual(cmd[0], fake_profdata)
             self.assertEqual(cmd[1:3], ["merge", "-o"])
-            # 5 CLI + 10 TUI profraw inputs
-            self.assertEqual(len(cmd) - 4, 15)
+            # 5 CLI + 15 TUI profraw inputs
+            self.assertEqual(len(cmd) - 4, 20)
             Path(cmd[3]).write_bytes(b"merged-profdata")
             return subprocess.CompletedProcess(cmd, 0)
 

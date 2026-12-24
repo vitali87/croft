@@ -340,7 +340,11 @@ impl Cli {
                 path,
                 config,
                 rebuild,
+                receive_config,
             }) => {
+                if receive_config {
+                    return crate::devcontainer::config::receive();
+                }
                 let root = path.unwrap_or_else(|| std::path::PathBuf::from("."));
                 crate::devcontainer::up_and_attach(&root, config.as_deref(), rebuild)
             }

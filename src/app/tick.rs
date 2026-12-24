@@ -173,7 +173,8 @@ fn tick_agents_and_collaborators(app: &mut App) -> bool {
 /// save and hot exit.
 #[inline(never)]
 fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
-    let symbol_views_changed = app.sync_symbol_views() | symbol_views_settled;
+    let symbol_views_changed =
+        app.sync_symbol_views() | symbol_views_settled | app.sync_active_diff_buffer();
     let bells_changed = app.drain_terminal_bells();
     // A block whose command has finished gets its output box (#354).
     let captures_changed = app.settle_block_captures();
@@ -463,7 +464,7 @@ impl App {
     /// - active terminal asciicast recordings (`M:SS` elapsed clock)
     /// - agent auto-approval countdowns (`M:SS` remaining)
     /// - elapsed time for an in-flight HTTP request (one second)
-    /// - visible F8 performance HUD 1-second samples
+    /// - visible performance HUD 1-second samples
     /// - unanswered manual approval checks crossing `CHECK_PATIENCE` (one-shot)
     /// - active SSH workspace offers crossing `SSH_OFFER_TTL` (one-shot)
     /// - collaborator caret name fadeouts (`CARET_LABEL_FADE`, one-shot)

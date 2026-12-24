@@ -407,7 +407,10 @@ impl App {
     /// promotion), so a sixel host is correctly treated as supported. No-op
     /// when the user has already silenced the nudge in their prefs.
     pub(super) fn arm_terminal_warning(&mut self) {
-        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning {
+        if crate::prefs::Prefs::load_or_default().suppress_terminal_warning
+            || std::env::var_os(crate::devcontainer::config::DISMISS_ENV).as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
             return;
         }
         self.pending_terminal_warning = crate::iterm2_inline::terminal_warrants_switch_warning(
@@ -501,6 +504,7 @@ impl App {
                 // diagnostics are kept: they are still the best answer until
                 // the restarted servers publish fresh ones.
                 self.lsp.last_seen.clear();
+                self.lsp.last_seen_tab.clear();
                 self.lsp.progress.clear();
                 let msg = "Language servers stopped while croft builds its update on this host";
                 crate::output::push("Language Servers", crate::output::OutputLevel::Info, msg);
@@ -512,6 +516,7 @@ impl App {
                 self.lsp.manager =
                     match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
                         Ok(m) => {
+                            m.configure(&self.scoped_lsp_settings());
                             m.set_extra_roots(
                                 self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
                             );
@@ -534,6 +539,7 @@ impl App {
                         }
                     };
                 self.lsp.last_seen.clear();
+                self.lsp.last_seen_tab.clear();
                 self.lsp.progress.clear();
                 // The new manager numbers semantic replies from 0 again; the
                 // old high-water marks would reject every reply for a file

@@ -608,10 +608,12 @@ impl App {
         let selection = self.tree.action_paths();
         let mut items = self.tree_context_menu_items(node, &selection, &target_dir);
         let clicked = node.map(|n| n.path.clone());
-        maybe_add_reveal_in_finder(
+        maybe_add_reveal_in_file_manager(
             &mut items,
             clicked.as_deref(),
-            !self.session.is_remote && cfg!(target_os = "macos"),
+            !self.session.is_remote,
+            cfg!(target_os = "macos"),
+            cfg!(target_os = "linux"),
         );
         self.context_menu = Some(ContextMenu::flat(at, items, target_dir));
     }
@@ -790,6 +792,25 @@ impl App {
             ));
         }
         let mut menu = ContextMenu::flat(at, items, self.tree.root.clone());
+        if let Some(session) = self.debug.sessions.focused()
+            && let Some(inspection) = session.paused_inspection()
+            && let Some(path) = self.editor.path.as_ref()
+            && self.editor_is_text()
+        {
+            let action = |jump| MenuAction::DebugCursorAt {
+                path: path.clone(),
+                line: row + 1,
+                inspection,
+                jump,
+            };
+            menu.items.push(MenuEntry::Separator);
+            menu.items
+                .push(MenuEntry::item("Run to Cursor", action(false)));
+            if session.can_jump_to_cursor() {
+                menu.items
+                    .push(MenuEntry::item("Jump to Cursor", action(true)));
+            }
+        }
         // Then the clipboard and the palette, as VS Code's editor
         // menu ends (#1117): the way to copy where the keys are
         // awkward (Linux terminals, the `croft web` canvas).
@@ -807,6 +828,10 @@ impl App {
         }
         if editable {
             clipboard.push(MenuEntry::item("Paste", MenuAction::EditorPaste));
+            clipboard.push(MenuEntry::item(
+                "Select All",
+                MenuAction::RunCommand(crate::command_registry::Command::SelectAll),
+            ));
         }
         if !clipboard.is_empty() {
             menu.items.push(MenuEntry::Separator);
