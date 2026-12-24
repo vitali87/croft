@@ -382,8 +382,14 @@ pub struct SelfInstall {
 
 impl SelfInstall {
     /// Full build output lands in `log_path` so a failure is diagnosable
-    /// without scrollback. Fails only when no thread can be started.
-    pub fn start(manifest_dir: String, log_path: PathBuf) -> std::io::Result<Self> {
+    /// without scrollback. `package` is the running executable's own cargo
+    /// package, which this library crate cannot name for itself. Fails only
+    /// when no thread can be started.
+    pub fn start(
+        manifest_dir: String,
+        package: &'static str,
+        log_path: PathBuf,
+    ) -> std::io::Result<Self> {
         Self::spawn_with(Box::new(move |progress, installed| {
             progress.send(UpdateEvent::InProgress);
             // The cache dir may not exist yet (nothing else in the local
@@ -401,15 +407,14 @@ impl SelfInstall {
             // package (#245).
             let manifest_ok =
                 std::fs::read_to_string(std::path::Path::new(&manifest_dir).join("Cargo.toml"))
-                    .is_ok_and(|s| manifest_declares_package(&s, env!("CARGO_PKG_NAME")));
+                    .is_ok_and(|s| manifest_declares_package(&s, package));
             if !manifest_ok {
                 let _ = std::fs::write(
                     &log_path,
                     format!(
                         "refusing to install: {manifest_dir}/Cargo.toml no longer declares \
-                         package `{}` - the source tree this croft was built from has been \
-                         replaced",
-                        env!("CARGO_PKG_NAME")
+                         package `{package}` - the source tree this croft was built from has \
+                         been replaced"
                     ),
                 );
                 progress.send(UpdateEvent::Failed);
@@ -671,8 +676,12 @@ mod tests {
         )
         .unwrap();
         let log = dir.join("install.log");
-        let mut install =
-            SelfInstall::start(dir.to_string_lossy().into_owned(), log.clone()).unwrap();
+        let mut install = SelfInstall::start(
+            dir.to_string_lossy().into_owned(),
+            "croft-software",
+            log.clone(),
+        )
+        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut events = Vec::new();
         while std::time::Instant::now() < deadline {
@@ -692,6 +701,36 @@ mod tests {
             log.contains("refusing to install"),
             "the log must say WHY nothing was built: {log:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The check is against the executable's package, not this library's: a
+    // tree that still declares it goes on to cargo (which refuses this empty
+    // one by itself).
+    #[test]
+    fn self_install_accepts_the_executables_own_package() {
+        let dir = scratch_dir("own-pkg");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"croft-software\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let log = dir.join("install.log");
+        let mut install = SelfInstall::start(
+            dir.to_string_lossy().into_owned(),
+            "croft-software",
+            log.clone(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut events = Vec::new();
+        while std::time::Instant::now() < deadline && !events.contains(&UpdateEvent::Failed) {
+            events.extend(install.drain());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(events, vec![UpdateEvent::InProgress, UpdateEvent::Failed]);
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(!log.contains("refusing to install"), "{log:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
