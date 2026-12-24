@@ -3039,6 +3039,12 @@ commands! {
         title: "Change File Encoding: Save with Encoding",
         hint: "",
     }
+    /// Restore the files rewritten by the most recent Search Replace All (#983).
+    SearchUndoReplaceAll {
+        id: "search_undo_replace_all",
+        title: "Search: Undo Replace All",
+        hint: "Cmd+K Cmd+Z",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

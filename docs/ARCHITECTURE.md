@@ -86,6 +86,7 @@ src/
 ├── merge_editor.rs       three-way merge editor (`MergeView`): diffs base→ours and base→theirs, clusters overlapping hunks, auto-resolves one-sided ones; the Result IS the host editor's ordinary buffer, so LSP, undo and save need nothing special
 ├── glob_list.rs          comma-separated glob lists as VS Code settings and the Search include/exclude boxes write them (`*.{ts,tsx}, docs/**` is two entries, since commas inside braces are alternates); a leaf, so quickfix's rg seeding reads them without the Search widget
 ├── gradient.rs          shared orange→green corner gradient: the welcome activity box border and the Black-theme focused-pane border
+├── guarded_replace.rs   replaces a file only while it still holds what croft last saw there: the new contents are staged beside it and swapped in atomically (or by way of a link where the filesystem has no swap) through a pinned folder descriptor, so a save landing in between is put back instead of overwritten; hard links, other owners and files open for writing elsewhere are refused untouched
 ├── gui_path.rs           PATH repair for GUI launches, run once at the top of `Cli::run`: detects a launchd/no-rc PATH and puts back the login shell's PATH as last remembered, asking the shell again in the background for the next launch
 ├── ansi_backend.rs       custom zero-allocation ratatui ANSI compositor: independent fg/bg/modifier SGR delta tracking, relative cursor moves, allowlisted ECMA-48 REP, and single-syscall ?2026h/?2026l synchronized frame batching
 ├── ansi_text.rs          SGR span parser for colour-bearing text: one pass into visible text plus styled spans, dropping every non-SGR escape, and `ansi_color_to_tui`, which resolves a parsed colour through the theme at paint time; `parse_into` reuses a caller-owned line for bulk scans, and this is the ONE implementation of the stripping rules
@@ -97,7 +98,7 @@ src/
 ├── archive.rs            archive browser core: zip-based packages (zip/jar/whl/apk/vsix/epub/...) and tar/tar.gz/tar.xz/tar.bz2/tar.zst member listing without payload reads, size-gated before the parse; extract_member writes one member under a strictly lexical containment check; the tab is read-only
 ├── highlight.rs          tree-sitter highlight registry per language; every span, captured or not, styles from the active theme's `SyntaxPalette`, snapshotted once per pass rather than a hardcoded Base16 literal; Markdown alone resolves injections (the inline grammar, fenced code by its language, front matter), each with its children included since the block grammar leaves delimiter hints inside the ranges it hands off
 ├── hot_exit.rs           hot exit (#862): the workspace's unsaved buffers backed up while unsaved under `~/.local/state/croft/hot-exit/<workspace digest>/<pid>.json`, one file per running croft; a launch restores only the files of crofts that are gone, as unsaved tabs, and a clean quit removes its own
-├── history.rs            local history: per-save snapshots under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
+├── history.rs            local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
 ├── icons.rs             Codicon and file-type Nerd Font glyphs and per-language colors
 ├── install_session.rs   streams install-progress events while a remote host builds / installs the croft binary, failing the connect when its thread crashes
 ├── inline_complete.rs    inline suggestions (#607): ghost text from a model after a pause in typing, or from the file's language server when it offers LSP 3.18 inline completions; a server's replace-range answer that only types ahead becomes plain ghost text, any other is applied whole by Tab; the model request uses shared TLS and proxy settings with redirects disabled
@@ -545,7 +546,7 @@ src/
     │   ├── fields.rs        the input fields: caret, selection, typing, focus, the Replace and details rows
     │   ├── hit_test.rs      what a click or the pointer lands on: toggles, buttons, fields, result rows
     │   ├── render.rs        drawing the panel and each input field
-    │   ├── replace.rs       Replace All counts and writes each resolved target once, skipping dirty files and paths outside the workspace roots
+    │   ├── replace.rs       Replace All checkpoints each resolved target before writing and verifies both versions before Undo, skipping dirty files and paths outside the workspace roots
     │   ├── results.rs       the results list: hits in order, counts, selection, scrolling, the mode toggles
     │   ├── tests.rs         the Search view's own tests
     ├── shortcuts.rs     F1 shortcuts modal: every binding grouped by pane, scrollable
@@ -1754,7 +1755,7 @@ A read-only preview for docx and odt. Both are zip+XML, so the walker emits mark
 
 ### history.rs
 
-Local history: per-save snapshots under `~/.config/croft/history`, FNV-keyed with legacy-key migration, stored as raw bytes so any encoding round-trips, deduped and capped. It merges into the Explorer TIMELINE beside git commits (out-of-root files list snapshots only) and backs snapshot diff and restore. Recording runs off the render thread.
+Local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history`, FNV-keyed with legacy-key migration, stored as raw bytes so any encoding round-trips, deduped and capped. It merges into the Explorer TIMELINE beside git commits (out-of-root files list snapshots only) and backs snapshot diff and restore. Recording runs off the render thread.
 
 **Saves inside a 10s merge window replace the newest entry**, the way VS Code's mergeWindow does.
 

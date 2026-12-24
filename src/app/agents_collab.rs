@@ -3995,7 +3995,7 @@ impl App {
     ) -> Result<(Vec<u8>, bool, Option<u64>), String> {
         use crate::agent_lane::PreAgentBaseline;
         let path = &row.path;
-        if row.reviewed_hash.is_some() {
+        if let Some(expected_hash) = row.reviewed_hash {
             let Some(millis) = row.reviewed_millis else {
                 return Err(format!(
                     "{} was reviewed before a snapshot existed - nothing to diff against",
@@ -4015,6 +4015,12 @@ impl App {
                     path.display()
                 ));
             };
+            if crate::agent_lane::content_hash(&content) != expected_hash {
+                return Err(format!(
+                    "The snapshot {} was reviewed against is no longer available",
+                    path.display()
+                ));
+            }
             return Ok((content, true, Some(millis)));
         }
         let read = |root: &Path, millis: u64| {
@@ -4343,6 +4349,7 @@ impl App {
         // leaves the PREVIOUS diff on screen, and arming restore to that is
         // exactly the stale pairing this guards.
         self.history_restore = None;
+        self.history_restore_target = None;
         let Some(row) = self
             .agent_ledger
             .lane(agent)
@@ -4399,6 +4406,10 @@ impl App {
         self.history_restore = texts
             .restore
             .map(|(millis, content)| (path.to_path_buf(), millis, content));
+        self.history_restore_target = self
+            .history_restore
+            .as_ref()
+            .map(|(p, _, _)| crate::history::resolved_path(p));
         self.focus_pane(Pane::Editor);
         self.status = if texts.reviewed {
             format!("{rel}: changes since you last reviewed it")

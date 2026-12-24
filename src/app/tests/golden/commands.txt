@@ -524,6 +524,7 @@
 521 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
 522 | ReopenWithEncoding | reopen_with_encoding | Change File Encoding: Reopen with Encoding |  |  |  |
 523 | SaveWithEncoding | save_with_encoding | Change File Encoding: Save with Encoding |  |  |  |
+524 | SearchUndoReplaceAll | search_undo_replace_all | Search: Undo Replace All |  | Cmd+K Cmd+Z | Ctrl+K Ctrl+Z |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

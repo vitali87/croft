@@ -354,6 +354,11 @@ fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
     assert!(guest.pending_sudo_saves.is_empty());
     assert!(guest.status.contains("owner saves"), "{}", guest.status);
 
+    // A new guest cannot undo a batch from before joining the session.
+    guest.undo_last_replace_all();
+    assert!(guest.status.contains("owner-only"), "{}", guest.status);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), disk_before);
+
     // The owner writes the converged text.
     owner.save();
     assert_eq!(

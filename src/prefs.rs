@@ -1087,7 +1087,7 @@ pub(crate) fn replace_file_contents(path: &Path, bytes: &[u8]) -> Result<(), Rep
     #[cfg(not(unix))]
     let in_place = false;
     if !in_place {
-        match write_aside(&target, &meta, bytes) {
+        match write_aside(&target, &meta, bytes, copy_xattrs) {
             Ok(tmp) => {
                 return std::fs::rename(&tmp, &target).map_err(|e| {
                     let _ = std::fs::remove_file(&tmp);
@@ -1123,16 +1123,25 @@ fn is_out_of_space(e: &std::io::Error) -> bool {
 
 /// Why [`write_aside`] gave up: the write failed (a full disk), or the
 /// file has to be written in place instead.
-enum Aside {
+pub(crate) enum Aside {
     Failed(std::io::Error),
     InPlace,
 }
+
+/// Copies the extended attributes of the file at a path onto an open one, and
+/// says whether it could.
+pub(crate) type CopyAttributes = fn(libc::c_int, &Path) -> bool;
 
 /// Write `bytes` to a fresh temp file beside `target` that carries its mode,
 /// group and extended attributes, ready to be renamed over it. The name is
 /// short (a long file name would push it past the name limit) and never
 /// taken over: an existing file at it is skipped, not removed or followed.
-fn write_aside(target: &Path, meta: &std::fs::Metadata, bytes: &[u8]) -> Result<PathBuf, Aside> {
+pub(crate) fn write_aside(
+    target: &Path,
+    meta: &std::fs::Metadata,
+    bytes: &[u8],
+    copy_attributes: CopyAttributes,
+) -> Result<PathBuf, Aside> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1180,7 +1189,7 @@ fn write_aside(target: &Path, meta: &std::fs::Metadata, bytes: &[u8]) -> Result<
         return Err(fail(&tmp, e));
     }
     #[cfg(unix)]
-    if !carry_owner_metadata(&file, target, meta) {
+    if !carry_owner_metadata(&file, target, meta, copy_attributes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(Aside::InPlace);
     }
@@ -1190,7 +1199,12 @@ fn write_aside(target: &Path, meta: &std::fs::Metadata, bytes: &[u8]) -> Result<
 /// Give the open temp file `file` the group and extended attributes of
 /// `target`. False when one can't be carried over, so a rename would lose it.
 #[cfg(unix)]
-fn carry_owner_metadata(file: &std::fs::File, target: &Path, meta: &std::fs::Metadata) -> bool {
+fn carry_owner_metadata(
+    file: &std::fs::File,
+    target: &Path,
+    meta: &std::fs::Metadata,
+    copy_attributes: CopyAttributes,
+) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::io::AsRawFd as _;
     let fd = file.as_raw_fd();
@@ -1198,12 +1212,12 @@ fn carry_owner_metadata(file: &std::fs::File, target: &Path, meta: &std::fs::Met
     if ours != Some(meta.gid()) && unsafe { libc::fchown(fd, u32::MAX, meta.gid()) } != 0 {
         return false;
     }
-    copy_xattrs(fd, target)
+    copy_attributes(fd, target)
 }
 
 /// Copy every extended attribute of `target` onto the open file `fd`.
 #[cfg(target_os = "linux")]
-fn copy_xattrs(fd: libc::c_int, target: &Path) -> bool {
+pub(crate) fn copy_xattrs(fd: libc::c_int, target: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()) else {
         return false;
     };
@@ -1257,8 +1271,8 @@ fn copy_xattrs(_fd: libc::c_int, target: &Path) -> bool {
 }
 
 /// Elsewhere there is no portable way to list them.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn copy_xattrs(_fd: libc::c_int, _target: &Path) -> bool {
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn copy_xattrs(_fd: libc::c_int, _target: &Path) -> bool {
     true
 }
 

@@ -402,6 +402,9 @@ fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
         KeyCode::Char('p') if plain => vec![Command::PinEditor, Command::UnpinEditor],
         KeyCode::Char('o') if shifted => vec![Command::MoveEditorToNewWindow],
         KeyCode::Char('o') if plain => vec![Command::CopyEditorToNewWindow],
+        KeyCode::Char('z') if plain && cmd_held && !shifted => {
+            vec![Command::SearchUndoReplaceAll]
+        }
         KeyCode::Char('z') if plain => vec![Command::ToggleZenMode],
         KeyCode::Char('v') if plain => {
             vec![Command::ToggleLiveRun, Command::OpenMarkdownPreviewToSide]
