@@ -33,9 +33,11 @@ use matcher::*;
 pub use path_filter::PathFilter;
 pub(crate) use path_filter::invalid_globs;
 pub use replace::preserve_case;
+#[cfg(test)]
+pub(crate) use replace::replace_in_file;
 use replace::*;
 pub(crate) use replace::{
-    expand_replacement, is_whole_word_match, replace_in_file, replace_in_text, trim_leading_context,
+    expand_replacement, is_whole_word_match, replace_in_text, trim_leading_context,
 };
 pub(crate) use walk::as_typed;
 #[cfg(test)]

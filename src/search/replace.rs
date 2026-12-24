@@ -438,6 +438,7 @@ pub fn expand_replacement(
 /// only when at least one replacement was made. Returns the number of matches
 /// replaced, or `None` when the file can't be read, the pattern can't compile,
 /// or the write fails. Preserves files with no matches untouched (returns 0).
+#[cfg(test)]
 pub fn replace_in_file(
     path: &Path,
     query: &str,

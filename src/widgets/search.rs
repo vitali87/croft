@@ -16,6 +16,9 @@ mod render;
 mod replace;
 mod results;
 use crate::search::*;
+pub use replace::LastReplaceAll;
+#[cfg(unix)]
+pub(crate) use replace::file_inode;
 
 /// How far the Search panel's run got (#2608).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,12 +121,18 @@ pub struct SearchPanel {
     /// The `...` details toggle (expands include/exclude).
     pub ellipsis_x: u16,
     pub ellipsis_y: u16,
-    /// The SEARCH header action icons (top-right): refresh re-runs the query,
-    /// clear wipes the query + results. Single-cell hit targets.
+    /// The SEARCH header action icons (top-right): optional undo-replace-all,
+    /// refresh (re-runs the query), and clear (wipes the query + results).
+    /// Single-cell hit targets.
+    pub undo_replace_all_x: u16,
+    pub undo_replace_all_y: u16,
     pub refresh_x: u16,
     pub refresh_y: u16,
     pub clear_x: u16,
     pub clear_y: u16,
+    /// Most recent Search Replace All batch that rewrote at least one file,
+    /// consumed by one-shot Undo Replace All (#983).
+    pub last_replace_all: Option<LastReplaceAll>,
     /// Content rects of each input box's editable area, for click-to-focus.
     pub query_input_rect: Rect,
     pub replace_input_rect: Rect,
@@ -246,10 +255,13 @@ impl SearchPanel {
             replace_all_y: 0,
             ellipsis_x: 0,
             ellipsis_y: 0,
+            undo_replace_all_x: 0,
+            undo_replace_all_y: 0,
             refresh_x: 0,
             refresh_y: 0,
             clear_x: 0,
             clear_y: 0,
+            last_replace_all: None,
             query_input_rect: Rect::default(),
             replace_input_rect: Rect::default(),
             include_input_rect: Rect::default(),
