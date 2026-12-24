@@ -140,6 +140,20 @@ fn keep_version(history_root: &Path, path: &Path, bytes: &[u8]) -> bool {
     crate::history::record_kept_in(history_root, path, bytes, millis).is_ok()
 }
 
+/// Say where the version `path` held before is, when another program opened it
+/// just as it was replaced and may still write to it.
+fn note_stranded(path: &Path, left: &Path) {
+    crate::output::push(
+        crate::output::CHANNEL_MESSAGES,
+        crate::output::OutputLevel::Warn,
+        &format!(
+            "Another program has the old version of {} open. It is in {}",
+            path.display(),
+            left.display()
+        ),
+    );
+}
+
 /// Turn `path` from `from` into `to`, unless something else is there by the
 /// time the new contents land.
 fn swap_contents(
@@ -184,7 +198,12 @@ fn write_changes(
     for (i, file) in files.iter().enumerate() {
         let mut unrecovered = Vec::new();
         let cause = match swap_contents(&file.path, &file.current, &file.target, history_root) {
-            Ok(Outcome::Replaced) => continue,
+            Ok(Outcome::Replaced { stranded, .. }) => {
+                if let Some(left) = stranded {
+                    note_stranded(&file.path, &left);
+                }
+                continue;
+            }
             Ok(Outcome::Refused(why)) if direction == Direction::Apply => {
                 format!("can't be replaced safely, {why}. Open it in a tab and try again")
             }
@@ -206,7 +225,7 @@ fn write_changes(
         for prev in files[..i].iter().rev() {
             if !matches!(
                 swap_contents(&prev.path, &prev.target, &prev.current, history_root),
-                Ok(Outcome::Replaced)
+                Ok(Outcome::Replaced { .. })
             ) {
                 unrecovered.push(prev.path.clone());
             }
@@ -303,6 +322,33 @@ impl App {
         files: &[(PathBuf, Vec<crate::widgets::editor::TextSpanEdit>)],
     ) -> Result<(usize, usize)> {
         self.apply_plan_edits(files, Vec::new(), true)
+    }
+
+    /// [`Self::apply_rename_edits`] for the references that follow a file the
+    /// Explorer moved. Not recorded: undoing them alone would point them at a
+    /// path the file is no longer at, and the move is the Explorer's to undo.
+    pub(in crate::app) fn apply_move_edits(
+        &mut self,
+        files: &[(PathBuf, Vec<crate::widgets::editor::TextSpanEdit>)],
+    ) -> Result<(usize, usize)> {
+        self.apply_plan_edits(files, Vec::new(), false)
+    }
+
+    /// Drop the refactorings with a file in `folder`, just removed from the
+    /// workspace, so undoing one later can't write there.
+    pub(in crate::app) fn forget_refactorings_under(&mut self, folder: &Path) {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let folder = real(folder);
+        let roots: Vec<_> = self.roots.iter().map(real).collect();
+        let gone = |path: &Path| {
+            path.starts_with(&folder) && !roots.iter().any(|root| path.starts_with(root))
+        };
+        for stack in [
+            &mut self.workspace_undo_stack,
+            &mut self.workspace_redo_stack,
+        ] {
+            stack.retain(|batch| !batch.entries.iter().any(|e| gone(&e.path)));
+        }
     }
 
     /// Apply workspace text edits together with any closed-file disk

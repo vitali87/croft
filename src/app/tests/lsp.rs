@@ -3273,6 +3273,72 @@ fn workspace_undo_handles_code_action_disk_reloads_cas_touched_and_vim_cleanup()
     );
 }
 
+/// #990: the references that follow an Explorer move are not a refactoring to
+/// undo on their own, and one reaching into a folder leaves with that folder.
+#[test]
+fn workspace_undo_leaves_explorer_moves_and_removed_folders_alone() {
+    use crate::widgets::editor::TextSpanEdit;
+
+    let (tmp, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = tmp.path().canonicalize().unwrap();
+    let other = other.path().canonicalize().unwrap();
+    let files = [root.join("a.py"), root.join("b.py"), other.join("c.py")];
+    for file in &files {
+        std::fs::write(file, "import util\n").unwrap();
+    }
+    std::fs::write(root.join("util.py"), "").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.add_workspace_folder(other.clone());
+    let edit = |path: &Path, name: &str| {
+        let edits = vec![TextSpanEdit {
+            start: (0, 7),
+            end: (0, 11),
+            new_text: String::from(name),
+            utf16: false,
+        }];
+        (path.to_path_buf(), edits)
+    };
+    let moved = PendingFileMove {
+        request_id: 1,
+        op: FileMove::Rename {
+            parent: root.clone(),
+            old: root.join("util.py"),
+            new_name: String::from("tool.py"),
+        },
+        renames: vec![crate::lsp::manager::FileRenameOp {
+            old: root.join("util.py"),
+            new: root.join("tool.py"),
+            is_dir: false,
+        }],
+        deadline: std::time::Instant::now(),
+        baseline: Vec::new(),
+    };
+    app.finish_file_move(
+        moved,
+        vec![edit(&files[0], "tool"), edit(&files[1], "tool")],
+    );
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&files[0]), "import tool\n", "{}", app.status);
+    app.undo_last_refactoring();
+    assert_eq!(app.status, "No workspace edit to undo");
+
+    for (last, name) in [(1, "pipe"), (2, "wire")] {
+        app.apply_rename_edits(&[edit(&files[0], name), edit(&files[last], name)])
+            .unwrap();
+    }
+    assert_eq!(app.workspace_undo_stack.len(), 2);
+    app.remove_workspace_folder(other);
+    assert_eq!(app.workspace_undo_stack.len(), 1, "{}", app.status);
+    app.undo_last_refactoring();
+    app.confirm_list_picker();
+    assert!(app.status.contains("a.py"), "{}", app.status);
+    assert_eq!(
+        read(&files[2]),
+        "import wire
+"
+    );
+}
+
 /// #990: a file with another hard link can't be swapped safely, so neither a
 /// rename nor its undo writes it, or leaves the other files half done. One
 /// saved by another program while being put back keeps that save and is named.

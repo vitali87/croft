@@ -5916,6 +5916,7 @@ pub fn run(
     // (see `startup_gate`), so the UI thread has the CPU to itself.
     crate::startup_gate::arm();
     crate::startup_gate::spawn_after_first_frame(crate::agents::prewarm_builtin);
+    crate::startup_gate::spawn_after_first_frame(recover_interrupted_replacements);
     // Termux ships no font with codicon glyphs, so the activity-bar glyph
     // fallback renders blank cells out of the box. Install the Meslo Nerd
     // Font Mono into ~/.termux/font.ttf in the background (no-op on every
@@ -6498,6 +6499,28 @@ impl App {
 }
 
 /// Consume every overlay's one-shot image-clear latch; true when any fired.
+/// Settle file replacements a croft that ended halfway left behind, and name
+/// the files that got a version back in the Output panel (#983, #990).
+fn recover_interrupted_replacements() {
+    let history = crate::history::history_dir();
+    let recovered = crate::guarded_replace::recover(|path, theirs| {
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        crate::history::record_kept_in(&history, path, theirs, millis).is_ok()
+    });
+    for path in recovered {
+        crate::output::push(
+            crate::output::CHANNEL_MESSAGES,
+            crate::output::OutputLevel::Warn,
+            &format!(
+                "{} was being replaced when croft ended. Its last save is back, or in its Timeline",
+                path.display()
+            ),
+        );
+    }
+}
+
 /// Shared by the pre-draw and post-draw eviction checks in [`main_loop`].
 fn consume_any_image_clear(app: &mut App) -> bool {
     let fired = [

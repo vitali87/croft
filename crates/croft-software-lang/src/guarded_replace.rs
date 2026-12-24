@@ -17,6 +17,10 @@
 //! filesystems), the replaced file itself is set aside in croft's state
 //! folder instead of deleted, so such a write lands in a file that can still
 //! be found. It stays there until nothing can have it open any more.
+//!
+//! What is about to be swapped is noted in the state folder first and struck
+//! off afterwards, so [`recover`] can finish the job of a croft that ended in
+//! between, and no version is left under a name nobody knows.
 
 use std::path::{Path, PathBuf};
 
@@ -26,8 +30,13 @@ pub type FileId = (u64, u64);
 /// What became of a [`replace_if`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The file held what was expected and now holds the new contents.
-    Replaced,
+    /// The file held what was expected and is now the one with this identity,
+    /// holding the new contents. When the old version was opened by another
+    /// program meanwhile and couldn't be deleted, it is in the file named here.
+    Replaced {
+        id: FileId,
+        stranded: Option<PathBuf>,
+    },
     /// Someone else changed the file, and it holds their version. When a
     /// version of theirs could be neither put back nor kept, it was left in
     /// the file named here.
@@ -53,6 +62,30 @@ pub fn replace_if(
     keep: impl Fn(&[u8]) -> bool,
 ) -> std::io::Result<Outcome> {
     unix::replace_if(target, bytes, &expected, &keep)
+}
+
+/// Read the regular file at the canonical path `target`, following no link
+/// anywhere in it. `None` when there is no such file any more.
+pub fn read(target: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    #[cfg(unix)]
+    return unix::read(target);
+    #[cfg(not(unix))]
+    std::fs::read(target).map(Some)
+}
+
+/// Settle what a croft that ended in the middle of [`replace_if`] left behind:
+/// put a file back at its empty path, and a version croft displaced but had
+/// not accepted back on top, or hand it to `keep` when a newer one is there.
+/// Returns the files it did that for. One that can't be settled yet is left
+/// for the next call.
+pub fn recover(keep: impl Fn(&Path, &[u8]) -> bool) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    return unix::recover(&keep);
+    #[cfg(not(unix))]
+    {
+        let _ = keep;
+        Vec::new()
+    }
 }
 
 /// Nothing here can swap two files in one step.
@@ -89,6 +122,15 @@ mod unix {
         } else {
             Err(Error::last_os_error())
         }
+    }
+
+    /// Names the contents of a file.
+    fn digest(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     fn changed() -> Outcome {
@@ -191,10 +233,15 @@ mod unix {
             }
             let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
             let carried = file.write_all(bytes).and_then(|()| {
+                // Private until its group and access list are in place: the
+                // mode alone could let in someone the original keeps out.
                 let grouped = file.metadata()?.gid() == meta.gid()
                     || unsafe { libc::fchown(fd, libc::uid_t::MAX, meta.gid()) } == 0;
+                if !grouped || !copy_attributes(like, &file) {
+                    return Ok(false);
+                }
                 file.set_permissions(meta.permissions())?;
-                Ok(grouped && copy_attributes(like, &file))
+                Ok(true)
             });
             match carried {
                 Ok(true) => Ok(Some(name)),
@@ -302,7 +349,7 @@ mod unix {
                 Writers::None(_) | Writers::Some => return false,
                 Writers::Unknown => {
                     if !parked.iter().any(|p| p.id == version.id) {
-                        let Some(new) = Parked::link(self, name, version.id) else {
+                        let Some(new) = Parked::link(self, name, version) else {
                             return false;
                         };
                         parked.push(new);
@@ -379,6 +426,14 @@ mod unix {
         }
     }
 
+    /// Make `dir` in croft's state folder, if it isn't there. Another croft can
+    /// make it at the same moment: the second look then finds it.
+    fn private_dir(dir: &Path) -> Option<()> {
+        std::fs::create_dir_all(dir.parent()?).ok()?;
+        let ensure = || crate::paths::ensure_private_dir(dir);
+        ensure().or_else(|_| ensure()).ok()
+    }
+
     /// A second name, in croft's state folder, for a file a program may still
     /// have open. It keeps the file itself, not a copy, so whatever is
     /// written to it later is there.
@@ -407,16 +462,17 @@ mod unix {
 
         /// Park the file `name` of `folder`. `None` when the state folder is
         /// on another filesystem or takes no link.
-        fn link(folder: &Folder, name: &CStr, id: FileId) -> Option<Self> {
+        fn link(folder: &Folder, name: &CStr, version: &Version) -> Option<Self> {
+            let id = version.id;
             let dir = Self::dir();
-            std::fs::create_dir_all(dir.parent()?).ok()?;
-            crate::paths::ensure_private_dir(&dir).ok()?;
+            private_dir(&dir)?;
             static PRUNE: std::sync::Once = std::sync::Once::new();
             PRUNE.call_once(|| Self::prune(&dir, std::time::SystemTime::now()));
             let path = dir.join(crate::paths::random_hex_nonce());
             let from = folder.path.join(OsStr::from_bytes(name.to_bytes()));
             let boot = boot().unwrap_or_default();
-            let origin = [boot.as_bytes(), b"\n", from.as_os_str().as_bytes()].concat();
+            let noted = format!("{boot}\n{}\n", digest(&version.bytes));
+            let origin = [noted.as_bytes(), from.as_os_str().as_bytes()].concat();
             std::fs::write(Self::origin(&path), origin).ok()?;
             let parked = Self { id, path };
             let to = c_name(parked.path.as_os_str()).ok()?;
@@ -461,20 +517,222 @@ mod unix {
                     .read(true)
                     .custom_flags(flags)
                     .open(&path);
-                let (Ok(file), Ok(origin)) = (opened, std::fs::read(&origin)) else {
+                let (Ok(mut file), Ok(origin)) = (opened, std::fs::read(&origin)) else {
                     continue;
                 };
-                // Ruled out before the file's time is read, so that no write
-                // can come between that and its removal.
+                // Ruled out before the file is read, so that no write can come
+                // between that and its removal.
                 if !never_written_again(&file, &origin) {
                     continue;
                 }
-                let modified = file.metadata().and_then(|m| m.modified());
-                if modified.is_ok_and(|at| at <= since) {
+                // Its contents, not its time: some filesystems only count
+                // seconds, and a save can be over within the one it was parked.
+                let mut bytes = Vec::new();
+                let parked = origin.split(|b| *b == b'\n').nth(1);
+                if file.read_to_end(&mut bytes).is_ok() && parked == Some(digest(&bytes).as_bytes())
+                {
                     Self { id: (0, 0), path }.forget();
                 }
             }
         }
+    }
+
+    /// A note in croft's state folder that a swap is under way. It is locked
+    /// for as long, so a note that can be locked is one whose croft has ended.
+    struct Underway {
+        _locked: std::fs::File,
+        note: PathBuf,
+    }
+
+    /// What such a note says.
+    struct Noted {
+        /// The file croft staged, and what it held.
+        ours: FileId,
+        new: String,
+        /// What the version croft accepted held.
+        was: String,
+        stage: CString,
+        target: PathBuf,
+    }
+
+    impl Underway {
+        fn dir() -> PathBuf {
+            let mut dir = Parked::dir().into_os_string();
+            dir.push("-underway");
+            dir.into()
+        }
+
+        /// `None` when the state folder takes no note.
+        fn note(target: &Path, stage: &CStr, ours: &Version, was: &str) -> Option<Self> {
+            let dir = Self::dir();
+            private_dir(&dir)?;
+            let note = dir.join(crate::paths::random_hex_nonce());
+            let mut file = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&note)
+                .ok()?;
+            let ((dev, ino), new) = (ours.id, digest(&ours.bytes));
+            let says = format!("{dev} {ino} {new} {was} {}\n", stage.to_str().ok()?);
+            // Locked while still empty: with anything in it, it has an owner.
+            let noted = file.lock().and_then(|()| {
+                file.write_all(&[says.as_bytes(), target.as_os_str().as_bytes(), b"\n"].concat())
+            });
+            if noted.is_err() {
+                let _ = std::fs::remove_file(&note);
+                return None;
+            }
+            Some(Self {
+                _locked: file,
+                note,
+            })
+        }
+
+        fn finish(self) {
+            let _ = std::fs::remove_file(&self.note);
+        }
+    }
+
+    impl Noted {
+        fn parse(note: &[u8]) -> Option<Self> {
+            let end = note.iter().position(|b| *b == b'\n')?;
+            let mut says = std::str::from_utf8(&note[..end]).ok()?.split(' ');
+            let mut next = || says.next();
+            Some(Self {
+                ours: (next()?.parse().ok()?, next()?.parse().ok()?),
+                new: next()?.to_string(),
+                was: next()?.to_string(),
+                stage: CString::new(next()?).ok()?,
+                target: OsStr::from_bytes(note[end + 1..].strip_suffix(b"\n")?).into(),
+            })
+        }
+
+        /// Whether nothing is left to do, or an error when that can't be told.
+        /// `rescued` is set when the target got a version of someone's back.
+        fn settle(&self, keep: &dyn Fn(&Path, &[u8]) -> bool, rescued: &mut bool) -> Result<bool> {
+            let (Some(parent), Some(leaf)) = (self.target.parent(), self.target.file_name()) else {
+                return Ok(true);
+            };
+            let folder = match Folder::open(parent) {
+                Ok(folder) => folder,
+                Err(e) => {
+                    return match e.raw_os_error() {
+                        Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => Ok(true),
+                        _ => Err(e),
+                    };
+                }
+            };
+            let target = c_name(leaf)?;
+            for name in [&self.stage, &aside(&self.stage)?] {
+                if folder.file(name)?.is_none() {
+                    continue;
+                }
+                let Some(left) = folder.held_version(name).filter(|v| !v.in_use()) else {
+                    return Ok(false);
+                };
+                let now = folder.file(&target)?;
+                let now = now.map(|(_, meta)| (meta.dev(), meta.ino()));
+                let held = digest(&left.bytes);
+                if left.id == self.ours && (held == self.new || now == Some(self.ours)) {
+                    folder.remove(name);
+                    continue;
+                }
+                if now.is_none() {
+                    folder.link(name, &target)?;
+                    folder.remove(name);
+                    *rescued = true;
+                    continue;
+                }
+                let mut parked = Vec::new();
+                if held == self.was {
+                    if folder.discard(name, &left, &mut parked) {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                // Someone's save, and croft's text at its path: trade places.
+                let ours = |v: Option<Version>| {
+                    v.is_some_and(|v| v.id == self.ours && digest(&v.bytes) == self.new)
+                };
+                if now == Some(self.ours)
+                    && ours(folder.version(&target))
+                    && folder.swap(name, &target).is_ok()
+                {
+                    *rescued = true;
+                    if ours(folder.version(name)) {
+                        folder.remove(name);
+                        continue;
+                    }
+                    // A newer save got there first: next time round.
+                    return Ok(false);
+                }
+                if !keep(&self.target, &left.bytes) {
+                    return Ok(false);
+                }
+                *rescued = true;
+                if !folder.discard(name, &left, &mut parked) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    /// The name the old version goes by in [`move_aside`].
+    fn aside(stage: &CStr) -> Result<CString> {
+        c_name(OsStr::from_bytes(&[stage.to_bytes(), b"-old"].concat()))
+    }
+
+    pub(super) fn recover(keep: &dyn Fn(&Path, &[u8]) -> bool) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let notes = std::fs::read_dir(Underway::dir());
+        for note in notes.into_iter().flatten().flatten() {
+            let path = note.path();
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            if file.try_lock().is_err() {
+                continue;
+            }
+            let mut says = Vec::new();
+            // An empty one may be a croft's that is about to lock it.
+            let Some(noted) = file
+                .read_to_end(&mut says)
+                .ok()
+                .and_then(|_| Noted::parse(&says))
+            else {
+                continue;
+            };
+            let mut rescued = false;
+            if noted.settle(keep, &mut rescued).unwrap_or(false) {
+                let _ = std::fs::remove_file(&path);
+            }
+            if rescued {
+                found.push(noted.target);
+            }
+        }
+        found
+    }
+
+    pub(super) fn read(target: &Path) -> Result<Option<Vec<u8>>> {
+        let (Some(parent), Some(leaf)) = (target.parent(), target.file_name()) else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        let folder = match Folder::open(parent) {
+            Ok(folder) => folder,
+            Err(e) => {
+                return match e.raw_os_error() {
+                    Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => Ok(None),
+                    _ => Err(e),
+                };
+            }
+        };
+        let Some((mut file, _)) = folder.file(&c_name(leaf)?)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
     }
 
     /// Whether no program can still have the parked `file` open for writing.
@@ -619,11 +877,16 @@ mod unix {
         if meta.uid() != unsafe { libc::geteuid() } {
             return Ok(Outcome::Refused("it belongs to another user"));
         }
+        // Swapping needs no leave to write the file, so it has to be asked for
+        // here: whoever marked it read-only meant its contents to stay.
+        if meta.mode() & 0o200 == 0 {
+            return Ok(Outcome::Refused("it is read-only"));
+        }
         // Where croft can't ask who has the file open, it must be able to keep
         // the file itself. Found out now, while refusing still costs nothing.
         let mut parked = match &now {
             Some(v) if matches!(v.writers, Writers::Unknown) => {
-                let Some(parked) = Parked::link(&folder, &name, v.id) else {
+                let Some(parked) = Parked::link(&folder, &name, v) else {
                     return Ok(Outcome::Refused(
                         "croft can't tell here whether another program has it open",
                     ));
@@ -632,16 +895,13 @@ mod unix {
             }
             _ => Vec::new(),
         };
-        drop(now);
-        let done = place(
-            &folder,
-            &name,
-            (&like, &meta),
-            bytes,
-            &accepts,
+        let was = now.map(|v| digest(&v.bytes)).unwrap_or_default();
+        let terms = Terms {
+            accepts: &accepts,
             keep,
-            &mut parked,
-        );
+            was,
+        };
+        let done = place(&folder, &name, (&like, &meta), bytes, &terms, &mut parked);
         // Back at its own path, the file needs no second name.
         let at_path = folder.file(&name).ok().flatten();
         let at_path = at_path.map(|(_, m)| (m.dev(), m.ino()));
@@ -653,15 +913,22 @@ mod unix {
         done
     }
 
-    /// Stage `bytes` beside `name` and put them there, if `accepts` still
-    /// takes what they replace.
+    /// What decides the fate of the version found at the path.
+    struct Terms<'a> {
+        accepts: &'a dyn Fn(Option<&Version>) -> bool,
+        keep: &'a dyn Fn(&[u8]) -> bool,
+        /// The contents accepted when last looked at.
+        was: String,
+    }
+
+    /// Stage `bytes` beside `name` and put them there, if `terms` still accept
+    /// what they replace.
     fn place(
         folder: &Folder,
         name: &CStr,
         (like, meta): (&std::fs::File, &std::fs::Metadata),
         bytes: &[u8],
-        accepts: &dyn Fn(Option<&Version>) -> bool,
-        keep: &dyn Fn(&[u8]) -> bool,
+        terms: &Terms,
         parked: &mut Vec<Parked>,
     ) -> Result<Outcome> {
         let Some(stage) = folder.stage(like, meta, bytes)? else {
@@ -673,27 +940,52 @@ mod unix {
             folder.remove(&stage);
             return Ok(changed());
         };
-        if let Err(e) = folder.swap(&stage, name) {
+        let target = folder.path.join(OsStr::from_bytes(name.to_bytes()));
+        let Some(underway) = Underway::note(&target, &stage, &ours, &terms.was) else {
+            folder.remove(&stage);
+            return Ok(Outcome::Refused(
+                "croft's state folder can't take a note of it",
+            ));
+        };
+        let done = swap_in(folder, name, &stage, ours, terms, parked);
+        underway.finish();
+        done
+    }
+
+    /// Swap `stage`, holding `ours`, with `name`, and back if `terms` don't
+    /// accept what that displaced.
+    fn swap_in(
+        folder: &Folder,
+        name: &CStr,
+        stage: &CStr,
+        ours: Version,
+        terms: &Terms,
+        parked: &mut Vec<Parked>,
+    ) -> Result<Outcome> {
+        if let Err(e) = folder.swap(stage, name) {
             return match e.raw_os_error() {
                 Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP) => {
-                    move_aside(folder, name, &stage, accepts, keep, parked)
+                    move_aside(folder, name, stage, ours.id, terms, parked)
                 }
                 Some(libc::ENOENT) => {
-                    folder.remove(&stage);
+                    folder.remove(stage);
                     Ok(changed())
                 }
                 _ => {
-                    folder.remove(&stage);
+                    folder.remove(stage);
                     Err(e)
                 }
             };
         }
-        let mut displaced = folder.held_version(&stage);
-        if accepts(displaced.as_ref())
+        let mut displaced = folder.held_version(stage);
+        if (terms.accepts)(displaced.as_ref())
             && let Some(old) = &displaced
-            && folder.discard(&stage, old, parked)
+            && folder.discard(stage, old, parked)
         {
-            return Ok(Outcome::Replaced);
+            return Ok(Outcome::Replaced {
+                id: ours.id,
+                stranded: None,
+            });
         }
         // Let go of it, so a program waiting to write to it does.
         if let Some(Version {
@@ -710,25 +1002,25 @@ mod unix {
         let mut placed = Some(ours);
         let mut placed_is_ours = true;
         for _ in 1..MAX_SWAPS {
-            if folder.swap(&stage, name).is_err() {
+            if folder.swap(stage, name).is_err() {
                 // Croft's version may still be the one at the path, so theirs
                 // stays in plain sight rather than only in `keep`.
-                return Ok(folder.stranded(&stage));
+                return Ok(folder.stranded(stage));
             }
-            let returned = folder.version(&stage);
+            let returned = folder.version(stage);
             let settled = matches!((&returned, &placed), (Some(a), Some(b)) if a.same(b));
             placed = displaced;
             displaced = returned;
             if settled {
                 if placed_is_ours {
-                    folder.remove(&stage);
+                    folder.remove(stage);
                     return Ok(changed());
                 }
                 break;
             }
             placed_is_ours = false;
         }
-        Ok(folder.superseded(&stage, keep, parked))
+        Ok(folder.superseded(stage, terms.keep, parked))
     }
 
     /// The same replacement on a filesystem without the swap (NFS, many FUSE
@@ -739,11 +1031,11 @@ mod unix {
         folder: &Folder,
         name: &CStr,
         stage: &CStr,
-        accepts: &dyn Fn(Option<&Version>) -> bool,
-        keep: &dyn Fn(&[u8]) -> bool,
+        ours: FileId,
+        terms: &Terms,
         parked: &mut Vec<Parked>,
     ) -> Result<Outcome> {
-        let aside = c_name(OsStr::from_bytes(&[stage.to_bytes(), b"-old"].concat()))?;
+        let aside = aside(stage)?;
         // Trying a link first: once the file is aside, there must be a way back.
         if folder.link(stage, &aside).is_err() {
             folder.remove(stage);
@@ -760,27 +1052,32 @@ mod unix {
         #[cfg(any(test, feature = "test-hooks"))]
         super::test_hooks::path_is_empty(&folder.path.join(OsStr::from_bytes(name.to_bytes())));
         let old = folder.held_version(&aside);
-        let accepted = accepts(old.as_ref());
+        let accepted = (terms.accepts)(old.as_ref());
         let linked = folder.link(if accepted { stage } else { &aside }, name);
         folder.remove(stage);
         // Croft's text is at the path, or a file saved there meanwhile, which
         // is the newest and stays. The old version goes, if nobody has it open.
-        let drop_old = |parked: &mut Vec<Parked>, outcome| match &old {
-            Some(old) if folder.discard(&aside, old, parked) => Ok(outcome),
-            _ => Ok(folder.stranded(&aside)),
+        let drop_old = |parked: &mut Vec<Parked>| match &old {
+            Some(old) if folder.discard(&aside, old, parked) => None,
+            _ => Some(folder.path.join(OsStr::from_bytes(aside.to_bytes()))),
         };
         match linked {
-            Ok(()) if accepted => drop_old(parked, Outcome::Replaced),
+            Ok(()) if accepted => Ok(Outcome::Replaced {
+                id: ours,
+                stranded: drop_old(parked),
+            }),
             Ok(()) => {
                 folder.remove(&aside);
                 Ok(changed())
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 if accepted {
-                    return drop_old(parked, changed());
+                    return Ok(Outcome::Changed {
+                        stranded: drop_old(parked),
+                    });
                 }
                 drop(old);
-                Ok(folder.superseded(&aside, keep, parked))
+                Ok(folder.superseded(&aside, terms.keep, parked))
             }
             Err(e) => match folder.link(&aside, name) {
                 Ok(()) => {
@@ -918,6 +1215,15 @@ mod tests {
 
     const CHANGED: Outcome = Outcome::Changed { stranded: None };
 
+    /// That `file` was replaced, is the one the outcome names, and left nothing.
+    #[track_caller]
+    fn assert_replaced(outcome: Outcome, file: &Path) {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(file).unwrap();
+        let id = (meta.dev(), meta.ino());
+        assert_eq!(outcome, Outcome::Replaced { id, stranded: None });
+    }
+
     /// A save landing after the last check, in place or by rename, survives.
     #[test]
     fn a_save_between_the_check_and_the_swap_is_put_back() {
@@ -930,7 +1236,7 @@ mod tests {
             assert_eq!(names(&dir), ["f.txt"]);
         }
         let (dir, file) = setup();
-        assert_eq!(race(&file, &[], true).0, Outcome::Replaced);
+        assert_replaced(race(&file, &[], true).0, &file);
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(names(&dir), ["f.txt"]);
     }
@@ -1039,24 +1345,15 @@ mod tests {
             .append(true)
             .open(&file)
             .unwrap();
-        assert_eq!(race(&file, &[], true).0, Outcome::Replaced);
+        assert_replaced(race(&file, &[], true).0, &file);
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(names(&dir), ["f.txt"]);
         let found = parked();
         assert_eq!(std::fs::read(&found[0]).unwrap(), b"old");
-        assert_eq!(
-            std::fs::read(&found[1]).unwrap(),
-            [b"first\n", file.as_os_str().as_encoded_bytes()].concat()
-        );
+        let noted = std::fs::read_to_string(&found[1]).unwrap();
+        assert!(noted.starts_with("first\n") && noted.ends_with(file.to_str().unwrap()));
 
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(8 * 86_400);
-        let origin = std::fs::File::options()
-            .write(true)
-            .open(&found[1])
-            .unwrap();
-        origin
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(5))
-            .unwrap();
         // Not written to yet, but a program could still have it open.
         unix::prune_parked(&park.path().join("replaced"), later);
         writer.write_all(b" and more").unwrap();
@@ -1064,7 +1361,12 @@ mod tests {
         test_hooks::BOOT.set(Some("second"));
         unix::prune_parked(&park.path().join("replaced"), later);
         assert_eq!(std::fs::read(&found[0]).unwrap(), b"old and more");
-        origin.set_modified(std::time::SystemTime::now()).unwrap();
+        // Not even when its time says otherwise, as one counted in seconds can.
+        let since = std::fs::metadata(&found[1]).unwrap().modified().unwrap();
+        writer.set_modified(since).unwrap();
+        unix::prune_parked(&park.path().join("replaced"), later);
+        assert_eq!(std::fs::read(&found[0]).unwrap(), b"old and more");
+        writer.set_len(3).unwrap();
         unix::prune_parked(&park.path().join("replaced"), std::time::SystemTime::now());
         assert_eq!(parked().len(), 2, "too young");
         unix::prune_parked(&park.path().join("replaced"), later);
@@ -1096,7 +1398,8 @@ mod tests {
         let (dir, file) = setup();
         let folder = file.parent().unwrap();
         let origin = folder.join("f.path");
-        std::fs::write(&origin, "first\n/somewhere/f.txt").unwrap();
+        let old = "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4";
+        std::fs::write(&origin, format!("first\n{old}\n/somewhere/f.txt")).unwrap();
         std::fs::rename(&file, folder.join("f")).unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(8 * 86_400);
         let mut writer = std::fs::OpenOptions::new()
@@ -1106,12 +1409,7 @@ mod tests {
         unix::prune_parked(folder, later);
         writer.write_all(b" and more").unwrap();
         assert_eq!(std::fs::read(folder.join("f")).unwrap(), b"old and more");
-        std::fs::File::options()
-            .write(true)
-            .open(&origin)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now())
-            .unwrap();
+        writer.set_len(3).unwrap();
         drop(writer);
         // Another test's child process can hold a copy of it for a moment.
         for _ in 0..100 {
@@ -1144,7 +1442,7 @@ mod tests {
             )
         };
         let (dir, file) = setup();
-        assert_eq!(run(&file, None, None), Outcome::Replaced);
+        assert_replaced(run(&file, None, None), &file);
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(names(&dir), ["f.txt"]);
 
@@ -1164,6 +1462,128 @@ mod tests {
         };
         assert_eq!(std::fs::read(&file).unwrap(), b"second");
         assert_eq!(std::fs::read(left).unwrap(), b"first");
+    }
+
+    /// A file marked read-only is not changed by way of its folder, and what is
+    /// staged for one stays private until it has all of the original's limits.
+    #[test]
+    fn a_read_only_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, file) = setup();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let outcome = race(&file, &[], true).0;
+        assert_eq!(outcome, Outcome::Refused("it is read-only"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(names(&dir), ["f.txt"]);
+    }
+
+    /// A croft that ends in the middle of a replacement, at any point, leaves
+    /// nothing the next one can't put right: the path is never left empty, a
+    /// save made meanwhile is back on top or kept, and no sibling remains.
+    #[test]
+    fn a_replacement_cut_short_is_settled_by_the_next_croft() {
+        let state = tempfile::tempdir().unwrap();
+        test_hooks::PARK_DIR.set(Some(state.path().join("replaced")));
+        let cut = |file: &Path, swaps: bool, save: Option<&'static str>, at: &'static str| {
+            let mut save = save;
+            let mut swapped = 0;
+            let hook = move |target: &Path| {
+                swapped += 1;
+                if swapped == 2 {
+                    panic!("cut short");
+                }
+                if let Some(text) = save.take() {
+                    std::fs::write(target, text)?;
+                }
+                if at == "staged" {
+                    panic!("cut short");
+                }
+                if swaps {
+                    return Ok(());
+                }
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            };
+            if at == "empty" {
+                test_hooks::WHILE_EMPTY.set(Some(Box::new(|_| panic!("cut short"))));
+            }
+            let file = file.to_path_buf();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                test_hooks::with_before_swap(hook, || {
+                    let accept = |_, now: &[u8]| {
+                        if at == "displaced"
+                            && file.parent().unwrap().read_dir().unwrap().count() == 2
+                        {
+                            panic!("cut short");
+                        }
+                        now == b"old"
+                    };
+                    replace_if(&file, b"new", accept, |_| true)
+                })
+            }))
+            .unwrap_err();
+        };
+        // Another test's child process can hold a note's lock for a moment.
+        let recovered = || {
+            let mut kept = RefCell::new(Vec::new());
+            let mut found = Vec::new();
+            for _ in 0..100 {
+                found.extend(recover(|_, bytes| {
+                    kept.borrow_mut()
+                        .push(String::from_utf8_lossy(bytes).into_owned());
+                    true
+                }));
+                let left = std::fs::read_dir(state.path().join("replaced-underway"));
+                if left.unwrap().next().is_none() {
+                    return (found, std::mem::take(kept.get_mut()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("never settled");
+        };
+        let none: Vec<String> = Vec::new();
+
+        // Before the swap: the file was never touched.
+        let (dir, file) = setup();
+        cut(&file, true, None, "staged");
+        assert_eq!(names(&dir).len(), 2);
+        assert_eq!(recovered(), (vec![], none.clone()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(names(&dir), ["f.txt"]);
+
+        // Swapped, and the old version not looked at yet.
+        let (dir, file) = setup();
+        cut(&file, true, None, "displaced");
+        assert_eq!(recovered(), (vec![], none.clone()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(names(&dir), ["f.txt"]);
+
+        // Swapped, with someone's save displaced: it goes back on top...
+        let (dir, file) = setup();
+        cut(&file, true, Some("theirs"), "");
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(recovered(), (vec![file.clone()], none.clone()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        assert_eq!(names(&dir), ["f.txt"]);
+
+        // ...or is kept, when a newer one is there by now.
+        let (dir, file) = setup();
+        cut(&file, true, Some("theirs"), "");
+        std::fs::write(&file, "newer").unwrap();
+        assert_eq!(
+            recovered(),
+            (vec![file.clone()], vec!["theirs".to_string()])
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"newer");
+        assert_eq!(names(&dir), ["f.txt"]);
+
+        // Moved aside, with nothing at the path.
+        let (dir, file) = setup();
+        cut(&file, false, None, "empty");
+        assert!(!file.exists());
+        assert_eq!(recovered(), (vec![file.clone()], none));
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(names(&dir), ["f.txt"]);
+        test_hooks::PARK_DIR.set(None);
     }
 
     /// A folder replaced by a link after croft looked never sends the write
@@ -1196,7 +1616,7 @@ mod tests {
             },
             || replace_if(&file, b"new", |_, now| now == b"old", |_| true).unwrap(),
         );
-        assert_eq!(outcome, Outcome::Replaced);
+        assert_replaced(outcome, &parked.join("f.txt"));
         assert_eq!(std::fs::read(parked.join("f.txt")).unwrap(), b"new");
         assert_eq!(std::fs::read(outside.join("f.txt")).unwrap(), b"old");
 
@@ -1206,7 +1626,7 @@ mod tests {
         std::fs::write(&file, "old").unwrap();
         test_hooks::BEFORE_STAGE.set(Some(Box::new(redirect.clone())));
         let outcome = replace_if(&file, b"new", |_, now| now == b"old", |_| true).unwrap();
-        assert_eq!(outcome, Outcome::Replaced);
+        assert_replaced(outcome, &parked.join("f.txt"));
         assert_eq!(std::fs::read(parked.join("f.txt")).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&parked).unwrap().count(), 1);
         assert_eq!(std::fs::read(outside.join("f.txt")).unwrap(), b"old");
