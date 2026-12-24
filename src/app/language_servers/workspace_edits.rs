@@ -197,7 +197,7 @@ fn write_changes(
     }
     for (i, file) in files.iter().enumerate() {
         let mut unrecovered = Vec::new();
-        let cause = match swap_contents(&file.path, &file.current, &file.target, history_root) {
+        let mut cause = match swap_contents(&file.path, &file.current, &file.target, history_root) {
             Ok(Outcome::Replaced { stranded, .. }) => {
                 if let Some(left) = stranded {
                     note_stranded(&file.path, &left);
@@ -223,11 +223,23 @@ fn write_changes(
             Err(e) => e.to_string(),
         };
         for prev in files[..i].iter().rev() {
-            if !matches!(
-                swap_contents(&prev.path, &prev.target, &prev.current, history_root),
-                Ok(Outcome::Replaced { .. })
-            ) {
-                unrecovered.push(prev.path.clone());
+            match swap_contents(&prev.path, &prev.target, &prev.current, history_root) {
+                Ok(Outcome::Replaced { stranded, .. }) => {
+                    if let Some(left) = stranded {
+                        note_stranded(&prev.path, &left);
+                    }
+                }
+                Ok(Outcome::Changed {
+                    stranded: Some(left),
+                }) => {
+                    cause.push_str(&format!(
+                        ", and another version of {} is in {}",
+                        prev.path.display(),
+                        left.display()
+                    ));
+                    unrecovered.push(prev.path.clone());
+                }
+                _ => unrecovered.push(prev.path.clone()),
             }
         }
         return Err(WriteChangesError {
