@@ -848,6 +848,18 @@ fn select_python_interpreter_targets_active_workspace_folder_in_multi_root() {
         app2.python_status_for_active_root()
     );
 
+    // A folder inside another is its own workspace: clearing its choice goes
+    // back to its own environment, not to the outer folder's choice.
+    let nested = primary.join("service");
+    std::fs::create_dir_all(&nested).unwrap();
+    let nested_py = make_venv_of(&nested, ".venv", "3.13.1");
+    app2.editor.open_pinned(&primary_script).unwrap();
+    app2.select_python_interpreter(Some(alt_env_py.clone()));
+    assert_eq!(super::project_python_for(&nested, &nested), alt_env_py);
+    app2.add_workspace_folder(nested.clone());
+    assert_eq!(super::project_python_for(&nested, &nested), nested_py);
+
+    crate::python_env::clear_workspace(&nested);
     crate::python_env::clear_workspace(&primary);
     crate::python_env::clear_workspace(&secondary);
 }

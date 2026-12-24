@@ -2180,6 +2180,16 @@ fn pytest_selected_interpreter_drives_nested_tests_and_coverage_offers() {
     let words = shlex::split(&install).unwrap();
     assert!(words.contains(&external.display().to_string()));
     assert!(install.ends_with(" pytest pytest-cov"));
+    // With pytest gone from the local venv, a discovered environment runs the
+    // tests, so it is the one offered.
+    crate::python_env::set_workspace_explicit(&root, None);
+    std::fs::remove_file(root.join("uv.lock")).unwrap();
+    std::fs::remove_file(root.join(".venv/bin/pytest")).unwrap();
+    crate::python_env::set_workspace_discovered(&root, Some(external.clone()));
+    assert_eq!(pytest_launch_on(&root, None).0, external);
+    let (_, install) = coverage_install(Runner::Pytest, &root).unwrap();
+    let words = shlex::split(&install).unwrap();
+    assert!(words.contains(&external.display().to_string()), "{install}");
     crate::python_env::clear_workspace(&root);
 }
 

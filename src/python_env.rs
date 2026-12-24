@@ -116,6 +116,10 @@ static WORKSPACE_EXPLICIT: RwLock<Vec<(PathBuf, PathBuf)>> = RwLock::new(Vec::ne
 /// pyenv, conda, VIRTUAL_ENV, CONDA_PREFIX).
 static WORKSPACE_DISCOVERED: RwLock<Vec<(PathBuf, PathBuf)>> = RwLock::new(Vec::new());
 
+/// The workspace folders open side by side. A folder added inside another is
+/// its own workspace: it never takes the outer one's interpreter.
+static WORKSPACE_FOLDERS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
 /// User-level `python_interpreter` setting fallback.
 #[cfg(not(test))]
 static USER_DEFAULT: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -139,9 +143,18 @@ fn set_in_map(map: &RwLock<Vec<(PathBuf, PathBuf)>>, root: &Path, interpreter: O
 
 fn lookup_in_map(map: &RwLock<Vec<(PathBuf, PathBuf)>>, path: &Path) -> Option<PathBuf> {
     let key = canonical_key(path);
+    let owner = WORKSPACE_FOLDERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|folder| key.starts_with(folder))
+        .map(|folder| folder.as_os_str().len())
+        .max()
+        .unwrap_or(0);
     let all = map.read().unwrap_or_else(|e| e.into_inner());
     all.iter()
         .filter(|(root, _)| key.starts_with(root) || path.starts_with(root))
+        .filter(|(root, _)| root.as_os_str().len() >= owner)
         .max_by_key(|(root, _)| root.as_os_str().len())
         .map(|(_, py)| py.clone())
 }
@@ -158,8 +171,24 @@ pub fn set_workspace_discovered(root: &Path, interpreter: Option<PathBuf>) {
     set_in_map(&WORKSPACE_DISCOVERED, root, interpreter);
 }
 
-/// Clear both explicit and discovered interpreter registrations for `root`.
+/// Register `root` as a workspace folder of its own, until
+/// [`clear_workspace`].
+pub fn add_workspace_folder(root: &Path) {
+    let key = canonical_key(root);
+    let mut folders = WORKSPACE_FOLDERS.write().unwrap_or_else(|e| e.into_inner());
+    if !folders.contains(&key) {
+        folders.push(key);
+    }
+}
+
+/// Forget `root` as a workspace folder, with both its explicit and its
+/// discovered interpreter.
 pub fn clear_workspace(root: &Path) {
+    let key = canonical_key(root);
+    WORKSPACE_FOLDERS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|folder| folder != &key && folder != root);
     set_workspace_explicit(root, None);
     set_workspace_discovered(root, None);
 }

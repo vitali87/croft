@@ -279,11 +279,13 @@ pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static 
         )),
         Runner::Pytest => {
             let uv = crate::lsp::install::uv_program();
+            // The environment that runs the tests is the one to install
+            // into. A local venv is named by its folder below.
             let selected = crate::python_env::explicit_interpreter(root).or_else(|| {
-                crate::python_env::venv_python_in(root)
-                    .is_none()
-                    .then(|| crate::python_env::active_project_python(root))
-                    .flatten()
+                let (runs, _) = pytest_launch_on(root, std::env::var_os("PATH").as_deref());
+                let external = crate::python_env::discovered_interpreter(root)
+                    .or_else(crate::python_env::user_default_interpreter)?;
+                (external == runs).then_some(external)
             });
             let line = if let Some(py) = selected {
                 // A manual system Python choice is valid for running tests.

@@ -1576,6 +1576,7 @@ impl App {
     /// [`Self::load_saved_python_interpreter_for_root`] and the folder's status
     /// label, once a launch has drawn its first frame.
     pub(super) fn restore_python_interpreter_for(&mut self, root: &Path) {
+        crate::python_env::add_workspace_folder(root);
         if crate::startup_gate::first_frame_pending() {
             if !self.python_roots_deferred.iter().any(|r| r == root) {
                 self.python_roots_deferred.push(root.to_path_buf());
