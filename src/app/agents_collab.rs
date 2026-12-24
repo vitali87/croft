@@ -471,7 +471,12 @@ pub(super) fn read_pre_agent_baseline(
         .cutoff
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    for snap in crate::history::candidates_in(history_root, &read.path) {
+    let candidates = crate::history::candidates_in(history_root, &read.path);
+    let known = |file: &Path| {
+        read.before_hash
+            .is_some_and(|want| std::fs::read(file).is_ok_and(|bytes| content_hash(&bytes) == want))
+    };
+    for (i, snap) in candidates.iter().enumerate() {
         let timely = u128::from(snap.millis) < cutoff.as_millis();
         if !timely && read.before_hash.is_none() {
             continue;
@@ -480,6 +485,16 @@ pub(super) fn read_pre_agent_baseline(
             continue;
         };
         let hash = content_hash(&bytes);
+        // Of two from one time (a link's own store and its target's), the one
+        // known to be what the agent wrote over.
+        if read.before_hash.is_some_and(|want| want != hash)
+            && candidates[i + 1..]
+                .iter()
+                .take_while(|s| s.millis == snap.millis)
+                .any(|s| known(&s.file))
+        {
+            continue;
+        }
         // A second edit can share a millisecond with the review of the
         // first. An exact hash match independently verifies it.
         let saved_after_prior = read.prior_millis.is_none_or(|t| t > 0 && snap.millis > t);
@@ -4442,6 +4457,14 @@ impl App {
             .history_restore
             .as_ref()
             .map(|(p, _, _)| crate::history::resolved_path(p));
+        self.history_restore_seats = self
+            .history_restore
+            .as_ref()
+            .zip(self.history_restore_target.as_deref())
+            .and_then(|((p, millis, content), target)| {
+                crate::history::seats_of_content(&self.history_root, p, target, *millis, content)
+            })
+            .unwrap_or_default();
         self.focus_pane(Pane::Editor);
         self.status = if texts.reviewed {
             format!("{rel}: changes since you last reviewed it")

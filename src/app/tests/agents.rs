@@ -2395,10 +2395,10 @@ fn agent_lane_baselines_survive_a_redirected_link() {
         token: 1,
         written_hash: crate::agent_lane::content_hash(b"second"),
         before_hash: Some(crate::agent_lane::content_hash(b"first")),
-        prior_millis: Some(42),
+        prior_millis: Some(1),
         buffer: None,
         created: false,
-        cutoff: std::time::UNIX_EPOCH + std::time::Duration::from_millis(42),
+        cutoff: std::time::UNIX_EPOCH + std::time::Duration::from_millis(43),
     };
     let baseline =
         crate::app::agents_collab::read_pre_agent_baseline(hist.path(), store.path(), &read);

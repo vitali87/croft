@@ -1231,6 +1231,8 @@ impl App {
                 return;
             }
             self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft { left_text: text });
+            self.history_restore_seats =
+                crate::history::seats_beside(&snap_file).unwrap_or_default();
             self.history_restore = Some((path, millis, content));
             self.history_restore_target = Some(current_target);
             self.focus_pane(Pane::Editor);
@@ -1275,7 +1277,7 @@ impl App {
     /// contents back to the file and reload the buffer. Reachable from the
     /// Command Palette once a snapshot diff is open (which records the target).
     pub(super) fn restore_history_snapshot(&mut self) {
-        let Some((file, millis, content)) = self.history_restore.clone() else {
+        let Some((file, _, content)) = self.history_restore.clone() else {
             self.status = String::from("Open a local snapshot from the TIMELINE first");
             return;
         };
@@ -1313,15 +1315,10 @@ impl App {
         // restore records below. No open tab's map can serve instead: a
         // reverted tab has just had its map cleared, and an unreverted one
         // still describes the text the restore replaced. A snapshot with no
-        // sidecar restores every line unknown, which is what it knows.
-        let seats = crate::history::seats_of_content(
-            &self.history_root,
-            &file,
-            &current_target,
-            millis,
-            &content,
-        )
-        .unwrap_or_default();
+        // sidecar restores every line unknown, which is what it knows. They
+        // were read along with the snapshot: by now it may be pruned, and
+        // another one of that time and text have seats of its own (#983).
+        let seats = self.history_restore_seats.clone();
         // If that file is the active tab (the snapshot diff opened it), reload
         // so the editor shows the restored contents and the disk stamp resyncs.
         // `holds_exactly` re-checks rather than assuming the reload landed the

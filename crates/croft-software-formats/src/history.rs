@@ -407,6 +407,11 @@ fn record_impl(
     // First, so the merge path below and a directory an older build made
     // (or a migrated legacy one) are owner-only too.
     create_private_dir(&dir)?;
+    let taken = |millis: u64| {
+        std::iter::once(&dir)
+            .chain(&alias_dir)
+            .any(|d| d.join(format!("{millis}.{SNAP_EXT}")).exists())
+    };
     if let Some(latest) = entries_in_dir(&dir).first() {
         // Skip when the newest snapshot already holds this exact content
         // (and, for a labelled checkpoint, the same label — an earlier
@@ -425,9 +430,12 @@ fn record_impl(
         }
         // Inside the merge window: this save supersedes the newest snapshot
         // rather than appending, so a 1s auto save can't churn out history.
-        // Never for a kept record, and never over a kept snapshot.
+        // Never for a kept record, and never over a kept snapshot: neither
+        // the newest nor, with the clock set back, an older one of this very
+        // millisecond.
         if !keep
             && !is_kept(&dir, latest.millis)
+            && (millis == latest.millis || !taken(millis))
             && millis.saturating_sub(latest.millis) < MERGE_WINDOW_MILLIS
         {
             // The sidecar described the bytes about to be replaced, at either
@@ -454,11 +462,7 @@ fn record_impl(
     // millisecond keeps the order (newest last). Leftover sidecars at the
     // chosen timestamp would describe bytes that are not there.
     let mut millis = millis;
-    while dir.join(format!("{millis}.{SNAP_EXT}")).exists()
-        || alias_dir
-            .as_deref()
-            .is_some_and(|a| a.join(format!("{millis}.{SNAP_EXT}")).exists())
-    {
+    while taken(millis) {
         millis += 1;
     }
     let _ = std::fs::remove_file(seats_path(&dir, millis));
@@ -739,6 +743,11 @@ pub fn seats_for_resolved(
     millis: u64,
 ) -> Option<crate::provenance::Provenance> {
     let snap = snapshot_file_in_resolved(root_dir, abs_path, resolved, millis)?;
+    seats_beside(&snap)
+}
+
+/// The seats recorded beside the snapshot file `snap`, if any.
+pub fn seats_beside(snap: &Path) -> Option<crate::provenance::Provenance> {
     let bytes = std::fs::read(snap.with_extension(SEATS_EXT)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -757,8 +766,7 @@ pub fn seats_of_content(
         .into_iter()
         .filter(|s| s.millis == millis)
         .find(|s| std::fs::read(&s.file).is_ok_and(|held| held == content))?;
-    let bytes = std::fs::read(snap.file.with_extension(SEATS_EXT)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    seats_beside(&snap.file)
 }
 
 /// The sidecar path for the snapshot taken at `millis`, for removal with it.
@@ -920,33 +928,18 @@ fn move_path_locked(root_dir: &Path, old: &Path, new: &Path) {
     }
     let to = dir_for(root_dir, new);
     move_dir_contents(&dir_for(root_dir, old), &to);
-    // Keep any legacy literal-alias history under the new literal alias path
-    // rather than merging it into the canonical store, so renaming through a
-    // redirected symlinked parent directory never attaches another target's
-    // legacy snapshots to the destination's canonical history (#983).
+    // Legacy history kept under a link's name goes along to a destination that
+    // is reached by a link too, under that name. It never joins a canonical
+    // store: the link may have led to other files before, and nothing in a
+    // store says which file a snapshot was of. At a destination with no other
+    // name than its canonical one it stays where it is, which loses nothing
+    // and shows nobody another file's text (#983).
     if let Some(alias) = alias_dir_for(root_dir, old) {
         let new_raw = raw_dir_for(root_dir, new);
-        // At a destination with no name but its canonical one, they join its
-        // store when they are known to be this file's: one holds text the file
-        // or its own history has too. Any others stay where they are.
-        if new_raw != to || shares_a_version(&alias, &to, new) {
+        if new_raw != to {
             move_dir_contents(&alias, &new_raw);
         }
     }
-}
-
-/// Whether a snapshot in the store `alias` holds what `file` does now, or what
-/// one in the store `own` holds.
-fn shares_a_version(alias: &Path, own: &Path, file: &Path) -> bool {
-    let contents = |dir: &Path| -> std::collections::HashSet<Vec<u8>> {
-        entries_in_dir(dir)
-            .iter()
-            .filter_map(|s| std::fs::read(&s.file).ok())
-            .collect()
-    };
-    let legacy = contents(alias);
-    std::fs::read(file).is_ok_and(|now| legacy.contains(&now))
-        || !legacy.is_disjoint(&contents(own))
 }
 
 #[cfg(test)]
@@ -1644,6 +1637,21 @@ mod tests {
         }
     }
 
+    /// #983: with the clock set back, a save at the very time of a checkpoint
+    /// goes beside it and leaves its text and label alone.
+    #[test]
+    fn a_save_at_the_time_of_an_older_checkpoint_leaves_it_whole() {
+        let hist = tempfile::tempdir().unwrap();
+        let f = Path::new("/work/back.py");
+        record_kept_labeled_in(hist.path(), f, b"kept\n", 1_000, "Before").unwrap();
+        record_in(hist.path(), f, b"later\n", 100_000).unwrap();
+        record_in(hist.path(), f, b"now\n", 1_000).unwrap();
+        assert_eq!(snap_millis(hist.path(), f), [100_000, 1_001, 1_000]);
+        let kept = snapshot_file_in(hist.path(), f, 1_000).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"kept\n");
+        assert_eq!(label_for_snapshot(&kept).as_deref(), Some("Before"));
+    }
+
     /// #983: a TIMELINE row leads to the snapshot it was made from, also once
     /// another file is behind the path and has a snapshot from the same time.
     #[test]
@@ -1671,23 +1679,23 @@ mod tests {
         assert_eq!(snapshot_file_of_row(hist.path(), "local:1000@../x"), None);
     }
 
-    /// #983: a file moved out of a folder reached by a link takes the history
-    /// kept under the link along when a version in it is the file's, and
-    /// leaves one that isn't.
+    /// #983: legacy history kept under a link's name may be of other files the
+    /// link led to, so it follows a move within linked folders and never joins
+    /// the canonical store of a file moved out of one.
     #[cfg(unix)]
     #[test]
-    fn a_move_out_of_a_linked_folder_takes_only_the_files_own_history() {
+    fn history_kept_under_a_link_never_joins_a_canonical_store() {
         let hist = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let work = work.path().canonicalize().unwrap();
         let (real, link) = (work.join("real"), work.join("link"));
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        for (name, legacy, moved) in [("own", b"v1\n", true), ("other", b"xx\n", false)] {
-            let (old, new) = (link.join(name), work.join(name));
+        for (name, to, moved) in [("within", &link, true), ("out", &work, false)] {
+            let (old, new) = (link.join(name), to.join("moved"));
             let store = raw_dir_for(hist.path(), &old);
             std::fs::create_dir_all(&store).unwrap();
-            std::fs::write(store.join("1000.snap"), legacy).unwrap();
+            std::fs::write(store.join("1000.snap"), b"v1\n").unwrap();
             std::fs::write(&new, b"v1\n").unwrap();
             move_path(hist.path(), &old, &new);
             let expected: &[u64] = if moved { &[1_000] } else { &[] };
