@@ -122,6 +122,8 @@ impl PtyTerminal {
 pub(super) enum PaneSource {
     /// Start `cmd`: on a PTY croft holds, or in a new pane host.
     Spawn { cmd: CommandBuilder, hosted: bool },
+    /// Input and output for a program launched by the debugger (#1032).
+    Debugger(Box<dyn MasterPty + Send>),
     /// Reattach to the pane host at this socket (#694).
     Attach(std::path::PathBuf),
 }
@@ -134,7 +136,9 @@ pub(super) enum PaneBackend {
     /// croft: the PTY dies with croft.
     Local {
         master: Box<dyn MasterPty + Send>,
-        child: Box<dyn portable_pty::Child + Send + Sync>,
+        // LLDB owns the process in an I/O-only pane. Only a child we
+        // spawned is ours to reap or signal.
+        child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     },
     /// A pane host (#694): the shell outlives croft. `conn` carries input,
     /// resizes and the kill; the pid comes from the host's greeting, and
@@ -151,7 +155,7 @@ impl PaneBackend {
     pub(super) fn pid(&self) -> Option<u32> {
         match self {
             PaneBackend::Deferred { .. } => None,
-            PaneBackend::Local { child, .. } => child.process_id(),
+            PaneBackend::Local { child, .. } => child.as_ref()?.process_id(),
             PaneBackend::Hosted { pid, .. } => *pid,
         }
     }
@@ -195,6 +199,9 @@ impl PaneBackend {
         match self {
             PaneBackend::Deferred { .. } => None,
             PaneBackend::Local { child, .. } => {
+                let Some(child) = child else {
+                    return output_closed.then_some(None);
+                };
                 let status = child.try_wait().ok()??;
                 Some(Some(status.exit_code() as i32))
             }
@@ -208,6 +215,9 @@ impl PaneBackend {
         match self {
             PaneBackend::Deferred { .. } => {}
             PaneBackend::Local { child, .. } => {
+                let Some(child) = child else {
+                    return;
+                };
                 // A shell already reaped is never signalled: its pid may
                 // name another process by now.
                 if matches!(child.try_wait(), Ok(Some(_))) {
@@ -420,6 +430,7 @@ impl PaneLink {
                 }
             }
             PaneSource::Spawn { cmd, hosted: false } => Self::local(cmd, cols, rows),
+            PaneSource::Debugger(master) => Self::from_master(master, None),
             PaneSource::Attach(socket) => Self::attach(&socket, cols, rows),
         }
     }
@@ -434,24 +445,30 @@ impl PaneLink {
             })
             .context("openpty")?;
         let child = pair.slave.spawn_command(cmd).context("spawn child")?;
-        let shell_pid = child.process_id().map(|p| p as i32);
         drop(pair.slave);
-        let writer = pair.master.take_writer().context("take writer")?;
-        let reader = pair.master.try_clone_reader().context("clone reader")?;
-        let poll_fd = pair
-            .master
-            .as_raw_fd()
-            .context("pty master has no raw fd")?;
+        Self::from_master(pair.master, Some(child))
+    }
+
+    /// Connect the terminal reader and writer to either a child we own
+    /// or the PTY of an adapter-owned debuggee.
+    fn from_master(
+        master: Box<dyn MasterPty + Send>,
+        child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    ) -> Result<Self> {
+        let shell_pid = child
+            .as_ref()
+            .and_then(|c| c.process_id())
+            .map(|p| p as i32);
+        let writer = master.take_writer().context("take writer")?;
+        let reader = master.try_clone_reader().context("clone reader")?;
+        let poll_fd = master.as_raw_fd().context("pty master has no raw fd")?;
         Ok(Self {
             writer,
             reader: PaneReader::Local(reader),
             poll_fd,
             shell_pid,
             osc_token: None,
-            backend: PaneBackend::Local {
-                master: pair.master,
-                child,
-            },
+            backend: PaneBackend::Local { master, child },
         })
     }
 

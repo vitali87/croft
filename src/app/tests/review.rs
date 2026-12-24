@@ -322,11 +322,20 @@ fn navigator_turn_done_status_and_comment_reply_turn() {
         app.status
     );
     let host = app.pair.host.as_ref().expect("still seated");
-    let snap = host.notes_snapshot("demo.txt");
-    assert!(
-        snap.iter().any(|(_, _, body)| body.contains("Reviewing.")),
-        "commentary must land as a comment box; snapshot: {snap:?}"
-    );
+    // notes_snapshot serves its previous frame while the pilot holds the
+    // lock. As the UI does, read again until the new commentary is visible.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = host.notes_snapshot("demo.txt");
+        if snap.iter().any(|(_, _, body)| body.contains("Reviewing.")) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "commentary must land as a comment box; snapshot: {snap:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     // Part 2: Enter in a focused comment box sends the reply turn to claude stdin.
     drop(app.pair.host.take());

@@ -1038,7 +1038,7 @@ Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-
 
 * Adapter-specific keys such as `justMyCode` and `sourceMaps` pass through.
 
-`${workspaceFolder}`, `${file}`, `${fileBasename}`, `${fileBasenameNoExtension}`, `${fileDirname}`, `${fileExtname}`, `${cwd}`, `${pathSeparator}`, and `${env:VAR}` substitute; an unresolvable variable fails the launch with a named error. `console` is forced to `internalConsole`.
+`${workspaceFolder}`, `${file}`, `${fileBasename}`, `${fileBasenameNoExtension}`, `${fileDirname}`, `${fileExtname}`, `${cwd}`, `${pathSeparator}`, and `${env:VAR}` substitute; an unresolvable variable fails the launch with a named error. Python and Node default to `"console": "internalConsole"`. For programs that read stdin, set `"console": "integratedTerminal"` in a launch configuration. The debugger opens a terminal pane for the program. Type input there and use the Debug Console for expression evaluation. `"externalTerminal"` uses the same pane. For lldb-dap use `"runInTerminal": true` or `"terminal": "integrated"`. Attach sessions cannot start local terminal programs.
 
 **Compounds** (`"compounds": [{ "name": …, "configurations": [...] }]`) are read from the same file and listed in that picker. Selecting one launches every member as its own debug session; "Debug: Switch Session" moves between them.
 

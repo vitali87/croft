@@ -42,8 +42,8 @@ impl DapSession {
     pub(super) fn handle_message(&mut self, msg: Value, from_child: bool, out: &mut Vec<DapEvent>) {
         // Reverse requests (adapter -> client) MUST be answered or the adapter
         // blocks. vscode-js-debug's `startDebugging` asks us to open the child
-        // session; everything else croft declines (it debugs in-process). So
-        // is a `startDebugging` on a session with no child path (anything but
+        // session. Only local terminal launches may ask us to run commands.
+        // Decline `startDebugging` on a session with no child path (anything but
         // js-debug, see `initialize_request`): acknowledging it would promise
         // a subprocess session that never opens.
         if msg.get("type").and_then(Value::as_str) == Some("request") {
@@ -54,6 +54,10 @@ impl DapSession {
                     true,
                 ));
                 self.open_child_session(&req.config, req.request.as_deref());
+            } else if let Some(root) = self.terminal_root.as_deref()
+                && let Some(req) = run_in_terminal_request(&msg, from_child, root)
+            {
+                out.push(DapEvent::RunInTerminal(req));
             } else if let (Some(seq), Some(command)) = (
                 msg.get("seq").and_then(Value::as_i64),
                 msg.get("command").and_then(Value::as_str),
@@ -384,6 +388,12 @@ impl DapSession {
         let Some(event) = classify_event(&msg) else {
             return;
         };
+        // lldb-dap can send "initialized" after rejecting a terminal
+        // launch. Sending configurationDone at that point revives a failed
+        // launch as Running and hides the adapter's error (#1032).
+        if self.launch_error.is_some() && matches!(event, DapEvent::Initialized) {
+            return;
+        }
         match &event {
             DapEvent::Initialized => {
                 // Push breakpoints + configurationDone to the connection that
@@ -481,6 +491,7 @@ impl DapSession {
             | DapEvent::Evaluated { .. }
             | DapEvent::ExceptionInfo { .. }
             | DapEvent::StepInTargets { .. }
+            | DapEvent::RunInTerminal(_)
             | DapEvent::GotoRejected { .. }
             | DapEvent::VariableSet { .. } => {}
         }

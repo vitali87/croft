@@ -6985,6 +6985,171 @@ fn run_without_debugging_follows_selected_config_and_falls_back_to_active_file()
     assert_eq!(app.status, "Run ended");
 }
 
+/// #1032: a DAP `runInTerminal` reverse request spawns the debuggee in a new
+/// focused croft terminal pane with the requested cwd/env, replies with its
+/// `processId`, and accepts interactive stdin typed into that terminal.
+#[test]
+fn dap_run_in_terminal_spawns_interactive_terminal_and_replies_with_pid() {
+    let tmp = tempfile::tempdir().unwrap();
+    use crate::test_budget::await_spawned;
+    use std::time::Duration;
+    let reply_path = tmp.path().join("dap-reply.log");
+    std::fs::write(tmp.path().join("marker"), "HERE").unwrap();
+    let req_json = serde_json::json!({
+        "seq": 9,
+        "type": "request",
+        "command": "runInTerminal",
+        "arguments": {
+            "kind": "integrated",
+            "title": "Ask Debug",
+            "cwd": tmp.path().to_string_lossy(),
+            "args": [
+                "/bin/sh",
+                "-c",
+                r#"IFS= read -r name; printf 'GOT:%s:%s:%s:%s\n' "$GREETING" "$name" "$(cat marker)" "${HOME-unset}""#
+            ],
+            "env": { "GREETING": "HELLO", "HOME": null }
+        }
+    })
+    .to_string();
+    // A fake adapter records all replies in its own working directory.
+    let script = format!(
+        "printf 'Content-Length: %d\\r\\n\\r\\n%s' {} '{}'; cat > dap-reply.log",
+        req_json.len(),
+        req_json.replace('\'', "'\\''"),
+    );
+    for (background, switch_mid_poll) in [(false, false), (true, false), (true, true)] {
+        let session = crate::dap::session::DapSession::launch_with(
+            "sh",
+            &[String::from("-c"), script.clone()],
+            tmp.path(),
+            serde_json::json!({"type": "request", "command": "launch", "arguments": {"console":"integratedTerminal"}}),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("fake adapter spawns");
+
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let initial_terms = app.terminals.len();
+        app.set_bottom_panel_tab(BottomPanelTab::Problems);
+        let initial_focus = app.focus;
+        app.debug.sessions.push("Ask", session);
+        if background {
+            app.debug.sessions.push("Other", stub_member(false));
+            app.debug.sessions.focus(usize::from(!switch_mid_poll));
+        }
+        if switch_mid_poll {
+            // The second member stopped just as Ask requested a terminal.
+            let mut events = Vec::new();
+            await_spawned(Duration::from_millis(750), "a terminal request", || {
+                events.extend(app.debug.sessions.focused_mut().unwrap().poll());
+                !events.is_empty()
+            });
+            app.refocus_debug_session(1, &mut events);
+            assert_eq!(app.terminals.len(), initial_terms + 1);
+        } else {
+            await_spawned(
+                Duration::from_millis(750),
+                "the debug terminal to open",
+                || {
+                    app.poll_dap();
+                    app.terminals.len() > initial_terms
+                },
+            );
+        }
+        if background {
+            assert!(app.focus == initial_focus);
+            assert_eq!(app.bottom_panel_tab, BottomPanelTab::Problems);
+            assert_eq!(app.debug.sessions.focused_name(), Some("Other"));
+        } else {
+            assert!(app.focus == Pane::Terminal);
+            assert!(app.show_terminal);
+            assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+            assert_eq!(app.active_terminal, initial_terms);
+        }
+        let term = &mut app.terminals[initial_terms];
+        term.write_input(b"croft\r");
+        await_spawned(
+            Duration::from_millis(750),
+            "the debuggee to read stdin",
+            || term.visible_text().contains("GOT:HELLO:croft:HERE:unset"),
+        );
+        await_spawned(
+            Duration::from_millis(500),
+            "the adapter to receive the PID",
+            || {
+                std::fs::read_to_string(&reply_path)
+                    .unwrap_or_default()
+                    .contains("\"processId\"")
+            },
+        );
+        let reply = std::fs::read_to_string(&reply_path).unwrap();
+        assert!(reply.contains("\"request_seq\":9"), "{reply}");
+        assert!(reply.contains("\"success\":true"), "{reply}");
+        assert!(reply.contains("\"command\":\"runInTerminal\""), "{reply}");
+        app.debug_stop();
+        std::fs::remove_file(&reply_path).unwrap();
+    }
+}
+
+/// The macOS system adapter can launch a target but fail to attach to
+/// its own terminal launcher. Its dedicated PTY must outlive setup, get
+/// keyboard focus and close when the target exits (#1032).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires lldb-dap (Xcode Command Line Tools) + cc"]
+fn lldb_terminal_launch_reads_stdin_and_closes_the_pane_on_exit() {
+    use crate::test_budget::await_spawned;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("ask.c"),
+        r#"#include <stdio.h>
+int main(void) {
+    char name[64];
+    fprintf(stderr, "Enter name: ");
+    if (!fgets(name, sizeof(name), stdin)) return 1;
+    printf("Hello %s", name);
+    return 0;
+}"#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("cc")
+            .args(["-g", "ask.c", "-o", "ask"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir(root.join(".vscode")).unwrap();
+    std::fs::write(root.join(".vscode/launch.json"),
+        r#"{"configurations":[{"name":"Ask","type":"lldb","program":"${workspaceFolder}/ask","terminal":"integrated"}]}"#).unwrap();
+    let mut app = App::new(root).unwrap();
+    pick_debug_row(&mut app, "Ask");
+    assert!(app.focus == Pane::Terminal, "{}", app.status);
+    let pane = app.active_terminal;
+    await_spawned(Duration::from_secs(6), "LLDB's input prompt", || {
+        app.poll_dap();
+        app.terminals[pane].visible_text().contains("Enter name:")
+    });
+    app.terminals[pane].write_input(b"Grace Hopper\r");
+    await_spawned(
+        Duration::from_secs(6),
+        "the end of the LLDB session and terminal",
+        || {
+            app.poll_dap();
+            app.terminals[pane].poll_exit();
+            app.debug.sessions.is_empty() && app.terminals[pane].has_exited()
+        },
+    );
+    assert!(
+        app.terminals[pane]
+            .visible_text()
+            .contains("Hello Grace Hopper")
+    );
+}
+
 /// #1031: stopping in another file (Step Into, breakpoint, exception) opens it
 /// (reusing any open tab across groups, otherwise the preview slot), centers
 /// the stopped line, sets the stop arrow, lets the user switch tabs without

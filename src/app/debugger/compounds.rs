@@ -684,6 +684,12 @@ impl App {
                     self.debug_console_push_output(old, &category, &text, false);
                 }
                 DapEvent::Output { .. } => {}
+                // A sibling can stop in the frame the focused adapter
+                // asks for a terminal. Never park that adapter's reply in
+                // its backlog until the user happens to switch back.
+                DapEvent::RunInTerminal(req) => {
+                    self.handle_dap_run_in_terminal(old, req, false);
+                }
                 other => keep.push(other),
             }
         }
