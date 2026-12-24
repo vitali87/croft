@@ -5378,6 +5378,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     );
     assert!(last_seen.is_empty());
     assert!(last_seen_tab.is_empty());
+    assert!(routes.is_empty());
     assert!(synced.is_none(), "the new servers have been sent nothing");
     assert!(semantic_generation_seen.is_empty());
     assert!(
