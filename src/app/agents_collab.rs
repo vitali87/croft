@@ -568,12 +568,25 @@ impl App {
         let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
-        if crate::lsp::Language::from_path(&path).is_none() {
+        // An open file is checked under the mode picked for it, and not at
+        // all under one with no server, Plain Text (#1066).
+        let picked = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .find(|tab| {
+                tab.path.as_deref() == Some(path.as_path())
+                    && tab.language_picked_by_hand()
+                    && !tab.has_non_text_view()
+            })
+            .map(tab_lsp_language);
+        let language = picked.unwrap_or_else(|| crate::lsp::Language::from_path(&path));
+        if language.is_none() {
             return;
         }
         let opened = !self.lsp.last_seen.contains_key(&path);
         if opened {
-            lsp.open_doc(path.clone(), after);
+            lsp.open_doc_with_language(path.clone(), after, picked.flatten(), None);
         } else {
             lsp.change_doc(path.clone(), after);
         }

@@ -957,6 +957,16 @@ pub fn lang_for_extension(ext: &str) -> Option<LangKind> {
 /// else its extension, else a well-known file name with none of its own
 /// (`Dockerfile`, `Makefile`, `Gemfile`, #1226).
 pub fn lang_for_path(path: &std::path::Path) -> Option<LangKind> {
+    lang_for_path_and_first_line(path, None)
+}
+
+/// Use file associations first, then the file's name and extension.
+/// A first-line pattern can identify scripts with no recognised suffix.
+/// An explicit `plaintext` association suppresses all detection (#1066).
+pub fn lang_for_path_and_first_line(
+    path: &std::path::Path,
+    first_line: Option<&str>,
+) -> Option<LangKind> {
     // The user's or the workspace's `files_associations` come first (#1574).
     if let Some(id) = associated_language_id(path) {
         if id == "plaintext" {
@@ -984,7 +994,48 @@ pub fn lang_for_path(path: &std::path::Path) -> Option<LangKind> {
         }
         _ => None,
     };
-    by_name.or_else(|| path.extension()?.to_str().and_then(lang_for_extension))
+    by_name
+        .or_else(|| path.extension()?.to_str().and_then(lang_for_extension))
+        .or_else(|| {
+            let lang = crate::lsp::languages::from_path(path)?;
+            lang_for_language_id(lang.lsp_id())
+        })
+        .or_else(|| first_line.and_then(lang_for_first_line))
+}
+
+/// The highlighter language inferred from a file's opening line (a `#!`
+/// shebang, #1066), or `None`. Uses the manifest `[[languages]]` table first
+/// so highlighting and LSP routing agree on every shebang, with a fallback for
+/// Ruby scripts (which have a grammar but no bundled LSP).
+pub fn lang_for_first_line(first_line: &str) -> Option<LangKind> {
+    if let Some(lang) = crate::lsp::languages::from_first_line(first_line)
+        && let Some(kind) = lang_for_language_id(lang.lsp_id())
+    {
+        return Some(kind);
+    }
+    let line = first_line
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('\u{feff}');
+    if let Some(rest) = line.strip_prefix("#!") {
+        let mut parts = rest.split_whitespace();
+        let interp = parts.next().unwrap_or("");
+        let base = interp.rsplit('/').next().unwrap_or(interp);
+        let cmd = if base == "env" {
+            parts
+                .find(|tok| !tok.starts_with('-') && !tok.contains('='))
+                .unwrap_or("")
+        } else {
+            base
+        };
+        if cmd == "ruby"
+            || cmd.starts_with("ruby") && cmd[4..].chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return Some(LangKind::Ruby);
+        }
+    }
+    None
 }
 
 /// The highlighter language for a VS Code language id (`html`,
@@ -4425,6 +4476,59 @@ fn f() {\n\
             windowed.0[0].is_empty() && windowed.0[hi_line + 1].is_empty(),
             "lines outside the window stay empty"
         );
+    }
+
+    /// #1066: shell dotfiles and `#!` shebang scripts pick their grammar
+    /// without an extension, while an explicit `plaintext` file association
+    /// still overrides the shebang.
+    #[test]
+    fn shebangs_and_shell_dotfiles_highlight_without_extension() {
+        for dotfile in [".bashrc", ".bash_profile", ".profile", ".zshrc", ".envrc"] {
+            assert_eq!(
+                lang_for_path(std::path::Path::new(dotfile)),
+                Some(LangKind::Bash),
+                "{dotfile}"
+            );
+        }
+        assert_eq!(
+            lang_for_path_and_first_line(
+                std::path::Path::new("/tmp/bin/run"),
+                Some("#!/usr/bin/env python3"),
+            ),
+            Some(LangKind::Python)
+        );
+        assert_eq!(
+            lang_for_path_and_first_line(
+                std::path::Path::new("/tmp/bin/deploy"),
+                Some("#!/bin/bash"),
+            ),
+            Some(LangKind::Bash)
+        );
+        assert_eq!(
+            lang_for_path_and_first_line(
+                std::path::Path::new("/tmp/bin/tool"),
+                Some("#!/usr/bin/env ruby"),
+            ),
+            Some(LangKind::Ruby)
+        );
+        assert_eq!(
+            lang_for_path_and_first_line(
+                std::path::Path::new("/tmp/notes"),
+                Some("plain text first line"),
+            ),
+            None
+        );
+
+        let root = std::path::PathBuf::from("/tmp/croft-1066-assoc-test");
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(String::from("deploy"), String::from("plaintext"));
+        set_file_associations(&root, &map);
+        assert_eq!(
+            lang_for_path_and_first_line(&root.join("deploy"), Some("#!/bin/bash")),
+            None,
+            "explicit plaintext association must override shebang"
+        );
+        set_file_associations(&root, &std::collections::BTreeMap::new());
     }
 
     /// Two-stage `protected_ranges_for_tree` matches full-document

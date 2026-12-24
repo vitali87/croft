@@ -21654,3 +21654,29 @@ fn editor_single_line_patch_tracks_same_row_edits_and_invalidates_on_structural_
     assert_eq!(ed.lines, vec!["aYavo", "charlie"]);
     assert_eq!(ed.lsp_single_line_patch(seq_multi_sel), None);
 }
+
+/// #1066: a Language Mode picked by hand outlasts a reload of the file and a
+/// Save As; Auto Detect or another file in the tab ends it.
+#[test]
+fn a_picked_language_outlasts_a_reload_and_save_as() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (main, copy, other) = (
+        tmp.path().join("main.py"),
+        tmp.path().join("copy.py"),
+        tmp.path().join("other.py"),
+    );
+    for file in [&main, &other] {
+        std::fs::write(file, "x = 1\n").unwrap();
+    }
+    let mut e = Editor::new();
+    e.open(&main).unwrap();
+    assert_eq!(e.language(), Some(LangKind::Python));
+    e.pick_language(None);
+    e.open(&main).unwrap();
+    assert!(e.language().is_none() && e.language_picked_by_hand());
+    assert_eq!(e.save_as(&copy).unwrap(), SaveOutcome::Saved);
+    assert!(e.language().is_none() && e.language_picked_by_hand());
+    e.open(&other).unwrap();
+    assert_eq!(e.language(), Some(LangKind::Python));
+    assert!(!e.language_picked_by_hand());
+}

@@ -1268,7 +1268,7 @@ mod tests {
             },
         ];
         let rows = to_timeline_entries(&snaps, 10_000);
-        assert_eq!(rows[0].short_hash, "local:9000");
+        assert_eq!(rows[0].short_hash, "local:9000@x");
         assert_eq!(rows[0].author, "You");
         assert_eq!(rows[0].summary, "Local snapshot");
         assert_eq!(rows[0].age_secs, 1, "(10000-9000)/1000 = 1s");
@@ -1300,7 +1300,7 @@ mod tests {
         }];
         let merged = merged_timeline(commits, &mid_snap, 10_000);
         let hashes: Vec<&str> = merged.iter().map(|e| e.short_hash.as_str()).collect();
-        assert_eq!(hashes, ["c1", "local:5000", "c2"], "sorted by age");
+        assert_eq!(hashes, ["c1", "local:5000@x", "c2"], "sorted by age");
     }
 
     /// Seat provenance sidecars round-trip beside snapshots, attach to the existing
@@ -1519,12 +1519,14 @@ mod tests {
 
         // Recording through the alias at the exact legacy timestamp advances
         // instead of shadowing the legacy entry.
-        let bumped = record_kept_labeled_in(
+        let bumped = record_impl(
             hist.path(),
             &alias,
+            &canonical_target,
             b"v2\n",
             1_000,
-            "Before Replace All: v2 -> v3",
+            true,
+            Some("Before Replace All: v2 -> v3"),
         )
         .unwrap();
         assert_eq!(bumped, 1_001);

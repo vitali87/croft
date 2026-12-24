@@ -231,9 +231,79 @@ impl Editor {
         self.language_by_hand = true;
     }
 
+    /// Switch grammar when an edit to the opening line changes the language
+    /// detected from it, as typing or changing a `#!` line does (#1066). A
+    /// language picked by hand stays, and so does one the file's name gives.
+    pub(super) fn follow_first_line(&mut self) {
+        /// Detection reads no further into the line than this.
+        const FIRST_LINE_MAX_BYTES: usize = 512;
+        let Some(line) = self.lines.first() else {
+            return;
+        };
+        let line = &line[..line.floor_char_boundary(FIRST_LINE_MAX_BYTES)];
+        if self.first_line_seen.as_deref() == Some(line) {
+            return;
+        }
+        let line = line.to_string();
+        let before = self.first_line_seen.replace(line.clone());
+        if self.language_by_hand {
+            return;
+        }
+        let (Some(before), Some(path)) = (before, self.path.as_deref()) else {
+            return;
+        };
+        let was = crate::highlight::lang_for_path_and_first_line(path, Some(&before));
+        let now = crate::highlight::lang_for_path_and_first_line(path, Some(&line));
+        if was != now && self.lang != now {
+            self.syntax_tree = None;
+            self.highlight_window = None;
+            self.lang = now;
+        }
+    }
+
     /// Whether the language was picked by hand ([`Self::pick_language`]).
     pub fn language_picked_by_hand(&self) -> bool {
         self.language_by_hand
+    }
+
+    /// Clear cached LSP decorations (semantic overlay, diagnostics, inlay hints,
+    /// document links, color swatches, code lenses, LSP folds) after a buffer's
+    /// language mode changes so stale decorations from the old server do not
+    /// linger (#1066).
+    pub fn clear_lsp_decorations(&mut self) {
+        self.semantic_overlay.clear();
+        self.semantic_data.clear();
+        self.semantic_base = CarryBase::default();
+        self.semantic_carry_pending = None;
+        self.semantic_exact = false;
+        self.semantic_legend = None;
+        self.semantic_path = None;
+        self.semantic_is_full = false;
+        self.diagnostics.clear();
+        self.diagnostics_path = None;
+        self.diagnostic_spans.clear();
+        self.diagnostic_tag_spans.clear();
+        self.inlay_hints.clear();
+        self.inlay_path = None;
+        self.inlay_spans.clear();
+        self.doc_links.clear();
+        self.doc_links_path = None;
+        self.color_infos.clear();
+        self.color_path = None;
+        self.occurrences.clear();
+        self.code_lenses.clear();
+        self.lsp_folds = None;
+        self.lsp_folds_lines = 0;
+    }
+
+    /// Part from the language server this buffer was open on (#1066): drop
+    /// what it drew and what it linked, and move `edit_seq` on, so an answer
+    /// it already sent for this text matches no buffer any more. Every reply
+    /// is checked against the `edit_seq` it was asked at.
+    pub fn leave_language_server(&mut self) {
+        self.clear_lsp_decorations();
+        self.clear_linked_ranges();
+        self.edit_seq = self.edit_seq.wrapping_add(1);
     }
 
     /// The language id (VS Code identifier) of this buffer, for snippet scoping.

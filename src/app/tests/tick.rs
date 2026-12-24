@@ -196,6 +196,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "crate::lsp::install::take_status",
     "crate::lsp::install::take_just_installed",
     "app.lsp.manager.as_ref",
+    "app.editor_layout.all_groups",
     "app.lsp.last_seen.retain",
 ];
 
