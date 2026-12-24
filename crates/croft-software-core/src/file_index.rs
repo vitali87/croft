@@ -983,7 +983,9 @@ mod tests {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("ws");
-        let dag = tmp.path().join("dag");
+        // On macOS /var is itself a symlink. Keep each absolute target to
+        // one hop so the 25-link fixture stays below the kernel's limit.
+        let dag = tmp.path().canonicalize().unwrap().join("dag");
         std::fs::create_dir_all(&root).unwrap();
         for i in 0..=24 {
             std::fs::create_dir_all(dag.join(format!("d{i}"))).unwrap();

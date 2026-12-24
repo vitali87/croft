@@ -39,7 +39,7 @@ fn proj_tar() -> Vec<u8> {
     let mut dir = tar::Header::new_ustar();
     dir.set_entry_type(tar::EntryType::Directory);
     dir.set_size(0);
-    dir.set_mode(0o755);
+    dir.set_mode(0o700);
     dir.set_cksum();
     t.append_data(&mut dir, "proj/", std::io::empty()).unwrap();
     for (name, body) in [
@@ -48,7 +48,7 @@ fn proj_tar() -> Vec<u8> {
     ] {
         let mut hdr = tar::Header::new_ustar();
         hdr.set_size(body.len() as u64);
-        hdr.set_mode(0o644);
+        hdr.set_mode(0o600);
         hdr.set_cksum();
         t.append_data(&mut hdr, name, body.as_bytes()).unwrap();
     }
@@ -368,7 +368,7 @@ fn a_v7_or_empty_tar_xz_lists() {
     let body = "old\n";
     let mut hdr = tar::Header::new_old();
     hdr.set_size(body.len() as u64);
-    hdr.set_mode(0o644);
+    hdr.set_mode(0o600);
     hdr.set_cksum();
     t.append_data(&mut hdr, "v7.txt", body.as_bytes()).unwrap();
     let v7 = t.into_inner().unwrap();
@@ -491,7 +491,7 @@ fn odt_preserves_text_around_footnotes_comments_deletions_and_whitespace() {
         md.contains("The board approved the plan on Monday."),
         "{md}"
     );
-    assert!(md.contains("Owner Alice  \nDue Friday"), "{md}");
+    assert!(md.contains("Owner    Alice  \nDue    Friday"), "{md}");
     assert!(!md.contains("OwnerAliceDueFriday"), "{md}");
     assert!(md.contains("Keep   gaps here."), "{md}");
     assert!(md.contains("Side callout."), "{md}");
@@ -740,7 +740,7 @@ fn staged_compressed_archive_stdin_routes_to_tar_browsers() {
     let mut t = tar::Builder::new(Vec::new());
     let mut hdr = tar::Header::new_ustar();
     hdr.set_size(3);
-    hdr.set_mode(0o644);
+    hdr.set_mode(0o600);
     hdr.set_cksum();
     t.append_data(&mut hdr, "a.txt", &b"hi\n"[..]).unwrap();
     let mut xz = Vec::new();

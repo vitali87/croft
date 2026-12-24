@@ -1469,11 +1469,24 @@ mod tests {
     fn exchange_broken_pipe_reads_through_reply_or_surfaces_error() {
         use std::os::unix::net::UnixStream;
 
-        // Shut down, not only dropped: hold a cloned fd so the write fails
-        // deterministically even if another thread forks (#2820).
+        // A cloned peer may still be open when another thread forks (#2820).
+        // Darwin accepts writes with that peer open, and rejects setting a
+        // read timeout after it disconnects. Half-close the sender there to
+        // get EPIPE while leaving a queued reply readable.
+        fn break_pipe(client: &UnixStream, peer: &UnixStream, has_reply: bool) {
+            if cfg!(target_os = "macos") {
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+                if !has_reply {
+                    peer.shutdown(std::net::Shutdown::Write).unwrap();
+                }
+            } else {
+                peer.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+        }
+
         let (mut gone, closed) = UnixStream::pair().unwrap();
         let copy = closed.try_clone().unwrap();
-        closed.shutdown(std::net::Shutdown::Both).unwrap();
+        break_pipe(&gone, &closed, false);
         drop(closed);
         assert_eq!(
             gone.write_all(b"{}\n").unwrap_err().kind(),
@@ -1484,8 +1497,7 @@ mod tests {
 
         let (mut client, mut croft) = UnixStream::pair().unwrap();
         write_reply(&mut croft, &retryable_refusal()).unwrap();
-        croft.shutdown(std::net::Shutdown::Both).unwrap();
-        drop(croft);
+        break_pipe(&client, &croft, true);
         assert_eq!(
             exchange(&mut client, &ViewRequest::new(Path::new("/tmp/x"))).unwrap(),
             retryable_refusal(),
@@ -1494,16 +1506,14 @@ mod tests {
 
         let (mut client, croft) = UnixStream::pair().unwrap();
         let copy = croft.try_clone().unwrap();
-        croft.shutdown(std::net::Shutdown::Both).unwrap();
-        drop(croft);
+        break_pipe(&client, &croft, false);
         let err = exchange(&mut client, &ViewRequest::new(Path::new("/tmp/x"))).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{err}");
         drop(copy);
 
         let (mut client, mut croft) = UnixStream::pair().unwrap();
         croft.write_all(b"not a reply\n").unwrap();
-        croft.shutdown(std::net::Shutdown::Both).unwrap();
-        drop(croft);
+        break_pipe(&client, &croft, true);
         let err = exchange(&mut client, &ViewRequest::new(Path::new("/tmp/x"))).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
     }

@@ -651,11 +651,13 @@ fn a_run_whose_runner_crashed_ends_and_the_next_one_runs() {
                     let _ = tx.send((sent.epoch, TestResponse::Started(Activity::Running)));
                     let mut cmd = Command::new(&hang);
                     cmd.stderr(Stdio::piped());
-                    #[allow(clippy::zombie_processes)]
                     let mut runner = control.spawn(sent.number, &mut cmd).unwrap().unwrap();
                     let (err, reader_tx) = (runner.stderr.take().unwrap(), tx.clone());
                     std::thread::spawn(move || {
                         for _ in BufReader::new(err).lines() {}
+                        // The worker panics without waiting. Reap its child so
+                        // a dead runner cannot look live on systems without /proc.
+                        runner.wait().unwrap();
                         drop(reader_tx);
                     });
                     wait_until("the hung run starts", || {
@@ -812,7 +814,21 @@ fn run_control_cancel_watermark_and_busy_executable_retry() {
     let control = RunControl::default();
     let spawner = {
         let control = control.clone();
-        std::thread::spawn(move || control.spawn(1, &mut Command::new(bin)))
+        std::thread::spawn(move || {
+            let mut cmd = Command::new(bin);
+            // macOS permits exec of a file still open for writing. Supply
+            // the same transient error Linux returns while the writer is held.
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::process::CommandExt;
+                // SAFETY: the child only constructs a raw OS error, with
+                // no allocation, locks or access to shared state after fork.
+                unsafe {
+                    cmd.pre_exec(|| Err(std::io::Error::from_raw_os_error(libc::ETXTBSY)));
+                }
+            }
+            control.spawn(1, &mut cmd)
+        })
     };
     std::thread::sleep(std::time::Duration::from_millis(100));
     control.cancel(1);
