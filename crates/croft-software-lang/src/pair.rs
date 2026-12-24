@@ -1,0 +1,146 @@
+//! `croft pair`: the AI pilot that streams a Claude conversation's tokens
+//! straight into the collab seat, so a co-editing session sees the edit
+//! arrive token by token instead of as one bulk insert (docs/MULTIPLAYER.md,
+//! "croft pair").
+//!
+//! This module's pure core is the fence machine: the model is taught (via
+//! the pair system prompt) to wrap edits in a fenced protocol inside its
+//! streamed TEXT output:
+//!
+//! ```text
+//! <<<EDIT file:START_ROW:START_COL-END_ROW:END_COL>>>
+//! <replacement text>
+//! <<<END>>>
+//! ```
+//!
+//! Coordinates are 0-based CHARACTER positions against the buffer text the
+//! pilot injected into the turn; byte offsets only ever come from
+//! [`crate::collab::byte_offset`] (never treat a column as bytes). The
+//! machine is fed raw `text_delta` fragments split at arbitrary points and
+//! emits events; everything outside a well-formed fence is commentary and is
+//! never applied to a buffer.
+
+mod apply;
+mod caret;
+mod claude_cli;
+mod context;
+mod fence;
+mod history;
+pub mod local;
+pub mod models;
+mod notes;
+mod offsets;
+pub mod proactive;
+mod provider;
+pub mod providers;
+mod repl;
+mod seat;
+mod state;
+mod turns;
+mod voice;
+use apply::*;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use claude_cli::FAKE_CLAUDE;
+pub use claude_cli::claude_command;
+use claude_cli::*;
+use fence::*;
+pub use history::forget_conversation;
+pub use history::local_path as history_path;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use notes::inject_note;
+pub use notes::inject_note_now;
+use notes::*;
+use offsets::*;
+pub use provider::PairConfig;
+pub use provider::Provider;
+pub use provider::is_local;
+use provider::*;
+pub use repl::run;
+#[cfg(test)]
+use repl::*;
+pub use seat::Pilot;
+pub use seat::seat_local;
+pub use seat::seat_pilot;
+use seat::*;
+pub use state::StagedTurn;
+pub use state::lock_briefly;
+pub use turns::compose_reply_turn;
+pub use turns::compose_yield_turn;
+pub use turns::send_turn;
+pub use turns::write_user_turn;
+use turns::*;
+pub use turns::{compose_ask_turn, compose_ask_turn_selection, compose_external_selection_turn};
+use voice::*;
+
+use std::io::{BufRead, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+
+use crate::collab::{
+    CollabChannel, CollabEvent, CollabRole, CollabSession, ResolvedSpan, position,
+};
+
+// ---------------------------------------------------------------------------
+// Pilot runtime: spawn the claude CLI in stream-json mode, parse its token
+// stream through the fence machine, and apply fences live through a collab
+// guest seat. Cancel rides the relay (CollabMsg::StreamCancel) and lands as
+// a control_request interrupt on claude's stdin.
+// ---------------------------------------------------------------------------
+
+/// Shared pilot state: the collab seat plus per-turn stream bookkeeping.
+/// Locked briefly by the reader thread (apply), the pump thread (remote
+/// shifts, cancel), and the driver (turn injection); never held across a
+/// sleep or a child-process write.
+pub struct PairState {
+    session: CollabSession,
+    region: Option<StreamRegion>,
+    /// The current fence's body is being dropped (unusable header, missing
+    /// owner, or a post-cancel fence).
+    discarding: bool,
+    /// A cancel landed this turn: every further fence event is ignored
+    /// until the turn's result, and the next turn opens with a note.
+    cancelled: bool,
+    /// claude's init advertised interrupt_receipt_v1.
+    can_interrupt: bool,
+    /// Between sending a user message and seeing its result.
+    turn_active: bool,
+    /// Whose buffer rides in the next turn's injection.
+    target_file: Option<String>,
+    /// Prepended to the next user turn (set by cancel).
+    pending_note: Option<String>,
+    /// Bumped by every [`Self::stage_turn`]; pairs with
+    /// [`StagedTurn::stage_gen`] so a deferred rollback can recognise that
+    /// a newer turn has staged and drop itself.
+    stage_gen: u64,
+    /// Anchored navigator notes; offsets kept fresh by the pump.
+    notes: Vec<Note>,
+    /// Next note id (monotonic; ids are never reused within a seat).
+    next_note_id: u64,
+    /// The NOTE fence currently streaming: (file, 0-based row, body so far).
+    note_in_flight: Option<(String, usize, String)>,
+    /// The in-process host's sink: when seated inside croft the pilot's
+    /// voice (commentary, notes, diagnostics) goes here instead of
+    /// stdout/stderr, which belong to the TUI. None = terminal REPL.
+    events: Option<Sender<crate::pair_host::PairEvent>>,
+    /// This turn is a yielded one: the navigator may only comment. EDIT
+    /// fences are discarded at the host, not just discouraged in the
+    /// prompt. Reset at each turn's result.
+    comment_only: bool,
+    /// Where the seat wants its visible caret parked (file, 0-based row)
+    /// once the file's bootstrap lands; the pump resolves it. The caret is
+    /// the navigator's persistent presence between edits.
+    pending_caret: Option<(String, usize)>,
+    /// What the navigator last saw of each file (yield turns diff against
+    /// this instead of resending history).
+    last_seen: std::collections::HashMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests;

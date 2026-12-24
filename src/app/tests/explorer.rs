@@ -4780,12 +4780,16 @@ fn explorer_undo_keeps_references_across_a_partly_undone_move() {
     let root = tmp.path().canonicalize().unwrap();
     let importer = root.join("main.py");
     std::fs::create_dir(root.join("sub")).unwrap();
-    std::fs::write(root.join("a.py"), "a").unwrap();
+    std::fs::write(root.join("a.py"), "import b\n").unwrap();
     std::fs::write(root.join("b.py"), "b").unwrap();
     std::fs::write(&importer, "import a, b\n").unwrap();
+    let moved_a = root.join("sub/a.py");
     let mut app = App::new(root.clone()).unwrap();
     let pending = pending_move_into_sub(&app, &root, &["a.py", "b.py"]);
-    app.finish_file_move(pending, vec![insert_sub(&importer, 7)]);
+    app.finish_file_move(
+        pending,
+        vec![insert_sub(&importer, 7), insert_sub(&moved_a, 7)],
+    );
     let read = |p: &Path| std::fs::read_to_string(p).unwrap();
     assert_eq!(read(&importer), "import sub.a, b\n");
 
@@ -4808,12 +4812,24 @@ fn explorer_undo_keeps_references_across_a_partly_undone_move() {
     assert!(app.status.contains("complete"), "{}", app.status);
     assert_eq!(read(&root.join("b.py")), "b");
     assert_eq!(read(&importer), "import a, b\n");
+    assert_eq!(read(&root.join("a.py")), "import b\n");
 
-    // Both halves redo, references included.
+    // Both halves redo, references included, though the second half rewrites
+    // a file the first one moved.
     app.redo_explorer_op();
     app.redo_explorer_op();
     assert!(root.join("sub/a.py").exists() && root.join("sub/b.py").exists());
     assert_eq!(read(&importer), "import sub.a, b\n");
+    assert_eq!(read(&moved_a), "import sub.b\n");
+
+    // An edit by someone else in between is still theirs to keep.
+    app.undo_explorer_op();
+    let back = root.join("a.py");
+    std::fs::write(&back, "mine\n").unwrap();
+    app.undo_explorer_op();
+    assert!(app.status.contains("changed since"), "{}", app.status);
+    assert_eq!(read(&back), "mine\n");
+    assert!(root.join("sub/b.py").exists());
 }
 
 /// #984: a reference the servers' edit couldn't reach doesn't lose the way

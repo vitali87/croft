@@ -334,6 +334,37 @@ impl ExplorerUndoStack {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Everything recorded as it should be found, in both histories.
+    fn entries_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.undo
+            .iter_mut()
+            .chain(&mut self.redo)
+            .flat_map(|op| &mut op.steps)
+            .filter_map(|step| match step {
+                Step::Move { from: entry, .. } | Step::Trash(entry) => Some(entry),
+                Step::Restore(..) => None,
+            })
+    }
+
+    /// The entries that hold `path` and are still as recorded, by position.
+    /// After croft writes `path` itself, [`Self::refresh`] them: any other had
+    /// been changed by someone else, and stays refused.
+    fn unchanged_around(&mut self, path: &Path) -> Vec<usize> {
+        self.entries_mut()
+            .enumerate()
+            .filter(|(_, entry)| path.starts_with(&entry.path) && entry.check().is_ok())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn refresh(&mut self, known: &[usize]) {
+        for (i, entry) in self.entries_mut().enumerate() {
+            if known.contains(&i) {
+                entry.refresh();
+            }
+        }
+    }
+
     fn push(&mut self, label: &'static str, steps: Vec<Step>) {
         if steps.is_empty() {
             return;
@@ -615,7 +646,9 @@ impl App {
         };
         if self.ref_buffer_dirty(&edit.path) != Some(true) {
             let bytes = edit.target.bytes.as_ref().ok_or_else(unencodable)?;
+            let known = self.explorer_undo.unchanged_around(&edit.path);
             crate::prefs::replace_file_contents(&edit.path, bytes).map_err(|e| e.error)?;
+            self.explorer_undo.refresh(&known);
             return Ok(true);
         }
         let ed = self

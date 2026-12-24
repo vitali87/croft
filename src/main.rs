@@ -1,191 +1,73 @@
-mod a11y;
-mod agent_approval;
-mod agent_hook;
-mod agent_lane;
-mod agents;
-#[cfg(test)]
-mod alloc_count;
 #[cfg(all(not(test), not(target_os = "android")))]
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
-mod ansi_backend;
-mod ansi_text;
+
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: croft_software_core::alloc_count::Counting =
+    croft_software_core::alloc_count::Counting;
+
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use croft_software_core::{alloc_count, test_budget, test_git};
+#[allow(unused_imports)]
+pub(crate) use croft_software_core::{
+    asciicast, cell_map, collab, color_depth, command_history, command_registry, deep_link,
+    default_formatter, diff, editorconfig, file_encoding, file_index, git, glob_list, gradient,
+    hot_exit, idle_wait, io_cap, jobs, jsonc, jsonc_edit, keymap, layout_prefs, line_edit, magic,
+    oom, output, packed_lines, paths, permalink, proc, profiles, program_status, python_env,
+    session, session_host, session_record, session_state, shell_integration, snippets, ssh_hosts,
+    startup_gate, sticky_notes, tex_text, text_edit, workspace,
+};
+#[allow(unused_imports)]
+pub(crate) use croft_software_formats::{
+    agent_lane, agents, ansi_backend, archive, clipboard, code_lens, cpp_build, dependencies, docx,
+    emmet, file_ref, fleet, gh, ghostty, gui_path, header_source, hex, history, iterm2,
+    iterm2_inline, live_run, macros, media, mem_relief, merge, merge_editor, notebook_kernel, pdf,
+    plot, port_detect, pr_review, provenance, quick_select, quickfix, rebase_todo, review_ops,
+    review_threads, rewind, sheet, sqlite_view, startup_trace, svg, terminal_session, tour,
+    triggers, undo_rebase, update_watch, user_menu, vim, word97,
+};
+#[allow(unused_imports)]
+pub(crate) use croft_software_lang::{
+    a11y, agent_approval, agent_hook, ansi_text, build_matchers, codeql_ast, codeql_cfg, codeql_db,
+    codeql_evallog, codeql_model, codeql_qs, codeql_query, codeql_submit, codeql_variant,
+    collab_agent, config_layers, config_sync, dap, find, highlight, http_file, i18n, icons,
+    import_vscode, inline_complete, log_view, lsp, markdown, markdown_lint, mcp, net, node,
+    notebook_edit, notifications, outline_syntax, pair, pair_host, prefs, prettier,
+    problem_matchers, remote_prebuilt, sarif, search, search_editor, settings_editor,
+    settings_table, symbol_range, tasks, termux, theme, view_ipc, voice, vscode_extensions,
+    vscode_theme, web, word_suggest, zoxide,
+};
+#[allow(unused_imports)]
+pub(crate) use croft_software_ts_pack::{cold_pager, ts_pack};
+#[allow(unused_imports)]
+pub(crate) use croft_software_widgets::{notebook, pane_host, testing, widgets};
+
 mod app;
-mod archive;
-mod asciicast;
-mod build_matchers;
-mod cell_map;
 mod cli;
-mod clipboard;
 mod cloud;
-mod code_lens;
-mod codeql_ast;
-mod codeql_cfg;
 mod codeql_cli;
-mod codeql_db;
-mod codeql_evallog;
-mod codeql_model;
-mod codeql_qs;
-mod codeql_query;
-mod codeql_submit;
-mod codeql_variant;
-mod cold_pager;
-mod collab;
-mod collab_agent;
-mod color_depth;
-mod command_history;
-mod command_registry;
-mod config_layers;
-mod config_sync;
-mod cpp_build;
-mod dap;
-mod deep_link;
-mod default_formatter;
-mod dependencies;
 mod devcontainer;
-mod diff;
-mod docx;
-mod editorconfig;
-mod emmet;
-mod file_encoding;
-mod file_index;
-mod file_ref;
-mod find;
-mod fleet;
-mod gh;
-mod ghostty;
-mod git;
-mod glob_list;
-mod gradient;
-mod gui_path;
-mod header_source;
-mod hex;
-mod highlight;
-mod history;
-mod hot_exit;
-mod http_file;
-mod i18n;
-mod icons;
-mod idle_wait;
-mod import_vscode;
-mod inline_complete;
 mod install_session;
-mod iterm2;
-mod iterm2_inline;
-mod jobs;
-mod jsonc;
-mod jsonc_edit;
-mod keymap;
 mod launcher;
-mod line_edit;
-mod live_run;
-mod log_view;
-mod lsp;
-mod macros;
-mod magic;
-mod markdown;
-mod markdown_lint;
 mod marketplace;
-mod mcp;
-mod media;
-mod mem_relief;
-mod merge;
-mod merge_editor;
-mod net;
-mod node;
-mod notebook;
-mod notebook_edit;
-mod notebook_kernel;
-mod notifications;
-mod oom;
-mod outline_syntax;
-mod output;
-mod packed_lines;
-mod pair;
-mod pair_host;
-mod pane_host;
-mod paths;
-mod pdf;
-mod permalink;
-mod plot;
-mod port_detect;
-mod pr_review;
-mod prefs;
-mod prettier;
-mod problem_matchers;
-mod proc;
-mod profiles;
-mod program_status;
-mod provenance;
-mod python_env;
-mod quick_select;
-mod quickfix;
-mod rebase_todo;
 mod release_notes;
 mod remote;
 mod remote_bulk;
 mod remote_connect;
-mod remote_prebuilt;
-mod review_ops;
-mod review_threads;
-mod rewind;
-mod sarif;
 mod scrubber;
-mod search;
-mod search_editor;
-mod session;
 mod session_cli;
-mod session_host;
-mod session_record;
-mod session_state;
-mod settings_editor;
-mod settings_table;
-mod sheet;
-mod shell_integration;
-mod snippets;
-mod sqlite_view;
-mod startup_gate;
-mod startup_trace;
-mod sticky_notes;
-mod svg;
-mod symbol_range;
-mod tasks;
-mod terminal_session;
-mod termux;
-#[cfg(test)]
-mod test_budget;
-#[cfg(test)]
-mod test_git;
-mod testing;
-mod tex_text;
-mod text_edit;
-mod theme;
-mod tour;
-mod triggers;
-mod ts_pack;
-mod undo_rebase;
 mod update_check;
-mod update_watch;
-mod user_menu;
 #[cfg(test)]
 mod view_boundary;
-mod view_ipc;
-mod vim;
-mod voice;
-mod vscode_extensions;
-mod vscode_theme;
-mod web;
-mod widgets;
-mod word97;
-mod word_suggest;
-mod workspace;
-mod zoxide;
 
 use anyhow::Result;
 use clap::Parser;
 use cli::Cli;
 
 fn main() -> Result<()> {
+    croft_software_core::mark_real_binary();
     cold_pager::reinstall_after_rust_init();
     startup_trace::init();
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
@@ -198,4 +80,46 @@ fn main() -> Result<()> {
     let res = cli.run();
     paths::cleanup_session_scratch_dirs();
     res
+}
+
+#[cfg(test)]
+mod repo_doc_tests {
+    /// The release note names the tags by hand, so it can promise one the
+    /// table does not carry - it shipped claiming OPTIMIZE, SAFETY and
+    /// REVIEW while `COMMENT_KEYWORDS` had seven entries. Tie the prose to
+    /// the code: every ALL-CAPS word the note lists must be a real tag.
+    #[test]
+    fn the_release_note_promises_only_tags_that_exist() {
+        let note = include_str!("release_notes/0.1.954.md");
+        let promised: Vec<&str> = note
+            .split(|c: char| !c.is_ascii_uppercase())
+            .filter(|w| w.len() >= 3)
+            .collect();
+        assert!(
+            promised.len() >= 5,
+            "the note should name several tags, found {promised:?}"
+        );
+        for word in promised {
+            assert!(
+                crate::highlight::COMMENT_KEYWORDS
+                    .iter()
+                    .any(|(kw, _)| *kw == word),
+                "the note promises {word}, which is not a highlighted tag"
+            );
+        }
+    }
+
+    /// Regression guard: the repository's own README draws no false MD012 hits.
+    #[test]
+    fn repro_readme_has_no_false_md012() {
+        let text = include_str!("../README.md");
+        let md012: Vec<_> = crate::markdown_lint::lint(text)
+            .into_iter()
+            .filter(|d| d.message.contains("MD012"))
+            .collect();
+        assert!(
+            md012.is_empty(),
+            "false MD012 on the repo README: {md012:?}"
+        );
+    }
 }
