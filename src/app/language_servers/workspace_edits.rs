@@ -124,16 +124,55 @@ impl WriteChangesError {
     }
 }
 
-/// Validate the full write set before touching any file, then publish each
-/// replacement conditionally via atomic exchange (preserving any displaced
-/// concurrent edit in local history and swapping it back). If a write fails
-/// after modifying its target (`touched`), include that failing file in
-/// recovery alongside earlier successful writes, and report any unrecovered
-/// target explicitly.
+/// Whether croft is making an edit for the first time or moving through its
+/// history.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Apply,
+    History,
+}
+
+/// Keep `bytes` as a version of `path` in local history.
+fn keep_version(history_root: &Path, path: &Path, bytes: &[u8]) -> bool {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    crate::history::record_kept_in(history_root, path, bytes, millis).is_ok()
+}
+
+/// Turn `path` from `from` into `to`, unless something else is there by the
+/// time the new contents land.
+fn swap_contents(
+    path: &Path,
+    from: &[u8],
+    to: &[u8],
+    history_root: &Path,
+) -> std::io::Result<crate::guarded_replace::Outcome> {
+    if !path.canonicalize().is_ok_and(|p| p == path) {
+        return Ok(crate::guarded_replace::Outcome::Changed { stranded: None });
+    }
+    crate::guarded_replace::replace_if(
+        path,
+        to,
+        |_, now| now == from,
+        |theirs| keep_version(history_root, path, theirs),
+    )
+}
+
+/// Validate the full write set before touching any file, then swap in each
+/// replacement, which puts a save landing in between back where it was. When
+/// one file can't be written, the earlier ones are swapped back the same way,
+/// and any that can't be is reported.
+///
+/// A file that can't be swapped (a hard link, a filesystem without the call)
+/// is never written by undo or redo. A new edit still has to reach it, as any
+/// save does, so there it is checked, kept in local history and written.
 fn write_changes(
     files: &[&Change],
     history_root: &Path,
+    direction: Direction,
 ) -> std::result::Result<(), WriteChangesError> {
+    use crate::guarded_replace::Outcome;
     for file in files {
         if !file.matches_disk(&file.current) {
             return Err(WriteChangesError::clean(format!(
@@ -143,45 +182,56 @@ fn write_changes(
         }
     }
     for (i, file) in files.iter().enumerate() {
-        let result = if file.path.canonicalize().is_ok_and(|p| p == file.path) {
-            crate::prefs::replace_file_contents_if_unchanged(
-                &file.path,
-                &file.current,
-                &file.target,
-                Some(history_root),
-            )
-        } else {
-            Err(crate::prefs::ReplaceError {
-                error: std::io::Error::other("file changed during workspace edit"),
-                touched: false,
-            })
-        };
-        if let Err(err) = result {
-            let mut unrecovered = Vec::new();
-            if err.touched
-                && (!file.path.canonicalize().is_ok_and(|p| p == file.path)
-                    || crate::prefs::replace_file_contents(&file.path, &file.current).is_err())
-            {
-                unrecovered.push(file.path.clone());
-            }
-            for prev in files[..i].iter().rev() {
-                if !prev.path.canonicalize().is_ok_and(|p| p == prev.path)
-                    || crate::prefs::replace_file_contents_if_unchanged(
-                        &prev.path,
-                        &prev.target,
-                        &prev.current,
-                        Some(history_root),
-                    )
-                    .is_err()
-                {
-                    unrecovered.push(prev.path.clone());
+        let mut unrecovered = Vec::new();
+        let cause = match swap_contents(&file.path, &file.current, &file.target, history_root) {
+            Ok(Outcome::Replaced) => continue,
+            Ok(Outcome::Refused(_)) if direction == Direction::Apply => {
+                if !file.matches_disk(&file.current) {
+                    String::from("file changed during workspace edit")
+                } else if !keep_version(history_root, &file.path, &file.current) {
+                    String::from("its text could not be kept in local history")
+                } else {
+                    match crate::prefs::replace_file_contents(&file.path, &file.target) {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            // Half written. What is there now may include
+                            // someone's save, so nothing goes over it: the old
+                            // text is in local history.
+                            if e.touched {
+                                unrecovered.push(file.path.clone());
+                            }
+                            e.error.to_string()
+                        }
+                    }
                 }
             }
-            return Err(WriteChangesError {
-                cause: format!("{}: {}", file.path.display(), err.error),
-                unrecovered,
-            });
+            Ok(Outcome::Refused(why)) => format!("can't be replaced safely: {why}"),
+            Ok(Outcome::Changed { stranded: None }) => {
+                String::from("file changed during workspace edit")
+            }
+            Ok(Outcome::Changed {
+                stranded: Some(left),
+            }) => {
+                unrecovered.push(file.path.clone());
+                format!(
+                    "file changed during workspace edit, and another version of it is in {}",
+                    left.display()
+                )
+            }
+            Err(e) => e.to_string(),
+        };
+        for prev in files[..i].iter().rev() {
+            if !matches!(
+                swap_contents(&prev.path, &prev.target, &prev.current, history_root),
+                Ok(Outcome::Replaced)
+            ) {
+                unrecovered.push(prev.path.clone());
+            }
         }
+        return Err(WriteChangesError {
+            cause: format!("{}: {cause}", file.path.display()),
+            unrecovered,
+        });
     }
     Ok(())
 }
@@ -343,8 +393,12 @@ impl App {
         }
         let file_count = disk.len() + open.len() + extra_disk.len();
         disk.retain(|e| e.current != e.target);
-        write_changes(&disk.iter().collect::<Vec<_>>(), &self.history_root)
-            .map_err(WriteChangesError::into_anyhow)?;
+        write_changes(
+            &disk.iter().collect::<Vec<_>>(),
+            &self.history_root,
+            Direction::Apply,
+        )
+        .map_err(WriteChangesError::into_anyhow)?;
         for entry in &mut disk {
             entry.flip();
         }
@@ -614,7 +668,7 @@ impl App {
                 disk.push(change);
             }
         }
-        write_changes(&disk, &self.history_root)?;
+        write_changes(&disk, &self.history_root, Direction::History)?;
         for change in changes.iter_mut() {
             if change.location != Location::Disk {
                 if let Some(tab) = self

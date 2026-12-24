@@ -3217,55 +3217,39 @@ fn workspace_undo_handles_code_action_disk_reloads_cas_touched_and_vim_cleanup()
     app.confirm_list_picker();
     assert_eq!(app.editor.lines[0], "val = new_sym");
 
-    // 3. Touched failure on the failing file recovers the file cleanly on retry,
-    //    and an unrecoverable touched failure names the target instead of "cancelled".
+    // 3. A save landing in closed.py after undo's last check is left on disk
+    //    and undo is cancelled; once the refactored text is back, it can retry.
     let hist = tempfile::tempdir().unwrap();
     app.history_root = hist.path().to_path_buf();
     app.editor.close_active(); // close closed_f so undo writes it on disk
-    crate::prefs::test_hooks::FAIL_TOUCHED_PATH.with(|c| {
-        *c.borrow_mut() = Some((closed_f.clone(), 1));
-    });
     app.undo_active_editor();
-    app.confirm_list_picker();
+    let mut saved = false;
+    crate::guarded_replace::test_hooks::with_before_swap(
+        move |target| {
+            if !std::mem::replace(&mut saved, true) {
+                std::fs::write(target, "someone else's save\n")?;
+            }
+            Ok(())
+        },
+        || app.confirm_list_picker(),
+    );
     assert!(app.status.starts_with("Undo cancelled,"), "{}", app.status);
     assert_eq!(
         std::fs::read_to_string(&closed_f).unwrap(),
-        "val = new_sym\n",
-        "touched failing file must be restored to pre-undo content"
+        "someone else's save\n"
     );
-
-    crate::prefs::test_hooks::FAIL_TOUCHED_PATH.with(|c| {
-        *c.borrow_mut() = Some((closed_f.clone(), 2));
-    });
-    app.undo_active_editor();
-    app.confirm_list_picker();
-    assert!(
-        app.status.contains("Undo failed, could not restore") && app.status.contains("closed.py"),
-        "unrecovered touched failure must name target: {}",
-        app.status
-    );
-    // Restore closed_f so the batch can cleanly continue for the Vim check below.
     std::fs::write(&closed_f, "val = new_sym\n").unwrap();
 
-    // 4. Atomic CAS helper refuses a concurrent edit and preserves it intact
-    //    on disk and in local history.
-    let cas_file = root.join("cas.txt");
-    std::fs::write(&cas_file, "concurrent-edit\n").unwrap();
-    let err = crate::prefs::replace_file_contents_if_unchanged(
-        &cas_file,
-        b"expected-old\n",
-        b"replacement\n",
-        Some(hist.path()),
-    )
-    .unwrap_err();
-    assert!(!err.touched);
-    assert_eq!(
-        std::fs::read_to_string(&cas_file).unwrap(),
-        "concurrent-edit\n"
+    // 4. A failed swap changes nothing either.
+    app.undo_active_editor();
+    crate::guarded_replace::test_hooks::with_before_swap(
+        |_| Err(std::io::Error::other("disk trouble")),
+        || app.confirm_list_picker(),
     );
-    assert!(
-        !crate::history::entries_in(hist.path(), &cas_file).is_empty(),
-        "displaced concurrent edit should be preserved in local history"
+    assert!(app.status.starts_with("Undo cancelled,"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = new_sym\n"
     );
 
     // 5. Vim Normal mode clears snapshot-restored selection after deferred confirmation.
@@ -3282,6 +3266,75 @@ fn workspace_undo_handles_code_action_disk_reloads_cas_touched_and_vim_cleanup()
         app.editor.selection.is_none(),
         "Vim Normal mode must clear selection after confirmed workspace undo"
     );
+}
+
+/// #990: a rename reaches a hard-linked file through every one of its names,
+/// but undo refuses to write it unsafely: the files already undone are put
+/// back, and one saved by another program meanwhile keeps that save and is
+/// named.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn workspace_undo_refuses_a_hard_linked_file_and_puts_the_others_back() {
+    use crate::widgets::editor::TextSpanEdit;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (plain, linked, alias) = (root.join("a.py"), root.join("b.py"), root.join("alias"));
+    std::fs::write(&plain, "old\n").unwrap();
+    std::fs::write(&linked, "old\n").unwrap();
+    std::fs::hard_link(&linked, &alias).unwrap();
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    let edit = |path: &Path| {
+        let edits = vec![TextSpanEdit {
+            start: (0, 0),
+            end: (0, 3),
+            new_text: String::from("new"),
+            utf16: false,
+        }];
+        (path.to_path_buf(), edits)
+    };
+    app.apply_rename_edits(&[edit(&plain), edit(&linked)])
+        .unwrap();
+    assert_eq!(
+        [read(&plain), read(&linked), read(&alias)],
+        ["new\n", "new\n", "new\n"]
+    );
+
+    app.undo_last_refactoring();
+    app.confirm_list_picker();
+    assert!(
+        app.status.starts_with("Undo cancelled,") && app.status.contains("hard links"),
+        "{}",
+        app.status
+    );
+    assert_eq!(
+        [read(&plain), read(&linked), read(&alias)],
+        ["new\n", "new\n", "new\n"]
+    );
+
+    // The second swap of a.py is the one putting it back.
+    app.undo_last_refactoring();
+    let mut swaps = 0;
+    crate::guarded_replace::test_hooks::with_before_swap(
+        move |target| {
+            swaps += 1;
+            if swaps == 2 {
+                std::fs::write(target, "theirs\n")?;
+            }
+            Ok(())
+        },
+        || app.confirm_list_picker(),
+    );
+    assert!(
+        app.status.contains("Undo failed, could not restore a.py"),
+        "{}",
+        app.status
+    );
+    assert_eq!(read(&plain), "theirs\n");
+    assert_eq!(read(&linked), "new\n");
 }
 
 /// Rename replies are refused when a target buffer was edited since the
