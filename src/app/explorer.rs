@@ -2445,6 +2445,7 @@ impl App {
             return;
         }
         self.tree.remove_root(&path);
+        self.forget_refactorings_under(&path);
         self.install_file_associations(self.files_associations.clone());
         crate::file_encoding::set_workspace_default(&path, None);
         crate::python_env::clear_workspace(&path);
@@ -2808,6 +2809,8 @@ impl App {
             self.discover_tests();
         }
         self.rebind_search(&new_root);
+        self.workspace_undo_stack.clear();
+        self.workspace_redo_stack.clear();
         self.restart_file_index();
         // Rebind the resident navigator: the activation record, relay
         // socket, and single-host lock are all keyed by workspace root, so
@@ -3513,7 +3516,7 @@ impl App {
                     "{moved_status}; references not updated: {file} changed while the server was working"
                 );
             } else {
-                match self.apply_rename_edits(&edits) {
+                match self.apply_move_edits(&edits) {
                     Ok((files, _)) => {
                         self.status =
                             format!("{moved_status}, references updated in {files} file(s)");

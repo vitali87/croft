@@ -3045,6 +3045,12 @@ commands! {
         title: "Change Language Mode",
         hint: "",
     }
+    /// Revert the last multi-file workspace edit from any tab (#990).
+    UndoLastRefactoring {
+        id: "undo_last_refactoring",
+        title: "Undo Last Refactoring",
+        hint: "Cmd+K Cmd+U",
+    }
     /// Python: Select Interpreter (#1373): pick the workspace's Python
     /// interpreter for debugging, tests, notebooks, and Python language servers.
     SelectPythonInterpreter {

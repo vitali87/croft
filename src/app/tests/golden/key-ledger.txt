@@ -194,6 +194,7 @@ editor | ctrl+k ctrl+shift+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
 editor | ctrl+k ctrl+shift+c | focus=side side=SourceControl scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
 editor | ctrl+k ctrl+shift+p | +list("PythonInterpreter " @0 > "Enter interpreter path…")
 editor | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
+editor | ctrl+k ctrl+u | status="No workspace edit to undo"
 editor | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log"
 editor | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
 editor | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
@@ -511,6 +512,7 @@ selection | ctrl+k ctrl+shift+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.r
 selection | ctrl+k ctrl+shift+c | focus=side side=SourceControl scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
 selection | ctrl+k ctrl+shift+p | +list("PythonInterpreter " @0 > "Enter interpreter path…")
 selection | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
+selection | ctrl+k ctrl+u | status="No workspace edit to undo"
 selection | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 sel=- status="Opened 1 scrollback lines as a rendered log"
 selection | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
 selection | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
@@ -827,6 +829,7 @@ explorer | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+6
 explorer | ctrl+k ctrl+shift+c | status="Copied relative path: main.rs" clip="main.rs"
 explorer | ctrl+k ctrl+shift+p | +list("PythonInterpreter " @0 > "Enter interpreter path…")
 explorer | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
+explorer | ctrl+k ctrl+u | status="No workspace edit to undo"
 explorer | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log"
 explorer | ctrl+k e | status="Revealed main.rs in Explorer"
 explorer | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
@@ -1143,6 +1146,7 @@ terminal | ctrl+k ctrl+shift+\ | typed=0:"\u{b}\u{1c}"
 terminal | ctrl+k ctrl+shift+c | status="Nothing selected: drag to select first" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+p | status="Command Palette: 447 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
 terminal | ctrl+k ctrl+t | typed=0:"\u{b}\u{14}"
+terminal | ctrl+k ctrl+u | typed=0:"\u{b}\u{15}"
 terminal | ctrl+k d | typed=0:"\u{b}d"
 terminal | ctrl+k e | typed=0:"\u{b}e"
 terminal | ctrl+k enter | typed=0:"\u{b}\r"
@@ -1460,6 +1464,7 @@ search | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x
 search | ctrl+k ctrl+shift+c | side=SourceControl search="total" hits=4@0 scm=""@0 +focus +menu("Commit & Push" > "Commit & Push")
 search | ctrl+k ctrl+shift+p | +list("PythonInterpreter " @0 > "Enter interpreter path…")
 search | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
+search | ctrl+k ctrl+u | status="No workspace edit to undo"
 search | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log" search="total" hits=4@0
 search | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs search="total" hits=4@0
 search | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
@@ -1777,6 +1782,7 @@ scm | ctrl+k ctrl+shift+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[
 scm | ctrl+k ctrl+shift+c | +menu("Commit & Push" > "Commit & Push")
 scm | ctrl+k ctrl+shift+p | +list("PythonInterpreter " @0 > "Enter interpreter path…")
 scm | ctrl+k ctrl+t | +list("ColorTheme " @0 > "✔ Croft Loch")
+scm | ctrl+k ctrl+u | status="No workspace edit to undo"
 scm | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#811c9dc5 caret=0:0 status="Opened 1 scrollback lines as a rendered log" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.git/,.vscode/,docs/,main.rs,todo.txt > main.rs scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
@@ -2095,6 +2101,7 @@ palette | ctrl+k ctrl+shift+\ | -
 palette | ctrl+k ctrl+shift+c | -
 palette | ctrl+k ctrl+shift+p | -
 palette | ctrl+k ctrl+t | -
+palette | ctrl+k ctrl+u | -
 palette | ctrl+k d | ~palette("d" @1 > "Delete Line")
 palette | ctrl+k e | ~palette("e" @1 > "Kill to End of Line")
 palette | ctrl+k enter | tabs=*● main.rs text=15L#614ba9a0 caret=3:8 status="" -palette
@@ -2415,6 +2422,7 @@ confirm | ctrl+k ctrl+shift+\ | -
 confirm | ctrl+k ctrl+shift+c | -
 confirm | ctrl+k ctrl+shift+p | -
 confirm | ctrl+k ctrl+t | -
+confirm | ctrl+k ctrl+u | -
 confirm | ctrl+k d | +quit -unsaved
 confirm | ctrl+k e | -
 confirm | ctrl+k enter | tabs=*main.rs files=27L#afbd942b +quit -unsaved

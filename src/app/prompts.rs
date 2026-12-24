@@ -1306,6 +1306,12 @@ impl App {
                     self.run_participant_action(verb, id);
                 }
             }
+            ListPurpose::WorkspaceUndo(id) => {
+                self.run_workspace_history(false, id, row.id == "all");
+            }
+            ListPurpose::WorkspaceRedo(id) => {
+                self.run_workspace_history(true, id, row.id == "all");
+            }
             ListPurpose::ExportComments => {
                 if row.id == "post" {
                     self.post_exported_comments();

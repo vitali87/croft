@@ -1208,7 +1208,7 @@ fn carry_owner_metadata(file: &std::fs::File, target: &Path, meta: &std::fs::Met
 
 /// Copy every extended attribute of `target` onto the open file `fd`.
 #[cfg(target_os = "linux")]
-fn copy_xattrs(fd: libc::c_int, target: &Path) -> bool {
+pub(crate) fn copy_xattrs(fd: libc::c_int, target: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()) else {
         return false;
     };
@@ -1263,7 +1263,7 @@ fn copy_xattrs(_fd: libc::c_int, target: &Path) -> bool {
 
 /// Elsewhere there is no portable way to list them.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn copy_xattrs(_fd: libc::c_int, _target: &Path) -> bool {
+pub(crate) fn copy_xattrs(_fd: libc::c_int, _target: &Path) -> bool {
     true
 }
 
