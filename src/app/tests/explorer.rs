@@ -4711,6 +4711,9 @@ fn pending_move_into_sub(app: &App, root: &Path, names: &[&str]) -> PendingFileM
                 is_dir: false,
             })
             .collect(),
+        sources: crate::app::explorer_undo::MoveSources::capture(
+            names.iter().map(|n| root.join(n)),
+        ),
         deadline: std::time::Instant::now(),
         baseline: app.edit_seqs_in_every_group(),
     }
@@ -4814,21 +4817,20 @@ fn explorer_undo_keeps_references_across_a_partly_undone_move() {
     assert_eq!(read(&importer), "import a, b\n");
     assert_eq!(read(&root.join("a.py")), "import b\n");
 
-    // Both halves redo, references included, though the second half rewrites
-    // a file the first one moved.
-    app.redo_explorer_op();
+    // Both halves redo as one, references included.
     app.redo_explorer_op();
     assert!(root.join("sub/a.py").exists() && root.join("sub/b.py").exists());
     assert_eq!(read(&importer), "import sub.a, b\n");
     assert_eq!(read(&moved_a), "import sub.b\n");
+    assert_eq!(app.explorer_undo.redo_label(), None);
 
-    // An edit by someone else in between is still theirs to keep.
+    // An edit by someone else since is still theirs to keep.
+    std::fs::write(&moved_a, "mine\n").unwrap();
     app.undo_explorer_op();
-    let back = root.join("a.py");
-    std::fs::write(&back, "mine\n").unwrap();
-    app.undo_explorer_op();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert!(app.status.contains("changed since"), "{}", app.status);
-    assert_eq!(read(&back), "mine\n");
+    assert_eq!(read(&moved_a), "mine\n");
     assert!(root.join("sub/b.py").exists());
 }
 
@@ -4898,6 +4900,89 @@ fn a_pending_move_finding_its_name_taken_leaves_the_references_alone() {
     assert!(!root.join("util.py").exists());
     app.undo_explorer_op();
     assert_eq!(read(&root.join("util.py")), "import main\n");
+}
+
+/// #984: a pending move leaves a file alone that has come to the path of the
+/// one it was for.
+#[test]
+fn a_pending_move_leaves_a_file_that_replaced_its_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let importer = root.join("main.py");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("util.py"), "picked\n").unwrap();
+    std::fs::write(&importer, "import util\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let pending = pending_move_into_sub(&app, &root, &["util.py"]);
+    std::fs::rename(root.join("util.py"), root.join("picked.py")).unwrap();
+    std::fs::write(root.join("util.py"), "another\n").unwrap();
+    app.finish_file_move(pending, vec![insert_sub(&importer, 7)]);
+    assert!(app.status.contains("was replaced"), "{}", app.status);
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    assert_eq!(read("util.py"), "another\n");
+    assert_eq!(read("main.py"), "import util\n");
+    assert!(!root.join("sub/util.py").exists());
+}
+
+/// #984: an undo that stopped halfway comes back together with its other half,
+/// references and all. Once a new operation has dropped that half, the rest can
+/// still be undone, but no redo then names files that stay where they are.
+#[test]
+fn a_partial_undo_redoes_references_only_as_a_whole() {
+    for branched in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (mut app, _hist) = app_with_history(&root);
+        let importer = root.join("main.py");
+        let [a, b, old, extra] = ["a.py", "b.py", "old.py", "extra"].map(|n| root.join(n));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        std::fs::write(&importer, "before\n").unwrap();
+        let before = app.ref_version(&importer).unwrap();
+        std::fs::write(&importer, "after\n").unwrap();
+        let after = app.ref_version(&importer).unwrap();
+        // Both go back to one name, so that the second can't.
+        let capture = crate::app::explorer_undo::PendingMoveStamp::capture;
+        app.explorer_undo.record_moves(
+            "Move",
+            vec![
+                capture(old.clone()).into_moved(a.clone()),
+                capture(old.clone()).into_moved(b.clone()),
+            ],
+        );
+        app.explorer_undo.attach_move_ref_edits(
+            crate::app::explorer_undo::RefEdit::reverting(importer.clone(), before, after)
+                .into_iter()
+                .collect(),
+        );
+        app.confirm_explorer_undo(app.explorer_undo.revision());
+        assert!(app.status.contains("failed after 1"), "{}", app.status);
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        assert_eq!(read(&importer), "after\n");
+
+        if !branched {
+            app.redo_explorer_op();
+            assert!(a.exists() && b.exists() && !old.exists());
+            assert_eq!(
+                app.explorer_undo.undo_label().as_deref(),
+                Some("Move (2 items)")
+            );
+            assert_eq!(app.explorer_undo.redo_label(), None);
+            continue;
+        }
+        std::fs::write(&extra, "").unwrap();
+        app.explorer_undo.record_moves(
+            "Rename",
+            vec![capture(root.join("extra0")).into_moved(extra.clone())],
+        );
+        app.undo_explorer_op();
+        std::fs::remove_file(&old).unwrap();
+        app.undo_explorer_op();
+        assert!(app.status.contains("can't be redone"), "{}", app.status);
+        assert_eq!(read(&old), "b");
+        assert_eq!(read(&importer), "before\n");
+        assert_eq!(app.explorer_undo.redo_label().as_deref(), Some("Rename"));
+    }
 }
 
 /// #984: undoing a move into the shared folder can't have a guest write there,
@@ -5018,6 +5103,7 @@ fn explorer_undo_reverts_lsp_reference_edits_refreshes_moved_stamps_and_reconcil
     app.editor.open_pinned(&open_py).unwrap();
 
     let pending = PendingFileMove {
+        sources: Default::default(),
         request_id: 1,
         op: FileMove::Rename {
             parent: root.clone(),

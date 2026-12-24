@@ -26,6 +26,15 @@ struct Stamp {
 }
 
 impl Stamp {
+    /// Whether `self` is the item `other` was, whatever was written to it.
+    fn same_item(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        let same = self.identity == other.identity;
+        #[cfg(not(unix))]
+        let same = self.created == other.created;
+        same && self.kind == other.kind
+    }
+
     fn read(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -122,6 +131,34 @@ impl PendingMoveStamp {
             prior_stamp: self.prior_stamp,
             prior_trash_stamp: self.prior_trash_stamp,
         }
+    }
+}
+
+/// The items a move waiting for the language servers is for.
+#[derive(Default)]
+pub(super) struct MoveSources(Vec<(PathBuf, Option<Stamp>)>);
+
+impl MoveSources {
+    pub(super) fn capture(paths: impl Iterator<Item = PathBuf>) -> Self {
+        Self(
+            paths
+                .map(|path| {
+                    let stamp = Stamp::read(&path).ok();
+                    (path, stamp)
+                })
+                .collect(),
+        )
+    }
+
+    /// The first path that has come to hold another item.
+    pub(super) fn replaced(&self) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(path, was)| {
+                let now = Stamp::read(path).ok();
+                now.is_some_and(|now| was.as_ref().is_none_or(|was| !now.same_item(was)))
+            })
+            .map(|(path, _)| path.as_path())
     }
 }
 
@@ -308,6 +345,10 @@ struct Operation {
     label: &'static str,
     steps: Vec<Step>,
     ref_edits: Vec<RefEdit>,
+    /// Shared by the two halves of an operation that failed partway, one on
+    /// each stack. The references name the items of both, so only the whole
+    /// can change them again.
+    split: Option<u64>,
 }
 
 impl Operation {
@@ -421,11 +462,16 @@ impl ExplorerUndoStack {
                 label,
                 steps,
                 ref_edits: Vec::new(),
+                split: None,
             },
+            true,
         );
     }
 
-    fn record_inverse(&mut self, direction: Direction, mut op: Operation) {
+    /// Record `op`, joined to the half of it that was made before, `whole`
+    /// when nothing of it is left on the other stack. False when its other
+    /// half is gone, and with it the way to make it again.
+    fn record_inverse(&mut self, direction: Direction, mut op: Operation, whole: bool) -> bool {
         self.revision = self.revision.wrapping_add(1);
         if direction == Direction::Forward {
             self.redo.clear();
@@ -435,16 +481,29 @@ impl ExplorerUndoStack {
         op.steps
             .retain(|s| !matches!(s, Step::Restore(TrashReceipt::Unavailable, _)));
         if op.steps.is_empty() {
-            return;
+            return true;
         }
         let stack = match direction {
             Direction::Undo => &mut self.redo,
             Direction::Redo | Direction::Forward => &mut self.undo,
         };
+        if op.split.is_some() {
+            if let Some(mut half) = stack.pop_back_if(|half| half.split == op.split) {
+                half.steps.append(&mut op.steps);
+                half.ref_edits.append(&mut op.ref_edits);
+                op = half;
+            } else if !op.ref_edits.is_empty() {
+                return false;
+            }
+            if whole {
+                op.split = None;
+            }
+        }
         stack.push_back(op);
         if stack.len() > LIMIT {
             stack.pop_front();
         }
+        true
     }
 
     pub(super) fn record_moves(&mut self, label: &'static str, moves: Vec<RecordedMove>) {
@@ -834,6 +893,7 @@ impl App {
                 label: "Delete",
                 steps,
                 ref_edits: Vec::new(),
+                split: None,
             },
             Direction::Forward,
         );
@@ -881,6 +941,7 @@ impl App {
             label,
             steps,
             ref_edits,
+            split,
         } = op;
         let paths: Vec<_> = steps
             .iter()
@@ -1014,11 +1075,17 @@ impl App {
             lsp.did_rename_files(renames);
         }
         let count = inverse.len();
-        if !remaining.is_empty() {
+        let whole = remaining.is_empty();
+        let split = split.or_else(|| {
+            (count > 0 && !unfinished_ref_edits.is_empty()).then(|| self.explorer_undo.revision())
+        });
+        let mut final_note = "";
+        if !whole {
             let rest = Operation {
                 label,
                 steps: remaining,
                 ref_edits: unfinished_ref_edits,
+                split,
             };
             match direction {
                 Direction::Undo => self.explorer_undo.undo.push_back(rest),
@@ -1031,11 +1098,17 @@ impl App {
                 label,
                 steps: inverse,
                 ref_edits: inverse_ref_edits,
+                split,
             };
             if !inverse_op.ref_edits.is_empty() {
                 inverse_op.refresh_move_stamps();
             }
-            self.explorer_undo.record_inverse(direction, inverse_op);
+            if !self
+                .explorer_undo
+                .record_inverse(direction, inverse_op, whole)
+            {
+                final_note = "; it can't be redone, as part of it was undone earlier";
+            }
             self.sync_open_file_poll_mtime();
             self.tree
                 .refresh_dirs(&affected.into_iter().collect::<Vec<_>>());
@@ -1062,6 +1135,7 @@ impl App {
         } else {
             format!("{verb} {label} complete")
         };
+        self.status.push_str(final_note);
         if kept != 0 {
             self.status.push_str(&format!(
                 "; {kept} tab{} with unsaved changes kept open",
@@ -1114,6 +1188,7 @@ mod tests {
             label: "Move",
             steps: Vec::new(),
             ref_edits: flipped,
+            split: None,
         };
         app.check_ref_edits(&op).unwrap();
         let flipped = op.ref_edits;

@@ -1180,11 +1180,12 @@ struct ExplorerClipboard {
     paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
 struct PendingFileMove {
     request_id: u64,
     op: FileMove,
     renames: Vec<crate::lsp::manager::FileRenameOp>,
+    /// What was to move when the request went out (#984).
+    sources: explorer_undo::MoveSources,
     deadline: std::time::Instant,
     /// The open buffers' `edit_seq`s when the request went out (#1151).
     baseline: Vec<(PathBuf, u64)>,

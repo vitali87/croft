@@ -1588,6 +1588,56 @@ fn a_cross_device_move_trashes_a_source_with_many_files() {
     fs::remove_dir_all(trashed).unwrap();
 }
 
+/// #984: a copy whose source can't be retired is taken back, but not with work
+/// done on it since it was published.
+#[test]
+fn a_cross_device_move_taken_back_keeps_work_on_the_copy() {
+    let tmp = TempDir::new().unwrap();
+    let name = tmp.path().file_name().unwrap().to_owned();
+    let mut copy = name.clone();
+    copy.push(".copy");
+    let (src, dest) = (tmp.path().join(&name), tmp.path().join(&copy));
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("f"), "one").unwrap();
+    TRASH_FAILS.set(Some(|source| {
+        let mut copy = source.as_os_str().to_owned();
+        copy.push(".copy");
+        fs::write(Path::new(&copy).join("f"), "edited").unwrap();
+    }));
+    let err = move_exact_cross_device(&src, &dest).unwrap_err();
+    assert!(err.to_string().contains("no Trash"), "{err}");
+    assert_eq!(fs::read_to_string(src.join("f")).unwrap(), "one");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "only src");
+    let trashed = std::env::temp_dir()
+        .join(format!("croft-test-trash-{}", std::process::id()))
+        .join(copy);
+    assert_eq!(fs::read_to_string(trashed.join("f")).unwrap(), "edited");
+    fs::remove_dir_all(trashed).unwrap();
+}
+
+/// #984: a copy is no more open than what it is of.
+#[cfg(unix)]
+#[test]
+fn a_copied_folder_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("f"), "one").unwrap();
+    let modes = [(src.clone(), 0o750), (src.join("f"), 0o640)];
+    for (path, mode) in &modes {
+        fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    fs::create_dir(&dest).unwrap();
+    copy_into(&dest, &src).unwrap();
+    for (path, mode) in &modes {
+        let copied = dest.join(path.strip_prefix(tmp.path()).unwrap());
+        let got = fs::metadata(copied).unwrap().permissions().mode();
+        assert_eq!(got & 0o777, *mode);
+    }
+}
+
 /// #984: with no Trash that keeps the very file a program has open, the move
 /// fails and the source stays, so a save made after the copy is not lost.
 #[test]

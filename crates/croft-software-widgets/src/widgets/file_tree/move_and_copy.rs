@@ -109,6 +109,10 @@ thread_local! {
     /// Act as a system whose Trash copies files from another filesystem.
     pub static TRASH_COPIES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Make the next move to the Trash fail, after running this on what was
+    /// to go there.
+    pub static TRASH_FAILS: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
     /// Runs once between the copy of a cross-device move and the removal of
     /// its source, given the source.
     pub static AFTER_CROSS_DEVICE_COPY: std::cell::Cell<Option<fn(&Path)>> =
@@ -145,16 +149,35 @@ pub fn move_exact(source: &Path, dest: &Path) -> std::io::Result<MoveKind> {
     }
 }
 
-/// Reserve a unique hidden sibling path beside `path` for staged cross-device
-/// publication or source removal.
-fn unique_stage_path(path: &Path, tag: &str) -> std::io::Result<PathBuf> {
+/// Reserve a unique hidden sibling path beside `path` for staging what is
+/// published there.
+fn unique_stage_path(path: &Path) -> std::io::Result<PathBuf> {
+    let pid = std::process::id();
+    unique_sibling(path, |seq| format!(".croft-move-dst-{pid}-{seq}").into())
+}
+
+/// Reserve a unique sibling path to park the source `path` at. It carries the
+/// source's name in plain sight: were croft to end before it is retired, this
+/// is where the user finds the original.
+fn unique_parked_path(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default();
+    unique_sibling(path, |seq| {
+        let mut parked = name.to_owned();
+        parked.push(format!(".croft-moving-{seq}"));
+        parked
+    })
+}
+
+fn unique_sibling(
+    path: &Path,
+    name: impl Fn(u64) -> std::ffi::OsString,
+) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or(Path::new("."));
-    let pid = std::process::id();
     for _ in 0..64 {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".croft-{tag}-{pid}-{seq}"));
+        let candidate = dir.join(name(seq));
         if std::fs::symlink_metadata(&candidate).is_err() {
             return Ok(candidate);
         }
@@ -173,13 +196,12 @@ fn unique_stage_path(path: &Path, tag: &str) -> std::io::Result<PathBuf> {
 /// The parked source is deleted only while it still matches the copy and no
 /// program has any of it open for writing. One saved to during the copy goes
 /// back to its place and the move fails. Where the system can't say who has a
-/// file open (macOS, some network filesystems), the source goes to the Trash
-/// instead, so a save made through a handle opened earlier is still there; on
+/// file open (macOS, some network filesystems), and for a folder, which no
+/// system says who is working in, the source goes to the Trash instead, so a
+/// save made through a handle opened earlier is still there; on
 /// Android, whose Trash may be on yet another filesystem, the move fails.
 pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()> {
-    let source_meta = std::fs::symlink_metadata(source)?;
-    let source_is_dir = source_meta.file_type().is_dir();
-    let dest_stage = unique_stage_path(dest, "move-dst")?;
+    let dest_stage = unique_stage_path(dest)?;
     if let Err(err) = copy_recursive_exclusive(source, &dest_stage) {
         let _ = remove_recursive(&dest_stage);
         return Err(err);
@@ -190,7 +212,7 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
     }
     // Move `source` aside before publishing `dest` so a read-only source parent
     // fails cleanly before `dest` ever appears.
-    let src_stage = match unique_stage_path(source, "move-src") {
+    let src_stage = match unique_parked_path(source) {
         Ok(p) => p,
         Err(err) => {
             let _ = remove_recursive(&dest_stage);
@@ -233,20 +255,15 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
         let trashed = new_and_rename::rename_noreplace(&src_stage, source)
             .map_err(|e| std::io::Error::other(format!("{e}; {}", src_stage.display())))
             .and_then(|()| trash_source(source));
-        if trashed.is_err() && std::fs::symlink_metadata(source).is_ok() {
-            let _ = remove_recursive(dest);
-        }
-        return trashed;
+        return match trashed {
+            Err(err) if std::fs::symlink_metadata(source).is_ok() => {
+                Err(withdraw_copy(dest, source, err))
+            }
+            other => other,
+        };
     }
-    // Single-entry `remove_file` is atomic: if removing the parked non-directory
-    // source fails, `src_stage` is still intact, so roll back `dest` and restore
-    // `source` cleanly for retries. For directories, `dest` is already complete
-    // and `source` has been vacated; leave the completed move in place rather
-    // than stranding retries behind an occupied `dest` or deleting the intact copy.
-    if let Err(err) = remove_recursive(&src_stage)
-        && !source_is_dir
-    {
-        let _ = remove_recursive(dest);
+    if let Err(err) = std::fs::remove_file(&src_stage) {
+        let err = withdraw_copy(dest, &src_stage, err);
         if new_and_rename::rename_noreplace(&src_stage, source).is_err() {
             return Err(std::io::Error::other(format!(
                 "{err}; the original is in {}",
@@ -256,6 +273,35 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
         return Err(err);
     }
     Ok(())
+}
+
+/// Take back the copy published at `dest`, as its `original` could not be
+/// retired with `err`. By now others can have changed or replaced what is
+/// there: it is deleted only while it still holds what `original` does with no
+/// program known to write to it, and otherwise goes to the Trash or stays.
+fn withdraw_copy(dest: &Path, original: &Path, err: std::io::Error) -> std::io::Error {
+    let Ok(stage) = unique_stage_path(dest) else {
+        return copy_left(err, dest);
+    };
+    if new_and_rename::rename_noreplace(dest, &stage).is_err() {
+        return copy_left(err, dest);
+    }
+    let mut files = SourceFiles::default();
+    if settled_copy(&stage, original, &mut files).unwrap_or(false) && !files.maybe_open {
+        let _ = remove_recursive(&stage);
+        return err;
+    }
+    if new_and_rename::rename_noreplace(&stage, dest).is_err() {
+        return copy_left(err, &stage);
+    }
+    if trash_keeps_open_files() && trash_source(dest).is_ok() {
+        return err;
+    }
+    copy_left(err, dest)
+}
+
+fn copy_left(err: std::io::Error, at: &Path) -> std::io::Error {
+    std::io::Error::other(format!("{err}; the copy is in {}", at.display()))
 }
 
 /// Whether a file moved to the Trash stays the one a program has open. Croft's
@@ -272,6 +318,10 @@ fn trash_keeps_open_files() -> bool {
 fn trash_source(source: &Path) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-hooks"))]
     {
+        if let Some(hook) = TRASH_FAILS.take() {
+            hook(source);
+            return Err(std::io::Error::other("no Trash (in a test)"));
+        }
         let dir = std::env::temp_dir().join(format!("croft-test-trash-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         std::fs::rename(source, unique_destination_in(&dir, source))
@@ -287,7 +337,8 @@ struct SourceFiles {
     /// kernel makes a program that would open it wait.
     held: Vec<std::fs::File>,
     /// Whether a program may have one open, for all the system says, or one
-    /// more file than can be held.
+    /// more file than can be held, or may be adding to a folder: one working
+    /// in it needs no name to, and no system tells.
     maybe_open: bool,
 }
 
@@ -311,6 +362,7 @@ fn settled_copy(original: &Path, copy: &Path, files: &mut SourceFiles) -> std::i
         if inside != names(copy)? {
             return Ok(false);
         }
+        files.maybe_open = true;
         for name in inside {
             if !settled_copy(&original.join(&name), &copy.join(&name), files)? {
                 return Ok(false);
@@ -405,12 +457,28 @@ fn copy_recursive_exclusive(source: &Path, dest: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(source)?;
     let ft = meta.file_type();
     if ft.is_dir() {
+        // Croft's alone until all is in it, then as open as the source is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(0o700).create(dest)?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir(dest)?;
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
             let from = entry.path();
             let to = dest.join(entry.file_name());
             copy_recursive_exclusive(&from, &to)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // The owner's rights stay whole, so that the copy can be moved and
+            // cleaned up, and so does what the folder it is in passes on.
+            let passed_on = std::fs::metadata(dest)?.permissions().mode() & 0o7000;
+            let mode = meta.permissions().mode() & 0o777 | 0o700 | passed_on;
+            let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode));
         }
         Ok(())
     } else if ft.is_symlink() {
@@ -440,10 +508,12 @@ fn copy_recursive_exclusive(source: &Path, dest: &Path) -> std::io::Result<()> {
         ))
     } else {
         let mut reader = std::fs::File::open(source)?;
-        let mut writer = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // No one else's to open before it has the source's permissions.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut writer = opts.open(dest)?;
         if let Err(err) = std::io::copy(&mut reader, &mut writer) {
             drop(writer);
             let _ = std::fs::remove_file(dest);

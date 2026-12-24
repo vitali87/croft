@@ -3401,6 +3401,7 @@ impl App {
         self.pending_file_move = Some(PendingFileMove {
             request_id,
             op,
+            sources: explorer_undo::MoveSources::capture(renames.iter().map(|r| r.old.clone())),
             renames,
             deadline: std::time::Instant::now() + FILE_MOVE_DEADLINE,
             baseline: self.edit_seqs_in_every_group(),
@@ -3440,6 +3441,15 @@ impl App {
         mut pending: PendingFileMove,
         edits: Vec<(PathBuf, Vec<crate::widgets::editor::TextSpanEdit>)>,
     ) {
+        // Another file has come to the path meanwhile, by an undo for one. It
+        // was never picked to move, and the edits are for its predecessor.
+        if let Some(path) = pending.sources.replaced() {
+            self.status = format!(
+                "Nothing moved: {} was replaced while the server was working",
+                self.status_path(path)
+            );
+            return;
+        }
         let revision = self.explorer_undo.revision();
         if !self.run_file_move(pending.op) {
             return;
