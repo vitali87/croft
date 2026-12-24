@@ -3183,8 +3183,13 @@ fn workspace_undo_handles_code_action_disk_reloads_cas_touched_and_vim_cleanup()
 
     // 2. Open the formerly closed file before workspace undo, undo all 2 files,
     //    and confirm pressing Undo again in that tab does NOT restore `new_sym`.
+    //    Steps it holds from before the undo, here an edit typed, taken back
+    //    and saved, contain `new_sym` too and must not bring it back either.
     app.editor.open_pinned(&closed_f).unwrap();
-    app.undo_active_editor();
+    app.editor.insert_char('x');
+    app.editor.backspace();
+    app.editor.save_to_disk().unwrap();
+    app.undo_last_refactoring();
     assert!(matches!(
         app.list_picker.as_ref().map(|p| p.purpose),
         Some(ListPurpose::WorkspaceUndo(_))
@@ -3268,10 +3273,9 @@ fn workspace_undo_handles_code_action_disk_reloads_cas_touched_and_vim_cleanup()
     );
 }
 
-/// #990: a rename reaches a hard-linked file through every one of its names,
-/// but undo refuses to write it unsafely: the files already undone are put
-/// back, and one saved by another program meanwhile keeps that save and is
-/// named.
+/// #990: a file with another hard link can't be swapped safely, so neither a
+/// rename nor its undo writes it, or leaves the other files half done. One
+/// saved by another program while being put back keeps that save and is named.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn workspace_undo_refuses_a_hard_linked_file_and_puts_the_others_back() {
@@ -3296,13 +3300,17 @@ fn workspace_undo_refuses_a_hard_linked_file_and_puts_the_others_back() {
         }];
         (path.to_path_buf(), edits)
     };
-    app.apply_rename_edits(&[edit(&plain), edit(&linked)])
-        .unwrap();
+    let edits = [edit(&plain), edit(&linked)];
+    let refusal = app.apply_rename_edits(&edits).unwrap_err().to_string();
+    assert!(refusal.contains("Open it in a tab"), "{refusal}");
     assert_eq!(
         [read(&plain), read(&linked), read(&alias)],
-        ["new\n", "new\n", "new\n"]
+        ["old\n", "old\n", "old\n"]
     );
 
+    std::fs::remove_file(&alias).unwrap();
+    app.apply_rename_edits(&edits).unwrap();
+    std::fs::hard_link(&linked, &alias).unwrap();
     app.undo_last_refactoring();
     app.confirm_list_picker();
     assert!(

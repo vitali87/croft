@@ -1298,10 +1298,11 @@ impl Editor {
             self.undo_step_id = next_undo_step_id();
             self.mirrored_step = None;
         } else {
-            // Workspace history already owns the transition back to `before`;
-            // pushing `before` onto `undo_stack` would make the next Ctrl+Z
-            // resurrect the undone refactoring in this file alone (#990).
-            self.undo_stack = undo;
+            // The file was closed when the refactoring reached it, so every
+            // step in this tab holds text from the other side of the undo or
+            // redo that just ran: stepping back into one would take the
+            // refactoring back in this file alone (#990).
+            self.undo_stack.clear();
             self.redo_stack.clear();
             self.undo_step_id = next_undo_step_id();
             self.mirrored_step = None;

@@ -164,9 +164,9 @@ fn swap_contents(
 /// one file can't be written, the earlier ones are swapped back the same way,
 /// and any that can't be is reported.
 ///
-/// A file that can't be swapped (a hard link, a filesystem without the call)
-/// is never written by undo or redo. A new edit still has to reach it, as any
-/// save does, so there it is checked, kept in local history and written.
+/// A file that can't be swapped (it has other hard links, say) is refused, so
+/// the whole edit is. One made for the first time can still be made with the
+/// file open in a tab, where it changes the buffer.
 fn write_changes(
     files: &[&Change],
     history_root: &Path,
@@ -185,27 +185,10 @@ fn write_changes(
         let mut unrecovered = Vec::new();
         let cause = match swap_contents(&file.path, &file.current, &file.target, history_root) {
             Ok(Outcome::Replaced) => continue,
-            Ok(Outcome::Refused(_)) if direction == Direction::Apply => {
-                if !file.matches_disk(&file.current) {
-                    String::from("file changed during workspace edit")
-                } else if !keep_version(history_root, &file.path, &file.current) {
-                    String::from("its text could not be kept in local history")
-                } else {
-                    match crate::prefs::replace_file_contents(&file.path, &file.target) {
-                        Ok(()) => continue,
-                        Err(e) => {
-                            // Half written. What is there now may include
-                            // someone's save, so nothing goes over it: the old
-                            // text is in local history.
-                            if e.touched {
-                                unrecovered.push(file.path.clone());
-                            }
-                            e.error.to_string()
-                        }
-                    }
-                }
+            Ok(Outcome::Refused(why)) if direction == Direction::Apply => {
+                format!("can't be replaced safely, {why}. Open it in a tab and try again")
             }
-            Ok(Outcome::Refused(why)) => format!("can't be replaced safely: {why}"),
+            Ok(Outcome::Refused(why)) => format!("can't be replaced safely, {why}"),
             Ok(Outcome::Changed { stranded: None }) => {
                 String::from("file changed during workspace edit")
             }
