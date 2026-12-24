@@ -114,7 +114,7 @@ pub fn build_dotnet_program(csproj: &Path) -> Result<PathBuf, String> {
         String::from("dotnet SDK not found on PATH — install .NET from https://dot.net")
     })?;
     let project_dir = csproj.parent().unwrap_or_else(|| Path::new("."));
-    let output = std::process::Command::new(&dotnet)
+    let output = crate::proc::command_at("dotnet", &dotnet)
         .args(["build", "-c", "Debug", "--nologo"])
         .arg(csproj)
         .current_dir(project_dir)

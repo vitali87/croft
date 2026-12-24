@@ -34,6 +34,16 @@ pub struct Mapping {
     pub note: &'static str,
 }
 
+/// A built-in language server and the VS Code extension it covers.
+const fn builtin_lsp(vscode: &'static str, croft: &'static str, note: &'static str) -> Mapping {
+    Mapping {
+        vscode,
+        croft,
+        status: Status::Builtin,
+        note,
+    }
+}
+
 /// The curated table.
 pub const TABLE: &[Mapping] = &[
     Mapping {
@@ -138,12 +148,11 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no CMake syntax support yet",
     },
-    Mapping {
-        vscode: "ms-vscode.makefile-tools",
-        croft: "lsp-makefile",
-        status: Status::Builtin,
-        note: "Makefile editing via make-ls on PATH. Run make through tasks or the terminal.",
-    },
+    builtin_lsp(
+        "ms-vscode.makefile-tools",
+        "lsp-makefile",
+        "Makefile editing via make-ls on PATH. Run make through tasks or the terminal.",
+    ),
     Mapping {
         vscode: "ms-vscode.vscode-typescript-next",
         croft: "lsp-typescript",
@@ -276,30 +285,22 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no PowerShell support",
     },
-    Mapping {
-        vscode: "ms-dotnettools.csharp",
-        croft: "lsp-csharp",
-        status: Status::Builtin,
-        note: "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg.",
-    },
-    Mapping {
-        vscode: "ms-dotnettools.csdevkit",
-        croft: "lsp-csharp",
-        status: Status::Builtin,
-        note: "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg. The project manager is separate.",
-    },
-    Mapping {
-        vscode: "redhat.java",
-        croft: "lsp-java",
-        status: Status::Builtin,
-        note: "Java editing via jdtls on PATH.",
-    },
-    Mapping {
-        vscode: "vscjava.vscode-java-pack",
-        croft: "lsp-java",
-        status: Status::Builtin,
-        note: "Java editing via jdtls on PATH. Other tools in the pack are separate.",
-    },
+    builtin_lsp(
+        "ms-dotnettools.csharp",
+        "lsp-csharp",
+        "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg.",
+    ),
+    builtin_lsp(
+        "ms-dotnettools.csdevkit",
+        "lsp-csharp",
+        "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg. The project manager is separate.",
+    ),
+    builtin_lsp("redhat.java", "lsp-java", "Java editing via jdtls on PATH."),
+    builtin_lsp(
+        "vscjava.vscode-java-pack",
+        "lsp-java",
+        "Java editing via jdtls on PATH. Other tools in the pack are separate.",
+    ),
     Mapping {
         vscode: "dart-code.dart-code",
         croft: "",
@@ -324,12 +325,11 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no Kubernetes integration",
     },
-    Mapping {
-        vscode: "ms-azuretools.vscode-docker",
-        croft: "lsp-docker",
-        status: Status::Builtin,
-        note: "Dockerfile editing via docker-langserver on PATH. Use the terminal to manage containers.",
-    },
+    builtin_lsp(
+        "ms-azuretools.vscode-docker",
+        "lsp-docker",
+        "Dockerfile editing via docker-langserver on PATH. Use the terminal to manage containers.",
+    ),
     Mapping {
         vscode: "ms-vscode-remote.remote-ssh",
         croft: "croft remote",
