@@ -225,7 +225,7 @@ impl DapSession {
             goto_targets_pending: None,
             goto_state: GotoState::Idle,
             exception_filters: vec![String::from("uncaught")],
-            pending_raised: None,
+            pending_exceptions: ExceptionPrefs::default(),
             known_thread: None,
             capabilities: Value::Null,
             function_breakpoints: Vec::new(),

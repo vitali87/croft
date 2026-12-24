@@ -311,7 +311,7 @@ Every choice except the side-bar / panel visibility persists across launches in 
 | Debug: Restart | `Shift`+`Cmd`+`F5` | Restart the active debug session |
 | Debug: Add Conditional Breakpoint | `Shift`+`F9` | Add or edit a conditional breakpoint at the cursor |
 | Debug: Add Logpoint | `Shift`+`Alt`+`F9` | Add or edit a logpoint at the cursor: prints the message (`{expr}` interpolates) instead of pausing |
-| Debug: Toggle Break on Raised Exceptions | `Alt`+`F9` | Break on raised (not just uncaught) exceptions |
+| Debug: Toggle Break on Raised Exceptions | `Alt`+`F9` | Toggle before F5 or while debugging. Croft remembers the choice for this workspace. Select individual filters under BREAKPOINTS |
 | Debug: Attach to Python Process | `Ctrl`+`F5` | Pick a running CPython 3.14+ process and attach a `pdb` REPL in a croft terminal, using `sudo` when the OS requires it |
 | Preferences: Color Theme | `Cmd`+`K` `Cmd`+`T` | Pick the active color theme (also via the settings gear) |
 | Session: Participants | `Cmd`+`K` `A` | List who is attached to this multiplayer session (docs/MULTIPLAYER.md); pick one to grant/revoke write control or disconnect. The status bar shows an "N attached" badge |

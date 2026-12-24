@@ -3132,6 +3132,10 @@ impl App {
                         self.gesture = Some(Gesture::Scrollbar(Bar::RunDebug));
                         return;
                     }
+                    if let Some(id) = self.run_debug.exception_filter_at(m.row) {
+                        self.toggle_exception_filter(&id);
+                        return;
+                    }
                     if let Some((index, remove)) = self.run_debug.breakpoint_at(m.column, m.row) {
                         self.breakpoint_list_click(index, remove);
                         return;

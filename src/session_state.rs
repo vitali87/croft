@@ -103,6 +103,12 @@ pub struct SessionState {
     /// User-entered expressions only. Values and change highlights belong to a stop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_expressions: Vec<String>,
+    /// Exception breakpoints can be set before the first F5 (#975).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::dap::session::ExceptionPrefs::is_empty"
+    )]
+    pub exception_prefs: crate::dap::session::ExceptionPrefs,
 }
 
 impl SessionState {
@@ -444,6 +450,7 @@ mod tests {
             breakpoints: Default::default(),
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
+            exception_prefs: Default::default(),
         };
         state.save(&path).expect("save");
         let loaded = SessionState::load(&path).expect("load");
@@ -487,6 +494,7 @@ mod tests {
             breakpoints: Default::default(),
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
+            exception_prefs: Default::default(),
         };
         let json = serde_json::to_string(&state).expect("serialize");
         assert!(

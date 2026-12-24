@@ -43,6 +43,7 @@ impl App {
                 .collect(),
             function_breakpoints: self.function_breakpoints.clone(),
             watch_expressions: self.watch_exprs.clone(),
+            exception_prefs: self.debug.exception_prefs.clone(),
         }
     }
 
@@ -172,10 +173,22 @@ impl App {
         self.reset_watch_runtime();
         self.function_breakpoints.clear();
         self.debug.temp_breakpoint = None;
+        self.debug.exception_prefs = Default::default();
+        self.debug.exception_prefs_changed = false;
         self.sync_breakpoint_list();
     }
 
     pub(super) fn restore_debug_marks(&mut self, state: &SessionState) {
+        if !self.debug.exception_prefs_changed {
+            self.debug
+                .exception_prefs
+                .clone_from(&state.exception_prefs);
+            for session in self.debug.sessions.iter_mut() {
+                if session.capabilities.is_null() {
+                    session.apply_initial_exception_prefs(&self.debug.exception_prefs);
+                }
+            }
+        }
         for (path, bps) in &state.breakpoints {
             // An edit made while the saved session was loading wins.
             if self.breakpoint_source(path).is_none() {
@@ -296,6 +309,7 @@ impl MarkSnapshot {
             previous.breakpoints = state.breakpoints;
             previous.function_breakpoints = state.function_breakpoints;
             previous.watch_expressions = state.watch_expressions;
+            previous.exception_prefs = state.exception_prefs;
             return previous.save(file);
         }
         state.save(file)

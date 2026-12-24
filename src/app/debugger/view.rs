@@ -210,6 +210,7 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char(' ') => match row.kind {
                 DebugRowKind::Breakpoint { index, .. } => self.breakpoint_list_click(index, false),
+                DebugRowKind::ExceptionFilter { id, .. } => self.toggle_exception_filter(&id),
                 _ => self.debug_panel_click(idx),
             },
             // Delete removes, as VS Code's Delete (Cmd+Backspace on a Mac)
@@ -431,7 +432,7 @@ impl App {
             return (
                 true,
                 status,
-                breakpoint_section_rows(&self.breakpoint_items()),
+                breakpoint_section_rows(&self.exception_filter_items(), &self.breakpoint_items()),
             );
         }
         let mut rows = Vec::new();
@@ -591,7 +592,10 @@ impl App {
             }
         }
         // Last, so `sync_breakpoint_list` can swap it without a rebuild.
-        rows.extend(breakpoint_section_rows(&self.breakpoint_items()));
+        rows.extend(breakpoint_section_rows(
+            &self.exception_filter_items(),
+            &self.breakpoint_items(),
+        ));
         let status = self
             .run_debug
             .feedback
@@ -708,6 +712,9 @@ impl App {
                 if let Some(session) = self.debug.sessions.focused_mut() {
                     session.toggle_expensive_scope(index);
                 }
+            }
+            DebugRowKind::ExceptionFilter { id, .. } => {
+                self.toggle_exception_filter(&id);
             }
             _ => {}
         }

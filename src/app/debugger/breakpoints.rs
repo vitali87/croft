@@ -240,7 +240,9 @@ impl App {
         let names = self.function_breakpoints.clone();
         let mut refused = false;
         for session in self.debug.sessions.iter_mut() {
-            if session.supports("supportsFunctionBreakpoints") {
+            // Saved marks can arrive between F5 and the initialize response.
+            // Stash them as we do on launch until configuration starts.
+            if session.capabilities.is_null() || session.supports("supportsFunctionBreakpoints") {
                 session.set_function_breakpoints(names.clone());
             } else {
                 refused = true;
@@ -366,27 +368,72 @@ impl App {
         self.share_breakpoints(&path, line);
     }
 
-    /// Toggle "break on raised exceptions" for the active session, with the
-    /// filter id this adapter uses for it (#1426). `uncaught` stays on so
-    /// unhandled exceptions still pause. No-op without a session.
+    fn exception_choices_changed(&mut self) {
+        self.debug.exception_prefs_changed = true;
+        self.schedule_marks_save();
+        self.sync_breakpoint_list();
+    }
+
+    /// Toggle the workspace choice before F5 or change all live members
+    /// together. Each adapter uses its own ids for raised exceptions.
     pub fn debug_toggle_raised_exceptions(&mut self) {
-        let Some(session) = self.debug.sessions.focused_mut() else {
-            self.status = String::from("Start debugging first to set exception breakpoints");
-            return;
+        let (on, uncaught) = if let Some(session) = self.debug.sessions.focused_mut() {
+            let Some(on) = session.toggle_raised_exceptions() else {
+                self.status = String::from(
+                    "This debugger has no filter for raised exceptions; exception breakpoints are unchanged",
+                );
+                return;
+            };
+            let uncaught = session.has_exception_filter("uncaught");
+            let focus = self.debug.sessions.focused_index();
+            for (i, other) in self.debug.sessions.iter_mut().enumerate() {
+                if i != focus {
+                    other.set_raised_exceptions(on);
+                }
+            }
+            (on, uncaught)
+        } else {
+            let prefs = &self.debug.exception_prefs;
+            (
+                !prefs.raised.unwrap_or(false),
+                prefs.uncaught.unwrap_or(true),
+            )
         };
-        let Some(on) = session.toggle_raised_exceptions() else {
-            self.status = String::from(
-                "This debugger has no filter for raised exceptions; exception breakpoints are unchanged",
-            );
-            return;
-        };
-        let uncaught = session.has_exception_filter("uncaught");
+        self.debug.exception_prefs.set_raised(on);
+        self.exception_choices_changed();
         self.status = String::from(match (on, uncaught) {
             (true, true) => "Breaking on raised exceptions (and uncaught)",
             (true, false) => "Breaking on raised exceptions",
             (false, true) => "Breaking on uncaught exceptions only",
             (false, false) => "No longer breaking on raised exceptions",
         });
+    }
+
+    /// Resolve the drawn id against the current adapter again. A click
+    /// queued while changing sessions must not toggle a different filter.
+    pub(in crate::app) fn toggle_exception_filter(&mut self, id: &str) {
+        let Some(item) = self
+            .exception_filter_items()
+            .into_iter()
+            .find(|f| f.id == id)
+        else {
+            return;
+        };
+        if crate::dap::session::is_raised_filter_id(id) {
+            self.debug_toggle_raised_exceptions();
+            return;
+        }
+        let on = !item.enabled;
+        self.debug.exception_prefs.set_filter(id, on);
+        for session in self.debug.sessions.iter_mut() {
+            session.set_exception_filter_enabled(id, on);
+        }
+        self.exception_choices_changed();
+        self.status = if on {
+            format!("Breaking on {}", item.label)
+        } else {
+            format!("Stopped breaking on {}", item.label)
+        };
     }
 
     /// Send `path`'s current breakpoints to every debug session.
