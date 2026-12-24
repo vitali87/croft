@@ -668,7 +668,7 @@ impl WorkerState {
         let Some(lang) = path_and_first_line_to_language(path, text) else {
             return false;
         };
-        let root = project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
+        let root = self.project_root_for(path, lang);
         let key = self.client_key(lang, &root);
         match self.clients.get(&key) {
             Some(clients) if !clients.is_empty() => true,
