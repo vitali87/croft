@@ -843,37 +843,47 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 The toggle works from any pane and stays on as you switch files. It is saved as `vim_mode` in `config.json`; Settings has the same switch as **Editor: Vim Mode**, and `croft import-vscode` turns it on when VSCodeVim is installed.
 
-A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL` purple) and the active `:`/`/` line show in the status bar. `Cmd`/`Ctrl` shortcuts keep working in Normal mode.
+A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL`, `V-LINE` or `V-BLOCK` purple) and the active `:`/`/` line show in the status bar. `Cmd` shortcuts keep working in Normal mode. In Normal or Visual mode, Vim handles `Ctrl` with `O`, `I`, `D`, `U`, `F`, `B`, `E`, `Y`, `R` or `V`.
 
 | Keys | Action |
 |------|--------|
 | `i` `a` `I` `A` `o` `O` | Enter Insert mode (at cursor, after, first non-blank, end of line, open below, open above) |
-| `Esc` | Leave Insert/Visual; clear a pending operator or count |
+| `Esc` | Leave Insert or Visual mode, or cancel a pending command |
 | `h` `j` `k` `l`, arrows | Move by one cell |
 | `w` `b` `e` | Word forward / back / end |
 | `0` `^` `$` | Line start / first non-blank / line end |
-| `gg` `G` `{n}G` | File start / file end / absolute line |
+| `gg` `G` `{n}G`, `%` | Jump to the start of the file, its end, a line number or the matching bracket |
 | `f`/`t`/`F`/`T` `{char}`, `;` `,` | Find char on the line, repeat / repeat-reversed |
 | `{n}` prefix | Count for the next motion or operator (`3j`, `2dw`, `5G`) |
-| `x` | Delete `{count}` chars under the cursor |
-| `d` `y` `c` + motion / text object | Delete / yank / change over a motion (`dw`, `d$`, `dfx`) or text object (`diw`, `ciw`, `daw`). `cw` on a word keeps the space after it |
+| `x`, `r{c}`, `J`, `D`, `C`, `s`, `S`, `Y`, `~` | Delete char, replace char(s), join lines, delete/change to EOL, substitute char/line, yank line, toggle char case |
+| `d` `y` `c` + motion / text object | Delete / yank / change over a motion (`dw`, `d$`, `dfx`, `d%`, `d'a`) or text object. `cw` on a word keeps the space after it |
+| `>` `<` (`>>` `<<` or + motion / object) | Indent / dedent lines |
+| `gU` `gu` `g~` (`gUU` `guu` `g~~` or + motion / object) | Uppercase / lowercase / toggle case |
+| Text objects (`i`/`a` + char, in operator-pending or Visual) | `w` `W` (word/WORD), `"` `'` `` ` `` (quotes), `(` `)` `b` `{` `}` `B` `[` `]` `<` `>` (brackets), `p` (paragraph), `s` (sentence), `t` (HTML/XML tag). The status bar reports unsupported objects |
 | `dd` `yy` `cc` | Linewise delete / yank / change |
-| `p` `P` | Paste after / before |
-| `u` | Undo. A change and everything typed before its `Esc` undo as one step |
-| `Ctrl`+`r` | Redo |
-| `v` `V` | Charwise / linewise Visual; a motion extends, `d` `y` `c` operate |
-| `/` `?` then `Enter`, `n` `N` | Search forward / back, jump to next / previous match |
-| `:w` `:q` `:wq` `:x` `:q!` `:qa`, `:{n}` | Write, close tab, write-and-close, quit-all, or jump to line n. `:q` and `:qa` ask about unsaved changes; `:q!` and `:qa!` discard them without asking |
+| `"{reg}` (`a`–`z`, `A`–`Z`, `+`, `*`, `"`, `_`, `0`), `p` `P` | Choose a register for yank, delete, change or paste. Use `p` to paste after the cursor and `P` to paste before it |
+| `m{a-zA-Z}`, `'{m}` `` `{m} `` `''` | Set a mark or jump to its line, its exact column or the previous jump position |
+| `u`, `Ctrl`+`r` | Undo or redo a change, including text typed through `Esc`, in one step |
+| `.`, `{n}.` | Repeat the last Normal-mode edit. A count overrides the operator count |
+| `Ctrl`+`v`, then a motion | Select a rectangle in screen columns. Use `I` or `A` to type at its edges, `d` or `c` to delete or change, `y` to copy rows, `r{c}` to replace or `Esc` to cancel |
+| `v` `V`, `o`, `gv` | Start character or line selection and extend with a motion or text object. `o` swaps ends and `gv` restores the selection. Apply `d` `y` `c` `r{c}` `J` `>` `<` `U` `u` or `~` |
+| `/` `?` then `Enter`, `*` `#`, `n` `N` | Search forward / back, whole-word under cursor forward / back, next / previous match |
+| `Ctrl`+`o` / `Ctrl`+`i` | Jump back / forward in navigation history |
+| `Ctrl`+`d` / `Ctrl`+`u`, `Ctrl`+`f` / `Ctrl`+`b`, `Ctrl`+`e` / `Ctrl`+`y` | Scroll half page / full page / single line down or up |
+| `:w` `:w {file}` `:wa` `:e` `:e {file}` `:q` `:wq` `:x` `:q!` `:qa` `:qa!` | Write, save as, save all, Quick Open or open file, close tab, write-and-close, quit-all. `:q` and `:qa` ask about unsaved changes. `:q!` and `:qa!` discard them without asking |
+| `:sp` `:vs`, `:bn` `:bp`, `:{n}` `:$` | Split horizontal / vertical, next / previous tab, jump to line n or end of file |
+| `:[range]s/pat/rep/[g][i][n]`, `:[range]g/pat/d`, `:[range]d`, `:noh` | Regex substitute (`%`, `.`, `$`, `'m`, `3,5`), global delete, range delete, clear search highlight |
+| `:set` | Show the active options. Set one or more with `:set wrap number expandtab ts=4` |
 
-* The toggle works with no file open, and the next launch starts in the mode you left.
-
-* `u`: `cw`…, `ciw`…, `cc`…, `o`…, `i`… each undo as one step.
+* For example, type `ci"WINTER` inside a quoted string and press `Esc`. The quotes remain. Press `u` to restore the original text or move to another string and press `.` to repeat the edit.
 
 * `:wq` whose write did not land asks about unsaved changes, as `Cmd+W` and `Ctrl+q` do.
 
-Not supported: `.` (repeat the last change) and `>>` / `<<` (indent). Pressing them says so in the status bar.
+* `.` remembers a Normal-mode edit and simple Insert typing through `Esc`. Motions, shortcuts and more than 16,384 keys during Insert cancel recording. Visual edits clear repeat. Terminal, palette and Ex commands are excluded.
+* `:set` changes the running session. `number`, `nonumber` and `relativenumber` affect all views. `wrap`, `nowrap`, `expandtab`, `noexpandtab` and `tabstop=1` through `tabstop=16` apply to the active editor. `shiftwidth` and `tabstop` share Croft's indentation width. Short forms include `nu`, `rnu`, `et`, `ts` and `sw`.
+* `:s` and `:g` use the same Vim regex syntax as `/`. Use `:s//new/` to reuse the last search pattern.
 
-When vim mode is on it supersedes the always-on `Cmd`+`d` `d` / `Cmd`+`g` `g` chords; turn it off to get those back.
+Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords again.
 
 ## Editor: previews
 

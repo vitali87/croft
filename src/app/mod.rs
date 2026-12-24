@@ -68,6 +68,8 @@ mod terminal_panes;
 mod terminal_tools;
 mod tick;
 mod viewers;
+mod vim_ops;
+mod vim_repeat;
 mod welcome;
 mod welcome_screen;
 mod workbench;
@@ -3095,6 +3097,8 @@ pub struct App {
     /// Whether the active visual selection is linewise (`V`), so the pending
     /// visual operator deletes/yanks whole lines.
     vim_visual_line: bool,
+    /// Extended Vim state (registers, marks, `gv` selection, untitled jumps).
+    vim_extra: vim_ops::VimAppState,
     shortcuts_modal: Option<crate::widgets::shortcuts::ShortcutsModal>,
     /// The Settings editor (#612).
     settings_editor: Option<crate::widgets::settings_editor::SettingsEditor>,
@@ -4548,6 +4552,7 @@ impl App {
             vim: crate::vim::VimState::new(),
             vim_last_find: None,
             vim_visual_line: false,
+            vim_extra: vim_ops::VimAppState::default(),
             shortcuts_modal: None,
             settings_editor: None,
             status_hits: StatusHitAreas::default(),
