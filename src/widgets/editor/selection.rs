@@ -164,6 +164,10 @@ impl Editor {
     /// keeps the content a plausible tag word — anything else clears
     /// the set rather than corrupt text far from the caret.
     pub fn mirror_linked_edit(&mut self) -> bool {
+        if self.has_multi_cursor() {
+            self.clear_linked_ranges();
+            return false;
+        }
         if self.linked_ranges.len() < 2 || self.edit_seq == self.linked_seq {
             return false;
         }
@@ -256,15 +260,12 @@ impl Editor {
             (r.row, std::cmp::Reverse(r.start))
         });
         let mut cursor_shift: isize = 0;
-        // Pending stops after `sess.anchor + sess.cur_len` still sit in
-        // pre-source-edit coordinates until `snippet_next()` adds the source
-        // edit's cumulative growth. Capture that deferred shift once before
-        // mirroring siblings (it stays invariant when both `cursor_col` and
-        // `sess.anchor.1` shift together) so boundary checks compare in the
-        // same live-buffer coordinates (#1077).
+        // Tab accounts for the active stop's own growth. Here, move
+        // pending ranges only for a linked sibling that the server edits.
         let deferred_source_shift = self.snippet.as_ref().map_or(0, |sess| {
-            if self.cursor_row == sess.anchor.0 {
-                (self.cursor_col as isize - sess.anchor.1 as isize) - sess.cur_len as isize
+            let end = sess.current[0].head;
+            if self.cursor_row == end.0 {
+                self.cursor_col as isize - end.1 as isize
             } else {
                 0
             }
@@ -294,22 +295,26 @@ impl Editor {
             if sibling_delta != 0
                 && let Some(sess) = self.snippet.as_mut()
             {
-                let anchor_row = sess.anchor.0;
-                let anchor_end = sess.anchor.1 + sess.cur_len;
-                if sess.anchor.0 == r.row && sess.anchor.1 >= old_end {
-                    sess.anchor.1 = (sess.anchor.1 as isize + sibling_delta).max(0) as usize;
-                }
-                for s in sess.stops.iter_mut() {
-                    if s.0 == r.row {
-                        let live_col = if s.0 == anchor_row && s.1 >= anchor_end {
-                            (s.1 as isize + deferred_source_shift).max(0) as usize
+                let end = sess.current[0].head;
+                let shift = |point: &mut (usize, usize), pending: bool| {
+                    if point.0 == r.row {
+                        let live_col = if pending && point.0 == end.0 && point.1 >= end.1 {
+                            point.1.saturating_add_signed(deferred_source_shift)
                         } else {
-                            s.1
+                            point.1
                         };
                         if live_col >= old_end {
-                            s.1 = (s.1 as isize + sibling_delta).max(0) as usize;
+                            point.1 = point.1.saturating_add_signed(sibling_delta);
                         }
                     }
+                };
+                for s in &mut sess.current {
+                    shift(&mut s.anchor, false);
+                    shift(&mut s.head, false);
+                }
+                for s in sess.stops.iter_mut().flatten() {
+                    shift(&mut s.anchor, true);
+                    shift(&mut s.head, true);
                 }
             }
         }
@@ -756,6 +761,7 @@ impl Editor {
             first.truncate(from);
             let to = char_byte(&last, ec);
             first.push_str(&last[to..]);
+            self.lsp_multiline_pending = true;
         }
         self.cursor_row = sr;
         self.cursor_col = sc;

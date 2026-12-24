@@ -15,16 +15,15 @@ pub mod failure_site;
 pub mod gotest;
 pub mod locate;
 pub mod model;
+pub mod nodetest;
 pub mod parse;
 pub mod registry;
 pub mod watch;
 pub mod worker;
 
-/// Status-bar message for a run gesture refused because no enabled runner
-/// claims the workspace. One string for both refusal sites: the app's
-/// entry-point check and the worker's queued-request refusal.
-pub const NO_RUNNER_STATUS: &str =
-    "No test runner detected in this workspace (is its extension enabled?)";
+/// Status-bar message for a run gesture refused because no supported test
+/// runner claims the workspace (and none matching it is disabled, #999).
+pub const NO_RUNNER_STATUS: &str = "No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)";
 
 /// The run pattern for a whole suite. cargo's positional filter and the
 /// panel's marking are substring matches, so a bare `parse` would also sweep

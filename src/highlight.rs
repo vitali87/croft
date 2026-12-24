@@ -1083,7 +1083,9 @@ pub fn lang_for_path_and_first_line(
         "Makefile" | "makefile" | "GNUmakefile" => Some(LangKind::Make),
         "Gemfile" | "Rakefile" | "Guardfile" | "Vagrantfile" => Some(LangKind::Ruby),
         // Tool configs written in JSON with comments (#1084).
-        ".eslintrc" | ".babelrc" | ".swcrc" | ".jshintrc" | ".jscsrc" => Some(LangKind::Json),
+        ".eslintrc" | ".babelrc" | ".prettierrc" | ".swcrc" | ".jshintrc" | ".jscsrc" => {
+            Some(LangKind::Json)
+        }
         // `Dockerfile.dev`, `Containerfile.prod`: the suffix names a stage,
         // not a language.
         _ if name.starts_with("Dockerfile.") || name.starts_with("Containerfile.") => {
@@ -3513,6 +3515,7 @@ mod tests {
             ("Program.cs", Some(LangKind::CSharp)),
             (".babelrc", Some(LangKind::Json)),
             (".eslintrc", Some(LangKind::Json)),
+            (".prettierrc", Some(LangKind::Json)),
             ("app.code-workspace", Some(LangKind::Json)),
             ("main.rs", Some(LangKind::Rust)),
             ("App.vue", Some(LangKind::Vue)),

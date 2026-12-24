@@ -213,26 +213,21 @@ impl ClientState {
             // yaml-language-server requests several sections at startup.
             .request::<lsp_types::request::WorkspaceConfiguration, _>(|this, params| {
                 let current = this.configuration.lock().unwrap_or_else(|e| e.into_inner());
-                let values = params
-                    .items
-                    .into_iter()
+                let values = params.items.into_iter()
                     .map(|item| settings::resolve_section(&current, item.section.as_deref()))
                     .collect();
                 std::future::ready(Ok(values))
             })
             .request::<settings::SchemaContent, _>(|this, params| {
                 let schema = (this.name == settings::JSON_SERVER)
-                    .then(|| settings::builtin(&params))
-                    .flatten();
+                    .then(|| settings::builtin(&params)).flatten();
                 async move {
-                    let fail = |reason| {
-                        async_lsp::ResponseError::new(async_lsp::ErrorCode::REQUEST_FAILED, reason)
-                    };
-                    let name =
-                        schema.ok_or_else(|| fail(String::from("Unknown built-in schema")))?;
+                    let fail = |reason| async_lsp::ResponseError::new(
+                        async_lsp::ErrorCode::REQUEST_FAILED, reason,
+                    );
+                    let name = schema.ok_or_else(|| fail(String::from("Unknown built-in schema")))?;
                     tokio::task::spawn_blocking(move || settings::fetch_schema(name))
-                        .await
-                        .map_err(|e| fail(e.to_string()))?
+                        .await.map_err(|e| fail(e.to_string()))?
                         .map_err(|e| fail(e.to_string()))
                 }
             })
@@ -1222,11 +1217,12 @@ impl LspRequests {
         uri: Url,
         line: u32,
         character: u32,
+        context: Option<lsp_types::SignatureHelpContext>,
     ) -> Result<Option<lsp_types::SignatureHelp>> {
         self.server
             .request::<lsp_types::lsp_request!("textDocument/signatureHelp")>(
                 lsp_types::SignatureHelpParams {
-                    context: None,
+                    context,
                     text_document_position_params: position_params(uri, line, character),
                     work_done_progress_params: WorkDoneProgressParams::default(),
                 },
@@ -2088,16 +2084,12 @@ mod tests {
     #[test]
     fn a_folder_registration_is_valid_for_an_immutable_project_root() {
         let (mut router, _) = router_with_updates("vscode-eslint-language-server");
-        let reply = request(
+        let response = block_on(request(
             &mut router,
             "client/registerCapability",
-            json!({"registrations": [{
-                "id": "folders",
-                "method": "workspace/didChangeWorkspaceFolders",
-                "registerOptions": {}
-            }]}),
-        );
-        let response = block_on(reply).expect("folder registration accepted");
+            json!({"registrations":[{"id":"folders","method":"workspace/didChangeWorkspaceFolders","registerOptions":{}}]}),
+        ))
+        .unwrap();
         assert_eq!(response, serde_json::Value::Null);
     }
 

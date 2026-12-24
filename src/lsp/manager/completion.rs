@@ -10,6 +10,11 @@ pub struct CompletionItem {
     pub detail: Option<String>,
     pub insert_text: Option<String>,
     pub filter_text: Option<String>,
+    /// Server ordering key, falling back to the label. Local suggestions
+    /// leave this empty to retain their proximity or snippet order.
+    pub sort_text: Option<String>,
+    pub deprecated: bool,
+    pub preselect: bool,
     pub kind: Option<CompletionItemKind>,
     /// The `insert_text` is a snippet body (`$1`/`$0` tab stops) rather than
     /// literal text: an LSP item with `insertTextFormat: Snippet`, or a user
@@ -72,10 +77,43 @@ pub enum CompletionTrigger {
 /// `SignatureInformation` so the widget never touches lsp-types. `active_param`
 /// is the (start, end) char range within `label` to bold (the parameter the
 /// caret currently sits in), already resolved against the active signature.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SignatureInfo {
     pub label: String,
     pub active_param: Option<(usize, usize)>,
+    pub parameter_doc: Option<lsp_types::MarkupContent>,
+    pub documentation: Option<lsp_types::MarkupContent>,
+}
+
+/// The original result is returned to its own server on a retrigger. It
+/// carries parameter labels and offsets the abbreviated view does not.
+#[derive(Clone, Debug)]
+pub struct SignatureSource {
+    pub(super) server: String,
+    pub(super) help: Arc<lsp_types::SignatureHelp>,
+}
+
+impl SignatureSource {
+    pub(super) fn context(
+        &self,
+        server: &str,
+        selected: usize,
+    ) -> Option<lsp_types::SignatureHelpContext> {
+        if self.server != server || selected >= self.help.signatures.len() {
+            return None;
+        }
+        let mut help = (*self.help).clone();
+        help.active_signature = Some(selected as u32);
+        help.active_parameter = help.signatures[selected]
+            .active_parameter
+            .or(help.active_parameter);
+        Some(lsp_types::SignatureHelpContext {
+            trigger_kind: lsp_types::SignatureHelpTriggerKind::CONTENT_CHANGE,
+            trigger_character: None,
+            is_retrigger: true,
+            active_signature_help: Some(help),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -84,6 +122,7 @@ pub struct SignatureHelpResult {
     pub path: PathBuf,
     pub signatures: Vec<SignatureInfo>,
     pub active_signature: usize,
+    pub source: Option<SignatureSource>,
 }
 
 /// One `textDocument/inlineCompletion` answer (LSP 3.18, #607): the
@@ -138,12 +177,19 @@ impl LspManager {
         self.replies.completion.try_recv().ok()
     }
 
-    pub fn request_signature_help(&mut self, path: PathBuf, line: u32, character: u32) -> u64 {
+    pub fn request_signature_help(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        character: u32,
+        previous: Option<(SignatureSource, usize)>,
+    ) -> u64 {
         self.send_request(|request_id| Cmd::RequestSignatureHelp {
             request_id,
             path,
             line,
             character,
+            previous,
         })
     }
 
@@ -418,6 +464,7 @@ impl WorkerState {
         path: PathBuf,
         line: u32,
         character: u32,
+        previous: Option<(SignatureSource, usize)>,
         tx: &std_mpsc::Sender<SignatureHelpResult>,
     ) {
         let Some(doc) = self.docs.get(&path) else {
@@ -447,6 +494,7 @@ impl WorkerState {
                 path,
                 signatures: Vec::new(),
                 active_signature: 0,
+                source: None,
             });
             return;
         }
@@ -465,12 +513,26 @@ impl WorkerState {
         tokio::spawn(async move {
             let mut signatures = Vec::new();
             let mut active_signature = 0;
+            let mut source = None;
             for (name, client_arc) in &candidates {
                 let mut client = client_arc.lock().await.requests();
-                let resp = client.signature_help(uri.clone(), line, character).await;
+                let context = previous
+                    .as_ref()
+                    .and_then(|(p, index)| p.context(name, *index));
+                let resp = client
+                    .signature_help(uri.clone(), line, character, context)
+                    .await;
                 drop(client);
                 let (sigs, active) = match resp {
-                    Ok(Some(help)) => normalise_signature_help(help),
+                    Ok(Some(help)) => {
+                        if !help.signatures.is_empty() {
+                            source = Some(SignatureSource {
+                                server: name.clone(),
+                                help: Arc::new(help.clone()),
+                            });
+                        }
+                        normalise_signature_help(help)
+                    }
                     Ok(None) => (Vec::new(), 0),
                     Err(e) => {
                         log_file::log(&format!("lsp[{name}] signatureHelp error: {e}"));
@@ -492,6 +554,7 @@ impl WorkerState {
                 path: path_clone,
                 signatures,
                 active_signature,
+                source,
             });
         });
     }
@@ -534,6 +597,16 @@ impl WorkerState {
     }
 }
 
+fn doc_content(doc: lsp_types::Documentation) -> lsp_types::MarkupContent {
+    match doc {
+        lsp_types::Documentation::String(value) => lsp_types::MarkupContent {
+            kind: MarkupKind::PlainText,
+            value,
+        },
+        lsp_types::Documentation::MarkupContent(content) => content,
+    }
+}
+
 pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
     let is_snippet = item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET);
     let text_edit = item.text_edit.as_ref().map(|te| match te {
@@ -549,13 +622,7 @@ pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
         .flatten()
         .map(text_edit_to_span)
         .collect();
-    let documentation = item.documentation.map(|d| match d {
-        lsp_types::Documentation::String(value) => lsp_types::MarkupContent {
-            kind: MarkupKind::PlainText,
-            value,
-        },
-        lsp_types::Documentation::MarkupContent(m) => m,
-    });
+    let documentation = item.documentation.map(doc_content);
     // A server that puts the signature only in `labelDetails` (#1527)
     // still gets it shown: its `detail` (the suffix after the label, often
     // the parameter list) then its `description` (a qualifier), both kept.
@@ -571,6 +638,13 @@ pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
         })
     });
     CompletionItem {
+        sort_text: Some(item.sort_text.unwrap_or_else(|| item.label.clone())),
+        deprecated: item.deprecated == Some(true)
+            || item
+                .tags
+                .as_ref()
+                .is_some_and(|tags| tags.contains(&lsp_types::CompletionItemTag::DEPRECATED)),
+        preselect: item.preselect == Some(true),
         label: item.label,
         detail,
         documentation,
@@ -648,9 +722,7 @@ pub(super) fn completion_triggers_of(caps: &ServerCapabilities) -> String {
 /// list, resolving each parameter label to a (start, end) char range within
 /// the signature label so the popup can bold the active parameter. The active
 /// parameter is taken per-signature when set, else from the help-level field.
-/// ponytail: parameter label offsets are UTF-16 per the spec; treated as char
-/// offsets here, which is exact for ASCII/BMP signatures (the overwhelming
-/// common case) and only off for astral-plane identifiers.
+/// Convert offset pairs from UTF-16 before laying out the label.
 pub(super) fn normalise_signature_help(
     help: lsp_types::SignatureHelp,
 ) -> (Vec<SignatureInfo>, usize) {
@@ -661,18 +733,48 @@ pub(super) fn normalise_signature_help(
         .into_iter()
         .map(|sig| {
             let active_idx = sig.active_parameter.or(help_active_param).unwrap_or(0) as usize;
-            let active_param = sig.parameters.as_ref().and_then(|params| {
-                params.get(active_idx).and_then(|p| match &p.label {
-                    ParameterLabel::LabelOffsets([s, e]) => Some((*s as usize, *e as usize)),
-                    ParameterLabel::Simple(text) => sig.label.find(text.as_str()).map(|byte| {
-                        let start = sig.label[..byte].chars().count();
-                        (start, start + text.chars().count())
-                    }),
-                })
+            let parameter = sig
+                .parameters
+                .as_ref()
+                .and_then(|params| params.get(active_idx));
+            let active_param = parameter.and_then(|p| match &p.label {
+                ParameterLabel::LabelOffsets([s, e]) => {
+                    let start = crate::text_edit::utf16_to_char_col(&sig.label, *s);
+                    let end = crate::text_edit::utf16_to_char_col(&sig.label, *e);
+                    (start < end).then_some((start, end))
+                }
+                ParameterLabel::Simple(text) => {
+                    // Search from the opening parenthesis, past earlier
+                    // parameters so a repeated type or callee cannot win.
+                    let mut offset = sig.label.find('(').map_or(0, |i| i + 1);
+                    for earlier in sig.parameters.as_ref()?.iter().take(active_idx) {
+                        match &earlier.label {
+                            ParameterLabel::Simple(name) => {
+                                if let Some(pos) = sig.label[offset..].find(name) {
+                                    offset += pos + name.len();
+                                }
+                            }
+                            ParameterLabel::LabelOffsets([_, e]) => {
+                                let col = crate::text_edit::utf16_to_char_col(&sig.label, *e);
+                                offset = crate::text_edit::char_byte(&sig.label, col);
+                            }
+                        }
+                    }
+                    let byte = sig.label[offset..]
+                        .find(text)
+                        .map(|i| i + offset)
+                        .or_else(|| sig.label.find(text))?;
+                    let start = sig.label[..byte].chars().count();
+                    Some((start, start + text.chars().count()))
+                }
             });
             SignatureInfo {
-                label: sig.label,
+                label: sig.label.replace(['\r', '\n', '\t'], " "),
                 active_param,
+                parameter_doc: parameter
+                    .and_then(|p| p.documentation.clone())
+                    .map(doc_content),
+                documentation: sig.documentation.map(doc_content),
             }
         })
         .collect();
