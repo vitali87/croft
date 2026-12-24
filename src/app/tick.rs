@@ -209,6 +209,7 @@ fn tick_highlights_and_pictures(app: &mut App) -> bool {
         | app.poll_pdf_previews();
     // A closed tab's bookmarks are kept, and come back with its file.
     let bookmarks_changed = app.settle_bookmarks();
+    app.flush_due_marks_save();
     crate::startup_trace::mark("highlights and pictures polled");
     highlights_changed || images_changed || bookmarks_changed
 }

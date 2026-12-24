@@ -57,6 +57,10 @@ mod undo;
 mod viewers;
 mod wrap;
 use crate::ansi_text::ansi_color_to_tui;
+use crate::file_encoding::{MAX_FILE_BYTES, is_binary};
+pub use crate::file_encoding::{
+    read_regular_text_bytes, read_regular_text_file, read_text_for_listing,
+};
 pub use crate::prefs::IndentPrefs;
 use crate::text_edit::{
     apply_char_span_edits, char_byte, char_span_edits, map_through_span_edits,
@@ -74,13 +78,11 @@ pub use disk::SaveCleanup;
 pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
-pub use disk::read_regular_text_bytes;
-pub use disk::read_regular_text_file;
-pub use disk::read_text_for_listing;
 use disk::*;
 pub use gutter::GitMark;
 pub use gutter::LineBlame;
 pub use gutter::LineNumbers;
+pub use gutter::carry_breakpoints;
 pub use gutter::carry_marks;
 use gutter::*;
 use highlighting::*;
@@ -1811,10 +1813,21 @@ pub struct EditorTabs {
     pub hover_pointer: Option<(u16, u16)>,
     /// Handed to the active editor each frame: see [`Editor::cell_images`].
     pub cell_images: bool,
-    /// The bookmarks of the tabs closed since the App last took them
-    /// ([`Self::take_released_bookmarks`]), on the files' saved lines, so a
-    /// file's marks outlive the last tab that held them.
-    released_bookmarks: Vec<std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>>,
+    /// The bookmarks and breakpoints of tabs closed since the App last took
+    /// them ([`Self::take_released_bookmarks`], [`Self::take_released_breakpoints`]),
+    /// on the files' saved lines, so a file's marks outlive the last tab that
+    /// held them (#1049). Boxed lazily so `EditorTabs` stays under clippy's
+    /// `large_enum_variant` limit on `LayoutNode`.
+    released_marks: Option<Box<ReleasedMarks>>,
+}
+
+/// Bookmarks and breakpoints released by closed tabs, stored out of line so
+/// `EditorTabs` remains compact inside `LayoutNode::Leaf`.
+#[derive(Default)]
+struct ReleasedMarks {
+    bookmarks: Vec<std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>>,
+    breakpoints:
+        Vec<std::collections::HashMap<PathBuf, Vec<crate::session_state::SavedBreakpoint>>>,
 }
 
 #[cfg(test)]

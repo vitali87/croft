@@ -6,14 +6,34 @@ use super::*;
 
 impl App {
     /// The editor's breakpoints in launch shape, shared by every session
-    /// starter (zero-config and launch.json alike).
+    /// starter (zero-config and launch.json alike), across every open and
+    /// closed tab (#1049).
     pub(in crate::app) fn collect_editor_breakpoints(
         &self,
     ) -> std::collections::BTreeMap<PathBuf, Vec<crate::dap::session::SourceBreakpoint>> {
-        self.editor
-            .breakpoints
-            .iter()
-            .map(|(p, lines)| (p.clone(), self.editor.source_breakpoints(p, lines)))
+        let mut all = self.all_breakpoints();
+        if let Some((file, line)) = &self.debug.temp_breakpoint {
+            let bps = all.entry(file.clone()).or_default();
+            if !bps.iter().any(|bp| bp.line == *line) {
+                bps.push(crate::session_state::SavedBreakpoint {
+                    line: *line,
+                    ..Default::default()
+                });
+            }
+        }
+        all.into_iter()
+            .map(|(p, bps)| {
+                let specs = bps
+                    .into_iter()
+                    .map(|bp| crate::dap::session::SourceBreakpoint {
+                        line: bp.line as u32,
+                        condition: bp.condition,
+                        hit_condition: bp.hit_condition,
+                        log_message: bp.log_message,
+                    })
+                    .collect();
+                (p, specs)
+            })
             .collect()
     }
 
@@ -27,6 +47,7 @@ impl App {
     /// breakpoints to a live session. Shared by F9 (cursor line) and the gutter
     /// right-click menu (clicked line).
     pub(in crate::app) fn debug_toggle_breakpoint_line(&mut self, line: usize) {
+        self.adopt_shared_breakpoints();
         match self.editor.toggle_breakpoint_line(line) {
             Some((_, line, now_set)) => {
                 self.status = if now_set {
@@ -41,19 +62,7 @@ impl App {
             }
         }
         if let Some(path) = self.editor.path.clone() {
-            let specs = self
-                .editor
-                .breakpoints
-                .get(&path)
-                .map(|lines| self.editor.source_breakpoints(&path, lines))
-                .unwrap_or_default();
-            // Every session, not the focused one (#310): breakpoints are
-            // global editor state, handed to every session at launch, so a
-            // breakpoint set mid-run in a shared file must bind in all of
-            // them or it binds in the server and not the client.
-            for session in self.debug.sessions.iter_mut() {
-                session.update_breakpoints(&path, &specs);
-            }
+            self.share_breakpoints(&path, line);
         }
     }
 
@@ -106,6 +115,9 @@ impl App {
         line: usize,
         expr: &str,
     ) {
+        if self.editor.path.as_ref() == Some(&path) {
+            self.adopt_shared_breakpoints();
+        }
         self.editor
             .breakpoints
             .entry(path.clone())
@@ -125,16 +137,7 @@ impl App {
                 .insert(line, cond.to_string());
             self.status = format!("Conditional breakpoint at line {line}");
         }
-        let specs = self
-            .editor
-            .breakpoints
-            .get(&path)
-            .map(|l| self.editor.source_breakpoints(&path, l))
-            .unwrap_or_default();
-        // Every session (#310); see `debug_toggle_breakpoint_line`.
-        for session in self.debug.sessions.iter_mut() {
-            session.update_breakpoints(&path, &specs);
-        }
+        self.share_breakpoints(&path, line);
     }
 
     /// A one-line prompt with no pre-fill, for the #611 breakpoint kinds.
@@ -181,6 +184,9 @@ impl App {
     /// the count (or clear it when blank), and push the file's set to every
     /// session.
     pub(in crate::app) fn commit_hit_condition(&mut self, path: PathBuf, line: usize, hits: &str) {
+        if self.editor.path.as_ref() == Some(&path) {
+            self.adopt_shared_breakpoints();
+        }
         self.editor
             .breakpoints
             .entry(path.clone())
@@ -200,15 +206,7 @@ impl App {
                 .insert(line, hits.to_string());
             self.status = format!("Breakpoint at line {line} pauses on hit {hits}");
         }
-        let specs = self
-            .editor
-            .breakpoints
-            .get(&path)
-            .map(|l| self.editor.source_breakpoints(&path, l))
-            .unwrap_or_default();
-        for session in self.debug.sessions.iter_mut() {
-            session.update_breakpoints(&path, &specs);
-        }
+        self.share_breakpoints(&path, line);
     }
 
     /// Debug: Add Function Breakpoint (#611).
@@ -226,6 +224,7 @@ impl App {
         }
         self.function_breakpoints.push(name.clone());
         self.push_function_breakpoints();
+        self.schedule_marks_save();
         self.status = format!("Function breakpoint: {name}");
     }
 
@@ -233,6 +232,7 @@ impl App {
     pub fn debug_clear_function_breakpoints(&mut self) {
         self.function_breakpoints.clear();
         self.push_function_breakpoints();
+        self.schedule_marks_save();
         self.status = String::from("Function breakpoints removed");
     }
 
@@ -341,6 +341,9 @@ impl App {
     /// attach the typed message (or clear it when blank), and push the file's
     /// breakpoints to a live session.
     pub(in crate::app) fn commit_logpoint(&mut self, path: PathBuf, line: usize, message: &str) {
+        if self.editor.path.as_ref() == Some(&path) {
+            self.adopt_shared_breakpoints();
+        }
         self.editor
             .breakpoints
             .entry(path.clone())
@@ -360,16 +363,7 @@ impl App {
                 .insert(line, msg.to_string());
             self.status = format!("Logpoint at line {line}");
         }
-        let specs = self
-            .editor
-            .breakpoints
-            .get(&path)
-            .map(|l| self.editor.source_breakpoints(&path, l))
-            .unwrap_or_default();
-        // Every session (#310); see `debug_toggle_breakpoint_line`.
-        for session in self.debug.sessions.iter_mut() {
-            session.update_breakpoints(&path, &specs);
-        }
+        self.share_breakpoints(&path, line);
     }
 
     /// Toggle "break on raised exceptions" for the active session, with the
@@ -401,10 +395,8 @@ impl App {
             return;
         }
         let specs = self
-            .editor
-            .breakpoints
-            .get(path)
-            .map(|lines| self.editor.source_breakpoints(path, lines))
+            .collect_editor_breakpoints()
+            .remove(path)
             .unwrap_or_default();
         for session in self.debug.sessions.iter_mut() {
             session.update_breakpoints(path, &specs);

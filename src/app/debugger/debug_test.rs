@@ -54,7 +54,6 @@ impl App {
     /// for in, kept for a launch that waits for its debugger (#2803), so a
     /// file opened meanwhile does not change which test runs.
     pub(in crate::app) fn debug_test_in(&mut self, name: String, file: Option<PathBuf>) {
-        use std::collections::BTreeMap;
         let root = self.tree.root.clone();
         // #373: if the last run of this test failed and named a place in
         // the user's own code, break there — the whole point of "debug this
@@ -63,12 +62,7 @@ impl App {
         // the user's own breakpoints, and recorded so it can be taken back
         // out when the session ends.
         self.arm_failure_breakpoint(&name, &root);
-        let breakpoints: BTreeMap<PathBuf, Vec<crate::dap::session::SourceBreakpoint>> = self
-            .editor
-            .breakpoints
-            .iter()
-            .map(|(p, lines)| (p.clone(), self.editor.source_breakpoints(p, lines)))
-            .collect();
+        let breakpoints = self.collect_editor_breakpoints();
         match self.test_runner_for_file(&root, file.as_deref()) {
             Some(crate::testing::worker::Runner::Pytest) => {
                 // The interpreter F5 and Live Run pick, from the test file's
@@ -266,7 +260,6 @@ impl App {
     /// The launch tail of debug-a-cargo-test, run from the drain once the
     /// background build hands over the binary.
     pub(in crate::app) fn launch_lldb_test_debug(&mut self, binary: &Path, name: &str) {
-        use std::collections::BTreeMap;
         if !self.debug.sessions.is_empty() {
             // The build took minutes and the user started another session
             // meanwhile: this launch is abandoned, so the breakpoint it
@@ -286,12 +279,7 @@ impl App {
         }) else {
             return;
         };
-        let breakpoints: BTreeMap<PathBuf, Vec<crate::dap::session::SourceBreakpoint>> = self
-            .editor
-            .breakpoints
-            .iter()
-            .map(|(p, lines)| (p.clone(), self.editor.source_breakpoints(p, lines)))
-            .collect();
+        let breakpoints = self.collect_editor_breakpoints();
         // The bare name is libtest's substring filter (run-at-cursor has no
         // full module path); --nocapture keeps output visible.
         let mut args = if let Some(scope) = crate::testing::worker::cargo_selection(name) {
@@ -387,6 +375,13 @@ impl App {
             return;
         };
         let line = line as usize;
+        self.settle_bookmarks();
+        if let Some(saved) = self.all_breakpoints().get(&file) {
+            if saved.iter().any(|bp| bp.line == line) {
+                return;
+            }
+            self.editor.adopt_breakpoints(&file, saved);
+        }
         let lines = self.editor.breakpoints.entry(file.clone()).or_default();
         // The user's own breakpoint there is left alone: it is theirs, it
         // outlives the session, and removing it on stop would delete work.
@@ -422,12 +417,8 @@ impl App {
         let Some((file, line)) = self.debug.temp_breakpoint.take() else {
             return;
         };
-        if let Some(lines) = self.editor.breakpoints.get_mut(&file) {
-            lines.remove(&line);
-            if lines.is_empty() {
-                self.editor.breakpoints.remove(&file);
-            }
-        }
+        self.settle_bookmarks();
+        self.forget_line_breakpoint(&file, line);
     }
 
     /// Debug one Go test under delve's `test` mode (#264), scoped to it

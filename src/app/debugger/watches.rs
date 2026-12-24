@@ -44,6 +44,7 @@ impl App {
             return;
         }
         self.watch_exprs.push(expr.clone());
+        self.schedule_marks_save();
         if let Some(session) = self
             .debug
             .sessions
@@ -62,6 +63,7 @@ impl App {
             self.watch_refs.remove(&expr);
             self.watch_expanded.remove(&expr);
             self.watch_prev.remove(&expr);
+            self.schedule_marks_save();
             self.status = format!("Stopped watching {expr}");
         }
     }

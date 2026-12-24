@@ -46,6 +46,22 @@ impl ExplorerState {
     }
 }
 
+/// One saved line breakpoint, with its optional condition, hit-count
+/// expression, logpoint message, and the text its line held when saved so
+/// external edits can re-anchor it to the right line (#1049).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedBreakpoint {
+    pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_condition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_text: Option<String>,
+}
+
 /// The slice of running-croft state worth carrying across a self-re-exec.
 ///
 /// Terminal panes are deliberately ABSENT, and that is not an oversight: the
@@ -71,10 +87,22 @@ pub struct SessionState {
     pub bookmarks: std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>,
     /// What each bookmarked line read when the session was saved, by file
     /// and line, so marks on a file changed since come back on their text
-    /// (see [`SessionState::relocate_bookmarks_on_disk`]).
+    /// (see [`SessionState::relocate_marks_on_disk`]).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub bookmark_text:
         std::collections::HashMap<PathBuf, std::collections::BTreeMap<usize, String>>,
+    /// Every file's line breakpoints (plain, conditional, hit-count, logpoint)
+    /// and their anchor line text, persisted per workspace and carried across
+    /// self-update re-exec (#1049).
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub breakpoints: std::collections::HashMap<PathBuf, Vec<SavedBreakpoint>>,
+    /// Function breakpoints (`Debug: Add Function Breakpoint`), persisted per
+    /// workspace and across self-update re-exec (#1049).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub function_breakpoints: Vec<String>,
+    /// User-entered expressions only. Values and change highlights belong to a stop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_expressions: Vec<String>,
 }
 
 impl SessionState {
@@ -89,30 +117,35 @@ impl SessionState {
         serde_json::from_str(&json).context("parsing session state")
     }
 
-    /// Put each bookmark back on its line's text in the file as it is on
-    /// disk now. A file saved over since the session was (before a crash,
-    /// or by another tool) has moved its lines, and its old numbers would
-    /// mark other text. A mark whose line still reads the same stays; one
-    /// whose line changed goes to the nearest line that reads what it did,
-    /// and stays on its number when no line does. Reads the marked files,
-    /// so it runs off the UI thread.
-    pub fn relocate_bookmarks_on_disk(&mut self) {
-        for (path, text) in &self.bookmark_text {
-            let Some(set) = self.bookmarks.get_mut(path) else {
+    /// Re-anchor marks using each file at most once. A bookmark may keep
+    /// its number when the text vanished. A breakpoint could run a condition
+    /// or log expression on unrelated code, so drop an unmatched one.
+    /// The startup worker calls this before handing the session to the UI.
+    pub fn relocate_marks_on_disk(&mut self) {
+        let paths: std::collections::BTreeSet<_> = self
+            .bookmark_text
+            .keys()
+            .chain(self.breakpoints.keys())
+            .cloned()
+            .collect();
+        for path in paths {
+            // Use the same bounded regular-file reader and encoding
+            // defaults as the editor, including UTF-16 and EditorConfig.
+            let Some(decoded) = crate::file_encoding::read_text_for_listing(&path) else {
+                self.breakpoints.remove(&path);
                 continue;
             };
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            // A byte-order mark names a UTF-16 file's encoding; anything
-            // else reads as UTF-8, and a line that does not decode the same
-            // simply matches nothing.
-            let encoding = encoding_rs::Encoding::for_bom(&bytes)
-                .map_or(encoding_rs::UTF_8, |(encoding, _)| encoding);
-            let (decoded, _, _) = encoding.decode(&bytes);
-            let lines: Vec<&str> = decoded.lines().collect();
-            *set = relocate_marks(set, text, &lines);
+            let lines: Vec<_> = decoded.lines().collect();
+            if let Some(text) = self.bookmark_text.get(&path)
+                && let Some(set) = self.bookmarks.get_mut(&path)
+            {
+                *set = relocate_marks(set, text, &lines);
+            }
+            if let Some(bps) = self.breakpoints.get_mut(&path) {
+                *bps = relocate_breakpoints(bps, &lines);
+            }
         }
+        self.breakpoints.retain(|_, bps| !bps.is_empty());
     }
 
     /// Whether this session was saved for the workspace at `root`.
@@ -143,6 +176,26 @@ impl SessionState {
     }
 }
 
+/// Prefer the same line, then the nearest matching text. Limit the search
+/// to the actual file, even when a saved number is invalid or very large.
+fn relocate_line(mark: usize, want: Option<&str>, lines: &[&str]) -> Option<usize> {
+    let Some(want) = want.map(str::trim_end).filter(|t| !t.is_empty()) else {
+        return Some(mark);
+    };
+    if mark
+        .checked_sub(1)
+        .and_then(|i| lines.get(i))
+        .is_some_and(|l| l.trim_end() == want)
+    {
+        return Some(mark);
+    }
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| (line.trim_end() == want).then_some(i + 1))
+        .min_by_key(|line| line.abs_diff(mark))
+}
+
 /// `marks` (1-based lines) moved onto `lines` by the text each read when
 /// it was set (`text`): kept where its line still reads the same, else on
 /// the nearest line that does, else on its number. A blank line is no
@@ -152,31 +205,31 @@ fn relocate_marks(
     text: &std::collections::BTreeMap<usize, String>,
     lines: &[&str],
 ) -> std::collections::BTreeSet<usize> {
-    let reads = |line: usize, want: &str| {
-        line.checked_sub(1)
-            .and_then(|i| lines.get(i))
-            .is_some_and(|l| l.trim_end() == want)
-    };
     marks
         .iter()
         .map(|&mark| {
-            let Some(want) = text
-                .get(&mark)
-                .map(|t| t.trim_end())
-                .filter(|t| !t.trim().is_empty())
-            else {
-                return mark;
-            };
-            if reads(mark, want) {
-                return mark;
-            }
-            (1..=lines.len().max(mark))
-                .flat_map(|d| [mark.checked_sub(d), Some(mark + d)])
-                .flatten()
-                .find(|&line| reads(line, want))
-                .unwrap_or(mark)
+            relocate_line(mark, text.get(&mark).map(String::as_str), lines).unwrap_or(mark)
         })
         .collect()
+}
+
+/// Move saved breakpoints onto `lines` by their anchor `line_text`, carrying
+/// each breakpoint's condition, hit count, and log message along (#1049).
+/// Drops entries past the file's new end and deduplicates collisions by line.
+fn relocate_breakpoints(bps: &[SavedBreakpoint], lines: &[&str]) -> Vec<SavedBreakpoint> {
+    let mut out = std::collections::BTreeMap::new();
+    for bp in bps {
+        let Some(line) = relocate_line(bp.line, bp.line_text.as_deref(), lines) else {
+            continue;
+        };
+        if (1..=lines.len()).contains(&line) {
+            // Colliding marks must never combine expressions from two different lines.
+            if line == bp.line || !out.contains_key(&line) {
+                out.insert(line, SavedBreakpoint { line, ..bp.clone() });
+            }
+        }
+    }
+    out.into_values().collect()
 }
 
 /// Write `bytes` to `path` owner-only and written aside, then renamed over:
@@ -388,6 +441,9 @@ mod tests {
             explorer: ExplorerState::default(),
             bookmarks: Default::default(),
             bookmark_text: Default::default(),
+            breakpoints: Default::default(),
+            function_breakpoints: Vec::new(),
+            watch_expressions: Vec::new(),
         };
         state.save(&path).expect("save");
         let loaded = SessionState::load(&path).expect("load");
@@ -428,6 +484,9 @@ mod tests {
             explorer: ExplorerState::default(),
             bookmarks: Default::default(),
             bookmark_text: Default::default(),
+            breakpoints: Default::default(),
+            function_breakpoints: Vec::new(),
+            watch_expressions: Vec::new(),
         };
         let json = serde_json::to_string(&state).expect("serialize");
         assert!(

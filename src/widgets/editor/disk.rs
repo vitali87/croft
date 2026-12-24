@@ -3,16 +3,6 @@
 
 use super::*;
 
-/// Hard cap on the size of a single text file the editor will load.
-/// 50MB comfortably accommodates real-world LSP / build / debug logs
-/// (the user hit "File too large" on a 7.4MB lsp.log under the old 5MB
-/// cap) while still capping pathological inputs that would freeze the
-/// UI thread during initial `Vec<String>` allocation + tree-sitter
-/// highlight recompute. The cap applies AFTER the dedicated image /
-/// PDF / spreadsheet branches in `open`, so larger media keep their
-/// own per-format limits.
-pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
-
 /// Outcome of an FS-sync sweep over a single tab (`reload_or_flag_conflict`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalChange {
@@ -2045,71 +2035,4 @@ pub fn decode_blob(bytes: &[u8], enc: &'static encoding_rs::Encoding) -> Option<
         return None;
     }
     Some(enc.decode(bytes).0.into_owned())
-}
-
-/// Read bounded text bytes from an already-opened file descriptor, verifying
-/// it is a regular file within `MAX_FILE_BYTES`.
-pub fn read_regular_text_file(file: std::fs::File) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return Err(std::io::Error::other(
-            "expected a regular file within the text size limit",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(std::io::Error::other(
-            "expected a regular file within the text size limit",
-        ));
-    }
-    Ok(bytes)
-}
-
-/// Open nonblocking before checking the descriptor. A replacement FIFO
-/// must never stall the editor, even if the path was a regular file earlier.
-pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    read_regular_text_file(opts.open(path)?)
-}
-
-/// A file's text decoded the way the editor decodes it on open (a byte-order
-/// mark first, else the remembered, `.editorconfig` or default encoding,
-/// else UTF-8), for a list that only quotes lines of it. `None` for what the
-/// editor would not open as text: over `MAX_FILE_BYTES`, unreadable or binary.
-pub fn read_text_for_listing(path: &Path) -> Option<String> {
-    let bytes = read_regular_text_bytes(path).ok()?;
-    let enc = match encoding_rs::Encoding::for_bom(&bytes) {
-        Some((enc, _)) => enc,
-        None => {
-            if is_binary(&bytes) {
-                return None;
-            }
-            crate::file_encoding::declared_for(path, &crate::editorconfig::for_file(path))
-                .map_or(encoding_rs::UTF_8, |c| c.encoding)
-        }
-    };
-    Some(enc.decode(&bytes).0.into_owned())
-}
-
-pub(super) fn is_binary(data: &[u8]) -> bool {
-    let sample = &data[..data.len().min(4096)];
-    if sample.contains(&0) {
-        return true;
-    }
-    if sample.is_empty() {
-        return false;
-    }
-    let nontext = sample
-        .iter()
-        .filter(|&&b| !(b >= 0x20 || matches!(b, b'\n' | b'\r' | b'\t' | 0x0c | 0x08)))
-        .count();
-    (nontext as f32 / sample.len() as f32) > 0.30
 }
