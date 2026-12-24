@@ -158,6 +158,9 @@ pub enum ListPurpose {
     /// highlight previews the theme live without persisting; Enter / click
     /// commits it; Esc / click outside / focus loss restores the original.
     ColorTheme,
+    /// Change Language Mode (#1066): Plain Text plus every selectable grammar,
+    /// `id` its VS Code language id (`plaintext`, `shellscript`, `python`, …).
+    LanguageMode,
 }
 
 /// The Review Pull Request row that asks for a number or URL instead.

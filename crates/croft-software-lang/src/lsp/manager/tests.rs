@@ -134,6 +134,8 @@ fn test_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         registry,
         clients: HashMap::new(),
         docs: HashMap::new(),
+        picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -3293,6 +3295,177 @@ fn initialize_sets_root_uri_and_root_path_including_escaped_paths() {
     assert_eq!(escaped["rootPath"], escaped_root.display().to_string());
 }
 
+/// #1066: a file reopened, as a Language Mode switch does, starts past every
+/// version its last document used, so a late edit for one of those never
+/// passes as current.
+#[test]
+fn a_reopened_document_never_reuses_a_wire_version() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("demo.py");
+    std::fs::write(&file, "x = 1\n").expect("write demo");
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, recorder_script("CAPABILITIES = {}\n")).expect("write fake server");
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-recorder",
+            command: python.display().to_string(),
+            args: vec![
+                script.display().to_string(),
+                root.join("methods.log").display().to_string(),
+            ],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = test_worker(&root, registry);
+    let runtime = LspRuntime::new().expect("runtime");
+    runtime.handle().clone().block_on(async {
+        state.open_doc(file.clone(), String::from("x = 1\n")).await;
+        state
+            .change_doc(file.clone(), String::from("x = 2\n"))
+            .await;
+        let left = state.docs[&file].version;
+        state.close_doc(file.clone()).await;
+        state.open_doc(file.clone(), String::from("x = 2\n")).await;
+        assert!(state.docs[&file].version > left);
+        state.shutdown_all().await;
+    });
+}
+
+/// #1066: a file whose picked server did not start keeps that choice. A later
+/// edit never opens it on the server its name suggests, and reaches the picked
+/// one once that runs.
+#[test]
+fn a_picked_language_survives_a_server_that_did_not_start() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("demo.py");
+    std::fs::write(&file, "x = 1\n").expect("write demo");
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, recorder_script("CAPABILITIES = {}\n")).expect("write fake server");
+    let server = |name: &'static str, language: Language, command: String| ServerConfig {
+        name,
+        command,
+        args: vec![
+            script.display().to_string(),
+            root.join(format!("{name}.log")).display().to_string(),
+        ],
+        language,
+        initialization_options: None,
+        provision: None,
+    };
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        server(
+            "fake-python",
+            Language::PYTHON,
+            python.display().to_string(),
+        ),
+    );
+    registry.register(
+        Language::BASH,
+        server(
+            "fake-bash",
+            Language::BASH,
+            root.join("gone").display().to_string(),
+        ),
+    );
+    let mut state = test_worker(&root, registry);
+    let runtime = LspRuntime::new().expect("runtime");
+    runtime.handle().clone().block_on(async {
+        let other = root.join("other.py");
+        state.open_doc(other, String::from("y = 1\n")).await;
+        state
+            .open_doc_with_language(file.clone(), String::from("x = 1\n"), Some(Language::BASH))
+            .await;
+        assert!(!state.docs.contains_key(&file));
+        state
+            .change_doc(file.clone(), String::from("x = 2\n"))
+            .await;
+        assert!(!state.docs.contains_key(&file), "opened on another server");
+
+        state.registry.register(
+            Language::BASH,
+            server("fake-bash", Language::BASH, python.display().to_string()),
+        );
+        state
+            .open_doc_with_language(root.join("run.sh"), String::new(), None)
+            .await;
+        state
+            .change_doc(file.clone(), String::from("x = 3\n"))
+            .await;
+        let doc = &state.docs[&file];
+        assert_eq!(doc.language, Language::BASH);
+        assert!(doc.language_by_hand);
+        state.shutdown_all().await;
+    });
+}
+
+/// #1066: a script whose server went down and did not take it back is offered
+/// again on any later edit, though a change to one body line says nothing of
+/// the `#!` line its language came from. Restarting its servers finds them too.
+#[test]
+fn an_edit_below_the_shebang_brings_a_dropped_script_back() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("deploy");
+    let text = "#!/usr/bin/env python3\nx = 1\n";
+    std::fs::write(&file, text).expect("write script");
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, recorder_script("CAPABILITIES = {}\n")).expect("write fake server");
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-recorder",
+            command: python.display().to_string(),
+            args: vec![
+                script.display().to_string(),
+                root.join("methods.log").display().to_string(),
+            ],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = test_worker(&root, registry);
+    let runtime = LspRuntime::new().expect("runtime");
+    runtime.handle().clone().block_on(async {
+        state.open_doc(file.clone(), String::from(text)).await;
+        assert_eq!(state.docs[&file].language, Language::PYTHON);
+        state.docs.remove(&file);
+        assert!(!state.restarts.restarted.swap(false, Ordering::Relaxed));
+        state
+            .change_doc_line_with_seq(file.clone(), 1, String::from("x = 2"), Some(2), 0)
+            .await;
+        assert!(state.restarts.restarted.swap(false, Ordering::Relaxed));
+
+        state.restart_servers_for(&file).await;
+        assert!(state.restarts.restarted.swap(false, Ordering::Relaxed));
+
+        // Its opening line gone, it is no script any more.
+        state
+            .change_doc_line_with_seq(file.clone(), 0, String::from("notes"), Some(3), 0)
+            .await;
+        assert!(!state.restarts.restarted.load(Ordering::Relaxed));
+        state.shutdown_all().await;
+    });
+}
+
 /// Open, save and close one document against several recorder servers, each
 /// advertising its own `capabilities` (a Python literal), in order; returns
 /// one method log per server once every server has seen `didClose` (#854).
@@ -4510,6 +4683,17 @@ fn a_file_an_added_extension_claims_leaves_its_old_servers() {
     let first = logged_pids(&root, "python", 1);
     assert_eq!(first.len(), 1);
 
+    // Choosing the same language explicitly pins this file, even if a
+    // later extension claims the suffix. A shebang stays auto-detected.
+    let pinned = root.join("manual.py");
+    let script = root.join("run");
+    handle.block_on(state.open_doc_with_language(
+        pinned.clone(),
+        String::from("x = 2\n"),
+        Some(Language::PYTHON),
+    ));
+    handle.block_on(state.open_doc(script.clone(), String::from("#!/usr/bin/env python3\n")));
+
     // The worker runs on this thread here, so it reads this table.
     crate::lsp::languages::reload_with_user_sources(&[
         "id = \"snake\"\nname = \"Snake\"\napi_version = 1\n\n[[languages]]\nid = \"snake\"\nextensions = [\"py\"]\n",
@@ -4517,6 +4701,8 @@ fn a_file_an_added_extension_claims_leaves_its_old_servers() {
     let registry = same(&state);
     handle.block_on(state.replace_registry(registry));
     assert!(!state.docs.contains_key(&py), "off python's servers");
+    assert_eq!(state.docs[&pinned].language, Language::PYTHON);
+    assert_eq!(state.docs[&script].language, Language::PYTHON);
     let log = root.join("python.log");
     crate::test_budget::await_spawned(Duration::from_secs(5), "the didClose", || {
         std::fs::read_to_string(&log).is_ok_and(|l| l.contains("textDocument/didClose"))
@@ -4998,6 +5184,8 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
         registry,
         clients: HashMap::new(),
         docs: HashMap::new(),
+        picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -5111,6 +5299,8 @@ fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         registry,
         clients: HashMap::new(),
         docs: HashMap::new(),
+        picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -5401,6 +5591,8 @@ fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
         registry,
         clients: HashMap::new(),
         docs: HashMap::new(),
+        picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -5876,6 +6068,8 @@ fn eslint_restart_and_reconciliation_drop_ineligible_linter_without_restarting_v
         registry,
         clients: HashMap::new(),
         docs: HashMap::new(),
+        picked_languages: HashMap::new(),
+        sent_languages: HashMap::new(),
         capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
@@ -6195,6 +6389,36 @@ fn parse_workspace_edit_ops_preserves_order_and_prefers_document_changes() {
         &ops[1],
         WorkspaceEditOp::TextEdits { path, edits, .. } if path == &new_file && edits.len() == 1 && edits[0].new_text == "export const x = 1;\n"
     ));
+}
+
+#[test]
+fn opening_a_pinned_document_preserves_the_editor_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deploy");
+    let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let mut manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    manager.cmd_tx = tx;
+    manager.open_doc_with_language(
+        path.clone(),
+        String::from("#!/bin/sh"),
+        Some(Language::PYTHON),
+        Some(8),
+    );
+    assert!(manager.has_pending_doc_sync(&path, 8));
+    let Cmd::OpenDoc {
+        language,
+        edit_seq,
+        epoch,
+        ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected OpenDoc");
+    };
+    assert_eq!(language, Some(Language::PYTHON));
+    assert_eq!(edit_seq, Some(8));
+    WorkerState::mark_doc_synced(&manager.capability_support, &path, Some(0), edit_seq, epoch);
+    assert!(manager.document_version_matches(&path, 0, 8));
+    assert!(!manager.document_version_matches(&path, 0, 7));
 }
 
 #[test]

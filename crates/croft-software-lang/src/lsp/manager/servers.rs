@@ -426,6 +426,7 @@ impl WorkerState {
                             state.wire_version = None;
                             state.synced_seq = None;
                         }
+                        support.document_languages.remove(path);
                     }
                 }
             }
@@ -441,14 +442,15 @@ impl WorkerState {
     }
 
     /// Restart the servers serving `path` at the user's request (#1621): the
-    /// (language, root) its document was opened under, else the one its
+    /// (language, root) its document was opened under, else the one its last
     /// language and project root would open it under, so the servers of
     /// other roots keep running. Unlike a crash restart this spends no
     /// budget and lifts a give-up, since the user asked for it.
     pub(super) async fn restart_servers_for(&mut self, path: &Path) {
         let keys: Vec<ClientKey> = match self.docs.get(path) {
             Some(doc) => vec![doc.client_key()],
-            None => path_to_language(path)
+            None => self
+                .last_language(path)
                 .map(|lang| {
                     let root =
                         project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
@@ -567,6 +569,7 @@ impl WorkerState {
                         state.wire_version = None;
                         state.synced_seq = None;
                     }
+                    support.document_languages.remove(path);
                 }
             }
             support.completion_triggers.remove(key);
@@ -593,7 +596,14 @@ impl WorkerState {
             .docs
             .iter()
             .filter(|(path, doc)| {
-                path_to_language(path).map(|lang| {
+                // An extension can claim an existing filename or shebang.
+                // Only a manual choice takes priority over new associations.
+                let current = if doc.language_by_hand {
+                    crate::lsp::languages::resolve(doc.language.lsp_id())
+                } else {
+                    path_and_first_line_to_language(path, Some(&doc.last_text))
+                };
+                current.map(|lang| {
                     let root =
                         project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
                     (lang, self.registry.server_language(lang), root)

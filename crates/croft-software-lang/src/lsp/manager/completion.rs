@@ -222,10 +222,15 @@ impl LspManager {
     /// Whether a running server at `path`'s project root offers inline
     /// completions (#607), so the app asks it rather than a model.
     pub fn document_offers_inline_completion(&self, path: &Path) -> bool {
-        let Some(lang) = path_to_language(path) else {
-            return false;
-        };
         self.capability_support.lock().is_ok_and(|support| {
+            let Some(lang) = support
+                .document_languages
+                .get(path)
+                .copied()
+                .or_else(|| path_to_language(path))
+            else {
+                return false;
+            };
             support.document_roots.get(path).is_some_and(|root| {
                 support
                     .inline_completion
@@ -258,8 +263,12 @@ impl LspManager {
     /// file is open on no running server that completes, where nothing
     /// typed asks.
     pub fn completion_triggers(&self, path: &Path) -> Option<String> {
-        let lang = path_to_language(path)?;
         let support = self.capability_support.lock().ok()?;
+        let lang = support
+            .document_languages
+            .get(path)
+            .copied()
+            .or_else(|| path_to_language(path))?;
         let root = support.document_roots.get(path)?.clone();
         support
             .completion_triggers

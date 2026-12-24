@@ -3039,6 +3039,12 @@ commands! {
         title: "Change File Encoding: Save with Encoding",
         hint: "",
     }
+    /// Open the filterable Change Language Mode picker (#1066).
+    ChangeLanguageMode {
+        id: "change_language_mode",
+        title: "Change Language Mode",
+        hint: "",
+    }
     /// Python: Select Interpreter (#1373): pick the workspace's Python
     /// interpreter for debugging, tests, notebooks, and Python language servers.
     SelectPythonInterpreter {
@@ -3269,7 +3275,7 @@ mod tests {
     /// How many palette commands show no chord on this platform: the ratchet
     /// below holds it there or lower. Kill to End of Line has one on macOS
     /// only, which is the difference between the two.
-    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 275 } else { 276 };
+    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 276 } else { 277 };
 
     /// Everything has a shortcut (TENETS.md): every row of the table must
     /// state its hint, and the number with none may only fall. A new command

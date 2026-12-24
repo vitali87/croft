@@ -9,6 +9,7 @@ api_version = 1
 [[languages]]
 id = "lua"
 extensions = ["lua"]
+first_line = '^#!\s*/\S*/(?:env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)?lua(?:jit|[0-9.]*)?(?:\s|$)'
 root_markers = [".luarc.json", ".luarc.jsonc", ".luacheckrc", ".stylua.toml", "stylua.toml", "selene.toml"]
 
 [[language_servers]]

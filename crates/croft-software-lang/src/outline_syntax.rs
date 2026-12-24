@@ -30,7 +30,9 @@ use crate::ts_pack::*;
 /// thread, which is where the history scrubber builds it (#371).
 pub fn symbols_for_lines(path: &std::path::Path, lines: &[String]) -> Vec<OutlineSymbol> {
     // By full path, so `Gemfile` and `Rakefile` (no extension) reach Ruby.
-    let Some(kind) = crate::highlight::lang_for_path(path) else {
+    let Some(kind) =
+        crate::highlight::lang_for_path_and_first_line(path, lines.first().map(String::as_str))
+    else {
         return Vec::new();
     };
     symbols_for(kind, lines.join("\n").as_bytes())

@@ -774,7 +774,7 @@ impl App {
 
     /// Whether formatting `path` is supported by an active language server (#1089).
     pub(super) fn path_language_supports_formatting(&self, path: &Path) -> bool {
-        let Some(lang) = crate::lsp::Language::from_path(path) else {
+        let Some(lang) = self.lsp_language_for_path(path) else {
             return false;
         };
         self.lsp
@@ -811,7 +811,7 @@ impl App {
     /// The formatter the settings name for `path` when croft does not run it
     /// (#1499), e.g. `biomejs.biome` for a TypeScript file.
     pub(super) fn foreign_formatter_for_path(&self, path: &Path, prettier: bool) -> Option<String> {
-        let lang = crate::lsp::Language::from_path(path).map(|l| l.lsp_id());
+        let lang = self.lsp_language_for_path(path).map(|l| l.lsp_id());
         crate::default_formatter::foreign(
             self.default_formatter.as_deref(),
             &self.language_formatters,
@@ -955,7 +955,10 @@ impl App {
                 continue;
             }
             self.arm_deferred_save_for(path.clone(), Some(buffer_id), automatic);
-            let prettier = crate::prettier::for_file(&path).is_some();
+            let prettier = self
+                .find_open_tab_for_format(&path, Some(buffer_id))
+                .and_then(prettier_for_tab)
+                .is_some();
             let format = self
                 .find_open_tab_for_format(&path, Some(buffer_id))
                 .is_some_and(|tab| {
@@ -1187,7 +1190,7 @@ impl App {
                     if !automatic && !actions {
                         continue;
                     }
-                    let prettier = crate::prettier::for_file(path).is_some();
+                    let prettier = prettier_for_tab(e).is_some();
                     let supports = prettier || self.path_language_supports_formatting(path);
                     if !actions && !self.tab_format_on_save_eligible(e, supports) {
                         continue;
@@ -1689,12 +1692,7 @@ impl App {
     /// `complete_pending_save`), unless the project names a formatter croft
     /// does not run (#1499).
     pub(super) fn format_and_save(&mut self, supports_formatting: bool) {
-        let prettier = self
-            .editor
-            .path
-            .as_deref()
-            .and_then(crate::prettier::for_file)
-            .is_some();
+        let prettier = prettier_for_tab(&self.editor).is_some();
         if !self.save_action_kinds(&self.editor, false).is_empty()
             && let Some(path) = self.editor.path.clone()
         {

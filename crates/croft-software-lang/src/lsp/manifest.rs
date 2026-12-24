@@ -405,6 +405,11 @@ pub struct LanguageDecl {
     /// (`.vscode/*.json`).
     #[serde(default)]
     pub filenames: Vec<String>,
+    /// Optional regular expression matched against the file's first line
+    /// (such as a `#!` shebang, #1066) when neither `files_associations`,
+    /// `filenames` nor `extensions` recognised the file.
+    #[serde(default)]
+    pub first_line: Option<String>,
     /// Project-manifest filenames that mark a directory as this language's
     /// project root (anchors the server at the right sub-project).
     #[serde(default)]

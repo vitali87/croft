@@ -6,12 +6,19 @@ use super::*;
 
 /// The language server language for `path`: its `files_associations` id
 /// (#1574), else what its name and extension map to (#1084). The app's
-/// sync uses it to decide which tabs go to the servers at all.
+/// sync uses [`path_and_first_line_to_language`] to also honour shebangs.
 pub fn path_to_language(path: &Path) -> Option<Language> {
+    path_and_first_line_to_language(path, None)
+}
+
+/// The language server language for `path` and its optional opening line
+/// (shebang, #1066): `files_associations` first (#1574), then filename and
+/// extension (#1084), then `first_line` patterns from `[[languages]]`.
+pub fn path_and_first_line_to_language(path: &Path, first_line: Option<&str>) -> Option<Language> {
     // `files_associations` first (#1574), so the server serves the
     // language the editor highlights: a known id with no server gets none.
-    // An id croft does not know falls through to the name and extension,
-    // as it does for highlighting.
+    // An id croft does not know falls through to the name, extension and
+    // first line, as it does for highlighting.
     if let Some(id) = crate::highlight::associated_language_id(path) {
         let lang = crate::lsp::languages::resolve(&id);
         if lang.is_some()
@@ -21,7 +28,7 @@ pub fn path_to_language(path: &Path) -> Option<Language> {
             return lang;
         }
     }
-    Language::from_path(path)
+    Language::from_path_and_first_line(path, first_line)
 }
 
 /// Project-manifest filenames whose presence marks a directory as the root of a
