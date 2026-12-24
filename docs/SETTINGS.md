@@ -493,10 +493,11 @@ Use **Python: Select Interpreter** or click the interpreter in the status bar of
 Choose a discovered environment or enter a path to an executable or environment folder.
 Croft keeps the choice for this workspace in `python_interpreters.json` in your user config
 directory. **Use auto-detected interpreter** clears it. Python language servers restart
-when the choice changes. Restart any running notebook kernel to use the new environment.
+when the choice changes. Use **Notebook: Restart Kernel** on a running notebook to move its kernel to the new
+environment.
 
 A workspace choice overrides local virtual environments, including nested ones.
-Automatic discovery looks for `.venv`, `venv` and `.env`, then Poetry, Pipenv, Hatch,
+Discovery never runs code from the folder you open. It looks for `.venv`, `venv` and `.env`, then Poetry, Pipenv, Hatch,
 pyenv and named conda environments, and finally an activated shell environment.
 Set `"python_interpreter": "~/envs/shared/bin/python"` in your **user** config
 to supply a fallback before the system `python3`. Workspace settings cannot choose

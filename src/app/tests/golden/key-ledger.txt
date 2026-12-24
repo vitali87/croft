@@ -1141,7 +1141,7 @@ terminal | ctrl+k ctrl+q | typed=0:"\u{b}\u{11}"
 terminal | ctrl+k ctrl+s | status="Saved <root>/main.rs" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+\ | typed=0:"\u{b}\u{1c}"
 terminal | ctrl+k ctrl+shift+c | status="Nothing selected: drag to select first" typed=0:"\u{b}"
-terminal | ctrl+k ctrl+shift+p | status="Command Palette: 444 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
+terminal | ctrl+k ctrl+shift+p | status="Command Palette: 446 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
 terminal | ctrl+k ctrl+t | typed=0:"\u{b}\u{14}"
 terminal | ctrl+k d | typed=0:"\u{b}d"
 terminal | ctrl+k e | typed=0:"\u{b}e"

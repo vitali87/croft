@@ -229,6 +229,11 @@ fn run_bridge(
         .arg(BRIDGE)
         .arg(kernel)
         .arg(cwd)
+        .args(
+            crate::python_env::explicit_interpreter(workspace)
+                .is_some()
+                .then_some("--own-python"),
+        )
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

@@ -692,8 +692,8 @@ fn python_server_env(
 ///   which `ty` reads (#1372). Its `bin` folder stays OFF `PATH`: the
 ///   launcher looks programs up by name there (`#!/usr/bin/env node`, a
 ///   pyenv shim's `bash`), and a workspace's `.venv/bin/node` would run in
-///   their place. The pyright family is told the venv's python in its
-///   settings instead ([`venv_settings`]).
+///   their place. The type checkers are told the python itself in their
+///   settings ([`venv_settings`]).
 fn configure_server_env(
     command: &mut Command,
     venv: Option<&Path>,
@@ -707,17 +707,23 @@ fn configure_server_env(
     }
 }
 
-/// Settings pointing a pyright-family server at the selected Python interpreter
-/// (#1372). pyright and basedpyright read `python.pythonPath` and run that
+/// Settings pointing a type checker at the selected Python interpreter
+/// (#1372, #1373). ty reads `VIRTUAL_ENV`, but a system Python has none to
+/// name, and ty then takes the project's `.venv` over the selection; its own
+/// `environment.python` setting comes before both. pyright and basedpyright read `python.pythonPath` and run that
 /// interpreter to find its packages; without it they run whichever
 /// `python3` is on their `PATH`, which the venv is kept off. Preserve
 /// the interpreter in both configuration notifications and pull replies.
 fn venv_settings(config: &ServerConfig, python: &Path) -> Option<serde_json::Value> {
-    matches!(config.name, "pyright" | "basedpyright").then(|| {
-        serde_json::json!({
+    match config.name {
+        "pyright" | "basedpyright" => Some(serde_json::json!({
             "python": { "pythonPath": python }
-        })
-    })
+        })),
+        "ty" => Some(serde_json::json!({
+            "ty": { "configuration": { "environment": { "python": python } } }
+        })),
+        _ => None,
+    }
 }
 
 impl LspClient {
@@ -2967,8 +2973,7 @@ mod tests {
             None
         );
 
-        // The pyright family is told the venv's python; ty and ruff read
-        // `VIRTUAL_ENV` and get no settings.
+        // The type checkers are told the python itself; ruff needs none.
         for cfg in [ServerConfig::pyright(), ServerConfig::basedpyright()] {
             assert_eq!(
                 venv_settings(&cfg, &dot_venv.join("bin/python")),
@@ -2979,7 +2984,13 @@ mod tests {
                 cfg.name
             );
         }
-        assert_eq!(venv_settings(&ServerConfig::ty(), &dot_venv), None);
+        // A system Python has no `VIRTUAL_ENV` to say, so ty is told too.
+        assert_eq!(
+            venv_settings(&ServerConfig::ty(), Path::new("/usr/bin/python3")),
+            Some(serde_json::json!({
+                "ty": { "configuration": { "environment": { "python": "/usr/bin/python3" } } }
+            }))
+        );
         assert_eq!(venv_settings(&ServerConfig::ruff(), &dot_venv), None);
 
         // Security (#1372): a bare server name must resolve from trusted

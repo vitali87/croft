@@ -513,9 +513,18 @@ impl App {
     /// root so a retry picks up a `.venv` created by an earlier attempt (#973).
     pub(super) fn resolve_coverage_install(&mut self) -> Option<(&'static str, String)> {
         let (tool, stored) = self.coverage_install.clone()?;
-        let command =
-            crate::testing::worker::refresh_coverage_install(tool, &self.active_test_root)
-                .unwrap_or(stored);
+        let refreshed =
+            crate::testing::worker::refresh_coverage_install(tool, &self.active_test_root);
+        // An interpreter picked since the offer may have no environment to
+        // install into. The stored command names the one it replaced.
+        if refreshed.is_none()
+            && tool == "pytest-cov"
+            && crate::python_env::explicit_interpreter(&self.active_test_root).is_some()
+        {
+            self.coverage_install = None;
+            return None;
+        }
+        let command = refreshed.unwrap_or(stored);
         self.coverage_install = Some((tool, command.clone()));
         Some((tool, command))
     }
@@ -1564,6 +1573,36 @@ impl App {
         }
     }
 
+    /// [`Self::load_saved_python_interpreter_for_root`] and the folder's status
+    /// label, once a launch has drawn its first frame.
+    pub(super) fn restore_python_interpreter_for(&mut self, root: &Path) {
+        if crate::startup_gate::first_frame_pending() {
+            if !self.python_roots_deferred.iter().any(|r| r == root) {
+                self.python_roots_deferred.push(root.to_path_buf());
+            }
+            return;
+        }
+        self.load_saved_python_interpreter_for_root(root);
+        self.cache_python_status_for(root);
+    }
+
+    /// Do what [`Self::restore_python_interpreter_for`] put off.
+    fn restore_deferred_python_interpreters(&mut self) -> bool {
+        if self.python_roots_deferred.is_empty() || crate::startup_gate::first_frame_pending() {
+            return false;
+        }
+        let mut moved = false;
+        for root in std::mem::take(&mut self.python_roots_deferred) {
+            let before = crate::python_env::explicit_interpreter(&root);
+            self.restore_python_interpreter_for(&root);
+            moved |= crate::python_env::explicit_interpreter(&root) != before;
+        }
+        if moved {
+            self.restart_python_language_servers();
+        }
+        true
+    }
+
     /// Apply the user-level `python_interpreter` setting (#1373), restarting
     /// running Python language servers if it changed.
     pub(super) fn apply_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) {
@@ -1588,7 +1627,7 @@ impl App {
         crate::python_env::set_user_default(resolved);
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         for root in &roots {
-            self.cache_python_status_for(root);
+            self.restore_python_interpreter_for(root);
         }
         if !cfg!(test) {
             let active = self.active_workspace_root();
@@ -1626,6 +1665,11 @@ impl App {
 
     /// Drain finished background Python interpreter discovery (#1373).
     pub(super) fn poll_python_interpreters(&mut self) -> bool {
+        let restored = self.restore_deferred_python_interpreters();
+        self.land_python_discovery() || restored
+    }
+
+    fn land_python_discovery(&mut self) -> bool {
         let Some(job) = self.python_interpreter_job.as_ref() else {
             return false;
         };
@@ -1641,7 +1685,12 @@ impl App {
         if !self.roots.iter().any(|r| r == root) {
             return false;
         }
-        let prev_lsp_env = crate::python_env::lsp_env_for_root(&root);
+        // A nested project with no venv of its own falls back to what was
+        // discovered even where the folder's own venv hides it.
+        let before = (
+            crate::python_env::lsp_env_for_root(&root),
+            crate::python_env::discovered_interpreter(&root),
+        );
         let discovered_external = list.iter().find_map(|interp| {
             use crate::python_env::InterpreterSource as Src;
             matches!(
@@ -1666,7 +1715,7 @@ impl App {
         }
         self.python_interpreters_by_root.insert(root.clone(), list);
         self.cache_python_status_for(&root);
-        if self.active_workspace_root_path() == root.as_path()
+        if self.python_picker_root.as_ref() == Some(&root)
             && self.list_picker.as_ref().is_some_and(|p| {
                 p.purpose == crate::widgets::list_picker::ListPurpose::PythonInterpreter
             })
@@ -1700,8 +1749,11 @@ impl App {
                 );
             }
         }
-        let next_lsp_env = crate::python_env::lsp_env_for_root(&root);
-        if next_lsp_env != prev_lsp_env {
+        let after = (
+            crate::python_env::lsp_env_for_root(&root),
+            crate::python_env::discovered_interpreter(&root),
+        );
+        if after != before {
             self.restart_python_language_servers();
         }
         true
@@ -1735,6 +1787,7 @@ impl App {
         use crate::widgets::list_picker::{ListPicker, ListPurpose};
         self.poll_python_interpreters();
         let root = self.active_workspace_root();
+        self.python_picker_root = Some(root.clone());
         // Keep the path entry usable even if an environment tool hangs.
         if !cfg!(test) && self.python_interpreter_job.is_none() {
             self.kick_python_interpreter_discovery_for(&root);
@@ -1781,11 +1834,17 @@ impl App {
         rows
     }
 
-    /// Persist (or clear with `None`) the active workspace folder's Python
-    /// interpreter choice, update its cached status-bar label, and restart
+    /// Persist (or clear with `None`) the Python interpreter choice of the
+    /// folder the picker opened for (else the active one), update its cached status-bar label, and restart
     /// Python language servers (#1373).
     pub(super) fn select_python_interpreter(&mut self, chosen: Option<PathBuf>) {
-        let root = self.active_workspace_root();
+        let root = self
+            .python_picker_root
+            .take()
+            .unwrap_or_else(|| self.active_workspace_root());
+        let notebooks = self.notebook_kernels.keys();
+        let owned = notebooks.filter(|p| self.roots.owning_root(p) == Some(root.as_path()));
+        self.stale_python_kernels.extend(owned.cloned());
         match chosen {
             Some(path) => {
                 if !crate::proc::find::runnable(&path) {
@@ -1853,7 +1912,10 @@ impl App {
             if p.is_absolute() {
                 p
             } else {
-                self.active_workspace_root_path().join(p)
+                self.python_picker_root
+                    .as_deref()
+                    .unwrap_or_else(|| self.active_workspace_root_path())
+                    .join(p)
             }
         };
         if expanded.is_dir() {
@@ -2878,10 +2940,14 @@ impl App {
             return;
         };
         let restart = matches!(request, Request::Restart);
-        if self
-            .notebook_kernels
-            .get(&path)
-            .is_some_and(|run| run.send(request))
+        // The bridge would restart the kernel on the interpreter it began
+        // with, so one picked since needs a session of its own.
+        let stale = restart && self.stale_python_kernels.remove(&path);
+        if !stale
+            && self
+                .notebook_kernels
+                .get(&path)
+                .is_some_and(|run| run.send(request))
         {
             return;
         }
@@ -4000,7 +4066,9 @@ impl App {
         let lines = tab.lines.clone();
         let root = self.roots.primary().to_path_buf();
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let python = project_python_for(&dir, &root);
+        // The folder the file belongs to picks its Python, as it does for F5.
+        let owner = self.roots.owning_root(&path).unwrap_or(&root);
+        let python = project_python_for(&dir, owner);
         // Nothing is sent to a runner that stopped, so nothing reads as
         // sent: turning Live Run on starts it again and sends the file.
         let Some(runner) = self.live_run_runner.as_ref().filter(|r| !r.is_stopped()) else {

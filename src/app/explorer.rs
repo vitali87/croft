@@ -2418,8 +2418,7 @@ impl App {
         }
         self.tree.add_root(path.clone());
         crate::file_encoding::set_workspace_default(&path, self.files_encoding);
-        self.load_saved_python_interpreter_for_root(&path);
-        self.cache_python_status_for(&path);
+        self.restore_python_interpreter_for(&path);
         self.reload_project_snippets();
         self.git_extra
             .push((path.clone(), GitWorker::spawn(path.clone())));
@@ -2719,8 +2718,7 @@ impl App {
         self.roots.replace_primary(new_root.clone());
         // The old repository's snippets go, the new one's apply (#1484).
         self.reload_project_snippets();
-        self.load_saved_python_interpreter_for_root(&new_root);
-        self.cache_python_status_for(&new_root);
+        self.restore_python_interpreter_for(&new_root);
         if !cfg!(test) {
             self.kick_python_interpreter_discovery_for(&new_root);
         }

@@ -27,7 +27,7 @@ pub enum InterpreterSource {
     Poetry,
     /// Pipenv (`pipenv --venv`).
     Pipenv,
-    /// Hatch (`hatch env find`).
+    /// Hatch's default environment, found by its folder name.
     Hatch,
     /// pyenv / pyenv-virtualenv (`.python-version`).
     Pyenv,
@@ -422,6 +422,10 @@ pub struct DiscoveryEnv {
     pub conda_prefix: Option<PathBuf>,
     pub conda_exe: Option<PathBuf>,
     pub pyenv_root: Option<PathBuf>,
+    /// `HATCH_DATA_DIR`, then `XDG_DATA_HOME`: where Hatch keeps its
+    /// environments.
+    pub hatch_data: Option<PathBuf>,
+    pub xdg_data: Option<PathBuf>,
 }
 
 impl DiscoveryEnv {
@@ -434,6 +438,8 @@ impl DiscoveryEnv {
             conda_prefix: std::env::var_os("CONDA_PREFIX").map(PathBuf::from),
             conda_exe: std::env::var_os("CONDA_EXE").map(PathBuf::from),
             pyenv_root: std::env::var_os("PYENV_ROOT").map(PathBuf::from),
+            hatch_data: std::env::var_os("HATCH_DATA_DIR").map(PathBuf::from),
+            xdg_data: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         }
     }
 }
@@ -443,7 +449,11 @@ impl DiscoveryEnv {
 /// pyenv, conda, active environments, the user fallback and system Python.
 ///
 /// Runs external tools only when their marker files exist; intended to be
-/// called off the UI thread and cached per workspace.
+/// called off the UI thread and cached per workspace. It runs when a folder
+/// is opened, before anyone has trusted it, so nothing here may run the
+/// repository's own code: Poetry loads no plugins (it would import those in
+/// the project's `.poetry/plugins`), and Hatch, whose every command imports
+/// the project's environment collectors, is never started.
 pub fn discover_interpreters(
     root: &Path,
     saved_workspace: Option<&Path>,
@@ -490,7 +500,8 @@ pub fn discover_interpreters(
         || pyproject
             .as_deref()
             .is_some_and(|s| s.contains("[tool.poetry]")))
-        && let Some(prefix) = run_tool_stdout(root, "poetry", &["env", "info", "-p"], env)
+        && let Some(prefix) =
+            run_tool_stdout(root, "poetry", &["--no-plugins", "env", "info", "-p"], env)
         && let Some(py) = env_bin_python(Path::new(&prefix))
     {
         push(py, InterpreterSource::Poetry);
@@ -505,11 +516,9 @@ pub fn discover_interpreters(
     }
 
     // Hatch: only when `[tool.hatch` is in `pyproject.toml`.
-    if pyproject
-        .as_deref()
-        .is_some_and(|s| s.contains("[tool.hatch"))
-        && let Some(prefix) = run_tool_stdout(root, "hatch", &["env", "find"], env)
-        && let Some(py) = env_bin_python(Path::new(&prefix))
+    if let Some(text) = pyproject.as_deref().filter(|s| s.contains("[tool.hatch"))
+        && let Some(prefix) = hatch_env_dir(root, text, env)
+        && let Some(py) = env_bin_python(&prefix)
     {
         push(py, InterpreterSource::Hatch);
     }
@@ -625,6 +634,52 @@ fn run_tool_stdout(root: &Path, tool: &str, args: &[&str], env: &DiscoveryEnv) -
         .map(str::trim)
         .find(|line| Path::new(line).is_absolute())
         .map(str::to_string)
+}
+
+/// Where Hatch keeps the default environment of the project at `root`, what
+/// `hatch env find` prints: `<data>/env/virtual/<project>/<id>/<project>`,
+/// the id being the start of a hash of the project's path. Worked out here
+/// because running Hatch would import the repository's own plugins.
+fn hatch_env_dir(root: &Path, pyproject: &str, env: &DiscoveryEnv) -> Option<PathBuf> {
+    use base64::Engine;
+    use sha2::Digest;
+    let table = pyproject.parse::<toml::Table>().ok()?;
+    let name = match table.get("project").and_then(|p| p.get("name")) {
+        Some(name) => name.as_str()?,
+        None => root.file_name()?.to_str()?,
+    };
+    // PEP 503: each run of `-`, `_` and `.` is one `-`.
+    let mut project = String::new();
+    for c in name.chars() {
+        match c {
+            '-' | '_' | '.' if project.ends_with('-') => {}
+            '-' | '_' | '.' => project.push('-'),
+            '/' | '\\' => return None,
+            c => project.extend(c.to_lowercase()),
+        }
+    }
+    if project.is_empty() {
+        return None;
+    }
+    let path = root.to_str()?;
+    let digest = if cfg!(target_os = "macos") {
+        sha2::Sha256::digest(path.to_lowercase())
+    } else {
+        sha2::Sha256::digest(path)
+    };
+    let id = base64::engine::general_purpose::URL_SAFE.encode(digest);
+    let data = match env.hatch_data.clone() {
+        Some(dir) => dir,
+        None if cfg!(target_os = "macos") => {
+            env.home.as_ref()?.join("Library/Application Support/hatch")
+        }
+        None => match env.xdg_data.clone() {
+            Some(dir) => dir.join("hatch"),
+            None => env.home.as_ref()?.join(".local/share/hatch"),
+        },
+    };
+    let dir = data.join("env/virtual").join(&project).join(&id[..8]);
+    Some(dir.join(&project))
 }
 
 fn discover_pyenv(root: &Path, env: &DiscoveryEnv) -> Option<PathBuf> {
@@ -885,21 +940,74 @@ mod tests {
 
         // Hatch via pyproject.toml
         let ws_hatch = tmp.path().join("p_hatch");
-        let hatch_env = tmp.path().join("hatch-env");
         std::fs::create_dir_all(&ws_hatch).unwrap();
         std::fs::write(
             ws_hatch.join("pyproject.toml"),
-            "[tool.hatch.envs.default]\n",
+            "[project]\nname = \"My.Proj_x\"\n[tool.hatch.envs.default]\n",
         )
         .unwrap();
+        let text = std::fs::read_to_string(ws_hatch.join("pyproject.toml")).unwrap();
+        let hatch_env = hatch_env_dir(&ws_hatch, &text, &env).unwrap();
         let hatch_py = make_fake_venv(&hatch_env, "3.12.3");
+        // Opening a folder must not start Hatch: it imports the project's
+        // own environment collectors.
+        let ran = tmp.path().join("hatch-ran");
         make_fake_exec(
             &fake_bin.join("hatch"),
-            &format!("#!/bin/sh\necho '{}'\n", hatch_env.display()),
+            &format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
         );
         let found = discover_interpreters(&ws_hatch, None, None, &env);
         assert_eq!(found[0].path, hatch_py);
         assert_eq!(found[0].source, InterpreterSource::Hatch);
+        assert!(!ran.exists(), "discovery ran hatch");
+    }
+
+    /// The folder `hatch env find` (1.18.2) printed for this project.
+    #[test]
+    fn hatch_env_dir_matches_what_hatch_prints() {
+        let env = DiscoveryEnv {
+            home: Some(PathBuf::from("/h")),
+            hatch_data: Some(PathBuf::from("/d")),
+            ..Default::default()
+        };
+        let dir = |text| hatch_env_dir(Path::new("/tmp/s/h/my.proj"), text, &env).unwrap();
+        let named = dir("[project]\nname = \"My.Proj_x\"\n");
+        assert!(named.starts_with("/d/env/virtual/my-proj-x"));
+        assert!(named.ends_with("my-proj-x"));
+        assert_eq!(named.parent().unwrap().file_name().unwrap().len(), 8);
+        // With no `[project]` the folder names it.
+        assert!(dir("").ends_with("my-proj"));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            hatch_env_dir(Path::new("/tmp/s/h/My.Proj"), "", &env).unwrap(),
+            Path::new("/d/env/virtual/my-proj/V7Yco6Ex/my-proj")
+        );
+    }
+
+    /// Poetry imports plugins from the project's `.poetry/plugins` unless told
+    /// not to, which would run a repository's code as it is opened.
+    #[cfg(unix)]
+    #[test]
+    fn poetry_discovery_loads_no_project_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("poetry.lock"), "").unwrap();
+        let bin = tmp.path().join("bin");
+        let args = tmp.path().join("args");
+        make_fake_exec(
+            &bin.join("poetry"),
+            &format!("#!/bin/sh\necho \"$@\" > '{}'\n", args.display()),
+        );
+        let env = DiscoveryEnv {
+            path: Some(bin.into_os_string()),
+            ..Default::default()
+        };
+        discover_interpreters(&root, None, None, &env);
+        assert_eq!(
+            std::fs::read_to_string(args).unwrap(),
+            "--no-plugins env info -p\n"
+        );
     }
 
     #[cfg(unix)]

@@ -1753,6 +1753,15 @@ pub struct App {
     python_interpreter_setting: Option<String>,
     /// Interpreter paths backing the open `ListPurpose::PythonInterpreter` picker.
     pending_python_interpreters: Vec<PathBuf>,
+    /// The workspace folder that picker, or the path prompt it opened, chooses
+    /// for: the focused file can change while it is up.
+    python_picker_root: Option<PathBuf>,
+    /// Folders whose saved interpreter and status label wait for the first
+    /// frame, since reading them touches the disk.
+    python_roots_deferred: Vec<PathBuf>,
+    /// Notebooks whose kernel started under an interpreter since changed. A
+    /// restart starts them a new session.
+    stale_python_kernels: std::collections::HashSet<PathBuf>,
     /// Tailspin highlighting in rendered log views (#466): the inverse of
     /// the `disable_log_highlight` preference. Pushed into `log_view`'s
     /// default for views opened later and into every open view on toggle.
@@ -4155,6 +4164,9 @@ impl App {
             python_interpreter_job: None,
             python_interpreter_setting: None,
             pending_python_interpreters: Vec::new(),
+            python_picker_root: None,
+            python_roots_deferred: Vec::new(),
+            stale_python_kernels: std::collections::HashSet::new(),
             log_highlight: !built.disable_log_highlight,
             secret_redaction: !built.disable_secret_redaction,
             redaction_reveal_until: None,
@@ -4886,8 +4898,7 @@ impl App {
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
         app.watch_project_snippets();
-        app.load_saved_python_interpreter_for_root(&root);
-        app.cache_python_status_for(&root);
+        app.restore_python_interpreter_for(&root);
         if !cfg!(test) {
             app.kick_python_interpreter_discovery_for(&root);
         }

@@ -46,6 +46,9 @@ except Exception as e:  # noqa: BLE001 - report any import failure
 
 name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else "python3"
 cwd = sys.argv[2] if len(sys.argv) > 2 else None
+# The user picked this Python for the workspace, so the default kernel runs on
+# it even when the installed `python3` kernelspec names another one.
+own_python = "--own-python" in sys.argv[3:]
 
 
 def installed_specs():
@@ -81,6 +84,8 @@ if specs and name.lower() not in {s["name"].lower() for s in specs}:
 
 try:
     km = KernelManager(kernel_name=name)
+    if own_python and name.lower() == "python3":
+        km.kernel_spec.argv[0] = sys.executable
     km.start_kernel(cwd=cwd)
     kc = km.client()
     kc.start_channels()
