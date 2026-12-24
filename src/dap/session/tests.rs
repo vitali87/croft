@@ -98,6 +98,7 @@ fn start_requests_build_adapter_launch_test_and_disconnect_payloads() {
     assert_eq!(py["arguments"]["python"][0], "/v/bin/python");
     assert_eq!(py["arguments"]["request"], "launch");
     assert_eq!(py["arguments"]["justMyCode"], true, "F5 on the active file");
+    assert_eq!(py["arguments"]["subProcess"], false);
 
     let pytest = pytest_debug_launch_request(
         Path::new("/proj/.venv/bin/python"),
@@ -114,6 +115,7 @@ fn start_requests_build_adapter_launch_test_and_disconnect_payloads() {
     assert_eq!(pytest["arguments"]["python"][0], "/proj/.venv/bin/python");
     assert_eq!(pytest["arguments"]["cwd"], "/proj");
     assert_eq!(pytest["arguments"]["justMyCode"], true, "Debug Test");
+    assert_eq!(pytest["arguments"]["subProcess"], false);
 
     let lldb = lldb_launch_request(Path::new("/build/app"), false);
     assert_eq!(lldb["command"], "launch");
@@ -2930,6 +2932,71 @@ fn delve_leaves_no_debug_binary_in_the_package() {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(leftovers().is_empty(), "left behind: {:?}", leftovers());
     }
+}
+
+/// #1390: a Python worker must run independently of its parent's debug
+/// session. A breakpoint in the worker must not strand the parent in
+/// join(). Bound both waits so a regression also cleans up the children.
+#[test]
+#[ignore = "requires ~/.croft/debug-venv (uv + debugpy on CPython 3.14)"]
+fn launches_debugpy_with_multiprocessing_and_subprocess() {
+    let python = crate::dap::install::ensure_debug_venv().expect("provision debug venv");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let script = root.join("work.py");
+    std::fs::write(
+        &script,
+        r#"import multiprocessing as mp
+import subprocess, sys
+
+def work(n):
+    print("child computed", n*n, flush=True)
+
+if __name__ == "__main__":
+    child = mp.get_context("spawn").Process(target=work, args=(7,))
+    child.start()
+    child.join(12)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 0
+    result = subprocess.run([sys.executable, "-c", "print(6*7)"],
+                            capture_output=True, text=True, check=True, timeout=12)
+    print("parent got", result.stdout.strip(), flush=True)
+"#,
+    )
+    .unwrap();
+    let mut session = DapSession::launch(
+        &python.to_string_lossy(),
+        &["-m".into(), "debugpy.adapter".into()],
+        &root,
+        &script,
+        &python,
+        BTreeMap::from([(script.clone(), vec![SourceBreakpoint::plain(5)])]),
+        false,
+    )
+    .unwrap();
+    let mut output = String::new();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(15),
+        "the parent and both Python children to finish",
+        || {
+            for event in session.poll() {
+                if let DapEvent::Output { text, .. } = event {
+                    output.push_str(&text);
+                }
+            }
+            matches!(
+                session.phase,
+                SessionPhase::Terminated | SessionPhase::Stopped
+            )
+        },
+    );
+    let phase = session.phase;
+    session.disconnect();
+    assert_eq!(phase, SessionPhase::Terminated, "{output}");
+    assert!(output.contains("child computed 49"), "{output}");
+    assert!(output.contains("parent got 42"), "{output}");
 }
 
 /// #1404: exercise the configured working directory, environment file and

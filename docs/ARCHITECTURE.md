@@ -370,7 +370,7 @@ src/
 │   │   ├── messages.rs          the per-frame poll, the handshake (skipping breakpoints for `noDebug` launches), message handling and adapter capabilities
 │   │   ├── running_set.rs       the sessions in flight: their names, console streams and backlogs, and which one is focused
 │   │   ├── session_set_tests.rs the tests of the set of debug sessions in flight
-│   │   ├── start_requests.rs    `initialize`, each adapter family's `launch`, `configurationDone` and `disconnect`
+│   │   ├── start_requests.rs    `initialize`, each adapter family's `launch` and Python worker defaults, `configurationDone` and `disconnect`
 │   │   ├── stepping.rs          pause, continue, step over, into and out, Step Into Target, and Jump to Cursor
 │   │   ├── tests.rs             the debug session's own tests
 │   ├── configs.rs            launch.json, `.croft` over `.vscode`: its configurations and compounds, `inputs`, `presentation`, `${...}` variables and `envFile`, each entry resolved into its adapter's DAP request, and the entry Debug: Add Configuration… writes: what its parts share (`DebugConfig`, its `RequestKind` and its `preLaunchTask`); each part is in a file in `configs/` below
@@ -385,7 +385,7 @@ src/
 │   │   ├── js.rs                vscode-js-debug's requests: browsers, `node-terminal`, and what a Node launch must name
 │   │   ├── lldb.rs              lldb-dap's requests, redirecting standard streams to a PTY on macOS, process selection and `cargo` builds
 │   │   ├── presentation.rs      `presentation` blocks: hidden entries, groups and order, and the picker's sort
-│   │   ├── python.rs            debugpy's `launch` and `attach` requests
+│   │   ├── python.rs            debugpy's `launch` and `attach` requests, including the Python subprocess policy
 │   │   ├── resolve.rs           resolving a configuration: substitution, `envFile`, the mapped fields and the adapter a `type` maps to
 │   │   ├── substitution.rs      `${...}` variables: expanding them, with an unknown one an error
 │   │   ├── tests.rs             the launch configurations' own tests

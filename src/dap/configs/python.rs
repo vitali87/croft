@@ -35,6 +35,10 @@ pub fn debugpy_request(rc: &ResolvedConfig, project_python: &Path) -> Value {
             if !args.contains_key("justMyCode") {
                 args.insert("justMyCode".into(), json!(true));
             }
+            // debugpy otherwise suspends Python children until a client
+            // attaches to each one. Let them run unless explicitly
+            // configured, just as for F5 and Debug Test (#1390).
+            args.entry("subProcess").or_insert(json!(false));
             request_value("launch", args)
         }
         RequestKind::Attach => {

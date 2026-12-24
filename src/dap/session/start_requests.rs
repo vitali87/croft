@@ -274,7 +274,10 @@ pub fn pytest_debug_launch_request(python: &Path, cwd: &Path, name: &str) -> Val
             "stopOnEntry": false,
             // Only the user's code, as VS Code and debugpy default (#1519):
             // a step over a library call does not walk into the library.
-            "justMyCode": true
+            "justMyCode": true,
+            // Croft does not attach a debug session to Python workers.
+            // Let them run without waiting for an attach (#1390).
+            "subProcess": false
         }
     })
 }
@@ -290,8 +293,9 @@ pub fn launch_request(program: &Path, interpreter: &Path, stop_on_entry: bool) -
             "python": [interpreter.to_string_lossy()],
             "console": "internalConsole",
             "stopOnEntry": stop_on_entry,
-            // See `pytest_debug_launch_request` (#1519).
-            "justMyCode": true
+            // See `pytest_debug_launch_request` (#1519, #1390).
+            "justMyCode": true,
+            "subProcess": false
         }
     })
 }
