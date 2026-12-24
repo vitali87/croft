@@ -1291,6 +1291,22 @@ fn create_file_folder_and_move_to_trash_lifecycle() {
     }
 }
 
+/// #984: a file that was already gone when croft came to trash it is not one
+/// croft trashed, whatever became of the others with it.
+#[test]
+fn a_group_deletion_answers_for_each_item() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ["here", "gone", "too"].map(|name| tmp.path().join(name));
+    fs::write(&paths[0], "x").unwrap();
+    fs::write(&paths[2], "x").unwrap();
+    let results = move_to_trash_bulk(&paths);
+    assert_eq!(
+        results.iter().map(Result::is_ok).collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert!(paths.iter().all(|path| !path.exists()));
+}
+
 /// #969: parent directories are created only after validation and LSP
 /// preflight. Creating a leaf never overwrites another entry.
 #[test]

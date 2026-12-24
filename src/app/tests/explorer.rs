@@ -4871,6 +4871,130 @@ fn explorer_undo_reverts_partial_reference_edits_and_drops_stale_moves() {
     assert_eq!(app.explorer_undo.undo_label(), None);
 }
 
+/// #984: the item a pending move carries lands beside a file that has taken its
+/// name meanwhile, and the servers' edits, which use that name, are not made.
+#[test]
+fn a_pending_move_finding_its_name_taken_leaves_the_references_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let importer = root.join("main.py");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("util.py"), "import main\n").unwrap();
+    std::fs::write(&importer, "import util\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let pending = pending_move_into_sub(&app, &root, &["util.py"]);
+    let restored = root.join("sub/util.py");
+    std::fs::write(&restored, "import main  # restored\n").unwrap();
+
+    let edits = vec![
+        insert_sub(&importer, 7),
+        insert_sub(&root.join("util.py"), 7),
+    ];
+    app.finish_file_move(pending, edits);
+    assert!(app.status.contains("name was taken"), "{}", app.status);
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&restored), "import main  # restored\n");
+    assert_eq!(read(&importer), "import util\n");
+    assert!(!root.join("util.py").exists());
+    app.undo_explorer_op();
+    assert_eq!(read(&root.join("util.py")), "import main\n");
+}
+
+/// #984: undoing a move into the shared folder can't have a guest write there,
+/// though the file its references are in is outside it until then.
+#[test]
+fn a_guests_undo_leaves_shared_references_to_the_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().canonicalize().unwrap().join("shared");
+    let own = shared.with_file_name("own");
+    std::fs::create_dir_all(shared.join("sub")).unwrap();
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(shared.join("util.py"), "import main\n").unwrap();
+    let mut app = App::new(shared.clone()).unwrap();
+    let mut pending = pending_move_into_sub(&app, &shared, &["util.py"]);
+    pending.op = FileMove::Paste {
+        dest_dir: own.clone(),
+        paths: vec![shared.join("util.py")],
+    };
+    pending.renames[0].new = own.join("util.py");
+    app.finish_file_move(pending, vec![insert_sub(&shared.join("util.py"), 7)]);
+    let moved = own.join("util.py");
+    assert_eq!(
+        std::fs::read_to_string(&moved).unwrap(),
+        "import sub.main\n"
+    );
+
+    app.collab.config = Some((shared.join("no.sock"), crate::collab::CollabRole::Guest));
+    app.undo_explorer_op();
+    assert!(
+        app.status.contains("only the session owner"),
+        "{}",
+        app.status
+    );
+    assert!(moved.exists() && !shared.join("util.py").exists());
+}
+
+/// #984: a folder selected along with what is in it is one item to trash, and
+/// one to restore.
+#[test]
+fn trashing_a_folder_with_its_own_rows_is_one_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let folder = root.join("folder");
+    let inside = folder.join("inside");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&inside, "x").unwrap();
+    let mut app = App::new(root).unwrap();
+    let trash_dir = tempfile::tempdir().unwrap();
+    app.explorer_trash_dir = Some(trash_dir.path().to_path_buf());
+    app.trash_explorer_entries(vec![folder.clone(), inside.clone()]);
+    assert!(!folder.exists());
+    assert!(app.status.starts_with("Moved "), "{}", app.status);
+    let undo = app.explorer_undo.undo_label();
+    assert_eq!(undo.as_deref(), Some("Delete"));
+}
+
+/// #984: a folder moved to another filesystem and back can still be trashed by
+/// undoing its creation, but not with work added to it in between.
+#[test]
+fn work_added_after_a_cross_device_move_keeps_its_folder_out_of_the_trash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let trash_dir = tempfile::tempdir().unwrap();
+    app.explorer_trash_dir = Some(trash_dir.path().to_path_buf());
+    let across = |app: &mut App, undo: bool, folder: &Path| {
+        crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
+        if undo {
+            app.undo_explorer_op();
+        } else {
+            assert!(app.run_file_move(FileMove::Paste {
+                dest_dir: root.join("sub"),
+                paths: vec![folder.to_path_buf()],
+            }));
+        }
+        crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
+    };
+    for added in [false, true] {
+        let folder = root.join(format!("folder-{added}"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("first"), "1").unwrap();
+        app.explorer_undo
+            .record_created("New Folder", std::slice::from_ref(&folder));
+        across(&mut app, false, &folder);
+        if added {
+            let moved = root.join("sub").join(folder.file_name().unwrap());
+            std::fs::write(moved.join("later"), "2").unwrap();
+        }
+        across(&mut app, true, &folder);
+        assert!(folder.join("first").exists(), "{}", app.status);
+        app.undo_explorer_op();
+        assert_eq!(folder.exists(), added, "{}", app.status);
+    }
+    assert!(root.join("folder-true/later").exists());
+}
+
 /// #984: Explorer Undo/Redo reverts and reapplies LSP reference edits from
 /// `finish_file_move`, refreshes the moved file's stamp after self-edits,
 /// refuses undo when an importer changed externally, and reconciles older

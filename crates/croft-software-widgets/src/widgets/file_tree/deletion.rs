@@ -281,7 +281,10 @@ pub fn move_to_trash_bulk(paths: &[PathBuf]) -> Vec<std::io::Result<TrashReceipt
     {
         let before = trash::os_limited::list()
             .map(|items| items.into_iter().map(|i| i.id).collect::<HashSet<_>>());
-        let result = trash::delete_all(paths);
+        // One at a time, so each path has its own answer: a group's failure
+        // doesn't say which of its items croft moved, and one that is gone
+        // may have been taken by another program.
+        let results: Vec<_> = paths.iter().map(trash::delete).collect();
         let added = before.and_then(|old| {
             let mut added = HashMap::new();
             for item in trash::os_limited::list()? {
@@ -296,18 +299,22 @@ pub fn move_to_trash_bulk(paths: &[PathBuf]) -> Vec<std::io::Result<TrashReceipt
             Ok(added)
         });
         let mut added = added.unwrap_or_default();
-        paths.iter().map(|path| {
-            if let Err(err) = &result
-                && !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Err(std::io::Error::other(err.to_string()));
-            }
-            let canonical = path.parent().and_then(|p| p.canonicalize().ok())
-                .zip(path.file_name()).map(|(p, name)| p.join(name));
-            let receipt = added.remove(path)
-                .or_else(|| canonical.and_then(|p| added.remove(&p)))
-                .flatten().map_or(TrashReceipt::Unavailable, TrashReceipt::System);
-            Ok(receipt)
-        }).collect()
+        paths
+            .iter()
+            .zip(results)
+            .map(|(path, result)| {
+                result.map_err(|e| std::io::Error::other(e.to_string()))?;
+                let canonical = path
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .zip(path.file_name())
+                    .map(|(p, name)| p.join(name));
+                Ok(added
+                    .remove(path)
+                    .or_else(|| canonical.and_then(|p| added.remove(&p)))
+                    .flatten()
+                    .map_or(TrashReceipt::Unavailable, TrashReceipt::System))
+            })
+            .collect()
     }
 }

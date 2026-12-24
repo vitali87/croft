@@ -16,6 +16,9 @@ const LIMIT: usize = 50;
 struct Stamp {
     #[cfg(unix)]
     identity: (u64, u64),
+    /// Tells a folder from another one now at its path, where no inode does.
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
     kind: fs::FileType,
     len: u64,
     modified: Option<SystemTime>,
@@ -30,6 +33,8 @@ impl Stamp {
         Ok(Self {
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
             kind: meta.file_type(),
             // Creating and then undoing a child changes its parent's
             // timestamps. A directory's contents are checked separately.
@@ -46,6 +51,7 @@ impl Stamp {
     /// A write to a descendant leaves its parent's timestamp alone.
     /// Before undo can trash a directory, compare all entries, including
     /// hidden/ignored files. Never follow links or retain a second tree.
+    /// Entries go by their path within it, so a rename leaves this the same.
     fn for_trash(path: &Path) -> io::Result<Self> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut stamp = Self::read(path)?;
@@ -58,12 +64,26 @@ impl Stamp {
                 .skip(1)
             {
                 let child = child.map_err(io::Error::other)?;
-                child.path().hash(&mut hash);
+                child
+                    .path()
+                    .strip_prefix(path)
+                    .map_err(io::Error::other)?
+                    .hash(&mut hash);
                 Self::read(child.path())?.hash(&mut hash);
             }
             stamp.contents = Some(hash.finish());
         }
         Ok(stamp)
+    }
+
+    /// [`Self::for_trash`] of a folder croft just moved to `path`, given what
+    /// it was before. Only a copy to another filesystem changes it.
+    fn landed(path: &Path, before: Option<&Self>, tree: Option<&Self>) -> Option<Self> {
+        tree?;
+        if Self::read(path).ok().as_ref() == before {
+            return tree.cloned();
+        }
+        Self::for_trash(path).ok()
     }
 }
 
@@ -92,6 +112,11 @@ impl PendingMoveStamp {
 
     pub(super) fn into_moved(self, new: PathBuf) -> RecordedMove {
         RecordedMove {
+            landed: Stamp::landed(
+                &new,
+                self.prior_stamp.as_ref(),
+                self.prior_trash_stamp.as_ref(),
+            ),
             old: self.old,
             new,
             prior_stamp: self.prior_stamp,
@@ -105,6 +130,7 @@ pub(super) struct RecordedMove {
     pub(super) new: PathBuf,
     prior_stamp: Option<Stamp>,
     prior_trash_stamp: Option<Stamp>,
+    landed: Option<Stamp>,
 }
 
 /// One version of a file whose references follow a move, as the user sees it:
@@ -258,6 +284,8 @@ enum Step {
         to: Destination,
         prior_stamp: Option<Stamp>,
         prior_trash_stamp: Option<Stamp>,
+        /// A folder's contents as the recorded move left them.
+        landed: Option<Stamp>,
     },
     Trash(Entry),
     Restore(TrashReceipt, Destination),
@@ -293,10 +321,28 @@ impl Operation {
 
     fn refresh_move_stamps(&mut self) {
         for step in &mut self.steps {
-            if let Step::Move { from, .. } = step {
+            if let Step::Move { from, landed, .. } = step {
                 from.refresh();
+                if landed.is_some() {
+                    *landed = Stamp::for_trash(&from.path).ok();
+                }
             }
         }
+    }
+
+    /// Where each moved item goes from and to.
+    fn renames(&self) -> Vec<crate::lsp::manager::FileRenameOp> {
+        self.steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Move { from, to, .. } => Some(crate::lsp::manager::FileRenameOp {
+                    old: from.path.clone(),
+                    new: to.path.clone(),
+                    is_dir: from.path.is_dir(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     fn title(&self) -> String {
@@ -411,9 +457,40 @@ impl ExplorerUndoStack {
                     to: Destination::new(m.old),
                     prior_stamp: m.prior_stamp,
                     prior_trash_stamp: m.prior_trash_stamp,
+                    landed: m.landed,
                 })
                 .collect(),
         );
+    }
+
+    /// Moves on record, to tell whether [`Self::landed_renames`] has news.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Put into `planned` where the move recorded since `revision` really
+    /// placed each item. True when one of them is elsewhere: its name can be
+    /// taken while the language servers work out their edits.
+    pub(super) fn landed_renames(
+        &self,
+        revision: u64,
+        planned: &mut [crate::lsp::manager::FileRenameOp],
+    ) -> bool {
+        let Some(op) = self.undo.back().filter(|_| self.revision != revision) else {
+            return false;
+        };
+        let mut elsewhere = false;
+        for step in &op.steps {
+            if let Step::Move { from, to, .. } = step
+                && let Some(plan) = planned
+                    .iter_mut()
+                    .find(|plan| plan.old == to.path && plan.new != from.path)
+            {
+                plan.new = from.path.clone();
+                elsewhere = true;
+            }
+        }
+        elsewhere
     }
 
     /// Attach LSP reference updates produced by `finish_file_move` to the move
@@ -457,6 +534,7 @@ impl ExplorerUndoStack {
                         to,
                         prior_stamp: step_prior,
                         prior_trash_stamp: step_prior_trash,
+                        ..
                     } if from.path == tracked_path
                         && prior_stamp.is_some()
                         && from.stamp.as_ref() == prior_stamp =>
@@ -582,15 +660,18 @@ impl App {
         Ok(pending)
     }
 
-    fn check_ref_edits(&self, ref_edits: &[RefEdit]) -> io::Result<()> {
-        for edit in ref_edits {
+    fn check_ref_edits(&self, op: &Operation) -> io::Result<()> {
+        // A guest's edit is judged by where the file will be when it is made.
+        let renames = op.renames();
+        for edit in &op.ref_edits {
             if !self.ref_edit_pending(edit)? || self.ref_buffer_dirty(&edit.path) == Some(true) {
                 continue;
             }
-            if self.is_collab_guest() && collab_file_key(&self.tree.root, &edit.path).is_some() {
+            let path = explorer::moved_path_for_undo(&edit.path, &renames);
+            if self.is_collab_guest() && collab_file_key(&self.tree.root, &path).is_some() {
                 return Err(io::Error::other(format!(
                     "only the session owner can write {}",
-                    edit.path.display()
+                    path.display()
                 )));
             }
         }
@@ -736,8 +817,16 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        // Select All marks a folder's rows along with it: they go in it, and
+        // come back in it.
         let steps = paths
-            .into_iter()
+            .iter()
+            .filter(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .all(|dir| !paths.iter().any(|p| p == dir))
+            })
+            .cloned()
             .map(|path| Step::Trash(Entry::new(path)))
             .collect();
         self.apply_explorer_operation(
@@ -779,10 +868,7 @@ impl App {
             Direction::Undo => "Undo",
             Direction::Redo => "Redo",
         };
-        if let Err(e) = op
-            .check()
-            .and_then(|()| self.check_ref_edits(&op.ref_edits))
-        {
+        if let Err(e) = op.check().and_then(|()| self.check_ref_edits(&op)) {
             self.status = format!("{verb} failed: {e}");
             match direction {
                 Direction::Undo => self.explorer_undo.undo.push_back(op),
@@ -824,6 +910,7 @@ impl App {
                     to,
                     prior_stamp,
                     prior_trash_stamp,
+                    landed,
                 } => {
                     let next_prior = from.stamp.clone();
                     let next_prior_trash = next_prior
@@ -841,7 +928,11 @@ impl App {
                                 direction,
                                 &to.path,
                                 prior_stamp.as_ref(),
-                                prior_trash_stamp.as_ref(),
+                                // Work added since the move was never the older
+                                // operation's to trash: leave that refused.
+                                prior_trash_stamp
+                                    .as_ref()
+                                    .filter(|_| *landed == next_prior_trash),
                                 new_stamp.as_ref(),
                                 new_trash_stamp.as_ref(),
                             );
@@ -860,6 +951,11 @@ impl App {
                         Step::Move {
                             from: Entry::new(to.path.clone()),
                             to: Destination::new(from.path.clone()),
+                            landed: Stamp::landed(
+                                &to.path,
+                                next_prior.as_ref(),
+                                next_prior_trash.as_ref(),
+                            ),
                             prior_stamp: next_prior,
                             prior_trash_stamp: next_prior_trash,
                         }
@@ -1014,7 +1110,13 @@ mod tests {
         // Put right by hand, `b` still needs nothing on the way back, and is
         // changed with the others on the next undo.
         fs::write(root.join("b"), "new").unwrap();
-        app.check_ref_edits(&flipped).unwrap();
+        let op = Operation {
+            label: "Move",
+            steps: Vec::new(),
+            ref_edits: flipped,
+        };
+        app.check_ref_edits(&op).unwrap();
+        let flipped = op.ref_edits;
         let (back, error) = app.apply_ref_edits(flipped);
         assert!(error.is_none());
         assert_eq!([read("a"), read("b"), read("c")], ["new", "new", "new"]);

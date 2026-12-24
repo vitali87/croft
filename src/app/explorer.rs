@@ -3374,7 +3374,7 @@ impl App {
     pub(super) fn start_file_move(
         &mut self,
         op: FileMove,
-        renames: Vec<crate::lsp::manager::FileRenameOp>,
+        mut renames: Vec<crate::lsp::manager::FileRenameOp>,
     ) {
         // A second move while one is pending runs the first now: two moves
         // must not reorder, and the first has waited long enough.
@@ -3387,10 +3387,12 @@ impl App {
             .as_mut()
             .filter(|l| l.any_server_wants_file_renames())
         else {
-            if self.run_file_move(op)
-                && let Some(lsp) = self.lsp.manager.as_mut()
-            {
-                lsp.did_rename_files(renames);
+            let revision = self.explorer_undo.revision();
+            if self.run_file_move(op) {
+                let _ = self.explorer_undo.landed_renames(revision, &mut renames);
+                if let Some(lsp) = self.lsp.manager.as_mut() {
+                    lsp.did_rename_files(renames);
+                }
             }
             return;
         };
@@ -3435,14 +3437,24 @@ impl App {
     /// their old paths, so they are carried to where the move put them.
     pub(super) fn finish_file_move(
         &mut self,
-        pending: PendingFileMove,
+        mut pending: PendingFileMove,
         edits: Vec<(PathBuf, Vec<crate::widgets::editor::TextSpanEdit>)>,
     ) {
+        let revision = self.explorer_undo.revision();
         if !self.run_file_move(pending.op) {
             return;
         }
         let moved_status = self.status.clone();
-        if !edits.is_empty() {
+        // The edits name the item as planned. With that name taken since, by
+        // an undo for one, they would point its importers at another file.
+        let elsewhere = self
+            .explorer_undo
+            .landed_renames(revision, &mut pending.renames);
+        if elsewhere && !edits.is_empty() {
+            self.status = format!(
+                "{moved_status}; references not updated: the name was taken while the server was working"
+            );
+        } else if !edits.is_empty() {
             let edits: Vec<_> = edits
                 .into_iter()
                 .map(|(path, e)| (moved_path(&path, &pending.renames), e))
