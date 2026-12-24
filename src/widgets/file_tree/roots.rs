@@ -3,23 +3,84 @@
 
 use super::*;
 
-impl FileTree {
-    /// Replace the workspace root with `new_root` and reload from scratch.
-    /// Drops the existing selection, scroll, marks, and drag state - the
-    /// new tree is a fresh tree rooted at the supplied directory.
-    pub fn set_root(&mut self, new_root: PathBuf) {
-        self.canon_roots.borrow_mut().clear();
-        self.root = new_root.clone();
-        self.root_paths_cache = vec![new_root.clone()];
-        self.nodes = vec![Node {
-            path: new_root,
+/// A complete depth-zero section. Its first listing is read and sorted on
+/// the worker. Only expanding a child can fold a compact chain (#1486).
+pub(crate) struct RootListing {
+    pub path: PathBuf,
+    pub canonical: PathBuf,
+    pub modified: Option<std::time::SystemTime>,
+    children: Vec<Node>,
+    link_targets: HashMap<PathBuf, (bool, LinkState)>,
+}
+
+impl RootListing {
+    pub fn read(
+        path: PathBuf,
+        primary: Option<&Path>,
+        exclude: &crate::search::PathFilter,
+    ) -> std::io::Result<Self> {
+        let canonical = path.canonicalize()?;
+        // Preserve the spelling of a primary root (session identity), but
+        // deduplicate aliases of additional folders by canonical path.
+        let path = if primary.is_some() {
+            canonical.clone()
+        } else {
+            path
+        };
+        let modified = std::fs::metadata(&path)?.modified().ok();
+        let entries = listing::list_directory(primary.unwrap_or(&path), &path, exclude, None)?;
+        // A refresh can arrive before the next asynchronous probe. Keep the
+        // worker's known link types visible until that probe completes.
+        let link_targets = entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .symlink
+                    .map(|state| (entry.path.clone(), (entry.is_dir, state)))
+            })
+            .collect();
+        Ok(Self {
+            link_targets,
+            path,
+            canonical,
+            modified,
+            children: listing::child_nodes(entries, 1),
+        })
+    }
+
+    fn append_to(self, tree: &mut FileTree) {
+        tree.root_paths_cache.push(self.path.clone());
+        if tree.defer_symlinks {
+            tree.symlink_cache.extend(self.link_targets);
+        }
+        tree.nodes.push(Node {
+            path: self.path,
             depth: 0,
             is_dir: true,
             expanded: true,
-            loaded: false,
-            folded: 0,
+            loaded: true,
             symlink: None,
-        }];
+            folded: 0,
+        });
+        tree.nodes.extend(self.children);
+    }
+}
+
+impl FileTree {
+    /// Replace the workspace root with a prepared listing without touching disk.
+    /// Drops the existing selection, scroll, marks, and drag state - the
+    /// new tree is a fresh tree rooted at the supplied directory.
+    pub fn set_root(&mut self, listing: RootListing) {
+        self.canon_roots.get_mut().clear();
+        self.canon_roots
+            .get_mut()
+            .insert(listing.path.clone(), listing.canonical.clone());
+        self.root = listing.path.clone();
+        self.nodes.clear();
+        self.root_paths_cache.clear();
+        self.pending_symlinks.get_mut().clear();
+        self.symlink_cache.clear();
+        listing.append_to(self);
         self.selected = 0;
         self.scroll = 0;
         self.anchor = 0;
@@ -41,32 +102,29 @@ impl FileTree {
         // the new tree, describing a lane the user has walked away from —
         // the exact staleness this decoration exists to avoid.
         self.agent_touched = Arc::default();
-        self.load_children(0);
     }
 
-    /// Append `path` as an additional workspace root (multi-root Phase 1b,
+    /// Append a prepared section as an additional workspace root (multi-root Phase 1b,
     /// #145): a new depth-0 section row at the end of the flattened list,
     /// expanded and loaded like the primary root. `self.root` stays the
     /// PRIMARY root — the launch identity — and `set_root` still collapses
     /// the tree back to a single root (a re-root changes what the window
     /// is, not the folder list). A path already present as a root is
     /// ignored rather than duplicated.
-    pub fn add_root(&mut self, path: PathBuf) {
-        if self.root_paths().any(|r| r == path) {
-            return;
+    pub fn add_root_listing(&mut self, listing: RootListing) {
+        if !self.root_paths().any(|r| r == listing.path) {
+            self.canon_roots
+                .get_mut()
+                .insert(listing.path.clone(), listing.canonical.clone());
+            listing.append_to(self);
         }
-        self.root_paths_cache.push(path.clone());
-        self.nodes.push(Node {
-            path,
-            depth: 0,
-            is_dir: true,
-            expanded: true,
-            loaded: false,
-            folded: 0,
-            symlink: None,
-        });
-        let idx = self.nodes.len() - 1;
-        self.load_children(idx);
+    }
+
+    /// Add a fixture folder by preparing and installing it in one step.
+    #[cfg(test)]
+    pub fn add_root(&mut self, path: PathBuf) {
+        let listing = RootListing::read(path, Some(&self.root), &self.exclude).unwrap();
+        self.add_root_listing(listing);
     }
 
     /// Remove a non-primary root section (Remove Folder from Workspace,

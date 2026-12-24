@@ -54,6 +54,21 @@ mod viewers;
 mod vim;
 mod welcome;
 
+impl App {
+    /// A workspace change is now a request. Drive the production drain
+    /// before asserting on its resulting tree, terminals and other fan-out.
+    fn settle_workspace_load(&mut self) {
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "workspace load",
+            || {
+                self.poll_workspace_load();
+                self.workspace_load.is_none()
+            },
+        );
+    }
+}
+
 /// Every `.rs` file under `dir`, at any depth, in sorted path order. Hidden
 /// entries are skipped: an editor's lock file such as `.#mod.rs` is a link
 /// to nowhere, not source.

@@ -874,6 +874,7 @@ fn a_workspace_switch_keeps_a_launched_session_and_drops_the_old_roots_files() {
     });
 
     guest.change_workspace_root(elsewhere.path().to_path_buf());
+    guest.settle_workspace_load();
 
     let crate::app::agents_collab::CollabState {
         session,

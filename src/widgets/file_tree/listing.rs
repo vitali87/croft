@@ -11,6 +11,70 @@ pub(super) struct DirEntryInfo {
     pub(super) symlink: Option<LinkState>,
 }
 
+/// Read a directory with the Explorer's filter, including when a new
+/// workspace is still being prepared and has no live FileTree yet.
+pub(super) fn list_directory(
+    root: &Path,
+    dir: &Path,
+    exclude: &crate::search::PathFilter,
+    defer_links_for: Option<&FileTree>,
+) -> std::io::Result<Vec<DirEntryInfo>> {
+    Ok(std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let path = e.path();
+            if exclude.excludes(root, &path) {
+                return None;
+            }
+            let (is_dir, symlink) = match e.file_type() {
+                Ok(ft) if ft.is_symlink() => {
+                    let (is_dir, state) = if let Some(tree) = defer_links_for {
+                        tree.pending_symlinks.borrow_mut().insert(path.clone());
+                        tree.symlink_cache
+                            .get(&path)
+                            .copied()
+                            .unwrap_or((false, LinkState::Pending))
+                    } else {
+                        match std::fs::metadata(&path) {
+                            Ok(meta) => (meta.is_dir(), LinkState::Linked),
+                            Err(_) => (false, LinkState::Broken),
+                        }
+                    };
+                    (is_dir, Some(state))
+                }
+                Ok(ft) => (ft.is_dir(), None),
+                Err(_) => (path.is_dir(), None),
+            };
+            Some(DirEntryInfo {
+                path,
+                is_dir,
+                symlink,
+            })
+        })
+        .collect())
+}
+
+/// The same order and unloaded child rows for roots and expansions.
+pub(super) fn child_nodes(mut entries: Vec<DirEntryInfo>, depth: usize) -> Vec<Node> {
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => explorer_name_cmp(&a.path, &b.path),
+    });
+    entries
+        .into_iter()
+        .map(|e| Node {
+            path: e.path,
+            depth,
+            is_dir: e.is_dir,
+            symlink: e.symlink,
+            expanded: false,
+            loaded: false,
+            folded: 0,
+        })
+        .collect()
+}
+
 impl FileTree {
     /// The entries the Explorer lists in `dir`, unsorted, each with whether
     /// it is a folder (following symlinks so a symlinked folder expands like
@@ -18,40 +82,13 @@ impl FileTree {
     /// `defer_symlinks` is set (on startup / UI thread), symlinks are queued
     /// for off-thread target probing instead of blocking on `fs::metadata`.
     pub(super) fn read_entries(&self, dir: &Path) -> Vec<DirEntryInfo> {
-        std::fs::read_dir(dir)
-            .ok()
-            .into_iter()
-            .flat_map(|rd| rd.filter_map(Result::ok))
-            .filter_map(|e| {
-                let path = e.path();
-                if self.exclude.excludes(&self.root, &path) {
-                    return None;
-                }
-                let (is_dir, symlink) = match e.file_type() {
-                    Ok(ft) if ft.is_symlink() => {
-                        if self.defer_symlinks {
-                            self.pending_symlinks.borrow_mut().insert(path.clone());
-                            match self.symlink_cache.get(&path) {
-                                Some(&(is_dir, state)) => (is_dir, Some(state)),
-                                None => (false, Some(LinkState::Pending)),
-                            }
-                        } else {
-                            match std::fs::metadata(&path) {
-                                Ok(meta) => (meta.is_dir(), Some(LinkState::Linked)),
-                                Err(_) => (false, Some(LinkState::Broken)),
-                            }
-                        }
-                    }
-                    Ok(ft) => (ft.is_dir(), None),
-                    Err(_) => (path.is_dir(), None),
-                };
-                Some(DirEntryInfo {
-                    path,
-                    is_dir,
-                    symlink,
-                })
-            })
-            .collect()
+        list_directory(
+            &self.root,
+            dir,
+            &self.exclude,
+            self.defer_symlinks.then_some(self),
+        )
+        .unwrap_or_default()
     }
 
     /// Whether any symlinks listed in deferred mode are waiting for an
@@ -271,25 +308,9 @@ impl FileTree {
             return;
         }
         let depth = self.nodes[idx].depth + 1;
-        let mut entries = self.fold(idx);
-        entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => explorer_name_cmp(&a.path, &b.path),
-        });
+        let new_nodes = child_nodes(self.fold(idx), depth);
         let insert_at = idx + 1;
-        self.nodes.splice(
-            insert_at..insert_at,
-            entries.into_iter().map(|e| Node {
-                path: e.path,
-                depth,
-                is_dir: e.is_dir,
-                symlink: e.symlink,
-                expanded: false,
-                loaded: false,
-                folded: 0,
-            }),
-        );
+        self.nodes.splice(insert_at..insert_at, new_nodes);
         self.nodes[idx].loaded = true;
     }
 

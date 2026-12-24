@@ -50,15 +50,33 @@ impl App {
     /// "CodeQL: Add Database Source to Workspace"): its `src` folder, else
     /// its `src.zip`, extracted once into croft's cache.
     pub(in crate::app) fn add_codeql_database_source(&mut self, index: usize) {
-        use crate::codeql_db::DbSource;
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
         let Some(db) = store.databases.get(index) else {
             return;
         };
+        let name = db.name.clone();
+        self.load_workspace(
+            crate::app::workspace_load::Request::Codeql(db.clone()),
+            true,
+            Some(Box::new(move |app| {
+                app.status = format!("Added the source of CodeQL database {name} to the workspace");
+            })),
+        );
+    }
+
+    /// Source discovery and archive extraction may touch the same slow
+    /// mount as the incoming folder. Both run on the workspace worker.
+    pub(in crate::app) fn prepare_codeql_source(
+        db: &crate::codeql_db::DbEntry,
+        roots: &crate::workspace::WorkspaceRoots,
+    ) -> Result<PathBuf, String> {
+        use crate::codeql_db::DbSource;
         let folder = match crate::codeql_db::database_source(&db.path) {
             None => {
-                self.status = format!("CodeQL database {} has no src folder or src.zip", db.name);
-                return;
+                return Err(format!(
+                    "CodeQL database {} has no src folder or src.zip",
+                    db.name
+                ));
             }
             Some(DbSource::Folder(folder)) => folder,
             Some(DbSource::Zip(zip)) => {
@@ -75,15 +93,22 @@ impl App {
                         let stale = old.file_name().to_string_lossy().starts_with(&prefix);
                         let open = path
                             .canonicalize()
-                            .is_ok_and(|p| self.roots.iter().any(|r| r == p));
-                        if stale && !open {
+                            .is_ok_and(|p| roots.iter().any(|r| r == p));
+                        if stale
+                            && !open
+                            && path != dest
+                            && path.extension().is_none_or(|ext| ext != "partial")
+                        {
                             let _ = std::fs::remove_dir_all(&path);
                         }
                     }
                     // Extract beside it and rename, so an interrupted
                     // extraction never passes for a finished one.
-                    let partial = PathBuf::from(format!("{}.partial", dest.display()));
-                    let _ = std::fs::remove_dir_all(&partial);
+                    static NEXT: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let partial =
+                        cache.join(format!(".source-{}-{id}.partial", std::process::id()));
                     let done = crate::codeql_db::extract_zip(
                         &zip,
                         &partial,
@@ -92,24 +117,22 @@ impl App {
                     .and_then(|_| std::fs::rename(&partial, &dest).map_err(|e| e.to_string()));
                     if let Err(e) = done {
                         let _ = std::fs::remove_dir_all(&partial);
-                        self.status = format!("Could not extract {}: {e}", zip.display());
-                        return;
+                        if !dest.is_dir() {
+                            return Err(format!("Could not extract {}: {e}", zip.display()));
+                        }
                     }
                 }
                 dest
             }
         };
         let folder = folder.canonicalize().unwrap_or(folder);
-        let name = db.name.clone();
-        if self.roots.iter().any(|r| r == folder) {
-            self.status =
-                format!("The source of CodeQL database {name} is already in the workspace");
-            return;
+        if roots.iter().any(|r| r == folder) {
+            return Err(format!(
+                "The source of CodeQL database {} is already in the workspace",
+                db.name
+            ));
         }
-        self.add_workspace_folder(folder.clone());
-        if self.roots.iter().any(|r| r == folder) {
-            self.status = format!("Added the source of CodeQL database {name} to the workspace");
-        }
+        Ok(folder)
     }
 }
 

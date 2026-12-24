@@ -71,6 +71,7 @@ mod viewers;
 mod welcome;
 mod welcome_screen;
 mod workbench;
+mod workspace_load;
 use agents_collab::*;
 use bottom_panel::*;
 use click::{ClickTracker, ModifiedClickTracker};
@@ -2175,10 +2176,10 @@ pub struct App {
     /// deep, seconds in a home folder (#1973), so it never runs on the UI
     /// thread.
     test_root_pending: Option<PendingTestRoot>,
-    /// Folder set from an explicitly opened `.code-workspace` (#163):
-    /// consumed by `change_workspace_root` INSTEAD of the automatic
-    /// per-primary restore, so the file defines the arrangement exactly.
-    pending_workspace_folders: Option<Vec<PathBuf>>,
+    /// Incoming root or additional folders (#3121). Esc forgets the job
+    /// and its completion without waiting on a blocked filesystem call.
+    workspace_loader: workspace_load::Loader,
+    workspace_load: Option<workspace_load::WorkspaceLoad>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
     /// commit-graph invalidation per repository (#149).
     git_head_oids: std::collections::BTreeMap<PathBuf, Option<String>>,
@@ -4325,7 +4326,8 @@ impl App {
             active_test_root: root.clone(),
             test_root_follow: None,
             test_root_pending: None,
-            pending_workspace_folders: None,
+            workspace_loader: workspace_load::loader(),
+            workspace_load: None,
             git_head_oids: std::collections::BTreeMap::new(),
             git,
             cursor_blink: CursorBlink::new(),
@@ -5965,14 +5967,13 @@ pub fn run(
     // A launch from a .code-workspace file (#163) defines the folder set
     // exactly; otherwise the automatic per-primary store restores.
     if workspace_folders.is_empty() {
-        let restored_folders = app.restore_workspace_folders();
-        if restored_folders > 0 {
-            app.status = format!("Restored {restored_folders} workspace folder(s)");
-        }
+        app.restore_workspace_folders();
     } else {
-        for folder in workspace_folders {
-            app.add_workspace_folder(folder);
-        }
+        app.load_workspace(
+            workspace_load::Request::Restore(workspace_folders),
+            true,
+            None,
+        );
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.

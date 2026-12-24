@@ -2065,6 +2065,7 @@ fn change_workspace_root_writes_cd_into_active_terminal_pty() {
     // the call can only have come from the change_cwd seed.
     let _ = app.terminal_mut().take_dirty();
     app.change_workspace_root(target_dir.clone());
+    app.settle_workspace_load();
 
     assert!(
         app.terminal_mut().take_dirty(),
@@ -2147,6 +2148,7 @@ fn change_workspace_root_skips_cd_when_terminal_runs_a_foreground_app() {
     );
 
     app.change_workspace_root(target_dir.clone());
+    app.settle_workspace_load();
 
     // The "terminal busy" status is set by the very branch that skips
     // change_cwd, so it is a deterministic proxy for "no cd was injected"
@@ -2205,6 +2207,7 @@ fn change_workspace_root_seeds_cd_while_shell_startup_owns_the_tty() {
 
     let _ = app.terminal_mut().take_dirty();
     app.change_workspace_root(target_dir.clone());
+    app.settle_workspace_load();
 
     assert!(
         app.terminal_mut().take_dirty(),
@@ -3228,6 +3231,7 @@ fn change_workspace_root_restores_saved_layout_and_drops_outgoing_state() {
     assert!(app.terminal_copy_mode.is_some());
 
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
 
     assert_eq!(app.terminals.len(), 2, "saved layout restored");
     assert_eq!(app.terminals[1].label(), "srv", "names restored");

@@ -964,6 +964,7 @@ fn change_workspace_root_into_a_git_subdir_flips_source_control_into_repo_state(
     );
 
     app.change_workspace_root(repo.clone());
+    app.settle_workspace_load();
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut flipped = false;
@@ -1012,6 +1013,7 @@ fn workspace_switch_clears_commit_feedback_and_ignores_stale_push() {
     );
     assert!(app.source_control.commit_feedback_is_error);
     app.change_workspace_root(b);
+    app.settle_workspace_load();
     assert_eq!(app.source_control.commit_feedback, None);
     assert!(!app.source_control.commit_feedback_is_error);
 
@@ -1023,6 +1025,7 @@ fn workspace_switch_clears_commit_feedback_and_ignores_stale_push() {
     });
     assert!(app.git_net_job.is_some(), "the push is in flight");
     app.change_workspace_root(a);
+    app.settle_workspace_load();
     go.send(()).unwrap();
     wait_for_git_net(&mut app);
     assert_eq!(app.status, "Pushed");
@@ -4346,6 +4349,7 @@ fn repositories_overview_lists_every_folder_and_a_pin_overrides_the_follow() {
 
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b_canon = b.canonicalize().unwrap();
 
     // Both workers report their repos; the per-frame sync builds the rows.
@@ -7871,6 +7875,7 @@ fn the_source_control_badge_counts_every_row_in_every_folder() {
 
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b_canon = b.canonicalize().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -7922,6 +7927,7 @@ fn initialize_repository_targets_shown_folder_and_prevents_reinit() {
     std::fs::write(b.join("g.txt"), "y\n").unwrap();
     let mut app = App::new(a).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b = b.canonicalize().unwrap();
     app.set_sidebar_view(SidebarView::SourceControl);
     app.editor.open_pinned(&b.join("g.txt")).unwrap();
@@ -7984,6 +7990,7 @@ fn scm_with_two_repositories() -> (
     let (a, b) = (mk_repo("repa"), mk_repo("repb"));
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     app.set_sidebar_view(SidebarView::SourceControl);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -8185,12 +8192,14 @@ fn nested_repos_card_lists_skips_hidden_walks_buttons_and_opens() {
     assert_eq!(app.source_control.card_button, 0);
     press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), other_canon.as_path());
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     scm_card_ready(&mut app, 140, 50);
     let (btn, _) = app.source_control.nested_repo_button_areas[0].clone();
     left_click(&mut app, btn.x + btn.width / 2, btn.y + 1);
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), sub_canon.as_path());
 }
 

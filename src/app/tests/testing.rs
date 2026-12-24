@@ -77,6 +77,7 @@ fn workspace_root_change_resets_testing_worker_panel_runs_and_debug_builds() {
     app.pending_test_debug = Some((rx, String::from("my_case"), a));
 
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     assert!(app.pending_test_debug.is_none(), "pending build cancelled");
     assert_eq!(app.test_worker.root(), b);
     assert_eq!(app.active_test_root, b);
