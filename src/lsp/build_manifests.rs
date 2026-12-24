@@ -41,6 +41,8 @@ const BUNDLED_PATHS: &[&str] = &[
     "assets/extensions/test-cargo/extension.toml",
     "assets/extensions/test-vitest/extension.toml",
     "assets/extensions/test-jest/extension.toml",
+    "assets/extensions/test-node/extension.toml",
+    "assets/extensions/test-mocha/extension.toml",
     "assets/extensions/test-pytest/extension.toml",
     "assets/extensions/test-go/extension.toml",
     "assets/extensions/themes/extension.toml",
@@ -148,6 +150,8 @@ enum RunnerKindDecl {
     Pytest,
     Vitest,
     Jest,
+    NodeTest,
+    Mocha,
     Go,
     Codeql,
 }
@@ -822,6 +826,8 @@ fn emit_manifest(out: &mut String, m: &Manifest) {
                 RunnerKindDecl::Pytest => "RunnerKindDecl::Pytest",
                 RunnerKindDecl::Vitest => "RunnerKindDecl::Vitest",
                 RunnerKindDecl::Jest => "RunnerKindDecl::Jest",
+                RunnerKindDecl::NodeTest => "RunnerKindDecl::NodeTest",
+                RunnerKindDecl::Mocha => "RunnerKindDecl::Mocha",
                 RunnerKindDecl::Go => "RunnerKindDecl::Go",
                 RunnerKindDecl::Codeql => "RunnerKindDecl::Codeql",
             });

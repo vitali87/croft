@@ -190,6 +190,14 @@ fn as_scrollback(v: &Value) -> Option<Value> {
     v.as_u64().map(Value::from)
 }
 
+/// `editor.tabSize` (#1553): positive tab width (1..=16); 0 or non-integers
+/// are rejected rather than imported as an unusable width.
+fn as_tab_size(v: &Value) -> Option<Value> {
+    v.as_u64()
+        .filter(|&n| (1..=16).contains(&n))
+        .map(Value::from)
+}
+
 /// VS Code's `files.exclude` / `search.exclude` object (#1345): the globs
 /// set to `true`. A `when` clause hides a file only next to a sibling croft
 /// does not look for, so it is left out: a dropped entry shows a file, a
@@ -293,14 +301,44 @@ pub fn croft_keys_for(vscode_key: &str) -> Option<&'static [&'static str]> {
 
 const SETTINGS: &[SettingMap] = &[
     SettingMap {
+        vscode: "json.schemas",
+        croft: "json_schemas",
+        convert: |v| v.is_array().then(|| v.clone()),
+    },
+    SettingMap {
+        vscode: "yaml.schemas",
+        croft: "yaml_schemas",
+        convert: |v| v.is_object().then(|| v.clone()),
+    },
+    SettingMap {
         vscode: "editor.formatOnSave",
         croft: "format_on_save",
         convert: as_bool,
     },
     SettingMap {
+        vscode: "editor.codeActionsOnSave",
+        croft: "code_actions_on_save",
+        convert: |v| v.is_object().then(|| v.clone()),
+    },
+    SettingMap {
         vscode: "editor.defaultFormatter",
         croft: "default_formatter",
         convert: as_string,
+    },
+    SettingMap {
+        vscode: "editor.tabSize",
+        croft: "tab_size",
+        convert: as_tab_size,
+    },
+    SettingMap {
+        vscode: "editor.insertSpaces",
+        croft: "insert_spaces",
+        convert: as_bool,
+    },
+    SettingMap {
+        vscode: "editor.detectIndentation",
+        croft: "detect_indentation",
+        convert: as_bool,
     },
     SettingMap {
         vscode: "files.insertFinalNewline",
@@ -470,9 +508,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.quickOpen", "quick_open"),
     ("workbench.action.editor.nextChange", "next_change"),
     ("workbench.action.editor.previousChange", "previous_change"),
-    ("editor.action.marker.next", "next_problem"),
+    ("editor.action.marker.next", "next_problem_in_file"),
     ("editor.action.marker.nextInFiles", "next_problem"),
-    ("editor.action.marker.prev", "previous_problem"),
+    ("editor.action.marker.prev", "previous_problem_in_file"),
     ("editor.action.marker.prevInFiles", "previous_problem"),
     ("workbench.action.gotoSymbol", "go_to_symbol"),
     ("workbench.action.showAllSymbols", "go_to_workspace_symbol"),
@@ -594,6 +632,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("editor.action.commentLine", "toggle_line_comment"),
     ("editor.action.blockComment", "toggle_block_comment"),
     ("editor.action.quickFix", "quick_fix"),
+    ("editor.action.sourceAction", "source_action"),
+    ("editor.action.organizeImports", "organize_imports"),
     ("editor.action.peekDefinition", "peek_definition"),
     ("editor.action.referenceSearch.trigger", "peek_references"),
     ("editor.action.revealDefinition", "go_to_definition"),
@@ -1001,6 +1041,9 @@ pub fn map_settings(
                         String::from("auto_save_on_focus_change"),
                         Value::from(focus),
                     );
+                    continue;
+                }
+                if crate::lsp::settings::import_section(&mut settings, key, value) {
                     continue;
                 }
                 unmapped.push(key.clone());
@@ -2252,7 +2295,8 @@ mod tests {
                     "editor.formatOnSave": true,
                     "editor.defaultFormatter": "charliermarshall.ruff",
                     "editor.rulers": [88],
-                    "editor.tabSize": 4
+                    "editor.tabSize": 4,
+                    "editor.fontSize": 14
                 },
                 "[javascript][typescript]": { "editor.renderWhitespace": "all" },
                 "[markdown]": { "editor.inlayHints.enabled": "off", "terminal.integrated.scrollback": 5 },
@@ -2268,7 +2312,8 @@ mod tests {
         assert_eq!(
             report.settings["languages"],
             json!({
-                "python": { "format_on_save": true },
+                "python": { "format_on_save": true, "tab_size": 4 },
+                "go": { "tab_size": 8 },
                 "javascript": { "render_whitespace": "all" },
                 "typescript": { "render_whitespace": "all" },
                 "markdown": { "disable_inlay_hints": true }
@@ -2289,8 +2334,7 @@ mod tests {
         );
         for want in [
             "[python] editor.rulers (croft has rulers only for every language)",
-            "[python] editor.tabSize",
-            "[go] editor.tabSize",
+            "[python] editor.fontSize",
             "[markdown] terminal.integrated.scrollback (croft has terminal_scrollback only for every language)",
             "[c] files.autoSave (croft has auto_save only for every language)",
         ] {

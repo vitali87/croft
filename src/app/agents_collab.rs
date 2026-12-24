@@ -597,12 +597,14 @@ impl App {
             // tick, over the proposal's. (A tab opened during a check of a
             // file the check had opened needs the same: the server has it
             // open already, with the proposal.)
+            self.lsp.last_seen_tab.remove(&check.path);
             self.lsp.last_seen.insert(check.path, u64::MAX);
         } else if check.opened {
             if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.close_doc(check.path.clone());
             }
             self.lsp.last_seen.remove(&check.path);
+            self.lsp.last_seen_tab.remove(&check.path);
         }
     }
 
@@ -3074,7 +3076,7 @@ impl App {
                 return;
             }
             if ed.lines != lines {
-                ed.replace_all_lines(lines.clone());
+                ed.replace_notebook_backing_lines(lines.clone());
             }
             ed.collab_synced_seq = ed.edit_seq;
             ed.collab_doc_gen = doc_gen;

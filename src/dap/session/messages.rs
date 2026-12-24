@@ -101,11 +101,48 @@ impl DapSession {
                 }
                 Some("stepInTargets") => {
                     let req_seq = msg.get("request_seq").and_then(Value::as_i64);
-                    if req_seq.is_some() && req_seq == self.step_in_targets_seq {
-                        self.step_in_targets_seq = None;
-                        out.push(DapEvent::StepInTargets {
-                            targets: parse_step_in_targets(&msg),
-                        });
+                    if let Some((want_seq, inspection)) = self.step_in_targets_pending
+                        && req_seq == Some(want_seq)
+                    {
+                        self.step_in_targets_pending = None;
+                        if self.matches_step_in_inspection(inspection) {
+                            out.push(DapEvent::StepInTargets {
+                                targets: parse_step_in_targets(&msg),
+                                inspection,
+                            });
+                        }
+                    }
+                }
+                Some("gotoTargets") => {
+                    let req_seq = msg.get("request_seq").and_then(Value::as_i64);
+                    if let Some((want_seq, line)) = self.goto_targets_pending
+                        && req_seq == Some(want_seq)
+                    {
+                        self.goto_targets_pending = None;
+                        if !msg["success"].as_bool().unwrap_or(false)
+                            || !msg
+                                .pointer("/body/targets/0/id")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|target| self.send_goto_target(target, line))
+                        {
+                            out.push(DapEvent::GotoRejected { line });
+                        }
+                    }
+                }
+                Some("goto") => {
+                    let req_seq = msg.get("request_seq").and_then(Value::as_i64);
+                    if let GotoState::AwaitingResponse {
+                        seq: want_seq,
+                        line,
+                    } = self.goto_state
+                        && req_seq == Some(want_seq)
+                    {
+                        if msg["success"] == true {
+                            self.goto_state = GotoState::AwaitingStop;
+                        } else {
+                            self.goto_state = GotoState::Idle;
+                            out.push(DapEvent::GotoRejected { line });
+                        }
                     }
                 }
                 Some("exceptionInfo") => {
@@ -154,6 +191,17 @@ impl DapSession {
                     {
                         self.variables.insert(reference, parse_variables(&msg));
                         out.push(DapEvent::InspectionUpdated);
+                    }
+                }
+                Some("completions") => {
+                    if let Some(request_seq) = msg.get("request_seq").and_then(Value::as_i64)
+                        && self.pending_completion == Some(request_seq)
+                    {
+                        self.pending_completion = None;
+                        out.push(DapEvent::Completions {
+                            request_seq,
+                            items: parse_completions(&msg, self.zero_based_completions),
+                        });
                     }
                 }
                 Some("evaluate") => {
@@ -275,6 +323,7 @@ impl DapSession {
                     self.launch_error = Some(reason);
                     self.phase = SessionPhase::Terminated;
                     self.current_location = None;
+                    self.goto_state = GotoState::Idle;
                     out.push(DapEvent::Terminated);
                 }
                 Some("dataBreakpointInfo") => {
@@ -347,6 +396,7 @@ impl DapSession {
                 self.phase = SessionPhase::Running;
             }
             DapEvent::Stopped { thread_id, reason } => {
+                self.goto_state = GotoState::Idle;
                 // Run to Cursor's breakpoint lives for one stop, whichever
                 // breakpoint or step produced it.
                 if let Some((path, _)) = self.run_to.take() {
@@ -357,6 +407,7 @@ impl DapSession {
                 self.stopped_thread = Some(*thread_id);
                 self.known_thread = Some(*thread_id);
                 self.phase = SessionPhase::Stopped;
+
                 self.clear_inspection();
                 let stack_trace_seq = self.active().send(stack_trace_request(*thread_id)).ok();
                 let _ = self.active().send(threads_request());
@@ -400,6 +451,8 @@ impl DapSession {
                 self.phase = SessionPhase::Running;
                 self.current_location = None;
                 self.exception_info_seq = None;
+                self.goto_state = GotoState::Idle;
+
                 self.pending_pytest_exception_stop = None;
                 self.clear_inspection();
             }
@@ -412,6 +465,8 @@ impl DapSession {
                     self.phase = SessionPhase::Terminated;
                     self.current_location = None;
                     self.exception_info_seq = None;
+                    self.goto_state = GotoState::Idle;
+
                     self.pending_pytest_exception_stop = None;
                     self.clear_inspection();
                 }
@@ -419,9 +474,11 @@ impl DapSession {
             DapEvent::Output { .. } => {}
             DapEvent::BreakpointsUpdated
             | DapEvent::InspectionUpdated
+            | DapEvent::Completions { .. }
             | DapEvent::Evaluated { .. }
             | DapEvent::ExceptionInfo { .. }
             | DapEvent::StepInTargets { .. }
+            | DapEvent::GotoRejected { .. }
             | DapEvent::VariableSet { .. } => {}
         }
         // Suppress the parent's own `terminated` for js-debug while a child is

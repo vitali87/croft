@@ -144,7 +144,7 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
             signature_help: Some(lsp_types::SignatureHelpClientCapabilities {
                 dynamic_registration: Some(false),
                 signature_information: Some(lsp_types::SignatureInformationSettings {
-                    documentation_format: Some(vec![MarkupKind::PlainText, MarkupKind::Markdown]),
+                    documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     parameter_information: Some(lsp_types::ParameterInformationSettings {
                         label_offset_support: Some(true),
                     }),
@@ -349,6 +349,12 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
             did_change_watched_files: Some(lsp_types::DidChangeWatchedFilesClientCapabilities {
                 dynamic_registration: Some(true),
                 relative_pattern_support: Some(true),
+            }),
+            // Servers pull per-section settings (`workspace/configuration`) and
+            // accept live pushes (`workspace/didChangeConfiguration`) (#1026).
+            configuration: Some(true),
+            did_change_configuration: Some(lsp_types::DynamicRegistrationClientCapabilities {
+                dynamic_registration: Some(true),
             }),
             ..Default::default()
         }),

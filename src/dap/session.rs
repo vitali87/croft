@@ -21,6 +21,7 @@ use super::transport::DapTransport;
 
 mod breakpoints;
 mod child_sessions;
+mod completions;
 mod events;
 mod exceptions;
 mod inspection;
@@ -31,6 +32,8 @@ mod start_requests;
 mod stepping;
 use breakpoints::*;
 use child_sessions::*;
+pub use completions::Completion;
+use completions::*;
 pub use events::output_is_user_visible;
 use events::*;
 use exceptions::*;
@@ -51,6 +54,7 @@ pub use start_requests::pytest_debug_launch_request;
 pub use start_requests::rust_lldb_init_commands;
 pub use start_requests::with_lldb_init_commands;
 use start_requests::*;
+pub use stepping::GotoTargetsAsk;
 pub use stepping::StepInTargetsAsk;
 use stepping::*;
 
@@ -105,6 +109,12 @@ pub enum DapEvent {
         /// children can be fetched with a `variables` request (#1405).
         variables_ref: i64,
     },
+    /// Suggestions for the Debug Console. The prompt discards the response
+    /// if the user edited the text or moved the caret in the meantime.
+    Completions {
+        request_seq: i64,
+        items: Vec<Completion>,
+    },
     /// A `setVariable` or `setExpression` request resolved (#976).
     VariableSet {
         name: String,
@@ -116,8 +126,16 @@ pub enum DapEvent {
     ExceptionInfo { summary: String },
     /// The calls on the paused line that Step Into Target can enter (#1543),
     /// from a `stepInTargets` response: `(targetId, label)` in the
-    /// adapter's order. Empty when the line makes no call it can name.
-    StepInTargets { targets: Vec<(i64, String)> },
+    /// adapter's order, tagged with the inspection that asked for them so a
+    /// stale reply cannot step a newer stop. Empty when the line makes no
+    /// call it can name.
+    StepInTargets {
+        targets: Vec<(i64, String)>,
+        inspection: u64,
+    },
+    /// `gotoTargets` returned no target for `line` (or the adapter refused
+    /// `goto`), so execution stayed where it was (#1403).
+    GotoRejected { line: u32 },
 }
 
 /// A breakpoint to set on a source line, with an optional `condition` (a boolean
@@ -248,6 +266,11 @@ pub struct DapSession {
     /// In-flight `evaluate` requests: request `seq` -> (context, expression, inspection), so
     /// the response can be turned into an [`DapEvent::Evaluated`].
     pending_evals: std::collections::HashMap<i64, (String, String, u64)>,
+    /// Only the latest completion request for this frame can open the list.
+    pending_completion: Option<i64>,
+    /// Adapters such as debugpy and vscode-js-debug emit zero-based
+    /// `CompletionItem.start` offsets even when `columnsStartAt1` is true.
+    zero_based_completions: bool,
     /// Distinguishes frames, including across simultaneous debug sessions.
     inspection: u64,
     pending_scopes: Option<i64>,
@@ -259,9 +282,18 @@ pub struct DapSession {
     /// stop or the end of the session clears it, so a reply that lands
     /// after the program moved on is dropped instead of labelling it.
     exception_info_seq: Option<i64>,
-    /// The `stepInTargets` request awaiting its answer (#1543), so a reply
-    /// for a stop that is already over is dropped.
-    step_in_targets_seq: Option<i64>,
+    /// The `stepInTargets` request `(seq, inspection)` awaiting its answer
+    /// (#1543), so a reply for a superseded stop, frame, or overlapping jump
+    /// is dropped.
+    step_in_targets_pending: Option<(i64, u64)>,
+    /// The in-flight `gotoTargets` request `(seq, 1-based line)` awaiting its
+    /// answer (#1403), cleared on resume/stop/frame change so stale replies
+    /// are dropped.
+    goto_targets_pending: Option<(i64, u32)>,
+    /// Lifecycle of a sent `goto` request (#1403), kept separate from frame
+    /// selection (`load_frame`) so switching stack frames neither drops a late
+    /// refusal nor allows overlapping jumps/runs before the new stop arrives.
+    goto_state: GotoState,
     /// Active exception-breakpoint filter ids (debugpy: `raised`, `uncaught`;
     /// js-debug: `all`, `uncaught`; lldb-dap: `cpp_throw`, …). Sent on
     /// `initialized` and whenever toggled. Defaults to `uncaught` so an
@@ -302,6 +334,19 @@ pub struct DapSession {
     /// Where delve built the program it launched (#1206). Declared after
     /// `transport`, so delve is gone before the folder is removed.
     build_dir: Option<DebugBuildDir>,
+}
+
+/// Lifecycle of a sent `goto` request (#1403): kept separate from frame
+/// selection so switching stack frames neither drops a late refusal nor
+/// permits overlapping jumps, steps, or Run to Cursor before the new stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum GotoState {
+    #[default]
+    Idle,
+    /// `goto` request `seq` sent for 1-based `line`; awaiting response.
+    AwaitingResponse { seq: i64, line: u32 },
+    /// `goto` succeeded; awaiting the resulting `stopped` event.
+    AwaitingStop,
 }
 
 /// An `exception` stop held briefly during a pytest debug session so croft can

@@ -57,6 +57,7 @@ mod undo;
 mod viewers;
 mod wrap;
 use crate::ansi_text::ansi_color_to_tui;
+pub use crate::prefs::IndentPrefs;
 use crate::text_edit::{
     apply_char_span_edits, char_byte, char_span_edits, map_through_span_edits,
     position_after_span_edits, view_top_after_span_edits,
@@ -116,6 +117,7 @@ pub use wrap::CommentBox;
 pub use wrap::CommentFocus;
 pub use wrap::CommentHit;
 pub(crate) use wrap::NAVIGATOR_ACCENT;
+pub(super) use wrap::wrap_segments;
 use wrap::*;
 
 /// An image drawn with half blocks (#1591): `rows` × `cols` cells, each a
@@ -456,8 +458,12 @@ pub struct Editor {
     /// replaces the one under the caret instead of pushing it along. Mirrored
     /// from the app's single global switch, like `auto_close_pairs`.
     pub overwrite: bool,
-    /// The global on-save clean-ups (#1657), set by the app before each save.
+    /// The global/per-language on-save clean-ups (#1657, #1553), set by the app
+    /// before each save and when settings change.
     pub save_cleanup: SaveCleanup,
+    /// Configured indentation defaults (`tab_size`, `insert_spaces`,
+    /// `detect_indentation`, #1553), synced by the app per language.
+    pub indent_prefs: IndentPrefs,
     /// Auto-closing TAGS (VS Code's `html.autoClosingTags` /
     /// `javascript.autoClosingTags`, filling the "no tag auto-close" gap
     /// in `src/vscode_extensions.rs`): typing `>` at the end of an opening
@@ -736,9 +742,10 @@ pub struct Editor {
     /// `App` can map a click on a pinned header to a jump.
     sticky_click_rows: Vec<(u16, u32)>,
     /// Anchor of an in-progress column (box) selection (VS Code's Shift+Alt+drag),
-    /// as a `(row, col)` buffer position. `Some` while the box drag is live; each
-    /// drag rebuilds `carets` from the rectangle between it and the pointer.
-    box_anchor: Option<(usize, usize)>,
+    /// as `(row, visual_col, scroll_col)` (#1118). `Some` while the box drag is
+    /// live; storing the starting `scroll_col` keeps the anchor anchored to its
+    /// original column if horizontal scrolling changes mid-drag.
+    box_anchor: Option<(usize, usize, usize)>,
     /// The keyboard column selection (#1560) the carets were last built
     /// from: the box's anchor and head, and the primary caret and caret
     /// count it left. The next column-select key grows this box while the
@@ -996,6 +1003,15 @@ pub struct Editor {
     /// touched only a single logical line in place, letting `carry_highlights`
     /// skip the O(file) prefix/suffix scan.
     carry_hint: CarryHint,
+    /// Tracks `(base_seq, last_seq, row)` when every edit from `base_seq`
+    /// through `last_seq` modified only logical line `row` in place (with
+    /// `lines.len() > 1`, so `sends_final_newline()` cannot change), allowing
+    /// `App::sync_lsp` to send an O(line_len) single-line patch instead of
+    /// joining the entire document on every keystroke.
+    lsp_single_line_edit: Option<(u64, u64, usize)>,
+    /// Set by `delete_selection_raw` when a multiline selection is removed
+    /// prior to `insert_char_raw`, forcing the combined edit onto full sync.
+    lsp_multiline_pending: bool,
     /// Retained tree-sitter parse tree and the exact packed source text it was
     /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
     /// restyling, instant viewport window scrolling, and zero-reparse outline
@@ -1152,9 +1168,8 @@ pub struct Editor {
     /// The PDF preview's work running off the UI thread (#2824): a page
     /// being rendered, the page count, a page's links for a waiting click.
     pub pdf_jobs: PdfJobs,
-    /// Deferred media header probe spawned after the first frame when launch
-    /// opened a file whose audio metadata sits past the initial 512 KiB head
-    /// window (#1111).
+    /// Cancellable post-frame job for extra header reads, optional stream
+    /// metadata and the video poster (#1111, #1590).
     pub(super) media_probe: Option<crate::jobs::Job<(PathBuf, Option<crate::media::MediaInfo>)>>,
     /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
     /// Mutually exclusive with `image` and the text path; none of the
@@ -1312,6 +1327,7 @@ impl Editor {
             auto_close_pairs: true,
             overwrite: false,
             save_cleanup: SaveCleanup::default(),
+            indent_prefs: IndentPrefs::default(),
             auto_close_tags: true,
             auto_pair_at: None,
             auto_closers: Vec::new(),
@@ -1439,6 +1455,8 @@ impl Editor {
             highlight_requests: 0,
             highlight_base: CarryBase::default(),
             carry_hint: CarryHint::None,
+            lsp_single_line_edit: None,
+            lsp_multiline_pending: false,
             syntax_tree: None,
             highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,
@@ -1514,14 +1532,29 @@ impl Editor {
     }
 
     fn mark_buffer_changed_inner(&mut self, single_row: Option<usize>) {
+        let single_row = if std::mem::take(&mut self.lsp_multiline_pending) {
+            None
+        } else {
+            single_row
+        };
         self.mark_dirty();
         self.last_edit_at = Some(std::time::Instant::now());
         self.last_edit_pos = Some((self.cursor_row, self.cursor_col));
+        let prev_seq = self.edit_seq;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.carry_hint = match (self.carry_hint, single_row) {
             (CarryHint::None, Some(row)) => CarryHint::Single(row),
             (CarryHint::Single(prev), Some(row)) if prev == row => CarryHint::Single(row),
             _ => CarryHint::Many,
+        };
+        self.lsp_single_line_edit = match (self.lsp_single_line_edit, single_row) {
+            (Some((base, prev_last, prev_row)), Some(row))
+                if self.lines.len() > 1 && prev_last == prev_seq && prev_row == row =>
+            {
+                Some((base, self.edit_seq, row))
+            }
+            (_, Some(row)) if self.lines.len() > 1 => Some((prev_seq, self.edit_seq, row)),
+            _ => None,
         };
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
@@ -1542,6 +1575,23 @@ impl Editor {
         // Marks follow their lines through every edit (inserts, deletes,
         // pastes, joins); see `sync_bookmarks_to_buffer`.
         self.sync_bookmarks_to_buffer_inner(single_row);
+    }
+
+    /// If every edit from `prev_seq` up to `self.edit_seq` modified only a
+    /// single logical line in place (keeping `self.lines.len() > 1` so
+    /// `sends_final_newline()` cannot change), returns `(row, new_line)` so
+    /// LSP sync can send an O(line_len) patch instead of joining the entire
+    /// document on every keystroke.
+    pub fn lsp_single_line_patch(&self, prev_seq: u64) -> Option<(usize, String)> {
+        let (base, last, row) = self.lsp_single_line_edit?;
+        if last != self.edit_seq || self.lines.len() <= 1 {
+            return None;
+        }
+        let span = last.wrapping_sub(base);
+        if span == 0 || prev_seq.wrapping_sub(base) >= span {
+            return None;
+        }
+        Some((row, self.lines.get(row)?.clone()))
     }
 
     fn mark_buffer_changed(&mut self) {
