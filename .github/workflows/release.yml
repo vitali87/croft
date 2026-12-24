@@ -170,6 +170,7 @@ jobs:
         run: |
           cargo install cargo-cyclonedx --locked --version 0.5.9
           cargo cyclonedx --format json --spec-version 1.5 \
+            --describe binaries \
             --target ${{ matrix.target }} \
             --override-filename "croft-${{ matrix.target }}.cdx"
           mv "croft-${{ matrix.target }}.cdx.json" dist/
@@ -388,7 +389,7 @@ jobs:
           fi
           # --no-verify: the build jobs above already compiled this exact
           # commit for every target; verifying would build it once more.
-          cargo publish --locked --no-verify
+          cargo publish --workspace --locked --no-verify
 
   homebrew:
     name: bump the Homebrew formula

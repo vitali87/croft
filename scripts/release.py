@@ -72,10 +72,14 @@ PACKAGE = "croft-software"
 # and compiled out of release builds, as is tests/; and a pending fragment is
 # notes, not code: a typo fix in one changes no binary and owes no note of its
 # own.
-SHIPPED = re.compile(r"^(src/|assets/|build\.rs$|Cargo\.toml$|Cargo\.lock$)")
+SHIPPED = re.compile(r"^(src/|crates/|assets/|build\.rs$|Cargo\.toml$|Cargo\.lock$)")
 NOT_SHIPPED = re.compile(
-    r"^(src/(?:[\w-]+/)*tests(?:\.rs$|/)|tests/|src/release_notes/unreleased/)"
+    r"^((?:crates/[\w-]+/)?src/(?:[\w-]+/)*tests(?:\.rs$|/)"
+    r"|crates/[\w-]+/src/cross_layer_tests\.rs$"
+    r"|(?:crates/[\w-]+/)?tests/"
+    r"|src/release_notes/unreleased/)"
 )
+MEMBER_MANIFEST = re.compile(r"^crates/[\w-]+/Cargo\.toml$")
 RELEASED_NOTES = re.compile(r"^src/release_notes/[0-9]+\.[0-9]+\.[0-9]+\.md$")
 # A dot-file (an editor's `.#name.md` lock file) is never a note, here, in
 # `fragment_paths` or in the build's `select::fragments`.
@@ -216,8 +220,15 @@ def package_version(toml_text: str) -> str:
     raise ReleaseError('Cargo.toml has no version in its [package] table')
 
 
+def is_workspace_package(name: str, fields: dict[str, str]) -> bool:
+    """Whether a Cargo.lock `[[package]]` stanza is croft or one of its local
+    workspace member crates (no external registry/git `source`)."""
+    return name == PACKAGE or (name.startswith(f"{PACKAGE}-") and "source" not in fields)
+
+
 def set_package_version(toml_text: str, new: str) -> str:
     out, section, hits = [], None, 0
+    ws_pin = re.compile(rf'^(\s*{re.escape(PACKAGE)}-[A-Za-z0-9_-]+\s*=\s*\{{[^\}}]*\bversion\s*=\s*)"=[^"]*"')
     for line in toml_text.splitlines(keepends=True):
         stripped = line.strip()
         if stripped.startswith("["):
@@ -225,6 +236,8 @@ def set_package_version(toml_text: str, new: str) -> str:
         elif section == "[package]" and re.match(r'^version\s*=\s*"[^"]*"', stripped):
             line = re.sub(r'"[^"]*"', f'"{new}"', line, count=1)
             hits += 1
+        elif section == "[workspace.dependencies]" and ws_pin.match(line):
+            line = ws_pin.sub(rf'\1"={new}"', line, count=1)
         out.append(line)
     if hits != 1:
         raise ReleaseError(f"Cargo.toml's [package] table has {hits} version lines, expected 1")
@@ -232,7 +245,8 @@ def set_package_version(toml_text: str, new: str) -> str:
 
 
 def set_lock_version(lock_text: str, new: str) -> str:
-    """Rewrite the version line of croft's own `[[package]]` stanza.
+    """Rewrite the version line of croft's and every workspace member's
+    `[[package]]` stanza.
 
     Split on stanzas rather than matching `name` then `version` on adjacent
     lines, so a field cargo puts between them does not turn the rewrite into a
@@ -242,17 +256,22 @@ def set_lock_version(lock_text: str, new: str) -> str:
     """
     version_line = re.compile(r'^version = "[^"]*"$', re.M)
     stanzas = lock_text.split("[[package]]")
-    ours = [
-        i
-        for i, stanza in enumerate(stanzas[1:], start=1)
-        if re.search(rf'^name = "{re.escape(PACKAGE)}"$', stanza, re.M)
-    ]
-    if len(ours) != 1:
-        raise ReleaseError(f"Cargo.lock has {len(ours)} {PACKAGE} entries, expected 1")
-    found = version_line.findall(stanzas[ours[0]])
-    if len(found) != 1:
-        raise ReleaseError(f"Cargo.lock's {PACKAGE} entry has {len(found)} version lines, expected 1")
-    stanzas[ours[0]] = version_line.sub(f'version = "{new}"', stanzas[ours[0]])
+    root_hits = 0
+    ours = []
+    for i, stanza in enumerate(stanzas[1:], start=1):
+        fields = dict(re.findall(r'^(name|version|source) = "([^"]*)"$', stanza, re.M))
+        name = fields.get("name", "")
+        if name == PACKAGE:
+            root_hits += 1
+        if is_workspace_package(name, fields):
+            ours.append((i, name))
+    if root_hits != 1:
+        raise ReleaseError(f"Cargo.lock has {root_hits} {PACKAGE} entries, expected 1")
+    for idx, name in ours:
+        found = version_line.findall(stanzas[idx])
+        if len(found) != 1:
+            raise ReleaseError(f"Cargo.lock's {name} entry has {len(found)} version lines, expected 1")
+        stanzas[idx] = version_line.sub(f'version = "{new}"', stanzas[idx])
     return "[[package]]".join(stanzas)
 
 
@@ -260,15 +279,16 @@ def locked(lock_text: str) -> dict[str, set[tuple[str, str]]]:
     """Every (version, source) Cargo.lock pins each of croft's dependencies at.
 
     A set per name, not one version: cargo locks a crate at several versions
-    at once (syn 1 and syn 2) when its dependents disagree. croft's own entry
-    is the package being released, not a dependency.
+    at once (syn 1 and syn 2) when its dependents disagree. croft's own
+    workspace packages are the packages being released, not dependencies.
     """
     pins = {}
     for stanza in lock_text.split("[[package]]")[1:]:
         fields = dict(re.findall(r'^(name|version|source) = "([^"]*)"$', stanza, re.M))
-        if fields.get("name") != PACKAGE:
+        name = fields.get("name", "")
+        if not is_workspace_package(name, fields):
             pin = (fields.get("version", ""), fields.get("source", ""))
-            pins.setdefault(fields.get("name", ""), set()).add(pin)
+            pins.setdefault(name, set()).add(pin)
     return pins
 
 
@@ -331,10 +351,13 @@ def dependency_only(base: str, head: str, shipped: list[str], cwd=None) -> list[
     notes every update since the last release. Empty when anything else
     ships, or when no version moved for `cut` to note.
     """
-    if not set(shipped) <= {"Cargo.toml", "Cargo.lock"}:
+    allowed_manifests = [p for p in shipped if p == "Cargo.toml" or MEMBER_MANIFEST.match(p)]
+    if not set(shipped) <= ({"Cargo.lock"} | set(allowed_manifests)):
         return []
-    if "Cargo.toml" in shipped:
-        manifests = [without_requirements(git("show", f"{rev}:Cargo.toml", cwd=cwd)) for rev in (base, head)]
+    for manifest in allowed_manifests:
+        manifests = [
+            without_requirements(git("show", f"{rev}:{manifest}", cwd=cwd)) for rev in (base, head)
+        ]
         if manifests[0] != manifests[1]:
             return []
     lock = [git("show", f"{rev}:Cargo.lock", cwd=cwd) for rev in (base, head)]
@@ -414,10 +437,17 @@ def cut(root, kind: str = "patch", released_lock: str | None = None) -> str | No
             "a cut never overwrites one."
         )
     new_toml = set_package_version(toml_text, new)
+    member_updates = [
+        (p, set_package_version(p.read_text(encoding="utf-8"), new))
+        for p in sorted((root / "crates").glob("*/Cargo.toml"))
+        if p.is_file()
+    ]
     new_lock = set_lock_version(lock_text, new)
 
     notes_path.write_text("".join(t if t.endswith("\n") else t + "\n" for t in texts), encoding="utf-8")
     toml_path.write_text(new_toml, encoding="utf-8")
+    for member_path, member_toml in member_updates:
+        member_path.write_text(member_toml, encoding="utf-8")
     lock_path.write_text(new_lock, encoding="utf-8")
     for path in fragments:
         path.unlink()
@@ -547,6 +577,14 @@ def check(base: str, head: str, cwd=None) -> list[str]:
             "Leave it at the base's version: the version-bump workflow assigns the next "
             "one after merge, so two open PRs never claim the same number."
         )
+    for path in sorted(p for p in status if MEMBER_MANIFEST.match(p) and status[p] != "D"):
+        member_ver = package_version(git("show", f"{head}:{path}", cwd=cwd))
+        if member_ver != old:
+            errors.append(
+                f"::error file={path}::This PR sets {path} to version {member_ver} (base is {old}). "
+                "Leave workspace crate versions at the base's version: the version-bump workflow "
+                "assigns the next one after merge."
+            )
     for path in sorted(p for p in status if RELEASED_NOTES.match(p)):
         errors.append(
             f"::error file={path}::This PR changes {path}. A version's notes are written "

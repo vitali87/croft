@@ -709,6 +709,7 @@ impl App {
         #[cfg(not(test))]
         match crate::update_watch::SelfInstall::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
+            env!("CARGO_PKG_NAME"),
             self_install_log_path(),
         ) {
             Ok(install) => self.self_install = Some(install),

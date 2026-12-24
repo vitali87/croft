@@ -277,7 +277,7 @@ pub(super) fn cargo_zigbuild_command(source: &Path, triple: &str, jobs: &str) ->
 /// build, preserving the old fall-back behaviour rather than blocking install.
 pub(super) fn sync_workspace_lock(source: &Path, log: impl Fn(String)) {
     match cross_tool_command("cargo")
-        .args(["update", "-p", "croft-software", "--offline"])
+        .args(["update", "--workspace", "--offline"])
         .current_dir(source)
         .output()
     {
