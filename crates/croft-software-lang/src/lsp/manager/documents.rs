@@ -206,7 +206,7 @@ impl LspManager {
 
     /// Test hook: seed the wire version and synced/queued edit sequences for
     /// `path` to exercise in-flight `ChangeDoc` races deterministically.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn seed_document_sync_for_test(
         &self,
         path: PathBuf,

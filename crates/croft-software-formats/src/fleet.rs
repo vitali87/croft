@@ -607,7 +607,7 @@ pub fn format_duration_short(d: Duration) -> String {
 /// The timeout is enforced by ssh's `ConnectTimeout` plus a wall-clock
 /// deadline on the join, so a host that connects and then hangs is bounded
 /// too — `ConnectTimeout` alone only covers the handshake.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn run_on_hosts(hosts: &[String], command: &str, timeout: Duration) -> Vec<HostResult> {
     run_on_hosts_stoppable(hosts, command, Some(timeout), None)
 }

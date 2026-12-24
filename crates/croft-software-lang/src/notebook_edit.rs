@@ -35,7 +35,7 @@ impl CellKind {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    fn from_str(s: &str) -> Self {
         match s {
             "markdown" => Self::Markdown,
             "raw" => Self::Raw,
@@ -64,7 +64,7 @@ pub enum CellCaretMove {
 }
 
 /// Number of cells in an `.ipynb` document.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 pub fn cell_count(ipynb_json: &str) -> Option<usize> {
     let doc: serde_json::Value = parse(ipynb_json)?;
     Some(doc.get("cells")?.as_array()?.len())

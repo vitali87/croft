@@ -619,7 +619,7 @@ impl SheetData {
     /// numbers compare as numbers and come before the rest, which compare
     /// as text without case. The sort is stable, and the cursor stays on
     /// the row it was on. Returns whether the order is now ascending.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn sort_by_column(&mut self, col: usize) -> bool {
         self.sort_with_order(col).0
     }
