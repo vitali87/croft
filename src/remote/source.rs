@@ -268,10 +268,9 @@ pub(super) const SOURCE_STAMP_INPUTS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
-    "build_ts_pack.rs",
     "rust-toolchain.toml",
     "src",
-    "assets",
+    "crates",
     // Dependencies croft builds from its own tree (`[patch.crates-io]` in
     // Cargo.toml): without them a remote `cargo install --locked` fails.
     "vendor",

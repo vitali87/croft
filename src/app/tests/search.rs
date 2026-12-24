@@ -2076,7 +2076,9 @@ fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves
         "status={:?}",
         app.status
     );
-    drop(locker);
+    // A process another test forks can hold a copy of the handle a moment
+    // longer, so closing this one may not release the lock at once.
+    locker.unlock().unwrap();
 
     // A restore that fails changes nothing and can be retried too.
     crate::guarded_replace::test_hooks::with_before_swap(

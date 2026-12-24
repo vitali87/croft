@@ -26,12 +26,8 @@
 // so the package files that shape the binary (and flip `-dirty`) are
 // re-declared alongside. Outside a git tree nothing is emitted and cargo's
 // default behavior stands.
-#[path = "src/lsp/build_manifests.rs"]
-mod build_manifests;
 #[path = "src/release_notes/select.rs"]
 mod select;
-#[path = "build_ts_pack.rs"]
-mod ts_build;
 
 /// Bake this build's release highlights into the binary.
 ///
@@ -72,15 +68,6 @@ fn bake_release_notes() {
 fn main() {
     bake_release_notes();
     let root = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
-    build_manifests::generate_bundled_manifests(
-        std::path::Path::new(&root),
-        std::path::Path::new(&out_dir),
-    );
-    ts_build::build_grammars_and_cold_pager(
-        std::path::Path::new(&root),
-        std::path::Path::new(&out_dir),
-    );
     // git discovery walks UP from `-C`, so a crate unpacked inside some
     // unrelated repo (`cargo publish --dry-run` verifying under
     // `target/package/`, a registry snapshot under a $HOME that is itself a
@@ -265,7 +252,6 @@ fn watch_provenance_inputs(root: &str, git_paths: &[String], dirty_paths: Option
         "Cargo.toml",
         "Cargo.lock",
         "build.rs",
-        "build_ts_pack.rs",
         "rust-toolchain.toml",
     ];
     for path in git_paths.iter().map(String::as_str).chain(base_files) {
@@ -283,7 +269,7 @@ fn watch_provenance_inputs(root: &str, git_paths: &[String], dirty_paths: Option
     if let Some(dirty) = dirty_paths.filter(|p| !p.is_empty()) {
         let witness = dirty
             .iter()
-            .find(|p| !p.starts_with("src/"))
+            .find(|p| !p.starts_with("src/") && !p.starts_with("crates/"))
             .unwrap_or(&dirty[0]);
         let full = std::path::Path::new(root).join(witness);
         let watch = if full.exists() {
@@ -296,7 +282,7 @@ fn watch_provenance_inputs(root: &str, git_paths: &[String], dirty_paths: Option
         };
         println!("cargo:rerun-if-changed={}", watch.display());
     } else {
-        for dir in ["src", "assets", "tests"] {
+        for dir in ["src", "crates", "tests"] {
             let path = std::path::Path::new(root).join(dir);
             if path.exists() {
                 println!("cargo:rerun-if-changed={}", path.display());
