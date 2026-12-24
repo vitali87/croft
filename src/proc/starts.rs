@@ -164,7 +164,7 @@ fn module_name(item: &str) -> Option<&str> {
 /// (`proc::command`, `proc::Bounded`, the git, gh and ssh builders).
 #[test]
 fn direct_program_starts_only_fall() {
-    const MOST: usize = 112;
+    const MOST: usize = 111;
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let sites = direct_starts(&src);
     assert!(

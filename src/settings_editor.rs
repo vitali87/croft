@@ -522,6 +522,7 @@ mod tests {
         for key in [
             "default_formatter",
             "codeql_cli_path",
+            "python_interpreter",
             "lane_agent",
             "review_ai_prefix",
             "screen_reader_command",
