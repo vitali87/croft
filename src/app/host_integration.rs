@@ -1497,7 +1497,7 @@ impl App {
 }
 
 /// Pinentry reads GPG_TTY directly. Stop both mouse reports and event
-/// polling before allowing Git to start, then repaint on the alternate
+/// polling before allowing the signer to start, then repaint on the alternate
 /// screen even when the signing program failed or the user cancelled.
 pub(super) fn yield_to_pinentry(
     app: &mut App,

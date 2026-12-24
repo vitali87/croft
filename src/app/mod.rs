@@ -6524,15 +6524,8 @@ fn main_loop(
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
-    // The inner PTY of a shared session must never invite a passphrase.
-    let signing_requests = if app.session_channel.is_none()
-        && let Some((signing, requests)) = crate::git::signing::Terminal::current()
-    {
-        app.git_signing = Some(signing);
-        Some(requests)
-    } else {
-        None
-    };
+    let mut signing_requests: Option<std::sync::mpsc::Receiver<crate::git::signing::Request>> =
+        None;
     // Force the very first frame to render so the user sees the UI even
     // before the first event arrives or any timer fires.
     let mut needs_redraw = true;
@@ -6895,6 +6888,14 @@ fn main_loop(
                 crate::startup_trace::mark("first frame on screen");
                 // The work held back for the frame starts now.
                 crate::startup_gate::open();
+                // TTY validation reads device metadata. Do it only once the
+                // frame is visible, and never for a shared session's PTY.
+                if app.session_channel.is_none()
+                    && let Some((signing, requests)) = crate::git::signing::Terminal::current()
+                {
+                    app.git_signing = Some(signing);
+                    signing_requests = Some(requests);
+                }
                 // Pre-warm the workspace's evident language servers
                 // (Cargo.toml -> rust-analyzer, and so on), VS Code's
                 // `workspaceContains` activation: the cold indexing overlaps
