@@ -1489,6 +1489,87 @@ fn move_exact_refuses_an_occupied_path_or_dangling_link() {
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one");
 }
 
+/// #984: a source saved to while a cross-device move copies it, or still open
+/// for writing, goes back with that save, and the move leaves nothing behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cross_device_move_keeps_a_save_made_during_the_copy() {
+    use std::io::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+    fs::create_dir_all(src.join("inner")).unwrap();
+    let file = src.join("inner/f");
+    fs::write(&file, "one").unwrap();
+    AFTER_CROSS_DEVICE_COPY.set(Some(|source| {
+        // Same length: only the contents tell.
+        fs::write(source.join("inner/f"), "two").unwrap();
+    }));
+    assert!(move_exact_cross_device(&src, &dest).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "two");
+
+    let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    assert!(move_exact_cross_device(&src, &dest).is_err());
+    writer.write_all(b" more").unwrap();
+    drop(writer);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "two more");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "only src");
+
+    move_exact_cross_device(&src, &dest).unwrap();
+    assert_eq!(
+        fs::read_to_string(dest.join("inner/f")).unwrap(),
+        "two more"
+    );
+    assert!(!src.exists());
+}
+
+/// #984: copying a folder with a named pipe in it fails instead of waiting
+/// for the pipe's other end.
+#[cfg(unix)]
+#[test]
+fn copying_a_named_pipe_is_refused() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(tmp.path().join("to")).unwrap();
+    let pipe = std::ffi::CString::new(src.join("pipe").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let err = copy_into(&tmp.path().join("to"), &src).unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+}
+
+/// #984: restoring from a freedesktop.org Trash never replaces a file that has
+/// taken the name, and removes the Trash entry only with its file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restore_from_trash_leaves_an_occupied_name_alone() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (info, trashed) = (root.join("t/info/f.trashinfo"), root.join("t/files/f"));
+    for (path, text) in [(&info, "[Trash Info]"), (&trashed, "trashed")] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let dest = root.join("f");
+    let receipt = TrashReceipt::System(trash::TrashItem {
+        id: info.clone().into_os_string(),
+        name: "f".into(),
+        original_parent: root.clone(),
+        time_deleted: 0,
+    });
+    fs::write(&dest, "theirs").unwrap();
+    assert!(receipt.restore(&dest).is_err());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "theirs");
+    assert!(info.exists() && trashed.exists());
+
+    fs::remove_file(&dest).unwrap();
+    receipt.restore(&dest).unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "trashed");
+    assert!(!info.exists() && !trashed.exists());
+}
+
 /// #1174: `unique_destination_in` and `move_into` handle clean moves, collision
 /// deduping (`"a copy.txt"`), same-folder no-op, missing source errors (while
 /// recognizing dangling symlinks), and self-containment guards.

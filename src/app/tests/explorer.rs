@@ -4694,6 +4694,167 @@ fn new_file_prompt_caret_editing_and_paste_routing() {
     );
 }
 
+/// A move of `names` from the workspace root into its `sub` folder, waiting
+/// for the language servers.
+fn pending_move_into_sub(app: &App, root: &Path, names: &[&str]) -> PendingFileMove {
+    PendingFileMove {
+        request_id: 1,
+        op: FileMove::Paste {
+            dest_dir: root.join("sub"),
+            paths: names.iter().map(|n| root.join(n)).collect(),
+        },
+        renames: names
+            .iter()
+            .map(|n| crate::lsp::manager::FileRenameOp {
+                old: root.join(n),
+                new: root.join("sub").join(n),
+                is_dir: false,
+            })
+            .collect(),
+        deadline: std::time::Instant::now(),
+        baseline: app.edit_seqs_in_every_group(),
+    }
+}
+
+/// The servers' edit prefixing the text at `col` of the first line of `path`.
+fn insert_sub(path: &Path, col: usize) -> (PathBuf, Vec<crate::widgets::editor::TextSpanEdit>) {
+    let edit = crate::widgets::editor::TextSpanEdit {
+        start: (0, col),
+        end: (0, col),
+        new_text: String::from("sub."),
+        utf16: false,
+    };
+    (path.to_path_buf(), vec![edit])
+}
+
+/// #984: references in an open buffer come back through undo and redo in the
+/// buffer's own encoding, byte-order mark and all.
+#[test]
+fn explorer_undo_restores_references_in_any_encoding() {
+    let utf16 = |text: &str| -> Vec<u8> {
+        std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let text = "import util  # café\n";
+    let (utf8_bom, wide) = (format!("\u{feff}{text}").into_bytes(), utf16(text));
+    let latin: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    for (bytes, declared) in [
+        (utf8_bom, None),
+        (wide, None),
+        (latin, Some(encoding_rs::WINDOWS_1252)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let importer = root.join("main.py");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("util.py"), "").unwrap();
+        std::fs::write(&importer, &bytes).unwrap();
+        let mut app = App::new(root.clone()).unwrap();
+        app.editor.open_pinned(&importer).unwrap();
+        if let Some(encoding) = declared {
+            app.editor.reopen_with_encoding(encoding).unwrap();
+        }
+        assert_eq!(app.editor.lines[0], "import util  # café");
+
+        let pending = pending_move_into_sub(&app, &root, &["util.py"]);
+        app.finish_file_move(pending, vec![insert_sub(&importer, 7)]);
+        assert_eq!(app.editor.lines[0], "import sub.util  # café");
+        assert!(app.editor.dirty);
+
+        app.undo_explorer_op();
+        assert!(root.join("util.py").exists(), "{}", app.status);
+        assert_eq!(app.editor.lines[0], "import util  # café");
+        assert_eq!(app.editor.bytes_for_disk().unwrap(), bytes);
+        app.redo_explorer_op();
+        assert_eq!(app.editor.lines[0], "import sub.util  # café");
+    }
+}
+
+/// #984: when only part of a grouped move is undone, the references wait for
+/// the rest of it, and follow once a retry gets there.
+#[test]
+fn explorer_undo_keeps_references_across_a_partly_undone_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let importer = root.join("main.py");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("a.py"), "a").unwrap();
+    std::fs::write(root.join("b.py"), "b").unwrap();
+    std::fs::write(&importer, "import a, b\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let pending = pending_move_into_sub(&app, &root, &["a.py", "b.py"]);
+    app.finish_file_move(pending, vec![insert_sub(&importer, 7)]);
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    assert_eq!(read(&importer), "import sub.a, b\n");
+
+    // Something takes the place of b.py once a.py is back in its own.
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
+    crate::widgets::file_tree::AFTER_CROSS_DEVICE_COPY.set(Some(|source| {
+        let root = source.parent().unwrap().parent().unwrap();
+        std::fs::write(root.join("b.py"), "in the way").unwrap();
+    }));
+    app.undo_explorer_op();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
+    assert!(app.status.contains("failed after 1"), "{}", app.status);
+    assert!(root.join("a.py").exists() && root.join("sub/b.py").exists());
+    assert_eq!(read(&importer), "import sub.a, b\n", "not half changed");
+
+    std::fs::remove_file(root.join("b.py")).unwrap();
+    app.undo_explorer_op();
+    assert!(app.status.contains("complete"), "{}", app.status);
+    assert_eq!(read(&root.join("b.py")), "b");
+    assert_eq!(read(&importer), "import a, b\n");
+
+    // Both halves redo, references included.
+    app.redo_explorer_op();
+    app.redo_explorer_op();
+    assert!(root.join("sub/a.py").exists() && root.join("sub/b.py").exists());
+    assert_eq!(read(&importer), "import sub.a, b\n");
+}
+
+/// #984: a reference the servers' edit couldn't reach doesn't lose the way
+/// back for those it did, and a move still waiting for the servers when the
+/// workspace changes never lands in the new history.
+#[test]
+fn explorer_undo_reverts_partial_reference_edits_and_drops_stale_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let importer = root.join("main.py");
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("util.py"), "").unwrap();
+    std::fs::write(&importer, "import util\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&importer).unwrap();
+    let pending = pending_move_into_sub(&app, &root, &["util.py"]);
+    // The buffer changes first; the closed file has since been deleted.
+    let edits = vec![
+        insert_sub(&importer, 7),
+        insert_sub(&root.join("gone.py"), 0),
+    ];
+    app.finish_file_move(pending, edits);
+    assert!(
+        app.status.contains("could not update references"),
+        "{}",
+        app.status
+    );
+    let edited = app.editor.lines[0].clone();
+    app.undo_explorer_op();
+    assert!(root.join("util.py").exists(), "{}", app.status);
+    assert_eq!(app.editor.lines[0], "import util", "was {edited:?}");
+
+    app.add_workspace_folder(other.path().canonicalize().unwrap());
+    app.pending_file_move = Some(pending_move_into_sub(&app, &root, &["util.py"]));
+    app.remove_workspace_folder(other.path().canonicalize().unwrap());
+    app.tick_file_moves();
+    assert!(root.join("util.py").exists());
+    assert_eq!(app.explorer_undo.undo_label(), None);
+}
+
 /// #984: Explorer Undo/Redo reverts and reapplies LSP reference edits from
 /// `finish_file_move`, refreshes the moved file's stamp after self-edits,
 /// refuses undo when an importer changed externally, and reconciles older

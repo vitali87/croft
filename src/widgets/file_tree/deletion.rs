@@ -158,14 +158,42 @@ impl TrashReceipt {
                 {
                     return Err(Error::other("Trash destination changed"));
                 }
-                trash::os_limited::restore_all([item.clone()])
-                    .map_err(|e| Error::other(e.to_string()))
+                #[cfg(windows)]
+                {
+                    trash::os_limited::restore_all([item.clone()])
+                        .map_err(|e| Error::other(e.to_string()))
+                }
+                #[cfg(not(windows))]
+                {
+                    restore_exclusively(item, dest)
+                }
             }
             Self::Unavailable => Err(Error::other(
                 "the system did not return a recoverable Trash location",
             )),
         }
     }
+}
+
+/// Move `item` out of a freedesktop.org Trash to `dest`, which must be free.
+/// The `trash` crate claims the name with an empty file and then renames over
+/// it, which would replace anything written to that file in between.
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+fn restore_exclusively(item: &trash::TrashItem, dest: &Path) -> std::io::Result<()> {
+    // `<trash>/info/<name>.trashinfo` describes `<trash>/files/<name>`.
+    let info = Path::new(&item.id);
+    let trashed = info
+        .parent()
+        .and_then(Path::parent)
+        .zip(info.file_stem())
+        .map(|(trash, name)| trash.join("files").join(name))
+        .ok_or_else(|| std::io::Error::other("the Trash entry has no location"))?;
+    let _ = move_exact(&trashed, dest)?;
+    let _ = std::fs::remove_file(info);
+    Ok(())
 }
 
 /// Move a single entry to Trash and retain its exact restore location.

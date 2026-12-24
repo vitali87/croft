@@ -107,18 +107,49 @@ pub(super) struct RecordedMove {
     prior_trash_stamp: Option<Stamp>,
 }
 
+/// One version of a file whose references follow a move, as the user sees it:
+/// the buffer when a tab holds the file, otherwise the file on disk.
+#[derive(Clone)]
+pub(super) struct RefVersion {
+    /// What is, or a save would put, on disk. `None` when the buffer's
+    /// encoding can't hold its text.
+    bytes: Option<Vec<u8>>,
+    /// The buffer's text, line endings included. `None` when read from disk.
+    text: Option<String>,
+}
+
+impl RefVersion {
+    fn matches(&self, other: &Self) -> bool {
+        match (&self.bytes, &other.bytes) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.text.is_some() && self.text == other.text,
+        }
+    }
+}
+
 /// An LSP import/reference edit applied alongside an Explorer rename or move,
 /// stored as a bidirectional transition so Undo and Redo keep references valid.
+/// A file already holding `target` counts as done, so a transition that could
+/// not be made is kept like the others and simply has nothing to reverse.
 pub(super) struct RefEdit {
-    pub(super) path: PathBuf,
-    pub(super) current: Vec<u8>,
-    pub(super) target: Vec<u8>,
+    path: PathBuf,
+    current: RefVersion,
+    target: RefVersion,
 }
 
 impl RefEdit {
-    fn flipped(self, path: PathBuf) -> Self {
-        Self {
+    /// The way back from `after` to `before`, if they differ.
+    pub(super) fn reverting(path: PathBuf, before: RefVersion, after: RefVersion) -> Option<Self> {
+        (!before.matches(&after)).then_some(Self {
             path,
+            current: after,
+            target: before,
+        })
+    }
+
+    fn flipped(self) -> Self {
+        Self {
+            path: self.path,
             current: self.target,
             target: self.current,
         }
@@ -358,6 +389,9 @@ impl ExplorerUndoStack {
     /// just recorded, and refresh the move's file stamps so edits inside moved
     /// files do not invalidate an immediate Undo (#984).
     pub(super) fn attach_move_ref_edits(&mut self, ref_edits: Vec<RefEdit>) {
+        if ref_edits.is_empty() {
+            return;
+        }
         if let Some(op) = self.undo.back_mut() {
             op.refresh_move_stamps();
             op.ref_edits = ref_edits;
@@ -458,46 +492,73 @@ enum Direction {
 }
 
 impl App {
-    /// Current effective bytes of `path` as seen by the user: the open buffer's
-    /// disk-encoded bytes when open in a text tab, otherwise the bytes on disk.
-    pub(super) fn effective_file_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
+    /// Forget the Explorer history, along with a move still waiting for the
+    /// language servers: landing later, it would add a step from the folders
+    /// being left to the fresh history.
+    pub(super) fn reset_explorer_history(&mut self) {
+        self.explorer_undo.clear();
+        self.pending_file_move = None;
+    }
+
+    /// `path` as the user sees it now.
+    pub(super) fn ref_version(&self, path: &Path) -> io::Result<RefVersion> {
         if let Some(group) = self.buffer_group(path)
             && let Some(idx) = group.find_buffer_tab(path)
         {
             let ed = &group.editors[idx];
             if !ed.has_non_text_view() {
-                return Ok(ed
-                    .bytes_for_disk()
-                    .unwrap_or_else(|| ed.content_for_disk().into_bytes()));
+                return Ok(RefVersion {
+                    bytes: ed.bytes_for_disk(),
+                    text: Some(ed.content_for_disk()),
+                });
             }
         }
-        fs::read(path)
+        Ok(RefVersion {
+            bytes: Some(fs::read(path)?),
+            text: None,
+        })
+    }
+
+    /// Whether the tab holding `path` has unsaved changes, if one does.
+    fn ref_buffer_dirty(&self, path: &Path) -> Option<bool> {
+        let group = self.buffer_group(path)?;
+        Some(group.editors[group.find_buffer_tab(path)?].dirty)
+    }
+
+    /// Whether `edit` still has to be made: false when its file holds the
+    /// target already, an error when it holds something else altogether.
+    fn ref_edit_pending(&self, edit: &RefEdit) -> io::Result<bool> {
+        let changed = |place: &str| {
+            io::Error::other(format!(
+                "{} changed{place} since the operation",
+                edit.path.display()
+            ))
+        };
+        let now = self.ref_version(&edit.path)?;
+        let pending = if now.matches(&edit.current) {
+            true
+        } else if now.matches(&edit.target) {
+            false
+        } else {
+            return Err(changed(""));
+        };
+        if self.ref_buffer_dirty(&edit.path) == Some(false) {
+            let expected = if pending { &edit.current } else { &edit.target };
+            if Some(fs::read(&edit.path)?) != expected.bytes {
+                return Err(changed(" on disk"));
+            }
+        }
+        Ok(pending)
     }
 
     fn check_ref_edits(&self, ref_edits: &[RefEdit]) -> io::Result<()> {
         for edit in ref_edits {
-            let open_dirty = self
-                .buffer_group(&edit.path)
-                .and_then(|g| g.find_buffer_tab(&edit.path).map(|i| g.editors[i].dirty));
-            if !matches!(open_dirty, Some(true))
-                && self.is_collab_guest()
-                && collab_file_key(&self.tree.root, &edit.path).is_some()
-            {
+            if !self.ref_edit_pending(edit)? || self.ref_buffer_dirty(&edit.path) == Some(true) {
+                continue;
+            }
+            if self.is_collab_guest() && collab_file_key(&self.tree.root, &edit.path).is_some() {
                 return Err(io::Error::other(format!(
                     "only the session owner can write {}",
-                    edit.path.display()
-                )));
-            }
-            let now = self.effective_file_bytes(&edit.path)?;
-            if now != edit.current {
-                return Err(io::Error::other(format!(
-                    "{} changed since the operation",
-                    edit.path.display()
-                )));
-            }
-            if matches!(open_dirty, Some(false)) && fs::read(&edit.path)? != edit.current {
-                return Err(io::Error::other(format!(
-                    "{} changed on disk since the operation",
                     edit.path.display()
                 )));
             }
@@ -505,72 +566,24 @@ impl App {
         Ok(())
     }
 
-    fn apply_ref_edits(
-        &mut self,
-        ref_edits: Vec<RefEdit>,
-        renames: &[crate::lsp::manager::FileRenameOp],
-    ) -> io::Result<Vec<RefEdit>> {
+    /// Make every edit that still has to be made, carrying on past one that
+    /// fails, and return them all turned around for the opposite operation,
+    /// with the first failure.
+    fn apply_ref_edits(&mut self, ref_edits: Vec<RefEdit>) -> (Vec<RefEdit>, Option<io::Error>) {
         let mut flipped = Vec::with_capacity(ref_edits.len());
-        let mut disk_written: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let mut failure = None;
         let mut changed_files = BTreeSet::new();
         for edit in ref_edits {
-            let path = explorer::moved_path_for_undo(&edit.path, renames);
-            let open_dirty = self
-                .buffer_group(&path)
-                .and_then(|g| g.find_buffer_tab(&path).map(|i| g.editors[i].dirty));
-            if matches!(open_dirty, Some(true)) {
-                let text = String::from_utf8(edit.target.clone()).map_err(|_| {
-                    io::Error::other(format!("cannot decode {} as UTF-8", path.display()))
-                })?;
-                let applied = self
-                    .editor_layout
-                    .all_groups_mut(&mut self.editor)
-                    .find_map(|group| {
-                        let idx = group.find_buffer_tab(&path)?;
-                        let ed = &mut group.editors[idx];
-                        let normalized = text.replace("\r\n", "\n");
-                        let had_newline = ed.sends_final_newline();
-                        let end = if had_newline {
-                            (ed.lines.len(), 0)
-                        } else {
-                            let row = ed.lines.len().saturating_sub(1);
-                            (row, ed.lines[row].chars().count())
-                        };
-                        let (new_text, add_final_newline) =
-                            if !had_newline && normalized.ends_with('\n') && normalized.len() > 1 {
-                                (normalized[..normalized.len() - 1].to_string(), true)
-                            } else {
-                                (normalized, false)
-                            };
-                        let span = crate::widgets::editor::TextSpanEdit {
-                            start: (0, 0),
-                            end,
-                            new_text,
-                            utf16: false,
-                        };
-                        let count = ed.apply_span_edits(&[span]);
-                        if add_final_newline {
-                            ed.set_final_newline(true);
-                        }
-                        Some(count)
-                    });
-                if applied.is_none() {
-                    return Err(io::Error::other(format!(
-                        "{} disappeared during reference update",
-                        path.display()
-                    )));
+            match self.apply_ref_edit(&edit) {
+                Ok(true) => {
+                    changed_files.insert(edit.path.clone());
                 }
-            } else {
-                if let Err(err) = crate::prefs::replace_file_contents(&path, &edit.target) {
-                    for (prev_path, prev_bytes) in disk_written.into_iter().rev() {
-                        let _ = crate::prefs::replace_file_contents(&prev_path, &prev_bytes);
-                    }
-                    return Err(err.error);
+                Ok(false) => {}
+                Err(e) => {
+                    failure.get_or_insert(e);
                 }
-                disk_written.push((path.clone(), edit.current.clone()));
-                changed_files.insert(path.clone());
             }
-            flipped.push(edit.flipped(path));
+            flipped.push(edit.flipped());
         }
         if !changed_files.is_empty() {
             let paths = changed_files.iter().map(PathBuf::as_path).collect();
@@ -585,7 +598,68 @@ impl App {
             });
         }
         self.sync_symbol_views();
-        Ok(flipped)
+        (flipped, failure)
+    }
+
+    /// Make one edit, in the buffer when it has unsaved changes and on disk
+    /// otherwise. True when the file on disk was written.
+    fn apply_ref_edit(&mut self, edit: &RefEdit) -> io::Result<bool> {
+        if !self.ref_edit_pending(edit)? {
+            return Ok(false);
+        }
+        let unencodable = || {
+            io::Error::other(format!(
+                "the encoding of {} can't hold its earlier text",
+                edit.path.display()
+            ))
+        };
+        if self.ref_buffer_dirty(&edit.path) != Some(true) {
+            let bytes = edit.target.bytes.as_ref().ok_or_else(unencodable)?;
+            crate::prefs::replace_file_contents(&edit.path, bytes).map_err(|e| e.error)?;
+            return Ok(true);
+        }
+        let ed = self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .find_map(|group| {
+                let idx = group.find_buffer_tab(&edit.path)?;
+                Some(&mut group.editors[idx])
+            })
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "{} disappeared during reference update",
+                    edit.path.display()
+                ))
+            })?;
+        let text = match (&edit.target.text, &edit.target.bytes) {
+            (Some(text), _) => text.clone(),
+            (None, Some(bytes)) => ed.decode_own_encoding(bytes).ok_or_else(unencodable)?,
+            (None, None) => return Err(unencodable()),
+        };
+        let normalized = text.replace("\r\n", "\n");
+        let had_newline = ed.sends_final_newline();
+        let end = if had_newline {
+            (ed.lines.len(), 0)
+        } else {
+            let row = ed.lines.len().saturating_sub(1);
+            (row, ed.lines[row].chars().count())
+        };
+        let (new_text, add_final_newline) =
+            if !had_newline && normalized.ends_with('\n') && normalized.len() > 1 {
+                (normalized[..normalized.len() - 1].to_string(), true)
+            } else {
+                (normalized, false)
+            };
+        ed.apply_span_edits(&[crate::widgets::editor::TextSpanEdit {
+            start: (0, 0),
+            end,
+            new_text,
+            utf16: false,
+        }]);
+        if add_final_newline {
+            ed.set_final_newline(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn undo_explorer_op(&mut self) {
@@ -788,17 +862,22 @@ impl App {
                 }
             }
         }
+        // A move carries the files its references are in along with it.
+        let mut ref_edits = ref_edits;
+        for edit in &mut ref_edits {
+            edit.path = explorer::moved_path_for_undo(&edit.path, &renames);
+        }
         let mut inverse_ref_edits = Vec::new();
+        let mut unfinished_ref_edits = Vec::new();
         let mut ref_edit_note = None;
-        if failure.is_none() && !ref_edits.is_empty() {
-            match self.apply_ref_edits(ref_edits, &renames) {
-                Ok(flipped) => {
-                    inverse_ref_edits = flipped;
-                }
-                Err(e) => {
-                    ref_edit_note = Some(format!("could not update references: {e}"));
-                }
-            }
+        if failure.is_some() {
+            // The references name every item of the group, and some are still
+            // where they were: they change when the rest of it has moved.
+            unfinished_ref_edits = ref_edits;
+        } else if !ref_edits.is_empty() {
+            let (flipped, error) = self.apply_ref_edits(ref_edits);
+            inverse_ref_edits = flipped;
+            ref_edit_note = error.map(|e| format!("could not update references: {e}"));
         }
         if !renames.is_empty()
             && let Some(lsp) = self.lsp.manager.as_mut()
@@ -810,7 +889,7 @@ impl App {
             let rest = Operation {
                 label,
                 steps: remaining,
-                ref_edits: Vec::new(),
+                ref_edits: unfinished_ref_edits,
             };
             match direction {
                 Direction::Undo => self.explorer_undo.undo.push_back(rest),
@@ -864,5 +943,50 @@ impl App {
             self.status
                 .push_str(" · Trash did not provide a restore location");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #984: one reference that can't be changed doesn't stop the others, and
+    /// every one of them is kept for the way back, where the file that never
+    /// changed already holds its target.
+    #[test]
+    fn a_failed_reference_edit_keeps_the_others_reversible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut app = App::new(root.clone()).unwrap();
+        let on_disk = |text: &str| RefVersion {
+            bytes: Some(text.into()),
+            text: None,
+        };
+        let edit = |name: &str| {
+            RefEdit::reverting(root.join(name), on_disk("old"), on_disk("new")).unwrap()
+        };
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(root.join(name), "new").unwrap();
+        }
+        fs::write(root.join("b"), "someone else's").unwrap();
+
+        let (flipped, error) = app.apply_ref_edits(vec![edit("a"), edit("b"), edit("c")]);
+        assert!(error.unwrap().to_string().contains("changed"));
+        assert_eq!(
+            [read("a"), read("b"), read("c")],
+            ["old", "someone else's", "old"]
+        );
+
+        // Put right by hand, `b` still needs nothing on the way back, and is
+        // changed with the others on the next undo.
+        fs::write(root.join("b"), "new").unwrap();
+        app.check_ref_edits(&flipped).unwrap();
+        let (back, error) = app.apply_ref_edits(flipped);
+        assert!(error.is_none());
+        assert_eq!([read("a"), read("b"), read("c")], ["new", "new", "new"]);
+        let (_, error) = app.apply_ref_edits(back);
+        assert!(error.is_none());
+        assert_eq!([read("a"), read("b"), read("c")], ["old", "old", "old"]);
     }
 }

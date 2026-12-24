@@ -103,6 +103,10 @@ thread_local! {
     /// Force [`move_exact`] down its cross-device staged-copy path in tests (#984).
     pub(crate) static FORCE_CROSS_DEVICE_MOVE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Runs once between the copy of a cross-device move and the removal of
+    /// its source, given the source.
+    pub(crate) static AFTER_CROSS_DEVICE_COPY: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Undo and redo must return to the recorded name. Only cross-device
@@ -159,6 +163,10 @@ fn unique_stage_path(path: &Path, tag: &str) -> std::io::Result<PathBuf> {
 /// aside beside `source`, publish `dest` atomically with `rename_noreplace` so
 /// a concurrently created `dest` can never be overwritten, and clean up every
 /// temporary path on failure so retries never collide with leftover files.
+///
+/// The parked source is deleted only while it still matches the copy and no
+/// program has any of it open for writing. One saved to during the copy goes
+/// back to its place and the move fails.
 pub(crate) fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()> {
     let source_meta = std::fs::symlink_metadata(source)?;
     let source_is_dir = source_meta.file_type().is_dir();
@@ -166,6 +174,10 @@ pub(crate) fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Re
     if let Err(err) = copy_recursive_exclusive(source, &dest_stage) {
         let _ = remove_recursive(&dest_stage);
         return Err(err);
+    }
+    #[cfg(test)]
+    if let Some(hook) = AFTER_CROSS_DEVICE_COPY.take() {
+        hook(source);
     }
     // Move `source` aside before publishing `dest` so a read-only source parent
     // fails cleanly before `dest` ever appears.
@@ -180,9 +192,24 @@ pub(crate) fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Re
         let _ = remove_recursive(&dest_stage);
         return Err(err);
     }
-    if let Err(err) = new_and_rename::rename_noreplace(&dest_stage, dest) {
-        let _ = new_and_rename::rename_noreplace(&src_stage, source);
+    // Nothing can open the parked source by its old path any more, so once
+    // it matches the copy with no writer left, it stays that way.
+    let published = match settled_copy(&src_stage, &dest_stage) {
+        Ok(true) => new_and_rename::rename_noreplace(&dest_stage, dest),
+        Ok(false) => Err(std::io::Error::other(format!(
+            "{} is being changed by another program",
+            source.display()
+        ))),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = published {
         let _ = remove_recursive(&dest_stage);
+        if new_and_rename::rename_noreplace(&src_stage, source).is_err() {
+            return Err(std::io::Error::other(format!(
+                "{err}; the original is in {}",
+                src_stage.display()
+            )));
+        }
         return Err(err);
     }
     // Single-entry `remove_file` is atomic: if removing the parked non-directory
@@ -198,6 +225,77 @@ pub(crate) fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Re
         return Err(err);
     }
     Ok(())
+}
+
+/// Whether `copy` holds exactly what `original` does, with no program left
+/// that could still write to `original`.
+fn settled_copy(original: &Path, copy: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let kind = std::fs::symlink_metadata(original)?.file_type();
+    if kind != std::fs::symlink_metadata(copy)?.file_type() {
+        return Ok(false);
+    }
+    if kind.is_dir() {
+        let names = |dir: &Path| -> std::io::Result<BTreeSet<_>> {
+            std::fs::read_dir(dir)?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect()
+        };
+        let inside = names(original)?;
+        if inside != names(copy)? {
+            return Ok(false);
+        }
+        for name in inside {
+            if !settled_copy(&original.join(&name), &copy.join(&name))? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if kind.is_symlink() {
+        return Ok(std::fs::read_link(original)? == std::fs::read_link(copy)?);
+    }
+    let mut a = std::fs::File::open(original)?;
+    // Asked before reading: with no writer left, what is read is final.
+    if open_for_writing(&a) {
+        return Ok(false);
+    }
+    let b = std::fs::File::open(copy)?;
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut b = std::io::BufReader::new(b);
+    let (mut from_a, mut from_b) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+    loop {
+        let n = a.read(&mut from_a)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut from_b[..n])?;
+        if from_a[..n] != from_b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Whether any program has `file` open for writing. Linux grants a read lease
+/// only when none has. False where that can't be asked.
+fn open_for_writing(file: &std::fs::File) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        if unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
+            unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK) };
+            return false;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = file;
+        false
+    }
 }
 
 /// Recursively copy `source` to `dest`. `dest` must not already exist.
@@ -246,6 +344,16 @@ fn copy_recursive_exclusive(source: &Path, dest: &Path) -> std::io::Result<()> {
             ));
         }
         Ok(())
+    } else if !ft.is_file() {
+        // Opening a named pipe waits for its other end, and reading one can
+        // go on forever.
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "{} is not a regular file and can't be copied",
+                source.display()
+            ),
+        ))
     } else {
         let mut reader = std::fs::File::open(source)?;
         let mut writer = std::fs::OpenOptions::new()

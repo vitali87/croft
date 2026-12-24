@@ -822,6 +822,14 @@ impl Editor {
         (!had_errors).then_some(encoded)
     }
 
+    /// Text of `bytes`, a version of this file as [`Self::bytes_for_disk`]
+    /// writes it: in the buffer's own encoding, with its byte-order mark
+    /// taken off. `None` when they are not in that encoding.
+    pub(crate) fn decode_own_encoding(&self, bytes: &[u8]) -> Option<String> {
+        let (text, had_errors) = self.encoding.decode_with_bom_removal(bytes);
+        (!had_errors).then(|| text.into_owned())
+    }
+
     /// The bytes this buffer last matched on disk (#1051): its current disk
     /// representation when clean, or the newest clean undo/redo snapshot from
     /// the current save generation when dirty. `None` for non-text views or

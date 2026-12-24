@@ -2455,7 +2455,7 @@ impl App {
             );
             return;
         }
-        self.explorer_undo.clear();
+        self.reset_explorer_history();
         self.tree.remove_root(&path);
         self.install_file_associations(self.files_associations.clone());
         crate::file_encoding::set_workspace_default(&path, None);
@@ -2723,7 +2723,7 @@ impl App {
             crate::file_encoding::set_workspace_default(root, None);
         }
         self.roots.replace_primary(new_root.clone());
-        self.explorer_undo.clear();
+        self.reset_explorer_history();
         // The old repository's snippets go, the new one's apply (#1484).
         self.reload_project_snippets();
         // A panel the user never touched — the startup default, one unnamed
@@ -3460,32 +3460,24 @@ impl App {
                 );
             } else {
                 let mut seen = std::collections::HashSet::new();
-                let before: Vec<(PathBuf, Vec<u8>)> = edits
+                let before: Vec<_> = edits
                     .iter()
-                    .filter(|(_, e)| !e.is_empty())
-                    .filter_map(|(path, _)| {
-                        if !seen.insert(path.clone()) {
-                            return None;
-                        }
-                        self.effective_file_bytes(path)
-                            .ok()
-                            .map(|bytes| (path.clone(), bytes))
+                    .filter(|(path, e)| !e.is_empty() && seen.insert(path.clone()))
+                    .filter_map(|(path, _)| Some((path.clone(), self.ref_version(path).ok()?)))
+                    .collect();
+                let result = self.apply_rename_edits(&edits);
+                // On an error too: the files edited before it changed all the
+                // same, and undoing the move has to change them back.
+                let ref_edits = before
+                    .into_iter()
+                    .filter_map(|(path, before)| {
+                        let after = self.ref_version(&path).ok()?;
+                        explorer_undo::RefEdit::reverting(path, before, after)
                     })
                     .collect();
-                match self.apply_rename_edits(&edits) {
+                self.explorer_undo.attach_move_ref_edits(ref_edits);
+                match result {
                     Ok((files, _)) => {
-                        let ref_edits: Vec<_> = before
-                            .into_iter()
-                            .filter_map(|(path, before_bytes)| {
-                                let after_bytes = self.effective_file_bytes(&path).ok()?;
-                                (after_bytes != before_bytes).then_some(explorer_undo::RefEdit {
-                                    path,
-                                    current: after_bytes,
-                                    target: before_bytes,
-                                })
-                            })
-                            .collect();
-                        self.explorer_undo.attach_move_ref_edits(ref_edits);
                         self.status =
                             format!("{moved_status}, references updated in {files} file(s)");
                     }
