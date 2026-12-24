@@ -1456,6 +1456,7 @@ fn change_workspace_root_saves_outgoing_and_guards_incoming_panes() {
     app.terminal_session_path = session1;
     app.terminal_restore_respawns = false;
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     assert_eq!((app.terminals.len(), app.active_terminal), (1, 0));
 
     // Re-rooting away saves the outgoing layout under ITS key, not the incoming key.
@@ -1464,6 +1465,7 @@ fn change_workspace_root_saves_outgoing_and_guards_incoming_panes() {
     app.terminals[0].set_manual_name(Some(String::from("srv")));
     assert!(!session2.exists(), "precondition: nothing saved yet");
     app.change_workspace_root(c.clone());
+    app.settle_workspace_load();
     let map = crate::terminal_session::load(&session2);
     let rec = map
         .get(&b.display().to_string())
@@ -1488,6 +1490,7 @@ fn change_workspace_root_saves_outgoing_and_guards_incoming_panes() {
     app.terminal_mut().write_input(b"echo touched\n");
     let uid = app.terminals[0].uid();
     app.change_workspace_root(d);
+    app.settle_workspace_load();
     assert_eq!(
         app.terminals.len(),
         1,

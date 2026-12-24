@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// If the user abandons a tour before the first listing arrives, its
+/// scratch folder has no running tour to remove it.
+struct PendingTour(Option<PathBuf>);
+
+impl Drop for PendingTour {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = crate::tour::remove_scratch(&path);
+        }
+    }
+}
+
 /// Cells reserved at the left of each highlight row for the kind glyph plus
 /// a one-cell gap before the summary text.
 pub(super) const WELCOME_NOTE_GUTTER: u16 = 2;
@@ -1190,22 +1202,29 @@ impl App {
             self.terminals.get(self.active_terminal).map(|t| t.uid());
         let previous_show_terminal = self.show_terminal;
         let previous_bottom_panel_tab = self.bottom_panel_tab;
-        self.change_workspace_root_without_terminal_sync(scratch.clone());
-        let first = tour.current().map(|s| s.action.clone());
-        self.tour = Some(TourRun {
-            tour,
-            scratch,
-            previous_root,
-            step_opened_modal: false,
-            terminal_uid: None,
-            terminal_uids: Vec::new(),
-            previous_active_terminal_uid,
-            previous_show_terminal,
-            previous_bottom_panel_tab,
-        });
-        if let Some(action) = first {
-            self.perform_tour_action(action);
-        }
+        let mut pending = PendingTour(Some(scratch.clone()));
+        self.load_workspace(
+            workspace_load::Request::Root(scratch),
+            false,
+            Some(Box::new(move |app| {
+                let scratch = pending.0.take().expect("the tour starts once");
+                let first = tour.current().map(|s| s.action.clone());
+                app.tour = Some(TourRun {
+                    tour,
+                    scratch,
+                    previous_root,
+                    step_opened_modal: false,
+                    terminal_uid: None,
+                    terminal_uids: Vec::new(),
+                    previous_active_terminal_uid,
+                    previous_show_terminal,
+                    previous_bottom_panel_tab,
+                });
+                if let Some(action) = first {
+                    app.perform_tour_action(action);
+                }
+            })),
+        );
     }
 
     /// Perform the next tour step, or finish after the last one.
@@ -1222,6 +1241,19 @@ impl App {
     /// Leave the tour: back to the workspace it started from, and the
     /// scratch project deleted.
     pub fn finish_tour(&mut self) {
+        let Some(run) = self.tour.as_ref() else {
+            return;
+        };
+        // Keep the sample intact and the return path available if the
+        // user's workspace is unreachable or they cancel and retry.
+        self.load_workspace(
+            workspace_load::Request::Root(run.previous_root.clone()),
+            false,
+            Some(Box::new(Self::leave_tour)),
+        );
+    }
+
+    fn leave_tour(&mut self) {
         let Some(run) = self.tour.take() else {
             return;
         };
@@ -1240,7 +1272,6 @@ impl App {
             self.close_tabs_with_path_everywhere(&path);
         }
         self.cleanup_tour_terminals(&run);
-        self.change_workspace_root_without_terminal_sync(run.previous_root);
         self.status = match crate::tour::remove_scratch(&run.scratch) {
             Ok(()) => String::from("Tour finished"),
             Err(e) => format!("Tour finished, but its sample project was not removed: {e}"),

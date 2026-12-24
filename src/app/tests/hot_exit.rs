@@ -814,6 +814,7 @@ fn hot_exit_restores_unsaved_tab_and_isolates_workspaces_and_root_change() {
 
     // Re-rooting the workspace moves this croft's backup to the new root.
     next.change_workspace_root(other.path().to_path_buf());
+    next.settle_workspace_load();
     settle_hot_exit(&mut next);
     assert!(
         hot_exit_files(cache.path(), tmp.path()).is_empty(),

@@ -1131,6 +1131,7 @@ fn explorer_reroot_via_make_root_and_parent_root_shortcuts() {
 
     // Make root changes tree root, workspace root, and root node path.
     app.dispatch_menu_action(MenuAction::MakeRoot(project.clone()), project.clone());
+    app.settle_workspace_load();
     assert_ne!(app.tree.root, original_root);
     assert_eq!(app.tree.root, project);
     assert_eq!(app.workspace_root(), project);
@@ -1144,6 +1145,7 @@ fn explorer_reroot_via_make_root_and_parent_root_shortcuts() {
         KeyCode::Char('/'),
         KeyModifiers::SUPER | KeyModifiers::SHIFT,
     )));
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), tmp.path());
     assert_eq!(app.tree.root, tmp.path());
 
@@ -1159,6 +1161,7 @@ fn explorer_reroot_via_make_root_and_parent_root_shortcuts() {
         .expect("leaf must be visible after expanding mid/");
     app.tree.selected = leaf_idx;
     assert!(app.handle_explorer_shortcut(key(KeyCode::Char('?'), KeyModifiers::SUPER)));
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), mid);
     assert_eq!(app.tree.root, mid);
 }
@@ -1969,6 +1972,7 @@ pub(super) fn settle_path_check(app: &mut App) {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    app.settle_workspace_load();
 }
 
 /// Open Add Folder to Workspace on a host without zoxide and type `text`
@@ -2079,6 +2083,17 @@ impl Named for PathToCheck {
     }
 }
 
+impl Named for (workspace_load::Current, workspace_load::Request) {
+    fn named(&self) -> String {
+        use workspace_load::Request;
+        match &self.1 {
+            Request::Root(p) | Request::File(p) | Request::Add(p) => p.display().to_string(),
+            Request::Codeql(db) => db.name.clone(),
+            Request::Restore(paths) => paths[0].display().to_string(),
+        }
+    }
+}
+
 /// A mount that does not answer, under the jump popup's path work (#949
 /// review): the work says which path it was handed and on which thread,
 /// and for a path on the mount waits until the test lets it go, then says
@@ -2145,6 +2160,104 @@ impl StuckMount {
             .recv_timeout(Self::budget())
             .expect("the work goes on once the mount answers")
     }
+}
+
+/// A stuck mount must not hold up editing, paint, Esc or a newer root.
+/// The fake starts before even the directory check, so an inline is_dir()
+/// or canonicalization of this missing folder would break the test.
+#[test]
+fn workspace_load_is_cancellable_and_ignores_superseded_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let original = tmp.path().join("work");
+    std::fs::create_dir(&original).unwrap();
+    let file = original.join("edit.txt");
+    std::fs::write(&file, "text\n").unwrap();
+    let mut app = App::new(original.clone()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    let (mount, loader) = StuckMount::under_some(
+        "workspace-load",
+        |path| path.ends_with("slow"),
+        |path| Err(format!("rejected {path}")),
+    );
+    app.workspace_loader = loader;
+    let slow = tmp.path().join("slow");
+    app.add_workspace_folder(slow.clone());
+    let (asked, worker) = mount.next_asked();
+    assert_eq!(asked, slow.display().to_string());
+    assert_ne!(worker, std::thread::current().id());
+    assert!(!app.poll_workspace_load());
+    assert!(app.status.contains("Esc to cancel"));
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    term.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.editor.lines[0], "atext");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.workspace_load.is_none());
+    assert_eq!(mount.answer(), (asked.clone(), true));
+    assert!(!app.poll_workspace_load());
+
+    app.change_workspace_root(slow);
+    assert_eq!(mount.next_asked().0, asked);
+    let next = tmp.path().join("next");
+    app.change_workspace_root(next.clone());
+    assert_eq!(mount.next_asked().0, next.display().to_string());
+    app.settle_workspace_load();
+    assert_eq!(app.status, format!("rejected {}", next.display()));
+    assert_eq!(mount.answer(), (asked, true));
+    assert!(!app.poll_workspace_load());
+    assert_eq!(app.workspace_root(), original);
+    assert_eq!(app.tree.root, original);
+    assert!(!app.roots.is_multi());
+    assert_eq!(app.editor.lines[0], "atext");
+}
+
+#[test]
+fn workspace_load_keeps_live_state_until_a_successful_reply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = tmp.path().join("old");
+    let next = tmp.path().join("new");
+    std::fs::create_dir(&start).unwrap();
+    std::fs::create_dir_all(next.join(".croft")).unwrap();
+    std::fs::write(next.join("visible.txt"), "").unwrap();
+    std::fs::write(next.join("excluded.txt"), "").unwrap();
+    std::fs::write(
+        next.join(".croft/config.json"),
+        r#"{"files_exclude":["excluded.txt"]}"#,
+    )
+    .unwrap();
+    let mut app = App::new(start.clone()).unwrap();
+    app.change_workspace_root(next.clone());
+    assert_eq!(app.tree.root, start);
+    assert_eq!(app.workspace_root(), start);
+    app.settle_workspace_load();
+    assert_eq!(app.tree.root, next);
+    assert_eq!(app.workspace_root(), next);
+    assert!(
+        app.tree
+            .nodes
+            .iter()
+            .any(|n| n.path.ends_with("visible.txt"))
+    );
+    assert!(
+        !app.tree
+            .nodes
+            .iter()
+            .any(|n| n.path.ends_with("excluded.txt"))
+    );
+    assert!(app.config_watch.watches(&next.join(".croft/snippets.json")));
+    app.change_workspace_root(next.join("visible.txt"));
+    app.settle_workspace_load();
+    assert!(app.status.contains("Not a folder"));
+    assert_eq!(app.workspace_root(), next);
+    assert!(
+        app.tree
+            .nodes
+            .iter()
+            .any(|n| n.path.ends_with("visible.txt"))
+    );
 }
 
 /// #949 review: typing over folder listings stuck on a mount that does not
@@ -2476,6 +2589,7 @@ fn a_new_primary_root_drops_the_popups_pending_listing_and_check() {
     assert_eq!(check_mount.next_asked().0, typed, "the check is out");
 
     app.change_workspace_root(ws_c.clone());
+    app.settle_workspace_load();
     assert!(app.zoxide_jump.is_none(), "the popup closes");
     assert!(app.zoxide_path_check.is_none(), "its Enter is let go of");
 
@@ -3076,6 +3190,7 @@ fn opening_a_workspace_file_installs_its_exact_folder_set() {
     .unwrap();
 
     app.open_workspace_file(&file);
+    app.settle_workspace_load();
 
     let roots: Vec<PathBuf> = app.roots.iter().map(Path::to_path_buf).collect();
     assert_eq!(
@@ -3112,6 +3227,7 @@ fn opening_a_workspace_file_installs_its_exact_folder_set() {
     std::fs::write(&bad, "{ nope").unwrap();
     let before: Vec<PathBuf> = app.roots.iter().map(Path::to_path_buf).collect();
     app.open_workspace_file(&bad);
+    app.settle_workspace_load();
     assert!(app.status.starts_with("Workspace file:"), "{}", app.status);
     let after: Vec<PathBuf> = app.roots.iter().map(Path::to_path_buf).collect();
     assert_eq!(before, after, "a bad file changes nothing");
@@ -3237,6 +3353,7 @@ fn save_workspace_as_asks_before_changing_a_team_file_and_keeps_the_rest_of_it()
     std::fs::write(&file, team).unwrap();
     let mut app = App::new(root.join("wsx")).unwrap();
     app.open_workspace_file(&file);
+    app.settle_workspace_load();
     let save = |app: &mut App| {
         app.run_command(crate::widgets::command_palette::Command::SaveWorkspaceAs);
         assert_eq!(
@@ -3251,6 +3368,7 @@ fn save_workspace_as_asks_before_changing_a_team_file_and_keeps_the_rest_of_it()
     assert_eq!(std::fs::read_to_string(&file).unwrap(), team);
 
     app.add_workspace_folder(root.join("extra"));
+    app.settle_workspace_load();
     save(&mut app);
     assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
@@ -3295,12 +3413,15 @@ fn workspace_folder_set_persists_across_sessions_and_reroots() {
     let mut app = App::new(a.clone()).unwrap();
     app.workspace_folders_path = store.clone();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     app.add_workspace_folder(c.clone());
+    app.settle_workspace_load();
 
     // A fresh session on the same primary restores the arrangement.
     let mut app2 = App::new(a.clone()).unwrap();
     app2.workspace_folders_path = store.clone();
     app2.restore_workspace_folders();
+    app2.settle_workspace_load();
     let b_canon = b.canonicalize().unwrap();
     let c_canon = c.canonicalize().unwrap();
     let roots: Vec<PathBuf> = app2.roots.iter().map(Path::to_path_buf).collect();
@@ -3314,6 +3435,7 @@ fn workspace_folder_set_persists_across_sessions_and_reroots() {
     let mut app3 = App::new(a.clone()).unwrap();
     app3.workspace_folders_path = store.clone();
     app3.restore_workspace_folders();
+    app3.settle_workspace_load();
     let roots: Vec<PathBuf> = app3.roots.iter().map(Path::to_path_buf).collect();
     assert!(roots.contains(&b_canon) && !roots.contains(&c_canon));
     let map = crate::workspace::load_folders(&store);
@@ -3338,6 +3460,7 @@ fn workspace_folder_set_persists_across_sessions_and_reroots() {
     )
     .unwrap();
     app3.change_workspace_root(b_canon.clone());
+    app3.settle_workspace_load();
     let roots: Vec<PathBuf> = app3.roots.iter().map(Path::to_path_buf).collect();
     assert!(
         roots.contains(&a.canonicalize().unwrap()),
@@ -3369,6 +3492,7 @@ fn focusing_a_secondary_roots_file_rebinds_the_test_runner_and_tasks() {
 
     let mut app = App::new(plain.clone()).unwrap();
     app.add_workspace_folder(proj.clone());
+    app.settle_workspace_load();
     let proj_canon = proj.canonicalize().unwrap();
 
     // Primary focused: no runner, the gate refuses.
@@ -3484,6 +3608,7 @@ fn focusing_a_secondary_roots_file_flips_source_control_to_its_repo() {
     // Primary is NOT a repo; the repo joins as a secondary folder.
     let mut app = App::new(plain.clone()).unwrap();
     app.add_workspace_folder(repo.clone());
+    app.settle_workspace_load();
     let repo_canon = repo.canonicalize().unwrap();
 
     // Focus the secondary root's file: the SCM surfaces must follow.
@@ -3548,6 +3673,7 @@ fn add_and_remove_workspace_folder_fan_out_across_tree_index_and_search() {
     let mut app = App::new(a.clone()).unwrap();
 
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
 
     let b_canon = b.canonicalize().unwrap();
     assert!(app.roots.is_multi(), "the model grew");
@@ -3584,6 +3710,7 @@ fn add_and_remove_workspace_folder_fan_out_across_tree_index_and_search() {
 
     // Adding it again is a no-op with an explanation.
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     assert_eq!(app.status, "Folder is already in the workspace");
 
     // The primary is not removable; the secondary is, and everything
@@ -3616,6 +3743,7 @@ fn workspace_roots_cannot_be_deleted_or_renamed() {
 
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     app.focus_pane(Pane::Tree);
 
     // #146: mixed delete filters both workspace roots; roots-only batch refuses outright.

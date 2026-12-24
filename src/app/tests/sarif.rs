@@ -1314,6 +1314,7 @@ fn code_scanning_dismissal_prompts_patches_and_targets_origin_repo() {
 
     let mut app = App::new(a.path().to_path_buf()).unwrap();
     app.add_workspace_folder(b.path().to_path_buf());
+    app.settle_workspace_load();
     app.gh_program = gh;
     app.editor.open(&log).unwrap();
     app.editor.sarif.as_mut().unwrap().selected = 1;

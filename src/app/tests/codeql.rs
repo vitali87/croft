@@ -1142,12 +1142,14 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
             |app: &App, p: &Path| app.roots.iter().any(|r| r == p.canonicalize().unwrap());
 
         app.run_command(Command::CodeqlAddDatabaseSource);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "Added the source of CodeQL database folder to the workspace"
         );
         assert!(has_root(&app, &folder_db.join("src")));
         app.run_command(Command::CodeqlAddDatabaseSource);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "The source of CodeQL database folder is already in the workspace"
@@ -1158,6 +1160,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         select_codeql_database(&mut app, 1);
         let w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "Added the source of CodeQL database zipped to the workspace"
@@ -1180,6 +1183,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.focus = Pane::Tree;
         select_codeql_database(&mut app, 1);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert!(has_root(&app, &extracted));
         assert!(extracted.join("mine.txt").exists());
 
@@ -1193,6 +1197,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.focus = Pane::Tree;
         select_codeql_database(&mut app, 1);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         let fresh = App::codeql_source_cache_dir().join(crate::codeql_db::source_cache_name(
             &zip_db,
             &zip_db.join("src.zip"),
@@ -1207,6 +1212,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
 
         select_codeql_database(&mut app, 2);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "CodeQL database bare has no src folder or src.zip"
@@ -3973,6 +3979,7 @@ fn codeql_async_query_walk_lifecycle_and_workspace_switch() {
             "fixture: a's walk in flight"
         );
         app.change_workspace_root(b.path().to_path_buf());
+        app.settle_workspace_load();
         wait_for_codeql_queries(&mut app);
         let names: Vec<&str> = app.codeql.queries.iter().map(|p| p.name.as_str()).collect();
         assert!(
@@ -3987,6 +3994,7 @@ fn codeql_async_query_walk_lifecycle_and_workspace_switch() {
         let mut app2 = codeql_app(a.path().to_path_buf());
         app2.open_codeql_view();
         app2.change_workspace_root(b.path().to_path_buf());
+        app2.settle_workspace_load();
         // Undrained, a's walk is still in flight; reopening walks b instead of waiting on a.
         app2.open_codeql_view();
         wait_for_codeql_queries(&mut app2);

@@ -890,7 +890,7 @@ explorer | ctrl+right | status="Opened <root>/main.rs"
 explorer | ctrl+s | status="Saved <root>/main.rs"
 explorer | ctrl+shift+- | -
 explorer | ctrl+shift+. | focus=editor +menu(".vscode/" > "main.rs")
-explorer | ctrl+shift+/ | status="Workspace root: <root>" typed=0:"\u{5}x\u{15}cd '<root>'\n" tree=./+,.vscode/,docs/,main.rs > .
+explorer | ctrl+shift+/ | status="Loading <root> (Esc to cancel)"
 explorer | ctrl+shift+b | status="No build task detected; pick one"
 explorer | ctrl+shift+c | status="Copied 1 item"
 explorer | ctrl+shift+d | side=RunDebug

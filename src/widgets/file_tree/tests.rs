@@ -21,6 +21,74 @@ fn fixture() -> (TempDir, FileTree) {
     (tmp, tree)
 }
 
+#[test]
+fn prepared_root_sections_are_sorted_filtered_and_installed_without_reading_again() {
+    let (_, mut tree) = fixture();
+    let tmp = TempDir::new().unwrap();
+    let new = tmp.path().join("new");
+    fs::create_dir_all(new.join("dir/only")).unwrap();
+    for name in ["z", "a", "skip"] {
+        fs::write(new.join(name), "").unwrap();
+    }
+    let filter = crate::search::PathFilter::excluding(&[String::from("skip")]);
+    let root = RootListing::read(new.clone(), None, &filter).unwrap();
+    let extra = RootListing::read(new.clone(), Some(&tree.root), &filter).unwrap();
+    fs::rename(&new, tmp.path().join("gone")).unwrap();
+    let extra_root = extra.path.clone();
+    tree.add_root_listing(extra);
+    assert_eq!(tree.root_paths().nth(1), Some(extra_root.as_path()));
+    assert_eq!(tree.nodes.last().unwrap().path.file_name().unwrap(), "z");
+    tree.set_root(root);
+    assert_eq!(tree.root_paths().collect::<Vec<_>>(), [new.as_path()]);
+    assert!(tree.nodes[0].loaded && tree.nodes[0].expanded);
+    assert_eq!(tree.nodes.len(), 4);
+    for (node, name) in tree.nodes[1..].iter().zip(["dir", "a", "z"]) {
+        assert_eq!(node.path, new.join(name));
+        assert!(!node.loaded && !node.expanded);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_root_preserves_link_metadata_after_a_target_disappears() {
+    let (tmp, mut tree) = fixture();
+    let folder = tmp.path().join("links");
+    let target = tmp.path().join("target");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, folder.join("mounted")).unwrap();
+    std::os::unix::fs::symlink("absent", folder.join("broken")).unwrap();
+    let root = RootListing::read(folder, None, &tree.exclude).unwrap();
+    fs::remove_dir(&target).unwrap();
+    tree.set_root(root);
+    assert_eq!(tree.nodes[1].symlink, Some(LinkState::Linked));
+    assert!(tree.nodes[1].is_dir);
+    assert_eq!(tree.nodes[2].symlink, Some(LinkState::Broken));
+    assert!(!tree.nodes[2].is_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_root_replaces_deferred_link_queue_and_root_cache() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("old");
+    let new = tmp.path().join("new");
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    std::os::unix::fs::symlink(&old, old.join("old-link")).unwrap();
+    std::os::unix::fs::symlink(&old, new.join("link")).unwrap();
+    let mut tree = FileTree::new_deferred_symlinks(old);
+    assert!(tree.has_pending_symlinks());
+    let listing = RootListing::read(new.clone(), None, &tree.exclude).unwrap();
+    tree.set_root(listing);
+    assert_eq!(tree.root_paths().collect::<Vec<_>>(), [new.as_path()]);
+    assert!(!tree.has_pending_symlinks());
+    assert_eq!(tree.nodes[1].symlink, Some(LinkState::Linked));
+    let entries = tree.read_entries(&new);
+    assert_eq!(entries[0].symlink, Some(LinkState::Linked));
+    assert_eq!(tree.take_pending_symlinks(), [new.join("link")]);
+}
+
 /// Two-root fixture: the primary from `fixture()` plus a second root
 /// holding `lib/util.rs`, appended via `add_root`.
 fn two_root_fixture() -> (TempDir, TempDir, FileTree) {
