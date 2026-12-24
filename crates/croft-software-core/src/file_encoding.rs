@@ -1,7 +1,7 @@
 //! Which encoding a file without a byte-order mark opens in (#1432).
 //!
 //! A BOM always wins. Without one, the answer is, in order: the encoding the
-//! user last picked for this file through "Reopen with Encoding", the
+//! user last chose when reopening or saving this file, the
 //! `.editorconfig` `charset`, the `files_encoding` setting (VS Code's
 //! `files.encoding`) of the workspace the file is in, and finally UTF-8.
 
@@ -134,7 +134,7 @@ fn key(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Remember that the user reopened `path` in `enc`, so the next open of the
+/// Remember that the user reopened or saved `path` in `enc`, so the next open of the
 /// file uses it too.
 pub fn remember(path: &Path, enc: &'static Encoding) {
     let mut map = remembered_map().lock().unwrap_or_else(|e| e.into_inner());
