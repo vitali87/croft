@@ -50,15 +50,75 @@ impl App {
     /// the pointer rather than a control's name: a Search result row shows
     /// its file's full path (#2008), and a PROBLEMS row shows its full message
     /// and location so long truncated diagnostics stay readable (#1104).
+    /// Debugger rows also show the full variable, watch or console result.
     pub(super) fn ui_tooltip_text_at(
         &self,
         col: u16,
         row: u16,
     ) -> Option<std::borrow::Cow<'static, str>> {
-        self.search_result_hint_at(col, row)
+        self.row_hint_at(col, row)
             .map(Into::into)
-            .or_else(|| self.problem_row_hint_at(col, row).map(Into::into))
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
+            .or_else(|| self.scm_row_hint_at(col, row).map(Into::into))
+    }
+
+    fn row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        self.tree_name_hint_at(col, row)
+            .or_else(|| self.search_result_hint_at(col, row))
+            .or_else(|| self.debug_row_hint_at(col, row))
+            .or_else(|| self.problem_row_hint_at(col, row))
+            .or_else(|| self.testing_row_hint_at(col, row))
+    }
+
+    /// Show the failure and its source location for a failing test row.
+    fn testing_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !self.show_tree
+            || self.sidebar_view != SidebarView::Testing
+            || !rect_contains(self.testing.last_area, col, row)
+        {
+            return None;
+        }
+        let crate::widgets::testing::RowHit::ShowCase(name) = self.testing.hit_at(col, row)? else {
+            return None;
+        };
+        let detail = self.testing.failure(&name)?;
+        let location = detail.site.as_ref().map_or(name, |(path, line)| {
+            format!("{}:{line}", self.status_path(path))
+        });
+        Some(format!("{}\n{location}", detail.reason))
+    }
+
+    /// The full name of the Explorer row under `(col, row)` when the tree cut
+    /// it short with `…`.
+    pub(super) fn tree_name_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::Explorer
+            && rect_contains(self.tree.last_inner, col, row)
+            && !rect_contains(self.tree.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        self.tree.clipped_name_at_y(row)
+    }
+
+    /// The full path of the Source Control change row, or the whole subject
+    /// of the COMMITS row, under `(col, row)` when the panel cut it short
+    /// with `…`.
+    pub(super) fn scm_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree && self.sidebar_view == SidebarView::SourceControl) {
+            return None;
+        }
+        if rect_contains(self.source_control.last_list_area, col, row)
+            && !rect_contains(self.source_control.last_scrollbar, col, row)
+        {
+            return self.source_control.clipped_path_at_y(row);
+        }
+        if rect_contains(self.commit_graph.last_area, col, row)
+            && !rect_contains(self.commit_graph.last_scrollbar, col, row)
+        {
+            return self.commit_graph.clipped_subject_at_y(row);
+        }
+        None
     }
 
     /// Full message, source/code, and location for the PROBLEMS diagnostic row
@@ -84,6 +144,46 @@ impl App {
         Some(format!("{}\n{meta}", item.message))
     }
 
+    /// The full value of a Watch, REPL result, or Variable row under
+    /// `(col, row)` in the active Run and Debug panel (#1405), so values
+    /// clipped by the narrow sidebar can still be read in full on hover.
+    pub(super) fn debug_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        use crate::widgets::run_debug::DebugRowKind;
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::RunDebug
+            && self.run_debug.debug_active
+            && rect_contains(self.run_debug.last_area, col, row)
+            && !rect_contains(self.run_debug.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        if self.run_debug.debug_control_painted_at(col, row).is_some() {
+            return None;
+        }
+        if self
+            .run_debug
+            .watch_remove_at(col, row, &self.watch_exprs)
+            .is_some()
+        {
+            return Some(String::from("Remove Expression"));
+        }
+        let idx = self.run_debug.debug_row_at(row)?;
+        match &self.run_debug.debug_rows.get(idx)?.kind {
+            DebugRowKind::Watch {
+                expression,
+                value,
+                available: true,
+                pending: false,
+                ..
+            } => Some(format!("{expression} = {value}")),
+            DebugRowKind::ReplResult {
+                expression, value, ..
+            } => Some(format!("❯ {expression} = {value}")),
+            DebugRowKind::Variable { name, value, .. } => Some(format!("{name} = {value}")),
+            _ => None,
+        }
+    }
+
     /// The full path of the Search result row under `(col, row)` (#2008):
     /// a row names only the file.
     pub(super) fn search_result_hint_at(&self, col: u16, row: u16) -> Option<String> {
@@ -103,6 +203,18 @@ impl App {
     /// surface's own hit-test, so adding a new tooltipped control is a
     /// one-line change here plus a label in the widget.
     pub(super) fn ui_tooltip_at(&self, col: u16, row: u16) -> Option<&'static str> {
+        if let Some(label) = self
+            .editor_find
+            .as_ref()
+            .and_then(|f| f.tooltip_at(col, row))
+            .or_else(|| {
+                self.terminal_find
+                    .as_ref()
+                    .and_then(|f| f.tooltip_at(col, row))
+            })
+        {
+            return Some(label);
+        }
         // Layout-control icons at the top-right of the editor strip / welcome.
         let icons = self.layout_icon_areas;
         if rect_contains(icons.toggle_side_bar, col, row) {
@@ -216,7 +328,7 @@ impl App {
         })
     }
 
-    /// Read the hint again when the Search or Problems list changed under a
+    /// Read the hint again when Search, Problems or Run and Debug changed under a
     /// resting pointer (#2008, #1104): rows move as hits/diagnostics arrive or
     /// the list scrolls by wheel, key or scrollbar, so a hint naming the old
     /// row would mislabel the row there now. A changed hint waits out its own
@@ -236,7 +348,18 @@ impl App {
         );
         let problems_changed =
             std::mem::replace(&mut self.problems_hint_view, problems_shown) != problems_shown;
-        if !search_changed && !problems_changed {
+        let debug_shown = (
+            self.run_debug.hint_revision,
+            self.run_debug.last_debug_scroll,
+            self.run_debug.last_debug_rows_shown,
+            self.run_debug.last_debug_row_y0,
+            self.show_tree
+                && self.sidebar_view == SidebarView::RunDebug
+                && self.run_debug.debug_active,
+        );
+        let debug_changed =
+            std::mem::replace(&mut self.debug_hint_view, debug_shown) != debug_shown;
+        if !search_changed && !problems_changed && !debug_changed {
             return false;
         }
         let Some((col, row)) = self.pointer_cell else {
@@ -249,10 +372,8 @@ impl App {
             && rect_contains(popup.last_area, col, row)
         {
             let (ac, ar) = popup.anchor;
-            let anchor_label: Option<std::borrow::Cow<'static, str>> = self
-                .search_result_hint_at(ac, ar)
-                .or_else(|| self.problem_row_hint_at(ac, ar))
-                .map(Into::into);
+            let anchor_label: Option<std::borrow::Cow<'static, str>> =
+                self.row_hint_at(ac, ar).map(Into::into);
             if anchor_label == self.ui_tooltip_label {
                 return false;
             }
@@ -260,9 +381,7 @@ impl App {
             self.ui_tooltip_label = None;
             return self.ui_tooltip.take().is_some();
         }
-        let row_hint = self
-            .search_result_hint_at(col, row)
-            .or_else(|| self.problem_row_hint_at(col, row));
+        let row_hint = self.row_hint_at(col, row);
         let on_row = row_hint.is_some();
         let label = row_hint
             .map(Into::into)
@@ -324,6 +443,19 @@ impl App {
             .is_some_and(|p| rect_contains(p.last_area, col, row))
         {
             self.ui_hover.clear();
+            return;
+        }
+        // The Show Thinking window covers the editor: what lies under it is
+        // not hovered, so no tooltip rises through it.
+        if self
+            .thinking_popup
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.hover.dwell.clear();
+            self.ui_hover.clear();
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
             return;
         }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
@@ -637,21 +769,19 @@ impl App {
             // Diagnostic on top, type info below (VS Code PR #166560). Either
             // side may be empty; an all-empty compose hides the popup.
             let anchor = self.hover.anchor.unwrap_or((0, 0));
-            // The server's part is about a symbol in this file's language,
-            // which a `surfaces` card lays out as path, signature and docs.
-            let lang = self.editor.language();
-            let symbol = result.text.is_some();
-            self.hover.popup =
-                compose_hover(self.hover.diagnostic.as_deref(), result.text.as_deref()).map(
-                    |text| {
-                        let popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
-                        if symbol {
-                            popup.about_symbol(lang)
-                        } else {
-                            popup
-                        }
-                    },
-                );
+            let body = result.text.as_ref();
+            self.hover.popup = compose_hover(
+                self.hover.diagnostic.as_deref(),
+                body.map(|doc| doc.value.as_str()),
+            )
+            .map(|text| {
+                let mut popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
+                popup.theme = self.theme;
+                match body {
+                    Some(doc) => popup.about_symbol(self.editor.language(), doc),
+                    None => popup,
+                }
+            });
             if self.hover.popup.is_none() && self.hover.at_caret.as_ref() == Some(&self.status) {
                 self.status = String::from(NO_HOVER_AT_CARET);
             }
@@ -709,9 +839,18 @@ impl App {
     /// (#956), in every tab of every editor group: a key or click that
     /// switched tabs or groups has left the line in the one it came from.
     pub(super) fn trim_auto_indents(&mut self) {
-        self.editor.trim_auto_indents(true);
+        // Typing into a diff leaves the insertion point in its text
+        // tab, even if that tab is behind the diff or in another group.
+        let editing = self
+            .editor
+            .diff
+            .as_ref()
+            .filter(|d| d.is_editing_right())
+            .and_then(|d| d.right_buffer)
+            .map(|(id, _)| id);
+        self.editor.trim_auto_indents(true, editing);
         for group in self.editor_layout.inactive_groups_mut() {
-            group.trim_auto_indents(false);
+            group.trim_auto_indents(false, editing);
         }
     }
 
@@ -1140,6 +1279,9 @@ impl App {
             Bar::SourceControl => {
                 self.source_control.scroll_to_bar_y(row);
             }
+            Bar::RunDebug => {
+                self.run_debug.scroll_to_bar_y(row);
+            }
             Bar::Testing => {
                 self.testing.scroll_to_bar_y(row);
             }
@@ -1272,10 +1414,10 @@ impl App {
             && !self.popup_open()
             && self.context_menu.is_none()
         {
-            if self
+            if let Some(hit) = self
                 .editor_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
                 // The bar takes the keys only while the editor has focus, so
                 // a click on it from the terminal or the side bar moves focus
@@ -1283,15 +1425,27 @@ impl App {
                 if self.focus != Pane::Editor {
                     self.focus_pane(Pane::Editor);
                 }
+                match hit {
+                    crate::widgets::editor_find::EditorFindClick::Handled => {}
+                    crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) => {
+                        self.toggle_editor_find_opt(toggle);
+                    }
+                    crate::widgets::editor_find::EditorFindClick::ToggleInSelection => {
+                        self.toggle_editor_find_in_selection();
+                    }
+                }
                 return;
             }
             // The terminal find bar closes whenever the terminal loses
             // focus, so a click on it always comes with focus already there.
-            if self
+            if let Some(hit) = self
                 .terminal_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
+                if let crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) = hit {
+                    self.toggle_terminal_find_opt(toggle);
+                }
                 return;
             }
         }
@@ -1526,6 +1680,10 @@ impl App {
             }
             if rect_contains(self.status_hits.codeql, m.column, m.row) {
                 self.cancel_codeql_run();
+                return;
+            }
+            if rect_contains(self.status_hits.http, m.column, m.row) {
+                self.cancel_http_request();
                 return;
             }
             if rect_contains(self.status_hits.offer, m.column, m.row) {
@@ -2101,6 +2259,7 @@ impl App {
             // browser's status bar does.
             if in_editor
                 && let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.links.focused.is_none()
                 && let Some(i) = md.link_at(m.column, m.row)
             {
                 self.status = format!("{} (click to follow)", md.links.links[i].dest);
@@ -2534,7 +2693,6 @@ impl App {
                 if self.bottom_panel_tab == BottomPanelTab::Problems
                     && rect_contains(self.problems.last_area, m.column, m.row)
                 {
-                    use crate::widgets::problems::ProblemHit;
                     // The list's scrollbar jumps on a press and follows a
                     // drag (#2848).
                     if rect_contains(self.problems.last_scrollbar, m.column, m.row) {
@@ -2548,26 +2706,10 @@ impl App {
                     if self.problems.click(m.column, m.row) {
                         return;
                     }
-                    match self.problems.hit_at(m.row) {
-                        Some(ProblemHit::Header(path)) => self.problems.toggle_collapse(&path),
-                        Some(ProblemHit::Diagnostic {
-                            path,
-                            line,
-                            col,
-                            col_utf16,
-                        }) => {
-                            // An LSP diagnostic's column is UTF-16; a build
-                            // tool's is already a character column.
-                            let opened = if col_utf16 {
-                                self.open_at_utf16(&path, line, col)
-                            } else {
-                                self.open_at(&path, line as usize, col as usize)
-                            };
-                            if let Err(e) = opened {
-                                self.status = format!("Open failed: {e}");
-                            }
-                        }
-                        None => self.focus_pane(Pane::Terminal),
+                    if let Some(hit) = self.problems.select_at(m.row) {
+                        self.open_problem_hit(hit);
+                    } else {
+                        self.focus_pane(Pane::Terminal);
                     }
                     return;
                 }
@@ -2973,6 +3115,18 @@ impl App {
                 }
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
+                    if self.run_debug.debug_active
+                        && self.run_debug.repl_completion_click(m.column, m.row)
+                    {
+                        return;
+                    }
+                    if self.run_debug.debug_active
+                        && rect_contains(self.run_debug.last_scrollbar, m.column, m.row)
+                    {
+                        self.run_debug.scroll_to_bar_y(m.row);
+                        self.gesture = Some(Gesture::Scrollbar(Bar::RunDebug));
+                        return;
+                    }
                     if let Some((index, remove)) = self.run_debug.breakpoint_at(m.column, m.row) {
                         self.breakpoint_list_click(index, remove);
                         return;
@@ -3260,28 +3414,7 @@ impl App {
                             }));
                         }
                         if let Some(path) = self.tree.activate() {
-                            let result = if is_double {
-                                self.editor.open_pinned(&path)
-                            } else {
-                                self.editor.open_preview(&path)
-                            };
-                            match result {
-                                Ok(()) => {
-                                    self.sync_open_file_poll_mtime();
-                                    self.status = self.editor.status.clone();
-                                    // Opening a FILE hands the keyboard to the
-                                    // editor (VS Code parity), single click or
-                                    // double: otherwise the new tab's own
-                                    // navigation keys are dead and a PDF sits
-                                    // frozen on page 1 while the arrows walk
-                                    // the file list. `activate()` returns None
-                                    // for a folder, so a folder click never
-                                    // reaches here and browsing keeps focus.
-                                    self.focus_pane(Pane::Editor);
-                                    self.poke_cursor();
-                                }
-                                Err(e) => self.status = format!("Error: {e}"),
-                            }
+                            self.open_explorer_file(&path, is_double);
                         }
                         if is_double {
                             self.tree_click.clear();
@@ -3857,7 +3990,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_down(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(3),
                         SidebarView::Extensions => self.extensions.scroll_down(3),
                         SidebarView::Testing => self.testing.scroll_down(3),
                         SidebarView::CodeQL => self.codeql.scroll_down(3),
@@ -3933,7 +4066,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_up(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(-3),
                         SidebarView::Extensions => self.extensions.scroll_up(3),
                         SidebarView::Testing => self.testing.scroll_up(3),
                         SidebarView::CodeQL => self.codeql.scroll_up(3),

@@ -826,11 +826,171 @@ const BRAILLE_BASE: u32 = 0x2800;
 const DOT_BITS: [[u32; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
 const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// The chart as text, `cols` wide and `rows` tall (the spark is one row):
-/// braille dots for line and spark, block bars for bar and histogram. The
-/// fallback for hosts without an inline-image protocol, and the copyable
-/// form for everyone else.
+/// All series sharing a braille cell keep their dots. The last series
+/// through the cell sets the single foreground colour terminals support.
+#[derive(Clone, Copy, Default)]
+struct LineCell {
+    dots: u8,
+    colour: u8,
+}
+
+/// ANSI SGR foreground codes for distinguishing multiple series in TTY text
+/// line charts (#996).
+const ANSI_SERIES_COLORS: [&str; 6] = [
+    "\x1b[36m", // cyan
+    "\x1b[33m", // yellow
+    "\x1b[32m", // green
+    "\x1b[35m", // magenta
+    "\x1b[34m", // blue
+    "\x1b[31m", // red
+];
+
+/// Strip a shared leading prefix from bar-chart x-axis labels when at least
+/// one label exceeds `budget` columns (e.g. `2026-09-01`..`2026-09-07` ->
+/// prefix `"2026-09-"` and bar labels `"01"`..`"07"`), so every bar displays
+/// its distinguishing suffix instead of repeating the same truncated prefix
+/// (#996).
+fn strip_bar_common_prefix(labels: &[String], budget: usize) -> (Option<String>, Vec<String>) {
+    let clean: Vec<String> = labels
+        .iter()
+        .map(|l| clip_to_width(l, usize::MAX).0)
+        .collect();
+    if clean.len() < 2
+        || !clean
+            .iter()
+            .any(|l| l.chars().map(display_width).sum::<usize>() > budget)
+    {
+        return (None, clean);
+    }
+    let first: Vec<char> = clean[0].chars().collect();
+    let mut common_len = first.len();
+    for label in &clean[1..] {
+        let matched = first
+            .iter()
+            .zip(label.chars())
+            .take_while(|(a, b)| **a == *b)
+            .count();
+        common_len = common_len.min(matched);
+    }
+    // Keep at least one distinguishing character on every bar label.
+    let min_label_chars = clean.iter().map(|l| l.chars().count()).min().unwrap_or(0);
+    common_len = common_len.min(min_label_chars.saturating_sub(1));
+    if common_len == 0 {
+        return (None, clean);
+    }
+    // Prefer cutting right after a separator (`-`, `_`, `/`, `:`, `.`, ` `) so
+    // dates and IDs split cleanly (`2026-09-` | `01`, `item-` | `001`). Fall
+    // back to a raw prefix only when at least 3 leading chars are identical.
+    let sep_cut = (1..=common_len)
+        .rev()
+        .find(|&n| matches!(first[n - 1], '-' | '_' | '/' | ':' | '.' | ' '));
+    let cut = match sep_cut {
+        Some(n)
+            if first[n..common_len]
+                .iter()
+                .copied()
+                .map(display_width)
+                .sum::<usize>()
+                < budget =>
+        {
+            n
+        }
+        _ if common_len >= 3 => common_len,
+        Some(n) => n,
+        None => return (None, clean),
+    };
+    let prefix: String = first[..cut].iter().collect();
+    let stripped: Vec<String> = clean
+        .iter()
+        .map(|l| l.chars().skip(cut).collect())
+        .collect();
+    (Some(prefix), stripped)
+}
+
+/// Keep ranges readable on a shared axis even in a pipe. Wrap at series
+/// boundaries and omit a range when only its name fits the terminal.
+fn line_legend(out: &mut String, ds: &Dataset, cols: usize, span: f64, colour: bool) {
+    let mut used = 0;
+    let mut skewed = false;
+    for (i, series) in ds.series.iter().enumerate() {
+        let (lo, hi) = series
+            .values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            });
+        let range = if lo.is_finite() {
+            skewed |= hi - lo < span * 0.2;
+            let ends = format_axis(&[lo, hi]);
+            if ends[0] == ends[1] {
+                format!(" ({})", ends[0])
+            } else {
+                format!(" ({}..{})", ends[0], ends[1])
+            }
+        } else {
+            String::from(" (no data)")
+        };
+        let swatch = if colour { 2 } else { 0 };
+        let (name, width) = clip_to_width(&series.name, cols - swatch);
+        let range = if width + swatch + range.len() <= cols {
+            range.as_str()
+        } else {
+            ""
+        };
+        let entry_width = width + swatch + range.len();
+        if used > 0 {
+            if used + 3 + entry_width > cols {
+                out.push('\n');
+                used = 0;
+            } else {
+                out.push_str(" · ");
+                used += 3;
+            }
+        }
+        if colour {
+            out.push_str(ANSI_SERIES_COLORS[i % ANSI_SERIES_COLORS.len()]);
+            out.push_str("━\x1b[0m ");
+        }
+        out.push_str(&name);
+        out.push_str(range);
+        used += entry_width;
+    }
+    if skewed {
+        let warning = if cols >= 15 {
+            "[shared y-axis]"
+        } else {
+            "shared y"
+        };
+        out.push(if used + 1 + warning.len() > cols {
+            '\n'
+        } else {
+            ' '
+        });
+        out.push_str(warning);
+    }
+    out.push('\n');
+}
+
+/// The chart as plain text (no ANSI escapes), `cols` wide and `rows` tall (the
+/// spark is one row): braille dots for line and spark, block bars for bar and
+/// histogram.
+#[cfg(test)]
 pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows: u16) -> String {
+    text_styled(ds, kind, title, cols, rows, false)
+}
+
+/// Render the chart as text, optionally using ANSI foreground colours to distinguish
+/// multiple series in TTY output (#996).
+pub fn text_styled(
+    ds: &Dataset,
+    kind: ChartKind,
+    title: Option<&str>,
+    cols: u16,
+    rows: u16,
+    ansi_color: bool,
+) -> String {
     let ds = prepared(ds, kind);
     let cols = cols.max(8) as usize;
     let rows = rows.max(1) as usize;
@@ -866,8 +1026,9 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             let plot_cols = cols.saturating_sub(label_w).max(4);
             let span = if hi > lo { hi - lo } else { 1.0 };
             let (dw, dh) = (plot_cols * 2, rows * 4);
-            let mut grid = vec![vec![0u32; plot_cols]; rows];
-            for s in &ds.series {
+            let mut grid = vec![vec![LineCell::default(); plot_cols]; rows];
+            let multi = ds.series.len() > 1;
+            for (si, s) in ds.series.iter().enumerate() {
                 let vals = downsample(&s.values, dw);
                 let m = vals.len().max(1);
                 let mut prev: Option<(usize, usize)> = None;
@@ -882,10 +1043,11 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
                     // columns lie between them: with fewer points than
                     // columns, filling only this point's own column left a
                     // row of disconnected ticks (#847).
-                    draw_segment(&mut grid, prev.unwrap_or((x, y)), (x, y));
+                    draw_segment(&mut grid, si, prev.unwrap_or((x, y)), (x, y));
                     prev = Some((x, y));
                 }
             }
+            let use_color = ansi_color && multi;
             for (r, row) in grid.iter().enumerate() {
                 let label = if r == 0 {
                     y_labels[0].as_str()
@@ -895,8 +1057,25 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
                     ""
                 };
                 let _ = write!(out, "{label:>w$} ", w = label_w - 1);
-                for bits in row {
-                    out.push(char::from_u32(BRAILLE_BASE + bits).unwrap_or(' '));
+                let mut active_color: Option<usize> = None;
+                for cell in row {
+                    let ch = char::from_u32(BRAILLE_BASE + u32::from(cell.dots)).unwrap_or(' ');
+                    if use_color {
+                        let want = (cell.dots != 0).then_some(usize::from(cell.colour));
+                        if want != active_color {
+                            match want {
+                                Some(si) => {
+                                    out.push_str(ANSI_SERIES_COLORS[si % ANSI_SERIES_COLORS.len()])
+                                }
+                                None => out.push_str("\x1b[0m"),
+                            }
+                            active_color = want;
+                        }
+                    }
+                    out.push(ch);
+                }
+                if active_color.is_some() {
+                    out.push_str("\x1b[0m");
                 }
                 out.push('\n');
             }
@@ -921,11 +1100,26 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
                     None => (String::new(), 0),
                 };
                 out.push_str(&first);
-                for _ in first_w..plot_cols - last_w {
-                    out.push(' ');
+                let mut cursor = first_w;
+                // Keep both endpoints and add the label of a central sample
+                // only when its whole text fits at the sample's position.
+                if labels.len() >= 3 {
+                    let mid = labels.len() / 2;
+                    let x = mid * (plot_cols - 1) / (labels.len() - 1);
+                    let (label, width) = clip_to_width(&labels[mid], usize::MAX);
+                    let left = x.saturating_sub(width / 2);
+                    if left > first_w && left + width < plot_cols - last_w {
+                        out.push_str(&" ".repeat(left - first_w));
+                        out.push_str(&label);
+                        cursor = left + width;
+                    }
                 }
+                out.push_str(&" ".repeat(plot_cols - last_w - cursor));
                 out.push_str(&last);
                 out.push('\n');
+            }
+            if multi {
+                line_legend(&mut out, &ds, cols, hi - lo, use_color);
             }
         }
         ChartKind::Bar | ChartKind::Hist => {
@@ -1017,7 +1211,10 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
                     }
                     out.push_str(&last);
                 } else {
-                    for l in labels.iter().take(shown) {
+                    let shown_labels = &labels[..shown.min(labels.len())];
+                    let (stripped_prefix, bar_labels) =
+                        strip_bar_common_prefix(shown_labels, budget);
+                    for l in &bar_labels {
                         // Wide glyphs (CJK, emoji) take two columns: truncate and
                         // pad by display width so labels stay under their bars.
                         let (short, width) = clip_to_width(l, budget);
@@ -1025,6 +1222,11 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
                         for _ in width..cell {
                             out.push(' ');
                         }
+                    }
+                    if let Some(prefix) = stripped_prefix {
+                        out.push('\n');
+                        let hint = format!("prefix: {prefix}…");
+                        out.push_str(&clip_to_width(&hint, cols).0);
                     }
                 }
                 out.push('\n');
@@ -1039,7 +1241,7 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
     // Naming what was left out is cheaper than a second chart layout and
     // stops the output from being quietly wrong.
     if matches!(kind, ChartKind::Bar | ChartKind::Hist | ChartKind::Spark) && ds.series.len() > 1 {
-        let shown = &ds.series[0].name;
+        let shown = clip_to_width(&ds.series[0].name, cols).0;
         let rest = ds.series.len() - 1;
         out.push_str(&format!(
             "(showing {shown}; {rest} more series {} not drawn in text mode)\n",
@@ -1053,7 +1255,12 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
 /// `(x, y)` in dot coordinates and both lit (Bresenham). A point with no
 /// predecessor is the segment from itself to itself, and two points in one
 /// column are a vertical run.
-fn draw_segment(grid: &mut [Vec<u32>], a: (usize, usize), b: (usize, usize)) {
+fn draw_segment(
+    grid: &mut [Vec<LineCell>],
+    series_idx: usize,
+    a: (usize, usize),
+    b: (usize, usize),
+) {
     let (mut x, mut y) = (a.0 as isize, a.1 as isize);
     let (x1, y1) = (b.0 as isize, b.1 as isize);
     let (dx, dy) = ((x1 - x).abs(), -(y1 - y).abs());
@@ -1061,7 +1268,9 @@ fn draw_segment(grid: &mut [Vec<u32>], a: (usize, usize), b: (usize, usize)) {
     let mut err = dx + dy;
     loop {
         let (cx, cy) = (x as usize, y as usize);
-        grid[cy / 4][cx / 2] |= DOT_BITS[cx % 2][cy % 4];
+        let cell = &mut grid[cy / 4][cx / 2];
+        cell.dots |= DOT_BITS[cx % 2][cy % 4] as u8;
+        cell.colour = (series_idx % ANSI_SERIES_COLORS.len()) as u8;
         if (x, y) == (x1, y1) {
             return;
         }
@@ -1786,7 +1995,7 @@ mod tests {
             4,
         );
         let rows: Vec<&str> = two.lines().collect();
-        assert_eq!(rows.len(), 4, "{two}");
+        assert!(rows[4].contains("low") && rows[4].contains("high"), "{two}");
         for middle in &rows[1..3] {
             assert!(
                 middle
@@ -1897,6 +2106,94 @@ mod tests {
                 assert_eq!(labels.chars().count(), rows[0].chars().count(), "{chart}");
             }
         }
+    }
+
+    /// #996: multi-series text line charts print a legend with each series's
+    /// range (flagging shared-axis scale skew) and per-series ANSI colours when
+    /// enabled; bar charts strip shared prefixes like `2026-09-` so every bar
+    /// keeps its distinguishing suffix instead of repeating `2026-0`.
+    #[test]
+    fn text_charts_distinguish_multi_series_and_strip_shared_bar_prefix() {
+        let week = concat!(
+            "date,orders,revenue\n",
+            "2026-09-01,120,2400.5\n",
+            "2026-09-02,135,2710\n",
+            "2026-09-03,98,1960.25\n",
+            "2026-09-04,160,3200\n",
+            "2026-09-05,171,3421.9\n",
+            "2026-09-06,90,1800\n",
+            "2026-09-07,150,3000\n",
+        );
+        let d = parse(
+            week,
+            Some("date"),
+            &[String::from("orders"), String::from("revenue")],
+        )
+        .unwrap();
+        let plain = text(&d, ChartKind::Line, None, 50, 6);
+        assert!(
+            plain.contains("2026-09-01")
+                && plain.contains("2026-09-04")
+                && plain.contains("2026-09-07"),
+            "x-axis ends must be shown:\n{plain}"
+        );
+        assert!(
+            plain.contains("orders")
+                && plain.contains("revenue")
+                && plain.contains("[shared y-axis]"),
+            "legend must list both series and note mismatched scale:\n{plain}"
+        );
+        assert!(
+            !plain.contains('\x1b'),
+            "plain text() must emit no ANSI escapes"
+        );
+
+        let colored = text_styled(&d, ChartKind::Line, None, 50, 6, true);
+        assert!(
+            colored.contains("\x1b[36m") && colored.contains("\x1b[33m"),
+            "TTY styled multi-series chart must colour each series:\n{colored:?}"
+        );
+
+        let bar_ds = parse(week, Some("date"), &[String::from("revenue")]).unwrap();
+        let bar = text(&bar_ds, ChartKind::Bar, None, 60, 7);
+        let bar_lines: Vec<&str> = bar.lines().collect();
+        let label_row = bar_lines[bar_lines.len() - 2];
+        let prefix_row = bar_lines[bar_lines.len() - 1];
+        for day in ["01", "02", "03", "04", "05", "06", "07"] {
+            assert!(
+                label_row.contains(day),
+                "bar label row must show distinct day {day}: {label_row:?}\n{bar}"
+            );
+        }
+        assert!(
+            !label_row.contains("2026-0"),
+            "bar labels must not all collapse to 2026-0: {label_row:?}"
+        );
+        assert!(
+            prefix_row.contains("2026-09-"),
+            "shared prefix must be noted below bar labels: {prefix_row:?}"
+        );
+        let mut names = d.clone();
+        names.series[0].name = "年別の注文数\x1b[2J\x07".into();
+        for width in 12..=60 {
+            for coloured in [false, true] {
+                let mut chart = text_styled(&names, ChartKind::Line, None, width, 4, coloured);
+                for code in ANSI_SERIES_COLORS.into_iter().chain(["\x1b[0m"]) {
+                    chart = chart.replace(code, "");
+                }
+                for row in chart.lines() {
+                    assert!(!row.chars().any(char::is_control), "{row:?}");
+                    assert!(
+                        row.chars().map(display_width).sum::<usize>() <= width as usize,
+                        "{width}: {row}"
+                    );
+                }
+            }
+        }
+        let ids = ds("id,n\nitem-0000001,1\nitem-0000002,2\n");
+        let bars = text(&ids, ChartKind::Bar, None, 17, 2);
+        let labels = bars.lines().nth(2).unwrap();
+        assert!(labels.contains('1') && labels.contains('2'), "{bars}");
     }
 
     /// The acceptance budget: 10k rows parse and render as text and SVG well

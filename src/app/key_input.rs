@@ -102,6 +102,21 @@ impl App {
                 self.open_sticky_note_prompt();
                 true
             }
+            // Ctrl+K Ctrl+Shift+C / Cmd+K Cmd+Shift+C in the Explorer (#1028):
+            // VS Code's Copy Relative Path chord (supports multi-selection).
+            // Requires Cmd/Ctrl held on the second key so `Cmd+K Shift+C` stays
+            // Git: Show Commit Actions below.
+            KeyCode::Char(c)
+                if plain
+                    && shifted
+                    && cmd_held
+                    && c.eq_ignore_ascii_case(&'c')
+                    && self.is_explorer_focused() =>
+            {
+                let paths = self.tree.action_paths();
+                self.copy_paths_to_clipboard(paths, true);
+                true
+            }
             // Cmd+K Shift+C anywhere but the terminal's shell: Git: Show
             // Commit Actions (#871), the Commit button's dropdown with the
             // keyboard on it. Only the Terminal tab has a shell: on Output,
@@ -729,6 +744,12 @@ impl App {
         } else {
             key
         };
+        let key = latin_for_layout(
+            key,
+            self.cmd_k_leader
+                .as_ref()
+                .is_some_and(|leader| leader.at.elapsed() <= CMD_K_LEADER_TIMEOUT),
+        );
         self.editor.sync_occurrence_word_sel();
 
         // A key press means the status message has been seen: the right-hand
@@ -768,6 +789,9 @@ impl App {
         let capture = self.macro_recording.is_some()
             && !self.macro_replaying
             && self.focus == Pane::Editor
+            // Passwords, including a notebook getpass(), must never be
+            // recorded into a replayable macro.
+            && !self.screencast_hides_typing()
             && self.message_card.is_none();
         let palette_before = self.command_palette.is_some();
         // Esc Esc leaves Zen Mode (#1585), counting only Escapes in the
@@ -952,7 +976,10 @@ impl App {
             self.handle_shortcuts_modal_key(key);
             return Ok(());
         }
-        if self.settings_editor.is_some() && self.input_prompt.is_none() {
+        if self.settings_editor.is_some()
+            && self.input_prompt.is_none()
+            && self.list_picker.is_none()
+        {
             self.handle_settings_editor_key(key);
             return Ok(());
         }
@@ -1308,13 +1335,24 @@ impl App {
             self.open_shortcuts_modal();
             return Ok(());
         }
-        if key.code == KeyCode::F(8) && key.modifiers == KeyModifiers::SHIFT {
-            self.toggle_screencast_mode();
-            return Ok(());
-        }
-        if matches!(key.code, KeyCode::F(8)) {
-            self.perf.toggle();
-            return Ok(());
+        if key.code == KeyCode::F(8) {
+            use crate::widgets::command_palette::Command;
+            let command = match key.modifiers {
+                KeyModifiers::NONE => Some(Command::GoToNextProblem),
+                KeyModifiers::SHIFT => Some(Command::GoToPrevProblem),
+                KeyModifiers::ALT => Some(Command::GoToNextProblemInFile),
+                mods if mods == KeyModifiers::ALT | KeyModifiers::SHIFT => {
+                    Some(Command::GoToPrevProblemInFile)
+                }
+                mods if mods == KeyModifiers::CONTROL | KeyModifiers::SHIFT => {
+                    Some(Command::ToggleScreencastMode)
+                }
+                _ => None,
+            };
+            if let Some(cmd) = command {
+                self.run_command(cmd);
+                return Ok(());
+            }
         }
         // Debugger chords (VS Code defaults). F5 start/continue, Shift+F5 stop,
         // Shift+Cmd+F5 restart, Ctrl+F5 attach to a Python process, F9 toggle
@@ -1387,6 +1425,10 @@ impl App {
                 // one was on offer, and was swallowed while it ran.
                 self.debug_toggle_breakpoint();
             }
+            return Ok(());
+        }
+        if is_jump_to_cursor_key(key) && !terminal_owns_fkeys {
+            self.debug_jump_to_cursor();
             return Ok(());
         }
         if is_run_to_cursor_key(key) && !terminal_owns_fkeys {
@@ -1700,25 +1742,8 @@ impl App {
                 // lands (a keystroke now would race the owner's canonical
                 // text). One gate at the dispatch covers every editor edit
                 // path; the window is the bootstrap round-trip.
-                if let Some(session) = self.collab.session.as_ref()
-                    && let Some(file) = self
-                        .editor
-                        .path
-                        .as_ref()
-                        .and_then(|p| collab_file_key(&self.tree.root, p))
-                {
-                    if session.is_bootstrapping(&file) {
-                        self.status = format!("{file}: joining the shared session, one moment");
-                        return Ok(());
-                    }
-                    // Same gate for a not-yet-attached pane of a LIVE file
-                    // (a fresh split or reopen holding stale disk text): a
-                    // keystroke absorbed now would be silently wiped when
-                    // the attach pass seeds the pane one tick later.
-                    if session.is_live(&file) && self.editor.collab_doc_gen == 0 {
-                        self.status = format!("{file}: syncing this pane, one moment");
-                        return Ok(());
-                    }
+                if self.editor_blocked_by_collab() {
+                    return Ok(());
                 }
                 // Settle edits that landed since the last pass first (an
                 // LSP rename or quick fix applied to the file's tab): with
@@ -1746,6 +1771,76 @@ impl App {
             },
         }
         Ok(())
+    }
+
+    /// True while `path` is a shared collaboration file whose bootstrap or
+    /// buffer attachment (`collab_doc_gen == 0`) has not completed yet.
+    pub(super) fn buffer_blocked_by_collab(&mut self, path: &Path, collab_doc_gen: u64) -> bool {
+        if let Some(session) = self.collab.session.as_ref()
+            && let Some(file) = collab_file_key(&self.tree.root, path)
+        {
+            if session.is_bootstrapping(&file) {
+                self.status = format!("{file}: joining the shared session, one moment");
+                return true;
+            }
+            // Same gate for a not-yet-attached pane of a LIVE file
+            // (a fresh split or reopen holding stale disk text): a
+            // keystroke absorbed now would be silently wiped when
+            // the attach pass seeds the pane one tick later.
+            if session.is_live(&file) && collab_doc_gen == 0 {
+                self.status = format!("{file}: syncing this pane, one moment");
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True while the active editor holds a shared file whose collaboration
+    /// bootstrap or pane attachment has not completed yet. Updates
+    /// `self.status` so keyboard, menu and palette edits refuse uniformly.
+    /// For a diff tab (whose own `collab_doc_gen` always stays 0), resolve the
+    /// readiness check against the backing right-side text buffer.
+    pub(super) fn editor_blocked_by_collab(&mut self) -> bool {
+        if let Some(diff) = self.editor.diff.as_ref() {
+            let right_path = diff.right_path.clone();
+            if let Ok(Some((group, tab))) = self.right_tab() {
+                let doc_gen = self
+                    .editor_layout
+                    .all_groups(&self.editor)
+                    .nth(group)
+                    .map(|tabs| tabs.editors[tab].collab_doc_gen)
+                    .unwrap_or(0);
+                return self.buffer_blocked_by_collab(&right_path, doc_gen);
+            }
+            // No backing text tab yet: block immediately during bootstrap; for
+            // a live file, let `edit_right` open the backing tab so collab can
+            // attach it while `edit_right` itself refuses unattached edits.
+            if let Some(session) = self.collab.session.as_ref()
+                && let Some(file) = collab_file_key(&self.tree.root, &right_path)
+                && session.is_bootstrapping(&file)
+            {
+                self.status = format!("{file}: joining the shared session, one moment");
+                return true;
+            }
+            return false;
+        }
+        let Some(path) = self.editor.path.clone() else {
+            return false;
+        };
+        let doc_gen = self.editor.collab_doc_gen;
+        self.buffer_blocked_by_collab(&path, doc_gen)
+    }
+
+    /// True while a history scrubber view is on screen so palette, menu and
+    /// shortcut edits refuse to mutate the hidden live buffer.
+    pub(super) fn editor_blocked_by_history(&mut self) -> bool {
+        if self.scrub.view.is_some() {
+            self.status = String::from(
+                "Looking at history - Esc returns to your working tree before editing",
+            );
+            return true;
+        }
+        false
     }
 }
 
@@ -2789,18 +2884,28 @@ pub(super) fn editor_erase_key(key: KeyEvent, enhanced: bool) -> KeyEvent {
         return key;
     }
     #[cfg(unix)]
-    {
+    let verase = {
         let mut tty = std::mem::MaybeUninit::<libc::termios>::uninit();
         // SAFETY: tcgetattr initializes tty on success. Only read it then.
-        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, tty.as_mut_ptr()) } == 0
-            && unsafe { tty.assume_init() }.c_cc[libc::VERASE] == 0x08
-        {
-            return KeyEvent {
-                code: KeyCode::Backspace,
-                modifiers: KeyModifiers::NONE,
-                ..key
-            };
-        }
+        (unsafe { libc::tcgetattr(libc::STDIN_FILENO, tty.as_mut_ptr()) } == 0)
+            .then(|| unsafe { tty.assume_init() }.c_cc[libc::VERASE])
+    };
+    #[cfg(not(unix))]
+    let verase = None;
+    editor_erase_key_for_verase(key, enhanced, verase)
+}
+
+pub(super) fn editor_erase_key_for_verase(
+    key: KeyEvent,
+    enhanced: bool,
+    verase: Option<u8>,
+) -> KeyEvent {
+    if !cfg!(target_os = "macos") && !enhanced && editor_ctrl(key, 'h') && verase == Some(0x08) {
+        return KeyEvent {
+            code: KeyCode::Backspace,
+            modifiers: KeyModifiers::NONE,
+            ..key
+        };
     }
     key
 }
@@ -3248,11 +3353,12 @@ pub(super) fn is_rebindable_chord(key: KeyEvent) -> bool {
 }
 
 /// Whether a key should keep an active snippet tab-stop session alive: plain
-/// typing (an unmodified char), Backspace, and Tab (which advances the session).
-/// Every other key ends it so Tab reverts to indenting.
+/// typing (an unmodified char), Backspace, Delete, and Tab (which advances the
+/// session). Every other key ends it so Tab reverts to indenting.
 pub(super) fn snippet_key_continues(key: KeyEvent) -> bool {
     match key.code {
-        KeyCode::Tab | KeyCode::Backspace => true,
+        KeyCode::Tab => key.modifiers.is_empty(),
+        KeyCode::Backspace | KeyCode::Delete => key.modifiers.is_empty(),
         KeyCode::Char(_) => !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER),
@@ -3539,6 +3645,11 @@ pub(super) fn is_show_context_menu_key(key: KeyEvent) -> bool {
     }
 }
 
+/// Move execution directly to the caret, Visual Studio's Set Next Statement (#1403).
+pub(super) fn is_jump_to_cursor_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::F(10) && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+}
+
 /// Debug: Run to Cursor, `Ctrl+F10` (#611), Visual Studio's binding. Checked
 /// before the bare F10 step-over, which accepts any modifier.
 pub(super) fn is_run_to_cursor_key(key: KeyEvent) -> bool {
@@ -3702,6 +3813,44 @@ pub(super) fn jump_to_tab_index(key: KeyEvent) -> Option<usize> {
         return None;
     }
     Some((d - 1) as usize)
+}
+
+/// The Latin key under a Russian (ЙЦУКЕН) letter: the same physical key on
+/// the US layout.
+fn latin_under_russian(c: char) -> Option<char> {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+    let lower = c.to_lowercase().next()?;
+    let at = RU.chars().position(|r| r == lower)?;
+    let latin = EN.chars().nth(at)?;
+    Some(if c != lower {
+        latin.to_ascii_uppercase()
+    } else {
+        latin
+    })
+}
+
+/// `key` as the US layout would have sent it, for a Russian layout that sends
+/// the Cyrillic letter even with Ctrl, Alt or Cmd held, so `Ctrl+л` is
+/// `Ctrl+k`. A bare letter is left alone (it is text) unless it answers a
+/// `Cmd+K` leader, whose second key is a command key whatever the layout.
+pub(super) fn latin_for_layout(key: KeyEvent, second_of_chord: bool) -> KeyEvent {
+    let KeyCode::Char(c) = key.code else {
+        return key;
+    };
+    let held = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+    if !(held || second_of_chord) {
+        return key;
+    }
+    match latin_under_russian(c) {
+        Some(latin) => KeyEvent {
+            code: KeyCode::Char(latin),
+            ..key
+        },
+        None => key,
+    }
 }
 
 /// `key` as VS Code means it on a terminal without the kitty keyboard

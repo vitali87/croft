@@ -710,6 +710,7 @@ pub(super) enum Bar {
     Remote,
     Search,
     SourceControl,
+    RunDebug,
     Testing,
     CommitGraph,
     Problems,
@@ -1421,11 +1422,11 @@ impl App {
         false
     }
 
-    /// Developer: Toggle Screencast Mode (VS Code's; Shift+F8 here): the
+    /// Developer: Toggle Screencast Mode (VS Code's; Ctrl+Shift+F8 here): the
     /// keys pressed show on screen for a recording until it is toggled off.
     pub(super) fn toggle_screencast_mode(&mut self) {
         self.status = String::from(if self.screencast.toggle() {
-            "Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)"
+            "Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)"
         } else {
             "Screencast Mode off"
         });
@@ -1764,6 +1765,9 @@ impl App {
     }
 
     pub(super) fn set_sidebar_view(&mut self, view: SidebarView) {
+        if view != SidebarView::RunDebug {
+            self.run_debug.dismiss_repl_completions();
+        }
         // Choosing a sidebar view is a deliberate sidebar action, so it must
         // reveal under auto-hide (#260). No pin is needed: every arm below
         // focuses Pane::Tree, and auto-hide only collapses on a move to the

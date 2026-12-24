@@ -31,6 +31,10 @@ pub struct SemanticTokensUpdate {
     /// range batch overwrite a full one for the same file, so a range reply
     /// that arrives after the full document can never erase off-screen colour.
     pub is_full: bool,
+    /// `true` when loaded from the on-disk semantic-token cache rather than a
+    /// live server reply, so the app skips writing an already-cached batch back
+    /// to disk.
+    pub from_cache: bool,
 }
 
 impl LspManager {
@@ -102,10 +106,9 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let lang = doc.language;
-        let root = doc.project_root.clone();
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        let key = doc.client_key();
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         // Prefer a range-capable semantic-token provider (ty answers in tens
@@ -173,6 +176,7 @@ impl WorkerState {
                                     data: merged,
                                     legend,
                                     is_full: true,
+                                    from_cache: false,
                                 });
                                 return;
                             }
@@ -200,6 +204,7 @@ impl WorkerState {
                                     data,
                                     legend,
                                     is_full: true,
+                                    from_cache: false,
                                 });
                                 return;
                             }
@@ -216,6 +221,7 @@ impl WorkerState {
                                     data: merged,
                                     legend,
                                     is_full: true,
+                                    from_cache: false,
                                 });
                                 return;
                             }
@@ -302,6 +308,7 @@ impl WorkerState {
                 data,
                 legend,
                 is_full: true,
+                from_cache: false,
             });
         });
     }
@@ -318,10 +325,9 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let lang = doc.language;
-        let root = doc.project_root.clone();
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        let key = doc.client_key();
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         // A range request only makes sense to a server that actually advertises
@@ -371,6 +377,7 @@ impl WorkerState {
                 data,
                 legend,
                 is_full: false,
+                from_cache: false,
             });
         });
     }

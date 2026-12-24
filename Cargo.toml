@@ -1,6 +1,6 @@
 [package]
 name = "croft-software"
-version = "0.2.280"
+version = "0.2.306"
 edition = "2024"
 description = "VSCode-style TUI written in Rust"
 license = "MIT"
@@ -44,7 +44,7 @@ socket2 = "0.6"
 # files (UTF-16, Windows-1252, Shift-JIS, …) and re-encode on save. Firefox's
 # engine; already in the tree transitively.
 encoding_rs = "0.8"
-ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color", "layout-cache", "unstable-rendered-line-info"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 portable-pty = "0.9"
 # Embedded-shell terminal emulator. Production-grade engine from
@@ -67,6 +67,9 @@ streaming-iterator = "0.1"
 # rustdoc / mdBook's engine; parser only, no HTML output needed.
 # 0.13.4 verified current on crates.io 2026-07-11.
 pulldown-cmark = { version = "0.13", default-features = false }
+# Tokenize README HTML fragments without executing or fetching anything.
+# Already pulled in by the document renderer.
+html5gum = "0.8"
 # Display width of a char (CJK and most emoji take two cells) for the
 # rendered-log painter and its cell-to-column mapping (#404). Already in the
 # tree transitively via ratatui.
@@ -86,15 +89,14 @@ ignore = "0.4"
 grep-searcher = "0.1"
 grep-regex = "0.1"
 grep-matcher = "0.1"
-# Look-around and backreferences in Search (#1552); already built for
-# umya-spreadsheet, so no new code is compiled.
+# Look-around and backreferences in Search (#1552).
 fancy-regex = "0.18"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 thiserror = "2"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "io-util", "time", "process"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "io-util", "time", "process"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-futures = "0.3"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 
 # LSP client stack. async-lsp 0.2.4 (Apr 2026) pins lsp-types ^0.95
 # because of gluon-lang/lsp-types#284, so we follow that pin. 0.95
@@ -107,7 +109,6 @@ futures = "0.3"
 async-lsp = { version = "0.2", default-features = false, features = ["stdio", "tracing", "tokio"] }
 lsp-types = { version = "0.95", features = ["proposed"] }
 tower = "0.5"
-tui-input = "0.15"
 plist = "1.10"
 notify = "8.2"
 notify-debouncer-full = "0.7"
@@ -190,8 +191,7 @@ url = "2"
 csv = "1.4"
 calamine = "0.40"
 # xlsx WRITE path patches worksheet XML directly through `zip` + `quick-xml`
-# (see `src/sheet.rs`); `umya-spreadsheet` stays in `[dev-dependencies]` as
-# the test fixture / OOXML round-trip oracle.
+# (see `src/sheet.rs`).
 # Decompression for the `Provision::Binary` LSP backend (src/lsp/install.rs):
 # release binaries ship as a single gzipped executable (taplo) or a zip with
 # sibling files (clangd). Both crates are already in the tree transitively
@@ -214,8 +214,7 @@ bzip2 = "0.6"
 # 0.4.46 verified current on crates.io 2026-08-18.
 tar = "0.4"
 # XML pull parsing for the docx/odt read-only preview (#181): walk
-# word/document.xml / content.xml paragraph runs. Already in the tree
-# transitively (calamine, umya-spreadsheet), so no new lock version.
+# word/document.xml / content.xml paragraph runs.
 quick-xml = "0.41"
 # OLE compound files for the Word 97-2003 `.doc` preview (#1979): a `.doc`
 # keeps its text in the WordDocument and table streams of one. Already in
@@ -245,7 +244,7 @@ globset = "0.4.18"
 [build-dependencies]
 cc = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 zstd = { version = "0.13", default-features = false }
 tree-sitter-language = "0.1"
@@ -292,8 +291,16 @@ mimalloc = { version = "0.1", default-features = false }
 [dev-dependencies]
 tempfile = "3.27"
 pretty_assertions = "1.4"
-assert_cmd = "2.2"
-umya-spreadsheet = { version = "=4.0.0-beta.1", default-features = false }
+
+# Fast inner-loop development & test profile: full DWARF debuginfo on 350+
+# crates and 600k LOC produced a 623 MB binary and 14 GB target/ with 453 MB
+# of `.debug_*` sections. Dropping debuginfo in default dev/test builds cuts
+# LLVM codegen, linker I/O, and target/ disk usage dramatically (pass
+# `CARGO_PROFILE_DEV_DEBUG=2` whenever attaching lldb/gdb). Leaving
+# `codegen-units` at Cargo's default (256) keeps incremental CGU invalidation
+# narrow and avoids duplicating shared host/target crates under build-override.
+[profile.dev]
+debug = 0
 
 [profile.release]
 opt-level = 3
@@ -306,6 +313,145 @@ strip = true
 # SVG, and diff crates at opt-level = 3.
 [profile.release.package."*"]
 opt-level = "z"
+
+# In Cargo, `[profile.release.package."*"]` takes precedence over
+# `[profile.release.build-override]`, so without explicit per-package overrides
+# Cargo size-optimizes (`opt-level = "z"`) every host-only proc-macro and
+# build-dependency crate even though none of them link into the shipped binary.
+# Keeping these host-only build-time crates at `opt-level = 0` cuts clean
+# release build CPU time substantially with zero effect on the target binary.
+[profile.release.package.autocfg]
+opt-level = 0
+[profile.release.package.cc]
+opt-level = 0
+[profile.release.package.cfg_aliases]
+opt-level = 0
+[profile.release.package.clap_derive]
+opt-level = 0
+[profile.release.package.convert_case]
+opt-level = 0
+[profile.release.package.darling]
+opt-level = 0
+[profile.release.package.darling_core]
+opt-level = 0
+[profile.release.package.darling_macro]
+opt-level = 0
+[profile.release.package.derive_more-impl]
+opt-level = 0
+[profile.release.package.displaydoc]
+opt-level = 0
+[profile.release.package.document-features]
+opt-level = 0
+[profile.release.package.find-msvc-tools]
+opt-level = 0
+[profile.release.package.futures-macro]
+opt-level = 0
+[profile.release.package.heck]
+opt-level = 0
+[profile.release.package.ident_case]
+opt-level = 0
+[profile.release.package.indoc]
+opt-level = 0
+[profile.release.package.instability]
+opt-level = 0
+[profile.release.package.jobserver]
+opt-level = 0
+[profile.release.package.litrs]
+opt-level = 0
+[profile.release.package.pkg-config]
+opt-level = 0
+[profile.release.package.proc-macro2]
+opt-level = 0
+[profile.release.package.quote]
+opt-level = 0
+[profile.release.package.rustc_version]
+opt-level = 0
+[profile.release.package.rustversion]
+opt-level = 0
+[profile.release.package.semver]
+opt-level = 0
+[profile.release.package.serde_derive]
+opt-level = 0
+[profile.release.package.serde_repr]
+opt-level = 0
+[profile.release.package.strum_macros]
+opt-level = 0
+[profile.release.package.syn]
+opt-level = 0
+[profile.release.package.synstructure]
+opt-level = 0
+[profile.release.package."thiserror-impl:1"]
+opt-level = 0
+[profile.release.package."thiserror-impl:2"]
+opt-level = 0
+[profile.release.package.tracing-attributes]
+opt-level = 0
+[profile.release.package.tree-sitter-bash]
+opt-level = 0
+[profile.release.package.tree-sitter-c]
+opt-level = 0
+[profile.release.package.tree-sitter-c-sharp]
+opt-level = 0
+[profile.release.package.tree-sitter-containerfile]
+opt-level = 0
+[profile.release.package.tree-sitter-cpp]
+opt-level = 0
+[profile.release.package.tree-sitter-css]
+opt-level = 0
+[profile.release.package.tree-sitter-go]
+opt-level = 0
+[profile.release.package.tree-sitter-html]
+opt-level = 0
+[profile.release.package.tree-sitter-java]
+opt-level = 0
+[profile.release.package.tree-sitter-javascript]
+opt-level = 0
+[profile.release.package.tree-sitter-json]
+opt-level = 0
+[profile.release.package.tree-sitter-lua]
+opt-level = 0
+[profile.release.package.tree-sitter-make]
+opt-level = 0
+[profile.release.package.tree-sitter-md]
+opt-level = 0
+[profile.release.package.tree-sitter-python]
+opt-level = 0
+[profile.release.package.tree-sitter-ql]
+opt-level = 0
+[profile.release.package.tree-sitter-ql-dbscheme]
+opt-level = 0
+[profile.release.package.tree-sitter-ruby]
+opt-level = 0
+[profile.release.package.tree-sitter-rust]
+opt-level = 0
+[profile.release.package.tree-sitter-sequel]
+opt-level = 0
+[profile.release.package.tree-sitter-toml-ng]
+opt-level = 0
+[profile.release.package.tree-sitter-typescript]
+opt-level = 0
+[profile.release.package.tree-sitter-xml]
+opt-level = 0
+[profile.release.package.tree-sitter-yaml]
+opt-level = 0
+[profile.release.package.vcpkg]
+opt-level = 0
+[profile.release.package.version_check]
+opt-level = 0
+[profile.release.package.yoke-derive]
+opt-level = 0
+[profile.release.package.zerocopy-derive]
+opt-level = 0
+[profile.release.package.zerofrom-derive]
+opt-level = 0
+[profile.release.package.zerovec-derive]
+opt-level = 0
+[profile.release.package.zstd]
+opt-level = 0
+[profile.release.package.zstd-safe]
+opt-level = 0
+[profile.release.package.zstd-sys]
+opt-level = 0
 
 [profile.release.package.tree-sitter]
 opt-level = 3
@@ -439,20 +585,57 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.libmimalloc-sys]
 opt-level = 3
+[profile.release.package.utf8parse]
+opt-level = 3
+[profile.release.package.crossbeam-deque]
+opt-level = 3
+[profile.release.package.crossbeam-epoch]
+opt-level = 3
+[profile.release.package.crossbeam-utils]
+opt-level = 3
+[profile.release.package.walkdir]
+opt-level = 3
+[profile.release.package.parking_lot_core]
+opt-level = 3
+[profile.release.package.foldhash]
+opt-level = 3
+[profile.release.package.regex-syntax]
+opt-level = 3
+[profile.release.package.ruzstd]
+opt-level = 3
+[profile.release.package.smallvec]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.mio]
+opt-level = 3
+[profile.release.package.simd-adler32]
+opt-level = 3
+[profile.release.package.notify]
+opt-level = 3
 
-# Profile used by the local cross-build fast path in `croft <host>`. Drops
-# thin-LTO and bumps codegen-units back to 16 so the croft crate's codegen
-# parallelises and the link step is a no-op merge instead of a full LTO
-# pass; opt-level 2 keeps the resulting binary close-enough in runtime
-# perf for a TUI tool while cutting incremental compile time roughly in
-# half versus release.
+# Profile used by the local cross-build fast path in `croft <host>`. Inherits
+# from `dev` instead of `release` so it does not pull in release's `opt-level = "z"`
+# default and 65 per-crate `opt-level = 3` overrides; omits `package."*"` so
+# `build-override` actually takes effect and keeps all 65 host proc-macros and
+# build-dependencies at `opt-level = 0`, while compiling `croft` and target
+# dependencies at `opt-level = 1` with `codegen-units = 256` and incremental
+# compilation enabled for fast clean and incremental rebuilds.
 [profile.remote-fast]
-inherits = "release"
-opt-level = 2
-lto = false
-codegen-units = 16
+inherits = "dev"
+opt-level = 1
 debug = false
+debug-assertions = false
+overflow-checks = false
+lto = "off"
+panic = "unwind"
+incremental = true
+codegen-units = 256
 strip = "symbols"
+
+[profile.remote-fast.build-override]
+opt-level = 0
+debug = false
 
 # async-lsp 0.2.4 as published, with one change to how it reads a message
 # from a language server (vendor/async-lsp/PATCHED.md). Published, it parsed

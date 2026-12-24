@@ -375,6 +375,20 @@ pub const HAIRLINE: border::Set = border::Set {
     horizontal_bottom: "\u{2581}",
 };
 
+/// Marks text that did not fit: the last cell of the `width` cells from
+/// `(x, y)` becomes `…`, keeping its style. A wide glyph cut by the edge is
+/// replaced whole, so no half of it is left behind.
+pub fn mark_clipped(buf: &mut Buffer, x: u16, y: u16, width: u16) {
+    if width == 0 {
+        return;
+    }
+    let last = x + width - 1;
+    if buf[(last, y)].symbol().is_empty() && width > 1 {
+        buf[(last - 1, y)].set_symbol(" ");
+    }
+    buf[(last, y)].set_symbol("\u{2026}");
+}
+
 /// The rule a stacked side-bar section draws between itself and the next
 /// (Outline, Timeline, Open Editors, Dependencies, the agent lane, the
 /// commit graph): the dim line in `style` on a boxed theme, a hairline under
@@ -429,59 +443,62 @@ pub fn paint_section_header(
     theme: Theme,
     open: bool,
     label: &str,
-    tail: Vec<Span<'static>>,
+    tail: &[Span<'_>],
     hovered: bool,
 ) {
-    use ratatui::text::Line;
-    use ratatui::widgets::{Paragraph, Widget};
     let row = row.intersection(buf.area);
     if row.width == 0 || row.height == 0 {
         return;
     }
     let chev = chevron(theme, open);
-    let Some(t) = tones(theme) else {
-        let mut spans = vec![
-            Span::styled(
-                format!("{chev} "),
-                Style::default().fg(theme.ui(SECTION_DIM)),
-            ),
-            Span::styled(
-                label.to_string(),
-                Style::default()
-                    .fg(theme.ui(SECTION_LABEL))
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
-        spans.extend(tail);
-        Paragraph::new(Line::from(spans)).render(row, buf);
-        return;
+    let mut chev_buf = [0u8; 5];
+    let chev_len = chev.encode_utf8(&mut chev_buf[..4]).len();
+    chev_buf[chev_len] = b' ';
+    // SAFETY: `encode_utf8` wrote valid UTF-8 and we appended ASCII space.
+    let chev_str = unsafe { std::str::from_utf8_unchecked(&chev_buf[..chev_len + 1]) };
+    let (chev_style, label_style) = match tones(theme) {
+        None => (
+            Style::default().fg(theme.ui(SECTION_DIM)),
+            Style::default()
+                .fg(theme.ui(SECTION_LABEL))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(t) => {
+            if hovered {
+                let lift = Rect {
+                    width: row.width.saturating_sub(1).max(1),
+                    ..row
+                };
+                buf.set_style(lift, Style::default().bg(t.hover_on(t.chrome)));
+            }
+            let label_fg = if hovered {
+                t.strong()
+            } else if open {
+                t.text()
+            } else {
+                t.muted()
+            };
+            (
+                Style::default().fg(if hovered { t.text() } else { t.muted() }),
+                Style::default().fg(label_fg).add_modifier(Modifier::BOLD),
+            )
+        }
     };
-    if hovered {
-        let lift = Rect {
-            width: row.width.saturating_sub(1).max(1),
-            ..row
-        };
-        buf.set_style(lift, Style::default().bg(t.hover_on(t.chrome)));
+    let max_x = row.x + row.width;
+    let (mut x, _) = buf.set_stringn(row.x, row.y, chev_str, usize::from(row.width), chev_style);
+    if x < max_x {
+        let rem = usize::from(max_x - x);
+        let (nx, _) = buf.set_stringn(x, row.y, label, rem, label_style);
+        x = nx;
     }
-    let label_fg = if hovered {
-        t.strong()
-    } else if open {
-        t.text()
-    } else {
-        t.muted()
-    };
-    let mut spans = vec![
-        Span::styled(
-            format!("{chev} "),
-            Style::default().fg(if hovered { t.text() } else { t.muted() }),
-        ),
-        Span::styled(
-            label.to_string(),
-            Style::default().fg(label_fg).add_modifier(Modifier::BOLD),
-        ),
-    ];
-    spans.extend(tail);
-    buf.set_line(row.x, row.y, &Line::from(spans), row.width);
+    for span in tail {
+        if x >= max_x {
+            break;
+        }
+        let rem = usize::from(max_x - x);
+        let (nx, _) = buf.set_stringn(x, row.y, span.content.as_ref(), rem, span.style);
+        x = nx;
+    }
 }
 
 /// A text field on a `surfaces` theme: `rect`'s inner cells on the raised
@@ -1410,7 +1427,7 @@ mod tests {
 
         let boxed = Theme::BLACK;
         let mut ours = Buffer::empty(Rect::new(0, 0, 22, 1));
-        paint_section_header(&mut ours, row, boxed, false, "OUTLINE", Vec::new(), true);
+        paint_section_header(&mut ours, row, boxed, false, "OUTLINE", &[], true);
         let mut theirs = Buffer::empty(ours.area);
         Paragraph::new(Line::from(vec![
             Span::styled(
@@ -1432,7 +1449,7 @@ mod tests {
         let paint = |open: bool, hovered: bool| {
             let mut buf = Buffer::empty(Rect::new(0, 0, 22, 1));
             buf.set_style(buf.area, Style::default().bg(t.chrome()));
-            paint_section_header(&mut buf, row, theme, open, "OUTLINE", Vec::new(), hovered);
+            paint_section_header(&mut buf, row, theme, open, "OUTLINE", &[], hovered);
             buf
         };
         let folded = paint(false, false);
