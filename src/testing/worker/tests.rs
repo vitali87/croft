@@ -2155,6 +2155,36 @@ fn coverage_args_scopes_install_offers_and_hoisted_lookup() {
 
 #[cfg(unix)]
 #[test]
+fn pytest_selected_interpreter_drives_nested_tests_and_coverage_offers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let file = root.join("sub/test_calc.py");
+    venv_with_pytest(&root, ".venv");
+    venv_with_pytest(file.parent().unwrap(), ".venv");
+    std::fs::write(root.join("uv.lock"), "").unwrap();
+    let external = venv_with_pytest(tmp.path(), "shared ' env");
+    crate::python_env::set_workspace_explicit(&root, Some(external.clone()));
+    assert_eq!(pytest_launch_for(&root, Some(&file), None).0, external);
+    assert_eq!(pytest_launch_on(&root, None).0, external);
+    // Don't suggest modifying a system installation.
+    assert_eq!(coverage_install(Runner::Pytest, &root), None);
+    std::fs::write(tmp.path().join("shared ' env/pyvenv.cfg"), "uv = 0.8.17\n").unwrap();
+    let (_, install) = coverage_install(Runner::Pytest, &root).unwrap();
+    let words = shlex::split(&install).unwrap();
+    assert!(words.contains(&external.display().to_string()));
+    assert_eq!(words.last().unwrap(), "pytest-cov");
+    assert!(!install.contains("uv add"));
+    // A newly selected environment may still need pytest itself (#973).
+    std::fs::remove_file(external.with_file_name("pytest")).unwrap();
+    let install = refresh_coverage_install("pytest-cov", &root).unwrap();
+    let words = shlex::split(&install).unwrap();
+    assert!(words.contains(&external.display().to_string()));
+    assert!(install.ends_with(" pytest pytest-cov"));
+    crate::python_env::clear_workspace(&root);
+}
+
+#[cfg(unix)]
+#[test]
 fn pytest_coverage_install_targets_the_test_venv_with_or_without_uv_and_pip() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

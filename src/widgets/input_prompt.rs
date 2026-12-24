@@ -295,6 +295,8 @@ pub enum InputPurpose {
     /// Go to Line, opened by clicking the status bar's `Ln X, Col Y`
     /// readout: the typed value is a one-based line number.
     GoToLine,
+    /// Custom interpreter path entered via **Python: Select Interpreter** (#1373).
+    PythonInterpreterPath,
 }
 
 pub struct InputPrompt {

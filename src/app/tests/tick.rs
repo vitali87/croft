@@ -57,6 +57,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.sync_approval_check",
     "app.persist_agent_ledger",
     "app.poll_notebook_kernels",
+    "app.poll_python_interpreters",
     "app.drain_ports_and_poll",
     "app.poll_session_presence",
     "app.poll_session_typing",

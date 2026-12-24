@@ -1539,6 +1539,371 @@ impl App {
         })
     }
 
+    // ---- Python interpreter discovery & selection (#1373) ----
+
+    pub(super) fn python_interpreters_disk_enabled(&self) -> bool {
+        !(cfg!(test) && self.config_dir == crate::paths::config_dir())
+    }
+
+    pub(super) fn python_interpreters_store_path(&self) -> PathBuf {
+        self.config_dir.join("python_interpreters.json")
+    }
+
+    /// Restore any per-workspace saved interpreter for `root` from
+    /// `<config_dir>/python_interpreters.json` into the active registry.
+    pub(super) fn load_saved_python_interpreter_for_root(&mut self, root: &Path) {
+        if !self.python_interpreters_disk_enabled() {
+            return;
+        }
+        let store = self.python_interpreters_store_path();
+        if let Some(saved) = crate::python_env::saved_interpreter_for(&store, root)
+            && crate::proc::find::runnable(&saved)
+        {
+            crate::python_env::set_workspace_explicit(root, Some(saved));
+            self.cache_python_status_for(root);
+        }
+    }
+
+    /// Apply the user-level `python_interpreter` setting (#1373), restarting
+    /// running Python language servers if it changed.
+    pub(super) fn apply_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) {
+        if p.python_interpreter == self.python_interpreter_setting {
+            return;
+        }
+        self.python_interpreter_setting = p.python_interpreter.clone();
+        let resolved = p.python_interpreter.as_deref().and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+                && let Some(home) = std::env::var_os("HOME")
+            {
+                PathBuf::from(home).join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            };
+            Some(expanded)
+        });
+        crate::python_env::set_user_default(resolved);
+        let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
+        for root in &roots {
+            self.cache_python_status_for(root);
+        }
+        if !cfg!(test) {
+            let active = self.active_workspace_root();
+            self.kick_python_interpreter_discovery_for(&active);
+        }
+        self.restart_python_language_servers();
+    }
+
+    /// Discover Poetry / Pipenv / Hatch / pyenv / conda / venv interpreters
+    /// for `root` off the UI thread (#1373).
+    pub(super) fn kick_python_interpreter_discovery_for(&mut self, root: &Path) {
+        let root = root.to_path_buf();
+        let saved = crate::python_env::explicit_interpreter(&root);
+        let user_setting = self
+            .python_interpreter_setting
+            .as_deref()
+            .map(PathBuf::from);
+        let env = crate::python_env::DiscoveryEnv::current();
+        if let Ok(job) = crate::jobs::Job::spawn(
+            "python-env",
+            crate::jobs::Start::AfterFirstFrame,
+            move || {
+                let list = crate::python_env::discover_interpreters(
+                    &root,
+                    saved.as_deref(),
+                    user_setting.as_deref(),
+                    &env,
+                );
+                (root, list)
+            },
+        ) {
+            self.python_interpreter_job = Some(job);
+        }
+    }
+
+    /// Drain finished background Python interpreter discovery (#1373).
+    pub(super) fn poll_python_interpreters(&mut self) -> bool {
+        let Some(job) = self.python_interpreter_job.as_ref() else {
+            return false;
+        };
+        let (root, mut list) = match job.poll() {
+            crate::jobs::Poll::Done(result) => result,
+            crate::jobs::Poll::Pending => return false,
+            crate::jobs::Poll::Died => {
+                self.python_interpreter_job = None;
+                return false;
+            }
+        };
+        self.python_interpreter_job = None;
+        if !self.roots.iter().any(|r| r == root) {
+            return false;
+        }
+        let prev_lsp_env = crate::python_env::lsp_env_for_root(&root);
+        let discovered_external = list.iter().find_map(|interp| {
+            use crate::python_env::InterpreterSource as Src;
+            matches!(
+                interp.source,
+                Src::Poetry | Src::Pipenv | Src::Hatch | Src::Pyenv | Src::Conda | Src::VirtualEnv
+            )
+            .then(|| interp.path.clone())
+        });
+        crate::python_env::set_workspace_discovered(&root, discovered_external);
+        // The user may have entered a path while we were still discovering.
+        if let Some(active) = crate::python_env::explicit_interpreter(&root)
+            && list.first().is_none_or(|row| row.path != active)
+        {
+            list.retain(|i| i.path != active);
+            list.insert(
+                0,
+                crate::python_env::describe_interpreter(
+                    active,
+                    crate::python_env::InterpreterSource::SavedWorkspace,
+                ),
+            );
+        }
+        self.python_interpreters_by_root.insert(root.clone(), list);
+        self.cache_python_status_for(&root);
+        if self.active_workspace_root_path() == root.as_path()
+            && self.list_picker.as_ref().is_some_and(|p| {
+                p.purpose == crate::widgets::list_picker::ListPurpose::PythonInterpreter
+            })
+        {
+            // A slow probe can finish while the user is already searching.
+            // Keep the selected path even if discovery inserted a row above it.
+            let selected = self
+                .list_picker
+                .as_ref()
+                .and_then(|p| p.selected_row())
+                .and_then(|row| row.id.parse::<usize>().ok())
+                .and_then(|i| self.pending_python_interpreters.get(i).cloned());
+            let rows = self.python_interpreter_rows_for(&root);
+            if let Some(picker) = self.list_picker.as_mut() {
+                let preferred = selected
+                    .as_ref()
+                    .and_then(|path| {
+                        self.pending_python_interpreters
+                            .iter()
+                            .position(|p| p == path)
+                    })
+                    .map(|i| i.to_string())
+                    .unwrap_or_default();
+                picker.rows = rows;
+                picker.restore_view(
+                    picker.query.clone(),
+                    picker.cursor,
+                    &preferred,
+                    picker.selected,
+                    picker.scroll,
+                );
+            }
+        }
+        let next_lsp_env = crate::python_env::lsp_env_for_root(&root);
+        if next_lsp_env != prev_lsp_env {
+            self.restart_python_language_servers();
+        }
+        true
+    }
+
+    /// Restart Python language servers (`ty`, `ruff`, `basedpyright`,
+    /// `pyright`) so they pick up a newly selected or discovered interpreter's
+    /// environment and exact Python path (#1373).
+    pub(super) fn restart_python_language_servers(&mut self) {
+        let Some(lsp) = self.lsp.manager.as_ref() else {
+            return;
+        };
+        let Some(python) = crate::lsp::languages::resolve("python") else {
+            return;
+        };
+        lsp.restart_servers_for_language(python);
+        // Drop cached edit versions and diagnostics for Python files so
+        // `sync_lsp` immediately re-opens them against the restarted servers.
+        self.lsp
+            .last_seen
+            .retain(|p, _| crate::lsp::Language::from_path(p) != Some(python));
+        self.lsp
+            .diagnostics
+            .retain(|p, _| crate::lsp::Language::from_path(p) != Some(python));
+        self.rebuild_problems();
+    }
+
+    /// **Python: Select Interpreter** (#1373): list discovered interpreters
+    /// plus `"Enter interpreter path…"` (and auto-detect reset when overridden).
+    pub(super) fn open_python_interpreter_picker(&mut self) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose};
+        self.poll_python_interpreters();
+        let root = self.active_workspace_root();
+        // Keep the path entry usable even if an environment tool hangs.
+        if !cfg!(test) && self.python_interpreter_job.is_none() {
+            self.kick_python_interpreter_discovery_for(&root);
+        }
+        let rows = self.python_interpreter_rows_for(&root);
+        let picker = ListPicker::new(
+            ListPurpose::PythonInterpreter,
+            "Python: Select Interpreter",
+            rows,
+        );
+        self.open_list_picker(picker, "No Python interpreters found");
+    }
+
+    fn python_interpreter_rows_for(
+        &mut self,
+        root: &Path,
+    ) -> Vec<crate::widgets::list_picker::ListRow> {
+        use crate::widgets::list_picker::ListRow;
+        let active =
+            crate::python_env::resolve_workspace_python(root, std::env::var_os("PATH").as_deref());
+        let mut rows = vec![ListRow {
+            id: String::from("enter_path"),
+            label: String::from("Enter interpreter path\u{2026}"),
+        }];
+        if crate::python_env::explicit_interpreter(root).is_some() {
+            rows.push(ListRow {
+                id: String::from("auto"),
+                label: String::from("Use auto-detected interpreter (clear workspace override)"),
+            });
+        }
+        let mut targets = Vec::new();
+        if let Some(interpreters) = self.python_interpreters_by_root.get(root) {
+            for interp in interpreters {
+                let is_active = active.as_ref() == Some(&interp.path);
+                let id = targets.len().to_string();
+                targets.push(interp.path.clone());
+                rows.push(ListRow {
+                    id,
+                    label: interp.picker_label(is_active),
+                });
+            }
+        }
+        self.pending_python_interpreters = targets;
+        rows
+    }
+
+    /// Persist (or clear with `None`) the active workspace folder's Python
+    /// interpreter choice, update its cached status-bar label, and restart
+    /// Python language servers (#1373).
+    pub(super) fn select_python_interpreter(&mut self, chosen: Option<PathBuf>) {
+        let root = self.active_workspace_root();
+        match chosen {
+            Some(path) => {
+                if !crate::proc::find::runnable(&path) {
+                    self.status =
+                        format!("Not an executable Python interpreter: {}", path.display());
+                    return;
+                }
+                if self.python_interpreters_disk_enabled() {
+                    let store = self.python_interpreters_store_path();
+                    if let Err(e) =
+                        crate::python_env::save_workspace_interpreter(&store, &root, Some(&path))
+                    {
+                        self.status = format!("Could not save Python interpreter: {e}");
+                        return;
+                    }
+                }
+                crate::python_env::set_workspace_explicit(&root, Some(path.clone()));
+                let desc = crate::python_env::describe_interpreter(
+                    path.clone(),
+                    crate::python_env::InterpreterSource::SavedWorkspace,
+                );
+                let label = desc.status_label();
+                let list = self
+                    .python_interpreters_by_root
+                    .entry(root.clone())
+                    .or_default();
+                list.retain(|i| i.path != path);
+                list.insert(0, desc);
+                self.cache_python_status_for(&root);
+                self.restart_python_language_servers();
+                self.status = format!("Python interpreter: {label}");
+            }
+            None => {
+                if self.python_interpreters_disk_enabled() {
+                    let store = self.python_interpreters_store_path();
+                    if let Err(e) =
+                        crate::python_env::save_workspace_interpreter(&store, &root, None)
+                    {
+                        self.status = format!("Could not clear Python interpreter: {e}");
+                        return;
+                    }
+                }
+                crate::python_env::set_workspace_explicit(&root, None);
+                self.python_interpreters_by_root.remove(&root);
+                self.cache_python_status_for(&root);
+                self.restart_python_language_servers();
+                if !cfg!(test) {
+                    self.kick_python_interpreter_discovery_for(&root);
+                }
+                self.status = String::from("Python interpreter: auto-detect");
+            }
+        }
+    }
+
+    /// Resolve a user-typed interpreter path (accepting `~/...`, relative
+    /// paths, and environment directories like `/tmp/oenv` -> `/tmp/oenv/bin/python`).
+    pub(super) fn resolve_entered_python_path(&self, raw: &str) -> PathBuf {
+        let trimmed = raw.trim();
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            PathBuf::from(home).join(rest)
+        } else {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                p
+            } else {
+                self.active_workspace_root_path().join(p)
+            }
+        };
+        if expanded.is_dir() {
+            for name in ["python", "python3"] {
+                let candidate = expanded.join("bin").join(name);
+                if crate::proc::find::runnable(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+        expanded
+    }
+
+    /// Cached status-bar chip for the active workspace folder (#1373).
+    #[cfg(test)]
+    pub(super) fn python_status_for_active_root(&self) -> &str {
+        let root = self.active_workspace_root_path();
+        self.python_interpreter_statuses
+            .get(root)
+            .map(String::as_str)
+            .unwrap_or(&self.python_interpreter_status)
+    }
+
+    /// Only update this label when discovery or selection changes.
+    pub(super) fn cache_python_status_for(&mut self, root: &Path) {
+        let active =
+            crate::python_env::resolve_workspace_python(root, std::env::var_os("PATH").as_deref());
+        let label = active
+            .map(|path| {
+                self.python_interpreters_by_root
+                    .get(root)
+                    .and_then(|list| list.iter().find(|i| i.path == path))
+                    .map(|i| i.status_label())
+                    .unwrap_or_else(|| {
+                        crate::python_env::describe_interpreter(
+                            path,
+                            crate::python_env::InterpreterSource::SystemPath,
+                        )
+                        .status_label()
+                    })
+            })
+            .unwrap_or_else(|| String::from("python3"));
+        let formatted = format!(" {label} ");
+        if root == self.workspace_root() {
+            self.python_interpreter_status = formatted.clone();
+        }
+        self.python_interpreter_statuses
+            .insert(root.to_path_buf(), formatted);
+    }
+
     /// Run `command` on every configured ssh host and report what differs
     /// (#363).
     ///

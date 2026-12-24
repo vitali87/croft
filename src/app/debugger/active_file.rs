@@ -26,11 +26,28 @@ impl App {
         let file_str = file.to_string_lossy().into_owned();
         let file_dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
         if matches!(ext.as_str(), "py" | "pyi" | "pyw") {
+            // An explicit workspace interpreter choice overrides in-tree venvs (#1373).
+            if let Some(py) = crate::python_env::explicit_interpreter(workspace_root) {
+                return Some(RunSpec {
+                    program: py.to_string_lossy().into_owned(),
+                    args: vec![file_str],
+                    cwd: workspace_root.to_path_buf(),
+                });
+            }
             if let Some((py, venv_dir)) = find_python_venv(&file_dir, workspace_root) {
                 return Some(RunSpec {
                     program: py.to_string_lossy().into_owned(),
                     args: vec![file_str],
                     cwd: venv_dir,
+                });
+            }
+            if let Some(py) = crate::python_env::discovered_interpreter(workspace_root)
+                .or_else(crate::python_env::user_default_interpreter)
+            {
+                return Some(RunSpec {
+                    program: py.to_string_lossy().into_owned(),
+                    args: vec![file_str],
+                    cwd: workspace_root.to_path_buf(),
                 });
             }
             return Some(RunSpec {

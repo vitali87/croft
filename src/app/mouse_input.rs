@@ -1652,6 +1652,10 @@ impl App {
         // Clickable status-bar segments: encoding / EOL / language open a
         // "change" picker; the diagnostics counts jump to the PROBLEMS panel.
         if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if rect_contains(self.status_hits.python_interpreter, m.column, m.row) {
+                self.open_python_interpreter_picker();
+                return;
+            }
             if rect_contains(self.status_hits.language, m.column, m.row) {
                 self.open_status_language_menu(
                     self.status_hits.language.x,

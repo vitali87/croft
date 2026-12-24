@@ -2264,6 +2264,7 @@ impl App {
                     self.status = format!("Split terminal failed: {e}");
                 }
             },
+            Cmd::SelectPythonInterpreter => self.open_python_interpreter_picker(),
             Cmd::StartDebugging => self.debug_start_or_continue(),
             Cmd::SelectDebugConfig => self.open_debug_config_picker(),
             Cmd::AddDebugConfig => self.open_add_debug_config(),

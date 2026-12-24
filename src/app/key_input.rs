@@ -478,6 +478,12 @@ impl App {
                 self.open_symbol_tab();
                 true
             }
+            // Cmd+K Cmd+Shift+P selects a Python interpreter. Keep the
+            // unmodified leader's Shift+P available for Keep Editor.
+            KeyCode::Char(c) if plain && shifted && cmd_held && c.eq_ignore_ascii_case(&'p') => {
+                self.open_python_interpreter_picker();
+                true
+            }
             // Cmd+K P: pin / unpin the active tab. This chord was Cmd+K
             // Shift+Enter (and Keep Open bare Cmd+K Enter) — both silently
             // SHADOWED the later, documented Cmd+K Enter run-test-at-cursor

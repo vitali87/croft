@@ -775,6 +775,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd/Ctrl+K Cmd/Ctrl+Shift+P",
+                description: "Python: select the workspace interpreter",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd+K P / Cmd+K Shift+P",
                 description: "Pin or unpin the active tab / keep the preview tab open (palette: View: Pin Editor, View: Unpin Editor, View: Keep Editor)",
                 handler: "",
