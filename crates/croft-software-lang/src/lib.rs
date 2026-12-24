@@ -33,6 +33,7 @@ pub mod config_layers;
 pub mod config_sync;
 pub mod dap;
 pub mod find;
+pub mod guarded_replace;
 pub mod highlight;
 pub mod http_file;
 pub mod i18n;

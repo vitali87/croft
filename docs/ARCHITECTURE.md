@@ -152,7 +152,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     │   ├── source_save.rs       per-language source actions on save, run in sequence on the saving tab before formatting
     │   ├── sync.rs              keeping servers in step with the open files, their diagnostics, and restarts
     │   ├── typing.rs            on-type formatting, linked editing, parameter-hint triggers and snippet items
-    │   ├── workspace_edits.rs   applying workspace edits to buffers and files, and refusing stale ones
+    │   ├── workspace_edits.rs   preflighting workspace edits, applying them to buffers and disk, and coordinating multi-file undo and redo across splits
     │   ├── workspace_symbols.rs Go to Symbol in Workspace: the debounced query, replies and the picker
     ├── memory_report.rs Developer: Show Memory Usage: the per-subsystem figures laid out as Markdown, opened as a rendered preview so typing can't edit it
     ├── menus.rs         right-click and dropdown menus: shortcut hints, ContextMenu methods, geometry, keys, drawing, `dispatch_menu_action`, and the status-bar click menus
@@ -308,6 +308,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 ├── croft-software-lang/     LSP, DAP, SARIF, CodeQL, tree-sitter highlighting, Markdown, search, prefs, themes, and web server (Layer 1)
 │   └── src/
 │       ├── find.rs              Find and Replace inside one buffer's lines: each line's matches, the count, the next and previous match, Replace All and a replacement's case and escapes, each optionally limited to a range (Find in Selection); the editor's Find bar (`widgets/editor_find.rs`) and the log view search with it
+│       ├── guarded_replace.rs   replaces a file only while it still holds what croft last saw there: the new contents are staged beside it and swapped in atomically (or by way of a link where the filesystem has no swap) through a pinned folder descriptor, so a save landing in between is put back instead of overwritten; hard links, other owners, read-only files and files open for writing elsewhere are refused untouched; a note of each swap under way is kept in `~/.local/state/croft/replaced-underway`, so the next start puts right one that was cut short; where the system can't say who has a file open (macOS, some network filesystems), the replaced file itself is linked into `~/.local/state/croft/replaced`, where it stays for at least a week and until no program can still have it open (a restart of the computer rules that out), and for good if it is written to, and is refused when it can't be
 │       ├── markdown.rs           rendered Markdown preview (Cmd/Ctrl+Shift+V): pulldown-cmark events and inline underlines to styled ratatui lines, tree-sitter fenced code, inline local images; pure, the editor holds the state
 │       ├── notebook_edit.rs      in-place cell editor, cell structure and output changes to the notebook JSON (#1048)
 │       ├── ansi_text.rs          SGR span parser for colour-bearing text: one pass into visible text plus styled spans, dropping every non-SGR escape, and `ansi_color_to_tui`, which resolves a parsed colour through the theme at paint time; `parse_into` reuses a caller-owned line for bulk scans, and this is the ONE implementation of the stripping rules

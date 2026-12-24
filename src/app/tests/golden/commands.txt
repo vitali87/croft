@@ -525,6 +525,7 @@
 522 | ReopenWithEncoding | reopen_with_encoding | Change File Encoding: Reopen with Encoding |  |  |  |
 523 | SaveWithEncoding | save_with_encoding | Change File Encoding: Save with Encoding |  |  |  |
 524 | ChangeLanguageMode | change_language_mode | Change Language Mode |  |  |  |
+525 | UndoLastRefactoring | undo_last_refactoring | Undo Last Refactoring |  | Cmd+K Cmd+U | Ctrl+K Ctrl+U |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

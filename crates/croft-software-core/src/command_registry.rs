@@ -3045,6 +3045,12 @@ commands! {
         title: "Change Language Mode",
         hint: "",
     }
+    /// Revert the last multi-file workspace edit from any tab (#990).
+    UndoLastRefactoring {
+        id: "undo_last_refactoring",
+        title: "Undo Last Refactoring",
+        hint: "Cmd+K Cmd+U",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,
