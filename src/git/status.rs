@@ -86,26 +86,8 @@ impl GitStatus {
 /// possible, falling back to `git rev-parse --symbolic-full-name @{u}` only
 /// if not found locally (e.g. packed-refs in a shared worktree commondir).
 fn resolve_upstream_ref(root: &Path, git_dir: &Path, short: &str) -> Option<String> {
-    if short.starts_with("refs/") {
-        return Some(short.to_string());
-    }
-    let remote = format!("refs/remotes/{short}");
-    if git_dir.join(&remote).is_file() {
-        return Some(remote);
-    }
-    let local = format!("refs/heads/{short}");
-    if git_dir.join(&local).is_file() {
-        return Some(local);
-    }
-    if let Ok(packed) = std::fs::read_to_string(git_dir.join("packed-refs")) {
-        for line in packed.lines() {
-            if let Some((_, r)) = line.split_once(' ') {
-                let r = r.trim();
-                if r == remote || r == local {
-                    return Some(r.to_string());
-                }
-            }
-        }
+    if let Some(resolved) = native::resolve_upstream_ref(git_dir, short) {
+        return Some(resolved);
     }
     run_git(root, &["rev-parse", "--symbolic-full-name", "@{u}"])
         .ok()
@@ -423,6 +405,9 @@ pub(super) fn comment_marker(root: &Path) -> Option<String> {
 /// path is taken from `top`, the repository's top level, where `git
 /// commit` reads it.
 pub(super) fn commit_template(root: &Path, top: &Path) -> Option<String> {
+    if !native::config_may_contain(root, &[b"template", b"include"]) {
+        return None;
+    }
     let named = run_git(root, &["config", "--path", "commit.template"]).ok()?;
     let named = Path::new(named.trim());
     if named.as_os_str().is_empty() {

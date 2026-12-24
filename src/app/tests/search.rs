@@ -46,6 +46,25 @@ fn opening_a_search_hit_focuses_editor_marks_active_match_and_scrolls_into_view(
     );
 }
 
+#[test]
+fn ctrl_enter_in_search_matches_across_lines_and_jumps_to_the_exact_occurrence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("repeat.txt");
+    std::fs::write(&path, "header\né cat cat\ndog\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.insert_str("cat");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    app.search.insert_str("dog");
+    assert_eq!(app.search.query, "cat\ndog");
+    app.search.run_query();
+    let hit = app.search.selected_hit().cloned().unwrap();
+    app.open_search_hit(&hit);
+    assert_eq!(app.editor.active_search_match, Some((1, 6, 3)));
+    assert_eq!(app.editor.cursor_col, 6);
+}
+
 /// Key predicates for jumping to Search (`Ctrl/Cmd+Shift+F`) and pasting into
 /// Search (`Cmd+V`, `Ctrl+V`, `^V`).
 #[test]
@@ -353,6 +372,7 @@ fn search_panel_scrollbar_wheel_and_paste_button_click() {
     app.show_tree = true;
     app.search.hits = (0..500)
         .map(|i| crate::search::SearchHit {
+            multiline: None,
             path: tmp.path().join("a.txt"),
             line_no: i + 1,
             line_text: format!("line {i}"),
@@ -535,6 +555,7 @@ fn search_result_tooltip_shows_full_path_and_follows_moving_rows() {
     // Now test moving rows under a resting pointer: wheel scroll, streamed hit,
     // clear, and refill.
     let hit = |name: &str| SearchHit {
+        multiline: None,
         path: tmp.path().join(name).join("mod.rs"),
         line_no: 1,
         line_text: String::from("needle"),
@@ -615,6 +636,7 @@ fn search_a11y_announces_match_count_file_count_and_selected_item() {
         "no results, nothing selected"
     );
     let hit = |file: &str, line_no: usize, text: &str, matches: usize| crate::search::SearchHit {
+        multiline: None,
         path: tmp.path().join(file),
         line_no,
         line_text: text.into(),
@@ -1115,6 +1137,169 @@ fn editor_find_seeding_reselection_and_paste() {
     assert_eq!(find_query(&app), "needle");
 }
 
+/// #947: the in-file Find/Replace bar owns its own Aa / ab / .* / AB toggles,
+/// flips them with Alt+C / Alt+W / Alt+R / Alt+P (or clicks) without typing
+/// letters into the active field, stays independent of the Search sidebar's
+/// regex toggle, and surfaces invalid regex errors instead of "No results".
+#[test]
+fn editor_find_bar_mode_toggles_chips_shortcuts_and_regex_error() {
+    use crate::widgets::editor_find::render_editor_find;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = "\
+def get_user_name(uid): pass
+def get_user_email(uid): pass
+def report(uid):
+    print(get_user_name(uid), get_user_email(uid))
+";
+    let mut app = app_with_open_file(tmp.path(), "users.py", src);
+    // Sidebar regex mode must NOT bleed into Ctrl+F / Ctrl+Alt+F.
+    app.search.opts.use_regex = true;
+    app.focus_pane(Pane::Editor);
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+
+    // Literal `print(` works even though the Search sidebar has regex on.
+    app.open_editor_find();
+    app.editor_find_set_query(String::from("print("));
+    assert!(
+        !app.editor_find.as_ref().unwrap().opts.use_regex,
+        "editor find must not silently inherit the Search sidebar's regex flag"
+    );
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 1);
+
+    // Turning regex on with Alt+R turns `print(` into an invalid regex and the
+    // bar renders the regex error in its title instead of "No results".
+    app.handle_editor_find_key(key(KeyCode::Char('r'), KeyModifiers::ALT));
+    {
+        let st = app.editor_find.as_mut().unwrap();
+        assert!(st.opts.use_regex);
+        assert_eq!(st.query, "print(", "Alt+R must not type 'r' into query");
+        assert_eq!(st.match_count, 0);
+        let area = Rect::new(0, 0, 60, 10);
+        let mut buf = Buffer::empty(area);
+        render_editor_find(st, area, &mut buf, crate::theme::Theme::BLACK);
+        let r = st.last_rect;
+        let title_row: String = (r.x..r.x + r.width)
+            .map(|x| buf[(x, r.y)].symbol().to_string())
+            .collect();
+        assert!(
+            title_row.contains("Invalid regex:"),
+            "invalid regex should show an error title, got: {title_row:?}"
+        );
+        assert!(
+            !title_row.contains("No results"),
+            "invalid regex must not be reported as No results: {title_row:?}"
+        );
+        let query_row: String = (r.x..r.x + r.width)
+            .map(|x| buf[(x, r.y + 1)].symbol().to_string())
+            .collect();
+        assert!(
+            query_row.contains("Aa") && query_row.contains("ab") && query_row.contains(".*"),
+            "query row must render Aa / ab / .* mode chips, got: {query_row:?}"
+        );
+    }
+
+    // Repro: open Replace, enter regex query + `$1` replacement, press Alt+R
+    // from the Replace field without typing 'r', and Replace All expands `$1`.
+    app.close_editor_find();
+    // Reset editor find regex to off to start from literal mode as in repro.
+    app.editor_find_opts.use_regex = false;
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 3); // on space -> empty seed
+    app.open_editor_replace();
+    for c in r"get_(user_\w+)".chars() {
+        app.handle_editor_find_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_editor_find_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    for c in "fetch_$1".chars() {
+        app.handle_editor_find_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 0);
+    app.handle_editor_find_key(key(KeyCode::Char('r'), KeyModifiers::ALT));
+    {
+        let st = app.editor_find.as_ref().unwrap();
+        assert!(st.opts.use_regex);
+        assert_eq!(
+            st.replace, "fetch_$1",
+            "Alt+R in Replace must not insert 'r'"
+        );
+        assert_eq!(st.match_count, 4);
+    }
+    app.editor_find_replace_all();
+    assert_eq!(app.editor.lines[0], "def fetch_user_name(uid): pass");
+    assert_eq!(
+        app.editor.lines[3],
+        "    print(fetch_user_name(uid), fetch_user_email(uid))"
+    );
+
+    // Clicking the rendered Aa / ab / .* / AB chips flips each flag and
+    // tooltips match, without clobbering a selected query.
+    let area = Rect::new(0, 0, 60, 10);
+    let mut buf = Buffer::empty(area);
+    {
+        let st = app.editor_find.as_mut().unwrap();
+        st.query = String::from("FETCH");
+        st.query_selected = true;
+        render_editor_find(st, area, &mut buf, crate::theme::Theme::BLACK);
+    }
+    let chips = app.editor_find.as_ref().unwrap().chip_layout();
+    let case_x = chips.case_x.expect("Aa chip");
+    let word_x = chips.word_x.expect("ab chip");
+    let regex_x = chips.regex_x.expect(".* chip");
+    let preserve_x = chips.preserve_x.expect("AB chip");
+    let replace_y = chips.replace_y.expect("replace row");
+    assert_eq!(
+        app.ui_tooltip_at(case_x, chips.query_y),
+        Some("Match Case (Alt+C)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(word_x, chips.query_y),
+        Some("Match Whole Word (Alt+W)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(regex_x, chips.query_y),
+        Some("Use Regular Expression (Alt+R)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(preserve_x, replace_y),
+        Some("Preserve Case (Alt+P)")
+    );
+    // Click Aa, ab, .*, and AB.
+    for (x, y) in [
+        (case_x, chips.query_y),
+        (word_x, chips.query_y),
+        (regex_x, chips.query_y),
+        (preserve_x, replace_y),
+    ] {
+        app.handle_mouse(mouse(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            x,
+            y,
+        ));
+    }
+    let st = app.editor_find.as_ref().unwrap();
+    assert!(st.opts.case_sensitive);
+    assert!(st.opts.whole_word);
+    assert!(!st.opts.use_regex, "clicking .* toggled regex back off");
+    assert!(st.opts.preserve_case);
+    assert_eq!(st.query, "FETCH", "chip clicks must not clear the query");
+    assert!(
+        st.query_selected,
+        "chip clicks must not drop query selection"
+    );
+    // Alt+C / Alt+W / Alt+P work from keyboard too without wiping selection.
+    app.handle_editor_find_key(key(KeyCode::Char('c'), KeyModifiers::ALT));
+    app.handle_editor_find_key(key(KeyCode::Char('w'), KeyModifiers::ALT));
+    app.handle_editor_find_key(key(KeyCode::Char('p'), KeyModifiers::ALT));
+    let st = app.editor_find.as_ref().unwrap();
+    assert!(!st.opts.case_sensitive);
+    assert!(!st.opts.whole_word);
+    assert!(!st.opts.preserve_case);
+    assert_eq!(st.query, "FETCH");
+    assert!(st.query_selected);
+}
+
 /// #1729: the Find bar's Replace field keeps its own caret, setting a longer
 /// whole query places the caret at its end, and clicking the bar sets the caret
 /// and focuses the editor when clicked from another pane.
@@ -1412,6 +1597,61 @@ fn replace_all_requires_confirmation_and_esc_cancels() {
     assert!(app.status.contains("replaced 2 occurrence"));
 }
 
+/// Search can read links to another project, but bulk writes only reach
+/// targets in explicit workspace roots. Open aliases refresh together.
+#[cfg(unix)]
+#[test]
+fn replace_all_names_external_links_and_rechecks_targets_on_confirmation() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let other = tmp.path().join("shared");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let local = root.join("local.txt");
+    let alias = root.join("alias.txt");
+    let remote = other.join("original.txt");
+    std::fs::write(&local, "red\n").unwrap();
+    std::fs::write(&remote, "red\n").unwrap();
+    symlink(&local, &alias).unwrap();
+    symlink(&remote, root.join("external.txt")).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&alias).unwrap();
+    app.search.query = "red".into();
+    app.search.replace = "redder".into();
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((1, 1, 1)));
+    let notice = app.replace_all_skip_notice(1);
+    assert!(
+        notice.contains("external.txt") && notice.contains("outside"),
+        "{notice}"
+    );
+    app.confirm_pending_replace_all();
+    assert_eq!(app.editor.lines[0], "redder");
+    assert_eq!(std::fs::read_to_string(&remote).unwrap(), "red\n");
+    assert!(
+        app.status.contains("outside the workspace"),
+        "{}",
+        app.status
+    );
+
+    // Explicitly add the second root, then change a target after the count.
+    app.search.roots.push(other.clone());
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((2, 2, 0)));
+    let new_target = tmp.path().join("not-in-either.txt");
+    std::fs::write(&new_target, "red\n").unwrap();
+    std::fs::remove_file(root.join("external.txt")).unwrap();
+    symlink(&new_target, root.join("external.txt")).unwrap();
+    app.confirm_pending_replace_all();
+    assert_eq!(std::fs::read_to_string(&new_target).unwrap(), "red\n");
+    assert!(app.status.contains("outside the workspace"));
+}
+
 /// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
 /// tab (or non-UTF-8 file), the dirty file stays untouched on disk, the open
 /// clean tab reloads immediately as part of Replace All, a subsequent
@@ -1571,6 +1811,58 @@ fn editor_find_in_diff_counts_highlights_and_cycles_columns() {
         app.editor_find.as_ref().and_then(|s| s.match_index),
         Some(1)
     );
+}
+
+#[test]
+fn diff_find_keeps_active_match_and_bar_index_in_sync_across_whitespace_toggle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let f1 = tmp.path().join("a.txt");
+    let f2 = tmp.path().join("b.txt");
+    // Wrapping the body in an `if` shifts indentation so Ignore Whitespace
+    // realigns display rows and changes where occurrences land.
+    std::fs::write(&f1, "needle top\nwork()\nneedle bottom\n").unwrap();
+    std::fs::write(
+        &f2,
+        "needle top\nif ready {\n    work()\n    needle bottom\n}\n",
+    )
+    .unwrap();
+    app.editor.open_diff(&f1, &f2).unwrap();
+    app.focus = Pane::Editor;
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    app.open_editor_find();
+    app.editor_find_set_query(String::from("needle"));
+    // Advance to the last occurrence ("needle bottom" on the right side).
+    let total = app.editor_find.as_ref().unwrap().match_count;
+    assert!(total >= 4, "expected >=4 matches, got {total}");
+    for _ in 1..total {
+        app.editor_find_jump_next();
+    }
+    let before = app.editor.diff.as_ref().unwrap().find.active.unwrap();
+    assert_eq!(before.side, crate::widgets::diff::DiffSide::Right);
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(total));
+
+    // Toggle Ignore Whitespace (Off -> Leading): active highlight and find bar
+    // match_index must agree on the same realigned occurrence.
+    app.diff_cycle_whitespace_mode();
+    let diff = app.editor.diff.as_ref().unwrap();
+    let after = diff.find.active.expect("active match preserved");
+    let hits = diff.find_matches("needle", diff.find.opts);
+    let expected_pos = hits.iter().position(|&m| m == after).unwrap();
+    assert_eq!(after.side, before.side);
+    assert_eq!(
+        app.editor_find.as_ref().unwrap().match_index,
+        Some(expected_pos + 1),
+        "find bar match_index must agree with active highlight after realignment"
+    );
+    assert_eq!(app.diff_find_current_pos(), expected_pos);
+
+    // Find Next wraps cleanly from the synchronized position to match 1.
+    app.editor_find_jump_next();
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(1));
 }
 
 #[test]
@@ -2249,6 +2541,7 @@ fn search_run_generation_drops_stale_events_and_respects_preserve_case() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.search_results_rx = rx;
     let hit = SearchHit {
+        multiline: None,
         path: tmp.path().join("a.txt"),
         line_no: 1,
         line_text: String::from("user"),
@@ -2359,6 +2652,23 @@ fn search_cancel_on_leave_reopen_race_and_crash_recovery() {
     app.submit_search_query();
     assert!(app.search.run > run4);
     assert_eq!(app.search.progress, SearchProgress::Running);
+
+    // Truncated scan keeps partial hits visible, refuses Replace All, and does
+    // not auto-rerun on sidebar revisit.
+    let run5 = app.search.run;
+    tx.send(SearchEvent::Truncated(run5)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Truncated);
+    app.run_search_replace_all();
+    assert!(app.pending_replace_all.is_none());
+    assert!(app.status.contains("too many matches"), "{}", app.status);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = screen_text(&term);
+    assert!(
+        screen.contains("0+ results"),
+        "truncated caption missing:\n{screen}"
+    );
 }
 
 /// #2608 & #2612: changing the workspace root retargets Search, clears prior
@@ -2375,6 +2685,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     }
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let stale_hit = SearchHit {
+        multiline: None,
         path: tmp.path().join("stale.txt"),
         line_no: 1,
         line_text: String::from("stale"),
@@ -2437,6 +2748,7 @@ fn a_finished_search_is_not_replaced_after_the_folders_change() {
     tx.send(SearchEvent::Hits(
         run,
         vec![SearchHit {
+            multiline: None,
             path: tmp.path().join("a.txt"),
             line_no: 1,
             line_text: String::from("needle"),

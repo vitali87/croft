@@ -18,6 +18,7 @@ type WorkspaceLaunch = (
 /// parent otherwise, so `croft pitch_deck.tex` works and the macOS launcher
 /// can pass a double-clicked document straight through. An explicit
 /// `--open-file` always wins.
+#[cfg(test)]
 pub(super) fn resolve_workspace(
     path: &Path,
     open_file: Option<PathBuf>,
@@ -26,11 +27,71 @@ pub(super) fn resolve_workspace(
     resolve_workspace_from(path, open_file, &cwd)
 }
 
+/// Split `file:line[:col]` for an explicit `--open-file` against `cwd` when
+/// absolute or against the already-resolved workspace `root` when relative.
+fn split_open_file_location(
+    file: PathBuf,
+    root: &Path,
+    cwd: &Path,
+) -> (PathBuf, Option<(usize, usize)>) {
+    let split = if !file.as_os_str().as_encoded_bytes().contains(&b':') {
+        None
+    } else if file.is_absolute() {
+        crate::view_ipc::split_location(cwd, &file)
+    } else {
+        crate::view_ipc::split_location(root, &file)
+    };
+    match split {
+        Some((file, at)) => (file, Some(at)),
+        None => (file, None),
+    }
+}
+
+/// Resolved launch target returned by [`resolve_launch_workspace`].
+pub(super) struct LaunchWorkspace {
+    pub root: PathBuf,
+    pub open_file: Option<PathBuf>,
+    pub workspace: Option<crate::workspace::WorkspaceFile>,
+    pub open_at: Option<(usize, usize)>,
+}
+
+/// Resolve the workspace root, initial file, extra workspace folders, and any
+/// `file:line[:col]` caret position in a single pass (#1606, #1035), reusing
+/// the resolved root for relative `--open-file` locations instead of repeating
+/// workspace `canonicalize()` before the first frame.
+pub(super) fn resolve_launch_workspace(
+    path: &Path,
+    open_file: Option<PathBuf>,
+    cwd: &Path,
+) -> Result<LaunchWorkspace> {
+    let (path, path_at) = match crate::view_ipc::split_location(cwd, path) {
+        Some((file, at)) => (file, Some(at)),
+        None => (path.to_path_buf(), None),
+    };
+    let (root, path_file, workspace) = resolve_workspace_from(&path, None, cwd)?;
+    let Some(file) = open_file else {
+        return Ok(LaunchWorkspace {
+            root,
+            open_file: path_file,
+            workspace,
+            open_at: path_at,
+        });
+    };
+    let (file, open_at) = split_open_file_location(file, &root, cwd);
+    Ok(LaunchWorkspace {
+        open_file: Some(resolve_open_file(file, &root)),
+        root,
+        workspace,
+        open_at,
+    })
+}
+
 /// `croft file:line[:col]` and `--open-file file:line[:col]` (#1606): the
 /// `PATH` and `--open-file` arguments with a location suffix taken off, and
 /// the 0-based (line, column) for the caret in the file that opens. An
-/// explicit `--open-file` wins, its location with it. A relative one is
-/// looked for under `cwd`, then under the workspace, as it is opened.
+/// explicit `--open-file` wins, its location with it. Look for a relative
+/// file only in the workspace, including when deciding if a colon is literal.
+#[cfg(test)]
 pub(super) fn split_launch_location(
     path: &Path,
     open_file: Option<PathBuf>,
@@ -43,10 +104,13 @@ pub(super) fn split_launch_location(
     let Some(file) = open_file else {
         return (path, None, path_at);
     };
-    let split = crate::view_ipc::split_location(cwd, &file).or_else(|| {
-        launch_root(&cwd.join(&path), cwd)
-            .and_then(|root| crate::view_ipc::split_location(&root, &file))
-    });
+    let split = if !file.as_os_str().as_encoded_bytes().contains(&b':') {
+        None
+    } else if file.is_absolute() {
+        crate::view_ipc::split_location(cwd, &file)
+    } else {
+        launch_root(&path, cwd).and_then(|root| crate::view_ipc::split_location(&root, &file))
+    };
     match split {
         Some((file, at)) => (path, Some(file), Some(at)),
         None => (path, Some(file), None),
@@ -57,22 +121,11 @@ pub(super) fn split_launch_location(
 /// resolved as [`resolve_workspace_from`] does: the directory itself, a
 /// `.code-workspace` file's primary folder, or the workspace root resolved
 /// for a file argument. `None` when there is none to search.
+#[cfg(test)]
 pub(super) fn launch_root(path: &Path, cwd: &Path) -> Option<PathBuf> {
-    if path.is_dir() {
-        return Some(path.to_path_buf());
-    }
-    if crate::workspace::is_workspace_file(path) {
-        return crate::workspace::parse_workspace_file(path)
-            .ok()?
-            .into_iter()
-            .next();
-    }
-    // This preliminary lookup only splits a relative --open-file
-    // location. Resolve the actual workspace path once, below.
-    if !path.is_file() {
-        return None;
-    }
-    path.parent().map(|parent| file_workspace_root(parent, cwd))
+    resolve_workspace_from(path, None, cwd)
+        .ok()
+        .map(|(root, _, _)| root)
 }
 
 /// True when `dir` is too broad to adopt automatically as a workspace root
@@ -101,20 +154,12 @@ fn file_workspace_root(parent: &Path, cwd: &Path) -> PathBuf {
     }
 }
 
-/// An `--open-file` path made absolute: a relative one names a file under
-/// `cwd` (as the shell typed it), else under the workspace `root`, so the
-/// tab is keyed by the absolute path its language server tracks (#1193).
-/// A path that exists is canonicalized like the workspace itself.
-pub(super) fn resolve_open_file(open_file: PathBuf, root: &Path, cwd: &Path) -> PathBuf {
-    let candidates = if open_file.is_absolute() {
-        vec![open_file]
-    } else {
-        vec![cwd.join(&open_file), root.join(&open_file)]
-    };
-    candidates
-        .iter()
-        .find_map(|p| p.canonicalize().ok())
-        .unwrap_or_else(|| candidates[candidates.len() - 1].clone())
+/// Resolve `--open-file` under the workspace, even when a same-named file
+/// exists in the launching shell's directory (#1035). Keep the absolute
+/// path for new files and canonicalize existing ones for the LSP (#1193).
+pub(super) fn resolve_open_file(open_file: PathBuf, root: &Path) -> PathBuf {
+    let path = root.join(open_file);
+    path.canonicalize().unwrap_or(path)
 }
 
 /// The canonical folder and file name of `path` when `err` (its
@@ -153,14 +198,14 @@ pub(super) fn resolve_workspace_from(
             // `vim new.md` do (#1157). A missing folder is still an error.
             if let Some((parent, name)) = new_file_in_existing_dir(&joined, &e) {
                 let root = file_workspace_root(&parent, cwd);
-                let open_file = open_file.map(|f| resolve_open_file(f, &root, cwd));
+                let open_file = open_file.map(|f| resolve_open_file(f, &root));
                 return Ok((root, open_file.or(Some(parent.join(name))), None));
             }
             return Err(e).with_context(|| format!("resolving workspace path {}", path.display()));
         }
     };
     if path.is_dir() {
-        let open_file = open_file.map(|f| resolve_open_file(f, &path, cwd));
+        let open_file = open_file.map(|f| resolve_open_file(f, &path));
         return Ok((path, open_file, None));
     }
     // A VS Code-compatible workspace file (#163): the first folder is the
@@ -170,7 +215,7 @@ pub(super) fn resolve_workspace_from(
         let workspace = crate::workspace::read_workspace_file(&path)
             .map_err(|e| anyhow::anyhow!("workspace file: {e}"))?;
         let primary = workspace.folders[0].clone();
-        let open_file = open_file.map(|f| resolve_open_file(f, &primary, cwd));
+        let open_file = open_file.map(|f| resolve_open_file(f, &primary));
         return Ok((primary, open_file, Some(workspace)));
     }
     let parent = path
@@ -178,6 +223,6 @@ pub(super) fn resolve_workspace_from(
         .with_context(|| format!("{} has no parent directory", path.display()))?
         .to_path_buf();
     let root = file_workspace_root(&parent, cwd);
-    let open_file = open_file.map(|f| resolve_open_file(f, &root, cwd));
+    let open_file = open_file.map(|f| resolve_open_file(f, &root));
     Ok((root, open_file.or(Some(path)), None))
 }
