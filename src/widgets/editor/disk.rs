@@ -50,6 +50,9 @@ pub(super) struct DiskReport {
 pub(super) enum SaveReason {
     Explicit,
     Auto,
+    /// Write the current text exactly as it stands. A conversion should
+    /// never edit the buffer (even if whitespace cleanup is configured).
+    ConvertEncoding,
 }
 
 /// Outcome of a guarded `save_to_disk`.
@@ -617,6 +620,7 @@ impl Editor {
             self.encoding
         };
         self.encoding = enc;
+        self.convert_on_save_as = false;
         // `decode` strips the BOM, so remember it or the next save drops it.
         // A `utf-8-bom` charset asks for one on a file that has none yet.
         self.bom =
@@ -1489,8 +1493,16 @@ impl Editor {
         );
         self.disk_stamp = Self::disk_stamp_of(path);
         self.disk_conflict = false;
-        let outcome = self.write_buffer_to_disk(SaveReason::Explicit);
+        let reason = if self.convert_on_save_as {
+            SaveReason::ConvertEncoding
+        } else {
+            SaveReason::Explicit
+        };
+        let outcome = self.write_buffer_to_disk(reason);
         if matches!(outcome, Ok(SaveOutcome::Saved)) {
+            if std::mem::take(&mut self.convert_on_save_as) {
+                crate::file_encoding::remember(path, self.encoding);
+            }
             // Named now: its `Untitled-n` is free for the next one (#1580).
             self.untitled = None;
             let lang = crate::highlight::lang_for_path(path);
@@ -1557,17 +1569,14 @@ impl Editor {
         (encoded.into_owned(), had_errors)
     }
 
-    /// The distinct characters `encoding` cannot represent, in first-seen
-    /// order and capped, for the message an `EncodingLoss` refusal shows.
-    ///
-    /// Walks the buffer and encodes each non-ASCII character on its own, so
-    /// call it once to build that message rather than per frame. Empty for
-    /// UTF-8 and UTF-16, which cover every `char`.
-    pub fn unmappable_chars(&self) -> Vec<char> {
+    /// The distinct characters `enc` cannot represent, in first-seen order and
+    /// capped, for refusal messages when saving in `enc`. Walks the buffer
+    /// and encodes each non-ASCII character separately, so call only after
+    /// a refusal. Empty for UTF-8 and UTF-16, which cover every `char`.
+    pub fn unmappable_chars_for(&self, enc: &'static encoding_rs::Encoding) -> Vec<char> {
         /// Enough to name the problem without turning the status line into a
         /// character dump.
         const MAX: usize = 8;
-        let enc = self.encoding;
         if enc == encoding_rs::UTF_8 || enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE
         {
             return Vec::new();
@@ -1592,6 +1601,56 @@ impl Editor {
             }
         }
         out
+    }
+
+    /// The distinct characters the buffer's active encoding cannot represent,
+    /// in first-seen order and capped, for the message an `EncodingLoss`
+    /// refusal shows.
+    pub fn unmappable_chars(&self) -> Vec<char> {
+        self.unmappable_chars_for(self.encoding)
+    }
+
+    /// Set the target encoding (and UTF-16 BOM flag) for an unsaved or scratch
+    /// buffer so its eventual Save writes with `enc` (#1088).
+    pub fn set_encoding(&mut self, enc: &'static encoding_rs::Encoding) {
+        self.convert_on_save_as = self.scratch || self.path.is_none();
+        self.bom = enc == encoding_rs::UTF_16LE
+            || enc == encoding_rs::UTF_16BE
+            || (self.bom && enc == encoding_rs::UTF_8 && self.encoding == enc);
+        self.encoding = enc;
+        self.encoding_loss = false;
+        self.lossy_save_armed = false;
+    }
+
+    /// Switch the buffer's encoding to `enc` and save its current text to disk
+    /// (VS Code's "Save with Encoding", #1088). Preserves unsaved edits and
+    /// remembers `enc` for future opens when the write lands; restores the
+    /// previous encoding and BOM if the write is refused or fails.
+    pub fn save_with_encoding(
+        &mut self,
+        enc: &'static encoding_rs::Encoding,
+        force: bool,
+    ) -> Result<SaveOutcome> {
+        let prev = (self.encoding, self.bom, self.encoding_loss);
+        self.set_encoding(enc);
+        let outcome = if force {
+            self.write_buffer_to_disk(SaveReason::ConvertEncoding)
+        } else {
+            self.save_to_disk_for(SaveReason::ConvertEncoding)
+        };
+        if matches!(outcome, Ok(SaveOutcome::Saved)) {
+            if let Some(path) = self.path.as_deref() {
+                crate::file_encoding::remember(path, enc);
+            }
+            if enc != prev.0 {
+                // Decode both HEAD and the index again on the next sweep.
+                self.git_baseline_for = None;
+                self.git_index_for = None;
+            }
+        } else {
+            (self.encoding, self.bom, self.encoding_loss) = prev;
+        }
+        outcome
     }
 
     /// The buffer as `\n`-joined text with the final newline the file has:
@@ -1704,7 +1763,9 @@ impl Editor {
         if self.scratch {
             anyhow::bail!(SCRATCH_SAVE_REFUSAL);
         }
-        self.apply_editorconfig_on_save(reason);
+        if reason != SaveReason::ConvertEncoding {
+            self.apply_editorconfig_on_save(reason);
+        }
         let path = self
             .path
             .as_ref()
@@ -1855,7 +1916,7 @@ impl Editor {
             SaveReason::Auto => std::iter::once(self.cursor_row)
                 .chain(self.carets.iter().map(|c| c.head.0))
                 .collect(),
-            SaveReason::Explicit => std::collections::HashSet::new(),
+            SaveReason::Explicit | SaveReason::ConvertEncoding => std::collections::HashSet::new(),
         };
         let dirty = |(i, l): (usize, &String)| {
             !spared.contains(&i) && l.trim_end_matches([' ', '\t']).len() != l.len()

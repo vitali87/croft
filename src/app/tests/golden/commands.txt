@@ -522,8 +522,10 @@
 519 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
 520 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
 521 | DebugJumpToCursor | debug_jump_to_cursor | Debug: Jump to Cursor | set next statement | Ctrl+Shift+F10 | Ctrl+Shift+F10 |
-522 | ExplorerUndo | explorer_undo | Explorer: Undo File Operation |  | Cmd+Z in Explorer | Ctrl+Z in Explorer |
-523 | ExplorerRedo | explorer_redo | Explorer: Redo File Operation |  | Cmd+Shift+Z in Explorer | Ctrl+Shift+Z in Explorer |
+522 | ReopenWithEncoding | reopen_with_encoding | Change File Encoding: Reopen with Encoding |  |  |  |
+523 | SaveWithEncoding | save_with_encoding | Change File Encoding: Save with Encoding |  |  |  |
+524 | ExplorerUndo | explorer_undo | Explorer: Undo File Operation |  | Cmd+Z in Explorer | Ctrl+Z in Explorer |
+525 | ExplorerRedo | explorer_redo | Explorer: Redo File Operation |  | Cmd+Shift+Z in Explorer | Ctrl+Shift+Z in Explorer |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

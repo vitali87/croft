@@ -1095,6 +1095,9 @@ enum MenuAction {
     SetLineEnding(crate::widgets::editor::LineEnding),
     /// Status-bar encoding picker: reopen the file decoded with this encoding.
     SetEncoding(&'static encoding_rs::Encoding),
+    /// Status-bar / palette encoding picker: switch the buffer's encoding and
+    /// save the current text to disk (#1088).
+    SaveWithEncoding(&'static encoding_rs::Encoding),
     /// Status-bar indentation picker: pin spaces-vs-tabs and width for newly
     /// typed indentation.
     SetIndentStyle(crate::widgets::editor::IndentStyle),
@@ -1389,6 +1392,7 @@ struct PendingRevertHunk {
 /// middle and used to cut exactly the warning out of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LossySave {
+    tab_id: u64,
     /// The tab's file when asked, so the answer never writes another tab.
     path: Option<PathBuf>,
     encoding: &'static str,

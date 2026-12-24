@@ -1066,6 +1066,7 @@ impl App {
             let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
             match key.code {
                 KeyCode::Char('s' | 'S') if plain => self.confirm_lossy_save(),
+                KeyCode::Char('u' | 'U') if plain => self.confirm_save_as_utf8(),
                 KeyCode::Char('n' | 'N') if plain => self.cancel_lossy_save(),
                 KeyCode::Enter | KeyCode::Esc => self.cancel_lossy_save(),
                 _ => {}
