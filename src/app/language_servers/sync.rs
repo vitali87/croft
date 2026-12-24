@@ -130,6 +130,9 @@ impl App {
         if !self.lsp_sync_has_work() {
             return;
         }
+        for path in self.switched_language_routes() {
+            self.retire_language_route(&path);
+        }
         let mut current: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         enum DocPayload {
             Open(String),
@@ -147,16 +150,6 @@ impl App {
             (u32, lsp_types::Position, bool),
         );
         let mut to_send: Vec<DocSync> = Vec::new();
-        // A new first line or a different split can change the server even
-        // without a picker action. Only build this map on a full sync.
-        let previous_languages: std::collections::HashMap<_, _> = self
-            .lsp
-            .synced
-            .iter()
-            .flat_map(|sync| &sync.docs)
-            .filter(|(_, _, _, sent)| *sent)
-            .map(|(path, _, lang, _)| (path, *lang))
-            .collect();
         let mut docs = Vec::new();
         for (tab, lang) in self.lsp_doc_tabs() {
             let Some(path) = tab.path.as_ref() else {
@@ -177,12 +170,7 @@ impl App {
                 continue;
             }
             let seq = tab.edit_seq;
-            let prev = self
-                .lsp
-                .last_seen
-                .get(path)
-                .copied()
-                .filter(|_| previous_languages.get(path).is_none_or(|old| *old == lang));
+            let prev = self.lsp.last_seen.get(path).copied();
             let hint_range = inlay_hint_range_for_editor(tab);
             match prev {
                 None => {
@@ -245,6 +233,7 @@ impl App {
         {
             match payload {
                 DocPayload::Open(text) => {
+                    self.lsp.routes.insert(path.clone(), lang);
                     lsp.open_doc_with_language(
                         path.clone(),
                         text,
@@ -361,6 +350,7 @@ impl App {
             lsp.close_doc(p.clone());
             self.lsp.last_seen.remove(&p);
             self.lsp.last_seen_tab.remove(&p);
+            self.lsp.routes.remove(&p);
             #[cfg(not(test))]
             {
                 self.lsp.pending_decorations.remove(&p);
@@ -409,6 +399,73 @@ impl App {
             seen: self.lsp.last_seen.len(),
             buffers: self.buffer_paths().map(Path::to_path_buf).collect(),
         });
+    }
+
+    /// The open files whose tab now asks for another language than the one
+    /// their server was sent (#1066): the opening line was edited, a mode was
+    /// picked, or another split speaks for the file. A file a proposal check
+    /// or a format request holds waits until that ends.
+    fn switched_language_routes(&self) -> Vec<PathBuf> {
+        let mut now: std::collections::HashMap<&Path, (crate::lsp::Language, bool)> =
+            std::collections::HashMap::new();
+        for (tab, lang) in self.lsp_doc_tabs() {
+            if let Some(path) = tab.path.as_deref() {
+                now.entry(path)
+                    .or_insert((lang, tab.language_picked_by_hand()));
+            }
+        }
+        let checked = self.approval_check.as_ref().map(|c| c.path.as_path());
+        let formatting = self.format_request_held_path.as_deref();
+        self.lsp
+            .last_seen
+            .keys()
+            .filter(|path| ![checked, formatting].contains(&Some(path.as_path())))
+            .filter(
+                |path| match (self.lsp.routes.get(*path), now.get(path.as_path())) {
+                    (Some(sent), Some((lang, _))) => sent != lang,
+                    // A check opened it by its name alone.
+                    (None, Some((_, by_hand))) => *by_hand,
+                    // No server serves it now; a closed tab is not a switch.
+                    (_, None) => self.buffer_paths().any(|open| open == path.as_path()),
+                },
+            )
+            .cloned()
+            .collect()
+    }
+
+    /// Close `path` on the language server it was opened on, and drop
+    /// everything that server said about it or was still asked (#1066), in
+    /// every tab that shows it. The next sync opens it on its new server.
+    pub(in crate::app) fn retire_language_route(&mut self, path: &Path) {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
+            lsp.close_doc(path.to_path_buf());
+        }
+        self.lsp.last_seen.remove(path);
+        self.lsp.last_seen_tab.remove(path);
+        self.lsp.routes.remove(path);
+        #[cfg(not(test))]
+        {
+            self.lsp.pending_decorations.remove(path);
+            self.lsp.inlay_viewport.remove(path);
+        }
+        if self.lsp.diagnostics.remove(path).is_some() {
+            self.rebuild_problems();
+            self.refresh_problems_badge();
+        }
+        self.code_lens_requested.remove(path);
+        self.on_type_request.take_if(|request| request.path == path);
+        if self.linked_request.take_if(|r| r.path == path).is_some() {
+            self.linked_observed = None;
+            self.linked_asked = false;
+        }
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|group| group.editors.iter_mut())
+            .filter(|tab| tab.path.as_deref() == Some(path))
+        {
+            tab.leave_language_server();
+        }
     }
 
     /// The tabs whose text the language servers are sent, each file once

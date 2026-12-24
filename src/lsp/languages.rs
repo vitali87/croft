@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::lsp::config::Language;
 use crate::lsp::manifest;
@@ -23,13 +23,31 @@ struct LangRecord {
     family: Option<&'static str>,
 }
 
+/// A manifest's `first_line` regex, compiled when a file first needs it.
+struct FirstLinePattern {
+    source: String,
+    compiled: OnceLock<Option<regex::Regex>>,
+}
+
+impl FirstLinePattern {
+    /// Whether it matches `line`. A pattern that does not compile never does.
+    fn is_match(&self, line: &str) -> bool {
+        self.compiled
+            .get_or_init(|| regex::Regex::new(&self.source).ok())
+            .as_ref()
+            .is_some_and(|re| re.is_match(line))
+    }
+}
+
 struct LangTable {
     by_ext: HashMap<String, Language>,
     /// File-name patterns, split on `/`, checked before `by_ext`.
     by_name: Vec<(Vec<String>, Language)>,
     /// First-line regexes (e.g. `#!` shebangs, #1066), checked after `by_name`
-    /// and `by_ext`.
-    by_first_line: Vec<(regex::Regex, Language)>,
+    /// and `by_ext`. Each compiles on its first lookup: the table is built
+    /// before the first frame, which must not wait on a regex no open file
+    /// needs.
+    by_first_line: Vec<(FirstLinePattern, Language)>,
     records: HashMap<&'static str, LangRecord>,
 }
 
@@ -74,10 +92,12 @@ impl LangTable {
                     let parts = pattern.split('/').map(str::to_string).collect();
                     by_name.push((parts, lang));
                 }
-                if let Some(pat) = decl.first_line.as_deref()
-                    && let Ok(re) = regex::Regex::new(pat)
-                {
-                    by_first_line.push((re, lang));
+                if let Some(pat) = decl.first_line.as_deref() {
+                    let pattern = FirstLinePattern {
+                        source: pat.to_string(),
+                        compiled: OnceLock::new(),
+                    };
+                    by_first_line.push((pattern, lang));
                 }
                 records.insert(
                     id,
@@ -202,7 +222,7 @@ pub fn from_first_line(first_line: &str) -> Option<Language> {
     table()
         .by_first_line
         .iter()
-        .find(|(re, _)| re.is_match(prefix))
+        .find(|(pattern, _)| pattern.is_match(prefix))
         .map(|(_, lang)| *lang)
 }
 

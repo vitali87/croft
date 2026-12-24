@@ -71,6 +71,9 @@ pub(super) struct LspState {
     /// single-line O(edit) patches only apply when the same editor buffer is
     /// still speaking for the file.
     pub(super) last_seen_tab: std::collections::HashMap<PathBuf, u64>,
+    /// The language each file in `last_seen` was opened under (#1066). A tab
+    /// that now asks for another one is closed there and opened afresh.
+    pub(super) routes: std::collections::HashMap<PathBuf, crate::lsp::Language>,
     /// What the last full `sync_lsp` worked from and left behind (#2062):
     /// while none of it has moved, a pass has nothing to send, close or
     /// rebuild, and finds that out without copying anything.
@@ -157,6 +160,7 @@ impl LspState {
             settings: Default::default(),
             last_seen: std::collections::HashMap::new(),
             last_seen_tab: std::collections::HashMap::new(),
+            routes: std::collections::HashMap::new(),
             synced: None,
             semantic_generation_seen: std::collections::HashMap::new(),
             diagnostics: std::collections::HashMap::new(),

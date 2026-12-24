@@ -231,6 +231,36 @@ impl Editor {
         self.language_by_hand = true;
     }
 
+    /// Switch grammar when an edit to the opening line changes the language
+    /// detected from it, as typing or changing a `#!` line does (#1066). A
+    /// language picked by hand stays, and so does one the file's name gives.
+    pub(super) fn follow_first_line(&mut self) {
+        /// Detection reads no further into the line than this.
+        const FIRST_LINE_MAX_BYTES: usize = 512;
+        let Some(line) = self.lines.first() else {
+            return;
+        };
+        let line = &line[..line.floor_char_boundary(FIRST_LINE_MAX_BYTES)];
+        if self.first_line_seen.as_deref() == Some(line) {
+            return;
+        }
+        let line = line.to_string();
+        let before = self.first_line_seen.replace(line.clone());
+        if self.language_by_hand {
+            return;
+        }
+        let (Some(before), Some(path)) = (before, self.path.as_deref()) else {
+            return;
+        };
+        let was = crate::highlight::lang_for_path_and_first_line(path, Some(&before));
+        let now = crate::highlight::lang_for_path_and_first_line(path, Some(&line));
+        if was != now && self.lang != now {
+            self.syntax_tree = None;
+            self.highlight_window = None;
+            self.lang = now;
+        }
+    }
+
     /// Whether the language was picked by hand ([`Self::pick_language`]).
     pub fn language_picked_by_hand(&self) -> bool {
         self.language_by_hand
@@ -264,6 +294,16 @@ impl Editor {
         self.code_lenses.clear();
         self.lsp_folds = None;
         self.lsp_folds_lines = 0;
+    }
+
+    /// Part from the language server this buffer was open on (#1066): drop
+    /// what it drew and what it linked, and move `edit_seq` on, so an answer
+    /// it already sent for this text matches no buffer any more. Every reply
+    /// is checked against the `edit_seq` it was asked at.
+    pub fn leave_language_server(&mut self) {
+        self.clear_lsp_decorations();
+        self.clear_linked_ranges();
+        self.edit_seq = self.edit_seq.wrapping_add(1);
     }
 
     /// The language id (VS Code identifier) of this buffer, for snippet scoping.

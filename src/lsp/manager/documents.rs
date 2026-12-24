@@ -583,10 +583,16 @@ impl WorkerState {
             .iter()
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
+        let version = self
+            .capability_support
+            .lock()
+            .ok()
+            .and_then(|support| support.document_next_versions.get(&path).copied())
+            .unwrap_or(0);
         let mut all_ok = true;
         for (name, client_arc) in arcs {
             let mut client = client_arc.lock().await;
-            if let Err(e) = client.did_open(uri.clone(), lang.lsp_id(), 0, text.clone()) {
+            if let Err(e) = client.did_open(uri.clone(), lang.lsp_id(), version, text.clone()) {
                 all_ok = false;
                 log_file::log(&format!("lsp[{name}] did_open failed: {e}"));
             }
@@ -631,7 +637,13 @@ impl WorkerState {
             support.document_languages.insert(path.clone(), lang);
         }
         if all_ok {
-            Self::mark_doc_synced(&self.capability_support, &path, Some(0), edit_seq, epoch);
+            Self::mark_doc_synced(
+                &self.capability_support,
+                &path,
+                Some(version),
+                edit_seq,
+                epoch,
+            );
         } else {
             Self::invalidate_doc_sync(
                 &self.capability_support,
@@ -646,7 +658,7 @@ impl WorkerState {
                 language_by_hand: language.is_some(),
                 server_language,
                 project_root,
-                version: 0,
+                version,
                 last_seq: edit_seq,
                 last_text: text,
                 force_full_sync: !all_ok,
@@ -1022,6 +1034,9 @@ impl WorkerState {
             support.document_servers.remove(&path);
             support.document_clients.remove(&path);
             support.document_roots.remove(&path);
+            support
+                .document_next_versions
+                .insert(path.clone(), doc.version.saturating_add(1));
             if let Some(state) = support.document_versions.get_mut(&path) {
                 if state.queued_seq.is_none() && state.untracked_epoch.is_none() {
                     support.document_versions.remove(&path);

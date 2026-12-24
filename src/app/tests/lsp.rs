@@ -5361,6 +5361,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         settings,
         last_seen,
         last_seen_tab,
+        routes,
         synced,
         semantic_generation_seen,
         diagnostics,
@@ -6640,6 +6641,148 @@ fn the_outline_and_save_formatter_follow_language_mode_without_an_edit() {
             python
         );
     }
+}
+
+/// #1066: typing over the `#!` line of an open script moves its grammar with
+/// its server, and a mode picked by hand stays.
+#[test]
+fn editing_the_shebang_switches_grammar_and_server_together() {
+    use crate::highlight::LangKind;
+    use crate::lsp::Language;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "run", "#!/bin/bash\necho hi\n");
+    let path = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    let sent = |app: &App| {
+        let lsp = app.lsp.manager.as_ref().unwrap();
+        lsp.synced_language_for_test(&path)
+    };
+    let retype = |app: &mut App, from: usize, text: &str| {
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = app.editor.lines[0].chars().count();
+        while app.editor.lines[0].chars().count() > from {
+            app.editor.backspace();
+        }
+        for c in text.chars() {
+            app.editor.insert_char(c);
+        }
+        app.sync_lsp();
+    };
+    retype(&mut app, 2, "/usr/bin/python3");
+    assert_eq!(app.editor.lines[0], "#!/usr/bin/python3");
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(sent(&app), Some(Some(Language::PYTHON)));
+    assert!(!app.editor.language_picked_by_hand());
+
+    // With no interpreter left, neither a grammar nor a server is.
+    retype(&mut app, 0, "echo");
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(sent(&app), None);
+    assert!(!app.lsp.last_seen.contains_key(&path));
+
+    app.set_editor_language("shellscript");
+    retype(&mut app, 0, "#!/usr/bin/python3");
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(sent(&app), Some(Some(Language::BASH)));
+}
+
+/// #1066: every reply is matched to a buffer by the `edit_seq` it was asked
+/// at, so a mode switch moves it on: colours, linked tags and on-type edits
+/// the old server already sent must not land in the Plain Text buffer.
+#[test]
+fn a_mode_switch_turns_away_replies_already_on_their_way() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "page.html", "<div></div>\n");
+    let path = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    let asked_at = app.editor.edit_seq;
+    let reply = crate::lsp::manager::FormatResult {
+        request_id: 7,
+        path: path.clone(),
+        edits: None,
+        unsupported: false,
+        server: None,
+    };
+    app.on_type_request = Some(FileRequest {
+        id: 7,
+        path: path.clone(),
+        seq: asked_at,
+    });
+    app.linked_request = Some(FileRequest {
+        id: 8,
+        path: path.clone(),
+        seq: asked_at,
+    });
+    assert!(matches!(
+        app.on_type_reply_disposition(&reply),
+        OnTypeReply::Apply
+    ));
+
+    app.set_editor_language("plaintext");
+    assert_ne!(app.editor.edit_seq, asked_at);
+    assert!(!app.editor.dirty, "a mode is not an edit");
+    assert!(!app.editor.has_linked_ranges());
+    assert!(app.linked_request.is_none());
+    assert!(matches!(
+        app.on_type_reply_disposition(&reply),
+        OnTypeReply::NotOurs
+    ));
+}
+
+/// #1066: a file is open on one server at a time, so its mode is the same in
+/// every split; Plain Text in one no longer reopens it from the other.
+#[test]
+fn a_mode_applies_to_every_split_of_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.split_editor();
+    app.sync_lsp();
+    app.set_editor_language("plaintext");
+    app.sync_lsp();
+    assert!(
+        app.editor_layout
+            .all_groups(&app.editor)
+            .all(|g| g.language().is_none())
+    );
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: formatting never opens a Plain Text buffer on the server its name
+/// suggests, and a mode waits while an approval check has the file.
+#[test]
+fn plain_text_is_not_sent_for_formatting_and_a_check_holds_the_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.set_editor_language("plaintext");
+    let id = app.editor.tab_id;
+    assert!(!app.start_format_document_for(path.clone(), Some(id)));
+    assert!(app.format_request_id.is_none());
+    app.editor.select_all();
+    app.format_selection();
+    assert!(app.format_request_id.is_none());
+    assert_eq!(app.status, "No formatter available for this file");
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+
+    app.set_editor_language("python");
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: std::time::Instant::now(),
+        started: std::time::Instant::now(),
+        path,
+        opened: false,
+        by_server: std::collections::HashMap::new(),
+    });
+    app.set_editor_language("plaintext");
+    assert_eq!(
+        app.editor.language(),
+        Some(crate::highlight::LangKind::Python)
+    );
+    assert!(app.status.contains("approval check"), "{}", app.status);
 }
 
 /// #1066: extensionless shebang scripts and shell dotfiles highlight and sync

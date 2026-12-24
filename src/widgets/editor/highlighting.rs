@@ -171,6 +171,7 @@ impl Editor {
     /// [`Self::recompute_highlights`], waiting at most `wait` for the syntax
     /// pass (`None`: until it finishes).
     pub(super) fn recompute_highlights_within(&mut self, wait: Option<std::time::Duration>) {
+        self.follow_first_line();
         self.highlight_requests = self.highlight_requests.wrapping_add(1);
         self.protected_current = false;
         let single_row_hint = match std::mem::replace(&mut self.carry_hint, CarryHint::None) {

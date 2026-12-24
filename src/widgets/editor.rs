@@ -880,8 +880,11 @@ pub struct Editor {
     /// status bar; the user can switch it there.
     pub eol: LineEnding,
     /// Text encoding the buffer was decoded from and is re-encoded to on save.
-    /// Defaults to UTF-8; the status bar's "Reopen with Encoding" switches it.
+    /// Defaults to UTF-8. The status bar can reopen or convert the file.
     pub encoding: &'static encoding_rs::Encoding,
+    /// Save with Encoding on a scratch or untitled tab still needs a path.
+    /// The first successful Save As will remember its encoding there.
+    convert_on_save_as: bool,
     /// Whether the file on disk began with a byte-order mark. `decode` strips
     /// it, so without remembering it every save silently dropped it.
     bom: bool,
@@ -1009,6 +1012,9 @@ pub struct Editor {
     /// Set by `delete_selection_raw` when a multiline selection is removed
     /// prior to `insert_char_raw`, forcing the combined edit onto full sync.
     lsp_multiline_pending: bool,
+    /// The start of the opening line at the last highlight pass, so an edit
+    /// that changes the language detected from it is noticed (#1066).
+    first_line_seen: Option<String>,
     /// Retained tree-sitter parse tree and the exact packed source text it was
     /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
     /// restyling, instant viewport window scrolling, and zero-reparse outline
@@ -1423,6 +1429,7 @@ impl Editor {
             eol_override: None,
             eol: LineEnding::Lf,
             encoding: encoding_rs::UTF_8,
+            convert_on_save_as: false,
             bom: false,
             final_newline: false,
             decode_lossy: false,
@@ -1453,6 +1460,7 @@ impl Editor {
             carry_hint: CarryHint::None,
             lsp_single_line_edit: None,
             lsp_multiline_pending: false,
+            first_line_seen: None,
             syntax_tree: None,
             highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,

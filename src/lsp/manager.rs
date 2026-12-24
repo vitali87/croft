@@ -543,6 +543,10 @@ struct LangCapabilitySupport {
     /// routed by shebang or a manual Language Mode override consult the right
     /// server's triggers and inline-completion capabilities.
     document_languages: HashMap<PathBuf, Language>,
+    /// The wire version each closed document's next open starts at (#1066).
+    /// A Language Mode switch reopens a file, and a late edit from the server
+    /// it left names a version the new document must never reuse.
+    document_next_versions: HashMap<PathBuf, i32>,
     /// The servers reporting on each open document, by name (#851): the
     /// built-in Markdown lint stands down for a file only while rumdl
     /// reports on it. A document the app never opened here (one shown only
