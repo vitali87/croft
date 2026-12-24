@@ -6802,6 +6802,7 @@ fn a_mode_switch_during_a_save_writes_the_text_as_typed() {
             start: (0, 0),
             end: (0, 1),
             new_text: String::from("late"),
+            utf16: true,
         }]),
         false,
         Some(path.clone()),
