@@ -181,7 +181,7 @@ pub const fn cwd_is_observable() -> bool {
 }
 
 /// The `VmRSS:` figure from a `/proc/<pid>/status` document, in KiB.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
 pub fn parse_vm_rss_kb(status: &str) -> Option<u64> {
     status
         .lines()

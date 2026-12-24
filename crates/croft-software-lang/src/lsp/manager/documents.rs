@@ -254,7 +254,7 @@ impl LspManager {
     /// generation so the worker can asynchronously load cached tokens off the
     /// UI thread while guaranteeing any live server reply supersedes them.
     pub fn open_doc_seq(&self, path: PathBuf, text: String, edit_seq: u64) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.record_synced_text(&path, &text);
         let cache_generation = Some(self.next_semantic_generation());
         let mut epoch = 0;
@@ -296,7 +296,7 @@ impl LspManager {
     /// pending immediately so a `workspace/applyEdit` for the older wire
     /// version is refused while this change is still in the channel (#1001).
     pub fn change_doc_seq(&self, path: PathBuf, text: String, edit_seq: u64) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.record_synced_text(&path, &text);
         let mut epoch = 0;
         if let Ok(mut support) = self.capability_support.lock() {
@@ -317,7 +317,7 @@ impl LspManager {
     /// avoiding a whole-document join on the UI thread and full-document diff
     /// on the worker.
     pub fn change_doc_line_seq(&self, path: PathBuf, row: usize, line: String, edit_seq: u64) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         self.record_synced_line(&path, row, &line);
         let mut epoch = 0;
         if let Ok(mut support) = self.capability_support.lock() {
@@ -391,7 +391,7 @@ impl LspManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn record_synced_line(&self, path: &Path, row: usize, line: &str) {
         if let Ok(mut texts) = self.synced_texts.lock()
             && let Some(doc) = texts.get_mut(path)
