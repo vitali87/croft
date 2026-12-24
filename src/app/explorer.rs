@@ -180,6 +180,33 @@ pub(super) fn build_tree_context_menu_items_with(
         } else {
             vec![p.clone()]
         };
+        let single_file_target = paths_for_action
+            .first()
+            .filter(|_| paths_for_action.len() == 1)
+            .filter(|pp| pp.is_file());
+        let single_folder_target: Option<&PathBuf> = paths_for_action
+            .first()
+            .filter(|_| paths_for_action.len() == 1)
+            .filter(|_| node.map(|n| n.is_dir).unwrap_or(false))
+            .filter(|pp| pp.as_path() != root);
+        if let Some(file) = single_file_target {
+            items.push((
+                String::from("Open to the Side"),
+                MenuAction::OpenToSide(file.clone()),
+            ));
+        }
+        if let Some(folder) = single_folder_target {
+            items.push((
+                String::from("Find in Folder\u{2026}"),
+                MenuAction::FindInFolder(folder.clone()),
+            ));
+        }
+        if paths_for_action.len() == 1 {
+            items.push((
+                String::from("Open in Integrated Terminal"),
+                MenuAction::OpenInTerminal(target_dir.to_path_buf()),
+            ));
+        }
         items.push((
             String::from("Cut"),
             MenuAction::Cut(paths_for_action.clone()),
@@ -195,13 +222,34 @@ pub(super) fn build_tree_context_menu_items_with(
             ));
         }
         if paths_for_action.len() == 1 {
+            items.push((
+                String::from("Copy Path"),
+                MenuAction::CopyTabPath(p.clone()),
+            ));
+            items.push((
+                String::from("Copy Relative Path"),
+                MenuAction::CopyTabRelativePath(p.clone()),
+            ));
+        } else {
+            items.push((
+                String::from("Copy Path"),
+                MenuAction::CopyExplorerPaths {
+                    paths: paths_for_action.clone(),
+                    relative: false,
+                },
+            ));
+            items.push((
+                String::from("Copy Relative Path"),
+                MenuAction::CopyExplorerPaths {
+                    paths: paths_for_action.clone(),
+                    relative: true,
+                },
+            ));
+        }
+        if paths_for_action.len() == 1 {
             items.push((String::from("Rename"), MenuAction::Rename(p.clone())));
         }
         // Compare actions only make sense for a single regular file.
-        let single_file_target = paths_for_action
-            .first()
-            .filter(|_| paths_for_action.len() == 1)
-            .filter(|pp| pp.is_file());
         if let Some(file) = single_file_target {
             // An installed viewer for this file kind (#465): `Open in csvlens`
             // on a .csv, once the csvlens extension has been added.
@@ -246,11 +294,6 @@ pub(super) fn build_tree_context_menu_items_with(
         // "Make root" appears only for non-root folders. Re-roots the
         // workspace at the clicked folder so the user can dive into a
         // nested git repo without relaunching croft.
-        let single_folder_target: Option<&PathBuf> = paths_for_action
-            .first()
-            .filter(|_| paths_for_action.len() == 1)
-            .filter(|_| node.map(|n| n.is_dir).unwrap_or(false))
-            .filter(|pp| pp.as_path() != root);
         if let Some(folder) = single_folder_target {
             items.push((
                 String::from("Make root"),
@@ -277,6 +320,23 @@ pub(super) fn build_tree_context_menu_items_with(
             String::from("New Folder"),
             MenuAction::Create(CreateKind::Folder),
         ));
+        if let Some(n) = node {
+            items.extend([
+                (
+                    "Find in Folder…".into(),
+                    MenuAction::FindInFolder(n.path.clone()),
+                ),
+                (
+                    "Open in Integrated Terminal".into(),
+                    MenuAction::OpenInTerminal(n.path.clone()),
+                ),
+                ("Copy Path".into(), MenuAction::CopyTabPath(n.path.clone())),
+                (
+                    "Copy Relative Path".into(),
+                    MenuAction::CopyTabRelativePath(n.path.clone()),
+                ),
+            ]);
+        }
         // Root section rows (multi-root, #147): grow the folder set from
         // any root row; drop a SECONDARY root from its own row. The
         // primary is the launch identity — Make Root changes it, never a
@@ -303,25 +363,27 @@ pub(super) fn build_tree_context_menu_items_with(
     items
 }
 
-/// Insert "Reveal in Finder" into a freshly-built tree context menu, but only
-/// when the action can actually do something: `enabled` is true (a local macOS
-/// session) and a concrete entry was clicked (`clicked`). On a remote SSH
-/// session croft runs on the headless host where there is no Finder, so the
-/// item is omitted entirely rather than shown as a dead no-op, keeping the
-/// local and remote menus honest. The entry lands directly beneath the New
-/// File / New Folder block to mirror VS Code's top "reveal" placement.
-pub(super) fn maybe_add_reveal_in_finder(
+/// Insert "Reveal in Finder" (macOS) or "Open Containing Folder" (Linux) into
+/// a freshly-built tree context menu when running locally and a concrete entry
+/// was clicked (#1028). On remote SSH sessions the entry is withheld so the
+/// menu never advertises a dead local host bridge.
+pub(super) fn maybe_add_reveal_in_file_manager(
     items: &mut Vec<(String, MenuAction)>,
     clicked: Option<&Path>,
-    enabled: bool,
+    local: bool,
+    macos: bool,
+    linux: bool,
 ) {
-    let Some(path) = clicked.filter(|_| enabled) else {
+    let label = if local && macos {
+        "Reveal in Finder"
+    } else if local && linux {
+        "Open Containing Folder"
+    } else {
         return;
     };
-    // Insert directly after the leading New File / New Folder block: find the
-    // first non-Create entry and slot in ahead of it. Deriving the position
-    // this way (rather than a literal index) keeps the placement correct even
-    // if the Create block grows or the empty-area menu shape changes.
+    let Some(path) = clicked else {
+        return;
+    };
     let pos = items
         .iter()
         .position(|(_, a)| !matches!(a, MenuAction::Create(_)))
@@ -329,7 +391,7 @@ pub(super) fn maybe_add_reveal_in_finder(
     items.insert(
         pos,
         (
-            String::from("Reveal in Finder"),
+            String::from(label),
             MenuAction::RevealInFinder(path.to_path_buf()),
         ),
     );
@@ -413,6 +475,21 @@ impl App {
                 .cloned(),
         );
         paths
+    }
+
+    /// Ancestor `.editorconfig` paths for open tabs, polled separately from
+    /// open files so ordinary file reloads never wipe pending config diffs
+    /// and startup skips statting them before the first frame (#992).
+    pub(super) fn polled_editorconfig_paths(&self) -> Vec<PathBuf> {
+        let mut editorconfigs = std::collections::BTreeSet::new();
+        for p in self.open_tab_paths() {
+            for dir in p.ancestors().skip(1) {
+                if !editorconfigs.insert(dir.join(".editorconfig")) {
+                    break;
+                }
+            }
+        }
+        editorconfigs.into_iter().collect()
     }
 
     /// Every file backing an open tab, across all editor groups. The poll
@@ -606,12 +683,16 @@ impl App {
             return false;
         }
         let open_paths = self.polled_open_file_paths();
-        let poll = self.fs_watch.poll(&mut self.tree, &open_paths);
+        let ec_paths = self.polled_editorconfig_paths();
+        let poll = self.fs_watch.poll(&mut self.tree, &open_paths, &ec_paths);
         // Any directory change can also be a write to a file open in some
         // tab (background or active), so sweep all tabs whenever the poll
         // saw activity, not only when the active file's own stat moved.
         if poll.open_file_changed || poll.dirs_changed {
             self.reload_open_file_after_external_change();
+        }
+        if poll.editorconfig_changed {
+            self.refresh_open_tabs_editorconfig();
         }
         if poll.dirs_changed {
             self.refresh_git_status_debounced();
@@ -663,6 +744,55 @@ impl App {
         changed
     }
 
+    /// Resolve queued Explorer symlink targets off the UI thread (#985) so a
+    /// link to a slow or unavailable mount never stalls startup or frame draws.
+    /// Waits for `startup_gate` before starting filesystem I/O so the first
+    /// frame renders unhindered.
+    pub(super) fn spawn_tree_symlink_probe(paths: Vec<PathBuf>) -> Option<TreeSymlinkRx> {
+        if paths.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name(String::from("croft-tree-links"))
+            .spawn(move || {
+                crate::startup_gate::wait();
+                let resolved: Vec<(PathBuf, Option<bool>)> = paths
+                    .into_iter()
+                    .map(|path| {
+                        let is_dir = std::fs::metadata(&path).ok().map(|m| m.is_dir());
+                        (path, is_dir)
+                    })
+                    .collect();
+                let _ = tx.send(resolved);
+                crate::idle_wait::notify();
+            });
+        Some(rx)
+    }
+
+    /// Apply any completed off-thread Explorer symlink target probes and start
+    /// a follow-up batch if expanding or refreshing queued additional links.
+    fn poll_tree_symlink_targets(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.tree_symlink_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(resolved) => {
+                    self.tree_symlink_rx = None;
+                    changed |= self.tree.apply_symlink_targets(&resolved);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tree_symlink_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.tree_symlink_rx.is_none() && self.tree.has_pending_symlinks() {
+            self.tree_symlink_rx =
+                Self::spawn_tree_symlink_probe(self.tree.take_pending_symlinks());
+        }
+        changed
+    }
+
     /// Keep the Explorer's non-OUTLINE stacked sub-views current: re-project the
     /// OPEN EDITORS list from the tabs, kick off the TIMELINE / DEPENDENCIES
     /// background fetches when their input (active file / workspace root) changed,
@@ -671,7 +801,7 @@ impl App {
     /// `cargo metadata`) runs on spawned threads — never on this tick.
     #[inline(never)]
     pub(super) fn sync_explorer_panels(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_tree_symlink_targets();
 
         // --- OPEN EDITORS: a pure projection of the focused group's tabs,
         // rebuilt only when what the rows are made of changed (#2062). ---
@@ -1561,6 +1691,16 @@ impl App {
         // events never get here: `FsWatch::drain` drops them (#898).
         if drain.got_any {
             self.reload_open_file_after_external_change();
+            if drain
+                .changed_files
+                .iter()
+                .chain(&drain.created_files)
+                .chain(&drain.moved_in)
+                .chain(&drain.vanished)
+                .any(|path| path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")))
+            {
+                self.refresh_open_tabs_editorconfig();
+            }
             // An open diff view follows the file the same way a buffer does
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.
@@ -1657,6 +1797,27 @@ impl App {
         }
     }
 
+    /// Click and Right preview while the tree keeps the keys. Double-click
+    /// and Enter pin the same tab and hand the keys to its editor or viewer.
+    pub(super) fn open_explorer_file(&mut self, path: &Path, pin: bool) {
+        let result = if pin {
+            self.editor.open_pinned(path)
+        } else {
+            self.editor.open_preview(path)
+        };
+        if let Err(e) = result {
+            self.status = format!("Error: {e}");
+            return;
+        }
+        self.sync_open_file_poll_mtime();
+        self.status = self.editor.status.clone();
+        // The editor otherwise has no visible rows when previewing over a
+        // maximized terminal, even though focus stays in the Explorer.
+        self.terminal_maximized = false;
+        self.explorer_preview_on_move = !pin;
+        self.focus_pane(if pin { Pane::Editor } else { Pane::Tree });
+    }
+
     pub(super) fn handle_tree_key(&mut self, key: KeyEvent) {
         // Delete key (or Cmd+Backspace) trashes every selected node.
         if is_delete_node_key(key) {
@@ -1691,18 +1852,27 @@ impl App {
         }
         let extending = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Up => {
-                if extending {
-                    self.tree.move_up_extend();
-                } else {
-                    self.tree.move_up();
+            KeyCode::Up | KeyCode::Down => {
+                let previous = self.tree.selected;
+                match (key.code, extending) {
+                    (KeyCode::Up, true) => self.tree.move_up_extend(),
+                    (KeyCode::Up, false) => self.tree.move_up(),
+                    (_, true) => self.tree.move_down_extend(),
+                    (_, false) => self.tree.move_down(),
                 }
-            }
-            KeyCode::Down => {
-                if extending {
-                    self.tree.move_down_extend();
-                } else {
-                    self.tree.move_down();
+                // Moving the selection never toggles folders. Shift is a
+                // range selection, so it leaves the preview alone.
+                if self.explorer_preview_on_move
+                    && key.modifiers.is_empty()
+                    && previous != self.tree.selected
+                    && let Some(file) = self
+                        .tree
+                        .nodes
+                        .get(self.tree.selected)
+                        .filter(|n| !n.is_dir)
+                        .map(|n| n.path.clone())
+                {
+                    self.open_explorer_file(&file, false);
                 }
             }
             KeyCode::PageUp => {
@@ -1735,37 +1905,8 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(path) = self.tree.activate() {
-                    // Ctrl+Enter is the primary "open in new tab" gesture — it
-                    // reaches the app on every terminal. Cmd+Enter is also
-                    // accepted but iTerm2 binds it to Toggle Fullscreen by
-                    // default and never forwards it to the app unless the user
-                    // has remapped that shortcut in iTerm Preferences →
-                    // Profiles → Keys.
-                    let in_new_tab = key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META,
-                    );
-                    let result = if in_new_tab {
-                        self.editor.open_pinned(&path)
-                    } else {
-                        self.editor.open_preview(&path)
-                    };
-                    match result {
-                        Ok(()) => {
-                            self.sync_open_file_poll_mtime();
-                            self.status = self.editor.status.clone();
-                            // Hand the keyboard to the editor, as VS Code does
-                            // on Enter. Without this every navigation key the
-                            // new tab defines is dead on arrival - arrows walk
-                            // the file list while a PDF sits frozen on page 1
-                            // and a spreadsheet never scrolls. Right-arrow
-                            // (below) is the gesture that previews *without*
-                            // leaving the tree.
-                            self.focus_pane(Pane::Editor);
-                        }
-                        Err(e) => {
-                            self.status = format!("Error: {e}");
-                        }
-                    }
+                    // Ctrl+Enter already opened to the side in the shortcut handler.
+                    self.open_explorer_file(&path, true);
                 }
             }
             KeyCode::Right => {
@@ -1777,16 +1918,7 @@ impl App {
                 if selected_is_dir {
                     self.tree.expand_selected();
                 } else if let Some(path) = self.tree.activate() {
-                    let result = self.editor.open_preview(&path);
-                    match result {
-                        Ok(()) => {
-                            self.sync_open_file_poll_mtime();
-                            self.status = self.editor.status.clone();
-                        }
-                        Err(e) => {
-                            self.status = format!("Error: {e}");
-                        }
-                    }
+                    self.open_explorer_file(&path, false);
                 }
             }
             KeyCode::Left => {
@@ -2286,6 +2418,8 @@ impl App {
         }
         self.tree.add_root(path.clone());
         crate::file_encoding::set_workspace_default(&path, self.files_encoding);
+        self.load_saved_python_interpreter_for_root(&path);
+        self.cache_python_status_for(&path);
         self.reload_project_snippets();
         self.git_extra
             .push((path.clone(), GitWorker::spawn(path.clone())));
@@ -2311,6 +2445,9 @@ impl App {
         self.tree.remove_root(&path);
         self.install_file_associations(self.files_associations.clone());
         crate::file_encoding::set_workspace_default(&path, None);
+        crate::python_env::clear_workspace(&path);
+        self.python_interpreters_by_root.remove(&path);
+        self.python_interpreter_statuses.remove(&path);
         self.snippets = load_all_snippets(self.roots.iter());
         // The removed folder's review queue goes with it (#345). Its rows
         // leave the tree, so no stale DOT renders — but the status chip
@@ -2510,6 +2647,9 @@ impl App {
     }
 
     fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
+        if self.tree.root != new_root {
+            self.run_debug.clear_repl();
+        }
         let leaving = agent_ledger_key(self.workspace_root());
         if self
             .pre_agent_jobs
@@ -2572,15 +2712,17 @@ impl App {
             crate::file_encoding::set_workspace_default(root, None);
             crate::python_env::clear_workspace(root);
         }
-        self.python_interpreters.clear();
+        self.python_interpreters_by_root.clear();
+        self.python_interpreter_statuses.clear();
         self.python_interpreter_status = String::from(" python3 ");
         self.python_interpreter_job = None;
         self.roots.replace_primary(new_root.clone());
         // The old repository's snippets go, the new one's apply (#1484).
         self.reload_project_snippets();
         self.load_saved_python_interpreter_for_root(&new_root);
+        self.cache_python_status_for(&new_root);
         if !cfg!(test) {
-            self.kick_python_interpreter_discovery();
+            self.kick_python_interpreter_discovery_for(&new_root);
         }
         // A panel the user never touched — the startup default, one unnamed
         // shell with no input ever typed and no launched program — is swapped
@@ -2760,10 +2902,49 @@ impl App {
             }
             return true;
         }
-        // Reveal in Finder is a local-macOS-only host bridge: on a remote SSH
-        // session croft runs on a headless host with no Finder, so the chord
-        // falls through there exactly as the menu entry is withheld.
-        if !self.session.is_remote && cfg!(target_os = "macos") && is_reveal_in_finder_key(key) {
+        if key.code == KeyCode::Enter
+            && key.modifiers == KeyModifiers::CONTROL
+            && let Some(file) = self
+                .tree
+                .nodes
+                .get(self.tree.selected)
+                .filter(|n| !n.is_dir)
+        {
+            self.open_file_to_side(file.path.clone());
+            return true;
+        }
+        // Copy Path (`Cmd+Opt+C` / `Ctrl+Alt+C`, or VS Code Linux `Shift+Alt+C`)
+        // and Copy Relative Path (`Cmd+Opt+Shift+C` / `Ctrl+Alt+Shift+C`) in
+        // the Explorer (#1028). Runs before `handle_tree_key` so plain Copy
+        // (`Cmd/Ctrl+C`) never swallows these chords.
+        let is_shift_alt_c = key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('c' | 'C'));
+        if is_copy_path_key(key) || is_shift_alt_c {
+            let paths = self.tree.action_paths();
+            self.copy_paths_to_clipboard(paths, false);
+            return true;
+        }
+        if is_copy_relative_path_key(key) {
+            let paths = self.tree.action_paths();
+            self.copy_paths_to_clipboard(paths, true);
+            return true;
+        }
+        // Find in Folder (`Shift+Alt+F`) on the selected Explorer folder (#1028).
+        if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('f' | 'F'))
+        {
+            if let Some(folder) = self.tree.nodes.get(self.tree.selected).filter(|n| n.is_dir) {
+                self.find_in_folder(folder.path.clone());
+            }
+            return true;
+        }
+        // Reveal in Finder (macOS) / Open Containing Folder (Linux) is a local
+        // host bridge: on a remote SSH session the chord falls through just as
+        // the menu entry is withheld (#1028).
+        if !self.session.is_remote
+            && cfg!(any(target_os = "macos", target_os = "linux"))
+            && is_reveal_in_finder_key(key)
+        {
             if let Some(path) = self.explorer_selected_path() {
                 self.reveal_in_finder(path);
             }
@@ -2808,6 +2989,65 @@ impl App {
             Some(n.path.clone())
         } else {
             None
+        }
+    }
+
+    /// A relative glob is readable for simple names in one root. A directory
+    /// URL keeps punctuation literal and distinguishes identically named
+    /// folders in different roots, including during Replace All (#1028).
+    pub(super) fn find_in_folder(&mut self, folder: PathBuf) {
+        let relative = folder
+            .strip_prefix(self.workspace_root())
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|s| {
+                !self.roots.is_multi()
+                    && s.trim_end() == *s
+                    && !s.contains([',', '*', '?', '[', ']', '{', '}', '\\', '\r', '\n'])
+            });
+        let include = match relative {
+            Some("") => String::new(),
+            Some(s) => format!("./{s}"),
+            None => match url::Url::from_directory_path(&folder) {
+                Ok(url) => url.into(),
+                Err(()) => {
+                    self.status = format!("Cannot scope search to {}", folder.display());
+                    return;
+                }
+            },
+        };
+        self.show_tree = true;
+        self.set_sidebar_view(SidebarView::Search);
+        self.focus_pane(Pane::Tree);
+        self.search.details_open = true;
+        self.search.seed(
+            self.search.query.clone(),
+            include,
+            self.search.exclude.clone(),
+        );
+        self.submit_search_query();
+        self.status = format!("Find in folder: {}", folder.display());
+    }
+
+    /// The clicked file's parent or the clicked directory, as resolved when
+    /// opening the menu. Don't fall back to another folder if it disappeared.
+    pub(super) fn open_in_integrated_terminal(&mut self, dir: PathBuf) {
+        if !dir.is_dir() {
+            self.status = format!("Folder no longer available: {}", dir.display());
+            return;
+        }
+        match PtyTerminal::new(&dir) {
+            Ok(term) => {
+                if self.terminal_session_unrestored {
+                    self.restore_terminal_session();
+                }
+                self.bottom_panel_tab = BottomPanelTab::Terminal;
+                self.insert_terminal(term);
+                self.terminal_status(format!("Opened terminal in {}", dir.display()));
+            }
+            Err(e) => {
+                self.status = format!("Failed to open terminal: {e}");
+            }
         }
     }
 

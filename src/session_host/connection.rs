@@ -12,6 +12,95 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// Minimum interval between `InputRejected` notices to the same read-only
+/// client so key-repeat or a paste burst never floods the control stream (#1044).
+const INPUT_REJECTED_COOLDOWN: Duration = Duration::from_millis(1000);
+
+/// Minimum interval between forwarded `RequestWrite` notifications from the
+/// same read-only client so repeated presses cannot spam the holder (#1044).
+const CONTROL_REQUEST_COOLDOWN: Duration = Duration::from_millis(1500);
+
+/// Whether raw bytes arriving from a read-only client represent an actionable
+/// user input (keystroke, paste, or button press) rather than passive terminal
+/// noise (focus in/out, mouse motion/release, or terminal query replies) (#1044).
+pub(super) fn is_actionable_input(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != 0x1b {
+            return true;
+        }
+        match bytes.get(i + 1) {
+            None => return true, // Lone ESC key.
+            Some(b'[') => {
+                // X10 / normal mouse: `ESC [ M <btn> <x> <y>` (6 bytes).
+                if bytes.get(i + 2) == Some(&b'M') {
+                    if i + 6 <= bytes.len() {
+                        let cb = bytes[i + 3].saturating_sub(32);
+                        let is_motion_or_release = (cb & 32) != 0 || (cb & 3) == 3;
+                        if !is_motion_or_release {
+                            return true;
+                        }
+                        i += 6;
+                        continue;
+                    }
+                    return false;
+                }
+                let Some(end_rel) = bytes[i + 2..]
+                    .iter()
+                    .position(|c| (0x40..=0x7e).contains(c))
+                else {
+                    return true;
+                };
+                let end = i + 2 + end_rel;
+                let params = &bytes[i + 2..end];
+                let final_byte = bytes[end];
+                let passive = match final_byte {
+                    // Focus in / focus out (`CSI I`, `CSI O`).
+                    b'I' | b'O' if params.is_empty() => true,
+                    // SGR mouse release (`CSI < ... m`) or motion (`CSI < b;x;y M` with bit 32).
+                    b'm' if params.starts_with(b"<") => true,
+                    b'M' if params.starts_with(b"<") => params[1..]
+                        .split(|&c| c == b';')
+                        .next()
+                        .and_then(|n| std::str::from_utf8(n).ok())
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|btn| (btn & 32) != 0),
+                    // Device attribute / cursor position / DSR / Kitty flag query replies.
+                    b'c' if params.starts_with(b"?") || params.starts_with(b">") => true,
+                    b'R' | b'n' => true,
+                    b'u' if params.starts_with(b"?") => true,
+                    _ => false,
+                };
+                if !passive {
+                    return true;
+                }
+                i = end + 1;
+            }
+            Some(b']') => {
+                // OSC reply (e.g. fg/bg color query): terminated by BEL or ST (`ESC \`).
+                let rest = &bytes[i + 2..];
+                let mut end = bytes.len();
+                let mut j = 0;
+                while j < rest.len() {
+                    if rest[j] == 0x07 {
+                        end = i + 2 + j + 1;
+                        break;
+                    }
+                    if rest[j] == 0x1b && rest.get(j + 1) == Some(&b'\\') {
+                        end = i + 2 + j + 2;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = end;
+            }
+            Some(_) => return true,
+        }
+    }
+    false
+}
+
 /// Serve one client connection until it detaches or its socket dies.
 pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
     let tx = match stream.try_clone() {
@@ -23,6 +112,8 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
     let mut my_id: Option<u64> = None;
     let mut privileged = false;
     let mut detached_deliberately = false;
+    let mut last_rejected: Option<Instant> = None;
+    let mut last_control_request: Option<Instant> = None;
     'conn: loop {
         let n = match stream.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -34,10 +125,14 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                     if my_id.is_none() && token == host.token =>
                 {
                     privileged = true;
-                    host.privileged.lock().unwrap().push(Arc::clone(&tx));
-                    // Catch the channel up on who is currently typing: a
-                    // writer change announced before this registration would
-                    // otherwise never be repeated for the same writer.
+                    let pending_requests = {
+                        let mut channels = host.privileged.lock().unwrap();
+                        channels.push(Arc::clone(&tx));
+                        host.pending_control_requests.lock().unwrap().clone()
+                    };
+                    // Catch the channel up on who is currently typing and any
+                    // pending write-control requests: events announced before
+                    // this registration would otherwise never be repeated.
                     let current = *host.last_writer.lock().unwrap();
                     if let Some(id) = current {
                         write_frame_bounded(
@@ -45,6 +140,15 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                             &encode_control_frame(&Control::Typing { id }),
                             Instant::now() + WRITE_FRAME_DEADLINE,
                         );
+                    }
+                    for (id, name) in pending_requests {
+                        if !write_frame_bounded(
+                            &mut tx.lock().unwrap(),
+                            &encode_control_frame(&Control::WriteRequested { id, name }),
+                            Instant::now() + WRITE_FRAME_DEADLINE,
+                        ) {
+                            break;
+                        }
                     }
                 }
                 Frame::Control(Control::SilentObserve { client_id, repaint })
@@ -115,6 +219,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                     }
                     my_id = Some(id);
                     for ghost in displaced {
+                        clear_pending_control_request(host, ghost.id);
                         ghost.outbox.kill();
                         shutdown_now(ghost.fd);
                     }
@@ -220,6 +325,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                                 cols: pty_cols,
                                 rows: pty_rows,
                             }));
+                            outbox.push(&encode_control_frame(&Control::SelfRole { id, control }));
                             clients.push(Client {
                                 id,
                                 name,
@@ -253,6 +359,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                     // ghost's client thread so it deregisters (finding
                     // itself already gone) rather than lingering.
                     for ghost in displaced {
+                        clear_pending_control_request(host, ghost.id);
                         ghost.outbox.kill();
                         shutdown_now(ghost.fd);
                     }
@@ -261,9 +368,13 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                 }
                 Frame::Bytes(bytes) => {
                     let Some(id) = my_id else { continue };
-                    let (has_control, cleared_outboxes) = {
+                    let (has_control, cleared_outboxes, my_outbox) = {
                         let mut clients = host.clients.lock().unwrap();
-                        let has_control = clients.iter().any(|c| c.id == id && c.control);
+                        let Some(me) = clients.iter().find(|c| c.id == id && !c.silent) else {
+                            continue;
+                        };
+                        let has_control = me.control;
+                        let my_outbox = (!has_control).then(|| Arc::clone(&me.outbox));
                         let mut cleared = Vec::new();
                         if has_control {
                             for c in clients.iter_mut() {
@@ -280,7 +391,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                                 }
                             }
                         }
-                        (has_control, cleared)
+                        (has_control, cleared, my_outbox)
                     };
                     if !cleared_outboxes.is_empty() {
                         apply_winsize(host, false);
@@ -301,6 +412,12 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         if pty.write_all(&bytes).and_then(|_| pty.flush()).is_err() {
                             break 'conn;
                         }
+                    } else if is_actionable_input(&bytes)
+                        && last_rejected.is_none_or(|t| t.elapsed() >= INPUT_REJECTED_COOLDOWN)
+                        && let Some(outbox) = my_outbox
+                    {
+                        last_rejected = Some(Instant::now());
+                        outbox.push(&encode_control_frame(&Control::InputRejected));
                     }
                 }
                 Frame::Control(Control::Resize { cols, rows }) => {
@@ -336,13 +453,21 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                                 let was_control = c.control;
                                 c.owner = true;
                                 c.control = true;
+                                if !was_control {
+                                    c.outbox.push(&encode_control_frame(&Control::SelfRole {
+                                        id,
+                                        control: true,
+                                    }));
+                                }
                                 !was_control
                             }
                             None => false,
                         }
                     };
                     if changed {
+                        clear_pending_control_request(host, id);
                         update_presence(host);
+                        apply_winsize(host, true);
                     }
                 }
                 Frame::Control(Control::SetSizeMode { active }) => {
@@ -415,6 +540,34 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         break 'conn;
                     }
                 }
+                Frame::Control(Control::RequestWrite) => {
+                    let Some(id) = my_id else { continue };
+                    let snapshot = {
+                        let clients = host.clients.lock().unwrap();
+                        let any_holder = clients.iter().any(|c| c.control);
+                        clients
+                            .iter()
+                            .find(|c| c.id == id && !c.silent)
+                            .map(|c| (c.name.clone(), c.control, Arc::clone(&c.outbox), any_holder))
+                    };
+                    let Some((name, already_has_control, outbox, any_holder)) = snapshot else {
+                        continue;
+                    };
+                    if already_has_control {
+                        continue;
+                    }
+                    if !any_holder {
+                        set_control(host, false, my_id, id, true);
+                    } else if last_control_request
+                        .is_none_or(|t| t.elapsed() >= CONTROL_REQUEST_COOLDOWN)
+                    {
+                        last_control_request = Some(Instant::now());
+                        record_and_notify_control_request(host, id, name, &outbox);
+                    }
+                }
+                Frame::Control(Control::DenyWrite { id: target }) => {
+                    deny_control_request(host, privileged, my_id, target);
+                }
                 _ => {}
             }
         }
@@ -441,6 +594,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                 && !host.swapping.load(Ordering::SeqCst);
             (was_silent, should_end)
         };
+        clear_pending_control_request(host, id);
         if !was_silent {
             apply_winsize(host, false);
             update_presence(host);
@@ -463,11 +617,41 @@ pub(super) fn announce_typing(host: &Host, id: u64) {
         *last = Some(id);
     }
     let frame = encode_control_frame(&Control::Typing { id });
+    notify_privileged(host, &frame);
+}
+
+/// Forward a control frame to all authenticated privileged channels, dropping
+/// any channel whose bounded write times out or fails (#228, #1044).
+pub(super) fn notify_privileged(host: &Host, frame: &[u8]) {
     let mut channels = host.privileged.lock().unwrap();
-    // Bounded, like every other server-originated write (#228): this sits
-    // directly in front of the PTY write on the keystroke path, so an inner
-    // channel that stopped draining would otherwise block the typing client
-    // forever on a plain `write_all`.
+    channels.retain(|tx| {
+        write_frame_bounded(
+            &mut tx.lock().unwrap(),
+            frame,
+            Instant::now() + WRITE_FRAME_DEADLINE,
+        )
+    });
+}
+
+/// Record a pending write-control request, queue the guest's `RequestPending`
+/// acknowledgement, and broadcast `WriteRequested` under `privileged` so a
+/// concurrently registering `Control::Inner` channel receives the request
+/// exactly once and no fast denial/grant can outrace `RequestPending` (#1044).
+fn record_and_notify_control_request(host: &Host, id: u64, name: String, outbox: &Outbox) {
+    let frame = encode_control_frame(&Control::WriteRequested {
+        id,
+        name: name.clone(),
+    });
+    let mut channels = host.privileged.lock().unwrap();
+    {
+        let mut pending = host.pending_control_requests.lock().unwrap();
+        if let Some(entry) = pending.iter_mut().find(|(pid, _)| *pid == id) {
+            entry.1 = name;
+        } else {
+            pending.push((id, name));
+        }
+    }
+    outbox.push(&encode_control_frame(&Control::RequestPending));
     channels.retain(|tx| {
         write_frame_bounded(
             &mut tx.lock().unwrap(),
@@ -475,6 +659,40 @@ pub(super) fn announce_typing(host: &Host, id: u64) {
             Instant::now() + WRITE_FRAME_DEADLINE,
         )
     });
+}
+
+/// Drop any pending write-control request for `id` once granted, denied, or
+/// disconnected (#1044).
+fn clear_pending_control_request(host: &Host, id: u64) {
+    host.pending_control_requests
+        .lock()
+        .unwrap()
+        .retain(|(pid, _)| *pid != id);
+}
+
+/// Notify `target` that its write-control request was denied (#1044).
+pub(super) fn deny_control_request(
+    host: &Host,
+    privileged: bool,
+    requester: Option<u64>,
+    target: u64,
+) {
+    let outbox = {
+        let clients = host.clients.lock().unwrap();
+        let allowed = privileged
+            || requester.is_some_and(|id| clients.iter().any(|c| c.id == id && c.control));
+        if !allowed {
+            return;
+        }
+        clients
+            .iter()
+            .find(|c| c.id == target && !c.silent && !c.control)
+            .map(|c| Arc::clone(&c.outbox))
+    };
+    clear_pending_control_request(host, target);
+    if let Some(outbox) = outbox {
+        outbox.push(&encode_control_frame(&Control::RequestDenied));
+    }
 }
 
 /// Grant or revoke write control on `target`, but only when the requester
@@ -492,29 +710,41 @@ pub(super) fn set_control(
     target: u64,
     grant: bool,
 ) {
-    let changed = {
+    {
         let mut clients = host.clients.lock().unwrap();
-        let allowed = control_change_allowed(
+        if !control_change_allowed(
             privileged,
             requester,
             target,
             grant,
             clients.iter().map(|c| (c.id, c.control)),
-        );
-        if !allowed {
-            false
-        } else {
-            match clients.iter_mut().find(|c| c.id == target) {
-                Some(c) if c.control != grant => {
-                    c.control = grant;
-                    true
-                }
-                _ => false,
-            }
+        ) {
+            return;
         }
-    };
-    if changed {
-        update_presence(host);
+        let Some(client) = clients.iter_mut().find(|c| c.id == target && !c.silent) else {
+            return;
+        };
+        if client.control == grant {
+            return;
+        }
+        client.control = grant;
+        // Queue role changes in the same order as the roster mutations.
+        // The outbox writer does the actual socket I/O outside the lock.
+        client
+            .outbox
+            .push(&encode_control_frame(&Control::SelfRole {
+                id: target,
+                control: grant,
+            }));
+    }
+    if grant {
+        clear_pending_control_request(host, target);
+    }
+    update_presence(host);
+    if grant {
+        // Force a clean inner-croft repaint so any client-side read-only
+        // banner on the newly granted terminal clears immediately (#1044).
+        apply_winsize(host, true);
     }
 }
 

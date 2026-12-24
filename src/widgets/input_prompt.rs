@@ -217,6 +217,12 @@ pub enum InputPurpose {
         remote: String,
         name: String,
     },
+    /// Confirm force-deleting unmerged local branch `name` (`git branch -D`, #988).
+    ForceDeleteBranch {
+        root: std::path::PathBuf,
+        name: String,
+        tip: String,
+    },
     /// Add a debugger watch expression (#112): submitting appends it to the
     /// App's watch list and re-evaluates at the current stop.
     AddWatch,

@@ -50,6 +50,11 @@
   var imagesEl = document.getElementById('images');
   var input = document.getElementById('input');
   var banner = document.getElementById('banner');
+  var roBar = document.getElementById('ro-bar');
+  var roText = document.getElementById('ro-text');
+  var roBtn = document.getElementById('ro-btn');
+  var roDetach = document.getElementById('ro-detach');
+  var retryTimer = null;
   var ctx = canvas.getContext('2d', { alpha: false });
 
   var cell = { w: 8, h: 16 };
@@ -224,6 +229,71 @@
     if (socket && socket.readyState === 1) socket.send(JSON.stringify(msg));
   }
 
+  var hasControl = null;
+  var controlRequested = false;
+  var roFlashTimer = null;
+  var roChordArmed = false;
+  var roChordTimer = null;
+
+  function showReadOnly(text, btnLabel, btnDisabled, flash) {
+    if (!roBar) return;
+    roText.textContent = text;
+    roBtn.textContent = btnLabel || 'Request control';
+    roBtn.disabled = !!btnDisabled;
+    roBar.hidden = false;
+    if (flash) {
+      roBar.classList.add('flash');
+      clearTimeout(roFlashTimer);
+      roFlashTimer = setTimeout(function () { roBar.classList.remove('flash'); }, 900);
+    }
+  }
+
+  function hideReadOnly() {
+    clearTimeout(retryTimer);
+    if (!roBar) return;
+    roBar.hidden = true;
+    roBar.classList.remove('flash');
+    clearTimeout(roFlashTimer);
+    roChordArmed = false;
+    clearTimeout(roChordTimer);
+  }
+
+  function detachObserver() {
+    if (hasControl !== false || !socket) return;
+    control({ t: 'detach' });
+    hideReadOnly();
+    notice('Detached. Reload to reconnect.');
+    socket.close();
+  }
+
+  // The holder can dismiss a picker without answering. A retry stays
+  // available then, without repeatedly sending requests on a timer.
+  function awaitingControl() {
+    controlRequested = true;
+    showReadOnly('View only · Waiting for the holder', 'Requested…', true, false);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(function () {
+      if (hasControl !== false || !controlRequested) return;
+      controlRequested = false;
+      showReadOnly('View only · No response yet', 'Request again', false, false);
+    }, 10000);
+  }
+
+  function requestControl() {
+    if (hasControl !== false || controlRequested) return;
+    control({ t: 'request_control' });
+    awaitingControl();
+    input.focus();
+  }
+
+  if (roDetach) roDetach.addEventListener('click', detachObserver);
+  if (roBtn) {
+    roBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      requestControl();
+    });
+  }
+
   function notice(text, ms) {
     banner.textContent = text;
     banner.hidden = !text;
@@ -240,6 +310,9 @@
     socket.binaryType = 'arraybuffer';
     socket.onopen = function () {
       notice('');
+      hasControl = null;
+      controlRequested = false;
+      hideReadOnly();
       control({ t: 'hello', name: 'browser', cols: term.cols, rows: term.rows });
       input.focus();
     };
@@ -247,9 +320,36 @@
       if (typeof ev.data !== 'string') { term.write(new Uint8Array(ev.data)); return; }
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (msg.t === 'exit') notice('The session ended.');
+      if (msg.t === 'exit') {
+        controlRequested = false;
+        hideReadOnly();
+        notice('The session ended.');
+      } else if (msg.t === 'self_role') {
+        hasControl = !!msg.control;
+        controlRequested = false;
+        if (hasControl) {
+          hideReadOnly();
+          input.focus();
+        } else {
+          showReadOnly('View only · Ctrl+K A or Cmd+K A to request control', 'Request control', false, false);
+        }
+      } else if (msg.t === 'input_rejected' && hasControl === false) {
+        if (controlRequested) {
+          showReadOnly('View only · Waiting for the holder', 'Requested…', true, true);
+        } else {
+          showReadOnly('View only · Input ignored · Request control to type', 'Request control', false, true);
+        }
+      } else if (msg.t === 'control_request_pending' && hasControl === false) {
+        awaitingControl();
+      } else if (msg.t === 'control_denied' && hasControl === false) {
+        controlRequested = false;
+        clearTimeout(retryTimer);
+        showReadOnly('View only · Request denied', 'Request control', false, true);
+      }
     };
     socket.onclose = function () {
+      controlRequested = false;
+      hideReadOnly();
       if (banner.hidden) notice('Disconnected from the session. Reload to reconnect.');
     };
   }
@@ -264,6 +364,31 @@
 
   input.addEventListener('keydown', function (ev) {
     if (ev.isComposing || composing) return;
+    // Read-only participant control chord: Cmd+K A / Ctrl+K A requests write control (#1044).
+    if (hasControl === false) {
+      var k = (ev.key || '').toLowerCase();
+      if (roChordArmed && (k === 'shift' || k === 'control' || k === 'meta')) return;
+      if (roChordArmed) {
+        roChordArmed = false;
+        clearTimeout(roChordTimer);
+        if (k === 'q' && ev.shiftKey) {
+          ev.preventDefault();
+          detachObserver();
+          return;
+        }
+        if (k === 'a') {
+          ev.preventDefault();
+          requestControl();
+          return;
+        }
+      } else if (k === 'k' && (ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey) {
+        ev.preventDefault();
+        roChordArmed = true;
+        clearTimeout(roChordTimer);
+        roChordTimer = setTimeout(function () { roChordArmed = false; }, 1200);
+        return;
+      }
+    }
     // Leave platform paste chords to the browser so its `paste` event delivers
     // the browser's clipboard instead of asking the server for its own (#1116).
     if (T.isPasteShortcut(ev, isMac)) return;

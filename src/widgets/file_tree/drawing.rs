@@ -29,8 +29,11 @@ impl<'a> RowPainter<'a> {
     }
 
     /// [`Self::put`] for a name: when it doesn't fit, the last visible cell
-    /// becomes `…`. Returns whether the name was clipped.
-    fn put_name(&mut self, text: &str, style: Style) -> bool {
+    /// becomes `…`. `keep` cells stay free after it for a badge the row
+    /// still has to show. Returns whether the name was clipped.
+    fn put_name(&mut self, text: &str, style: Style, keep: usize) -> bool {
+        let held = if self.remaining > keep { keep } else { 0 };
+        self.remaining -= held;
         let clipped =
             self.remaining > 0 && unicode_width::UnicodeWidthStr::width(text) > self.remaining;
         self.put(text, style);
@@ -38,6 +41,7 @@ impl<'a> RowPainter<'a> {
             let x = self.x - 1;
             self.buf.set_string(x, self.y, "\u{2026}", style);
         }
+        self.remaining += held;
         clipped
     }
 
@@ -389,9 +393,15 @@ impl FileTree {
 
             let name = node.label_cow();
             // Git-ignored and changed rows colour the *name* only — icons
-            // keep their color, matching VS Code's git decorations.
-            let name_fg = self.name_fg_with(cx, &node.path, is_ignored, git_dec);
+            // keep their color, matching VS Code's git decorations. Dangling
+            // symlinks render dimmed (#985).
+            let name_fg = if node.symlink == Some(LinkState::Broken) {
+                mark_fg
+            } else {
+                self.name_fg_with(cx, &node.path, is_ignored, git_dec)
+            };
 
+            let link_cells = if node.symlink.is_some() { 2 } else { 0 };
             if node.is_dir {
                 let chev = crate::widgets::surface::chevron(cx.theme, node.expanded);
                 let icon = if node.expanded {
@@ -413,8 +423,11 @@ impl FileTree {
                 } else {
                     Style::default().fg(name_fg).add_modifier(Modifier::BOLD)
                 };
-                if painter.put_name(&name, base) {
+                if painter.put_name(&name, base, link_cells) {
                     clipped.push(node.path.clone());
+                }
+                if node.symlink.is_some() {
+                    painter.put(" \u{21aa}", Style::default().fg(mark_fg));
                 }
                 // A collapsed folder hiding an unreviewed agent write shows a
                 // dimmer copy of the file dot (#345), so the lane's changes
@@ -444,8 +457,11 @@ impl FileTree {
                 let icon_style = Style::default().fg(cx.theme.icon_fg(icon.color));
                 painter.put_char(icon.glyph, icon_style);
                 painter.put(" ", icon_style);
-                if painter.put_name(&name, Style::default().fg(name_fg)) {
+                if painter.put_name(&name, Style::default().fg(name_fg), link_cells) {
                     clipped.push(node.path.clone());
+                }
+                if node.symlink.is_some() {
+                    painter.put(" \u{21aa}", Style::default().fg(mark_fg));
                 }
                 // The agent-lane dot (#345), AFTER the name rather than
                 // before it: a leading marker would shift every name in the

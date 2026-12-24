@@ -74,6 +74,8 @@ pub use roster::sole_detach_target;
 pub use roster::stale_client_notice;
 pub use roster::stale_client_notice_on_change;
 use roster::*;
+pub(crate) use server::ShutdownSignal;
+pub(crate) use server::accept_loop;
 pub use server::serve_with_options;
 #[cfg(test)]
 pub(crate) use server::serve_with_token;
@@ -207,6 +209,11 @@ struct Host {
     /// Which client's input last reached the PTY, to send [`Control::Typing`]
     /// only on writer changes.
     last_writer: Mutex<Option<u64>>,
+    /// Unresolved write-control requests (`(client_id, name)`), replayed to
+    /// newly registered privileged channels so requests arriving before inner
+    /// croft's channel finishes authenticating are never dropped (#1044).
+    /// Always acquired after `privileged` when both locks are taken.
+    pending_control_requests: Mutex<Vec<(u64, String)>>,
     /// Latched once this host has committed to replacing its own process
     /// image (#238). Every connection it has accepted dies at that `exec`,
     /// so from the latch on, a newly accepted client is told to reconnect
@@ -223,6 +230,9 @@ struct Host {
     /// so once the swap observes this empty while holding that lock, no
     /// further goodbye can appear before the exec.
     farewells: Mutex<Vec<(Arc<Outbox>, u64)>>,
+    /// Signals host teardown to background watcher and kill-escalation threads
+    /// so they exit immediately once the inner child has been reaped.
+    shutdown: ShutdownSignal,
 }
 
 /// The inner croft's privileged handle to its session host: lets the
@@ -231,8 +241,11 @@ struct Host {
 /// which the app already polls.
 pub struct InnerChannel {
     stream: UnixStream,
-    /// Decoder for host frames (typing attribution) on this channel.
+    /// Decoder for host frames (typing attribution and control requests) on
+    /// this channel.
     reader: FrameReader,
+    /// Pending write-control requests drained alongside typing frames (#1044).
+    pending_control_requests: std::collections::VecDeque<(u64, String)>,
     /// The stream reported EOF or a fatal error: the host this channel
     /// authenticated to is gone (killed, or swapped to a successor image,
     /// #238). The app revives a dead channel by connecting again.

@@ -55,6 +55,9 @@ pub struct HttpRequest {
     pub line: usize,
     /// One past the last row of the block.
     pub end: usize,
+    /// Per-request timeout override from a `# @timeout <secs>` / `// @timeout <secs>`
+    /// comment in the block header (`Some(0)` disables the timeout, #1086).
+    pub timeout_secs: Option<u64>,
 }
 
 /// Whether `path` is a request file this module owns.
@@ -157,9 +160,62 @@ pub fn variables(text: &str, env: BTreeMap<String, String>) -> BTreeMap<String, 
     vars
 }
 
+/// Per-request timeout directive (`# @timeout 120`, `// @timeout 0`,
+/// `# @timeout 45s`, `# @timeout=120`) in a comment line above the request line
+/// (#1086). Returns `Some(secs)` (`0` means no timeout), or `None` if the line
+/// is not a valid `@timeout` directive.
+fn timeout_directive(line: &str) -> Option<u64> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("###") {
+        return None;
+    }
+    let body = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("//"))?
+        .trim();
+    let (directive, rest) = body.split_at_checked("@timeout".len())?;
+    if !directive.eq_ignore_ascii_case("@timeout") {
+        return None;
+    }
+    let val = if let Some(after_eq) = rest.trim_start().strip_prefix('=') {
+        after_eq.trim()
+    } else if rest.starts_with(char::is_whitespace) {
+        rest.trim()
+    } else {
+        return None;
+    };
+    let token = val.split_whitespace().next()?;
+    let num = token
+        .strip_suffix('s')
+        .or_else(|| token.strip_suffix('S'))
+        .unwrap_or(token);
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num.parse::<u64>().ok()
+}
+
+/// Resolve the timeout for one `.http` send (#1086): a per-request `# @timeout`
+/// comment wins over the `http_request_timeout_secs` setting, which wins over
+/// [`REQUEST_TIMEOUT`] (30 s). `0` disables the timeout (`None`).
+pub fn effective_timeout(
+    request_override: Option<u64>,
+    setting_secs: Option<u64>,
+) -> Option<Duration> {
+    let secs = request_override
+        .or(setting_secs)
+        .unwrap_or(REQUEST_TIMEOUT.as_secs());
+    // Keep malformed values out of Instant arithmetic and socket timeouts.
+    (secs > 0).then(|| Duration::from_secs(secs.min(86_400)))
+}
+
 fn parse_block(lines: &[&str], start: usize, end: usize) -> Option<HttpRequest> {
     // Skip the separator, blanks, comments and variables to the request line.
     let mut i = request_row(lines, start, end)?;
+    let timeout_secs = lines[start..i]
+        .iter()
+        .rev()
+        .find_map(|line| timeout_directive(line));
     let line_row = i;
     let mut parts = lines[i].split_whitespace();
     let first = parts.next()?;
@@ -211,6 +267,7 @@ fn parse_block(lines: &[&str], start: usize, end: usize) -> Option<HttpRequest> 
         start,
         line: line_row,
         end,
+        timeout_secs,
     })
 }
 
@@ -538,13 +595,48 @@ fn decode_content_encoding(
     Some((current, truncated))
 }
 
+/// Format a timeout duration for status-bar errors (`30 s`, `1.5 s`, `250 ms`).
+fn format_timeout(d: Duration) -> String {
+    if d.subsec_millis() == 0 {
+        format!("{} s", d.as_secs())
+    } else if d.as_secs() == 0 {
+        format!("{} ms", d.as_millis())
+    } else {
+        format!("{:.1} s", d.as_secs_f64())
+    }
+}
+
+/// Report the configured deadline without forwarding a resolved URI or
+/// credentials. Body readers wrap ureq timeouts in an I/O error, which
+/// `ureq::Error::from` unwraps before this check.
+fn request_error(err: ureq::Error, timeout: Option<Duration>) -> String {
+    if matches!(err, ureq::Error::Timeout(_))
+        || matches!(&err, ureq::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock))
+    {
+        return match timeout {
+            Some(dur) => format!("timed out after {}", format_timeout(dur)),
+            None => String::from("timed out"),
+        };
+    }
+    crate::net::error_kind(&err)
+}
+
 /// Send `req` and read the response, on the caller's thread (the app runs
 /// this on a worker). A non-2xx status is a RESPONSE, not an error; only a
-/// transport failure (refused, DNS, TLS, timeout) is `Err`.
-pub fn send(req: &ResolvedRequest, timeout: Duration) -> Result<HttpResponse, String> {
+/// transport failure (refused, DNS, TLS, timeout) is `Err`. `timeout = None`
+/// imposes no client-side timeout (#1086).
+pub fn send(
+    req: &ResolvedRequest,
+    timeout: Option<Duration>,
+    cancel: crate::net::RequestCancel,
+) -> Result<HttpResponse, String> {
     use std::io::Read;
-    let agent = crate::net::builder(&req.url)
-        .timeout(timeout)
+
+    let mut agent = crate::net::builder(&req.url).cancellable(cancel);
+    if let Some(limit) = timeout {
+        agent = agent.timeout(limit);
+    }
+    let agent = agent
         .redirects(4)
         .http_status_as_error(false)
         .allow_non_standard_methods(true)
@@ -582,13 +674,7 @@ pub fn send(req: &ResolvedRequest, timeout: Duration) -> Result<HttpResponse, St
             agent.run(http_req)
         }
     };
-    let resp = match result {
-        Ok(resp) => resp,
-        // The KIND only, never the Display: ureq's error Display may include
-        // the resolved URL, and a `?api_key={{token}}` request must never
-        // print the substituted secret into the status line on failure.
-        Err(e) => return Err(crate::net::error_kind(&e)),
-    };
+    let resp = result.map_err(|e| request_error(e, timeout))?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let status = resp.status().as_u16();
     let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
@@ -607,7 +693,7 @@ pub fn send(req: &ResolvedRequest, timeout: Duration) -> Result<HttpResponse, St
         .take(RESPONSE_CAP_BYTES as u64 + 1);
     reader
         .read_to_end(&mut body)
-        .map_err(|e| format!("reading the response body: {e}"))?;
+        .map_err(|e| request_error(e.into(), timeout))?;
     let mut truncated = body.len() > RESPONSE_CAP_BYTES;
     body.truncate(RESPONSE_CAP_BYTES);
     // Decode `Content-Encoding: gzip` / `deflate` while keeping the header in
@@ -1053,6 +1139,7 @@ DELETE {{host}}/users/1\n";
             start: 0,
             line: 0,
             end: 1,
+            timeout_secs: None,
         };
         let (_, missing) = resolve(&dup_req, &BTreeMap::new());
         assert_eq!(missing, ["tok", "host"]);
@@ -1291,6 +1378,119 @@ DELETE {{host}}/users/1\n";
         );
     }
 
+    /// #1086: `# @timeout <secs>` overrides the configured and default
+    /// timeouts, and `0` disables the timeout altogether.
+    #[test]
+    fn timeout_directive_and_effective_timeout_precedence() {
+        let text = "\
+### Slow export
+# @timeout 120
+GET http://example.test/export
+
+### Unlimited
+// @timeout 0
+GET http://example.test/stream
+
+### Suffix and equals
+# @timeout = 45s
+# @timeout not-a-number
+GET http://example.test/report
+
+### Default
+GET http://example.test/fast
+";
+        let reqs = parse_requests(text);
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].timeout_secs, Some(120));
+        assert_eq!(reqs[1].timeout_secs, Some(0));
+        assert_eq!(reqs[2].timeout_secs, Some(45));
+        assert_eq!(reqs[3].timeout_secs, None);
+
+        assert_eq!(effective_timeout(None, None), Some(Duration::from_secs(30)));
+        assert_eq!(
+            effective_timeout(None, Some(90)),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(effective_timeout(None, Some(0)), None);
+        assert_eq!(
+            effective_timeout(Some(120), Some(10)),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(effective_timeout(Some(0), Some(10)), None);
+        assert_eq!(
+            effective_timeout(Some(u64::MAX), None),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(timeout_directive("# @timeoutxyz 1"), None);
+        assert_eq!(timeout_directive("// @TIMEOUT=15"), Some(15));
+        assert_eq!(timeout_directive("# @timeout -1"), None);
+        assert_eq!(timeout_directive("# @time界out 1"), None);
+    }
+
+    /// Cancelling a pending request before the worker gets to the
+    /// connector must not send the request later.
+    #[test]
+    fn cancel_before_connect_prevents_the_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let req = ResolvedRequest {
+            method: String::from("GET"),
+            url: format!("http://{}/never", listener.local_addr().unwrap()),
+            headers: Vec::new(),
+            body: None,
+        };
+        let cancel = crate::net::RequestCancel::default();
+        cancel.cancel();
+        assert!(send(&req, Some(Duration::from_secs(1)), cancel).is_err());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    /// #1086: a timed-out request says it timed out (naming the limit, never
+    /// "Network Error" and never leaking the resolved URL), and `timeout = None`
+    /// lets a slow response succeed.
+    #[test]
+    fn timeout_reports_timeout_without_leaking_url_and_none_allows_slow_reply() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(350));
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let req = ResolvedRequest {
+            method: String::from("GET"),
+            url: format!("http://127.0.0.1:{port}/slow?api_key=super-secret-value"),
+            headers: Vec::new(),
+            body: None,
+        };
+        let err = send(&req, Some(Duration::from_millis(120)), Default::default()).unwrap_err();
+        assert!(
+            err.contains("timed out after 120 ms"),
+            "timeout must say so explicitly, got: {err}"
+        );
+        assert!(
+            !err.contains("super-secret-value"),
+            "timeout error must never leak the URL or query secrets: {err}"
+        );
+
+        let ok =
+            send(&req, None, Default::default()).expect("None timeout lets the slow server reply");
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, b"ok");
+    }
+
     /// #1085: `charset=` in `Content-Type` decodes non-UTF-8 text cleanly via
     /// `encoding_rs`, while undeclared non-UTF-8 bytes stay raw in
     /// `response_doc_bytes` instead of baking in U+FFFD (`EF BF BD`).
@@ -1357,7 +1557,8 @@ DELETE {{host}}/users/1\n";
                 headers: Vec::new(),
                 body: None,
             },
-            Duration::from_secs(10),
+            Some(Duration::from_secs(10)),
+            Default::default(),
         )
         .unwrap();
         let cookies: Vec<_> = resp
@@ -1387,7 +1588,8 @@ DELETE {{host}}/users/1\n";
                 headers: vec![(String::from("Accept-Encoding"), String::from("gzip"))],
                 body: None,
             },
-            Duration::from_secs(10),
+            Some(Duration::from_secs(10)),
+            Default::default(),
         )
         .unwrap();
         assert_eq!(resp.body, payload);

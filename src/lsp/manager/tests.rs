@@ -8,6 +8,17 @@ use lsp_types::{
 use std::time::{Duration, Instant};
 
 impl LspManager {
+    /// Exercise the app-to-server request and resolve cycle with a single
+    /// isolated server instead of spawning any installed Python tools.
+    pub(crate) fn set_python_stub_for_test(&self, root: &Path, body: &str) -> bool {
+        let Some(python) = python_for_stub_server() else {
+            return false;
+        };
+        let registry = python_stub_worker(&python, root, "stub", body).registry;
+        self.cmd_tx.send(Cmd::ReplaceRegistry { registry }).unwrap();
+        true
+    }
+
     /// Test seam for App-level completion tests: swap the completion
     /// reply channel for one the test holds, so a reply lands in
     /// `drain_completion` at a chosen moment, as a slow server's does.
@@ -143,6 +154,8 @@ fn test_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
     let (progress_tx, _prog_rx) = std_mpsc::channel();
     WorkerState {
         workspace_root: root.to_path_buf(),
+        eslint: Default::default(),
+        settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
         clients: HashMap::new(),
@@ -151,6 +164,7 @@ fn test_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
         diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        workspace_report_tx: std_mpsc::channel().0,
         diagnostics_tx,
         progress_tx,
         restarts: ServerRestarts::default(),
@@ -167,6 +181,8 @@ async fn spawn_stub_client(config: &ServerConfig, root: &Path) -> LspClient {
         config,
         root,
         build_client_capabilities(),
+        None,
+        None,
         &[],
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
@@ -288,6 +304,94 @@ fn an_associated_file_gets_its_associations_server() {
         crate::lsp::languages::resolve("go"),
         "an unassociated file keeps its extension's server"
     );
+}
+
+/// A settings push can trigger an immediate pull. The latter must see
+/// that same snapshot, including after a layer is removed.
+#[test]
+fn per_server_configuration_live_reload_and_yaml_style_missing_sections() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let registry=python_stub_worker(&python,&root,"configured",r#"
+import pathlib
+out = open(pathlib.Path(__file__).with_suffix(".log"), "a")
+counter = 0
+while (m := read_msg()) is not None:
+    method = m.get("method")
+    params = m.get("params", {})
+    if method == "initialize":
+        caps = params["capabilities"]["workspace"]
+        assert caps["configuration"] and caps["didChangeConfiguration"]["dynamicRegistration"]
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"capabilities":{}}})
+    elif method == "initialized":
+        send({"jsonrpc":"2.0","id":100,"method":"client/registerCapability","params":{"registrations":[{"id":"cfg","method":"workspace/didChangeConfiguration"}]}})
+    elif method == "workspace/didChangeConfiguration":
+        counter += 1
+        print(json.dumps(["push",params["settings"]]),file=out,flush=True)
+        items = [{"section":s} for s in ["yaml","http","[yaml]","editor","files","test.nested"]] + [{}]
+        send({"jsonrpc":"2.0","id":100+counter,"method":"workspace/configuration","params":{"items":items}})
+    elif method is None:
+        assert "error" not in m
+        if m["id"] != 100:
+            print(json.dumps(["pull",m["result"]]),file=out,flush=True)
+    elif method == "exit":
+        break
+    elif "id" in m:
+        send({"jsonrpc":"2.0","id":m["id"],"result":None})
+"#).registry;
+    let manager = LspManager::new(root.clone()).unwrap();
+    manager
+        .cmd_tx
+        .send(Cmd::ReplaceRegistry { registry })
+        .unwrap();
+    let log = root.join("configured.log");
+    let config = |s: serde_json::Value| {
+        let values = Arc::new(std::collections::BTreeMap::from([("configured".into(), s)]));
+        manager.configure(&values);
+        manager.configure(&values);
+    };
+    let check = |n: usize, expected: serde_json::Value| {
+        let lines = drain_blocking(
+            || {
+                let text = std::fs::read_to_string(&log).ok()?;
+                let lines: Vec<serde_json::Value> = text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect();
+                (lines.len() >= n * 2).then_some(lines)
+            },
+            Duration::from_secs(8),
+        )
+        .expect("the server received its push and pull reply");
+        assert_eq!(lines[n * 2 - 2], serde_json::json!(["push", expected]));
+        assert_eq!(
+            lines[n * 2 - 1],
+            serde_json::json!([
+                "pull",
+                [
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    expected["test"]["nested"],
+                    expected
+                ]
+            ])
+        );
+    };
+    let first = serde_json::json!({"test":{"nested":1}});
+    config(first.clone());
+    manager.open_doc(root.join("m.py"), "x=1\n".into());
+    check(1, first);
+    let next = serde_json::json!({"test":{"nested":false}});
+    config(next.clone());
+    check(2, next);
+    manager.configure(&Default::default());
+    check(3, serde_json::json!({}));
 }
 
 /// #1532, #1084: CSS preprocessors resolve to `scss`/`less` (never `.sass`),
@@ -1102,6 +1206,32 @@ fn save_notify_reads_every_text_document_sync_shape() {
 // Pure response normalisation and data helpers
 // ---------------------------------------------------------------------------
 
+/// #1528: honour both ways servers mark obsolete items and default the
+/// key to the label only when the server omits sortText.
+#[test]
+fn completion_ranking_metadata_survives_normalisation() {
+    let convert = |raw| into_item(serde_json::from_value(raw).unwrap());
+    let item = convert(serde_json::json!({
+        "label":"trim_left", "sortText":"7fffffff", "tags":[1], "preselect":true
+    }));
+    assert!(item.preselect && item.deprecated);
+    assert_eq!(item.sort_text.as_deref(), Some("7fffffff"));
+    let legacy = convert(serde_json::json!({"label":"trim_right", "deprecated":true}));
+    assert!(legacy.deprecated && !legacy.preselect);
+    assert_eq!(legacy.sort_text.as_deref(), Some("trim_right"));
+    let caps = build_client_capabilities()
+        .text_document
+        .unwrap()
+        .completion
+        .unwrap()
+        .completion_item
+        .unwrap();
+    assert_eq!(
+        caps.tag_support.unwrap().value_set,
+        [lsp_types::CompletionItemTag::DEPRECATED]
+    );
+}
+
 /// #1527: completion items keep documentation and `labelDetails`
 /// signature/description, trim blank qualifiers, and leave both `None` on a
 /// bare item.
@@ -1569,6 +1699,46 @@ fn flatten_symbols_orders_nested_and_flat_replies_by_position() {
     assert_eq!(flat_names, ["a", "b"]);
 }
 
+/// #1531: only the answering server gets the selected overload on a
+/// retrigger, and its UTF-16 range still selects a non-BMP parameter.
+#[test]
+fn signature_help_keeps_docs_and_retriggers_the_selected_overload() {
+    let help: lsp_types::SignatureHelp = serde_json::from_value(serde_json::json!({
+        "signatures":[{"label":"foo()"}, {
+            "label":"foo(𝑥, y)",
+            "parameters":[{"label":[4,6]}, {"label":[8,9], "documentation":"`literal`"}],
+            "activeParameter":1,
+            "documentation":{"kind":"markdown","value":"**docs**"}
+        }, {
+            "label":"echo(echo, echo)",
+            "parameters":[{"label":"echo"}, {"label":"echo"}],
+            "activeParameter":1
+        }], "activeSignature":0, "activeParameter":0
+    }))
+    .unwrap();
+    let (sigs, _) = normalise_signature_help(help.clone());
+    assert_eq!(sigs[1].active_param, Some((7, 8)));
+    assert_eq!(sigs[2].active_param, Some((11, 15)));
+    assert_eq!(
+        sigs[1].parameter_doc.as_ref().unwrap().kind,
+        MarkupKind::PlainText
+    );
+    assert_eq!(
+        sigs[1].documentation.as_ref().unwrap().kind,
+        MarkupKind::Markdown
+    );
+    let source = SignatureSource {
+        server: "ty".into(),
+        help: Arc::new(help),
+    };
+    assert!(source.context("other", 1).is_none());
+    let context = source.context("ty", 1).unwrap();
+    assert!(context.is_retrigger);
+    let previous = context.active_signature_help.unwrap();
+    assert_eq!(previous.active_signature, Some(1));
+    assert_eq!(previous.active_parameter, Some(1));
+}
+
 /// `normalise_signature_help` resolves both `LabelOffsets` and `Simple`
 /// parameter labels to character ranges in the signature label.
 #[test]
@@ -2033,27 +2203,43 @@ fn code_action_items_normalise_edits_filter_disabled_and_flag_resolve() {
             ..Default::default()
         }),
     ];
-    let items = code_action_items(&resp, "ruff");
+    let items = code_action_items(&resp, "ruff", true);
     assert_eq!(items.len(), 3, "the disabled action must be filtered out");
     assert_eq!(items[0].title, "Run fix");
     assert_eq!(items[0].server, "ruff");
-    assert!(items[0].edits.is_empty());
+    assert!(items[0].edits.as_ref().unwrap().is_empty());
     assert_eq!(items[0].command.as_ref().unwrap().command, "fix.run");
     assert!(!items[0].needs_resolve);
 
     assert_eq!(items[1].title, "Add import 'os'");
     assert!(items[1].is_preferred);
-    assert_eq!(items[1].edits.len(), 1);
-    assert_eq!(items[1].edits[0].1[0].new_text, "import os\n");
+    assert!(matches!(items[1].edits.as_deref().unwrap(),
+        [WorkspaceEditOp::TextEdits { edits, .. }] if edits[0].new_text == "import os\n"));
     assert!(!items[1].needs_resolve);
 
     assert_eq!(items[2].title, "Import symbol");
-    assert!(items[2].edits.is_empty());
+    assert!(items[2].edits.as_ref().unwrap().is_empty());
     assert!(items[2].command.is_none());
     assert!(
         items[2].needs_resolve,
         "an action with data but no edit/command must be marked for resolve"
     );
+}
+
+#[test]
+fn a_refactor_with_data_and_a_command_resolves_first_only_on_a_resolving_server() {
+    let resp: CodeActionResponse = serde_json::from_value(serde_json::json!([{
+        "title": "Move to a new file", "kind": "refactor.move",
+        "data": {"cacheId": 2},
+        "command": {"title": "Done", "command": "_typescript.didApplyRefactoring"}
+    }]))
+    .unwrap();
+    let item = code_action_items(&resp, "vtsls", true).pop().unwrap();
+    assert!(item.needs_resolve);
+    let raw = item.resolve_action.unwrap();
+    assert_eq!(raw["data"]["cacheId"], 2);
+    assert_eq!(raw["command"]["command"], "_typescript.didApplyRefactoring");
+    assert!(!code_action_items(&resp, "other", false)[0].needs_resolve);
 }
 
 /// #533: `DiagnosticResultIds` drops files when a report omits `result_id` and
@@ -2126,7 +2312,9 @@ fn workspace_diagnostic_report_and_result_id_cache_incrementality() {
             ),
         ],
     };
-    let forwarded = apply_workspace_report("taplo", report.into(), &mut ids, &tx);
+    let mut files = HashSet::from([PathBuf::from("/ws/fixed.toml")]);
+    let forwarded = apply_workspace_report("taplo", report.into(), &mut ids, &mut files, &tx);
+    assert_eq!(files, HashSet::from([PathBuf::from("/ws/broken.toml")]));
     assert_eq!(forwarded, 2, "both Full reports are the server's new word");
 
     let sent: Vec<DiagnosticsUpdate> = rx.try_iter().collect();
@@ -2390,6 +2578,9 @@ while (msg := read_msg()) is not None:
     elif method == "workspace/diagnostic":
         with open(sys.argv[1], "a") as f:
             f.write("pull\n")
+        import os
+        if os.path.exists(sys.argv[1] + ".answer"):
+            send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"items": []}}}})
     elif method == "shutdown":
         send({{"jsonrpc": "2.0", "id": msg["id"], "result": None}})
     elif "id" in msg:
@@ -2428,6 +2619,58 @@ fn managed_client_for_pull_test(client: LspClient) -> ManagedClient {
     ManagedClient::new(String::from("mute-pull"), client, support)
 }
 
+/// An empty response is the difference between a clean report and no
+/// workspace report yet (#1013), even though it emits zero file updates.
+#[test]
+fn an_empty_workspace_pull_confirms_the_server_checked_unopened_files() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().unwrap();
+    stub_runtime().block_on(async {
+        let (client, receipt) = spawn_mute_pull_client(&python, &root).await;
+        std::fs::write(format!("{}.answer", receipt.display()), "").unwrap();
+        let managed = managed_client_for_pull_test(client);
+        let (tx, rx) = std_mpsc::channel();
+        let (report, reported) = std_mpsc::channel();
+        spawn_workspace_pull(workspace_pull_targets([&managed].into_iter()), tx, report);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while reported.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the empty report reached the panel");
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
+fn a_scope_restart_withdraws_workspace_problems_for_unopened_files_without_waiting_for_a_pull() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().unwrap();
+    stub_runtime().block_on(async {
+        let (client, _) = spawn_mute_pull_client(&python, &root).await;
+        let managed = managed_client_for_pull_test(client);
+        let path = root.join("broken.py");
+        managed.workspace_files.lock().unwrap().insert(path.clone());
+        // A pull holds this lock until the server replies or times out.
+        let _in_flight = managed.diagnostic_result_ids.lock().await;
+        let (tx, updates) = std_mpsc::channel();
+        let (report, reported) = std_mpsc::channel();
+        managed.withdraw_workspace_diagnostics(&tx, &report);
+        let withdrawn = updates.try_recv().unwrap();
+        assert_eq!(withdrawn.path, path);
+        assert!(withdrawn.pulled && withdrawn.diagnostics.is_empty());
+        assert_eq!(reported.try_recv(), Ok(false));
+        assert!(workspace_pull_targets([&managed].into_iter()).is_empty());
+    });
+}
+
 /// A pull already QUEUED when the server is retired must issue nothing
 /// (#533).
 ///
@@ -2457,8 +2700,14 @@ fn a_pull_queued_before_retirement_issues_no_request() {
         assert_eq!(second.len(), 1, "the second pull must start un-retired");
 
         let (tx, _rx) = std_mpsc::channel();
-        spawn_workspace_pull_within(first, tx.clone(), Duration::from_millis(200));
-        spawn_workspace_pull_within(second, tx, Duration::from_millis(200));
+        let (report, reported) = std_mpsc::channel();
+        spawn_workspace_pull_within(first, tx.clone(), report, Duration::from_millis(200));
+        spawn_workspace_pull_within(
+            second,
+            tx,
+            std_mpsc::channel().0,
+            Duration::from_millis(200),
+        );
 
         let retired = tokio::time::timeout(Duration::from_secs(30), async {
             while !managed.diagnostic_pull_stalled.load(Ordering::Relaxed) {
@@ -2467,6 +2716,10 @@ fn a_pull_queued_before_retirement_issues_no_request() {
         })
         .await;
         assert!(retired.is_ok(), "the first pull must retire the server");
+        assert!(
+            reported.try_recv().is_err(),
+            "a timeout is not a workspace report"
+        );
 
         // Give the queued second pull time to wake and (wrongly) send.
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -2512,7 +2765,8 @@ fn an_expired_workspace_pull_frees_ids_and_retires_the_server() {
         );
 
         let (tx, _rx) = std_mpsc::channel();
-        spawn_workspace_pull_within(first, tx.clone(), Duration::from_millis(200));
+        let (report, reported) = std_mpsc::channel();
+        spawn_workspace_pull_within(first, tx.clone(), report, Duration::from_millis(200));
 
         let retired = tokio::time::timeout(Duration::from_secs(30), async {
             while !managed.diagnostic_pull_stalled.load(Ordering::Relaxed) {
@@ -2548,10 +2802,12 @@ fn an_expired_workspace_pull_frees_ids_and_retires_the_server() {
         spawn_workspace_pull_within(
             workspace_pull_targets(std::iter::once(&managed)),
             tx,
+            std_mpsc::channel().0,
             Duration::from_millis(200),
         );
         tokio::time::sleep(Duration::from_millis(400)).await;
         let after_second = std::fs::read_to_string(&receipt).unwrap_or_default();
+        assert!(reported.try_recv().is_err());
         assert_eq!(
             after_second.lines().count(),
             1,
@@ -2596,9 +2852,11 @@ fn a_hung_workspace_pull_leaves_the_client_lockable() {
                 client: client.clone(),
                 identifier: None,
                 result_ids: Arc::new(TokioMutex::new(DiagnosticResultIds::default())),
+                workspace_files: Default::default(),
                 stalled: Arc::new(AtomicBool::new(false)),
             }],
             tx,
+            std_mpsc::channel().0,
         );
 
         // Wait for the request to actually REACH the stub.
@@ -4865,6 +5123,8 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     let mut state = WorkerState {
         workspace_root: root.clone(),
+        eslint: Default::default(),
+        settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
         clients: HashMap::new(),
@@ -4873,6 +5133,7 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
         diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        workspace_report_tx: std_mpsc::channel().0,
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(restarted),
@@ -4975,6 +5236,8 @@ fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     WorkerState {
         workspace_root: root.to_path_buf(),
+        eslint: Default::default(),
+        settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
         clients: HashMap::new(),
@@ -4983,6 +5246,7 @@ fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
         diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        workspace_report_tx: std_mpsc::channel().0,
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(Arc::new(AtomicBool::new(false))),
@@ -5262,6 +5526,8 @@ fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     let mut state = WorkerState {
         workspace_root: root.clone(),
+        eslint: Default::default(),
+        settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
         clients: HashMap::new(),
@@ -5270,6 +5536,7 @@ fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
         diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        workspace_report_tx: std_mpsc::channel().0,
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(Arc::new(AtomicBool::new(false))),
@@ -5421,6 +5688,8 @@ while True:
             &config,
             &root,
             build_client_capabilities(),
+            None,
+            None,
             &[],
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -5564,6 +5833,269 @@ fn semantic_tokens_delta_support_and_edit_splicing() {
         ),
         None
     );
+}
+
+/// #1281: exercise a real project-local ESLint without ever installing a
+/// tool as a test side effect. Set CROFT_TEST_ESLINT_NODE_MODULES to a
+/// node_modules folder with ESLint 9+ and put its language server on PATH.
+#[cfg(unix)]
+#[test]
+fn eslint_checks_the_current_document_only_after_the_project_is_allowed() {
+    let Some(modules) = std::env::var_os("CROFT_TEST_ESLINT_NODE_MODULES") else {
+        eprintln!("SKIPPED: no ESLint fixture");
+        return;
+    };
+    let server = "vscode-eslint-language-server";
+    let command = crate::proc::find::on_path(server).expect("ESLint server on PATH");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink(
+        std::fs::canonicalize(modules).unwrap(),
+        root.join("node_modules"),
+    )
+    .unwrap();
+    std::fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(root.join("eslint.config.js"),r#"
+import {writeFileSync} from 'node:fs';
+writeFileSync(new URL('./executed',import.meta.url),'yes');
+export default [{rules:{eqeqeq:'error','no-debugger':'error','no-unused-vars':'error',semi:'error'}}];
+"#).unwrap();
+    let path = root.join("a.js");
+    std::fs::write(&path, "// clean disk\n").unwrap();
+    // Keep this fixture independent of vtsls and its installation status.
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::JAVASCRIPT,
+        ServerConfig {
+            name: server,
+            command: command.display().to_string(),
+            args: vec!["--stdio".into()],
+            language: Language::JAVASCRIPT,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut manager = LspManager::new(root.clone()).unwrap();
+    manager
+        .cmd_tx
+        .send(Cmd::ReplaceRegistry { registry })
+        .unwrap();
+    let text = "const unused = 42\ndebugger;\nif (1 == 0) {}\n";
+    manager.open_doc(path.clone(), text.into());
+    let (actions, reply) = drain_blocking(
+        || {
+            if let ServerEvent::Question { actions, reply, .. } =
+                manager.drain_server_update()?.event
+            {
+                Some((actions, reply))
+            } else {
+                None
+            }
+        },
+        Duration::from_secs(8),
+    )
+    .expect("consent prompt");
+    assert!(!root.join("executed").exists());
+    assert_eq!(actions[0].title, "Keep ESLint off");
+    // Replacing the default registry can also set this flag.
+    let _ = manager.take_servers_restarted();
+    reply.send(Some(actions[1].clone())).unwrap();
+    // With no type server, a newly available client marks its previously
+    // empty list as restarted. The app then resends all open documents.
+    drain_blocking(
+        || manager.take_servers_restarted().then_some(()),
+        Duration::from_secs(10),
+    )
+    .expect("refresh");
+    manager.open_doc(path.clone(), text.into());
+    let update = drain_blocking(
+        || {
+            manager
+                .drain_diagnostics()
+                .filter(|u| u.server == server && !u.diagnostics.is_empty())
+        },
+        Duration::from_secs(15),
+    )
+    .expect("ESLint report");
+    assert_eq!(update.path, path);
+    let rules: Vec<&str> = update
+        .diagnostics
+        .iter()
+        .filter_map(|d| d.code.as_ref().map(|c| c.value.as_str()))
+        .collect();
+    for expected in ["eqeqeq", "no-debugger", "no-unused-vars", "semi"] {
+        assert!(rules.contains(&expected), "{rules:?}");
+    }
+    manager.request_code_action(
+        path,
+        (0, 0),
+        (3, 0),
+        update.diagnostics,
+        Some("source.fixAll.eslint".into()),
+    );
+    let actions = drain_blocking(|| manager.drain_code_action(), Duration::from_secs(8))
+        .unwrap()
+        .items
+        .unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.server == server && a.edits.as_ref().is_ok_and(|edits| !edits.is_empty()))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn eslint_restart_and_reconciliation_drop_ineligible_linter_without_restarting_vtsls() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let eslint_pkg = root.join("node_modules/eslint");
+    std::fs::create_dir_all(&eslint_pkg).unwrap();
+    std::fs::write(eslint_pkg.join("package.json"), "{}").unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let nested_cfg = src.join(".eslintrc.json");
+    std::fs::write(&nested_cfg, "{}").unwrap();
+    let file = src.join("a.js");
+    std::fs::write(&file, "const x = 1;\n").unwrap();
+
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, recorder_script("CAPABILITIES = {}\n")).unwrap();
+    let vtsls_log = root.join("vtsls.log");
+    let eslint_log = root.join("eslint.log");
+
+    let mut registry = ServerRegistry::new();
+    for (name, log) in [
+        ("vtsls", &vtsls_log),
+        ("vscode-eslint-language-server", &eslint_log),
+    ] {
+        for lang in [
+            Language::TYPESCRIPT,
+            Language::TSX,
+            Language::JAVASCRIPT,
+            Language::JSX,
+        ] {
+            registry.register(
+                lang,
+                ServerConfig {
+                    name,
+                    command: python.display().to_string(),
+                    args: vec![script.display().to_string(), log.display().to_string()],
+                    language: Language::TYPESCRIPT,
+                    initialization_options: None,
+                    provision: None,
+                },
+            );
+        }
+    }
+
+    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
+    let restarted = Arc::new(AtomicBool::new(false));
+    let (diag_tx, _diag_rx) = std_mpsc::channel();
+    let (workspace_report_tx, _workspace_report_rx) = std_mpsc::channel();
+    let (prog_tx, prog_rx) = std_mpsc::channel();
+    let mut state = WorkerState {
+        workspace_root: root.clone(),
+        eslint: eslint::Projects::new(cmd_tx.downgrade()),
+        settings: Default::default(),
+        extra_roots: Vec::new(),
+        registry,
+        clients: HashMap::new(),
+        docs: HashMap::new(),
+        capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
+        semantic_refresh: Arc::new(AtomicBool::new(false)),
+        inlay_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostics_tx: diag_tx,
+        workspace_report_tx,
+        progress_tx: prog_tx,
+        restarts: ServerRestarts::reporting_to(restarted),
+        in_flight_decorations: HashMap::new(),
+    };
+    let key: ClientKey = (Language::TYPESCRIPT, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    // 1. Opening src/a.js finds src/.eslintrc.json and prompts with project + package scope.
+    handle.block_on(state.open_doc(file.clone(), "const x = 1;\n".into()));
+    let names = |s: &WorkerState| -> Vec<String> {
+        s.clients[&key].iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names(&state), vec!["vtsls"]);
+    let (text, actions, reply) = match prog_rx.try_recv().expect("consent prompt").event {
+        ServerEvent::Question {
+            text,
+            actions,
+            reply,
+        } => (text, actions, reply),
+        other => panic!("expected question, got {other:?}"),
+    };
+    assert!(text.contains("src/.eslintrc.json"), "{text}");
+    assert!(text.contains("node_modules/eslint"), "{text}");
+    reply.send(Some(actions[1].clone())).unwrap();
+    let cmd = handle
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv()).await })
+        .expect("AllowEslint command")
+        .expect("channel open");
+    match cmd {
+        Cmd::AllowEslint { project, lang } => handle.block_on(state.enable_eslint(project, lang)),
+        _ => panic!("expected AllowEslint"),
+    }
+    assert_eq!(
+        names(&state),
+        vec!["vtsls", "vscode-eslint-language-server"]
+    );
+
+    // 2. Removing config and calling restart_key keeps vtsls without marking restart incomplete.
+    std::fs::remove_file(&nested_cfg).unwrap();
+    handle.block_on(state.restart_key(key.clone()));
+    assert_eq!(names(&state), vec!["vtsls"]);
+    assert!(
+        !state.restarts.incomplete.contains_key(&key),
+        "intentionally excluded ESLint must not mark vtsls restart incomplete"
+    );
+    let vtsls_pid = state.clients[&key][0].pid;
+    handle.block_on(state.restart_dead_servers());
+    assert_eq!(state.clients[&key][0].pid, vtsls_pid);
+
+    // 3. Re-approving on a recreated config and then deleting it retires only ESLint on next open.
+    std::fs::write(&nested_cfg, "{}").unwrap();
+    handle.block_on(state.open_doc(file.clone(), "const x = 2;\n".into()));
+    let (_, actions, reply) = match prog_rx.try_recv().expect("re-consent prompt").event {
+        ServerEvent::Question {
+            text,
+            actions,
+            reply,
+        } => (text, actions, reply),
+        other => panic!("expected question, got {other:?}"),
+    };
+    reply.send(Some(actions[1].clone())).unwrap();
+    let cmd = handle
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv()).await })
+        .expect("second AllowEslint")
+        .expect("channel open");
+    match cmd {
+        Cmd::AllowEslint { project, lang } => handle.block_on(state.enable_eslint(project, lang)),
+        _ => panic!("expected AllowEslint"),
+    }
+    assert_eq!(
+        names(&state),
+        vec!["vtsls", "vscode-eslint-language-server"]
+    );
+    let vtsls_pid = state.clients[&key][0].pid;
+    std::fs::remove_file(&nested_cfg).unwrap();
+    handle.block_on(state.open_doc(file, "const x = 3;\n".into()));
+    assert_eq!(names(&state), vec!["vtsls"]);
+    assert_eq!(
+        state.clients[&key][0].pid, vtsls_pid,
+        "retiring ineligible ESLint must keep vtsls running"
+    );
+    handle.block_on(state.shutdown_all());
 }
 
 /// #1061: TypeScript, TSX, JavaScript, and JSX belong to the `typescript`
@@ -5733,5 +6265,209 @@ CAPABILITIES = {"completionProvider": {"triggerCharacters": ["."]}, "referencesP
     assert_eq!(state.clients.len(), 2);
     assert!(state.clients.contains_key(&(Language::TYPESCRIPT, other)));
     assert_eq!(logged_pids(&root, "vtsls", 3).len(), 3);
+    handle.block_on(state.shutdown_all());
+}
+
+#[test]
+fn client_capabilities_declare_apply_edit_and_resource_operations() {
+    let caps = build_client_capabilities();
+    let ws = caps.workspace.expect("workspace capabilities");
+    assert_eq!(ws.apply_edit, Some(true));
+    let we = ws.workspace_edit.expect("workspace_edit capabilities");
+    assert_eq!(we.document_changes, Some(true));
+    let ops = we.resource_operations.expect("resource_operations");
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Create));
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Rename));
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Delete));
+}
+
+#[test]
+fn parse_workspace_edit_ops_preserves_order_and_prefers_document_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let new_file = tmp.path().join("extracted.ts");
+    let new_uri = Url::from_file_path(&new_file).unwrap();
+    let edit = WorkspaceEdit {
+        changes: Some(std::collections::HashMap::from([(
+            new_uri.clone(),
+            vec![TextEdit {
+                range: lsp_types::Range::new(Position::new(0, 0), Position::new(0, 0)),
+                new_text: String::from("should be ignored when document_changes is present"),
+            }],
+        )])),
+        document_changes: Some(DocumentChanges::Operations(vec![
+            DocumentChangeOperation::Op(lsp_types::ResourceOp::Create(lsp_types::CreateFile {
+                uri: new_uri.clone(),
+                options: Some(lsp_types::CreateFileOptions {
+                    overwrite: Some(true),
+                    ignore_if_exists: None,
+                }),
+                annotation_id: None,
+            })),
+            DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: new_uri,
+                    version: None,
+                },
+                edits: vec![OneOf::Left(TextEdit {
+                    range: lsp_types::Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    new_text: String::from("export const x = 1;\n"),
+                })],
+            }),
+        ])),
+        change_annotations: None,
+    };
+    let ops = parse_workspace_edit_ops(&edit).expect("parse ops");
+    assert_eq!(ops.len(), 2);
+    assert!(matches!(
+        &ops[0],
+        WorkspaceEditOp::CreateFile { path, overwrite: true, .. } if path == &new_file
+    ));
+    assert!(matches!(
+        &ops[1],
+        WorkspaceEditOp::TextEdits { path, edits, .. } if path == &new_file && edits.len() == 1 && edits[0].new_text == "export const x = 1;\n"
+    ));
+}
+
+#[test]
+fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lib.rs");
+    let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let mut manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    manager.cmd_tx = tx;
+    let capability_support = manager.capability_support.clone();
+
+    // 1. UI queues sequence-aware edit (epoch 1), then queues a sequence-less
+    //    approval proposal check (epoch 2) before epoch 1 finishes on the worker.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    manager.change_doc(path.clone(), String::from("proposal\n"));
+
+    let cmd1 = rx.try_recv().expect("epoch 1 queued");
+    let (seq1, epoch1) = match cmd1 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq1, Some(5));
+    let cmd2 = rx.try_recv().expect("epoch 2 queued");
+    let (seq2, epoch2) = match cmd2 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq2, None);
+    assert!(epoch2 > epoch1);
+
+    // 2. Epoch 1 completes on the worker while epoch 2 is still queued/sending.
+    //    The hold must remain active so proposal-based edits cannot apply.
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(1), seq1, epoch1);
+    assert!(
+        manager.has_pending_doc_sync(&path, 5),
+        "older sequence-aware completion must not clear a newer untracked proposal hold"
+    );
+    assert!(
+        !manager.document_version_matches(&path, 1, 5),
+        "document_version_matches must remain false while the proposal hold is active"
+    );
+
+    // 3. After the proposal closes, a newer sequence-aware sync (epoch 3)
+    //    completes and restores correspondence.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    let cmd3 = rx.try_recv().expect("epoch 3 queued");
+    let (seq3, epoch3) = match cmd3 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert!(epoch3 > epoch2);
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(3), seq3, epoch3);
+    assert!(!manager.has_pending_doc_sync(&path, 5));
+    assert!(manager.document_version_matches(&path, 3, 5));
+}
+
+#[test]
+fn restart_key_notifies_restarted_when_respawn_is_empty() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let file = root.join("app.py");
+    std::fs::write(&file, "x = 1\n").unwrap();
+    let script = root.join("fake_ty.py");
+    std::fs::write(&script, recorder_script("")).unwrap();
+    let log_path = root.join("ty.log");
+
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "ty",
+            command: python.display().to_string(),
+            args: vec![script.display().to_string(), log_path.display().to_string()],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = late_install_worker(&root, registry);
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    let key = (Language::PYTHON, root.clone());
+    handle.block_on(state.open_doc(file.clone(), String::from("x = 1\n")));
+    assert!(state.docs.contains_key(&file));
+    assert_eq!(state.clients.get(&key).map(Vec::len), Some(1));
+    state.restarts.restarted.store(false, Ordering::Relaxed);
+
+    // Make the replacement spawn fail (script removed -> exit before initialize).
+    std::fs::remove_file(&script).unwrap();
+    handle.block_on(state.restart_key(key.clone()));
+    assert!(!state.docs.contains_key(&file));
+    assert!(
+        state.clients.get(&key).is_some_and(Vec::is_empty),
+        "replacement client list should be empty when spawn fails"
+    );
+    assert!(
+        state.restarts.restarted.load(Ordering::Relaxed),
+        "restart_key must notify the app to resend opens even when respawn is empty"
+    );
+
+    // Simulate the app clearing `last_seen` and resending `open_doc` while
+    // initialization still fails: the app re-records `file` in `last_seen`
+    // even though the worker could not open it yet.
+    state.restarts.restarted.store(false, Ordering::Relaxed);
+    handle.block_on(state.open_doc(file.clone(), String::from("x = 1\n")));
+    assert!(!state.docs.contains_key(&file));
+    assert!(state.clients.get(&key).is_some_and(Vec::is_empty));
+
+    // Once the server becomes available again, the next edit arrives from the
+    // app as `change_doc` (not `open_doc`) and must reconnect the tab.
+    std::fs::write(&script, recorder_script("")).unwrap();
+    handle.block_on(state.change_doc(file.clone(), String::from("x = 2\n")));
+    assert_eq!(
+        state.clients.get(&key).map(Vec::len),
+        Some(1),
+        "subsequent change_doc must respawn the recovered server"
+    );
+    assert!(
+        state.restarts.restarted.load(Ordering::Relaxed),
+        "server recovery must also notify the app to resend any other open tabs"
+    );
+    let doc = state
+        .docs
+        .get(&file)
+        .expect("tab must be tracked again after server recovers");
+    assert_eq!(doc.version, 0);
+    assert_eq!(doc.last_text, "x = 2\n");
+
+    // Subsequent edits continue over normal incremental/full `didChange`.
+    handle.block_on(state.change_doc(file.clone(), String::from("x = 3\n")));
+    let doc = state.docs.get(&file).expect("doc remains tracked");
+    assert_eq!(doc.version, 1);
+    assert_eq!(doc.last_text, "x = 3\n");
     handle.block_on(state.shutdown_all());
 }

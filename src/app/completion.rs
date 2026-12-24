@@ -447,13 +447,23 @@ impl App {
         let Some(path) = self.editor.path.clone() else {
             return;
         };
+        // A typed '(' or ',' asks here, before the next tick's sync. The
+        // server must see the new call before it can pick the argument.
+        if self.lsp.last_seen.get(&path) != Some(&self.editor.edit_seq) {
+            self.sync_lsp();
+        }
         let (line, character) = self
             .editor
             .pos_to_utf16(self.editor.cursor_row, self.editor.cursor_col);
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
         };
-        let id = lsp.request_signature_help(path, line, character);
+        let previous = self
+            .signature_help_popup
+            .as_ref()
+            .filter(|p| p.path == path)
+            .and_then(|p| Some((p.source.clone()?, p.active_signature)));
+        let id = lsp.request_signature_help(path, line, character, previous);
         self.signature_help_request_id = Some(id);
         self.signature_help_anchor = Some((
             self.editor.cursor_row,
@@ -475,7 +485,11 @@ impl App {
     /// longer inside a call; a non-empty reply keeps it open with the active
     /// parameter following the caret. Cheap: only runs while a popup is up.
     pub(super) fn refresh_signature_help_if_moved(&mut self) {
-        if self.signature_help_popup.is_none() {
+        let Some(popup) = self.signature_help_popup.as_ref() else {
+            return;
+        };
+        if self.focus != Pane::Editor || self.editor.path.as_ref() != Some(&popup.path) {
+            self.dismiss_signature_help();
             return;
         }
         let now = (
@@ -484,12 +498,6 @@ impl App {
             self.editor.edit_seq,
         );
         if self.signature_help_anchor == Some(now) {
-            return;
-        }
-        // The caret left the editor entirely (focus moved to tree/terminal):
-        // drop the hint rather than re-query against a stale position.
-        if self.focus != Pane::Editor {
-            self.dismiss_signature_help();
             return;
         }
         self.trigger_signature_help();
@@ -506,6 +514,9 @@ impl App {
             if Some(result.request_id) != self.signature_help_request_id {
                 continue;
             }
+            if self.focus != Pane::Editor || self.editor.path.as_ref() != Some(&result.path) {
+                continue;
+            }
             if result.signatures.is_empty() {
                 if self.signature_help_popup.is_some() {
                     self.signature_help_popup = None;
@@ -516,15 +527,18 @@ impl App {
             let Some((cx, cy)) = self.editor.cursor_screen_pos() else {
                 continue;
             };
-            self.signature_help_popup = Some(
-                crate::widgets::signature_help_popup::SignatureHelpPopup::new(
-                    result.signatures,
-                    result.active_signature,
-                    (cx, cy),
-                    result.path,
-                    result.request_id,
-                ),
+            let mut popup = crate::widgets::signature_help_popup::SignatureHelpPopup::new(
+                result.signatures,
+                result.active_signature,
+                (cx, cy),
+                result.path,
+                result.request_id,
             );
+            popup.source = result.source;
+            if let Some(previous) = &self.signature_help_popup {
+                popup.keep_choice(previous);
+            }
+            self.signature_help_popup = Some(popup);
             changed = true;
         }
         changed

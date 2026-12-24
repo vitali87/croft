@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::RwLock;
 
 /// The venv folder names croft looks for, in order: `uv` and `python -m
@@ -600,7 +599,7 @@ fn run_tool_stdout(root: &Path, tool: &str, args: &[&str], env: &DiscoveryEnv) -
     {
         return None;
     }
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::proc::command_at(tool, &program);
     cmd.args(args).current_dir(root);
     if let Some(path) = &env.path {
         cmd.env("PATH", path);

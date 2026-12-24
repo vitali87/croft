@@ -210,7 +210,7 @@ fn activated_env() -> Option<PathBuf> {
 /// The Python that lists and starts it needs only jupyter_client.
 fn has_jupyter_client(python: &Path) -> bool {
     use crate::proc::{Apart, Bounded, Keep};
-    let mut cmd = std::process::Command::new(python);
+    let mut cmd = crate::proc::command_at("python", python);
     cmd.args(["-c", "import jupyter_client"]);
     Bounded {
         stdout: Keep::Nothing,
@@ -482,6 +482,38 @@ impl NotebookRun {
         if !ids.is_empty() {
             self.session.send(Request::Forget { ids });
         }
+    }
+
+    /// Remap positional (`cell_id == None`) finished runs after a structural
+    /// notebook edit (#1048). Returning `None` retires the display
+    /// registration and notifies the bridge so later `update_display_data`
+    /// events cannot overwrite another cell's output.
+    pub fn remap_finished_indices(&mut self, mut map: impl FnMut(usize) -> Option<usize>) {
+        let mut kept = Vec::with_capacity(self.finished.len());
+        let mut gone = Vec::new();
+        for (id, mut cell) in std::mem::take(&mut self.finished) {
+            if cell.cell_id.is_some() {
+                kept.push((id, cell));
+                continue;
+            }
+            match map(cell.index) {
+                Some(next) => {
+                    cell.index = next;
+                    kept.push((id, cell));
+                }
+                None => gone.push(id),
+            }
+        }
+        self.finished = kept;
+        if !gone.is_empty() {
+            self.session.send(Request::Forget { ids: gone });
+        }
+    }
+
+    /// Retire all positional (`cell_id == None`) finished display targets,
+    /// e.g. after a document undo/redo whose cell permutation is arbitrary.
+    pub fn forget_positional_finished(&mut self) {
+        self.remap_finished_indices(|_| None);
     }
 
     /// Cells running or queued, for the `In [*]` marks.
@@ -902,7 +934,7 @@ pub fn collapse_stream_text(text: &str, final_flush: bool) -> std::borrow::Cow<'
 
 /// Split text into nbformat's list-of-lines form, each line keeping its
 /// newline, as Jupyter writes it.
-fn lines_of(text: &str) -> Value {
+pub(crate) fn lines_of(text: &str) -> Value {
     Value::Array(
         text.split_inclusive('\n')
             .map(|l| Value::String(l.to_string()))
