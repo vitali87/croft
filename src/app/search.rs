@@ -652,6 +652,18 @@ impl App {
                 self.format_replace_all_paths(&report.failed)
             ));
         }
+        for (path, why) in report.refused {
+            status.push_str(&format!(
+                "; left {} ({why}), open it to replace there",
+                self.format_replace_all_paths(&[path])
+            ));
+        }
+        if !report.stranded.is_empty() {
+            status.push_str(&format!(
+                "; another version is in {}",
+                self.format_replace_all_paths(&report.stranded)
+            ));
+        }
         self.status = status;
         self.submit_search_query();
     }

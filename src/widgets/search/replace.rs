@@ -140,6 +140,12 @@ pub struct ReplaceAllReport {
     pub no_snapshot: Vec<PathBuf>,
     /// Hit files that could not be rewritten (non-UTF-8 or unwritable).
     pub failed: Vec<PathBuf>,
+    /// Hit files left as they were because they can't be swapped safely, with
+    /// the reason (other hard links, another owner).
+    pub refused: Vec<(PathBuf, &'static str)>,
+    /// Files holding a version someone saved during the replacement that
+    /// could be neither put back nor kept in local history.
+    pub stranded: Vec<PathBuf>,
 }
 
 impl SearchPanel {
@@ -267,10 +273,14 @@ impl SearchPanel {
     /// snapshot (#983). Reports replaced count, files actually rewritten on
     /// disk, undo entries, skipped hit files, and files that could not be
     /// rewritten (non-UTF-8 or unwritable).
+    ///
+    /// Each file is swapped for its new version whole, and only while it still
+    /// holds the text the replacement was made from: a save landing in between
+    /// stays, and no failure leaves a file half written.
     pub fn replace_all_skipping_with_snapshot<F>(
         &self,
         skip: &HashSet<PathBuf>,
-        mut snapshot_before_write: F,
+        snapshot_before_write: F,
     ) -> ReplaceAllReport
     where
         F: FnMut(&Path, &[u8]) -> Option<u64>,
@@ -279,6 +289,8 @@ impl SearchPanel {
         if needle.is_empty() {
             return ReplaceAllReport::default();
         }
+        let snapshot_before_write = std::cell::RefCell::new(snapshot_before_write);
+        let snapshot = |path: &Path, bytes: &[u8]| snapshot_before_write.borrow_mut()(path, bytes);
         let mut report = ReplaceAllReport::default();
         for path in self.replacement_targets(skip, &mut report) {
             let Ok(content) = std::fs::read_to_string(&path) else {
@@ -294,25 +306,38 @@ impl SearchPanel {
             if n == 0 {
                 continue;
             }
-            let Some(snapshot) = snapshot_before_write(&path, content.as_bytes()) else {
+            let Some(kept) = snapshot(&path, content.as_bytes()) else {
                 report.no_snapshot.push(path);
                 continue;
             };
-            // History can take time. Check again before committing so an
-            // external save or a newly redirected link wins the race.
-            if !path.canonicalize().is_ok_and(|p| p == path)
-                || !std::fs::read(&path).is_ok_and(|now| now == content.as_bytes())
-                || crate::prefs::replace_file_contents(&path, replacement.as_bytes()).is_err()
-            {
-                report.failed.push(path);
-                continue;
+            use crate::guarded_replace::Outcome;
+            match crate::guarded_replace::replace_if(
+                &path,
+                replacement.as_bytes(),
+                |_, now| now == content.as_bytes(),
+                |theirs| snapshot(&path, theirs).is_some(),
+            ) {
+                Ok(Outcome::Replaced) => {}
+                Ok(Outcome::Refused(why)) => {
+                    report.refused.push((path, why));
+                    continue;
+                }
+                Ok(Outcome::Changed { stranded }) => {
+                    report.stranded.extend(stranded);
+                    report.failed.push(path);
+                    continue;
+                }
+                Err(_) => {
+                    report.failed.push(path);
+                    continue;
+                }
             }
             let after_inode = post_write_inode(&path);
             report.replaced += n;
             report.rewritten.push(path.clone());
             report.undo_files.push(ReplacedFileUndo {
                 path,
-                snapshot,
+                snapshot: kept,
                 before_hash: digest(content.as_bytes()),
                 after_len: replacement.len() as u64,
                 after_hash: digest(replacement.as_bytes()),

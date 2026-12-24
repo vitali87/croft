@@ -1976,11 +1976,11 @@ fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() 
 }
 
 /// #983: hard-linked files in one Replace All batch are treated as a single
-/// rollback subject (checkpointed and replaced once), an out-of-workspace hard
-/// link never suppresses an eligible workspace hard link, and Undo leaves
-/// external saves and hard-linked files alone (no safe swap reaches every
-/// name), skips busy-locked files without blocking, and keeps busy and failed
-/// ones for a retry.
+/// subject, an out-of-workspace hard link never suppresses an eligible
+/// workspace hard link, and neither Replace All nor Undo writes a hard-linked
+/// file (no safe swap reaches every name). Undo leaves external saves alone,
+/// skips busy-locked files without blocking, and keeps busy and failed ones
+/// for a retry.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves() {
@@ -2021,25 +2021,33 @@ fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves
     // race.txt and inside_link (3 eligible files), while outside_link counts as 1 skipped.
     assert_eq!(app.pending_replace_all, Some((4, 3, 1)));
     app.confirm_pending_replace_all();
-    assert_eq!(
-        std::fs::read_to_string(&link_a).unwrap(),
-        "foo_next_1 foo_next_2\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&link_b).unwrap(),
-        "foo_next_1 foo_next_2\n"
-    );
+    for link in [&link_a, &link_b] {
+        assert_eq!(std::fs::read_to_string(link).unwrap(), "foo_1 foo_2\n");
+    }
+    assert_eq!(std::fs::read_to_string(&inside_link).unwrap(), "foo_4\n");
+    assert_eq!(std::fs::read_to_string(&race_file).unwrap(), "foo_next_3\n");
+    assert!(app.status.contains("other hard links"), "{}", app.status);
+
+    // With their other names gone they are ordinary files, until one gets
+    // another name before Undo.
+    std::fs::remove_file(&link_b).unwrap();
+    std::fs::remove_file(&outside_link).unwrap();
+    std::fs::write(&race_file, "foo_3\n").unwrap();
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
     assert_eq!(
         std::fs::read_to_string(&inside_link).unwrap(),
         "foo_next_4\n"
     );
+    std::fs::hard_link(&link_a, &link_b).unwrap();
 
     // An external atomic-rename save on race.txt before Undo runs, and a lock
-    // on inside_link, which by now has no other name.
+    // on inside_link.
     let tmp_ext = dir.join(".ext-save");
     std::fs::write(&tmp_ext, "external save\n").unwrap();
     std::fs::rename(&tmp_ext, &race_file).unwrap();
-    std::fs::remove_file(&outside_link).unwrap();
     let locker = std::fs::File::open(&inside_link).unwrap();
     locker.lock().unwrap();
 
@@ -2086,11 +2094,11 @@ fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves
     assert!(app.search.last_replace_all.is_none());
 }
 
-/// #983: a save landing after Undo Replace All's last check stays on disk and
-/// is not reported as restored.
+/// #983: a save landing after the last check of Replace All, or of its Undo,
+/// stays on disk and is not reported as replaced or restored.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn undo_replace_all_keeps_a_save_that_lands_after_its_last_check() {
+fn replace_all_and_undo_keep_a_save_that_lands_after_their_last_check() {
     let tmp = tempfile::tempdir().unwrap();
     let hist = tempfile::tempdir().unwrap();
     let file = tmp.path().join("a.txt");
@@ -2101,20 +2109,31 @@ fn undo_replace_all_keeps_a_save_that_lands_after_its_last_check() {
     app.search.replace = String::from("bar");
     app.search.run_query();
     app.search.progress = SearchProgress::Finished;
-    app.run_search_replace_all();
-    app.confirm_pending_replace_all();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar\n");
-
-    let mut saved = false;
-    crate::guarded_replace::test_hooks::with_before_swap(
-        move |target| {
+    let save_first = |text: &'static str| {
+        let mut saved = false;
+        move |target: &Path| {
             if !std::mem::replace(&mut saved, true) {
-                std::fs::write(target, "new\n")?;
+                std::fs::write(target, text)?;
             }
             Ok(())
-        },
-        || app.undo_last_replace_all(),
-    );
+        }
+    };
+    app.run_search_replace_all();
+    crate::guarded_replace::test_hooks::with_before_swap(save_first("foo two\n"), || {
+        app.confirm_pending_replace_all()
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo two\n");
+    assert!(app.status.contains("could not rewrite"), "{}", app.status);
+    assert!(app.search.last_replace_all.is_none());
+
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar two\n");
+    crate::guarded_replace::test_hooks::with_before_swap(save_first("new\n"), || {
+        app.undo_last_replace_all()
+    });
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
     assert!(
         app.status.contains("restored 0 file") && app.status.contains("a.txt"),
