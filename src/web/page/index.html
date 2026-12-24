@@ -21,6 +21,27 @@
     background: #252526; color: #d4d4d4; border: 1px solid #3c3c3c; border-radius: 4px;
     padding: 8px 14px; font: 13px system-ui, sans-serif; max-width: 90vw;
   }
+  #ro-bar {
+    position: fixed; top: 8px; right: 12px; z-index: 20;
+    display: flex; align-items: center; gap: 10px;
+    background: #3a2e12; color: #f5d67b; border: 1px solid #b58900; border-radius: 4px;
+    padding: 5px 10px; font: 12px system-ui, sans-serif; max-width: 90vw;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.45);
+  }
+  #ro-bar[hidden] { display: none; }
+  #ro-bar.flash { background: #5c4314; border-color: #f0c040; color: #fff4cc; }
+  #ro-bar button {
+    background: #d99b1e; color: #1e1e1e; border: 0; border-radius: 3px;
+    padding: 3px 8px; font: 600 12px system-ui, sans-serif; cursor: pointer;
+  }
+  #ro-bar button:hover:not(:disabled) { background: #eab238; }
+  #ro-btn:disabled { opacity: 0.6; cursor: default; }
+  #ro-detach { color: inherit !important; background: transparent !important; }
+  #ro-detach:hover { text-decoration: underline; }
+  @media (max-width: 520px) {
+    #ro-bar { left: 8px; right: 8px; max-width: none; flex-wrap: wrap; gap: 5px; }
+    #ro-text { flex: 1 0 100%; }
+  }
 </style>
 </head>
 <body>
@@ -30,6 +51,11 @@
   <textarea id="input" aria-label="Terminal input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
 </div>
 <div id="banner" role="status" hidden></div>
+<div id="ro-bar" role="status" hidden>
+  <span id="ro-text">View only</span>
+  <button id="ro-btn" type="button">Request control</button>
+  <button id="ro-detach" type="button">Detach</button>
+</div>
 <script src="term.js"></script>
 <script src="app.js"></script>
 </body>

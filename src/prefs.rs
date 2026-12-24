@@ -141,6 +141,18 @@ fn default_true() -> bool {
     true
 }
 
+/// A boolean that defaults to true both for `Prefs::default()` and for a
+/// missing key in a saved config. An explicit false survives a round trip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DefaultOn(pub bool);
+
+impl Default for DefaultOn {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 impl Default for ExplorerViewsPrefs {
     fn default() -> Self {
         Self {
@@ -208,15 +220,64 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
+/// LSP source action kinds and their VS Code save policies (#1396).
+/// Unknown kinds or policies are inert, so other extensions can coexist.
+pub type CodeActionsOnSave = BTreeMap<String, serde_json::Value>;
+
+/// Default for soft wrapping. Auto preserves the original Markdown-only
+/// behaviour for old configs and languages without a specific preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WordWrap {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl WordWrap {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::On,
+            Self::On => Self::Off,
+            Self::Off => Self::Auto,
+        }
+    }
+}
+
 /// The settings one language may override (#1440). Each is unset unless a
 /// `languages.<id>` block names it, and an unset one falls back to the
 /// global setting of the same name. Any other key in a block is ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LanguagePrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_spaces: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_indentation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_final_newline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_trailing_whitespace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_final_newlines: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_save: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub code_actions_on_save: CodeActionsOnSave,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_type: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_wrap: Option<WordWrap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_whitespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,8 +288,16 @@ pub struct LanguagePrefs {
 
 /// The [`LanguagePrefs`] keys: the settings a language block may set.
 pub const LANGUAGE_KEYS: &[&str] = &[
+    "tab_size",
+    "insert_spaces",
+    "detect_indentation",
+    "insert_final_newline",
+    "trim_trailing_whitespace",
+    "trim_final_newlines",
     "format_on_save",
+    "code_actions_on_save",
     "format_on_type",
+    "word_wrap",
     "render_whitespace",
     "disable_inlay_hints",
     "disable_auto_close_pairs",
@@ -241,6 +310,44 @@ pub struct LspServerPrefs {
     /// Extra command-line arguments, after croft's own.
     #[serde(default)]
     pub args: Vec<String>,
+    /// LSP configuration sections sent only to this server (#1026).
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub settings: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Default indentation before language, detection and EditorConfig overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndentPrefs {
+    /// Default indentation width in spaces (VS Code's `editor.tabSize`, #1553).
+    /// Unset (`None`) keeps croft's language default (2 for YAML, 4 otherwise).
+    /// Overridden by a per-language `languages.<id>.tab_size`, detected file
+    /// indentation (when `detect_indentation` is true), `.editorconfig`, and
+    /// the status-bar indent picker.
+    #[serde(default)]
+    pub tab_size: Option<u32>,
+    /// Whether Tab inserts spaces (`true`, default) or a literal tab (`false`)
+    /// (VS Code's `editor.insertSpaces`, #1553). Overridden by per-language
+    /// overrides, detected file indentation (when `detect_indentation` is
+    /// true), `.editorconfig`, and the status-bar indent picker.
+    #[serde(default = "default_true")]
+    pub insert_spaces: bool,
+    /// Whether opening a file sniffs its existing indentation style and width
+    /// before falling back to `tab_size` / `insert_spaces` (VS Code's
+    /// `editor.detectIndentation`, #1553). On by default. Turning it off lets
+    /// `tab_size` and `insert_spaces` apply even to files that already have
+    /// indentation. `.editorconfig` still wins either way.
+    #[serde(default = "default_true")]
+    pub detect_indentation: bool,
+}
+
+impl Default for IndentPrefs {
+    fn default() -> Self {
+        Self {
+            tab_size: None,
+            insert_spaces: true,
+            detect_indentation: true,
+        }
+    }
 }
 
 /// The on-disk preferences document. New fields must default so an older
@@ -278,12 +385,11 @@ pub struct Prefs {
     /// because a project may supply its own compiler executable.
     #[serde(default)]
     pub problems_project_scope: String,
-    /// What a gcc/clang-shaped build message counts its column in:
-    /// `display` (screen cells, a tab running to the next multiple of 8;
-    /// gcc 11 and newer), `byte` (clang, older gcc) or `char`. Unrecognised
-    /// or empty reads as `display`. It decides where "Go to Problem" and a
-    /// click in PROBLEMS put the caret on a line with a tab or a non-ASCII
-    /// character.
+    /// Column units for GCC/Clang-style build messages. `auto` (default)
+    /// recognises Clang and older versioned GCC as byte-based. Other
+    /// compilers use display cells with tab stops at 8. Use `byte`, `display`,
+    /// `char` or `utf16` for a compiler hidden by a build wrapper. An explicit
+    /// `-fdiagnostics-column-unit` flag on the command takes precedence.
     #[serde(default)]
     pub build_column_unit: String,
     /// Default whitespace handling for new diff views: `off` (every byte
@@ -321,6 +427,9 @@ pub struct Prefs {
     /// an older config parses straight to disabled.
     #[serde(default)]
     pub format_on_save: bool,
+    /// Source edits to request before formatting and writing a file.
+    #[serde(default)]
+    pub code_actions_on_save: CodeActionsOnSave,
     /// The formatter a project names for every file, VS Code's
     /// `editor.defaultFormatter` (#1499), as an extension id such as
     /// `biomejs.biome`. Format on save skips a file whose named formatter
@@ -332,6 +441,9 @@ pub struct Prefs {
     /// #1499). Wins over `default_formatter` for that language.
     #[serde(default)]
     pub language_formatters: BTreeMap<String, String>,
+    /// Indentation defaults share the top-level JSON keys with the save settings.
+    #[serde(flatten)]
+    pub indentation: IndentPrefs,
     /// When true, every save ends the file with a newline (VS Code's
     /// `files.insertFinalNewline`, #1657). Off by default, matching VS Code;
     /// a `.editorconfig` `insert_final_newline` wins for its file.
@@ -407,13 +519,13 @@ pub struct Prefs {
     /// only while the `vim` extension is enabled.
     #[serde(default)]
     pub vim_mode: bool,
-    /// Keep every caret through ordinary movement (arrows, Home/End,
-    /// word-wise moves, Enter), as VS Code does, instead of collapsing to
-    /// one caret on the first move. Off by default, so croft's own
-    /// collapse-on-move behaviour is what people get unless they ask for
-    /// this; Esc and a mouse click still collapse either way.
+    /// Keep every caret through movement and Enter. Turn this off for
+    /// collapse-on-move. Esc and a plain click always collapse the carets.
     #[serde(default)]
-    pub multi_cursor_persist: bool,
+    pub multi_cursor_persist: DefaultOn,
+    /// Default soft wrapping, overridden by languages and per-tab Alt+Z.
+    #[serde(default)]
+    pub word_wrap: WordWrap,
     /// Whitespace rendering mode (#133): "selection" (VS Code's default,
     /// also what the empty string an older config deserializes to means),
     /// "all", or "none". Parsed by `WhitespaceMode::from_pref`.
@@ -488,6 +600,12 @@ pub struct Prefs {
     /// server is run with.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub lsp: std::collections::BTreeMap<String, LspServerPrefs>,
+    /// JSON schema associations, including inline schemas (VS Code `json.schemas`).
+    #[serde(default)]
+    pub json_schemas: Vec<serde_json::Value>,
+    /// YAML schema URL to glob or list of globs (`yaml.schemas`).
+    #[serde(default)]
+    pub yaml_schemas: serde_json::Map<String, serde_json::Value>,
     /// Globs kept out of Search, Replace All and Go to File, on top of
     /// `files_exclude` (VS Code's `search.exclude`, #1345).
     #[serde(default)]
@@ -569,6 +687,11 @@ pub struct Prefs {
     /// read by scanning down the list.
     #[serde(default)]
     pub fleet_groups: std::collections::BTreeMap<String, Vec<String>>,
+    /// Per-host timeout in seconds for "Terminal: Fleet Run" (#1040).
+    /// Unset uses croft's default (30 s); `0` removes the deadline (cancel with
+    /// `c` in the Fleet tab). User layers only.
+    #[serde(default)]
+    pub fleet_timeout_secs: Option<u64>,
     /// Whether GitHub code scanning results load by themselves (#577):
     /// `"off"` (default), `"on"` for the current branch and again on every
     /// branch change, or `"prompt"` to say so and wait. User layers only:
@@ -646,6 +769,10 @@ pub struct Prefs {
     /// make croft run a command or post to a URL.
     #[serde(default)]
     pub notifications: Vec<NotificationSink>,
+    /// Timeout in seconds for `.http`/`.rest` requests (#1086). Unset (`None`)
+    /// uses the 30 s built-in default; `Some(0)` disables the timeout.
+    #[serde(default)]
+    pub http_request_timeout_secs: Option<u64>,
     /// The file as it was read, kept so a save rewrites only what changed.
     #[serde(skip)]
     pub(crate) source: SourceDoc,
@@ -1157,6 +1284,24 @@ fn write_in_place(target: &Path, bytes: &[u8], must_reserve: bool) -> Result<(),
             error,
             touched: false,
         })?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(ReplaceError {
+                error: std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "file is locked by another writer",
+                ),
+                touched: false,
+            });
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(ReplaceError {
+                error,
+                touched: false,
+            });
+        }
+    }
     let new_len = bytes.len() as u64;
     // The reservation is Linux-only, and so is everything it reads: built
     // anywhere else these were unused, and the release build warned (#1463).
@@ -1235,6 +1380,145 @@ fn write_in_place(target: &Path, bytes: &[u8], must_reserve: bool) -> Result<(),
             error,
             touched: true,
         })
+}
+
+/// Outcome of [`restore_file_if_matches`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardedRestore {
+    /// The file still matched the expected contents and was restored in place.
+    Restored,
+    /// The file changed, moved, or was replaced by another writer; left untouched.
+    Changed,
+    /// Another writer currently holds a lock on the file; left untouched so the
+    /// UI thread never blocks waiting for it.
+    Busy,
+}
+
+/// Restore `bytes` into `path` only if `path` still refers to the same regular
+/// file whose inode (when `expected_inode` is provided on Unix) and contents
+/// satisfy `matches_expected` (#983).
+///
+/// Opens `path` without following symlinks (`O_NOFOLLOW` on Unix), acquires a
+/// nonblocking exclusive advisory lock on the open file descriptor (returning
+/// [`GuardedRestore::Busy`] if another writer holds it), verifies inode
+/// identity (`lstat` vs `fstat` and `expected_inode`) and full bytes directly
+/// from that descriptor, re-verifies the descriptor after validation so an
+/// unlocked in-place write during validation is preserved, reserves extra space
+/// up front on Linux, writes in place with best-effort rollback to the verified
+/// bytes on I/O error, and re-verifies `lstat` afterward. If another process
+/// replaces `path` via atomic rename concurrently, our fd writes only to the
+/// unlinked old inode, leaving the newer save untouched and reporting
+/// [`GuardedRestore::Changed`].
+pub(crate) fn restore_file_if_matches(
+    path: &Path,
+    expected_len: u64,
+    expected_inode: Option<(u64, u64)>,
+    matches_expected: impl FnOnce(&[u8]) -> bool,
+    bytes: &[u8],
+) -> Result<GuardedRestore, std::io::Error> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    if !path.canonicalize().is_ok_and(|p| p == path) {
+        return Ok(GuardedRestore::Changed);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GuardedRestore::Changed),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(GuardedRestore::Changed),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(GuardedRestore::Busy),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let fmeta = file.metadata()?;
+    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
+        return Ok(GuardedRestore::Changed);
+    };
+    if !fmeta.is_file() || !lmeta.is_file() || fmeta.len() != expected_len {
+        return Ok(GuardedRestore::Changed);
+    }
+    #[cfg(unix)]
+    let inode_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        let fid = (fmeta.dev(), fmeta.ino());
+        if fid != (lmeta.dev(), lmeta.ino()) || expected_inode.is_some_and(|want| want != fid) {
+            return Ok(GuardedRestore::Changed);
+        }
+        fid
+    };
+    #[cfg(not(unix))]
+    let _ = expected_inode;
+    let mut current = Vec::with_capacity(expected_len as usize);
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.read_to_end(&mut current)?;
+    if current.len() as u64 != expected_len || !matches_expected(&current) {
+        return Ok(GuardedRestore::Changed);
+    }
+    // Re-check path identity and bytes directly from our locked descriptor
+    // after validation finishes so an atomic rename or an unlocked in-place
+    // write that landed during validation is preserved untouched.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let same_path = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .is_some_and(|m| (m.dev(), m.ino()) == inode_id);
+        if !same_path {
+            return Ok(GuardedRestore::Changed);
+        }
+    }
+    let mut verify = Vec::with_capacity(current.len());
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.read_to_end(&mut verify)?;
+    if verify != current {
+        return Ok(GuardedRestore::Changed);
+    }
+    let new_len = bytes.len() as u64;
+    #[cfg(target_os = "linux")]
+    if new_len > fmeta.len() {
+        use std::os::unix::io::AsRawFd as _;
+        let err = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, new_len as libc::off_t) };
+        let unsupported = err == libc::EOPNOTSUPP || err == libc::EINVAL;
+        if err != 0 && !unsupported {
+            let _ = file.set_len(fmeta.len());
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+    }
+    let write_res = file
+        .seek(std::io::SeekFrom::Start(0))
+        .and_then(|_| file.write_all(bytes))
+        .and_then(|()| file.set_len(new_len))
+        .and_then(|()| file.flush());
+    if let Err(err) = write_res {
+        let _ = file
+            .seek(std::io::SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&current))
+            .and_then(|()| file.set_len(current.len() as u64))
+            .and_then(|()| file.flush());
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let same_path = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .is_some_and(|m| (m.dev(), m.ino()) == inode_id);
+        if !same_path {
+            return Ok(GuardedRestore::Changed);
+        }
+    }
+    Ok(GuardedRestore::Restored)
 }
 
 /// Faults a test can inject into the save path.
@@ -1580,7 +1864,15 @@ pub fn save_vim_mode_in(config_dir: &Path, enabled: bool) -> Result<()> {
 pub fn save_multi_cursor_persist_in(config_dir: &Path, enabled: bool) -> Result<()> {
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
-    prefs.multi_cursor_persist = enabled;
+    prefs.multi_cursor_persist = DefaultOn(enabled);
+    prefs.save(&path)
+}
+
+/// Persist the default in the active profile. Alt+Z is local to a tab.
+pub fn save_word_wrap_in(config_dir: &Path, mode: WordWrap) -> Result<()> {
+    let path = prefs_file_in(config_dir);
+    let mut prefs = Prefs::load_for_update(&path)?;
+    prefs.word_wrap = mode;
     prefs.save(&path)
 }
 
@@ -1954,7 +2246,7 @@ mod tests {
             auto_save: true,
             copy_on_select: true,
             terminal_scrollback: 20_000,
-            multi_cursor_persist: true,
+            multi_cursor_persist: DefaultOn(false),
             column_select_mode: ColumnSelectMode::ShiftAlt,
             explorer_views: ExplorerViewsPrefs {
                 open_editors: true,
@@ -1993,7 +2285,8 @@ mod tests {
         assert!(!old.auto_save);
         assert!(!old.copy_on_select);
         assert_eq!(old.terminal_scrollback, 0);
-        assert!(!old.multi_cursor_persist);
+        assert!(old.multi_cursor_persist.0);
+        assert!(Prefs::default().multi_cursor_persist.0);
         assert_eq!(old.column_select_mode, ColumnSelectMode::VsCode);
 
         assert_eq!(old.explorer_views, ExplorerViewsPrefs::default());
@@ -2093,5 +2386,110 @@ mod tests {
         assert_eq!(terminal_scrollback_lines(20_000, 5000), 20_000);
         assert_eq!(terminal_scrollback_lines(5, 5000), 100, "floor");
         assert_eq!(terminal_scrollback_lines(9_999_999, 5000), 200_000, "cap");
+    }
+
+    /// #983: `restore_file_if_matches` restores an unchanged target in place,
+    /// preserves concurrent atomic-rename and unlocked in-place saves made
+    /// during validation, refuses a different successor inode with identical
+    /// bytes, and returns `Busy` without blocking when another handle holds an
+    /// exclusive lock (matching `write_in_place`'s nonblocking lock).
+    #[cfg(unix)]
+    #[test]
+    fn restore_file_if_matches_guards_races_locks_and_successor_inodes() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.txt");
+        std::fs::write(&path, b"after").unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let orig_inode = {
+            let m = std::fs::symlink_metadata(&canonical).unwrap();
+            (m.dev(), m.ino())
+        };
+
+        // 1. Concurrent atomic-rename save during validation stays intact.
+        let raced = restore_file_if_matches(
+            &canonical,
+            5,
+            Some(orig_inode),
+            |now| {
+                assert_eq!(now, b"after");
+                let staged = dir.path().join(".staged");
+                std::fs::write(&staged, b"newer external save").unwrap();
+                std::fs::rename(&staged, &canonical).unwrap();
+                true
+            },
+            b"before",
+        )
+        .unwrap();
+        assert_eq!(raced, GuardedRestore::Changed);
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"newer external save");
+
+        // 2. Successor file with identical bytes but a different inode is refused.
+        let successor = restore_file_if_matches(
+            &canonical,
+            b"newer external save".len() as u64,
+            Some(orig_inode),
+            |now| now == b"newer external save",
+            b"before",
+        )
+        .unwrap();
+        assert_eq!(successor, GuardedRestore::Changed);
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"newer external save");
+
+        // 3. Concurrent unlocked in-place write to the SAME inode during
+        //    validation is preserved and reported as `Changed`.
+        let cur_inode = {
+            let m = std::fs::symlink_metadata(&canonical).unwrap();
+            (m.dev(), m.ino())
+        };
+        let in_place_raced = restore_file_if_matches(
+            &canonical,
+            b"newer external save".len() as u64,
+            Some(cur_inode),
+            |now| {
+                assert_eq!(now, b"newer external save");
+                std::fs::write(&canonical, b"in-place same-len!!").unwrap();
+                true
+            },
+            b"before",
+        )
+        .unwrap();
+        assert_eq!(in_place_raced, GuardedRestore::Changed);
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"in-place same-len!!");
+
+        // 4. External advisory lock returns `Busy` without blocking, and
+        //    `write_in_place` also fails nonblockingly without touching bytes.
+        let locker = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&canonical)
+            .unwrap();
+        locker.lock().unwrap();
+        let busy = restore_file_if_matches(
+            &canonical,
+            b"in-place same-len!!".len() as u64,
+            Some(cur_inode),
+            |_| unreachable!("busy lock must return before reading"),
+            b"before",
+        )
+        .unwrap();
+        assert_eq!(busy, GuardedRestore::Busy);
+        let write_busy = write_in_place(&canonical, b"clobber", false).unwrap_err();
+        assert!(!write_busy.touched);
+        assert_eq!(write_busy.error.kind(), std::io::ErrorKind::WouldBlock);
+        drop(locker);
+
+        // 5. Once unlocked and unchanged, restore succeeds cleanly.
+        let restored = restore_file_if_matches(
+            &canonical,
+            b"in-place same-len!!".len() as u64,
+            Some(cur_inode),
+            |now| now == b"in-place same-len!!",
+            b"before",
+        )
+        .unwrap();
+        assert_eq!(restored, GuardedRestore::Restored);
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"before");
     }
 }

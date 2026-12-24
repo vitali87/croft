@@ -2,7 +2,7 @@
 //!
 //! croft's default chords are hand-wired in the app key router; this layer sits
 //! *in front* of them so a VS Code refugee can carry their muscle memory over.
-//! Each binding maps a chord string (`"ctrl+shift+p"`, `"cmd+,"`, `"f2"`) to a
+//! Each binding maps a chord or sequence (`"ctrl+shift+p"`, `"mod+k mod+x"`) to a
 //! palette [`Command`] id (the stable snake_case name from
 //! [`Command::id`](crate::command_registry::Command::id)). A bound chord
 //! wins over the built-in handler for the same chord; an unbound chord falls
@@ -65,6 +65,14 @@ impl Chord {
     /// Build the chord an incoming event represents.
     pub fn from_event(key: KeyEvent) -> Self {
         Self::normalize(key.code, key.modifiers)
+    }
+
+    /// The built-in sequence prefix. Ctrl+K remains a single editing
+    /// shortcut on macOS, where Cmd+K starts a sequence.
+    pub fn is_leader(self) -> bool {
+        self.code == KeyCode::Char('k')
+            && (self.mods == KeyModifiers::SUPER
+                || (!cfg!(target_os = "macos") && self.mods == KeyModifiers::CONTROL))
     }
 
     /// The iTerm2 `GlobalKeyMap` forwarder for this chord as `(key, csi_u_hex)`,
@@ -223,6 +231,54 @@ impl Chord {
     }
 }
 
+/// A single chord or a second key after the platform's Cmd+K leader.
+/// Store the prefix separately so a sequence never captures plain typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Shortcut {
+    pub leader: Option<Chord>,
+    pub key: Chord,
+}
+
+impl Shortcut {
+    pub fn single(key: Chord) -> Self {
+        Self { leader: None, key }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if let Some((first, second)) = text.split_once(char::is_whitespace)
+            && let Some(leader) = Chord::parse(first).filter(|c| c.is_leader())
+        {
+            return Some(Self {
+                leader: Some(leader),
+                key: Chord::parse(second)?,
+            });
+        }
+        Chord::parse(text).map(Self::single)
+    }
+
+    fn hint(text: &str) -> Option<Self> {
+        let text = crate::command_registry::platform_hint(text);
+        let text = text.as_ref();
+        if let Some((first, second)) = text.split_once(' ') {
+            let leader = hint_chord(first).filter(|c| c.is_leader())?;
+            return Some(Self {
+                leader: Some(leader),
+                key: hint_chord(second)?,
+            });
+        }
+        hint_chord(text).map(Self::single)
+    }
+
+    pub fn to_config_string(self) -> String {
+        let key = self.key.to_config_string();
+        match self.leader {
+            Some(first) => format!("{} {key}", first.to_config_string()),
+            None => key,
+        }
+    }
+}
+
 /// The chord a built-in command's keybinding hint names (#1482), as this
 /// platform spells it (`Cmd+/` is `Ctrl+/` off macOS). None for no hint, a
 /// two-step chord (`Cmd+K A`) or a hint that only holds in one view
@@ -243,6 +299,9 @@ pub fn hint_chord(hint: &str) -> Option<Chord> {
 /// A config chord (`ctrl+alt+j`) as the palette spells shortcuts
 /// (`Ctrl+Alt+J`, #1482).
 pub fn display_chord(config: &str) -> String {
+    if let Some((first, second)) = config.split_once(' ') {
+        return format!("{} {}", display_chord(first), display_chord(second));
+    }
     let mut tokens: Vec<&str> = config.split('+').collect();
     // `ctrl++`: the key itself is `+`.
     if config.ends_with("++") {
@@ -276,12 +335,149 @@ pub fn display_chord(config: &str) -> String {
         .join("+")
 }
 
+/// Built-in commands routed by `App::handle_cmd_k_chord` for a `Cmd+K` /
+/// `Ctrl+K` leader sequence (#938). Keeps conflict confirmation aligned with
+/// the aliases the router actually accepts (for example `Cmd+K T` and
+/// `Cmd+K Cmd+T` both open Color Theme, and `Cmd+K 0` / `Cmd+K Cmd+0` both
+/// run Fold All).
+fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
+    let plain = !key.mods.contains(KeyModifiers::ALT);
+    let shifted = key.mods.contains(KeyModifiers::SHIFT);
+    let cmd_held = key.mods.contains(KeyModifiers::SUPER)
+        || (!cfg!(target_os = "macos") && key.mods.contains(KeyModifiers::CONTROL));
+    let ctrl_or_super = key
+        .mods
+        .intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('n') if plain && !shifted => vec![Command::NoteAdd],
+        KeyCode::Char('c') if shifted && plain => vec![Command::GitShowCommitActions],
+        KeyCode::Char('s') if shifted && plain => Vec::new(),
+        KeyCode::Char('s') if cmd_held && !shifted => vec![Command::OpenKeyboardShortcuts],
+        KeyCode::Char('f') if shifted && plain => vec![Command::OpenSearchEditor],
+        KeyCode::Char('r') if shifted && plain => vec![Command::RerunSearchEditor],
+        KeyCode::Char('g') if shifted && plain => vec![Command::ToggleInlineSuggestions],
+        KeyCode::Char('e') if shifted && plain => vec![Command::RunCodeLens],
+        KeyCode::Char('j') if shifted && plain && !cmd_held => vec![Command::OpenUserMenu],
+        KeyCode::Char('u') if shifted && plain => vec![Command::ShowSupertypes],
+        KeyCode::Char('d') if shifted && plain => vec![Command::ShowSubtypes],
+        KeyCode::Char('t') if shifted && plain => Vec::new(),
+        KeyCode::Char('m') if plain && cmd_held => vec![Command::ViewBookmarks],
+        KeyCode::Char('b') if shifted && plain => vec![Command::ViewAllBookmarks],
+        KeyCode::Char('w') if shifted && plain => vec![Command::ReopenClosedEditor],
+        KeyCode::Char('n') if shifted && plain => Vec::new(),
+        KeyCode::Char('t') if plain => vec![Command::ColorTheme],
+        KeyCode::Char('a') if shifted && plain => vec![Command::GitShowSourceControlActions],
+        KeyCode::Char('a') if plain => vec![Command::SessionParticipants],
+        KeyCode::Char('l') if plain && !shifted && !cmd_held => vec![Command::DropToLocal],
+        KeyCode::Char('x') if shifted && plain => vec![Command::CloseOtherEditors],
+        KeyCode::Char('x') if plain => vec![Command::CollabCancelStream],
+        KeyCode::Char('q') if cmd_held => vec![Command::GoToLastEditLocation],
+        KeyCode::Char('q') if shifted && plain => vec![Command::SessionDetach],
+        KeyCode::Char('q') if plain => vec![Command::AskNavigator],
+        KeyCode::Char('y') if plain => vec![Command::YieldToNavigator],
+        KeyCode::Char('\\' | '|') if shifted => vec![Command::SplitEditorInGroup],
+        KeyCode::Char('\\') if plain => vec![Command::SplitEditorUp],
+        KeyCode::Left if shifted && plain && !cmd_held => vec![Command::MoveEditorToLeftGroup],
+        KeyCode::Right if shifted && plain && !cmd_held => vec![Command::MoveEditorToRightGroup],
+        KeyCode::Up if shifted && plain && !cmd_held => vec![Command::MoveEditorToAboveGroup],
+        KeyCode::Down if shifted && plain && !cmd_held => vec![Command::MoveEditorToBelowGroup],
+        KeyCode::Up if !plain && !shifted => vec![Command::SplitEditorUp],
+        KeyCode::Down if !plain && !shifted => vec![Command::SplitEditorDown],
+        KeyCode::Left if !plain && !shifted => vec![Command::SplitEditorLeft],
+        KeyCode::Right if !plain && !shifted => vec![Command::SplitEditor],
+        KeyCode::Right if plain => vec![Command::CloseEditorsToTheRight],
+        KeyCode::Char('s') if plain => Vec::new(),
+        KeyCode::Char('c') if plain && cmd_held && !shifted => {
+            vec![Command::CompareActiveFileWithClipboard]
+        }
+        KeyCode::Char('c') if plain => Vec::new(),
+        KeyCode::Char('w') if plain => vec![Command::CloseAllEditors],
+        KeyCode::Char('u') if plain => vec![Command::CloseSavedEditors],
+        KeyCode::Char('e') if plain => vec![Command::RevealActiveFileInExplorer],
+        KeyCode::Char('h') if shifted && plain => vec![Command::ShowOutgoingCalls],
+        KeyCode::Char('g') if plain => Vec::new(),
+        KeyCode::Char('h') if plain => vec![Command::ShowIncomingCalls],
+        KeyCode::Char('v') if shifted && plain => vec![Command::OpenAsSymbolTab],
+        KeyCode::Char('p') if shifted && plain => vec![Command::KeepEditor],
+        KeyCode::Char('p') if plain => vec![Command::PinEditor, Command::UnpinEditor],
+        KeyCode::Char('o') if plain && cmd_held && shifted => vec![Command::OpenFolder],
+        KeyCode::Char('o') if plain && cmd_held => vec![Command::OpenFile],
+        KeyCode::Char('o') if shifted => vec![Command::MoveEditorToNewWindow],
+        KeyCode::Char('o') if plain => vec![Command::CopyEditorToNewWindow],
+        KeyCode::Char('z') if plain && cmd_held && !shifted => {
+            vec![Command::SearchUndoReplaceAll]
+        }
+        KeyCode::Char('z') if plain => vec![Command::ToggleZenMode],
+        KeyCode::Char('v') if plain => {
+            vec![Command::ToggleLiveRun, Command::OpenMarkdownPreviewToSide]
+        }
+        KeyCode::Char('f') if plain && ctrl_or_super => vec![Command::FormatSelection],
+        KeyCode::Char('f') if plain => vec![Command::ToggleFormatOnSave],
+        KeyCode::Char('k') if shifted && plain && !cmd_held => {
+            vec![Command::ToggleMultiCursorPersist]
+        }
+        KeyCode::Char('k') if plain => vec![Command::TerminalClear],
+        KeyCode::Char('r') if plain => vec![Command::TerminalRename],
+        KeyCode::Char('m') if shifted && plain && !cmd_held => vec![Command::ToggleMinimapSide],
+        KeyCode::Char('m') if plain => Vec::new(),
+        KeyCode::Char('[') if plain => vec![Command::CollapseTerminalPane],
+        KeyCode::Char(']') if plain => vec![Command::RestoreTerminalPanes],
+        KeyCode::Char('d') if plain && cmd_held && !shifted => {
+            vec![Command::CompareActiveFileWithSaved]
+        }
+        KeyCode::Char('d') if plain => vec![Command::TerminalOpenScrollback],
+        KeyCode::Char('b') if plain => vec![Command::ShowTesting],
+        KeyCode::Char('i') if plain && cmd_held && !shifted => vec![Command::ShowHover],
+        KeyCode::Char('i') if shifted && plain => Vec::new(),
+        KeyCode::Char('i') if plain => Vec::new(),
+        KeyCode::Enter if shifted => vec![Command::DebugTestAtCursor],
+        KeyCode::Enter => vec![Command::RunTestAtCursor],
+        KeyCode::Char('0') if plain => vec![Command::FoldAll],
+        KeyCode::Char('j') if plain => vec![Command::UnfoldAll],
+        KeyCode::Char('l') if shifted && plain => vec![Command::NewWorktreeLane],
+        KeyCode::Char('l') if plain => vec![Command::ToggleFold],
+        KeyCode::Char('/') if plain => vec![Command::FoldAllComments],
+        KeyCode::Char('8') if plain => vec![Command::FoldAllRegions],
+        KeyCode::Char('9') if plain => vec![Command::UnfoldAllRegions],
+        KeyCode::Char('1') if plain => vec![Command::FoldLevel1],
+        KeyCode::Char('2') if plain => vec![Command::FoldLevel2],
+        KeyCode::Char('3') if plain => vec![Command::FoldLevel3],
+        KeyCode::Char('4') if plain => vec![Command::FoldLevel4],
+        KeyCode::Char('5') if plain => vec![Command::FoldLevel5],
+        KeyCode::Char('6') if plain => vec![Command::FoldLevel6],
+        KeyCode::Char('7') if plain => vec![Command::FoldLevel7],
+        _ => Vec::new(),
+    }
+}
+
 /// The built-in commands whose own shortcut is `chord` (#1482).
-pub fn builtin_commands_on(chord: Chord) -> Vec<Command> {
+pub fn builtin_commands_on(chord: Shortcut) -> Vec<Command> {
+    if chord.leader.is_some_and(Chord::is_leader) {
+        return builtin_cmd_k_owners(chord.key);
+    }
+    // Aliases that the editor accepts in addition to the command's
+    // primary palette hint also need a warning when reassigned.
+    let alias = if chord.leader.is_some() {
+        None
+    } else {
+        let ctrl = KeyModifiers::CONTROL;
+        let cmd = KeyModifiers::SUPER;
+        let other = !cfg!(target_os = "macos");
+        match (chord.key.code, chord.key.mods) {
+            (KeyCode::Char('s'), m) if m == ctrl || m == cmd => Some(Command::SaveFile),
+            (KeyCode::Char('a'), m) if m == cmd => Some(Command::SelectAll),
+            (KeyCode::Char('e'), m) if other && m == ctrl => Some(Command::QuickOpen),
+            (KeyCode::Char('y'), m) if other && m == ctrl => Some(Command::Redo),
+            (KeyCode::Char('f'), m) if m == (ctrl | KeyModifiers::ALT) => {
+                Some(Command::ReplaceInFile)
+            }
+            _ => None,
+        }
+    };
     crate::command_registry::ALL_COMMANDS
         .iter()
         .copied()
-        .filter(|cmd| hint_chord(cmd.keybinding_hint()) == Some(chord))
+        .filter(|cmd| Some(*cmd) == alias || Shortcut::hint(cmd.keybinding_hint()) == Some(chord))
         .collect()
 }
 
@@ -574,9 +770,9 @@ struct Binding {
 /// bound differently per region.
 #[derive(Debug, Clone, Default)]
 pub struct Keymap {
-    bindings: HashMap<Chord, Command>,
+    bindings: HashMap<Shortcut, Command>,
     /// Chords with a `when`: they fire only while that pane has focus.
-    scoped: HashMap<(Chord, MouseContext), Command>,
+    scoped: HashMap<(Shortcut, MouseContext), Command>,
     mouse: HashMap<(Gesture, MouseContext), Command>,
 }
 
@@ -656,13 +852,13 @@ impl Keymap {
                 Vec::new()
             }
         };
-        let mut bindings: HashMap<Chord, Command> = HashMap::new();
+        let mut bindings: HashMap<Shortcut, Command> = HashMap::new();
         let mut mouse: HashMap<(Gesture, MouseContext), Command> = HashMap::new();
         // What each binding was last claimed by, so an override can name the
         // row that lost as well as the one that won (#315). Kept per surface:
         // a chord and a gesture cannot collide with each other.
-        let mut key_sources: HashMap<(Chord, Option<MouseContext>), String> = HashMap::new();
-        let mut scoped: HashMap<(Chord, MouseContext), Command> = HashMap::new();
+        let mut key_sources: HashMap<(Shortcut, Option<MouseContext>), String> = HashMap::new();
+        let mut scoped: HashMap<(Shortcut, MouseContext), Command> = HashMap::new();
         let mut mouse_sources: HashMap<(Gesture, MouseContext), String> = HashMap::new();
         for row in rows {
             let Some(cmd) = Command::from_id(&row.command) else {
@@ -728,7 +924,13 @@ impl Keymap {
                 mouse.insert((gesture, ctx), cmd);
                 continue;
             }
-            match Chord::parse(&row.key) {
+            match Shortcut::parse(&row.key) {
+                Some(chord) if chord.leader.is_none() && chord.key.is_leader() => {
+                    warnings.push(format!(
+                        "{} starts a shortcut sequence. Supply its second key to bind {}.",
+                        row.key, row.command
+                    ));
+                }
                 Some(chord) => {
                     // A chord's `when` is a focused pane (#1436). Once
                     // ignored, so a row scoped to the editor fired from the
@@ -832,10 +1034,16 @@ impl Keymap {
 
     /// Every bound chord, for the terminal-setup pass that installs forwarders.
     pub fn chords(&self) -> Vec<Chord> {
-        let mut chords: Vec<Chord> = self.bindings.keys().copied().collect();
-        for (chord, _) in self.scoped.keys() {
-            if !chords.contains(chord) {
-                chords.push(*chord);
+        let mut chords = Vec::new();
+        for shortcut in self
+            .bindings
+            .keys()
+            .chain(self.scoped.keys().map(|(shortcut, _)| shortcut))
+        {
+            for chord in shortcut.leader.into_iter().chain([shortcut.key]) {
+                if !chords.contains(&chord) {
+                    chords.push(chord);
+                }
             }
         }
         chords
@@ -846,18 +1054,35 @@ impl Keymap {
     /// module note): the caller only asks for chords that carry a modifier or
     /// are function keys.
     pub fn command_for(&self, key: KeyEvent) -> Option<Command> {
-        self.bindings.get(&Chord::from_event(key)).copied()
+        self.shortcut_command(Shortcut::single(Chord::from_event(key)), None)
     }
 
     /// The command a live key event is bound to while `ctx` has focus: a row
     /// scoped to `ctx` first, then an unscoped one (#1436). A row scoped to
     /// another pane never answers here.
     pub fn command_in(&self, key: KeyEvent, ctx: MouseContext) -> Option<Command> {
-        let chord = Chord::from_event(key);
-        self.scoped
-            .get(&(chord, ctx))
+        self.shortcut_command(Shortcut::single(Chord::from_event(key)), Some(ctx))
+    }
+
+    /// Apply the same scope precedence to single keys and sequences.
+    pub fn shortcut_command(&self, chord: Shortcut, ctx: Option<MouseContext>) -> Option<Command> {
+        ctx.and_then(|ctx| self.scoped.get(&(chord, ctx)))
             .or_else(|| self.bindings.get(&chord))
             .copied()
+    }
+
+    /// All commands a global shortcut would displace. A scoped override
+    /// stays in effect and is shown separately in the recorder.
+    pub fn displaced(&self, shortcut: Shortcut, cmd: Command) -> Vec<Command> {
+        let owners = match self.bindings.get(&shortcut) {
+            Some(bound) => vec![*bound],
+            None => builtin_commands_on(shortcut),
+        };
+        owners.into_iter().filter(|c| *c != cmd).collect()
+    }
+
+    pub fn scoped_owner(&self, shortcut: Shortcut, ctx: MouseContext) -> Option<Command> {
+        self.scoped.get(&(shortcut, ctx)).copied()
     }
 
     /// Whether a user binding gives `cmd`'s built-in chord to another
@@ -867,7 +1092,7 @@ impl Keymap {
         if self.bindings.is_empty() {
             return false;
         }
-        hint_chord(cmd.keybinding_hint())
+        Shortcut::hint(cmd.keybinding_hint())
             .and_then(|chord| self.bindings.get(&chord))
             .is_some_and(|bound| *bound != cmd)
     }
@@ -878,70 +1103,99 @@ impl Keymap {
     /// A chord scoped to one pane (#1436) is shown only when no unscoped
     /// chord names the command.
     pub fn chord_for(&self, cmd: Command) -> Option<String> {
-        let unscoped = self
-            .bindings
+        self.binding_for(cmd)
+            .map(|(shortcut, _)| shortcut.to_config_string())
+    }
+
+    /// The exact entry shown in the picker, including its scope for reset.
+    pub fn binding_for(&self, cmd: Command) -> Option<(Shortcut, Option<MouseContext>)> {
+        self.bindings
             .iter()
             .filter(|(_, c)| **c == cmd)
-            .map(|(chord, _)| chord.to_config_string())
-            .min();
-        unscoped.or_else(|| {
-            self.scoped
-                .iter()
-                .filter(|(_, c)| **c == cmd)
-                .map(|((chord, _), _)| chord.to_config_string())
-                .min()
-        })
+            .map(|(&shortcut, _)| (shortcut, None))
+            .chain(
+                self.scoped
+                    .iter()
+                    .filter(|(_, c)| **c == cmd)
+                    .map(|(&(shortcut, ctx), _)| (shortcut, Some(ctx))),
+            )
+            .min_by_key(|(shortcut, scope)| {
+                (
+                    scope.is_some(),
+                    shortcut.to_config_string(),
+                    *scope == Some(MouseContext::FileTree),
+                )
+            })
     }
 }
 
-/// `keybindings.json` with `command` bound to `chord` (#612): the command's
-/// earlier one-line key entries removed and the new entry added last, where
-/// it wins over any other command's use of the same chord. Edited line by
-/// line so the user's comments and layout survive; `src` of `None` (no file
-/// yet) starts a fresh one. Falls back to a structured rewrite when the line
-/// edit would not parse. None when `src` itself does not parse: a rewrite
-/// from nothing would replace every binding the user wrote with this one.
+/// Replace a global shortcut while preserving unrelated rows, including
+/// mouse gestures and editor or file-tree overrides.
 pub fn rebind_text(src: Option<&str>, command: &str, chord: &str) -> Option<String> {
-    let entry = format!("{{\"key\": \"{chord}\", \"command\": \"{command}\"}}");
-    let Some(src) = src.filter(|s| !s.trim().is_empty()) else {
-        return Some(format!("[\n  {entry}\n]\n"));
-    };
-    let quoted = format!("\"{command}\"");
-    let names_command = |line: &str| {
-        let t = line.trim();
-        t.starts_with('{')
-            && (t.ends_with('}') || t.ends_with("},"))
-            && t.contains("\"command\"")
-            && t.contains(&quoted)
-            && !t.contains("\"gesture\"")
-    };
-    let kept: Vec<&str> = src.lines().filter(|l| !names_command(l)).collect();
-    let mut text = kept.join("\n");
-    let parsed_ok = |t: &str| {
-        serde_json::from_str::<serde_json::Value>(&crate::jsonc::strip_jsonc(t))
-            .is_ok_and(|v| v.is_array())
-    };
-    if let Some(close) = text.rfind(']') {
-        // What precedes the new entry decides the comma: an element needs
-        // one, an opening bracket or a trailing comma does not.
-        let before = crate::jsonc::strip_jsonc(&text[..close]);
-        let needs_comma = before.trim_end().ends_with('}');
-        let insert = format!("{}  {entry}\n", if needs_comma { ",\n" } else { "\n" });
-        let head = text[..close].trim_end().to_string();
-        text = format!("{head}{insert}{}", &text[close..]);
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        if parsed_ok(&text) {
-            return Some(text);
-        }
+    let shortcut = Shortcut::parse(chord)?;
+    if shortcut.leader.is_none() && shortcut.key.is_leader() {
+        return None;
     }
-    // Structured fallback: comments are lost, the bindings are not.
+    let entry = serde_json::json!({"key":chord,"command":command});
+    let Some(src) = src.filter(|s| !s.trim().is_empty()) else {
+        return Some(serde_json::to_string_pretty(&[entry]).ok()? + "\n");
+    };
+    edit_bindings(
+        src,
+        |key, owner, scope| scope.is_none() && (owner == command || key == shortcut),
+        Some(entry),
+    )
+}
+
+/// Drop only the displayed user entry, letting the built-in command work
+/// again. Other bindings of the same command remain available.
+pub fn reset_text(
+    src: &str,
+    command: &str,
+    shortcut: Shortcut,
+    ctx: Option<MouseContext>,
+) -> Option<String> {
+    edit_bindings(
+        src,
+        |key, owner, scope| key == shortcut && owner == command && scope == ctx,
+        None,
+    )
+}
+
+fn edit_bindings(
+    src: &str,
+    remove: impl Fn(Shortcut, &str, Option<MouseContext>) -> bool,
+    add: Option<serde_json::Value>,
+) -> Option<String> {
     let mut rows: Vec<serde_json::Value> =
         serde_json::from_str(&crate::jsonc::strip_jsonc(src)).ok()?;
-    rows.retain(|r| r.get("command").and_then(|c| c.as_str()) != Some(command));
-    rows.push(serde_json::json!({ "key": chord, "command": command }));
-    Some(serde_json::to_string_pretty(&rows).ok()? + "\n")
+    let len = rows.len();
+    rows.retain(|row| {
+        let Some(key) = row
+            .get("key")
+            .and_then(|v| v.as_str())
+            .and_then(Shortcut::parse)
+        else {
+            return true;
+        };
+        let Some(owner) = row.get("command").and_then(|v| v.as_str()) else {
+            return true;
+        };
+        let scope = match row.get("when") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => match v.as_str().and_then(MouseContext::parse) {
+                Some(c @ (MouseContext::Editor | MouseContext::FileTree)) => Some(c),
+                _ => return true,
+            },
+        };
+        !remove(key, owner, scope)
+    });
+    if let Some(new) = add {
+        rows.push(new);
+    } else if rows.len() == len {
+        return None;
+    }
+    crate::jsonc_edit::update_array(src, &rows)
 }
 
 pub fn keybindings_path() -> PathBuf {
@@ -1127,8 +1381,13 @@ mod tests {
         }
 
         let slash = Chord::parse(&format!("{m}+/")).unwrap();
-        assert_eq!(builtin_commands_on(slash), vec![Command::ToggleLineComment]);
-        assert!(builtin_commands_on(Chord::parse("ctrl+alt+j").unwrap()).is_empty());
+        assert_eq!(
+            builtin_commands_on(Shortcut::single(slash)),
+            vec![Command::ToggleLineComment]
+        );
+        assert!(
+            builtin_commands_on(Shortcut::single(Chord::parse("ctrl+alt+j").unwrap())).is_empty()
+        );
 
         for (config, expected) in [
             ("ctrl+alt+j", format!("Ctrl+{alt_display}+J")),
@@ -1467,6 +1726,137 @@ mod tests {
             km.command_in(key, MouseContext::TabStrip),
             Some(Command::QuickOpen)
         );
+    }
+
+    #[test]
+    fn editor_aliases_are_named_when_reassigned() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                builtin_commands_on(Shortcut::parse("ctrl+t").unwrap()),
+                [Command::TransposeCharacters]
+            );
+            return;
+        }
+        for (key, cmd) in [
+            ("ctrl+a", Command::SelectAll),
+            ("ctrl+y", Command::Redo),
+            ("ctrl+e", Command::QuickOpen),
+            ("ctrl+h", Command::ReplaceInFile),
+            ("ctrl+alt+f", Command::ReplaceInFile),
+            ("ctrl+t", Command::GoToWorkspaceSymbol),
+            ("alt+t", Command::TransposeCharacters),
+        ] {
+            assert_eq!(
+                builtin_commands_on(Shortcut::parse(key).unwrap()),
+                [cmd],
+                "{key}"
+            );
+        }
+    }
+
+    /// Single-key overrides, scoped sequences, built-ins and gestures
+    /// can coexist in one JSONC file without swallowing the leader.
+    #[test]
+    fn sequence_scope_conflicts_and_reset_preserve_unrelated_rows() {
+        let prefix = mod_key_name().to_lowercase();
+        let chord = Shortcut::parse(&format!("{prefix}+k {prefix}+s")).unwrap();
+        assert_eq!(builtin_commands_on(chord), [Command::OpenKeyboardShortcuts]);
+        for save in ["cmd+s", "ctrl+s"] {
+            assert!(
+                builtin_commands_on(Shortcut::parse(save).unwrap()).contains(&Command::SaveFile)
+            );
+        }
+        // Every advertised Cmd+K / Ctrl+K built-in hint must be recognized,
+        // along with router-accepted aliases like `mod+k t` for Color Theme.
+        for &cmd in crate::command_registry::ALL_COMMANDS {
+            if let Some(hint) = Shortcut::hint(cmd.keybinding_hint())
+                && hint.leader.is_some()
+            {
+                assert!(
+                    builtin_commands_on(hint).contains(&cmd),
+                    "{cmd:?} ({}) must match builtin_commands_on({hint:?})",
+                    cmd.keybinding_hint()
+                );
+            }
+        }
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k t")).unwrap()),
+            [Command::ColorTheme]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k {prefix}+t")).unwrap()),
+            [Command::ColorTheme]
+        );
+        assert!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k shift+t")).unwrap())
+                .is_empty()
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k 0")).unwrap()),
+            [Command::FoldAll]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k \\")).unwrap()),
+            [Command::SplitEditorUp]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k j")).unwrap()),
+            [Command::UnfoldAll]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k shift+j")).unwrap()),
+            [Command::OpenUserMenu]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k l")).unwrap()),
+            [Command::DropToLocal]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k {prefix}+l")).unwrap()),
+            [Command::ToggleFold]
+        );
+        assert!(builtin_commands_on(Shortcut::parse(&format!("{prefix}+k s")).unwrap()).is_empty());
+        assert!(Shortcut::parse("ctrl+j ctrl+q").is_none());
+        let source = r#"// [my shortcuts]
+[
+    // keep my editor override
+    {"key":"mod+k mod+s","command":"toggle_word_wrap","when":"editor"},
+    {"key":"alt+click","command":"save_file","when":"editor"},
+    {"key":"ctrl+alt+l","command":"save_file"},
+]"#;
+        let out = rebind_text(Some(source), "save_file", &chord.to_config_string()).unwrap();
+        let map = Keymap::from_json(&out);
+        assert_eq!(
+            map.shortcut_command(chord, Some(MouseContext::Editor)),
+            Some(Command::ToggleWordWrap)
+        );
+        assert_eq!(
+            map.shortcut_command(chord, Some(MouseContext::FileTree)),
+            Some(Command::SaveFile)
+        );
+        assert!(map.shadows_builtin(Command::OpenKeyboardShortcuts));
+        assert!(!out.contains("ctrl+alt+l"));
+        assert!(
+            out.contains("alt+click") && out.contains("// keep my editor override"),
+            "{out}"
+        );
+        assert_eq!(
+            display_chord(&chord.to_config_string()),
+            format!("{0}+K {0}+S", mod_key_name())
+        );
+        let reset = reset_text(&out, "save_file", chord, None).unwrap();
+        let map = Keymap::from_json(&reset);
+        assert!(!map.shadows_builtin(Command::OpenKeyboardShortcuts));
+        assert_eq!(map.shortcut_command(chord, None), None);
+        assert_eq!(
+            map.shortcut_command(chord, Some(MouseContext::Editor)),
+            Some(Command::ToggleWordWrap)
+        );
+        assert!(reset.contains("alt+click") && reset.contains("// keep my editor override"));
+        let (map, warnings) = Keymap::resolve(r#"[{"key":"mod+k","command":"save_file"}]"#);
+        assert!(map.is_empty());
+        assert!(warnings.iter().any(|s| s.contains("second key")));
+        assert!(rebind_text(None, "save_file", "mod+k").is_none());
     }
 
     /// #612, #1191: `rebind_text` preserves comments across plain and JSONC

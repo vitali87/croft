@@ -54,19 +54,17 @@ impl App {
                     .semantic_generation_seen
                     .insert(u.path.clone(), u.generation);
             }
-            if u.is_full && applied_anywhere {
-                let mut clean_text = (self.editor.path.as_deref() == Some(u.path.as_path()))
-                    .then(|| self.editor.clean_cache_text())
-                    .flatten();
-                if clean_text.is_none() {
-                    clean_text = self
-                        .editor_layout
-                        .inactive_groups_mut()
-                        .find(|g| g.path.as_deref() == Some(u.path.as_path()))
-                        .and_then(|g| g.clean_cache_text());
-                }
-                if let Some(text) = clean_text {
-                    crate::lsp::semantic_cache::store(&u.path, &text, &u.legend, &u.data);
+            if u.is_full && applied_anywhere && !u.from_cache {
+                let is_clean = (self.editor.path.as_deref() == Some(u.path.as_path())
+                    && self.editor.edit_seq == u.seq
+                    && !self.editor.dirty)
+                    || self.editor_layout.inactive_groups_mut().any(|g| {
+                        g.path.as_deref() == Some(u.path.as_path())
+                            && g.edit_seq == u.seq
+                            && !g.dirty
+                    });
+                if is_clean && let Some(lsp) = self.lsp.manager.as_ref() {
+                    lsp.store_semantic_cache(u.path, u.seq, u.legend, u.data);
                 }
             }
         }

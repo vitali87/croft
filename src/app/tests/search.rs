@@ -1865,6 +1865,213 @@ fn undo_replace_all_checks_dirty_aliases_redirects_and_snapshot_contents() {
     assert!(app.status.contains("restored 1 file"), "{}", app.status);
 }
 
+/// #983: when a file is opened through a symlink alias, Replace All checkpoints
+/// the canonical target, invalidates the active aliased tab's TIMELINE cache,
+/// and surfaces the labelled checkpoint through `entries_in` and
+/// `open_timeline_diff` using the editor's aliased path.
+#[cfg(unix)]
+#[test]
+fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let real = dir.join("real.py");
+    let alias = dir.join("alias.py");
+    std::fs::write(&real, "def alpha():\n    return 1\n").unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.editor.open_pinned(&alias).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(alias.as_path()));
+    app.timeline_fetched = Some(alias.clone());
+
+    app.search.query = String::from("alpha");
+    app.search.replace = String::from("beta");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+
+    assert!(
+        app.timeline_fetched.is_none(),
+        "TIMELINE cache for an aliased active tab must invalidate after Replace All"
+    );
+    let snaps = crate::history::entries_in(hist.path(), &alias);
+    assert_eq!(snaps.len(), 1, "aliased tab must see canonical checkpoint");
+    let rows = crate::history::to_timeline_entries(&snaps, super::now_millis());
+    assert_eq!(rows[0].summary, "Before Replace All: alpha \u{2192} beta");
+
+    app.open_timeline_diff(alias.clone(), rows[0].short_hash.clone());
+    assert!(
+        app.history_restore.is_some(),
+        "opening the checkpoint from TIMELINE via the aliased path must load the snapshot; status={:?}",
+        app.status
+    );
+    assert_eq!(
+        app.history_restore.as_ref().unwrap().2,
+        b"def alpha():\n    return 1\n"
+    );
+
+    // Retargeting the symlink after TIMELINE loaded must refuse to open or
+    // restore another target's snapshot that happens to share the timestamp.
+    let other = dir.join("other.py");
+    std::fs::write(&other, "def other():\n    return 2\n").unwrap();
+    let other_canon = other.canonicalize().unwrap();
+    let snap_ms = snaps[0].millis;
+    crate::history::record_kept_labeled_in(
+        hist.path(),
+        &other_canon,
+        b"other snapshot\n",
+        snap_ms,
+        "Before Replace All: alpha \u{2192} beta",
+    )
+    .unwrap();
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_target = Some(real.canonicalize().unwrap());
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+
+    // Armed restore for the old target must refuse once the link retargets.
+    app.restore_history_snapshot();
+    assert!(
+        app.status.contains("target changed"),
+        "restore must refuse retargeted symlink; status={:?}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read(&other).unwrap(),
+        b"def other():\n    return 2\n"
+    );
+
+    // Reopening the stale TIMELINE row must also refuse instead of loading `other`'s snapshot,
+    // and clear stale rows so an in-flight refresh for `other` cannot accept a click before
+    // the replacement rows land.
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_target = Some(real.canonicalize().unwrap());
+    app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
+    assert!(app.history_restore.is_none());
+    assert!(app.timeline_target.is_none());
+    assert!(
+        app.status.contains("target changed"),
+        "stale TIMELINE row must refuse retargeted symlink; status={:?}",
+        app.status
+    );
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_fetch = Some(
+        crate::jobs::Job::spawn("test-timeline-pending", crate::jobs::Start::Now, || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            (PathBuf::new(), PathBuf::new(), Vec::new())
+        })
+        .unwrap(),
+    );
+    app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
+    assert!(
+        app.history_restore.is_none(),
+        "click while new target's TIMELINE fetch is still in flight must be rejected"
+    );
+    app.timeline_fetch = None;
+}
+
+/// #983: hard-linked files in one Replace All batch are treated as a single
+/// rollback subject (checkpointed and replaced once, then restored cleanly to
+/// original bytes on Undo), an out-of-workspace hard link never suppresses an
+/// eligible workspace hard link, and guarded restore preserves external saves
+/// and skips busy-locked files without blocking while retaining them for retry.
+#[cfg(unix)]
+#[test]
+fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let link_a = dir.join("a.txt");
+    let link_b = dir.join("b.txt");
+    let race_file = dir.join("race.txt");
+    let outside_link = tmp.path().join("outside_hard.txt");
+    let inside_link = dir.join("inside_hard.txt");
+    std::fs::write(&link_a, "foo_1 foo_2\n").unwrap();
+    std::fs::hard_link(&link_a, &link_b).unwrap();
+    std::fs::write(&race_file, "foo_3\n").unwrap();
+    std::fs::write(&outside_link, "foo_4\n").unwrap();
+    std::fs::hard_link(&outside_link, &inside_link).unwrap();
+
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.search.query = String::from("foo");
+    app.search.replace = String::from("foo_next");
+    app.search.run_query();
+    // Prepend an out-of-workspace hit sharing inside_link's inode: the outside
+    // hit must be skipped without suppressing the eligible workspace hit.
+    let mut outside_hit = app
+        .search
+        .hits
+        .iter()
+        .find(|h| h.path == inside_link)
+        .expect("inside_link hit")
+        .clone();
+    outside_hit.path = outside_link.clone();
+    app.search.hits.insert(0, outside_hit);
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    // Both workspace hard links share one inode: counted once alongside
+    // race.txt and inside_link (3 eligible files), while outside_link counts as 1 skipped.
+    assert_eq!(app.pending_replace_all, Some((4, 3, 1)));
+    app.confirm_pending_replace_all();
+    assert_eq!(
+        std::fs::read_to_string(&link_a).unwrap(),
+        "foo_next_1 foo_next_2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&link_b).unwrap(),
+        "foo_next_1 foo_next_2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n"
+    );
+
+    // Simulate an external atomic-rename save on race.txt before Undo runs,
+    // and hold an advisory lock on inside_link to verify nonblocking Busy retry.
+    let tmp_ext = dir.join(".ext-save");
+    std::fs::write(&tmp_ext, "external save\n").unwrap();
+    std::fs::rename(&tmp_ext, &race_file).unwrap();
+    let locker = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&inside_link)
+        .unwrap();
+    locker.lock().unwrap();
+
+    app.undo_last_replace_all();
+    assert_eq!(std::fs::read_to_string(&link_a).unwrap(), "foo_1 foo_2\n");
+    assert_eq!(std::fs::read_to_string(&link_b).unwrap(), "foo_1 foo_2\n");
+    assert_eq!(
+        std::fs::read_to_string(&race_file).unwrap(),
+        "external save\n",
+        "guarded undo must never overwrite an externally saved file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n",
+        "busy locked file must be skipped without blocking"
+    );
+    assert!(
+        app.status.contains("restored 1 file")
+            && app.status.contains("race.txt")
+            && app.status.contains("busy/locked"),
+        "status={:?}",
+        app.status
+    );
+    // Releasing the lock lets the retained busy entry undo cleanly on retry.
+    drop(locker);
+    app.undo_last_replace_all();
+    assert_eq!(std::fs::read_to_string(&inside_link).unwrap(), "foo_4\n");
+    assert!(app.search.last_replace_all.is_none());
+}
+
 /// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
 /// tab (or non-UTF-8 file), the dirty file stays untouched on disk, the open
 /// clean tab reloads immediately as part of Replace All, a subsequent
@@ -2024,6 +2231,58 @@ fn editor_find_in_diff_counts_highlights_and_cycles_columns() {
         app.editor_find.as_ref().and_then(|s| s.match_index),
         Some(1)
     );
+}
+
+#[test]
+fn diff_find_keeps_active_match_and_bar_index_in_sync_across_whitespace_toggle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let f1 = tmp.path().join("a.txt");
+    let f2 = tmp.path().join("b.txt");
+    // Wrapping the body in an `if` shifts indentation so Ignore Whitespace
+    // realigns display rows and changes where occurrences land.
+    std::fs::write(&f1, "needle top\nwork()\nneedle bottom\n").unwrap();
+    std::fs::write(
+        &f2,
+        "needle top\nif ready {\n    work()\n    needle bottom\n}\n",
+    )
+    .unwrap();
+    app.editor.open_diff(&f1, &f2).unwrap();
+    app.focus = Pane::Editor;
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    app.open_editor_find();
+    app.editor_find_set_query(String::from("needle"));
+    // Advance to the last occurrence ("needle bottom" on the right side).
+    let total = app.editor_find.as_ref().unwrap().match_count;
+    assert!(total >= 4, "expected >=4 matches, got {total}");
+    for _ in 1..total {
+        app.editor_find_jump_next();
+    }
+    let before = app.editor.diff.as_ref().unwrap().find.active.unwrap();
+    assert_eq!(before.side, crate::widgets::diff::DiffSide::Right);
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(total));
+
+    // Toggle Ignore Whitespace (Off -> Leading): active highlight and find bar
+    // match_index must agree on the same realigned occurrence.
+    app.diff_cycle_whitespace_mode();
+    let diff = app.editor.diff.as_ref().unwrap();
+    let after = diff.find.active.expect("active match preserved");
+    let hits = diff.find_matches("needle", diff.find.opts);
+    let expected_pos = hits.iter().position(|&m| m == after).unwrap();
+    assert_eq!(after.side, before.side);
+    assert_eq!(
+        app.editor_find.as_ref().unwrap().match_index,
+        Some(expected_pos + 1),
+        "find bar match_index must agree with active highlight after realignment"
+    );
+    assert_eq!(app.diff_find_current_pos(), expected_pos);
+
+    // Find Next wraps cleanly from the synchronized position to match 1.
+    app.editor_find_jump_next();
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(1));
 }
 
 #[test]
@@ -2813,6 +3072,23 @@ fn search_cancel_on_leave_reopen_race_and_crash_recovery() {
     app.submit_search_query();
     assert!(app.search.run > run4);
     assert_eq!(app.search.progress, SearchProgress::Running);
+
+    // Truncated scan keeps partial hits visible, refuses Replace All, and does
+    // not auto-rerun on sidebar revisit.
+    let run5 = app.search.run;
+    tx.send(SearchEvent::Truncated(run5)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Truncated);
+    app.run_search_replace_all();
+    assert!(app.pending_replace_all.is_none());
+    assert!(app.status.contains("too many matches"), "{}", app.status);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = screen_text(&term);
+    assert!(
+        screen.contains("0+ results"),
+        "truncated caption missing:\n{screen}"
+    );
 }
 
 /// #2608 & #2612: changing the workspace root retargets Search, clears prior

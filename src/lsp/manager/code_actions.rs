@@ -12,24 +12,22 @@ pub struct CodeActionCommand {
     pub arguments: Vec<serde_json::Value>,
 }
 
-/// One selectable entry in the Quick Fix menu, normalised from an LSP
-/// `CodeActionOrCommand` into croft's own char-indexed edit representation so
-/// the app layer never touches `lsp_types`. Mirrors how [`RenameResult`] carries
-/// already-normalised edits.
+/// A selectable quick fix. Keep its ordered resource and text operations
+/// together, including any parse failure that must stop the command (#1001).
 #[derive(Debug, Clone)]
 pub struct CodeActionItem {
     pub title: String,
+    /// The action's LSP kind (e.g. `source.fixAll.eslint`), when the server
+    /// provided one.
+    pub kind: Option<String>,
     /// The language server that produced this action. A `codeAction/resolve`
     /// for the action must go back to the same server, and the title is shown
     /// as-is (servers already prefix, e.g. "Ruff: Organize imports").
     pub server: String,
-    /// Per-file, char-indexed spans to apply (empty when the action has no
-    /// inline edit; it then runs `command` and/or must be resolved first).
-    pub edits: Vec<(PathBuf, Vec<TextSpanEdit>)>,
+    pub edits: Result<Vec<WorkspaceEditOp>, String>,
     /// A command to run after the edits (or instead of them), if any.
     pub command: Option<CodeActionCommand>,
-    /// True when the action carries `data` but neither an inline edit nor a
-    /// command, so its edit must be fetched via `codeAction/resolve` first.
+    /// Fetch a deferred edit before any post-edit command.
     pub needs_resolve: bool,
     /// The full original `CodeAction` serialized to JSON, kept only when
     /// `needs_resolve`. `codeAction/resolve` must round-trip the WHOLE action
@@ -57,15 +55,13 @@ impl LspManager {
     /// position for start and end for a caret request). `diagnostics` are the
     /// app's diagnostics overlapping the range, forwarded as context so the
     /// server can attach fixes to them. Reply arrives via [`Self::drain_code_action`].
-    #[allow(clippy::too_many_arguments)]
     pub fn request_code_action(
         &mut self,
         path: PathBuf,
-        start_line: u32,
-        start_char: u32,
-        end_line: u32,
-        end_char: u32,
+        (start_line, start_char): (u32, u32),
+        (end_line, end_char): (u32, u32),
         diagnostics: Vec<Diagnostic>,
+        only: Option<String>,
     ) -> u64 {
         self.send_request(|request_id| Cmd::RequestCodeAction {
             request_id,
@@ -75,10 +71,11 @@ impl LspManager {
             end_line,
             end_char,
             diagnostics,
+            only,
         })
     }
 
-    /// Resolve an action that arrived without its edit (it carried only `data`).
+    /// Resolve a deferred edit even when its post-edit command is already present.
     /// The reply reuses [`CodeActionResult`] with a single, now-resolved item.
     pub fn request_code_action_resolve(
         &mut self,
@@ -99,11 +96,13 @@ impl LspManager {
     pub fn execute_command(
         &mut self,
         path: PathBuf,
+        server: Option<String>,
         command: String,
         arguments: Vec<serde_json::Value>,
     ) {
         let _ = self.cmd_tx.send(Cmd::ExecuteCommand {
             path,
+            server,
             command,
             arguments,
         });
@@ -131,9 +130,15 @@ impl WorkerState {
         end_line: u32,
         end_char: u32,
         diagnostics: Vec<Diagnostic>,
+        only: Option<String>,
         tx: &std_mpsc::Sender<CodeActionResult>,
     ) {
         let Some(doc) = self.docs.get(&path) else {
+            let _ = tx.send_to_ui(CodeActionResult {
+                request_id,
+                items: None,
+                unsupported: true,
+            });
             return;
         };
         let key = doc.client_key();
@@ -182,13 +187,28 @@ impl WorkerState {
             let mut any_ran = false;
             for (server_name, client_arc) in servers {
                 let diags = code_action_diagnostics(&diagnostics, &server_name);
-                let mut client = client_arc.lock().await.requests();
-                let resp = client.code_action(uri.clone(), range, diags).await;
+                let (mut client, can_resolve) = {
+                    let client = client_arc.lock().await;
+                    let can_resolve = matches!(&client.capabilities().code_action_provider,
+                        Some(CodeActionProviderCapability::Options(opts)) if opts.resolve_provider == Some(true));
+                    (client.requests(), can_resolve)
+                };
+                let resp = client
+                    .code_action(uri.clone(), range, diags, only.as_deref())
+                    .await;
                 drop(client);
                 match resp {
-                    Ok(Some(r)) => {
+                    Ok(Some(mut r)) => {
                         any_ran = true;
-                        combined.extend(code_action_items(&r, &server_name));
+                        // Some servers ignore context.only. Never auto-apply an
+                        // unrelated quick fix, even if it is the first item.
+                        if let Some(kind) = only.as_deref() {
+                            r.retain(|item| {
+                                matches!(item, CodeActionOrCommand::CodeAction(a)
+                                if a.kind.as_ref().is_some_and(|k| kind_matches(k.as_str(), kind)))
+                            });
+                        }
+                        combined.extend(code_action_items(&r, &server_name, can_resolve));
                     }
                     Ok(None) => any_ran = true,
                     Err(e) => {
@@ -232,6 +252,11 @@ impl WorkerState {
             return;
         };
         let Some(doc) = self.docs.get(&path) else {
+            let _ = tx.send_to_ui(CodeActionResult {
+                request_id,
+                items: None,
+                unsupported: true,
+            });
             return;
         };
         let key = doc.client_key();
@@ -239,12 +264,10 @@ impl WorkerState {
         let Some(clients) = self.clients.get(&key) else {
             return;
         };
-        // Resolve against the SAME server that produced the action; fall back to
-        // any code-action server only if that one is gone.
+        // Resolve data is private to the server that produced it.
         let picked = clients
             .iter()
             .find(|c| c.supports_code_action && c.name == server)
-            .or_else(|| clients.iter().find(|c| c.supports_code_action))
             .map(|c| (c.name.clone(), c.client.clone()));
         let Some((server_name, client_arc)) = picked else {
             let _ = tx.send_to_ui(CodeActionResult {
@@ -262,7 +285,7 @@ impl WorkerState {
             let items = match resolved {
                 Ok(a) => {
                     let one = vec![CodeActionOrCommand::CodeAction(a)];
-                    Some(code_action_items(&one, &server_name))
+                    Some(code_action_items(&one, &server_name, false))
                 }
                 Err(e) => {
                     log_file::log(&format!(
@@ -282,11 +305,15 @@ impl WorkerState {
     pub(super) async fn execute_command(
         &mut self,
         path: PathBuf,
+        server: Option<String>,
         command: String,
         arguments: Vec<serde_json::Value>,
     ) {
-        let Ok((server_name, client_arc)) =
-            self.pick_server(&path, |c| c.supports_code_action).await
+        let Ok((server_name, client_arc)) = self
+            .pick_server(&path, |c| {
+                c.supports_code_action && server.as_ref().is_none_or(|name| name == &c.name)
+            })
+            .await
         else {
             return;
         };
@@ -299,12 +326,22 @@ impl WorkerState {
     }
 }
 
-/// Normalise an LSP `textDocument/codeAction` response into croft's selectable
-/// [`CodeActionItem`]s. Disabled actions are dropped (VS Code hides them from
-/// the lightbulb menu); inline `WorkspaceEdit`s are flattened with the same
-/// [`workspace_edits`] path rename uses; an action with neither an edit nor a
-/// command but with `data` is flagged for a `codeAction/resolve` round trip.
-pub(super) fn code_action_items(resp: &CodeActionResponse, server: &str) -> Vec<CodeActionItem> {
+/// A source kind includes its descendants (source.fixAll.eslint) but
+/// excludes similarly prefixed peers (source.fixAllOther).
+fn kind_matches(actual: &str, requested: &str) -> bool {
+    actual == requested
+        || actual
+            .strip_prefix(requested)
+            .is_some_and(|tail| tail.starts_with('.'))
+}
+
+/// Hide disabled actions, retain workspace edits in protocol order, and
+/// resolve before running a post-edit command such as vtsls's telemetry.
+pub(super) fn code_action_items(
+    resp: &CodeActionResponse,
+    server: &str,
+    can_resolve: bool,
+) -> Vec<CodeActionItem> {
     let to_command = |c: &lsp_types::Command| CodeActionCommand {
         command: c.command.clone(),
         arguments: c.arguments.clone().unwrap_or_default(),
@@ -313,8 +350,9 @@ pub(super) fn code_action_items(resp: &CodeActionResponse, server: &str) -> Vec<
         .filter_map(|entry| match entry {
             CodeActionOrCommand::Command(cmd) => Some(CodeActionItem {
                 title: cmd.title.clone(),
+                kind: None,
                 server: server.to_string(),
-                edits: Vec::new(),
+                edits: Ok(Vec::new()),
                 command: Some(to_command(cmd)),
                 needs_resolve: false,
                 resolve_action: None,
@@ -327,11 +365,11 @@ pub(super) fn code_action_items(resp: &CodeActionResponse, server: &str) -> Vec<
                 let edits = action
                     .edit
                     .as_ref()
-                    .map(workspace_edits)
-                    .unwrap_or_default();
+                    .map_or_else(|| Ok(Vec::new()), parse_workspace_edit_ops);
                 let command = action.command.as_ref().map(to_command);
-                let needs_resolve =
-                    action.edit.is_none() && command.is_none() && action.data.is_some();
+                let needs_resolve = action.edit.is_none()
+                    && action.data.is_some()
+                    && (command.is_none() || can_resolve);
                 // Keep the whole action so resolve can send it back intact.
                 let resolve_action = if needs_resolve {
                     serde_json::to_value(action).ok()
@@ -340,6 +378,7 @@ pub(super) fn code_action_items(resp: &CodeActionResponse, server: &str) -> Vec<
                 };
                 Some(CodeActionItem {
                     title: action.title.clone(),
+                    kind: action.kind.as_ref().map(|k| k.as_str().to_string()),
                     server: server.to_string(),
                     edits,
                     command,

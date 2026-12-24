@@ -48,6 +48,16 @@ use python::*;
 pub(super) use setup::DebugSetup;
 use setup::ParkedLaunch;
 
+/// A structured Debug Console REPL evaluation result whose `variablesReference`
+/// is non-zero and expandable for the current stop (#1405).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReplResult {
+    pub(super) expression: String,
+    pub(super) value: String,
+    pub(super) variables_ref: i64,
+    pub(super) expanded: bool,
+}
+
 /// Run and Debug's own state outside its view: the debug sessions and the
 /// configs, compounds and setups they start from, the builds and tasks a
 /// launch waits on, the console, and what a stop last reported.
@@ -119,6 +129,9 @@ pub(super) struct DebugState {
     /// Variable `variablesReference`s the user has expanded in the Variables
     /// panel. Persisted across polls so re-fetched variables stay open.
     pub(super) expanded: std::collections::HashSet<i64>,
+    /// Expandable structured results from Debug Console REPL evaluations at the
+    /// current stop (#1405). Cleared on resume, new stop, or frame switch.
+    pub(super) repl_results: Vec<ReplResult>,
     /// The latest Copy Value waiting on the adapter's `clipboard` evaluate
     /// (#1546): the expression asked for and the row's shown value, copied
     /// instead if the evaluate fails. A response for any other expression
@@ -164,6 +177,7 @@ impl DebugState {
             tooling: std::sync::Arc::new(crate::dap::install::MachineTooling),
             build: None,
             expanded: std::collections::HashSet::new(),
+            repl_results: Vec::new(),
             copy_pending: None,
             console: Vec::new(),
             console_dropped: 0,

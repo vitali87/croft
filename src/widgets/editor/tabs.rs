@@ -169,16 +169,28 @@ impl EditorTabs {
         self.editors[self.active].focused = false;
         self.active = idx;
         self.editors[self.active].focused = true;
+        self.editors[self.active].refresh_editorconfig();
         true
+    }
+
+    /// Re-resolve `.editorconfig` for every open tab in this group (#992).
+    pub fn refresh_editorconfig_all(&mut self) -> bool {
+        let mut changed = false;
+        for ed in &mut self.editors {
+            changed |= ed.refresh_editorconfig();
+        }
+        changed
     }
 
     /// [`Editor::trim_auto_indent`] over every tab (#956): the active one
     /// keeps the line its caret is still on when `focused_group`, and every
     /// other tab has been switched away from, so its line was left.
-    pub fn trim_auto_indents(&mut self, focused_group: bool) {
+    pub fn trim_auto_indents(&mut self, focused_group: bool, editing: Option<u64>) {
         let active = self.active;
         for (i, editor) in self.editors.iter_mut().enumerate() {
-            editor.trim_auto_indent(!(focused_group && i == active));
+            editor.trim_auto_indent(
+                !(focused_group && i == active) && editing != Some(editor.tab_id),
+            );
         }
     }
 
@@ -336,6 +348,7 @@ impl EditorTabs {
                 // isn't mistaken for an external content change on the next
                 // FS-sync sweep.
                 e.mark_synced_with_disk();
+                e.refresh_editorconfig();
             }
         }
     }
@@ -477,6 +490,7 @@ impl EditorTabs {
         for (i, ed) in self.editors.iter_mut().enumerate() {
             ed.focused = i == self.active;
         }
+        self.editors[self.active].refresh_editorconfig();
         true
     }
 
@@ -1019,7 +1033,17 @@ impl EditorTabs {
         ) {
             (false, _) => MoveLanding::Twin(idx),
             (true, false) => MoveLanding::Replace(idx),
-            (true, true) => MoveLanding::Clash(idx),
+            (true, true) => {
+                // Mirrored views of one shared text buffer (#1020) carry the
+                // exact same unsaved content and collapse cleanly onto the
+                // target tab instead of reporting a conflict.
+                let twin = &self.editors[idx];
+                if moved.split_text() && twin.split_text() && moved.same_document(twin) {
+                    MoveLanding::Twin(idx)
+                } else {
+                    MoveLanding::Clash(idx)
+                }
+            }
         }
     }
 
@@ -1094,6 +1118,7 @@ impl EditorTabs {
                 for (i, ed) in self.editors.iter_mut().enumerate() {
                     ed.focused = i == new_idx;
                 }
+                self.editors[new_idx].refresh_editorconfig();
                 return Ok(());
             }
             self.select(idx);
@@ -1171,15 +1196,19 @@ impl EditorTabs {
         right_unsaved: Option<String>,
     ) -> Result<()> {
         let left_text = Self::text_to_diff(left_unsaved, left)?;
+        let right_is_unsaved = right_unsaved.is_some();
         let right_text = Self::text_to_diff(right_unsaved, right)?;
         let left_lines: Vec<String> = left_text.lines().map(str::to_string).collect();
         let right_lines: Vec<String> = right_text.lines().map(str::to_string).collect();
-        let mut data = crate::widgets::diff::DiffData::build(
+        let mut data = crate::widgets::diff::DiffData::build_with_byte_check(
             left.to_path_buf(),
             right.to_path_buf(),
             left_lines,
             right_lines,
+            Some(&left_text),
+            Some(&right_text),
         );
+        data.right_is_unsaved = right_is_unsaved;
         data.left_is_real_file = true;
         data.source = crate::widgets::diff::DiffSource::TwoFiles;
         data.stamp_sides();
@@ -1306,6 +1335,9 @@ impl EditorTabs {
             .find_tab_matching(right, |e| e.diff.is_some())
             .or_else(|| self.find_tab_with_path(right))
             && !self.editors[idx].dirty
+            // A clean tab with undo/redo is still the working file's
+            // history. Editing in the diff must keep that history (#1604).
+            && self.editors[idx].undo_history_size().0 == 0
         {
             self.replace_tab(idx, e);
             self.select(idx);
