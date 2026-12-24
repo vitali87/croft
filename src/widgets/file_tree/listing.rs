@@ -250,11 +250,12 @@ impl FileTree {
     /// root never folds: it heads its section. Stop on both sides of a
     /// symlink, keeping the link's name and badge visible and never folding a
     /// cycle (#985).
-    fn fold_node(&self, node: &mut Node) -> Vec<DirEntryInfo> {
+    fn fold_node(&self, node: &mut Node, before_read: &mut impl FnMut(&Path)) -> Vec<DirEntryInfo> {
         if let Some(top) = node.path.ancestors().nth(node.folded) {
             node.path = top.to_path_buf();
         }
         node.folded = 0;
+        before_read(&node.path);
         let mut entries = self.read_entries(&node.path);
         while self.compact_folders
             && node.depth > 0
@@ -264,6 +265,7 @@ impl FileTree {
             && entries[0].symlink.is_none()
         {
             let only = entries[0].path.clone();
+            before_read(&only);
             entries = self.read_entries(&only);
             node.path = only;
             node.folded += 1;
@@ -288,13 +290,17 @@ impl FileTree {
                 folded: 0,
             },
         );
-        let entries = self.fold_node(&mut node);
+        let entries = self.fold_node(&mut node, &mut |_| {});
         self.nodes[idx] = node;
         entries
     }
 
-    fn sorted_folded_entries(&self, node: &mut Node) -> Vec<DirEntryInfo> {
-        let mut entries = self.fold_node(node);
+    fn sorted_folded_entries(
+        &self,
+        node: &mut Node,
+        before_read: &mut impl FnMut(&Path),
+    ) -> Vec<DirEntryInfo> {
+        let mut entries = self.fold_node(node, before_read);
         entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
@@ -314,6 +320,30 @@ impl FileTree {
         self.nodes[idx].loaded = true;
     }
 
+    /// Prepare a saved branch on the worker, recording directory timestamps
+    /// before each read, including every directory inside a compact row.
+    pub(super) fn restored_branch(
+        &self,
+        mut row: Node,
+        expanded_paths: &BTreeSet<PathBuf>,
+        before_read: &mut impl FnMut(&Path),
+    ) -> Vec<Node> {
+        let entries = self.sorted_folded_entries(&mut row, before_read);
+        row.loaded = true;
+        row.expanded = true;
+        let depth = row.depth + 1;
+        let mut out = vec![row];
+        self.collect_children_preserving_expansion(
+            entries,
+            depth,
+            expanded_paths,
+            &BTreeSet::new(),
+            &mut out,
+            before_read,
+        );
+        out
+    }
+
     /// Recursively collect children into `out`, re-expanding those in
     /// `expanded_paths` and re-folding the collapsed compact rows whose top
     /// folder is in `folded_tops` (#1486), so callers can splice the entire
@@ -325,6 +355,7 @@ impl FileTree {
         expanded_paths: &BTreeSet<PathBuf>,
         folded_tops: &BTreeSet<PathBuf>,
         out: &mut Vec<Node>,
+        before_read: &mut impl FnMut(&Path),
     ) {
         for e in entries {
             let mut node = Node {
@@ -338,7 +369,7 @@ impl FileTree {
             };
             if node.is_dir && expanded_paths.contains(&node.path) {
                 node.expanded = true;
-                let sub = self.sorted_folded_entries(&mut node);
+                let sub = self.sorted_folded_entries(&mut node, before_read);
                 node.loaded = true;
                 out.push(node);
                 self.collect_children_preserving_expansion(
@@ -347,10 +378,11 @@ impl FileTree {
                     expanded_paths,
                     folded_tops,
                     out,
+                    before_read,
                 );
             } else {
                 if folded_tops.contains(&node.path) {
-                    self.fold_node(&mut node);
+                    self.fold_node(&mut node, before_read);
                 }
                 out.push(node);
             }
@@ -420,6 +452,7 @@ impl FileTree {
                 &expanded_paths,
                 &folded_tops,
                 &mut subtree,
+                &mut |_| {},
             );
             self.nodes.splice((idx + 1)..end, subtree);
         } else {

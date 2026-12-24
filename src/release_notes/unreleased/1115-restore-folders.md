@@ -1,0 +1,1 @@
+feature: Reopening a workspace brings back expanded Explorer folders along with your tabs and cursor positions. Set `disable_editor_restore` to `true` to start at Welcome and keep your bookmarks and crash recovery.

@@ -124,6 +124,7 @@ pub static SETTINGS: &[Setting] = &[
     user("diff_ignore_whitespace").values(Values::OneOf(&["off", "leading", "all"])),
     user("disabled_extensions").applies(Applies::NextStart),
     user("tour_done").applies(Applies::NextStart),
+    user("disable_editor_restore").applies(Applies::NextStart),
     user("mcp_consented"),
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),
@@ -254,6 +255,7 @@ disable_proactive_navigator | Proactive navigator | Let the navigator comment on
 copy_on_select | Copy on selection | Copy mouse selections in the terminal to the clipboard.
 files_exclude | Exclude files | Hide matching paths from Explorer, Go to File and Search.
 search_exclude | Search exclusions | Exclude additional paths from Search, Replace All and Go to File.
+disable_editor_restore | Restore editors | Reopen saved editors and expanded Explorer folders at startup.
 disable_compact_folders | Compact folders | Show a chain of single-child folders on one Explorer row.
 files_associations | File associations | Choose a language for each filename pattern.
 languages | Language overrides | Override editor settings for individual languages.
@@ -371,7 +373,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 73);
+        assert_eq!(seen.len(), 74);
     }
 
     /// An optional setting is `null` by default and a declared optional

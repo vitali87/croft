@@ -32,6 +32,20 @@ pub struct OpenTabState {
     pub workbook_coordinates: bool,
 }
 
+/// The portions of the Explorer that differ from a fresh tree (#1115).
+/// Only displayed directories can be reopened. New roots start expanded.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExplorerState {
+    pub expanded: std::collections::BTreeSet<PathBuf>,
+    pub collapsed_roots: std::collections::BTreeSet<PathBuf>,
+}
+
+impl ExplorerState {
+    pub fn is_empty(&self) -> bool {
+        self.expanded.is_empty() && self.collapsed_roots.is_empty()
+    }
+}
+
 /// The slice of running-croft state worth carrying across a self-re-exec.
 ///
 /// Terminal panes are deliberately ABSENT, and that is not an oversight: the
@@ -49,6 +63,8 @@ pub struct SessionState {
     pub sidebar_width: u16,
     pub terminal_height: Option<u16>,
     pub focus_editor: bool,
+    #[serde(default, skip_serializing_if = "ExplorerState::is_empty")]
+    pub explorer: ExplorerState,
     /// Every file's bookmarks (1-based lines), the closed files' included,
     /// so a file's marks come back when it is opened again.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
@@ -369,6 +385,7 @@ mod tests {
             sidebar_width: 32,
             terminal_height: Some(14),
             focus_editor: true,
+            explorer: ExplorerState::default(),
             bookmarks: Default::default(),
             bookmark_text: Default::default(),
         };
@@ -408,6 +425,7 @@ mod tests {
             sidebar_width: 32,
             terminal_height: None,
             focus_editor: true,
+            explorer: ExplorerState::default(),
             bookmarks: Default::default(),
             bookmark_text: Default::default(),
         };

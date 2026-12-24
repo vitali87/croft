@@ -22,6 +22,55 @@ fn fixture() -> (TempDir, FileTree) {
 }
 
 #[test]
+fn saved_folders_stamp_the_entire_compact_chain_before_installing_without_rereading() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let metrics = src.join("metrics");
+    let file = metrics.join("report.txt");
+    fs::create_dir_all(&metrics).unwrap();
+    fs::write(&file, "").unwrap();
+    let mut tree = FileTree::new(tmp.path().to_path_buf());
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([src.clone(), metrics.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    let modified = |path: &Path| Some(fs::metadata(path).unwrap().modified().unwrap());
+    let before = [modified(&src), modified(&metrics)];
+    fs::rename(&src, tmp.path().join("moved")).unwrap();
+    let stamps = tree.install_folders(ready).unwrap();
+    assert_eq!([stamps[&src], stamps[&metrics]], before);
+    assert_eq!(tree.nodes[1].path, metrics);
+    assert_eq!(tree.nodes[2].path, file);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_waits_for_pending_folder_links_without_following_files() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    let dir = tmp.path().join("target");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("file"), "text").unwrap();
+    let link = root.join("linked");
+    let file = root.join("file-link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    std::os::unix::fs::symlink(dir.join("file"), &file).unwrap();
+    let mut tree = FileTree::new_deferred_symlinks(root);
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([link.clone(), file.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    let stamps = tree.install_folders(ready).unwrap();
+    assert!(stamps.contains_key(&link));
+    assert!(!stamps.contains_key(&file));
+    assert!(tree.nodes.iter().any(|n| n.path == link.join("file")));
+    assert!(tree.nodes.iter().any(|n| n.path == file && !n.expanded));
+}
+
+#[test]
 fn prepared_root_sections_are_sorted_filtered_and_installed_without_reading_again() {
     let (_, mut tree) = fixture();
     let tmp = TempDir::new().unwrap();
