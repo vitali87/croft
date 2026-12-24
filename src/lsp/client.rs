@@ -830,7 +830,11 @@ impl LspClient {
 
         let name = config.name.to_string();
         let settings_base = server_defaults
-            .or_else(|| python.as_ref().and_then(|p| venv_settings(config, &p.python)))
+            .or_else(|| {
+                python
+                    .as_ref()
+                    .and_then(|p| venv_settings(config, &p.python))
+            })
             .unwrap_or_else(|| serde_json::json!({}));
         let initial = settings::effective(config.name, &settings_base, configured);
         let configuration = Arc::new(Mutex::new(initial.clone()));
