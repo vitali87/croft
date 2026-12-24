@@ -7,7 +7,12 @@ impl Editor {
     /// The character at `(row, char_col)`, or None when out of range. Used by
     /// the bracket-matching helpers, which work in char indices.
     pub(super) fn char_at(&self, row: usize, col: usize) -> Option<char> {
-        self.lines.get(row)?.chars().nth(col)
+        let line = self.lines.get(row)?;
+        let prefix_end = col.saturating_add(1).min(line.len());
+        if line.as_bytes()[..prefix_end].is_ascii() {
+            return line.as_bytes().get(col).map(|&b| b as char);
+        }
+        line.chars().nth(col)
     }
 
     /// Which string or comment each bracket lies in (#1634), from the last
@@ -222,6 +227,17 @@ impl Editor {
     /// [`Self::find_bracket_pair`] it never falls back to the enclosing or next
     /// pair, so the highlight appears only when the caret is beside a bracket.
     pub fn bracket_match_pair(&self) -> Option<(BPos, BPos)> {
+        let row = self.cursor_row;
+        let col = self.cursor_col;
+        let is_bracket = |c: char| is_open_bracket(c) || is_close_bracket(c);
+        let touches_bracket = col
+            .checked_sub(1)
+            .and_then(|c| self.char_at(row, c))
+            .is_some_and(is_bracket)
+            || self.char_at(row, col).is_some_and(is_bracket);
+        if !touches_bracket {
+            return None;
+        }
         let zones = self.bracket_zones();
         self.adjacent_bracket_pair(zones.as_ref())
             .map(|(o, c, _)| (o, c))

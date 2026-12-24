@@ -1,0 +1,1 @@
+feature: switch workspace Search and Replace All to multi-line mode when a regex contains `\n` (or a query contains a literal newline), finding and replacing matches across line breaks while keeping single-line queries line-scoped (#1005)

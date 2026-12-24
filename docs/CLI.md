@@ -14,6 +14,12 @@ croft ~/proj --open-file a.rs        # opens a folder with a file already open
 croft ~/proj --open-file a.rs --zen  # ...focused on just the file (no sidebar/terminal)
 ```
 
+A relative `--open-file` path starts in the workspace folder, or the first
+folder in a `.code-workspace` file. For example, `croft ~/proj --open-file
+src/main.rs:12:3` opens line 12, column 3 in `~/proj/src/main.rs`. Use an
+absolute path for a file elsewhere. A new file in an existing folder stays
+in memory until you save it.
+
 ## Remote hosts and dev containers
 
 ```bash
@@ -33,6 +39,7 @@ croft devcontainer --config native       # the `.devcontainer/native` config, fr
 - Croft skips the update for root or numeric accounts, an occupied host UID, or an image or runtime user that pins the account’s old numeric UID. Images with `ONBUILD` triggers and launches that enforce Docker Content Trust use the original image.
 - Croft keeps the original primary GID if the host GID is occupied, another account shares the original group as a primary or supplementary member, or a user specification pins a numeric group (for example, `dev:1000`). In the account’s home, only matching owner and group IDs are updated. Croft follows a symlink to the home directory itself and skips traversal through symlinks inside it.
 - When UID mapping prepares an image, `--platform` in `runArgs` selects the platform for pulls, image inspection, and builds. Platform-specific inspection requires Docker API 1.49 or newer.
+- On each attach, croft copies [shared settings and shortcuts](SETTINGS.md#dev-containers) as the container user before `postAttachCommand`. Add `"devcontainer"` to `config_sync_excluded_hosts` to opt out.
 - The next run reuses the container.
 - If `devcontainer.json` has changed since (comments and formatting don't count), it keeps the container and says so, since replacing it discards everything made inside it.
 - `--rebuild` replaces it, and refuses while croft is still running in it from another terminal.

@@ -189,19 +189,35 @@ impl<W: Write> Write for CroftAnsiBackend<W> {
     }
 }
 
+/// Precomputed decimal byte representations for `0..=255` (`(bytes, len)`).
+const U8_DEC_LUT: [([u8; 3], u8); 256] = {
+    let mut lut = [([0u8; 3], 0u8); 256];
+    let mut i = 0usize;
+    while i < 256 {
+        if i >= 100 {
+            lut[i] = (
+                [
+                    b'0' + (i / 100) as u8,
+                    b'0' + ((i / 10) % 10) as u8,
+                    b'0' + (i % 10) as u8,
+                ],
+                3,
+            );
+        } else if i >= 10 {
+            lut[i] = ([b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, 0], 2);
+        } else {
+            lut[i] = ([b'0' + i as u8, 0, 0], 1);
+        }
+        i += 1;
+    }
+    lut
+};
+
 /// Format an unsigned byte in decimal directly into `buf` without `core::fmt`.
 #[inline]
 fn push_u8(buf: &mut Vec<u8>, n: u8) {
-    if n >= 100 {
-        buf.push(b'0' + (n / 100));
-        buf.push(b'0' + ((n / 10) % 10));
-        buf.push(b'0' + (n % 10));
-    } else if n >= 10 {
-        buf.push(b'0' + (n / 10));
-        buf.push(b'0' + (n % 10));
-    } else {
-        buf.push(b'0' + n);
-    }
+    let (digits, len) = U8_DEC_LUT[n as usize];
+    buf.extend_from_slice(&digits[..len as usize]);
 }
 
 /// Format a `u16` in decimal directly into `buf` without `core::fmt`.
@@ -733,19 +749,29 @@ impl<W: Write> CroftAnsiBackend<W> {
         };
 
         let rep_enabled = self.rep_enabled;
+        #[inline]
+        fn cell_display_width(sym: &str) -> usize {
+            let b = sym.as_bytes();
+            if b.len() == 1 && b[0] >= 0x20 && b[0] < 0x7f {
+                return 1;
+            }
+            // Box-drawing (U+2500..U+257F), block elements (U+2580..U+259F),
+            // and geometric shapes/arrows (U+25A0..U+25BF) are 3-byte UTF-8
+            // `0xE2 0x94..=0x96 xx` and are single-cell width.
+            if b.len() == 3 && b[0] == 0xE2 && (0x94..=0x96).contains(&b[1]) {
+                return 1;
+            }
+            sym.width()
+        }
+        let mut x_off = 0usize;
+        let mut y_off = 0usize;
         for (i, (current, previous)) in next_buffer.iter().zip(previous_buffer.iter()).enumerate() {
+            let same = current == previous;
             let cur_sym = current.symbol();
-            let cur_width = if cur_sym.len() == 1
-                && cur_sym.as_bytes()[0] >= 0x20
-                && cur_sym.as_bytes()[0] < 0x7f
-            {
-                1usize
-            } else {
-                cur_sym.width()
-            };
-            if !current.skip && (current != previous || invalidated > 0) && to_skip == 0 {
-                let x = area.x + (i % width) as u16;
-                let y = area.y + (i / width) as u16;
+            let cur_width = cell_display_width(cur_sym);
+            if !current.skip && (!same || invalidated > 0) && to_skip == 0 {
+                let x = area.x + x_off as u16;
+                let y = area.y + y_off as u16;
                 emit_cell(
                     &mut self.buf,
                     x,
@@ -786,17 +812,18 @@ impl<W: Write> CroftAnsiBackend<W> {
                 }
             }
             to_skip = cur_width.saturating_sub(1);
-            let prev_sym = previous.symbol();
-            let prev_width = if prev_sym.len() == 1
-                && prev_sym.as_bytes()[0] >= 0x20
-                && prev_sym.as_bytes()[0] < 0x7f
-            {
-                1usize
+            let prev_width = if same {
+                cur_width
             } else {
-                prev_sym.width()
+                cell_display_width(previous.symbol())
             };
             let affected_width = cur_width.max(prev_width);
             invalidated = affected_width.max(invalidated).saturating_sub(1);
+            x_off += 1;
+            if x_off == width {
+                x_off = 0;
+                y_off += 1;
+            }
         }
 
         if let Some((run_ch, _, _, run_count)) = pending_run {
@@ -1064,32 +1091,39 @@ impl<W: Write> CroftScreen<W> {
         // Shift `self.prev` inside `rect` in lockstep, stamping revealed rows
         // with `scroll_reveal_sentinel()` so the diff repaints every revealed cell.
         let sentinel = scroll_reveal_sentinel();
+        let rect_w = right_col - left_col;
         if hint.delta > 0 {
-            for row in top_row..(bot_row - ku) {
-                let src_start = (row + ku) * stride + left_col;
-                let dst_start = row * stride + left_col;
-                for col in 0..(right_col - left_col) {
-                    self.prev.content[dst_start + col] = self.prev.content[src_start + col].clone();
+            if full_width {
+                self.prev.content[top_row * stride..bot_row * stride].rotate_left(ku * stride);
+            } else {
+                for row in top_row..(bot_row - ku) {
+                    let dst_start = row * stride + left_col;
+                    let src_start = (row + ku) * stride + left_col;
+                    let (head, tail) = self.prev.content.split_at_mut(src_start);
+                    head[dst_start..dst_start + rect_w].swap_with_slice(&mut tail[..rect_w]);
                 }
             }
             for row in (bot_row - ku)..bot_row {
                 let dst_start = row * stride + left_col;
-                for cell in &mut self.prev.content[dst_start..dst_start + (right_col - left_col)] {
-                    *cell = sentinel.clone();
+                for cell in &mut self.prev.content[dst_start..dst_start + rect_w] {
+                    cell.clone_from(&sentinel);
                 }
             }
         } else {
-            for row in (top_row + ku..bot_row).rev() {
-                let src_start = (row - ku) * stride + left_col;
-                let dst_start = row * stride + left_col;
-                for col in 0..(right_col - left_col) {
-                    self.prev.content[dst_start + col] = self.prev.content[src_start + col].clone();
+            if full_width {
+                self.prev.content[top_row * stride..bot_row * stride].rotate_right(ku * stride);
+            } else {
+                for row in (top_row + ku..bot_row).rev() {
+                    let src_start = (row - ku) * stride + left_col;
+                    let dst_start = row * stride + left_col;
+                    let (head, tail) = self.prev.content.split_at_mut(dst_start);
+                    head[src_start..src_start + rect_w].swap_with_slice(&mut tail[..rect_w]);
                 }
             }
             for row in top_row..(top_row + ku) {
                 let dst_start = row * stride + left_col;
-                for cell in &mut self.prev.content[dst_start..dst_start + (right_col - left_col)] {
-                    *cell = sentinel.clone();
+                for cell in &mut self.prev.content[dst_start..dst_start + rect_w] {
+                    cell.clone_from(&sentinel);
                 }
             }
         }
@@ -1398,5 +1432,16 @@ mod tests {
         screen.backend_mut().end_frame_and_flush().unwrap();
         let out = String::from_utf8_lossy(&screen.backend().writer);
         assert!(!out.contains("\x1b[3;26r"), "modal overlap must bail out");
+    }
+
+    /// `push_u8` lookup table reproduces decimal formatting for every byte `0..=255`.
+    #[test]
+    fn push_u8_lut_matches_decimal_format_for_all_bytes() {
+        let mut buf = Vec::new();
+        for n in 0u8..=255 {
+            buf.clear();
+            push_u8(&mut buf, n);
+            assert_eq!(std::str::from_utf8(&buf).unwrap(), n.to_string());
+        }
     }
 }

@@ -415,20 +415,20 @@ fn serve(job_rx: &Receiver<Job>, done_tx: &Sender<Done>, ask: &Ask) {
 
 /// POST one request and parse the suggestion out of the answer.
 fn send(config: &Config, prompt: &str) -> Result<Option<String>, RequestError> {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        // A redirect would replay the API key to wherever it points.
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
     let (base_url, key) = match &config.backend {
         Backend::Claude { base_url, api_key } => (base_url.as_str(), Some(api_key.as_str())),
         Backend::Local { base_url } => (base_url.as_str(), None),
     };
     let endpoint = safe_endpoint(base_url);
+    let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+    let agent = crate::net::builder(&url)
+        .timeout(REQUEST_TIMEOUT)
+        // A redirect would replay the API key to wherever it points.
+        .redirects(0)
+        .http_status_as_error(false)
+        .build();
     let mut req = agent
-        .post(format!("{}/v1/messages", base_url.trim_end_matches('/')))
+        .post(&url)
         .header("content-type", "application/json")
         .header("anthropic-version", "2023-06-01");
     if let Some(key) = key {
@@ -444,7 +444,10 @@ fn send(config: &Config, prompt: &str) -> Result<Option<String>, RequestError> {
                 ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused
             );
             RequestError {
-                message: format!("request to {endpoint} failed: {e}"),
+                message: format!(
+                    "request to {endpoint} failed: {}",
+                    crate::net::error_kind(&e)
+                ),
                 connection_refused,
             }
         })?;
@@ -483,6 +486,19 @@ mod tests {
         assert_eq!(&rest[..next_word_len(rest)], " =");
         assert_eq!(next_word_len("foo_bar(1)"), 7);
         assert_eq!(next_word_len("();"), 3);
+    }
+
+    #[test]
+    fn inline_completion_trusts_the_test_ca() {
+        crate::net::tests::with_test_ca(|| {
+            let base_url =
+                crate::net::tests::https_reply(r#"{"content":[{"type":"text","text":"answer"}]}"#);
+            let config = Config {
+                backend: Backend::Local { base_url },
+                model: "mock".into(),
+            };
+            assert_eq!(send(&config, "test").unwrap().as_deref(), Some("answer"));
+        });
     }
 
     #[test]

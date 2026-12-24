@@ -773,6 +773,90 @@ fn select_python_interpreter_overrides_venv_persists_and_shows_status_chip() {
     crate::python_env::clear_workspace(&ws);
 }
 
+#[test]
+fn select_python_interpreter_targets_active_workspace_folder_in_multi_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let primary = tmp
+        .path()
+        .join("primary")
+        .canonicalize()
+        .unwrap_or_else(|_| {
+            std::fs::create_dir_all(tmp.path().join("primary")).unwrap();
+            tmp.path().join("primary").canonicalize().unwrap()
+        });
+    let secondary = tmp.path().join("secondary");
+    std::fs::create_dir_all(&secondary).unwrap();
+    let secondary = secondary.canonicalize().unwrap();
+
+    let primary_py = make_venv_of(&primary, ".venv", "3.10.2");
+    let secondary_py = make_venv_of(&secondary, ".venv", "3.11.4");
+    let alt_env_py = make_venv_of(tmp.path(), "alt-sec", "3.12.5");
+    let primary_script = primary.join("main.py");
+    let secondary_script = secondary.join("worker.py");
+    std::fs::write(&primary_script, "print('p')\n").unwrap();
+    std::fs::write(&secondary_script, "print('s')\n").unwrap();
+
+    let mut app = App::new(primary.clone()).unwrap();
+    app.config_dir = cfg.clone();
+    app.add_workspace_folder(secondary.clone());
+
+    // Open secondary folder's Python file and select an override.
+    app.editor.open_pinned(&secondary_script).unwrap();
+    app.select_python_interpreter(Some(alt_env_py.clone()));
+
+    // Secondary folder gets the override; primary folder keeps its own `.venv`.
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        alt_env_py
+    );
+    assert_eq!(super::project_python_for(&primary, &primary), primary_py);
+    assert_eq!(
+        App::run_spec_for(&secondary_script, &secondary)
+            .unwrap()
+            .program,
+        alt_env_py.to_string_lossy()
+    );
+
+    // Status chip follows the active file's owning folder.
+    assert!(
+        app.python_status_for_active_root()
+            .contains("3.12 (alt-sec)"),
+        "{}",
+        app.python_status_for_active_root()
+    );
+    app.editor.open_pinned(&primary_script).unwrap();
+    assert!(
+        app.python_status_for_active_root().contains("3.10 (.venv)"),
+        "{}",
+        app.python_status_for_active_root()
+    );
+
+    // Re-adding the secondary folder in a fresh App restores its saved choice.
+    crate::python_env::clear_workspace(&secondary);
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        secondary_py
+    );
+    let mut app2 = App::new(primary.clone()).unwrap();
+    app2.config_dir = cfg;
+    app2.add_workspace_folder(secondary.clone());
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        alt_env_py
+    );
+    app2.editor.open_pinned(&secondary_script).unwrap();
+    assert!(
+        app2.python_status_for_active_root()
+            .contains("3.12 (alt-sec)"),
+        "{}",
+        app2.python_status_for_active_root()
+    );
+
+    crate::python_env::clear_workspace(&primary);
+    crate::python_env::clear_workspace(&secondary);
+}
+
 /// #864: `debuggee_python_note` refuses interpreters below debugpy's 3.10
 /// floor, notes 3.10–3.13 with the 3.14 attach floor, stays silent for 3.14+
 /// or unreadable versions, and F5 refuses an under-floor `.venv` before
@@ -2705,6 +2789,11 @@ fn raised_exceptions_toggle_adapts_to_adapter_filters_before_and_after_init() {
 /// name toggle independently by index.
 #[test]
 fn expensive_scopes_toggle_independently_while_cheap_scopes_stay_open() {
+    // initialize and launch use 1 and 2, then the stop asks for the stack
+    // and threads. Only the scopes response to that frame's request (5)
+    // belongs in the panel.
+    const STACK: &str = r#"{"seq":2,"type":"response","request_seq":3,"success":true,"command":"stackTrace","body":{"stackFrames":[{"id":7,"name":"work"}]}}"#;
+    const STALE: &str = r#"{"seq":4,"type":"response","request_seq":9,"success":true,"command":"scopes","body":{"scopes":[]}}"#;
     use crate::widgets::run_debug::DebugRowKind;
     let tmp = tempfile::tempdir().unwrap();
 
@@ -2714,7 +2803,9 @@ fn expensive_scopes_toggle_independently_while_cheap_scopes_stay_open() {
         "Node",
         stub_emitting(&[
             STOPPED_EVENT,
-            r#"{"seq":2,"type":"response","request_seq":9,"success":true,"command":"scopes","body":{"scopes":[{"name":"Local: work","variablesReference":10,"expensive":false},{"name":"Global","variablesReference":20,"expensive":true}]}}"#,
+            STACK,
+            r#"{"seq":3,"type":"response","request_seq":5,"success":true,"command":"scopes","body":{"scopes":[{"name":"Local: work","variablesReference":10,"expensive":false},{"name":"Global","variablesReference":20,"expensive":true}]}}"#,
+            STALE,
         ]),
     );
     poll_until(&mut app, |a| {
@@ -2781,7 +2872,9 @@ fn expensive_scopes_toggle_independently_while_cheap_scopes_stay_open() {
         "Node",
         stub_emitting(&[
             STOPPED_EVENT,
-            r#"{"seq":2,"type":"response","request_seq":9,"success":true,"command":"scopes","body":{"scopes":[{"name":"Global","variablesReference":20,"expensive":true},{"name":"Global","variablesReference":30,"expensive":true}]}}"#,
+            STACK,
+            r#"{"seq":3,"type":"response","request_seq":5,"success":true,"command":"scopes","body":{"scopes":[{"name":"Global","variablesReference":20,"expensive":true},{"name":"Global","variablesReference":30,"expensive":true}]}}"#,
+            STALE,
         ]),
     );
     poll_until(&mut app, |a| {
@@ -2844,7 +2937,7 @@ while True:
         break
     c = req["command"]
     if c == "initialize":
-        reply(req, {{"supportsClipboardContext": CLIP}})
+        reply(req, {{"supportsClipboardContext": CLIP,"supportsCompletionsRequest": True}})
         send({{"type": "event", "event": "initialized"}})
     elif c == "configurationDone":
         reply(req)
@@ -2860,6 +2953,12 @@ while True:
     elif c == "variables":
         reply(req, {{"variables": [{{"name": "payload", "value": "'{{\"user\": \"ada\"...", "type": "str",
             "variablesReference": 0, "evaluateName": "payload"}}]}})
+    elif c == "completions":
+        args = req["arguments"]
+        assert args["frameId"] == 11 and args["column"] == 3 and args["text"] == "it"
+        reply(req, {{"targets": [
+            {{"label": "items", "start": 1, "length": 2, "sortText": "b"}},
+            {{"label": "item", "start": 1, "length": 2, "sortText": "a"}}]}})
     elif c == "evaluate":
         ctx = req["arguments"].get("context")
         expr = req["arguments"].get("expression")
@@ -2937,6 +3036,767 @@ fn run_debug_menu_entry(app: &mut App, idx: usize, label: &str) {
         .1;
     let root = app.tree.root.clone();
     app.dispatch_menu_action(action, root);
+}
+
+/// #1422: Tab asks about the selected frame and caret. Accepting an item
+/// edits the draft. Late answers and Escape must leave it alone.
+#[test]
+fn debug_repl_completion_picker_accepts_by_key_or_click_and_discards_late_replies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
+        return;
+    };
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.focus_pane(Pane::Tree);
+    app.refresh_debug_panel();
+    let open = |app: &mut App| {
+        app.run_debug.clear_repl();
+        app.handle_paste("it");
+        press_in_run_debug(app, KeyCode::Tab);
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(2),
+            "completion list",
+            || {
+                app.poll_dap();
+                draw_screen(app, 120, 32).contains("COMPLETIONS  1/2")
+            },
+        );
+    };
+    open(&mut app);
+    press_in_run_debug(&mut app, KeyCode::Down);
+    assert!(draw_screen(&mut app, 120, 32).contains("› items"));
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    assert_eq!(app.run_debug.repl_input, "items");
+    assert!(app.debug.console.is_empty());
+    open(&mut app);
+    let y = draw_screen(&mut app, 120, 32)
+        .lines()
+        .position(|line| line.contains("› item"))
+        .unwrap();
+    let x = app.run_debug.last_area.x + 4;
+    left_click(&mut app, x, y as u16);
+    assert_eq!(app.run_debug.repl_input, "item");
+    open(&mut app);
+    press_in_run_debug(&mut app, KeyCode::Esc);
+    assert_eq!(app.sidebar_view, SidebarView::RunDebug);
+    assert_eq!(app.run_debug.repl_input, "it");
+    press_in_run_debug(&mut app, KeyCode::Tab);
+    press_in_run_debug(&mut app, KeyCode::Char('x'));
+    app.debug
+        .sessions
+        .focused_mut()
+        .unwrap()
+        .evaluate("barrier", "repl");
+    poll_until(&mut app, |a| {
+        a.debug.console.iter().any(|l| l.text.contains("barrier"))
+    });
+    assert!(app.debug.console.iter().any(|l| l.text.contains("barrier")));
+    assert!(!draw_screen(&mut app, 120, 32).contains("COMPLETIONS"));
+    assert_eq!(app.run_debug.repl_input, "itx");
+    app.debug_stop();
+}
+
+/// Recalled input keeps an unsent draft and its caret. Bracketed and
+/// clipboard pastes edit the same prompt without evaluating anything.
+#[test]
+fn debug_repl_history_paste_and_caret_share_the_live_prompt() {
+    let (_tmp, mut app, _term, log) = debug_toolbar_app(true);
+    app.focus_pane(Pane::Tree);
+    for expr in ["a", "a", "b"] {
+        app.handle_paste(expr);
+        press_in_run_debug(&mut app, KeyCode::Enter);
+    }
+    for code in [
+        KeyCode::Char('a'),
+        KeyCode::Char('b'),
+        KeyCode::Left,
+        KeyCode::Char('X'),
+    ] {
+        press_in_run_debug(&mut app, code);
+    }
+    assert_eq!(app.run_debug.repl_input, "aXb");
+    for (code, text) in [
+        (KeyCode::Up, "b"),
+        (KeyCode::Up, "a"),
+        (KeyCode::Up, "a"),
+        (KeyCode::Down, "b"),
+        (KeyCode::Down, "aXb"),
+    ] {
+        press_in_run_debug(&mut app, code);
+        assert_eq!(app.run_debug.repl_input, text);
+    }
+    assert_eq!(app.run_debug.repl_caret(), 2);
+    app.handle_paste("📦\r\n\t漢");
+    assert_eq!(app.run_debug.repl_input, "aX📦\n\t漢b");
+    // The test terminal stores a blank continuation cell after a wide glyph.
+    let screen = draw_screen(&mut app, 120, 32);
+    assert!(
+        screen
+            .lines()
+            .any(|s| s.replace(' ', "").contains("aX📦↵⇥漢b")),
+        "{screen}"
+    );
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.run_debug.repl_caret(), 0);
+    app.clipboard_reader = || Some(String::from("max(items)"));
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.run_debug.repl_input, "max(items)aX📦\n\t漢b");
+    app.handle_key(key(KeyCode::Char('e'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(
+        app.run_debug.repl_caret(),
+        app.run_debug.repl_input.chars().count()
+    );
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named
+        .backlog
+        .push(crate::dap::session::DapEvent::Evaluated {
+            context: "repl".into(),
+            expression: "price = 7\nprice * 3".into(),
+            result: "21".into(),
+            success: true,
+            variables_ref: 0,
+        });
+    app.poll_dap();
+    let lines: Vec<_> = app.debug.console.iter().map(|l| l.text.as_str()).collect();
+    assert!(
+        lines.ends_with(&["❯ price = 7", "  price * 3", "21"]),
+        "{lines:?}"
+    );
+    app.debug_stop();
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "three requests", || {
+        std::fs::read_to_string(&log)
+            .is_ok_and(|s| s.matches("\"command\":\"evaluate\"").count() >= 3)
+    });
+    let requests = std::fs::read_to_string(log).unwrap();
+    assert_eq!(requests.matches("\"command\":\"evaluate\"").count(), 3);
+    assert!(!requests.contains("max(items)"));
+}
+
+/// #1405 review fix: clicking or activating the already-selected thread in a
+/// paused multithreaded session is a no-op and must not wipe watch references
+/// or Console Results, while switching to another thread still clears them.
+#[test]
+fn reselecting_current_thread_preserves_watch_and_console_result_handles() {
+    use crate::dap::session::{DapEvent, SessionPhase};
+    use crate::widgets::run_debug::DebugRowKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut session = recording_member(&log);
+    session.phase = SessionPhase::Stopped;
+    session.stopped_thread = Some(1);
+    session.selected_frame = Some(10);
+    session.threads = vec![(1, String::from("Main")), (2, String::from("Worker"))];
+    app.debug.sessions.replace_with("d.py", session);
+    app.watch_exprs = vec![String::from("data")];
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("data"),
+        result: String::from("{'k': 1}"),
+        success: true,
+        variables_ref: 7,
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("obj"),
+        result: String::from("[1, 2]"),
+        success: true,
+        variables_ref: 11,
+    });
+    app.poll_dap();
+
+    let thread1_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 1, .. }))
+        .expect("thread 1 row");
+    app.debug_panel_click(thread1_idx);
+    app.refresh_debug_panel();
+    assert_eq!(app.watch_refs.get("data"), Some(&7));
+    assert_eq!(app.debug.repl_results.len(), 1);
+    assert_eq!(app.debug.repl_results[0].variables_ref, 11);
+
+    let thread2_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 2, .. }))
+        .expect("thread 2 row");
+    app.debug_panel_click(thread2_idx);
+    assert!(app.watch_refs.is_empty());
+    assert!(app.debug.repl_results.is_empty());
+    assert_eq!(
+        app.debug.sessions.focused().unwrap().stopped_thread,
+        Some(2)
+    );
+}
+
+/// #1405: an `evaluate` response with `variablesReference: 7` on a watch
+/// produces an expandable watch row with a chevron; expanding it sends
+/// `variables` for reference 7 and renders its children under the watch row;
+/// a watch with `variablesReference: 0` stays a leaf; structured REPL results
+/// expand the same way; and hovering/selecting a watch row exposes its full
+/// unclipped value.
+#[test]
+fn expandable_watch_and_repl_results_fetch_children_and_show_full_value() {
+    use crate::dap::session::{DapEvent, SessionPhase, Variable};
+    use crate::widgets::run_debug::DebugRowKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut session = recording_member(&log);
+    session.phase = SessionPhase::Stopped;
+    session.stopped_thread = Some(1);
+    session.selected_frame = Some(10);
+    app.debug.sessions.replace_with("d.py", session);
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.focus_pane(Pane::Tree);
+
+    // Watch one structured expression (`data["users"]`) and one leaf (`n`).
+    app.watch_exprs = vec![String::from("data[\"users\"]"), String::from("n")];
+    let full_val = String::from(
+        "[{'name': 'ann', 'age': 31}, {'name': 'bob', 'age': 25}, {'name': 'cara', 'age': 29}]",
+    );
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("data[\"users\"]"),
+        result: full_val.clone(),
+        success: true,
+        variables_ref: 7,
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("n"),
+        result: String::from("2"),
+        success: true,
+        variables_ref: 0,
+    });
+    // Also evaluate a structured REPL expression in the Debug Console.
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("data"),
+        result: String::from("{'users': [...], 'n': 2}"),
+        success: true,
+        variables_ref: 11,
+    });
+    app.poll_dap();
+
+    let watch_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    expression,
+                    reference: 7,
+                    expandable: true,
+                    expanded: false,
+                    ..
+                } if expression == "data[\"users\"]"
+            )
+        })
+        .expect("structured watch row must be marked expandable with reference 7");
+
+    assert!(
+        app.run_debug.debug_rows.iter().any(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    expression,
+                    reference: 0,
+                    expandable: false,
+                    expanded: false,
+                    ..
+                } if expression == "n"
+            )
+        }),
+        "watch with variablesReference: 0 must stay a leaf"
+    );
+
+    let repl_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::ReplResult {
+                    expression,
+                    reference: 11,
+                    expanded: false,
+                    ..
+                } if expression == "data"
+            )
+        })
+        .expect("structured REPL result must appear as expandable row");
+
+    assert!(repl_idx > watch_idx);
+    // Draw in a narrow sidebar so the watch value clips, and verify the hover
+    // tooltip surfaces the full unclipped value.
+    let screen = draw_screen(&mut app, 100, 30);
+    assert!(
+        screen.contains("▸ data[\"users\"] ="),
+        "expandable watch row must render a chevron:\n{screen}"
+    );
+    assert!(
+        screen.contains("▸ ❯ data ="),
+        "expandable REPL row must render a chevron:\n{screen}"
+    );
+    let watch_y = (0..30)
+        .find(|&y| app.run_debug.debug_row_at(y) == Some(watch_idx))
+        .expect("watch row is drawn");
+    let tip = app.ui_tooltip_text_at(app.run_debug.last_area.x + 4, watch_y);
+    assert_eq!(
+        tip.as_deref(),
+        Some(format!("data[\"users\"] = {full_val}").as_str()),
+        "hovering a clipped watch row must show its full value in a tooltip"
+    );
+
+    // While the pointer rests on this row, a new result must replace its
+    // tooltip, even though neither the expression nor its position changed.
+    use crossterm::event::MouseEventKind;
+    let x = app.run_debug.last_area.x + 4;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: x,
+        row: watch_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.poll_ui_tooltip();
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (x, watch_y),
+    ));
+    let users = String::from("data[\"users\"]");
+    app.watch_vals.insert(users.clone(), ("[new]".into(), true));
+    app.refresh_debug_panel();
+    draw(&mut app, 100, 30);
+    assert!(app.poll_ui_tooltip());
+    assert_eq!(
+        app.ui_tooltip_label.as_deref(),
+        Some("data[\"users\"] = [new]")
+    );
+    app.watch_vals.insert(users, (full_val.clone(), true));
+    app.refresh_debug_panel();
+    draw(&mut app, 100, 30);
+    // Expanding the watch row sends `variables` for reference 7 and selects its full value.
+    app.run_debug.row_cursor = Some(watch_idx);
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    assert_eq!(app.status, format!("data[\"users\"] = {full_val}"));
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: "watch".into(),
+        expression: "data[\"users\"]".into(),
+        result: "[updated]".into(),
+        success: true,
+        variables_ref: 7,
+    });
+    app.poll_dap();
+    assert_eq!(app.status, "data[\"users\"] = [updated]");
+    // Also expand the REPL result row (reference 11).
+    let repl_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(&r.kind, DebugRowKind::ReplResult { reference: 11, .. }))
+        .unwrap();
+    app.debug_panel_click(repl_idx);
+
+    // Populate returned children for refs 7 and 11 and refresh: both render
+    // variable child rows directly underneath their parent rows.
+    if let Some(session) = app.debug.sessions.focused_mut() {
+        session.variables.insert(
+            7,
+            vec![
+                Variable {
+                    name: String::from("0"),
+                    value: String::from("{'name': 'ann', 'age': 31}"),
+                    type_name: String::from("dict"),
+                    variables_ref: 8,
+                    evaluate_name: Some(String::from("data[\"users\"][0]")),
+                },
+                Variable {
+                    name: String::from("1"),
+                    value: String::from("{'name': 'bob', 'age': 25}"),
+                    type_name: String::from("dict"),
+                    variables_ref: 9,
+                    evaluate_name: Some(String::from("data[\"users\"][1]")),
+                },
+            ],
+        );
+        session.variables.insert(
+            11,
+            vec![Variable {
+                name: String::from("'n'"),
+                value: String::from("2"),
+                type_name: String::from("int"),
+                variables_ref: 0,
+                evaluate_name: Some(String::from("data['n']")),
+            }],
+        );
+    }
+    app.refresh_debug_panel();
+
+    let watch_pos = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    reference: 7,
+                    expanded: true,
+                    ..
+                }
+            )
+        })
+        .expect("watch row stays marked expanded");
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[watch_pos + 1].kind,
+            DebugRowKind::Variable { name, reference: 8, expandable: true, .. } if name == "0"
+        ),
+        "first watch child must render directly under the expanded watch row"
+    );
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[watch_pos + 2].kind,
+            DebugRowKind::Variable { name, reference: 9, expandable: true, .. } if name == "1"
+        ),
+        "second watch child must render under the expanded watch row"
+    );
+
+    let repl_pos = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::ReplResult {
+                    reference: 11,
+                    expanded: true,
+                    ..
+                }
+            )
+        })
+        .expect("REPL result row stays marked expanded");
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[repl_pos + 1].kind,
+            DebugRowKind::Variable { name, value, .. } if name == "'n'" && value == "2"
+        ),
+        "REPL result child must render directly under the expanded REPL row"
+    );
+
+    assert!(
+        matches!(
+            &app.debug_row_menu(repl_pos)[0].1,
+            MenuAction::CopyDebugValue {
+                expression: None,
+                ..
+            }
+        ),
+        "copying a result must never repeat the command"
+    );
+    // A debugger can return the same object again as one of its own
+    // descendants. Show the back edge once, without recursing through it.
+    app.debug.sessions.focused_mut().unwrap().variables.insert(
+        8,
+        vec![Variable {
+            name: "owner".into(),
+            value: "[...]".into(),
+            type_name: "list".into(),
+            variables_ref: 7,
+            evaluate_name: None,
+        }],
+    );
+    app.debug.expanded.extend([7, 8]);
+    app.refresh_debug_panel();
+    let back_edge = debug_row_index(&app, "owner").unwrap();
+    assert!(matches!(
+        &app.run_debug.debug_rows[back_edge].kind,
+        DebugRowKind::Variable {
+            parent_ref: 8,
+            expandable: false,
+            ..
+        }
+    ));
+    assert!(app.run_debug.debug_rows.len() < 30);
+
+    // The next stop uses different ids. An open watch reopens and asks
+    // for the new children, the old console result disappears.
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Continued);
+    named.backlog.push(DapEvent::Stopped {
+        thread_id: 1,
+        reason: "step".into(),
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: "watch".into(),
+        expression: "data[\"users\"]".into(),
+        result: "[{}]".into(),
+        success: true,
+        variables_ref: 17,
+    });
+    app.poll_dap();
+    assert!(app.debug.repl_results.is_empty());
+    assert!(app.debug.expanded.is_empty());
+    assert!(app.run_debug.debug_rows.iter().any(|r| matches!(
+        r.kind,
+        DebugRowKind::Watch {
+            reference: 17,
+            expanded: true,
+            ..
+        }
+    )));
+    app.remove_watch_expression(0);
+    assert!(app.watch_expanded.is_empty() && app.watch_refs.is_empty());
+    // Stop the session so the recording adapter flushes stdin, then confirm
+    // `variables` requests were sent for both references 7 and 11.
+    app.debug_stop();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "adapter log contains variables requests for watch refs 7 and 17 and REPL ref 11",
+        || {
+            std::fs::read_to_string(&log)
+                .map(|w| {
+                    w.contains("\"command\":\"variables\"")
+                        && w.contains("\"variablesReference\":7")
+                        && w.contains("\"variablesReference\":11")
+                        && w.contains("\"variablesReference\":17")
+                })
+                .unwrap_or(false)
+        },
+    );
+}
+
+/// #976: the console and both assignment requests update the same stopped
+/// frame. Count watch evaluations as well, since a watch can have side effects.
+#[test]
+fn debug_repl_evaluation_refreshes_variables_and_set_variable_updates_row() {
+    if !has_python3() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("work.py");
+    std::fs::write(&script, "total = 1\nprint(total)\n").unwrap();
+    let log = tmp.path().join("requests.jsonl");
+    let adapter = tmp.path().join("fake.py");
+    std::fs::write(
+        &adapter,
+        r#"import json, sys
+total = "1"
+seq = 0
+def send(**msg):
+    global seq
+    seq += 1
+    raw = json.dumps(dict(seq=seq, **msg)).encode()
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
+    sys.stdout.buffer.flush()
+while True:
+    header = sys.stdin.buffer.readline()
+    if not header:
+        break
+    length = int(header.split(b":")[1])
+    while sys.stdin.buffer.readline().strip():
+        pass
+    req = json.loads(sys.stdin.buffer.read(length))
+    with open(sys.argv[1], "a") as f:
+        f.write(json.dumps(req) + "\n")
+    cmd = req["command"]
+    args = req.get("arguments", {})
+    body = {}
+    ok = True
+    if cmd == "initialize":
+        body = dict(supportsSetVariable=True, supportsSetExpression=True)
+    elif cmd == "threads":
+        body = dict(threads=[dict(id=1, name="main")])
+    elif cmd == "stackTrace":
+        body = dict(stackFrames=[dict(id=10, name="work", line=2, source=dict(path=sys.argv[2]))])
+    elif cmd == "scopes":
+        body = dict(scopes=[dict(name="Locals", variablesReference=100)])
+    elif cmd == "variables":
+        body = dict(variables=[dict(name="total", value=total, type="int",
+                                    variablesReference=0, evaluateName="obj.total")])
+    elif cmd == "evaluate":
+        if args["context"] == "repl" and args["expression"] == "total = 100":
+            total = "100"
+        body = dict(result=str(int(total) * 10) if args["context"] == "watch" else "")
+    elif cmd in ("setVariable", "setExpression"):
+        ok = args["value"].isdigit()
+        if ok:
+            total = args["value"]
+            body = dict(value=total, type="int", variablesReference=0)
+    send(type="response", request_seq=req["seq"], success=ok, command=cmd, body=body,
+         message="" if ok else "integer required")
+    if cmd == "initialize":
+        send(type="event", event="initialized")
+    elif cmd == "configurationDone":
+        send(type="event", event="stopped", body=dict(reason="breakpoint", threadId=1))
+    elif cmd == "disconnect":
+        break
+"#,
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&script));
+    let session = crate::dap::session::DapSession::launch_with(
+        "python3",
+        &[
+            adapter.display().to_string(),
+            log.display().to_string(),
+            script.display().to_string(),
+        ],
+        tmp.path(),
+        serde_json::json!({"type": "request", "command": "launch", "arguments": {}}),
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    app.adopt_debug_session("Fake", session, LaunchSlot::Replace);
+    app.add_watch_expression(String::from("total * 10"));
+    app.inline_values_enabled = true;
+    let check = |app: &mut App, value: &str| {
+        let watch = format!("{value}0");
+        let ready = |a: &App| {
+            a.debug
+                .sessions
+                .focused()
+                .and_then(|s| s.lookup_local("total"))
+                .is_some_and(|v| v.value == value)
+                && a.watch_vals.get("total * 10") == Some(&(watch.clone(), true))
+                && a.editor.inline_values.get(&1) == Some(&format!("total = {value}"))
+        };
+        poll_until(app, ready);
+        assert!(
+            ready(app),
+            "expected {value}, watches {:?}, inline {:?}",
+            app.watch_vals,
+            app.editor.inline_values
+        );
+    };
+    check(&mut app, "1");
+    app.run_debug.repl_input = String::from("total = 100");
+    app.debug_repl_submit();
+    check(&mut app, "100");
+
+    let idx = debug_row_index(&app, "total").unwrap();
+    run_debug_menu_entry(&mut app, idx, "Set Value");
+    let prompt = app.input_prompt.as_mut().unwrap();
+    assert_eq!(prompt.value, "100");
+    prompt.value = String::from("250");
+    app.submit_input_prompt();
+    check(&mut app, "250");
+
+    app.sidebar_view = SidebarView::RunDebug;
+    app.show_tree = true;
+    app.focus_pane(Pane::Tree);
+    app.run_debug.row_cursor = Some(idx);
+    app.debug.sessions.focused_mut().unwrap().capabilities["supportsSetVariable"] = false.into();
+    press_in_run_debug(&mut app, KeyCode::F(2));
+    app.input_prompt.as_mut().unwrap().value = String::from("bad");
+    app.submit_input_prompt();
+    poll_until(&mut app, |a| a.status.contains("integer required"));
+    assert!(app.status.contains("integer required"), "{}", app.status);
+    check(&mut app, "250");
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    app.input_prompt.as_mut().unwrap().value = String::from("90");
+    app.submit_input_prompt();
+    check(&mut app, "90");
+    let requests: Vec<serde_json::Value> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| matches!(r["command"].as_str(), Some("setVariable" | "setExpression")))
+        .collect();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[0]["command"], "setVariable");
+    assert_eq!(
+        writes[0]["arguments"],
+        serde_json::json!({"name":"total","variablesReference":100,"value":"250"})
+    );
+    assert_eq!(writes[2]["command"], "setExpression");
+    assert_eq!(
+        writes[2]["arguments"],
+        serde_json::json!({"expression":"obj.total","frameId":10,"value":"90"})
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["arguments"]["context"] == "watch")
+            .count(),
+        4
+    );
+    app.debug_stop();
+}
+
+/// A prompt left open across a step cannot assign to reused ids. Without
+/// capabilities neither the menu nor F2 offers a write.
+#[test]
+fn set_debug_variable_rejects_unsupported_and_stale_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(mut app) = app_paused_with_a_payload(tmp.path(), false) else {
+        return;
+    };
+    let idx = debug_row_index(&app, "payload").unwrap();
+    assert!(!debug_menu_labels(&app.debug_row_menu(idx)).contains(&"Set Value"));
+    app.sidebar_view = SidebarView::RunDebug;
+    app.show_tree = true;
+    app.focus_pane(Pane::Tree);
+    app.run_debug.row_cursor = Some(idx);
+    press_in_run_debug(&mut app, KeyCode::F(2));
+    assert!(app.input_prompt.is_none());
+    let session = app.debug.sessions.focused_mut().unwrap();
+    session.capabilities = serde_json::Value::Null;
+    assert!(
+        session
+            .variable_target(5, "payload", Some("payload"))
+            .is_none()
+    );
+    session.capabilities["supportsSetExpression"] = true.into();
+    assert!(session.variable_target(5, "payload", None).is_none());
+    run_debug_menu_entry(&mut app, idx, "Set Value");
+    app.input_prompt.as_mut().unwrap().value = "42".into();
+    app.debug.sessions.focused_mut().unwrap().load_frame(11);
+    poll_until(&mut app, |a| {
+        a.debug
+            .sessions
+            .focused()
+            .unwrap()
+            .lookup_local("payload")
+            .is_some()
+    });
+    assert!(
+        app.debug
+            .sessions
+            .focused()
+            .unwrap()
+            .lookup_local("payload")
+            .is_some()
+    );
+    app.submit_input_prompt();
+    assert!(
+        app.status.contains("Could not set payload"),
+        "{}",
+        app.status
+    );
+    app.debug_stop();
 }
 
 /// #1546: variable, watch, and frame context menus copy full values via the
@@ -3080,6 +3940,7 @@ fn debug_row_menus_without_clipboard_support_or_evaluate_name() {
         DebugRow {
             indent: 2,
             kind: DebugRowKind::Variable {
+                parent_ref: 1,
                 reference: 0,
                 expandable: false,
                 expanded: false,
@@ -3443,6 +4304,72 @@ fn exception_info_names_exception_while_stopped_and_ignores_late_answer_after_co
     assert!(!feedback.contains("KeyError"), "feedback: {feedback}");
 }
 
+/// #1403: both kinds of rejection keep the original stop. The menu
+/// uses its clicked line even if the caret is somewhere else, and an
+/// action left over from an old stop is harmless.
+#[test]
+fn jump_to_cursor_moves_the_marker_only_after_the_adapter_stops() {
+    use crate::widgets::command_palette::Command;
+    if !has_python3() {
+        return;
+    }
+    let (tmp, src, _, session) = crate::dap::session::tests::goto_targets_session(true, false);
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&src));
+    app.focus_pane(Pane::Editor);
+    let title = "Debug: Jump to Cursor";
+    assert!(!run_palette_row_titled(&mut app, title));
+    app.run_command(Command::DebugJumpToCursor);
+    assert_eq!(app.status, "Jump to Cursor: no debug session");
+    app.debug.sessions.push("app.py", session);
+    let start = (src.clone(), 1);
+    poll_until(&mut app, |a| a.editor.stop_line.as_ref() == Some(&start));
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.editor.cursor_row = 4;
+    assert!(run_palette_row_titled(&mut app, title));
+    poll_until(&mut app, |a| a.status == "Can't jump to line 5");
+    assert_eq!(app.status, "Can't jump to line 5");
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.editor.cursor_row = 5;
+    app.handle_key(key(
+        KeyCode::F(10),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    poll_until(&mut app, |a| a.status == "Can't jump to line 6");
+    assert_eq!(app.status, "Can't jump to line 6");
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&start));
+
+    app.open_text_menu(6, 0, (10, 10));
+    let menu = app.context_menu.take().unwrap();
+    assert!(menu_action_of(&menu.items, "Run to Cursor").is_some());
+    let action = menu_action_of(&menu.items, "Jump to Cursor")
+        .unwrap()
+        .clone();
+    app.dispatch_menu_action(action.clone(), src.clone());
+    let jumped = (src.clone(), 7);
+    poll_until(&mut app, |a| a.editor.stop_line.as_ref() == Some(&jumped));
+    assert_eq!(app.editor.stop_line.as_ref(), Some(&jumped));
+    assert_eq!(app.run_debug.feedback.as_deref(), Some("Paused (goto)"));
+    app.dispatch_menu_action(action, src.clone());
+    assert!(app.status.contains("paused frame changed"));
+
+    app.debug.sessions.focused_mut().unwrap().capabilities = serde_json::json!({});
+    app.open_text_menu(6, 0, (10, 10));
+    let menu = app.context_menu.take().unwrap();
+    assert!(menu_action_of(&menu.items, "Run to Cursor").is_some());
+    assert!(menu_action_of(&menu.items, "Jump to Cursor").is_none());
+    assert!(!run_palette_row_titled(&mut app, title));
+    app.run_command(Command::DebugJumpToCursor);
+    assert_eq!(
+        app.status,
+        "Jump to Cursor is not supported by this debugger"
+    );
+    app.debug_stop();
+}
+
 /// #1543, #611: Continue/Step/Step Into Target commands are listed & bindable;
 /// Continue and Run to Cursor report cleanly with no session; paused Step Out
 /// sends `stepOut`, and Step Into Target opens a picker for multiple calls and
@@ -3506,11 +4433,14 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     assert!(run_palette_row_titled(&mut app, "Debug: Step Out"));
     assert!(sent("\"command\":\"stepOut\""));
 
-    app.offer_step_in_targets(vec![
-        (1, String::from("load('data.csv')")),
-        (2, String::from("scale(2)")),
-        (3, String::from("transform(...)")),
-    ]);
+    app.offer_step_in_targets(
+        vec![
+            (1, String::from("load('data.csv')")),
+            (2, String::from("scale(2)")),
+            (3, String::from("transform(...)")),
+        ],
+        0,
+    );
     let picker = app
         .list_picker
         .as_ref()
@@ -3529,9 +4459,13 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     );
 
     // One target or zero targets step immediately without opening a picker.
-    app.offer_step_in_targets(vec![(9, String::from("only()"))]);
+    app.offer_step_in_targets(vec![(9, String::from("only()"))], 0);
     assert!(app.list_picker.is_none());
-    app.offer_step_in_targets(Vec::new());
+    app.offer_step_in_targets(Vec::new(), 0);
+    assert!(app.list_picker.is_none());
+    // A reply tagged with a superseded inspection never steps or opens a picker.
+    app.offer_step_in_targets(vec![(11, String::from("stale()"))], 999);
+    app.offer_step_in_targets(Vec::new(), 999);
     assert!(app.list_picker.is_none());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut text = String::new();
@@ -3544,6 +4478,7 @@ fn step_and_run_to_cursor_commands_palette_and_step_into_target() {
     }
     app.debug_stop();
     assert!(text.contains("\"targetId\":9"), "{text}");
+    assert!(!text.contains("\"targetId\":11"), "{text}");
     assert_eq!(text.matches("\"command\":\"stepIn\"").count(), 3, "{text}");
 }
 
@@ -4856,6 +5791,7 @@ fn debug_console_mirrors_chunks_progress_repl_and_skips_telemetry() {
         expression: format!("describe('{tag}')"),
         result: format!("'{tag} described'"),
         success: true,
+        variables_ref: 0,
     });
     p.backlog.push(DapEvent::Evaluated {
         context: String::from("repl"),
@@ -4864,6 +5800,7 @@ fn debug_console_mirrors_chunks_progress_repl_and_skips_telemetry() {
             "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n\nKeyError: 'missing'\n",
         ),
         success: false,
+        variables_ref: 0,
     });
     app.poll_dap();
     let in_panel = app.debug.console.iter().filter(|l| l.text == wide).count();
@@ -5015,6 +5952,7 @@ fn debug_console_parses_ansi_colours_across_events_and_keeps_plain_and_repl_unst
         expression: String::from("1 + 1"),
         result: String::from("2"),
         success: true,
+        variables_ref: 0,
     });
     app.poll_dap();
     app.debug_stop();
@@ -5448,6 +6386,7 @@ fn app_with_debug_rows(root: &Path) -> App {
     app.focus_pane(Pane::Tree);
     let row = |indent, kind| DebugRow { indent, kind };
     let variable = |name: &str| DebugRowKind::Variable {
+        parent_ref: 1,
         reference: 0,
         expandable: false,
         expanded: false,
@@ -5509,6 +6448,9 @@ fn app_with_debug_rows(root: &Path) -> App {
                 available: true,
                 changed: false,
                 pending: false,
+                reference: 0,
+                expandable: false,
+                expanded: false,
             },
         ),
         row(1, DebugRowKind::WatchAdd),
@@ -5529,6 +6471,85 @@ fn app_with_debug_rows(root: &Path) -> App {
     ];
     draw(&mut app, 120, 40);
     app
+}
+
+/// Scrolling a tall VARIABLES tree works with either the prompt or the
+/// rows focused. A rebuild must not snap the viewport back (#962).
+#[test]
+fn debug_tree_wheel_paging_drag_and_collapse() {
+    use crate::widgets::run_debug::DebugRowKind;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_debug_rows(tmp.path());
+    assert_eq!(app.run_debug.last_scrollbar, Rect::default());
+    let rows = app.run_debug.debug_rows.clone();
+    let mut expanded = rows.clone();
+    expanded.splice(
+        5..5,
+        (0..80).map(|i| {
+            let mut row = rows[4].clone();
+            if let DebugRowKind::Variable { name, .. } = &mut row.kind {
+                *name = format!("key_{i:02}");
+            }
+            row
+        }),
+    );
+    app.run_debug.replace_rows(expanded.clone());
+    draw(&mut app, 120, 40);
+    let bar = app.run_debug.last_scrollbar;
+    assert_eq!(bar.width, 1);
+    let page = app.run_debug.last_debug_rows_shown;
+    assert_eq!(page, usize::from(bar.height));
+    assert!(page > 5 && page < 40);
+    let x = bar.x - 8;
+    let y = bar.y + 4;
+    app.run_debug.repl_input = "invoice".into();
+    press_in_run_debug(&mut app, KeyCode::PageDown);
+    assert_eq!(app.run_debug.debug_scroll, page);
+    assert_eq!(app.run_debug.row_cursor, None);
+    press_in_run_debug(&mut app, KeyCode::PageUp);
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.run_debug.repl_input, "invoice");
+
+    app.run_debug.put_row_cursor(4);
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.run_debug.debug_scroll, 3);
+    assert_eq!(app.run_debug.debug_row_at(y), Some(4), "last frame");
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    app.run_debug.replace_rows(expanded.clone());
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, 6);
+    assert_eq!(app.run_debug.row_cursor, Some(6));
+    assert_eq!(app.run_debug.debug_row_at(y), Some(10));
+
+    let end = bar.y + bar.height - 1;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, end));
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_row_at(end), Some(expanded.len() - 1));
+    assert_eq!(app.run_debug.debug_row_at(end + 1), None);
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x, bar.y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, bar.y));
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.watch_exprs, ["a + b"]);
+
+    press_in_run_debug(&mut app, KeyCode::End);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    wheel(&mut app, MouseEventKind::ScrollUp, x, y);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page - 3);
+    draw(&mut app, 120, 48);
+    assert_eq!(
+        app.run_debug.debug_scroll + app.run_debug.last_debug_rows_shown,
+        expanded.len()
+    );
+    app.run_debug.replace_rows(rows);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.run_debug.last_scrollbar, Rect::default());
+    assert_eq!(app.run_debug.repl_input, "invoice");
 }
 
 /// #2748: debug rows skip section headers on navigation, hand keys back on

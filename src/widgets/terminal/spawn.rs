@@ -553,10 +553,14 @@ impl PtyTerminal {
             let mut watch_marks: Vec<(usize, bool)> = Vec::new();
             let mut stops: Vec<(usize, ReadStop)> = Vec::new();
             loop {
-                // A dev-server URL that ended the last read is held back in
-                // case the next read extends it; when the output goes quiet
-                // instead, it is sent as it stands (#1449).
-                let ready = if port_sniffer.has_pending() {
+                // Drain already-decoded `HostedReader` bytes (e.g. a redraw
+                // chunk or greeting payload) before waiting on the kernel fd.
+                let ready = if reader.has_buffered_or_eof() {
+                    true
+                } else if port_sniffer.has_pending() {
+                    // A dev-server URL that ended the last read is held back in
+                    // case the next read extends it; when the output goes quiet
+                    // instead, it is sent as it stands (#1449).
                     match poll_pty(pty_fd, &shutdown_r, PORT_URL_SETTLE_MS) {
                         PtyWait::Ready => true,
                         PtyWait::Closed => false,
@@ -591,9 +595,10 @@ impl PtyTerminal {
                 if !ready {
                     break;
                 }
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
+                match reader.read_chunk(&mut buf) {
+                    Ok(Some(0)) => break,
+                    Ok(None) => continue,
+                    Ok(Some(n)) => {
                         port_sniffer.sniff(&buf[..n], &port_tx);
                         // Shell-integration marks: split the advance at each
                         // OSC 133 so the cursor can be sampled exactly where
@@ -644,6 +649,14 @@ impl PtyTerminal {
                         } else {
                             trigger_scanner.scan(&buf[..n], &trig, &mut trigger_hits);
                         }
+                        // Record the WHOLE read BEFORE advancing the parser
+                        // (and before taking `term_for_thread.lock()`) so the
+                        // buffer holds the bytes that produced the state while
+                        // avoiding copying up to 64 KiB under `term`'s mutex.
+                        if let Ok(mut rb) = rewind_for_thread.lock() {
+                            let at = rewind_epoch.elapsed().as_millis() as u64;
+                            let _wants_keyframe = rb.push(at, &buf[..n]);
+                        }
                         let mut t = term_for_thread.lock();
                         let wipes =
                             wipe_sniffer.scan(&buf[..n], t.mode().contains(TermMode::ALT_SCREEN));
@@ -664,41 +677,6 @@ impl PtyTerminal {
                         }));
                         if stops.len() > 1 {
                             stops.sort_by_key(|(end, _)| *end);
-                        }
-                        // Record the WHOLE read, before the OSC split below.
-                        // The loop advances the parser per segment and leaves
-                        // `done` at the LAST mark, so recording `buf[done..n]`
-                        // afterwards kept only the tail — with shell
-                        // integration on, marks arrive around every prompt and
-                        // command, so most of the session was parsed to the
-                        // screen and never recorded. That is the one thing
-                        // this buffer exists to prevent, and the pty test
-                        // covering it could not see the bug because its script
-                        // emitted no marks (fixed: the OSC variant alongside
-                        // it fails without this).
-                        //
-                        // Still recorded BEFORE the advance, so the buffer
-                        // holds the bytes that PRODUCED the state a keyframe
-                        // would capture. Takes only its own lock: the pane's
-                        // order is term -> clock -> line_times and `t` is held
-                        // here, so anything reaching back for `term` would
-                        // deadlock — `push` returns a keyframe request rather
-                        // than rendering one for exactly that reason.
-                        // Poisons independently of `term` (std Mutex vs
-                        // alacritty's FairMutex): a panic taken under this
-                        // lock disables recording for the pane's life, and the
-                        // `if let Ok` degrades to silence rather than
-                        // propagating. Acceptable for a cache, but not the
-                        // same failure mode as `term`'s.
-                        if let Ok(mut rb) = rewind_for_thread.lock() {
-                            let at = rewind_epoch.elapsed().as_millis() as u64;
-                            // The keyframe request is dropped for now: this is
-                            // the recording half, and nothing replays yet. The
-                            // overlay that does will honour it here, taking the
-                            // screen while it holds `t` rather than reaching
-                            // back for the lock. Until then the buffer replays
-                            // from the start, which is correct but unbounded.
-                            let _wants_keyframe = rb.push(at, &buf[..n]);
                         }
                         let mut done = 0usize;
                         for (end, stop) in stops.drain(..) {

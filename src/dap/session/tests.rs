@@ -364,6 +364,72 @@ fn start_debugging_and_reverse_request_protocol() {
     assert!(ok["message"].is_null());
 }
 
+/// DAP counts columns and replacement spans in UTF-16 units. Adapters use
+/// either zero-based or one-based `start` independently of where the
+/// replacement range ends, and omitted `start` replaces `length` units before
+/// the caret.
+#[test]
+fn repl_completions_preserve_suffixes_utf16_and_adapter_insert_text() {
+    let req = completions_request("a\n🙂.it + 1", 6, 17);
+    assert_eq!(
+        req["arguments"],
+        json!({"frameId":17,"text":"a\n🙂.it + 1","line":2,"column":6})
+    );
+    for (zero_based, start) in [(true, 3), (false, 4)] {
+        let items = parse_completions(
+            &json!({"success":true,"body":{"targets":[
+                {"label":"items(…)","text":"items()","start":start,"length":2,"selectionStart":6},
+                {"label":""},{"type":"field"}
+            ]}}),
+            zero_based,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].apply("a\n🙂.it + 1", 6),
+            Some(("a\n🙂.items() + 1".into(), 10))
+        );
+    }
+    // Mid-identifier completion extending past the caret preserves surrounding text.
+    for (zero_based, start) in [(true, 4), (false, 5)] {
+        let items = parse_completions(
+            &json!({"success":true,"body":{"targets":[
+                {"label":"items","text":"items","start":start,"length":5}
+            ]}}),
+            zero_based,
+        );
+        assert_eq!(
+            items[0].apply("sum(items)", 6),
+            Some(("sum(items)".into(), 9))
+        );
+    }
+    // Omitted start with non-zero length (e.g. lldb-dap) replaces the prefix before the caret.
+    let prefix = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"items","length":2}]}}),
+        false,
+    );
+    assert_eq!(
+        prefix[0].apply("sum(it)", 6),
+        Some(("sum(items)".into(), 9))
+    );
+    let suffix = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"ems","text":""}]}}),
+        false,
+    );
+    assert_eq!(suffix[0].apply("it+1", 2), Some(("items+1".into(), 5)));
+    let bad = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"bad","start":2,"length":1}]}}),
+        false,
+    );
+    assert_eq!(bad[0].apply("🙂", 1), None);
+    assert!(
+        parse_completions(
+            &json!({"success":false,"body":{"targets":[{"label":"ignored"}]}}),
+            false,
+        )
+        .is_empty()
+    );
+}
+
 /// Builds control, exception-filter, stack-trace, evaluate, and step-in-target
 /// messages and parses evaluate and step-in-target responses (#1543).
 #[test]
@@ -1412,6 +1478,32 @@ fn an_older_stops_exception_reply_does_not_overwrite_the_newer_ones() {
     assert_eq!(seen, ["ValueError: new"]);
 }
 
+/// Write a customized fake DAP script into `dir`, launch it, and poll until
+/// it pauses with at least one stack frame.
+fn launch_fake_dap_paused(dir: &std::path::Path, script: &str) -> (PathBuf, DapSession) {
+    let path = dir.join("fake_dap.py");
+    std::fs::write(&path, script).unwrap();
+    let log = dir.join("requests.jsonl");
+    let mut session = DapSession::launch_with(
+        "python3",
+        &[path.display().to_string(), log.display().to_string()],
+        dir,
+        json!({"type": "request", "command": "launch", "arguments": {}}),
+        BTreeMap::new(),
+    )
+    .expect("fake adapter spawns");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fake never paused"
+        );
+        session.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    (log, session)
+}
+
 /// A fake adapter paused at frame 7 of thread 1 on a line with three
 /// calls (#1543), advertising `supportsStepInTargetsRequest` or not.
 fn step_in_targets_session(supported: bool) -> (tempfile::TempDir, PathBuf, DapSession) {
@@ -1430,26 +1522,7 @@ fn step_in_targets_session(supported: bool) -> (tempfile::TempDir, PathBuf, DapS
         );
     }
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("fake_dap.py");
-    std::fs::write(&path, script).unwrap();
-    let log = tmp.path().join("requests.jsonl");
-    let mut session = DapSession::launch_with(
-        "python3",
-        &[path.display().to_string(), log.display().to_string()],
-        tmp.path(),
-        json!({"type": "request", "command": "launch", "arguments": {}}),
-        BTreeMap::new(),
-    )
-    .expect("fake adapter spawns");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the fake never paused"
-        );
-        session.poll();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let (log, session) = launch_fake_dap_paused(tmp.path(), &script);
     (tmp, log, session)
 }
 
@@ -1478,7 +1551,7 @@ fn step_into_target_handles_supported_no_frame_and_unsupported_adapters() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let targets = loop {
         assert!(std::time::Instant::now() < deadline, "no StepInTargets");
-        if let Some(DapEvent::StepInTargets { targets }) = session
+        if let Some(DapEvent::StepInTargets { targets, .. }) = session
             .poll()
             .into_iter()
             .find(|e| matches!(e, DapEvent::StepInTargets { .. }))
@@ -2238,6 +2311,397 @@ fn delve_expands_evaluates_and_steps() {
         Some("8")
     );
     s.disconnect();
+}
+
+/// #1405: `evaluate` responses preserve `body.variablesReference` so structured
+/// Watch and Debug Console results can expand into children, while leaf values
+/// and failed evaluations carry `variables_ref: 0`.
+#[test]
+fn evaluate_response_preserves_variables_reference() {
+    let structured = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 10,
+        "success": true,
+        "body": {
+            "result": "[{'name': 'ann'}]",
+            "variablesReference": 7
+        }
+    });
+    assert_eq!(parse_evaluate_variables_ref(&structured), 7);
+
+    let leaf = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 11,
+        "success": true,
+        "body": {
+            "result": "42",
+            "variablesReference": 0
+        }
+    });
+    assert_eq!(parse_evaluate_variables_ref(&leaf), 0);
+
+    let failed = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 12,
+        "success": false,
+        "message": "NameError",
+        "body": { "variablesReference": 99 }
+    });
+    let mut session = DapSession::launch_with(
+        "sh",
+        &[String::from("-c"), String::from("sleep 10")],
+        Path::new("."),
+        json!({"type": "request", "command": "launch", "arguments": {}}),
+        BTreeMap::new(),
+    )
+    .expect("sh spawns");
+    session.selected_frame = Some(10);
+    session.pending_evals.insert(
+        10,
+        (
+            String::from("watch"),
+            String::from("data[\"users\"]"),
+            session.inspection,
+        ),
+    );
+    session.pending_evals.insert(
+        11,
+        (String::from("watch"), String::from("n"), session.inspection),
+    );
+    session.pending_evals.insert(
+        12,
+        (
+            String::from("watch"),
+            String::from("missing"),
+            session.inspection,
+        ),
+    );
+    let mut out = Vec::new();
+    session.handle_message(structured, false, &mut out);
+    session.handle_message(leaf, false, &mut out);
+    session.handle_message(failed, false, &mut out);
+    session.pending_evals.insert(
+        13,
+        (
+            String::from("repl"),
+            String::from("orders"),
+            session.inspection,
+        ),
+    );
+    session.load_frame(10);
+    session.handle_message(
+        json!({
+            "type":"response", "command":"evaluate", "success":true,
+            "request_seq":13, "body":{"result":"[1]", "variablesReference": 7}
+        }),
+        false,
+        &mut out,
+    );
+    session.disconnect();
+    assert_eq!(
+        out,
+        vec![
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("data[\"users\"]"),
+                result: String::from("[{'name': 'ann'}]"),
+                success: true,
+                variables_ref: 7,
+            },
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("n"),
+                result: String::from("42"),
+                success: true,
+                variables_ref: 0,
+            },
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("missing"),
+                result: String::from("NameError"),
+                success: false,
+                variables_ref: 0,
+            },
+            DapEvent::Evaluated {
+                context: String::from("repl"),
+                expression: String::from("orders"),
+                result: String::from("[1]"),
+                success: true,
+                variables_ref: 0,
+            },
+        ]
+    );
+}
+
+/// Fake adapter advertising `supportsGotoTargetsRequest` (or not) and answering
+/// `gotoTargets` / `goto` with a `stopped` (`reason: "goto"`) event at line 7
+/// (#1403).
+pub(crate) fn goto_targets_session(
+    supported: bool,
+    empty_targets: bool,
+) -> (tempfile::TempDir, PathBuf, PathBuf, DapSession) {
+    let targets_json = if empty_targets {
+        "[]"
+    } else {
+        r#"[{"id": 42, "label": "line 7", "line": 7}, {"id": 43, "label": "other"}]"#
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("app.py");
+    std::fs::write(&src, "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\n").unwrap();
+    let src_s = src.display().to_string().replace('\\', "\\\\");
+    let handler = format!(
+        r#"    elif c == "stackTrace":
+        cur_line = globals().get("_goto_line", 1)
+        reply(req, {{"stackFrames": [{{"id": 7, "name": "<module>", "line": cur_line, "column": 1, "source": {{"path": "{src_s}"}}}}], "totalFrames": 1}})
+    elif c == "gotoTargets":
+        line = req["arguments"]["line"]
+        targets = [] if line == 5 else ([{{"id": 43}}] if line == 6 else {targets_json})
+        reply(req, {{"targets": targets}})
+    elif c == "goto":
+        if req["arguments"]["targetId"] == 43:
+            send({{"type":"response","request_seq":req["seq"],"command":c,"success":False,"message":"invalid jump"}})
+        else:
+            reply(req)
+            globals()["_goto_line"] = 7
+            send({{"type": "event", "event": "stopped", "body": {{"reason": "goto", "threadId": 1}}}})
+    elif c == "dataBreakpointInfo":"#
+    );
+    let mut script = FAKE_DAP.replace("    elif c == \"dataBreakpointInfo\":", &handler);
+    if supported {
+        script = script.replace(
+            r#""supportsHitConditionalBreakpoints": True"#,
+            r#""supportsHitConditionalBreakpoints": True, "supportsGotoTargetsRequest": True"#,
+        );
+    }
+    let (log, session) = launch_fake_dap_paused(tmp.path(), &script);
+    (tmp, src, log, session)
+}
+
+/// #1403: Jump to Cursor sends `gotoTargets` with `{source.path, line: 7}`,
+/// then sends `goto` with the first target's `id` and the stopped thread, and
+/// the resulting `stopped` (`reason: "goto"`) refreshes `current_location`.
+#[test]
+fn jump_to_cursor_sends_goto_targets_then_goto_and_moves_location() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, log, mut session) = goto_targets_session(true, false);
+    assert_eq!(session.current_location, Some((src.clone(), 1)));
+    assert_eq!(session.request_goto_targets(&src, 7), GotoTargetsAsk::Sent);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut saw_goto_stop = false;
+    while session.current_location != Some((src.clone(), 7)) || !saw_goto_stop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never jumped to line 7: loc={:?}",
+            session.current_location
+        );
+        for ev in session.poll() {
+            if matches!(ev, DapEvent::Stopped { ref reason, .. } if reason == "goto") {
+                saw_goto_stop = true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let asked = requests(&log);
+    let gt = asked
+        .iter()
+        .find(|q| q["command"] == "gotoTargets")
+        .expect("gotoTargets sent");
+    assert_eq!(gt["arguments"]["source"]["path"], src.display().to_string());
+    assert_eq!(gt["arguments"]["line"], 7);
+    let go = asked
+        .iter()
+        .find(|q| q["command"] == "goto")
+        .expect("goto sent");
+    assert_eq!(go["arguments"]["threadId"], 1);
+    assert_eq!(go["arguments"]["targetId"], 42);
+    session.disconnect();
+}
+
+/// A fresh inspection can reuse a frame id. A delayed target from a
+/// previous inspection must never move execution at this stop.
+#[test]
+fn jump_to_cursor_ignores_stale_target_after_reselecting_a_frame() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, log, mut session) = goto_targets_session(true, false);
+    session.goto_targets_pending = Some((9000, 7));
+    session.load_frame(7);
+    session.handle_message(
+        json!({"type":"response","command":"gotoTargets","request_seq":9000,
+        "success":true,"body":{"targets":[{"id":42}]}}),
+        false,
+        &mut Vec::new(),
+    );
+    assert!(!session.goto_in_flight());
+    session.capabilities = Value::Null;
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::Unsupported
+    );
+    session.disconnect();
+    assert!(
+        requests(&log)
+            .iter()
+            .all(|r| r["command"] != "goto" && r["command"] != "gotoTargets")
+    );
+}
+
+/// #1403: Jump to Cursor retires pending `stepInTargets` lookups, blocks
+/// overlapping Step Into Target / Run to Cursor / second jumps until the jump
+/// settles, and preserves sent `goto` refusal tracking across frame switches.
+#[test]
+fn jump_to_cursor_coordinates_step_in_targets_frame_switches_and_run_to_cursor() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, _log, mut session) = goto_targets_session(true, false);
+    session.capabilities = json!({
+        "supportsGotoTargetsRequest": true,
+        "supportsStepInTargetsRequest": true,
+    });
+
+    // Pending stepInTargets is retired when a jump is requested, and a new
+    // stepInTargets request is refused while gotoTargets is pending.
+    let orig_inspection = session.inspection;
+    session.step_in_targets_pending = Some((8100, orig_inspection));
+    assert_eq!(session.request_goto_targets(&src, 7), GotoTargetsAsk::Sent);
+    assert!(session.step_in_targets_pending.is_none());
+    assert_eq!(
+        session.request_step_in_targets(),
+        StepInTargetsAsk::JumpInProgress
+    );
+    let mut events = Vec::new();
+    session.handle_message(
+        json!({"type":"response","command":"stepInTargets","request_seq":8100,
+            "success":true,"body":{"targets":[{"id":1,"label":"f()"}]}}),
+        false,
+        &mut events,
+    );
+    assert!(events.is_empty(), "retired stepInTargets must be ignored");
+
+    // Once `goto` is sent, switching frames preserves ownership of it:
+    // overlapping jumps and Run to Cursor stay blocked, and refusal still fires.
+    session.goto_targets_pending = None;
+    session.goto_state = GotoState::AwaitingResponse { seq: 8200, line: 6 };
+    session.load_frame(7);
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::InProgress
+    );
+    assert_eq!(
+        session.request_step_in_targets(),
+        StepInTargetsAsk::JumpInProgress
+    );
+    session.run_to_cursor(&src, 4);
+    assert!(session.run_to.is_none(), "run_to must not arm during goto");
+    session.handle_message(
+        json!({"type":"response","command":"goto","request_seq":8200,
+            "success":false,"message":"invalid"}),
+        false,
+        &mut events,
+    );
+    assert!(
+        matches!(events.as_slice(), [DapEvent::GotoRejected { line: 6 }]),
+        "frame switch must not drop goto refusal: {events:?}"
+    );
+    assert!(!session.goto_in_flight());
+
+    // A successful `goto` response keeps guarding until the resulting `stopped`
+    // event reconciles the new pause, and a stale stepInTargets reply after
+    // that stop is ignored.
+    session.goto_state = GotoState::AwaitingResponse { seq: 8201, line: 7 };
+    events.clear();
+    session.handle_message(
+        json!({"type":"response","command":"goto","request_seq":8201,"success":true}),
+        false,
+        &mut events,
+    );
+    assert_eq!(session.goto_state, GotoState::AwaitingStop);
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::InProgress
+    );
+    session.run_to_cursor(&src, 4);
+    assert!(
+        session.run_to.is_none(),
+        "run_to must not arm while awaiting goto stop"
+    );
+    session.step_in_targets_pending = Some((8300, orig_inspection));
+    session.handle_message(
+        json!({"type":"event","event":"stopped","body":{"reason":"goto","threadId":1}}),
+        false,
+        &mut events,
+    );
+    assert_eq!(session.goto_state, GotoState::Idle);
+    assert!(session.step_in_targets_pending.is_none());
+    events.clear();
+    session.handle_message(
+        json!({"type":"response","command":"stepInTargets","request_seq":8300,
+            "success":true,"body":{"targets":[]}}),
+        false,
+        &mut events,
+    );
+    assert!(events.is_empty(), "post-stop stepInTargets must be ignored");
+    session.disconnect();
+}
+
+/// #1403 negative: without `supportsGotoTargetsRequest`, Jump to Cursor
+/// reports `Unsupported` and sends nothing.
+#[test]
+fn jump_to_cursor_without_capability_sends_nothing() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, log, mut session) = goto_targets_session(false, false);
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::Unsupported
+    );
+    session.step("next");
+    poll_until(&mut session, &log, |qs| {
+        qs.iter().any(|q| q["command"] == "next")
+    });
+    assert!(
+        !requests(&log)
+            .iter()
+            .any(|q| q["command"] == "gotoTargets" || q["command"] == "goto"),
+        "{:?}",
+        requests(&log)
+    );
+    session.disconnect();
+}
+
+/// #1403: when `gotoTargets` returns no targets, `DapEvent::GotoRejected` is
+/// emitted and no `goto` request is sent.
+#[test]
+fn jump_to_cursor_with_no_targets_emits_rejected_and_skips_goto() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, log, mut session) = goto_targets_session(true, true);
+    assert_eq!(session.request_goto_targets(&src, 7), GotoTargetsAsk::Sent);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut rejected = false;
+    while !rejected {
+        assert!(std::time::Instant::now() < deadline, "no GotoRejected");
+        for ev in session.poll() {
+            if matches!(ev, DapEvent::GotoRejected { line: 7 }) {
+                rejected = true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !requests(&log).iter().any(|q| q["command"] == "goto"),
+        "no goto when targets empty"
+    );
+    session.disconnect();
 }
 
 /// End to end against a real delve: stopping a session at a breakpoint,
