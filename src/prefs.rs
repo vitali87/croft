@@ -1123,7 +1123,7 @@ fn is_out_of_space(e: &std::io::Error) -> bool {
 
 /// Why [`write_aside`] gave up: the write failed (a full disk), or the
 /// file has to be written in place instead.
-enum Aside {
+pub(crate) enum Aside {
     Failed(std::io::Error),
     InPlace,
 }
@@ -1132,7 +1132,11 @@ enum Aside {
 /// group and extended attributes, ready to be renamed over it. The name is
 /// short (a long file name would push it past the name limit) and never
 /// taken over: an existing file at it is skipped, not removed or followed.
-fn write_aside(target: &Path, meta: &std::fs::Metadata, bytes: &[u8]) -> Result<PathBuf, Aside> {
+pub(crate) fn write_aside(
+    target: &Path,
+    meta: &std::fs::Metadata,
+    bytes: &[u8],
+) -> Result<PathBuf, Aside> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1280,24 +1284,6 @@ fn write_in_place(target: &Path, bytes: &[u8], must_reserve: bool) -> Result<(),
             error,
             touched: false,
         })?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return Err(ReplaceError {
-                error: std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "file is locked by another writer",
-                ),
-                touched: false,
-            });
-        }
-        Err(std::fs::TryLockError::Error(error)) => {
-            return Err(ReplaceError {
-                error,
-                touched: false,
-            });
-        }
-    }
     let new_len = bytes.len() as u64;
     // The reservation is Linux-only, and so is everything it reads: built
     // anywhere else these were unused, and the release build warned (#1463).
@@ -1376,145 +1362,6 @@ fn write_in_place(target: &Path, bytes: &[u8], must_reserve: bool) -> Result<(),
             error,
             touched: true,
         })
-}
-
-/// Outcome of [`restore_file_if_matches`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GuardedRestore {
-    /// The file still matched the expected contents and was restored in place.
-    Restored,
-    /// The file changed, moved, or was replaced by another writer; left untouched.
-    Changed,
-    /// Another writer currently holds a lock on the file; left untouched so the
-    /// UI thread never blocks waiting for it.
-    Busy,
-}
-
-/// Restore `bytes` into `path` only if `path` still refers to the same regular
-/// file whose inode (when `expected_inode` is provided on Unix) and contents
-/// satisfy `matches_expected` (#983).
-///
-/// Opens `path` without following symlinks (`O_NOFOLLOW` on Unix), acquires a
-/// nonblocking exclusive advisory lock on the open file descriptor (returning
-/// [`GuardedRestore::Busy`] if another writer holds it), verifies inode
-/// identity (`lstat` vs `fstat` and `expected_inode`) and full bytes directly
-/// from that descriptor, re-verifies the descriptor after validation so an
-/// unlocked in-place write during validation is preserved, reserves extra space
-/// up front on Linux, writes in place with best-effort rollback to the verified
-/// bytes on I/O error, and re-verifies `lstat` afterward. If another process
-/// replaces `path` via atomic rename concurrently, our fd writes only to the
-/// unlinked old inode, leaving the newer save untouched and reporting
-/// [`GuardedRestore::Changed`].
-pub(crate) fn restore_file_if_matches(
-    path: &Path,
-    expected_len: u64,
-    expected_inode: Option<(u64, u64)>,
-    matches_expected: impl FnOnce(&[u8]) -> bool,
-    bytes: &[u8],
-) -> Result<GuardedRestore, std::io::Error> {
-    use std::io::{Read as _, Seek as _, Write as _};
-    if !path.canonicalize().is_ok_and(|p| p == path) {
-        return Ok(GuardedRestore::Changed);
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(GuardedRestore::Changed),
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(GuardedRestore::Changed),
-        Err(e) => return Err(e),
-    };
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(GuardedRestore::Busy),
-        Err(std::fs::TryLockError::Error(e)) => return Err(e),
-    }
-    let fmeta = file.metadata()?;
-    let Ok(lmeta) = std::fs::symlink_metadata(path) else {
-        return Ok(GuardedRestore::Changed);
-    };
-    if !fmeta.is_file() || !lmeta.is_file() || fmeta.len() != expected_len {
-        return Ok(GuardedRestore::Changed);
-    }
-    #[cfg(unix)]
-    let inode_id = {
-        use std::os::unix::fs::MetadataExt as _;
-        let fid = (fmeta.dev(), fmeta.ino());
-        if fid != (lmeta.dev(), lmeta.ino()) || expected_inode.is_some_and(|want| want != fid) {
-            return Ok(GuardedRestore::Changed);
-        }
-        fid
-    };
-    #[cfg(not(unix))]
-    let _ = expected_inode;
-    let mut current = Vec::with_capacity(expected_len as usize);
-    file.seek(std::io::SeekFrom::Start(0))?;
-    file.read_to_end(&mut current)?;
-    if current.len() as u64 != expected_len || !matches_expected(&current) {
-        return Ok(GuardedRestore::Changed);
-    }
-    // Re-check path identity and bytes directly from our locked descriptor
-    // after validation finishes so an atomic rename or an unlocked in-place
-    // write that landed during validation is preserved untouched.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let same_path = std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|m| m.is_file())
-            .is_some_and(|m| (m.dev(), m.ino()) == inode_id);
-        if !same_path {
-            return Ok(GuardedRestore::Changed);
-        }
-    }
-    let mut verify = Vec::with_capacity(current.len());
-    file.seek(std::io::SeekFrom::Start(0))?;
-    file.read_to_end(&mut verify)?;
-    if verify != current {
-        return Ok(GuardedRestore::Changed);
-    }
-    let new_len = bytes.len() as u64;
-    #[cfg(target_os = "linux")]
-    if new_len > fmeta.len() {
-        use std::os::unix::io::AsRawFd as _;
-        let err = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, new_len as libc::off_t) };
-        let unsupported = err == libc::EOPNOTSUPP || err == libc::EINVAL;
-        if err != 0 && !unsupported {
-            let _ = file.set_len(fmeta.len());
-            return Err(std::io::Error::from_raw_os_error(err));
-        }
-    }
-    let write_res = file
-        .seek(std::io::SeekFrom::Start(0))
-        .and_then(|_| file.write_all(bytes))
-        .and_then(|()| file.set_len(new_len))
-        .and_then(|()| file.flush());
-    if let Err(err) = write_res {
-        let _ = file
-            .seek(std::io::SeekFrom::Start(0))
-            .and_then(|_| file.write_all(&current))
-            .and_then(|()| file.set_len(current.len() as u64))
-            .and_then(|()| file.flush());
-        return Err(err);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let same_path = std::fs::symlink_metadata(path)
-            .ok()
-            .filter(|m| m.is_file())
-            .is_some_and(|m| (m.dev(), m.ino()) == inode_id);
-        if !same_path {
-            return Ok(GuardedRestore::Changed);
-        }
-    }
-    Ok(GuardedRestore::Restored)
 }
 
 /// Faults a test can inject into the save path.
@@ -2382,110 +2229,5 @@ mod tests {
         assert_eq!(terminal_scrollback_lines(20_000, 5000), 20_000);
         assert_eq!(terminal_scrollback_lines(5, 5000), 100, "floor");
         assert_eq!(terminal_scrollback_lines(9_999_999, 5000), 200_000, "cap");
-    }
-
-    /// #983: `restore_file_if_matches` restores an unchanged target in place,
-    /// preserves concurrent atomic-rename and unlocked in-place saves made
-    /// during validation, refuses a different successor inode with identical
-    /// bytes, and returns `Busy` without blocking when another handle holds an
-    /// exclusive lock (matching `write_in_place`'s nonblocking lock).
-    #[cfg(unix)]
-    #[test]
-    fn restore_file_if_matches_guards_races_locks_and_successor_inodes() {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("target.txt");
-        std::fs::write(&path, b"after").unwrap();
-        let canonical = path.canonicalize().unwrap();
-        let orig_inode = {
-            let m = std::fs::symlink_metadata(&canonical).unwrap();
-            (m.dev(), m.ino())
-        };
-
-        // 1. Concurrent atomic-rename save during validation stays intact.
-        let raced = restore_file_if_matches(
-            &canonical,
-            5,
-            Some(orig_inode),
-            |now| {
-                assert_eq!(now, b"after");
-                let staged = dir.path().join(".staged");
-                std::fs::write(&staged, b"newer external save").unwrap();
-                std::fs::rename(&staged, &canonical).unwrap();
-                true
-            },
-            b"before",
-        )
-        .unwrap();
-        assert_eq!(raced, GuardedRestore::Changed);
-        assert_eq!(std::fs::read(&canonical).unwrap(), b"newer external save");
-
-        // 2. Successor file with identical bytes but a different inode is refused.
-        let successor = restore_file_if_matches(
-            &canonical,
-            b"newer external save".len() as u64,
-            Some(orig_inode),
-            |now| now == b"newer external save",
-            b"before",
-        )
-        .unwrap();
-        assert_eq!(successor, GuardedRestore::Changed);
-        assert_eq!(std::fs::read(&canonical).unwrap(), b"newer external save");
-
-        // 3. Concurrent unlocked in-place write to the SAME inode during
-        //    validation is preserved and reported as `Changed`.
-        let cur_inode = {
-            let m = std::fs::symlink_metadata(&canonical).unwrap();
-            (m.dev(), m.ino())
-        };
-        let in_place_raced = restore_file_if_matches(
-            &canonical,
-            b"newer external save".len() as u64,
-            Some(cur_inode),
-            |now| {
-                assert_eq!(now, b"newer external save");
-                std::fs::write(&canonical, b"in-place same-len!!").unwrap();
-                true
-            },
-            b"before",
-        )
-        .unwrap();
-        assert_eq!(in_place_raced, GuardedRestore::Changed);
-        assert_eq!(std::fs::read(&canonical).unwrap(), b"in-place same-len!!");
-
-        // 4. External advisory lock returns `Busy` without blocking, and
-        //    `write_in_place` also fails nonblockingly without touching bytes.
-        let locker = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&canonical)
-            .unwrap();
-        locker.lock().unwrap();
-        let busy = restore_file_if_matches(
-            &canonical,
-            b"in-place same-len!!".len() as u64,
-            Some(cur_inode),
-            |_| unreachable!("busy lock must return before reading"),
-            b"before",
-        )
-        .unwrap();
-        assert_eq!(busy, GuardedRestore::Busy);
-        let write_busy = write_in_place(&canonical, b"clobber", false).unwrap_err();
-        assert!(!write_busy.touched);
-        assert_eq!(write_busy.error.kind(), std::io::ErrorKind::WouldBlock);
-        drop(locker);
-
-        // 5. Once unlocked and unchanged, restore succeeds cleanly.
-        let restored = restore_file_if_matches(
-            &canonical,
-            b"in-place same-len!!".len() as u64,
-            Some(cur_inode),
-            |now| now == b"in-place same-len!!",
-            b"before",
-        )
-        .unwrap();
-        assert_eq!(restored, GuardedRestore::Restored);
-        assert_eq!(std::fs::read(&canonical).unwrap(), b"before");
     }
 }

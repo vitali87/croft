@@ -24,20 +24,66 @@ impl ReplacedFileUndo {
         (digest(&bytes) == self.before_hash).then_some(bytes)
     }
 
-    /// Restore `before_bytes` into `self.path` only if the locked file on disk
-    /// still matches the exact post-replace inode, length, and SHA-256 digest (#983).
+    /// Put `before_bytes` back at `self.path` only if the file there is still
+    /// the one Replace All wrote, with the same contents, when they land (#983).
+    /// A version someone saved meanwhile is put back, or kept in local history
+    /// if a newer one replaces it in turn.
     pub fn restore_if_unchanged(
         &self,
         before_bytes: &[u8],
-    ) -> Result<crate::prefs::GuardedRestore, std::io::Error> {
-        crate::prefs::restore_file_if_matches(
+        history_root: &Path,
+    ) -> std::io::Result<Restore> {
+        use crate::guarded_replace::Outcome;
+        if !self.path.canonicalize().is_ok_and(|p| p == self.path) {
+            return Ok(Restore::Changed);
+        }
+        // Another program in the middle of an in-place save says so with a
+        // lock, if at all. Filesystems without locks have nothing to say.
+        match std::fs::File::open(&self.path).map(|f| f.try_lock()) {
+            Ok(Err(std::fs::TryLockError::WouldBlock)) => return Ok(Restore::Busy),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Restore::Changed),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        let outcome = crate::guarded_replace::replace_if(
             &self.path,
-            self.after_len,
-            self.after_inode,
-            |now| digest(now) == self.after_hash,
             before_bytes,
-        )
+            |id, now| {
+                self.after_inode.is_none_or(|want| Some(want) == id)
+                    && now.len() as u64 == self.after_len
+                    && digest(now) == self.after_hash
+            },
+            |theirs| {
+                let millis = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                crate::history::record_kept_in(history_root, &self.path, theirs, millis).is_ok()
+            },
+        )?;
+        Ok(match outcome {
+            Outcome::Replaced => Restore::Restored,
+            Outcome::Changed { stranded: None } => Restore::Changed,
+            Outcome::Changed {
+                stranded: Some(left),
+            } => Restore::Stranded(left),
+            Outcome::Refused(why) => Restore::Refused(why),
+        })
     }
+}
+
+/// What Undo Replace All did with one file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restore {
+    Restored,
+    /// Changed, moved or replaced since Replace All. Left alone.
+    Changed,
+    /// Changed while Undo was running, and one version is only in this file.
+    Stranded(PathBuf),
+    /// Another program holds a lock on it. Left alone without waiting.
+    Busy,
+    /// It can't be swapped safely, for this reason. Left alone; its old text
+    /// is in its Timeline.
+    Refused(&'static str),
 }
 
 /// On Unix, the `(dev, ino)` identity of `path` so hard links to the same

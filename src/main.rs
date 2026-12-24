@@ -57,6 +57,7 @@ mod ghostty;
 mod git;
 mod glob_list;
 mod gradient;
+mod guarded_replace;
 mod gui_path;
 mod header_source;
 mod hex;

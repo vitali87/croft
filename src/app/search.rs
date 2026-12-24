@@ -688,7 +688,9 @@ impl App {
         let mut skipped_dirty: Vec<PathBuf> = Vec::new();
         let mut skipped_changed: Vec<PathBuf> = Vec::new();
         let mut skipped_busy: Vec<PathBuf> = Vec::new();
-        let mut retry_busy = Vec::new();
+        let mut refused: Vec<(PathBuf, &str)> = Vec::new();
+        let mut stranded: Vec<PathBuf> = Vec::new();
+        let mut retry = Vec::new();
         let mut failed: Vec<PathBuf> = Vec::new();
         for entry in last.files {
             #[cfg(unix)]
@@ -708,19 +710,29 @@ impl App {
                 failed.push(entry.path);
                 continue;
             };
-            match entry.restore_if_unchanged(&before_bytes) {
-                Ok(crate::prefs::GuardedRestore::Restored) => restored.push(entry.path),
-                Ok(crate::prefs::GuardedRestore::Changed) => skipped_changed.push(entry.path),
-                Ok(crate::prefs::GuardedRestore::Busy) => {
-                    skipped_busy.push(entry.path.clone());
-                    retry_busy.push(entry);
+            use crate::widgets::search::Restore;
+            match entry.restore_if_unchanged(&before_bytes, &self.history_root) {
+                Ok(Restore::Restored) => restored.push(entry.path),
+                Ok(Restore::Changed) => skipped_changed.push(entry.path),
+                Ok(Restore::Stranded(left)) => {
+                    skipped_changed.push(entry.path);
+                    stranded.push(left);
                 }
-                Err(_) => failed.push(entry.path),
+                Ok(Restore::Refused(why)) => refused.push((entry.path, why)),
+                Ok(Restore::Busy) => {
+                    skipped_busy.push(entry.path.clone());
+                    retry.push(entry);
+                }
+                // The file is as it was, so the same undo can be tried again.
+                Err(_) => {
+                    failed.push(entry.path.clone());
+                    retry.push(entry);
+                }
             }
         }
-        if !retry_busy.is_empty() {
+        if !retry.is_empty() {
             self.search.last_replace_all =
-                Some(crate::widgets::search::LastReplaceAll { files: retry_busy });
+                Some(crate::widgets::search::LastReplaceAll { files: retry });
         }
         self.reload_paths_after_replace_all(&restored);
         let mut status = format!("Undo Replace All: restored {} file(s)", restored.len());
@@ -740,6 +752,18 @@ impl App {
             status.push_str(&format!(
                 "; skipped {} (busy/locked by another process)",
                 self.format_replace_all_paths(&skipped_busy)
+            ));
+        }
+        for (path, why) in refused {
+            status.push_str(&format!(
+                "; left {} ({why}), its old text is in its Timeline",
+                self.format_replace_all_paths(&[path])
+            ));
+        }
+        if !stranded.is_empty() {
+            status.push_str(&format!(
+                "; another version is in {}",
+                self.format_replace_all_paths(&stranded)
             ));
         }
         if !failed.is_empty() {
