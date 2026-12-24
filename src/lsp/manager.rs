@@ -685,10 +685,10 @@ impl LspManager {
         // them with the bundled ones. The language table must be initialised
         // before the first file open resolves a language, and the registry must
         // see the same user servers, so both are built from one read here.
-        let user_sources = crate::lsp::manifest::read_extension_sources(
+        let user_with_dirs = crate::lsp::manifest::read_extension_sources_with_dirs(
             &crate::lsp::manifest::user_extensions_dir(),
         );
-        let user_refs: Vec<&str> = user_sources.iter().map(String::as_str).collect();
+        let user_refs: Vec<&str> = user_with_dirs.iter().map(|(_, s)| s.as_str()).collect();
         // The language table keeps every language identity (so file detection and
         // highlighting stay intact); only server registration honors the disable
         // set, so a disabled LSP extension stops spawning without losing its
@@ -696,6 +696,7 @@ impl LspManager {
         // removal or toggle reaches a running manager through
         // `reload_extensions`.
         crate::lsp::languages::reload_with_user_sources(&user_refs);
+        crate::highlight::reload_enabled_grammars(&user_with_dirs, disabled);
         let registry = ServerRegistry::with_user_extensions_filtered(&user_refs, disabled);
         let registered_servers = registered_servers_of(&registry);
         let server_languages = registry.server_languages();

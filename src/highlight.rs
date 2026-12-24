@@ -6,6 +6,12 @@ use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter}
 use crate::theme::SyntaxPalette;
 use crate::ts_pack::*;
 
+mod grammars;
+pub use grammars::reload_enabled_grammars;
+#[cfg(test)]
+use grammars::reload_user_grammars;
+pub(crate) use grammars::{custom_block_comment, custom_line_comment};
+
 /// Order matters: the index assigned by `HighlightConfiguration::configure`
 /// is the same as the index into this slice and into `HIGHLIGHT_STYLES`.
 pub const HIGHLIGHT_NAMES: &[&str] = &[
@@ -845,49 +851,90 @@ pub enum LangKind {
     /// `<style>` blocks in the language their `lang` attribute names.
     Vue,
     Svelte,
+    /// Astro component (#1632): optional `---` TypeScript frontmatter followed
+    /// by HTML with `<script>` and `<style>` blocks.
+    Astro,
+    // Widely-used languages beyond the compiled tree-sitter set (#1632).
+    Php,
+    Kotlin,
+    Swift,
+    Dart,
+    Elixir,
+    Hcl,
+    GraphQl,
+    Protobuf,
+    Ini,
+    Haskell,
+    Zig,
+    R,
+    /// A grammar contributed by a user extension via `[[grammars]]` in
+    /// `extension.toml` (#1632), keyed by its interned lowercase language id.
+    Custom(&'static str),
 }
 
 /// Display name for a language mode, matching VS Code's status-bar labels.
 /// `None` is a buffer with no recognised grammar.
 pub fn language_label(lang: Option<LangKind>) -> &'static str {
+    language_names(lang).0
+}
+
+/// The display name and VS Code scope id for each mode. Keep both names
+/// together so the picker and snippet matching cover the same languages.
+pub(crate) fn language_names(lang: Option<LangKind>) -> (&'static str, &'static str) {
     match lang {
-        None => "Plain Text",
-        Some(LangKind::Rust) => "Rust",
-        Some(LangKind::Python) => "Python",
-        Some(LangKind::JavaScript) => "JavaScript",
-        Some(LangKind::TypeScript) => "TypeScript",
-        Some(LangKind::Tsx) => "TypeScript JSX",
-        Some(LangKind::Json) => "JSON",
-        Some(LangKind::Xml) => "XML",
-        Some(LangKind::Toml) => "TOML",
-        Some(LangKind::Yaml) => "YAML",
-        Some(LangKind::Markdown) => "Markdown",
-        Some(LangKind::Go) => "Go",
-        Some(LangKind::Html) => "HTML",
-        Some(LangKind::Css) => "CSS",
-        Some(LangKind::Bash) => "Shell Script",
-        Some(LangKind::C) => "C",
-        Some(LangKind::Cpp) => "C++",
-        Some(LangKind::Lua) => "Lua",
-        Some(LangKind::Ql) => "CodeQL",
-        Some(LangKind::Dbscheme) => "CodeQL Database Scheme",
-        Some(LangKind::Java) => "Java",
-        Some(LangKind::Ruby) => "Ruby",
-        Some(LangKind::CSharp) => "C#",
-        Some(LangKind::Sql) => "SQL",
-        Some(LangKind::Make) => "Makefile",
-        Some(LangKind::Dockerfile) => "Dockerfile",
-        Some(LangKind::Vue) => "Vue",
-        Some(LangKind::Svelte) => "Svelte",
+        None => ("Plain Text", "plaintext"),
+        Some(LangKind::Rust) => ("Rust", "rust"),
+        Some(LangKind::Python) => ("Python", "python"),
+        Some(LangKind::JavaScript) => ("JavaScript", "javascript"),
+        Some(LangKind::TypeScript) => ("TypeScript", "typescript"),
+        Some(LangKind::Tsx) => ("TypeScript JSX", "typescriptreact"),
+        Some(LangKind::Json) => ("JSON", "json"),
+        Some(LangKind::Xml) => ("XML", "xml"),
+        Some(LangKind::Toml) => ("TOML", "toml"),
+        Some(LangKind::Yaml) => ("YAML", "yaml"),
+        Some(LangKind::Markdown) => ("Markdown", "markdown"),
+        Some(LangKind::Go) => ("Go", "go"),
+        Some(LangKind::Html) => ("HTML", "html"),
+        Some(LangKind::Css) => ("CSS", "css"),
+        Some(LangKind::Bash) => ("Shell Script", "shellscript"),
+        Some(LangKind::C) => ("C", "c"),
+        Some(LangKind::Cpp) => ("C++", "cpp"),
+        Some(LangKind::Lua) => ("Lua", "lua"),
+        Some(LangKind::Ql) => ("CodeQL", "ql"),
+        Some(LangKind::Dbscheme) => ("CodeQL Database Scheme", "dbscheme"),
+        Some(LangKind::Java) => ("Java", "java"),
+        Some(LangKind::Ruby) => ("Ruby", "ruby"),
+        Some(LangKind::CSharp) => ("C#", "csharp"),
+        Some(LangKind::Sql) => ("SQL", "sql"),
+        Some(LangKind::Make) => ("Makefile", "makefile"),
+        Some(LangKind::Dockerfile) => ("Dockerfile", "dockerfile"),
+        Some(LangKind::Vue) => ("Vue", "vue"),
+        Some(LangKind::Svelte) => ("Svelte", "svelte"),
+        Some(LangKind::Astro) => ("Astro", "astro"),
+        Some(LangKind::Php) => ("PHP", "php"),
+        Some(LangKind::Kotlin) => ("Kotlin", "kotlin"),
+        Some(LangKind::Swift) => ("Swift", "swift"),
+        Some(LangKind::Dart) => ("Dart", "dart"),
+        Some(LangKind::Elixir) => ("Elixir", "elixir"),
+        Some(LangKind::Hcl) => ("Terraform / HCL", "hcl"),
+        Some(LangKind::GraphQl) => ("GraphQL", "graphql"),
+        Some(LangKind::Protobuf) => ("Protocol Buffers", "proto"),
+        Some(LangKind::Ini) => ("INI", "ini"),
+        Some(LangKind::Haskell) => ("Haskell", "haskell"),
+        Some(LangKind::Zig) => ("Zig", "zig"),
+        Some(LangKind::R) => ("R", "r"),
+        Some(LangKind::Custom(id)) => (grammars::custom_label(id), id),
     }
 }
 
 /// The bare tree-sitter grammar handle for `kind` — the parser the
-/// expand-selection node-ancestry fallback walks (#254). Kept beside
-/// `build_config` so a new grammar joins highlighting and selection
-/// growth in one place.
-pub fn language_for(kind: LangKind) -> tree_sitter::Language {
-    match kind {
+/// expand-selection node-ancestry fallback walks (#254). Returns `None` for
+/// token grammars that have no bundled Tree-sitter parser.
+pub fn language_for(kind: LangKind) -> Option<tree_sitter::Language> {
+    if let LangKind::Custom(id) = kind {
+        return grammars::custom_parser(id).and_then(language_for);
+    }
+    Some(match kind {
         LangKind::Rust => tree_sitter_rust::LANGUAGE.into(),
         LangKind::Python => tree_sitter_python::LANGUAGE.into(),
         LangKind::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
@@ -913,12 +960,52 @@ pub fn language_for(kind: LangKind) -> tree_sitter::Language {
         LangKind::Sql => tree_sitter_sequel::LANGUAGE.into(),
         LangKind::Make => tree_sitter_make::LANGUAGE.into(),
         LangKind::Dockerfile => tree_sitter_containerfile::LANGUAGE.into(),
-        LangKind::Vue | LangKind::Svelte => tree_sitter_html::LANGUAGE.into(),
-    }
+        LangKind::Vue | LangKind::Svelte | LangKind::Astro => tree_sitter_html::LANGUAGE.into(),
+        LangKind::Php
+        | LangKind::Kotlin
+        | LangKind::Swift
+        | LangKind::Dart
+        | LangKind::Elixir
+        | LangKind::Hcl
+        | LangKind::GraphQl
+        | LangKind::Protobuf
+        | LangKind::Ini
+        | LangKind::Haskell
+        | LangKind::Zig
+        | LangKind::R
+        | LangKind::Custom(_) => return None,
+    })
+}
+
+fn builtin_or_custom_id(kind: LangKind) -> Option<&'static str> {
+    Some(match kind {
+        LangKind::Custom(id) => id,
+        LangKind::Php => "php",
+        LangKind::Kotlin => "kotlin",
+        LangKind::Swift => "swift",
+        LangKind::Dart => "dart",
+        LangKind::Elixir => "elixir",
+        LangKind::Hcl => "hcl",
+        LangKind::GraphQl => "graphql",
+        LangKind::Protobuf => "proto",
+        LangKind::Ini => "ini",
+        LangKind::Haskell => "haskell",
+        LangKind::Zig => "zig",
+        LangKind::R => "r",
+        LangKind::Astro => "astro",
+        _ => return None,
+    })
 }
 
 pub fn lang_for_extension(ext: &str) -> Option<LangKind> {
-    Some(match ext {
+    if let Some(custom) = grammars::custom_for_extension(ext) {
+        return Some(custom);
+    }
+    // Preserve Unix `.C` (uppercase) as C++ before case-folding.
+    if ext == "C" {
+        return Some(LangKind::Cpp);
+    }
+    Some(match ext.to_ascii_lowercase().as_str() {
         "rs" => LangKind::Rust,
         "py" | "pyi" | "pyw" => LangKind::Python,
         "js" | "mjs" | "cjs" | "jsx" => LangKind::JavaScript,
@@ -937,7 +1024,7 @@ pub fn lang_for_extension(ext: &str) -> Option<LangKind> {
         "css" | "scss" | "sass" | "less" => LangKind::Css,
         "sh" | "bash" | "zsh" => LangKind::Bash,
         "c" | "h" => LangKind::C,
-        "cpp" | "cc" | "cxx" | "c++" | "C" | "hpp" | "hxx" | "h++" => LangKind::Cpp,
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hxx" | "h++" => LangKind::Cpp,
         "lua" => LangKind::Lua,
         // CodeQL queries and libraries (#578).
         "ql" | "qll" => LangKind::Ql,
@@ -950,13 +1037,27 @@ pub fn lang_for_extension(ext: &str) -> Option<LangKind> {
         "dockerfile" | "containerfile" => LangKind::Dockerfile,
         "vue" => LangKind::Vue,
         "svelte" => LangKind::Svelte,
+        "astro" => LangKind::Astro,
+        "php" | "phtml" => LangKind::Php,
+        "kt" | "kts" => LangKind::Kotlin,
+        "swift" => LangKind::Swift,
+        "dart" => LangKind::Dart,
+        "ex" | "exs" => LangKind::Elixir,
+        "tf" | "tfvars" | "hcl" => LangKind::Hcl,
+        "graphql" | "gql" => LangKind::GraphQl,
+        "proto" => LangKind::Protobuf,
+        "ini" | "cfg" | "conf" => LangKind::Ini,
+        "hs" | "lhs" => LangKind::Haskell,
+        "zig" | "zon" => LangKind::Zig,
+        "r" => LangKind::R,
         _ => return None,
     })
 }
 
 /// The language for `path`: what `files_associations` gives it (#1574),
-/// else its extension, else a well-known file name with none of its own
-/// (`Dockerfile`, `Makefile`, `Gemfile`, #1226).
+/// else a user extension filename pattern (#1632), else its extension, else a
+/// well-known file name with none of its own (`Dockerfile`, `Makefile`,
+/// `Gemfile`, #1226).
 pub fn lang_for_path(path: &std::path::Path) -> Option<LangKind> {
     lang_for_path_and_first_line(path, None)
 }
@@ -976,6 +1077,9 @@ pub fn lang_for_path_and_first_line(
         if let Some(lang) = lang_for_language_id(&id) {
             return Some(lang);
         }
+    }
+    if let Some(custom) = grammars::custom_for_filename(path) {
+        return Some(custom);
     }
     let name = path.file_name()?.to_str()?;
     let by_name = match name {
@@ -1043,7 +1147,13 @@ pub fn lang_for_first_line(first_line: &str) -> Option<LangKind> {
 /// `typescriptreact`, `shellscript`), the ids `files_associations` names
 /// (#1574). None for an id croft has no grammar for.
 pub fn lang_for_language_id(id: &str) -> Option<LangKind> {
-    Some(match normalised_language_id(id).as_str() {
+    let norm = normalised_language_id(id);
+    grammars::custom_for_language_id(&norm).or_else(|| bundled_language_id(&norm))
+}
+
+/// Parser aliases only refer to bundled languages and cannot form cycles.
+fn bundled_language_id(norm: &str) -> Option<LangKind> {
+    Some(match norm {
         "rust" => LangKind::Rust,
         "python" => LangKind::Python,
         "javascript" | "javascriptreact" => LangKind::JavaScript,
@@ -1071,6 +1181,19 @@ pub fn lang_for_language_id(id: &str) -> Option<LangKind> {
         "dockerfile" => LangKind::Dockerfile,
         "vue" => LangKind::Vue,
         "svelte" => LangKind::Svelte,
+        "astro" => LangKind::Astro,
+        "php" => LangKind::Php,
+        "kotlin" => LangKind::Kotlin,
+        "swift" => LangKind::Swift,
+        "dart" => LangKind::Dart,
+        "elixir" => LangKind::Elixir,
+        "hcl" | "terraform" => LangKind::Hcl,
+        "graphql" => LangKind::GraphQl,
+        "proto" | "proto3" | "protobuf" => LangKind::Protobuf,
+        "ini" | "properties" => LangKind::Ini,
+        "haskell" => LangKind::Haskell,
+        "zig" => LangKind::Zig,
+        "r" => LangKind::R,
         _ => return None,
     })
 }
@@ -1095,6 +1218,11 @@ pub fn normalised_language_id(id: &str) -> String {
         "py" => "python",
         "rs" => "rust",
         "rb" => "ruby",
+        "kt" | "kts" => "kotlin",
+        "tf" | "tfvars" => "terraform",
+        "gql" => "graphql",
+        "ex" | "exs" => "elixir",
+        "hs" => "haskell",
         "text" | "txt" | "plain" => "plaintext",
         _ => return id,
     }
@@ -1230,6 +1358,11 @@ pub fn lang_for_fence(info: &str) -> Option<LangKind> {
         "ruby" => LangKind::Ruby,
         "make" | "makefile" => LangKind::Make,
         "docker" => LangKind::Dockerfile,
+        "kotlin" => LangKind::Kotlin,
+        "elixir" => LangKind::Elixir,
+        "terraform" => LangKind::Hcl,
+        "protobuf" | "proto3" => LangKind::Protobuf,
+        "haskell" => LangKind::Haskell,
         other => return lang_for_extension(other),
     })
 }
@@ -1286,19 +1419,19 @@ struct LangQueries {
     locals: std::borrow::Cow<'static, str>,
 }
 
-/// True when `kind` uses the direct incremental `tree_sitter::Tree` engine
-/// (every bundled language except the 4 injection-heavy markup grammars
-/// `Markdown`, `Html`, `Vue`, and `Svelte`).
+/// Languages with injections or portable grammar rules use the whole-file
+/// highlighter. The rest share a directly editable tree with the editor.
 pub fn supports_incremental(kind: LangKind) -> bool {
-    !matches!(
-        kind,
-        LangKind::Markdown | LangKind::Html | LangKind::Vue | LangKind::Svelte
-    )
+    builtin_or_custom_id(kind).is_none()
+        && !matches!(
+            kind,
+            LangKind::Markdown | LangKind::Html | LangKind::Vue | LangKind::Svelte
+        )
 }
 
-fn lang_queries(kind: LangKind) -> LangQueries {
+fn lang_queries(kind: LangKind) -> Option<LangQueries> {
     use std::borrow::Cow;
-    match kind {
+    Some(match kind {
         LangKind::Rust => {
             // Prepend a broad `(identifier) @variable` carrier so the locals
             // query can emit a parameter reference's resolved colour (the
@@ -1482,7 +1615,7 @@ fn lang_queries(kind: LangKind) -> LangQueries {
             injections: HTML_INJECTIONS_QUERY,
             locals: Cow::Borrowed(""),
         },
-        LangKind::Vue | LangKind::Svelte => LangQueries {
+        LangKind::Vue | LangKind::Svelte | LangKind::Astro => LangQueries {
             language: tree_sitter_html::LANGUAGE.into(),
             name: "html",
             highlights: Cow::Borrowed(tree_sitter_html::HIGHLIGHTS_QUERY),
@@ -1603,11 +1736,24 @@ fn lang_queries(kind: LangKind) -> LangQueries {
             injections: "",
             locals: Cow::Borrowed(""),
         },
-    }
+        LangKind::Php
+        | LangKind::Kotlin
+        | LangKind::Swift
+        | LangKind::Dart
+        | LangKind::Elixir
+        | LangKind::Hcl
+        | LangKind::GraphQl
+        | LangKind::Protobuf
+        | LangKind::Ini
+        | LangKind::Haskell
+        | LangKind::Zig
+        | LangKind::R
+        | LangKind::Custom(_) => return None,
+    })
 }
 
 fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
-    let q = lang_queries(kind);
+    let q = lang_queries(kind)?;
     let mut cfg = HighlightConfiguration::new(
         q.language,
         q.name,
@@ -1679,7 +1825,7 @@ fn shared_incremental_config(kind: LangKind) -> Option<&'static IncrementalConfi
 }
 
 fn build_incremental_config(kind: LangKind) -> Option<IncrementalConfig> {
-    let q = lang_queries(kind);
+    let q = lang_queries(kind)?;
     let has_locals = !q.locals.trim().is_empty();
     let mut combined = String::with_capacity(q.locals.len() + q.highlights.len() + 1);
     let locals_len = q.locals.len();
@@ -2745,12 +2891,150 @@ fn highlight_text_with_palette_cancel(
             cancel,
         );
     }
+    if kind == LangKind::Astro {
+        return highlight_astro_with_palette(registry, text, line_starts, palette, cancel);
+    }
+    if let LangKind::Custom(id) = kind {
+        if let Some(cfg) = grammars::custom_config(id) {
+            return highlight_config_with_palette(&cfg, kind, text, line_starts, palette, cancel);
+        }
+        if let Some(decl) = grammars::custom_declarative_for_id(id) {
+            return grammars::highlight_declarative(&decl, text, line_starts, palette, cancel);
+        }
+        return Some((vec![Vec::new(); line_starts.len()], Vec::new()));
+    }
+    if let Some(decl) = grammars::builtin_declarative(kind) {
+        return grammars::highlight_declarative(decl, text, line_starts, palette, cancel);
+    }
+    let Some(cfg) = registry.get(kind) else {
+        return Some((vec![Vec::new(); line_starts.len()], Vec::new()));
+    };
+    highlight_config_with_palette(cfg, kind, text, line_starts, palette, cancel)
+}
+
+/// Highlight an Astro component (#1632): optional `--- ... ---` TypeScript
+/// frontmatter at the top of the file followed by HTML with `<script>`/`<style>`
+/// injections.
+fn highlight_astro_with_palette(
+    registry: &mut LangRegistry,
+    text: &[u8],
+    line_starts: &[usize],
+    palette: &SyntaxPalette,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightWithProtected> {
+    if line_starts.len() >= 2
+        && astro_is_fence(text, line_starts, 0)
+        && let Some(close_line) =
+            (1..line_starts.len()).find(|&l| astro_is_fence(text, line_starts, l))
+    {
+        let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
+        let mut protected: Vec<(usize, usize)> = Vec::new();
+        let mut cursor_line = 0;
+        let fence_style = palette_style_for_name(palette, "punctuation.delimiter");
+
+        // Opening `---` fence line.
+        let open_end = line_end_byte(text, line_starts, 0);
+        project_range(
+            0,
+            open_end,
+            fence_style,
+            line_starts,
+            &mut cursor_line,
+            &mut per_line,
+        );
+
+        // Frontmatter body (lines 1..close_line) highlighted as TypeScript.
+        if close_line > 1 {
+            let fm_start = line_starts[1];
+            let fm_end = line_starts[close_line];
+            let sub_starts: Vec<usize> = line_starts[1..close_line]
+                .iter()
+                .map(|s| s - fm_start)
+                .collect();
+            let (fm_lines, fm_prot) = highlight_text_with_palette_cancel(
+                registry,
+                LangKind::TypeScript,
+                &text[fm_start..fm_end],
+                &sub_starts,
+                palette,
+                cancel,
+            )?;
+            for (i, spans) in fm_lines.into_iter().enumerate() {
+                per_line[1 + i] = spans;
+            }
+            for (s, e) in fm_prot {
+                protected.push((s + fm_start, e + fm_start));
+            }
+        }
+
+        // Closing `---` fence line.
+        let close_start = line_starts[close_line];
+        let close_end = line_end_byte(text, line_starts, close_line);
+        project_range(
+            close_start,
+            close_end,
+            fence_style,
+            line_starts,
+            &mut cursor_line,
+            &mut per_line,
+        );
+
+        // Template body after the closing fence highlighted via SFC HTML+script+style.
+        let body_line = close_line + 1;
+        if body_line < line_starts.len() {
+            let body_start = line_starts[body_line];
+            let sub_starts: Vec<usize> = line_starts[body_line..]
+                .iter()
+                .map(|s| s - body_start)
+                .collect();
+            let (body_lines, body_prot) = highlight_text_with_palette_cancel(
+                registry,
+                LangKind::Vue,
+                &text[body_start..],
+                &sub_starts,
+                palette,
+                cancel,
+            )?;
+            for (i, spans) in body_lines.into_iter().enumerate() {
+                per_line[body_line + i] = spans;
+            }
+            for (s, e) in body_prot {
+                protected.push((s + body_start, e + body_start));
+            }
+        }
+        return Some((per_line, protected));
+    }
+    highlight_text_with_palette_cancel(registry, LangKind::Vue, text, line_starts, palette, cancel)
+}
+
+fn line_end_byte(text: &[u8], line_starts: &[usize], line: usize) -> usize {
+    let next = line_starts.get(line + 1).copied().unwrap_or(text.len());
+    let mut end = next;
+    if end > line_starts[line] && text[end - 1] == b'\n' {
+        end -= 1;
+    }
+    if end > line_starts[line] && text[end - 1] == b'\r' {
+        end -= 1;
+    }
+    end
+}
+
+fn astro_is_fence(text: &[u8], line_starts: &[usize], line: usize) -> bool {
+    let start = line_starts[line];
+    let end = line_end_byte(text, line_starts, line);
+    text[start..end].trim_ascii() == b"---"
+}
+
+fn highlight_config_with_palette(
+    cfg: &HighlightConfiguration,
+    kind: LangKind,
+    text: &[u8],
+    line_starts: &[usize],
+    palette: &SyntaxPalette,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightWithProtected> {
     let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
     let mut protected: Vec<(usize, usize)> = Vec::new();
-    let cfg = match registry.get(kind) {
-        Some(c) => c,
-        None => return Some((per_line, protected)),
-    };
     let mut hl = Highlighter::new();
     // Markdown resolves its injections (inline text, fenced code, front
     // matter) and HTML its `<script>` and `<style>` bodies (#1649).
@@ -2759,7 +3043,7 @@ fn highlight_text_with_palette_cancel(
     let events = match hl.highlight(cfg, text, cancel, |name| match kind {
         LangKind::Markdown => markdown_injection(name),
         LangKind::Html => html_injection(name),
-        LangKind::Vue | LangKind::Svelte => sfc_injection(name),
+        LangKind::Vue | LangKind::Svelte | LangKind::Astro => sfc_injection(name),
         _ => None,
     }) {
         Ok(e) => e,
@@ -4654,5 +4938,283 @@ fn f() {\n\
         assert_eq!(extract(0), vec!["foo", "bar", "baz"]);
         assert_eq!(extract(1), vec!["café", "x"]);
         assert_eq!(extract(2), vec!["end", "ok"]);
+    }
+
+    /// #1632: every file type listed in the issue resolves to its own language
+    /// (never Plain Text), carries a human label, and highlights keywords/tokens.
+    #[test]
+    fn issue_1632_languages_resolve_and_highlight() {
+        let files = [
+            ("App.vue", LangKind::Vue, "Vue"),
+            ("Counter.svelte", LangKind::Svelte, "Svelte"),
+            ("Page.astro", LangKind::Astro, "Astro"),
+            ("index.php", LangKind::Php, "PHP"),
+            ("Main.kt", LangKind::Kotlin, "Kotlin"),
+            ("build.gradle.kts", LangKind::Kotlin, "Kotlin"),
+            ("main.swift", LangKind::Swift, "Swift"),
+            ("app.dart", LangKind::Dart, "Dart"),
+            ("hello.ex", LangKind::Elixir, "Elixir"),
+            ("Main.hs", LangKind::Haskell, "Haskell"),
+            ("main.zig", LangKind::Zig, "Zig"),
+            ("stats.R", LangKind::R, "R"),
+            ("schema.graphql", LangKind::GraphQl, "GraphQL"),
+            ("api.proto", LangKind::Protobuf, "Protocol Buffers"),
+            ("main.tf", LangKind::Hcl, "Terraform / HCL"),
+            ("app.ini", LangKind::Ini, "INI"),
+        ];
+        for (name, expected, label) in files {
+            let got = lang_for_path(std::path::Path::new(name));
+            assert_eq!(got, Some(expected), "{name}");
+            assert_eq!(language_label(got), label, "{name}");
+        }
+
+        // Uppercase `.C` stays C++ while `.c` stays C.
+        assert_eq!(lang_for_extension("C"), Some(LangKind::Cpp));
+        assert_eq!(lang_for_extension("c"), Some(LangKind::C));
+
+        let samples = [
+            (
+                LangKind::Php,
+                "<?php\nfunction greet($name) { return \"hi\"; }\n",
+                1,
+                "function",
+                "keyword",
+            ),
+            (
+                LangKind::Kotlin,
+                "data class User(val id: Int)\n",
+                0,
+                "class",
+                "keyword",
+            ),
+            (
+                LangKind::Swift,
+                "struct Point { let x: Double }\n",
+                0,
+                "struct",
+                "keyword",
+            ),
+            (
+                LangKind::Dart,
+                "class WidgetApp extends StatelessWidget {}\n",
+                0,
+                "class",
+                "keyword",
+            ),
+            (
+                LangKind::Elixir,
+                "defmodule Hello do\n  def run, do: :ok\nend\n",
+                0,
+                "defmodule",
+                "keyword",
+            ),
+            (
+                LangKind::Hcl,
+                "resource \"aws_s3_bucket\" \"b\" {\n  acl = \"private\"\n}\n",
+                0,
+                "resource",
+                "keyword",
+            ),
+            (
+                LangKind::GraphQl,
+                "type Query {\n  user(id: ID!): User\n}\n",
+                0,
+                "type",
+                "keyword",
+            ),
+            (
+                LangKind::Protobuf,
+                "syntax = \"proto3\";\nmessage User { string name = 1; }\n",
+                1,
+                "message",
+                "keyword",
+            ),
+            (
+                LangKind::Ini,
+                "[database]\nhost = localhost\n",
+                0,
+                "[database]",
+                "type",
+            ),
+            (
+                LangKind::Haskell,
+                "module Main where\nmain :: IO ()\n",
+                0,
+                "module",
+                "keyword",
+            ),
+            (
+                LangKind::Zig,
+                "pub fn main() void {\n  const x: u32 = 1;\n}\n",
+                0,
+                "fn",
+                "keyword",
+            ),
+            (
+                LangKind::R,
+                "compute <- function(x) { return(TRUE) }\n",
+                0,
+                "function",
+                "keyword",
+            ),
+        ];
+        let p = SyntaxPalette::BASE16;
+        for (kind, src, row, token, role) in samples {
+            let mut reg = LangRegistry::new();
+            let ls = compute_line_starts(src.as_bytes());
+            let (lines, _prot) =
+                highlight_text_with_palette(&mut reg, kind, src.as_bytes(), &ls, &p);
+            let line_str = src.lines().nth(row).unwrap();
+            let span = span_at(&lines[row], line_str, token)
+                .unwrap_or_else(|| panic!("{kind:?}: no span on {token:?}"));
+            assert_eq!(
+                span.style,
+                palette_style_for_name(&p, role),
+                "{kind:?}: {token:?} should colour as {role}"
+            );
+        }
+    }
+
+    /// #1632: Astro highlights `---` frontmatter as TypeScript and the template
+    /// body as HTML + `<script>`/`<style>`.
+    #[test]
+    fn astro_component_highlights_ts_frontmatter_and_html_body() {
+        let astro = "---\nconst count: number = 1;\n---\n<main class=\"box\">\n  <p>{count}</p>\n</main>\n<style>\np { color: red; }\n</style>\n";
+        let ts = "const count: number = 1;\n";
+        assert_eq!(
+            embedded_style(LangKind::Astro, astro, 1, "const"),
+            embedded_style(LangKind::TypeScript, ts, 0, "const")
+        );
+        assert_eq!(
+            embedded_style(LangKind::Astro, astro, 1, "number"),
+            embedded_style(LangKind::TypeScript, ts, 0, "number")
+        );
+        assert_eq!(
+            embedded_style(LangKind::Astro, astro, 3, "main"),
+            embedded_style(LangKind::Html, "<main>\n", 0, "main")
+        );
+        assert_eq!(
+            embedded_style(LangKind::Astro, astro, 7, "color"),
+            embedded_style(LangKind::Css, "p { color: red; }\n", 0, "color")
+        );
+    }
+
+    /// Extension queries use a bundled parser and stay inside their own folder.
+    #[test]
+    fn grammar_queries_reuse_a_parser_and_respect_disable_and_file_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("invoice");
+        std::fs::create_dir(&dir).unwrap();
+        let source = r#"
+id = "invoice-tools"
+name = "Invoice Tools"
+api_version = 1
+
+[[grammars]]
+id = "invoice"
+extensions = ["invoice"]
+parser = "json"
+highlights = "colors.scm"
+"#;
+        let path = dir.join("colors.scm");
+        std::fs::write(&path, "(number) @keyword").unwrap();
+        let sources = [(dir.clone(), source.to_string())];
+        reload_user_grammars(&sources);
+        let kind = lang_for_extension("invoice").unwrap();
+        let src = b"42";
+        let palette = SyntaxPalette::BASE16;
+        let (lines, _) =
+            highlight_text_with_palette(&mut LangRegistry::new(), kind, src, &[0], &palette);
+        assert_eq!(
+            lines[0][0].style,
+            palette_style_for_name(&palette, "keyword")
+        );
+        assert!(language_for(kind).is_some());
+
+        reload_enabled_grammars(&sources, &["invoice-tools".to_owned()].into());
+        assert_eq!(lang_for_extension("invoice"), None);
+        std::fs::remove_file(&path).unwrap();
+        let outside = root.path().join("another.scm");
+        std::fs::write(&outside, "(number) @type").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        reload_user_grammars(&sources);
+        assert_eq!(lang_for_extension("invoice"), None);
+        reload_user_grammars(&[]);
+    }
+
+    /// Workers can discard stale token passes just like incremental parses.
+    #[test]
+    fn cancelled_token_grammar_does_not_publish_a_partial_frame() {
+        let cancelled = std::sync::atomic::AtomicUsize::new(1);
+        assert!(
+            highlight_text_with_protected_cancel(
+                &mut LangRegistry::new(),
+                LangKind::Kotlin,
+                b"val x = 0",
+                &[0],
+                Some(&cancelled)
+            )
+            .is_none()
+        );
+    }
+
+    /// #1632: an extension declaring `[[grammars]]` registers its file type,
+    /// status-bar label, comments, and syntax highlighting at runtime.
+    #[test]
+    fn extension_contributed_grammar_registers_and_highlights_its_file_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"
+id = "lang-gleam"
+name = "Gleam"
+api_version = 1
+
+[[grammars]]
+id = "gleam"
+name = "Gleam"
+extensions = ["gleam"]
+filenames = ["Gleamfile"]
+line_comments = ["//"]
+keywords = ["pub", "fn", "let", "case"]
+types = ["Int", "String"]
+constants = ["True", "False"]
+"#;
+        reload_user_grammars(&[(dir.path().to_path_buf(), manifest.to_string())]);
+        let kind = lang_for_extension("gleam").expect(".gleam resolves to custom grammar");
+        assert_eq!(kind, LangKind::Custom("gleam"));
+        assert_eq!(
+            lang_for_path(std::path::Path::new("src/Gleamfile")),
+            Some(LangKind::Custom("gleam"))
+        );
+        assert_eq!(
+            lang_for_language_id("gleam"),
+            Some(LangKind::Custom("gleam"))
+        );
+        assert_eq!(language_label(Some(kind)), "Gleam");
+        assert_eq!(custom_line_comment("gleam"), Some("//"));
+
+        let src = "// TODO: ship\npub fn add(x: Int) { let ok = True }\n";
+        let p = SyntaxPalette::BASE16;
+        let mut reg = LangRegistry::new();
+        let ls = compute_line_starts(src.as_bytes());
+        let (lines, prot) = highlight_text_with_palette(&mut reg, kind, src.as_bytes(), &ls, &p);
+        assert!(!prot.is_empty(), "comment range is protected");
+        let line1 = src.lines().nth(1).unwrap();
+        assert_eq!(
+            span_at(&lines[1], line1, "pub").unwrap().style,
+            palette_style_for_name(&p, "keyword")
+        );
+        assert_eq!(
+            span_at(&lines[1], line1, "Int").unwrap().style,
+            palette_style_for_name(&p, "type")
+        );
+        assert_eq!(
+            span_at(&lines[1], line1, "True").unwrap().style,
+            palette_style_for_name(&p, "constant")
+        );
+
+        // Clearing extensions restores plain text for `.gleam`.
+        reload_user_grammars(&[]);
+        assert_eq!(lang_for_extension("gleam"), None);
     }
 }

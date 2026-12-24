@@ -133,6 +133,69 @@ pub struct ExtensionManifest {
     /// that opens a file kind in a pane of its own, such as csvlens for CSV.
     #[serde(default)]
     pub viewers: Vec<ViewerDecl>,
+    /// Portable grammar rules and queries for bundled parsers (#1632).
+    #[serde(default)]
+    pub grammars: Vec<GrammarDecl>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One `[[grammars]]` entry. An extension can supply portable token rules,
+/// a bundled parser with its own highlight query, or both.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GrammarDecl {
+    /// Stable lowercase language id (e.g. `"gleam"`, `"nix"`).
+    pub id: String,
+    /// Human display label for the status bar and language picker (defaults to `id`).
+    #[serde(default)]
+    pub name: String,
+    /// Lowercased file extensions without leading dot (e.g. `["gleam"]`).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Exact or `*`-wildcard filenames (e.g. `["Justfile", "*.just"]`).
+    #[serde(default)]
+    pub filenames: Vec<String>,
+    /// Optional language ID of a parser already bundled with Croft.
+    #[serde(default)]
+    pub parser: Option<String>,
+    /// Tree-sitter highlight query, relative to this extension.
+    #[serde(default)]
+    pub highlights: Option<String>,
+    /// Line-comment prefixes (first is also used by Toggle Line Comment).
+    #[serde(default)]
+    pub line_comments: Vec<String>,
+    /// Block-comment delimiter pairs (e.g. `[["/*", "*/"]]`).
+    #[serde(default)]
+    pub block_comments: Vec<[String; 2]>,
+    /// Whether block comments nest.
+    #[serde(default)]
+    pub nested_block_comments: bool,
+    /// Keyword tokens highlighted as `keyword`.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Type names highlighted as `type`.
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// Constant / boolean / null literals highlighted as `constant`.
+    #[serde(default)]
+    pub constants: Vec<String>,
+    /// Built-in identifiers highlighted as `tag`/builtin.
+    #[serde(default)]
+    pub builtins: Vec<String>,
+    /// Decorator / annotation prefixes (e.g. `["@"]`).
+    #[serde(default)]
+    pub decorators: Vec<String>,
+    /// String quote delimiters (defaults to `["\"", "'"]` when empty).
+    #[serde(default)]
+    pub string_delimiters: Vec<String>,
+    /// Highlight INI `[section]` headers and `key = value` pairs.
+    #[serde(default)]
+    pub ini_sections: bool,
+    /// Highlight PascalCase identifiers as types (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub pascal_case_types: bool,
 }
 
 /// One `[[viewers]]` entry: a terminal program croft runs on a file in a new
@@ -696,10 +759,36 @@ fn parse_uncached(src: &str) -> Result<ExtensionManifest, toml::de::Error> {
     let m: ExtensionManifest = toml::from_str(src)?;
     for (what, id) in std::iter::once(("extension", m.id.as_str()))
         .chain(m.viewers.iter().map(|v| ("viewer", v.id.as_str())))
+        .chain(m.grammars.iter().map(|g| ("grammar", g.id.as_str())))
     {
         if !id_is_sound(id) {
             return Err(serde::de::Error::custom(format!(
                 "{what} id {id:?} is not allowed: ids are non-empty, contain no `/`, `\\` or whitespace, and are not `.` or `..`"
+            )));
+        }
+    }
+    for g in &m.grammars {
+        if g.parser.is_some() != g.highlights.is_some()
+            || g.parser.as_ref().is_some_and(|s| s.trim().is_empty())
+            || g.highlights
+                .as_deref()
+                .is_some_and(|p| !provisioned_path_stays_in_store(p))
+        {
+            return Err(serde::de::Error::custom(format!(
+                "grammar {:?} needs both a bundled parser and an extension-relative highlights path",
+                g.id
+            )));
+        }
+        // A scanner must always consume at least one byte.
+        if g.line_comments
+            .iter()
+            .chain(&g.string_delimiters)
+            .any(String::is_empty)
+            || g.block_comments.iter().flatten().any(String::is_empty)
+        {
+            return Err(serde::de::Error::custom(format!(
+                "grammar {:?} has an empty delimiter",
+                g.id
             )));
         }
     }
@@ -963,6 +1052,16 @@ pub fn user_extensions_dir() -> PathBuf {
 /// unreadable entry yields no source rather than an error, so a fresh box with
 /// no user extensions simply gets the bundled set.
 pub fn read_extension_sources(dir: &Path) -> Vec<String> {
+    read_extension_sources_with_dirs(dir)
+        .into_iter()
+        .map(|(_, src)| src)
+        .collect()
+}
+
+/// Like [`read_extension_sources`], pairing each manifest source with its
+/// extension directory so relative paths (such as `[[grammars]]`
+/// query files, #1632) resolve inside that extension's folder.
+pub fn read_extension_sources_with_dirs(dir: &Path) -> Vec<(PathBuf, String)> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -972,8 +1071,11 @@ pub fn read_extension_sources(dir: &Path) -> Vec<String> {
         .collect();
     subdirs.sort();
     subdirs
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p.join("extension.toml")).ok())
+        .into_iter()
+        .filter_map(|p| {
+            let src = std::fs::read_to_string(p.join("extension.toml")).ok()?;
+            Some((p, src))
+        })
         .collect()
 }
 
@@ -1292,5 +1394,43 @@ prompt = "URL"
         assert_eq!(sources, ["id='aaa'", "id='bbb'"]);
         // A missing directory is not an error.
         assert!(read_extension_sources(&base.join("gone")).is_empty());
+    }
+
+    /// Query files stay under the extension folder and delimiters must advance.
+    #[test]
+    fn grammar_declarations_check_query_paths_and_token_boundaries() {
+        const OK: &str = r#"
+id = "lang-gleam"
+name = "Gleam"
+api_version = 1
+
+[[grammars]]
+id = "gleam"
+name = "Gleam"
+extensions = ["gleam"]
+parser = "rust"
+highlights = "queries/highlights.scm"
+line_comments = ["//"]
+keywords = ["fn", "let"]
+"#;
+        let m = parse(OK).expect("valid grammar manifest parses");
+        assert_eq!(m.grammars.len(), 1);
+        assert_eq!(m.grammars[0].id, "gleam");
+        assert_eq!(m.grammars[0].parser.as_deref(), Some("rust"));
+
+        for bad in [
+            "parser = \"rust\"\nhighlights = \"../query.scm\"",
+            "parser = \"rust\"\nhighlights = \"/tmp/query.scm\"",
+            "highlights = \"highlights.scm\"",
+            "parser = \"rust\"",
+            "line_comments = [\"\"]",
+            "string_delimiters = [\"\"]",
+            "block_comments = [[\"/*\", \"\"]]",
+        ] {
+            let src = format!(
+                "id = \"bad\"\nname = \"Bad\"\napi_version = 1\n\n[[grammars]]\nid = \"bad\"\n{bad}\n"
+            );
+            assert!(parse(&src).is_err(), "{bad} must be refused");
+        }
     }
 }

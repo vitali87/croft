@@ -491,11 +491,14 @@ impl Editor {
     /// always answers. Returns false when nothing could grow.
     pub fn expand_selection_syntax(&mut self) -> bool {
         self.validate_expand_stacks();
-        let tree = self.lang.map(crate::highlight::language_for).and_then(|l| {
-            let mut parser = tree_sitter::Parser::new();
-            parser.set_language(&l).ok()?;
-            parser.parse(self.lines.join("\n"), None)
-        });
+        let tree = self
+            .lang
+            .and_then(crate::highlight::language_for)
+            .and_then(|l| {
+                let mut parser = tree_sitter::Parser::new();
+                parser.set_language(&l).ok()?;
+                parser.parse(self.lines.join("\n"), None)
+            });
         let Some(se) = self.select_expand.as_ref() else {
             return false;
         };

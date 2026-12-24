@@ -405,36 +405,7 @@ pub(super) fn indent_unit_for(lang: Option<LangKind>) -> &'static str {
 /// `scope` field names these). Lowercase, matching VS Code's identifiers so a
 /// config copied from there just works.
 pub fn language_scope_id(lang: Option<LangKind>) -> &'static str {
-    match lang {
-        None => "plaintext",
-        Some(LangKind::Rust) => "rust",
-        Some(LangKind::Python) => "python",
-        Some(LangKind::JavaScript) => "javascript",
-        Some(LangKind::TypeScript) => "typescript",
-        Some(LangKind::Tsx) => "typescriptreact",
-        Some(LangKind::Json) => "json",
-        Some(LangKind::Xml) => "xml",
-        Some(LangKind::Toml) => "toml",
-        Some(LangKind::Yaml) => "yaml",
-        Some(LangKind::Markdown) => "markdown",
-        Some(LangKind::Go) => "go",
-        Some(LangKind::Html) => "html",
-        Some(LangKind::Css) => "css",
-        Some(LangKind::Bash) => "shellscript",
-        Some(LangKind::C) => "c",
-        Some(LangKind::Cpp) => "cpp",
-        Some(LangKind::Lua) => "lua",
-        Some(LangKind::Ql) => "ql",
-        Some(LangKind::Dbscheme) => "dbscheme",
-        Some(LangKind::Java) => "java",
-        Some(LangKind::Ruby) => "ruby",
-        Some(LangKind::CSharp) => "csharp",
-        Some(LangKind::Sql) => "sql",
-        Some(LangKind::Make) => "makefile",
-        Some(LangKind::Dockerfile) => "dockerfile",
-        Some(LangKind::Vue) => "vue",
-        Some(LangKind::Svelte) => "svelte",
-    }
+    crate::highlight::language_names(lang).1
 }
 
 /// Every selectable language mode, in the order the status-bar picker lists
@@ -466,4 +437,17 @@ pub const SELECTABLE_LANGUAGES: &[LangKind] = &[
     LangKind::Dockerfile,
     LangKind::Vue,
     LangKind::Svelte,
+    LangKind::Astro,
+    LangKind::Php,
+    LangKind::Kotlin,
+    LangKind::Swift,
+    LangKind::Dart,
+    LangKind::Elixir,
+    LangKind::Hcl,
+    LangKind::GraphQl,
+    LangKind::Protobuf,
+    LangKind::Ini,
+    LangKind::Haskell,
+    LangKind::Zig,
+    LangKind::R,
 ];
