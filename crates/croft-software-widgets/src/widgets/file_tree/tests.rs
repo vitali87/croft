@@ -1566,6 +1566,28 @@ fn a_cross_device_move_trashes_the_source_when_writers_cant_be_told() {
     fs::remove_file(trashed).unwrap();
 }
 
+/// #984: a folder with more files than can be held shut goes to the Trash whole,
+/// as any of them could have been opened again.
+#[test]
+fn a_cross_device_move_trashes_a_source_with_many_files() {
+    let tmp = TempDir::new().unwrap();
+    let name = tmp.path().file_name().unwrap().to_owned();
+    let (src, dest) = (tmp.path().join(&name), tmp.path().join("dest"));
+    fs::create_dir(&src).unwrap();
+    for i in 0..300 {
+        fs::write(src.join(i.to_string()), "one").unwrap();
+    }
+    move_exact_cross_device(&src, &dest).unwrap();
+    assert!(!src.exists());
+    let trashed = std::env::temp_dir()
+        .join(format!("croft-test-trash-{}", std::process::id()))
+        .join(name);
+    for place in [&dest, &trashed] {
+        assert_eq!(fs::read_dir(place).unwrap().count(), 300);
+    }
+    fs::remove_dir_all(trashed).unwrap();
+}
+
 /// #984: with no Trash that keeps the very file a program has open, the move
 /// fails and the source stays, so a save made after the copy is not lost.
 #[test]

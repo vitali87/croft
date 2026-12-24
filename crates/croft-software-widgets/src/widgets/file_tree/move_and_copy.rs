@@ -247,7 +247,12 @@ pub fn move_exact_cross_device(source: &Path, dest: &Path) -> std::io::Result<()
         && !source_is_dir
     {
         let _ = remove_recursive(dest);
-        let _ = new_and_rename::rename_noreplace(&src_stage, source);
+        if new_and_rename::rename_noreplace(&src_stage, source).is_err() {
+            return Err(std::io::Error::other(format!(
+                "{err}; the original is in {}",
+                src_stage.display()
+            )));
+        }
         return Err(err);
     }
     Ok(())
@@ -278,10 +283,11 @@ fn trash_source(source: &Path) -> std::io::Result<()> {
 /// What [`settled_copy`] learned about the files it read.
 #[derive(Default)]
 struct SourceFiles {
-    /// Files no program has open for writing. While one is held here, the
+    /// Files read. While one no program had open for writing is held here, the
     /// kernel makes a program that would open it wait.
     held: Vec<std::fs::File>,
-    /// Whether a program may have one open, for all the system says.
+    /// Whether a program may have one open, for all the system says, or one
+    /// more file than can be held.
     maybe_open: bool,
 }
 
@@ -289,7 +295,7 @@ struct SourceFiles {
 /// that could still write to `original`.
 fn settled_copy(original: &Path, copy: &Path, files: &mut SourceFiles) -> std::io::Result<bool> {
     /// Files kept open at once, well under any limit on them.
-    const MAX_HELD: usize = 64;
+    const MAX_HELD: usize = 256;
     use std::io::Read as _;
     let kind = std::fs::symlink_metadata(original)?.file_type();
     if kind != std::fs::symlink_metadata(copy)?.file_type() {
@@ -317,8 +323,7 @@ fn settled_copy(original: &Path, copy: &Path, files: &mut SourceFiles) -> std::i
     }
     let mut a = std::fs::File::open(original)?;
     // Asked before reading: with no writer left, what is read is final.
-    let writers = open_for_writing(&a);
-    match writers {
+    match open_for_writing(&a) {
         Some(true) => return Ok(false),
         Some(false) => {}
         None => files.maybe_open = true,
@@ -332,8 +337,11 @@ fn settled_copy(original: &Path, copy: &Path, files: &mut SourceFiles) -> std::i
     loop {
         let n = a.read(&mut from_a)?;
         if n == 0 {
-            if writers == Some(false) && files.held.len() < MAX_HELD {
+            if files.held.len() < MAX_HELD {
                 files.held.push(a);
+            } else {
+                // Let go, it can be opened again by way of its folder.
+                files.maybe_open = true;
             }
             return Ok(true);
         }
