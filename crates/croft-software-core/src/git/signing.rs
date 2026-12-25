@@ -337,6 +337,11 @@ impl Signing {
                 // once the editor has the terminal back.
                 signal_process(self.wrapper, libc::SIGKILL);
             }
+            // Nor may one it started since the last look keep the terminal.
+            // Listed after the wrapper is gone, so none can follow.
+            for pid in self.signer_processes() {
+                signal_process(pid, libc::SIGKILL);
+            }
             return true;
         }
         let signal = if since < CANCEL_GRACE {
@@ -971,6 +976,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(wrapper.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    /// Nor may a signer it started just before the wait ended keep running.
+    #[test]
+    fn a_signer_started_at_the_last_moment_ends_with_the_cancel() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let started = tmp.path().join("started");
+        let mut wrapper = Command::new("sh")
+            .args([
+                "-c",
+                "sleep 60 & echo $! >\"$0.new\"; mv \"$0.new\" \"$0\"; wait",
+            ])
+            .arg(&started)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut signing = Signing::new(libc::pid_t::try_from(wrapper.id()).unwrap());
+        // The child may have been running when `new` listed the group.
+        signing.before.clear();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let signer = std::fs::read_to_string(&started).unwrap();
+        let signer = signer.trim().parse().unwrap();
+        let (finished, _ui) = mpsc::channel();
+        signing.lease = Some(Lease {
+            _finished: finished,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        // The first look since the cancel is also the last.
+        signing.cancelled_at = Instant::now().checked_sub(CANCEL_GRACE + KILL_GRACE);
+        assert!(signing.may_end(false));
+        assert!(!wrapper.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while processes().unwrap().contains_key(&signer) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!processes().unwrap().contains_key(&signer));
     }
 
     /// A commit that needs no prompt must not fail for want of a folder to
