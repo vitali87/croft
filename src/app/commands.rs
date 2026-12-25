@@ -2505,6 +2505,8 @@ impl App {
             Cmd::ReopenWithEncoding => self.open_palette_encoding_menu(false),
             Cmd::SaveWithEncoding => self.open_palette_encoding_menu(true),
             Cmd::ChangeLanguageMode => self.open_language_mode_picker(),
+            Cmd::ExplorerUndo => self.undo_explorer_op(),
+            Cmd::ExplorerRedo => self.redo_explorer_op(),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),
             Cmd::RerunLastTask => self.rerun_last_task(),

@@ -121,6 +121,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── editor_layout.rs the tree of editor groups: splitting, moving focus between and collapsing them, and each group's rectangle; the focused group's tabs live in `App::editor`
     ├── editor_tabs.rs   tabs and editor groups, tab menus and pickers, Go Back/Forward, bookmarks, shared split buffers, symbol tabs, and moving or copying an editor into a new window
     ├── explorer.rs      the file tree (keys, type-to-jump, preview and pin gestures, context actions for paths, search, terminals and side editors, cut, copy and paste, rename and move with server fixes, delete, drag targets), Explorer sections, workspace folders and .code-workspace files, re-rooting, file watching and outside changes, zoxide jump
+│   ├── explorer_undo.rs the last 50 Explorer file operations, undo and redo checks, multi-item confirmation and restoring the exact Trash entry
     ├── frame.rs         drawing each frame (`render`), the status-bar text, caret visibility and the screen-reader descriptions
     ├── fs_watch.rs      filesystem watch + poll fallback feeding tree / editor / terminal refresh. The poll stats the file behind EVERY open tab, not just the focused one: a boundary dir carries no watch at all (see the storm rules — never root a stream at or above `target/`, `node_modules/`, `.git/`) and an in-place write does not move its parent dir's mtime, so for a file sitting directly in one this stat is the only thing that can notice a change; cost is one stat per open tab per (adaptively backed-off) tick
     ├── git_worker.rs    off-thread git status / changes worker
@@ -524,9 +525,9 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             ├── file_finder.rs   VS Code-style Quick Open (Cmd+P) fuzzy file picker with tiered match ranking (exact filename > prefix > substring > path > subsequence); the index it searches is `src/file_index.rs`
             ├── file_tree.rs          `ignore::WalkBuilder` backed file tree: lazy children, fs-watcher refresh, multi-select, drag-drop, bulk trash, reveal-path, multi-root section rows, sticky scroll and compact folders: what its parts share (`FileTree`, its constructor, and `Node`, the row its fields hold); each part is in a file in `file_tree/` below
             ├── file_tree/        the Explorer's file tree's feature files, beside file_tree.rs; each file's `//!` doc says what it holds
-            │   ├── android_trash.rs   the freedesktop home trash on Android, where the `trash` crate has none
+            │   ├── freedesktop_trash.rs  croft's own way into the freedesktop trash: on Android, where the `trash` crate has none, and by a rename alone for the source of a cross-device move, which that crate could copy
             │   ├── decorations.rs     a row's git decoration, name and icon colours, the active indent guide, and ignored or agent-changed paths
-            │   ├── deletion.rs        which rows may be deleted, and moving paths to the system's trash
+            │   ├── deletion.rs        which rows may be deleted, moving entries to Trash, and retaining their specific restore locations
             │   ├── drawing.rs         drawing the rows, icons, guides, sticky band and scrollbar
             │   ├── filter.rs          the tree filter's fuzzy match, and the matched letters bold in a row's name
             │   ├── listing.rs         reading a folder, Explorer order, compact folders, and refreshing children on file system events

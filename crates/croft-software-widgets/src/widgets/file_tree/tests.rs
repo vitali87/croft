@@ -1271,10 +1271,40 @@ fn create_file_folder_and_move_to_trash_lifecycle() {
     );
     fs::write(dir.join("inner.txt"), "x").unwrap();
 
-    move_to_trash(&file).unwrap();
+    let a = move_to_trash(&file).unwrap();
     assert!(!file.exists(), "trashed file must be gone");
-    move_to_trash(&dir).unwrap();
+    let b = move_to_trash(&dir).unwrap();
     assert!(!dir.exists(), "trashed folder must be gone");
+
+    // Where the OS grants Trash access, exercise the real restore API
+    // and let the temporary directory clean up the restored fixtures.
+    for (item, path) in [(&a, &file), (&b, &dir)] {
+        if !matches!(item, TrashReceipt::Unavailable) {
+            TrashReceipt::check_all(std::iter::once(item)).unwrap();
+            item.restore(path).unwrap();
+            assert!(path.exists());
+            assert!(TrashReceipt::check_all(std::iter::once(item)).is_err());
+        }
+    }
+    if dir.exists() {
+        assert_eq!(fs::read_to_string(dir.join("inner.txt")).unwrap(), "x");
+    }
+}
+
+/// #984: a file that was already gone when croft came to trash it is not one
+/// croft trashed, whatever became of the others with it.
+#[test]
+fn a_group_deletion_answers_for_each_item() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ["here", "gone", "too"].map(|name| tmp.path().join(name));
+    fs::write(&paths[0], "x").unwrap();
+    fs::write(&paths[2], "x").unwrap();
+    let results = move_to_trash_bulk(&paths);
+    assert_eq!(
+        results.iter().map(Result::is_ok).collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert!(paths.iter().all(|path| !path.exists()));
 }
 
 /// #969: parent directories are created only after validation and LSP
@@ -1434,6 +1464,280 @@ fn rename_in_handles_files_folders_noop_clashes_and_invalid_names() {
         assert!(rename_in(tmp.path(), &new_file, bad).is_err(), "{bad:?}");
     }
     assert!(new_file.exists());
+}
+
+#[test]
+fn move_exact_refuses_an_occupied_path_or_dangling_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dest = dir.path().join("dest");
+    std::fs::write(&src, "one").unwrap();
+    std::fs::write(&dest, "two").unwrap();
+    assert!(move_exact(&src, &dest).is_err());
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "two");
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink("missing", &dest).unwrap();
+        assert!(move_exact(&src, &dest).is_err());
+        assert!(dest.is_symlink() && src.exists());
+    }
+
+    // Cross-device staged move must refuse an occupied destination without
+    // truncating it or leaving staging files behind, and must succeed cleanly
+    // once the destination is free.
+    std::fs::remove_file(&dest).unwrap();
+    std::fs::write(&dest, "keep-me").unwrap();
+    assert!(move_exact_cross_device(&src, &dest).is_err());
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "keep-me");
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".croft-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover stage files: {leftovers:?}");
+
+    std::fs::remove_file(&dest).unwrap();
+    move_exact_cross_device(&src, &dest).unwrap();
+    assert!(!src.exists());
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one");
+}
+
+/// #984: a source saved to while a cross-device move copies it, or still open
+/// for writing, goes back with that save, and the move leaves nothing behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cross_device_move_keeps_a_save_made_during_the_copy() {
+    use std::io::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+    fs::create_dir_all(src.join("inner")).unwrap();
+    let file = src.join("inner/f");
+    fs::write(&file, "one").unwrap();
+    AFTER_CROSS_DEVICE_COPY.set(Some(|source| {
+        // Same length: only the contents tell.
+        fs::write(source.join("inner/f"), "two").unwrap();
+    }));
+    assert!(move_exact_cross_device(&src, &dest).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "two");
+
+    let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    assert!(move_exact_cross_device(&src, &dest).is_err());
+    writer.write_all(b" more").unwrap();
+    drop(writer);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "two more");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "only src");
+
+    move_exact_cross_device(&src, &dest).unwrap();
+    assert_eq!(
+        fs::read_to_string(dest.join("inner/f")).unwrap(),
+        "two more"
+    );
+    assert!(!src.exists());
+}
+
+/// #984: where nothing says who has a file open, the source of a cross-device
+/// move goes to the Trash, not away: a save through a handle opened earlier is
+/// still found there.
+#[test]
+fn a_cross_device_move_trashes_the_source_when_writers_cant_be_told() {
+    use std::io::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    let name = tmp.path().file_name().unwrap().to_owned();
+    let src = tmp.path().join(name.clone());
+    let dest = tmp.path().join("dest");
+    fs::write(&src, "one").unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&src).unwrap();
+    WRITERS_UNKNOWN.set(true);
+    let moved = move_exact_cross_device(&src, &dest);
+    WRITERS_UNKNOWN.set(false);
+    moved.unwrap();
+    writer.write_all(b" more").unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "one");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "only dest");
+    let trashed = std::env::temp_dir()
+        .join(format!("croft-test-trash-{}", std::process::id()))
+        .join(name);
+    assert_eq!(fs::read_to_string(&trashed).unwrap(), "one more");
+    fs::remove_file(trashed).unwrap();
+}
+
+/// #984: a folder with more files than can be held shut goes to the Trash whole,
+/// as any of them could have been opened again.
+#[test]
+fn a_cross_device_move_trashes_a_source_with_many_files() {
+    let tmp = TempDir::new().unwrap();
+    let name = tmp.path().file_name().unwrap().to_owned();
+    let (src, dest) = (tmp.path().join(&name), tmp.path().join("dest"));
+    fs::create_dir(&src).unwrap();
+    for i in 0..300 {
+        fs::write(src.join(i.to_string()), "one").unwrap();
+    }
+    move_exact_cross_device(&src, &dest).unwrap();
+    assert!(!src.exists());
+    let trashed = std::env::temp_dir()
+        .join(format!("croft-test-trash-{}", std::process::id()))
+        .join(name);
+    for place in [&dest, &trashed] {
+        assert_eq!(fs::read_dir(place).unwrap().count(), 300);
+    }
+    fs::remove_dir_all(trashed).unwrap();
+}
+
+/// #984: a copy whose source can't be retired is taken back, but not with work
+/// done on it since it was published.
+#[test]
+fn a_cross_device_move_taken_back_keeps_work_on_the_copy() {
+    let tmp = TempDir::new().unwrap();
+    let name = tmp.path().file_name().unwrap().to_owned();
+    let mut copy = name.clone();
+    copy.push(".copy");
+    let (src, dest) = (tmp.path().join(&name), tmp.path().join(&copy));
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("f"), "one").unwrap();
+    TRASH_FAILS.set(Some(|source| {
+        let mut copy = source.as_os_str().to_owned();
+        copy.push(".copy");
+        fs::write(Path::new(&copy).join("f"), "edited").unwrap();
+    }));
+    let err = move_exact_cross_device(&src, &dest).unwrap_err();
+    assert!(err.to_string().contains("no Trash"), "{err}");
+    assert_eq!(fs::read_to_string(src.join("f")).unwrap(), "one");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "only src");
+    let trashed = std::env::temp_dir()
+        .join(format!("croft-test-trash-{}", std::process::id()))
+        .join(copy);
+    assert_eq!(fs::read_to_string(trashed.join("f")).unwrap(), "edited");
+    fs::remove_dir_all(trashed).unwrap();
+}
+
+/// #984: when a source can be neither deleted nor given its name back, the error
+/// says where it is, and what has replaced the copy meanwhile is in the Trash.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cross_device_move_that_cant_be_taken_back_names_the_original() {
+    let tmp = TempDir::new().unwrap();
+    let name = tmp.path().file_name().unwrap().to_owned();
+    let mut copy = name.clone();
+    copy.push(".copy");
+    let (src, dest) = (tmp.path().join(&name), tmp.path().join(&copy));
+    fs::write(&src, "one").unwrap();
+    RETIRE_FAILS.set(Some(|parked| {
+        // Both names get another file.
+        let src = parked.with_file_name(parked.parent().unwrap().file_name().unwrap());
+        let mut dest = src.clone().into_os_string();
+        dest.push(".copy");
+        fs::write(&src, "new at the source").unwrap();
+        fs::remove_file(&dest).unwrap();
+        fs::write(&dest, "new at the copy").unwrap();
+    }));
+    let err = move_exact_cross_device(&src, &dest)
+        .unwrap_err()
+        .to_string();
+    let parked = err.split("the original is in ").nth(1).expect(&err);
+    assert_eq!(fs::read_to_string(parked).unwrap(), "one");
+    assert_eq!(fs::read_to_string(&src).unwrap(), "new at the source");
+    let trashed = std::env::temp_dir()
+        .join(format!("croft-test-trash-{}", std::process::id()))
+        .join(copy);
+    assert_eq!(fs::read_to_string(&trashed).unwrap(), "new at the copy");
+    fs::remove_file(trashed).unwrap();
+}
+
+/// #984: a copy is no more open than what it is of.
+#[cfg(unix)]
+#[test]
+fn a_copied_folder_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("f"), "one").unwrap();
+    let modes = [(src.clone(), 0o750), (src.join("f"), 0o640)];
+    for (path, mode) in &modes {
+        fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    fs::create_dir(&dest).unwrap();
+    copy_into(&dest, &src).unwrap();
+    for (path, mode) in &modes {
+        let copied = dest.join(path.strip_prefix(tmp.path()).unwrap());
+        let got = fs::metadata(copied).unwrap().permissions().mode();
+        assert_eq!(got & 0o777, *mode);
+    }
+}
+
+/// #984: with no Trash that keeps the very file a program has open, the move
+/// fails and the source stays, so a save made after the copy is not lost.
+#[test]
+fn a_cross_device_move_keeps_the_source_when_the_trash_would_copy_it() {
+    use std::io::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::write(&src, "one").unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&src).unwrap();
+    WRITERS_UNKNOWN.set(true);
+    TRASH_COPIES.set(true);
+    let moved = move_exact_cross_device(&src, &tmp.path().join("dest"));
+    WRITERS_UNKNOWN.set(false);
+    TRASH_COPIES.set(false);
+    let err = moved.unwrap_err().to_string();
+    assert!(err.contains("can't tell"), "{err}");
+    writer.write_all(b" more").unwrap();
+    assert_eq!(fs::read_to_string(&src).unwrap(), "one more");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1, "only src");
+}
+
+/// #984: copying a folder with a named pipe in it fails instead of waiting
+/// for the pipe's other end.
+#[cfg(unix)]
+#[test]
+fn copying_a_named_pipe_is_refused() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(tmp.path().join("to")).unwrap();
+    let pipe = std::ffi::CString::new(src.join("pipe").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let err = copy_into(&tmp.path().join("to"), &src).unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+}
+
+/// #984: restoring from a freedesktop.org Trash never replaces a file that has
+/// taken the name, and removes the Trash entry only with its file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restore_from_trash_leaves_an_occupied_name_alone() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (info, trashed) = (root.join("t/info/f.trashinfo"), root.join("t/files/f"));
+    for (path, text) in [(&info, "[Trash Info]"), (&trashed, "trashed")] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let dest = root.join("f");
+    let receipt = TrashReceipt::System(trash::TrashItem {
+        id: info.clone().into_os_string(),
+        name: "f".into(),
+        original_parent: root.clone(),
+        time_deleted: 0,
+    });
+    fs::write(&dest, "theirs").unwrap();
+    assert!(receipt.restore(&dest).is_err());
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "theirs");
+    assert!(info.exists() && trashed.exists());
+
+    fs::remove_file(&dest).unwrap();
+    receipt.restore(&dest).unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "trashed");
+    assert!(!info.exists() && !trashed.exists());
 }
 
 /// #1174: `unique_destination_in` and `move_into` handle clean moves, collision

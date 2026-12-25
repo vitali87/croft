@@ -2393,6 +2393,21 @@ pub(super) fn is_tree_zoxide_jump_key(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
 }
 
+/// Explorer-pane shortcut: `Cmd+Shift+Z` / `Ctrl+Shift+Z` — redo the last
+/// undone Explorer file operation (#984).
+pub(super) fn is_tree_redo_key(key: KeyEvent) -> bool {
+    let KeyCode::Char(c) = key.code else {
+        return false;
+    };
+    if !c.eq_ignore_ascii_case(&'z') {
+        return false;
+    }
+    if !key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
+}
+
 /// Explorer-pane shortcut: `Cmd+F` / `Ctrl+F` (no Shift, no Alt) - "New File".
 pub(super) fn is_tree_new_file_key(key: KeyEvent) -> bool {
     let KeyCode::Char(c) = key.code else {
