@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-widgets"
-version = "0.2.309"
+version = "0.2.310"
 edition = "2024"
 description = "Interactive ratatui UI widgets, test runner views, notebook controller, and terminal pane host for croft-software"
 license = "MIT"
@@ -38,6 +38,7 @@ regex = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 shlex = { workspace = true }
 similar = { workspace = true }
 tar = { workspace = true }
@@ -52,6 +53,10 @@ zip = { workspace = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 trash = { workspace = true }
+
+# Keep the exact Trash URL returned by macOS for Explorer undo.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [dev-dependencies]
 croft-software-core = { workspace = true, features = ["test-hooks"] }

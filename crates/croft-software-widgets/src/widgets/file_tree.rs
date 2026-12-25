@@ -23,6 +23,7 @@ mod new_and_rename;
 mod roots;
 mod selection;
 mod sticky;
+pub use deletion::TrashReceipt;
 pub use deletion::delete_target_for;
 pub use deletion::move_to_trash;
 pub use deletion::move_to_trash_bulk;
@@ -37,9 +38,16 @@ pub use move_and_copy::is_descendant_or_same;
 pub use move_and_copy::is_directly_in;
 pub use move_and_copy::move_into;
 pub use move_and_copy::unique_destination_in;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use move_and_copy::{
+    AFTER_CROSS_DEVICE_COPY, FORCE_CROSS_DEVICE_MOVE, RETIRE_FAILS, TRASH_COPIES, TRASH_FAILS,
+    WRITERS_UNKNOWN, move_exact_cross_device,
+};
+pub use move_and_copy::{MoveKind, move_exact};
 pub use new_and_rename::create_file_in;
 pub use new_and_rename::create_folder_in;
 pub use new_and_rename::create_target_dir_for;
+pub use new_and_rename::is_case_only_respelling;
 pub use new_and_rename::rename_in;
 pub use new_and_rename::rename_target;
 #[cfg(test)]
@@ -301,8 +309,9 @@ impl FileTree {
 /// `$XDG_DATA_HOME/Trash/files/<name>` plus an `info/<name>.trashinfo` record
 /// preserves the same recoverable semantics croft has on macOS/Linux instead
 /// of permanently unlinking the file. See the freedesktop Trash spec v1.0.
-#[cfg(target_os = "android")]
-mod android_trash;
+/// The same folder takes what must not be copied on its way there (#984).
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+mod freedesktop_trash;
 
 #[cfg(test)]
 mod tests;

@@ -26,6 +26,13 @@ impl SearchPanel {
         self.replace_all_x != 0 && row == self.replace_all_y && col == self.replace_all_x
     }
 
+    /// True when `(col, row)` lands on the header "Undo Replace All" icon (#983).
+    pub fn undo_replace_all_at(&self, col: u16, row: u16) -> bool {
+        self.undo_replace_all_x != 0
+            && row == self.undo_replace_all_y
+            && col == self.undo_replace_all_x
+    }
+
     /// True when `(col, row)` lands on the header "Refresh" action icon.
     pub fn refresh_at(&self, col: u16, row: u16) -> bool {
         self.refresh_x != 0 && row == self.refresh_y && col == self.refresh_x
@@ -42,6 +49,9 @@ impl SearchPanel {
     /// cells that act. Text inputs deliberately return `None`: their purpose is
     /// shown by the inline placeholder, not a tooltip.
     pub fn tooltip_at(&self, col: u16, row: u16) -> Option<&'static str> {
+        if self.undo_replace_all_at(col, row) {
+            return Some("Undo Replace All");
+        }
         if self.refresh_at(col, row) {
             return Some("Refresh");
         }

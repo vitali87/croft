@@ -224,7 +224,7 @@ pub fn rename_in(root: &Path, old_path: &Path, new_name: &str) -> std::io::Resul
 /// the directory does not list `new_name` as an entry of its own (so a
 /// separate file, or a hard link to the same file, is still a clash) and
 /// the name resolves to the entry being renamed.
-pub(super) fn is_case_only_respelling(parent: &Path, old_path: &Path, new_name: &str) -> bool {
+pub fn is_case_only_respelling(parent: &Path, old_path: &Path, new_name: &str) -> bool {
     let listed = std::fs::read_dir(parent).is_ok_and(|entries| {
         entries
             .flatten()

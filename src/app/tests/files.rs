@@ -1798,11 +1798,9 @@ fn local_history_covers_out_of_root_non_utf8_and_copied_files() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert_eq!(
-        target,
-        Some((outside_file, "local:1000".to_string())),
-        "the out-of-root file's snapshot never reached the TIMELINE"
-    );
+    let (file, row) = target.expect("the out-of-root file's snapshot in the TIMELINE");
+    assert_eq!(file, outside_file);
+    assert_eq!(crate::history::snapshot_millis(&row), Some(1_000));
 
     // Saving a Windows-1252 file records a byte-exact snapshot.
     app.editor.open(&latin).unwrap();
@@ -3683,6 +3681,7 @@ fn project_check_auto_scope_threshold_mode_normalization_and_noise_exclusion() {
 fn move_calc_to_sums(app: &App, file: &Path) -> PendingFileMove {
     let root = app.tree.root.clone();
     PendingFileMove {
+        sources: Default::default(),
         request_id: 9,
         op: FileMove::Rename {
             parent: root.clone(),
@@ -3760,6 +3759,7 @@ fn file_move_updates_on_disk_references_and_proceeds_on_server_deadline() {
 
     // Server edits applied alongside rename.
     let pending = PendingFileMove {
+        sources: Default::default(),
         request_id: 7,
         op: FileMove::Rename {
             parent: root.clone(),
@@ -3799,6 +3799,7 @@ fn file_move_updates_on_disk_references_and_proceeds_on_server_deadline() {
 
     // Expired deadline proceeds without blocking on a silent server.
     app.pending_file_move = Some(PendingFileMove {
+        sources: Default::default(),
         request_id: u64::MAX,
         op: FileMove::Rename {
             parent: root.clone(),

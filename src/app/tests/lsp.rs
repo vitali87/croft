@@ -3312,6 +3312,7 @@ fn workspace_undo_leaves_explorer_moves_and_removed_folders_alone() {
         }],
         deadline: std::time::Instant::now(),
         baseline: Vec::new(),
+        sources: Default::default(),
     };
     app.finish_file_move(
         moved,
@@ -3495,6 +3496,7 @@ fn file_move_validation_and_lsp_import_edit_relocation() {
 
     // Folder into its own child: refused, and main.rs must not change.
     let pending = PendingFileMove {
+        sources: Default::default(),
         request_id: 1,
         op: FileMove::Paste {
             dest_dir: root.join("pkg/sub"),
@@ -3519,6 +3521,7 @@ fn file_move_validation_and_lsp_import_edit_relocation() {
     std::fs::write(root.join("pkg/lib.rs"), "use pkg;\n").unwrap();
     std::fs::create_dir_all(root.join("dest")).unwrap();
     let pending = PendingFileMove {
+        sources: Default::default(),
         request_id: 2,
         op: FileMove::Paste {
             dest_dir: root.join("dest"),

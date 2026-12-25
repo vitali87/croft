@@ -35,6 +35,7 @@ mod editor_input;
 mod editor_layout;
 mod editor_tabs;
 mod explorer;
+mod explorer_undo;
 mod frame;
 mod fs_watch;
 mod git_worker;
@@ -707,6 +708,10 @@ enum MenuAction {
     Copy(Vec<PathBuf>),
     /// Paste the explorer clipboard's payload into `target_dir`.
     Paste(PathBuf),
+    /// Undo the most recent Explorer file operation (#984).
+    ExplorerUndo,
+    /// Redo the most recently undone Explorer file operation (#984).
+    ExplorerRedo,
     /// Stash this path as the "compare anchor" so the next file the user
     /// right-clicks can be diffed against it.
     SelectForCompare(PathBuf),
@@ -1178,11 +1183,12 @@ struct ExplorerClipboard {
     paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
 struct PendingFileMove {
     request_id: u64,
     op: FileMove,
     renames: Vec<crate::lsp::manager::FileRenameOp>,
+    /// What was to move when the request went out (#984).
+    sources: explorer_undo::MoveSources,
     deadline: std::time::Instant,
     /// The open buffers' `edit_seq`s when the request went out (#1151).
     baseline: Vec<(PathBuf, u64)>,
@@ -1811,15 +1817,19 @@ pub struct App {
     /// file unformatted (#1491). Set with `save_after_format`.
     format_save_deadline: Option<std::time::Instant>,
     /// The TIMELINE lookup for the active file, while it runs, tagged with
-    /// the file it describes. Starting another drops it, so an older list can
-    /// never replace a newer one (#2575).
-    timeline_fetch: Option<crate::jobs::Job<(PathBuf, Vec<crate::git::FileHistoryEntry>)>>,
+    /// the file and canonical target it describes. Starting another drops it,
+    /// so an older list can never replace a newer one (#2575, #983).
+    timeline_fetch: Option<crate::jobs::Job<explorer::TimelineFetched>>,
     /// CodeQL's CLI, its running jobs and queue, and what they last reported
     /// (see [`codeql::CodeqlJobs`]); the view is [`Self::codeql`].
     codeql_jobs: codeql::CodeqlJobs,
     /// The file the TIMELINE has been fetched (or is being fetched) for, so the
     /// fetch fires exactly once per active-file change.
     timeline_fetched: Option<PathBuf>,
+    /// Canonical target of the currently displayed TIMELINE rows, published
+    /// only when a fetch lands so retargeting a symlink cannot bind stale rows
+    /// to a new target (#983).
+    timeline_target: Option<PathBuf>,
     /// When and for which folder the subfolder-repo scan behind the
     /// Source Control empty state last ran (#1227); rescanned at most
     /// every couple of seconds while that card shows.
@@ -1942,6 +1952,12 @@ pub struct App {
     /// Snapshot" can write it back and carry its seats (#349). Cleared when a
     /// non-snapshot diff opens.
     history_restore: Option<(PathBuf, u64, Vec<u8>)>,
+    /// Who typed each line of the snapshot in `history_restore`, read with it.
+    history_restore_seats: crate::provenance::Provenance,
+    /// Canonical target path resolved when `history_restore` was armed so
+    /// retargeting a symlink before restoring refuses to overwrite the new
+    /// target (#983).
+    history_restore_target: Option<PathBuf>,
     /// Completed off-thread history recordings, drained to refresh the
     /// TIMELINE once the snapshot actually exists on disk.
     history_done_rx: std::sync::mpsc::Receiver<PathBuf>,
@@ -2370,6 +2386,12 @@ pub struct App {
     /// (which carries text), this stores filesystem paths and the intent
     /// (move vs. copy) until the next Paste consumes it.
     tree_clipboard: Option<ExplorerClipboard>,
+    /// Bounded undo/redo stack for Explorer file operations (#984).
+    explorer_undo: explorer_undo::ExplorerUndoStack,
+    /// Optional hermetic trash directory override used by tests so delete/undo
+    /// tests never mutate the host user's OS Trash (#984).
+    #[cfg(test)]
+    explorer_trash_dir: Option<PathBuf>,
     /// Explorer type-to-jump buffer. Each printable keystroke within
     /// `TREE_TYPEAHEAD_WINDOW` of the previous one accumulates; a
     /// keystroke after the gap resets the buffer and cycles past the
@@ -4231,6 +4253,7 @@ impl App {
             test_jump_rx,
             test_jump_tx,
             timeline_fetched: None,
+            timeline_target: None,
             nested_repo_scan: None,
             blame_rx,
             blame_tx,
@@ -4279,6 +4302,8 @@ impl App {
                 crate::history::history_dir()
             },
             history_restore: None,
+            history_restore_seats: Default::default(),
+            history_restore_target: None,
             deps_fetch: None,
             deps_fetched: None,
             deps_refresh_at: None,
@@ -4427,6 +4452,9 @@ impl App {
             }),
             lane_panes: std::collections::BTreeMap::new(),
             tree_clipboard: None,
+            explorer_undo: explorer_undo::ExplorerUndoStack::default(),
+            #[cfg(test)]
+            explorer_trash_dir: None,
             tree_typeahead: None,
             compare_anchor: None,
             last_frame_area: Rect::default(),
@@ -6543,29 +6571,52 @@ impl App {
     }
 }
 
-/// Consume every overlay's one-shot image-clear latch; true when any fired.
-/// Settle file replacements a croft that ended halfway left behind, and name
-/// the files that got a version back in the Output panel (#983, #990).
+/// Settle file replacements a croft that ended halfway left behind, and say in
+/// the Output panel which files got a version back (#983, #990). One that
+/// another program still has open is named too, and tried again until that
+/// program is done with it.
 fn recover_interrupted_replacements() {
+    const RETRY: Duration = Duration::from_secs(10);
     let history = crate::history::history_dir();
-    let recovered = crate::guarded_replace::recover(|path, theirs| {
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        crate::history::record_kept_in(&history, path, theirs, millis).is_ok()
-    });
-    for path in recovered {
+    let warn = |text: String| {
         crate::output::push(
             crate::output::CHANNEL_MESSAGES,
             crate::output::OutputLevel::Warn,
-            &format!(
+            &text,
+        );
+    };
+    let mut told = std::collections::HashSet::new();
+    loop {
+        let recovered = crate::guarded_replace::recover(|path, theirs| {
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            crate::history::record_kept_in(&history, path, theirs, millis).is_ok()
+        });
+        for path in recovered.back {
+            warn(format!(
                 "{} was being replaced when croft ended. Its last save is back, or in its Timeline",
                 path.display()
-            ),
-        );
+            ));
+        }
+        if recovered.waiting.is_empty() {
+            return;
+        }
+        for (path, at) in recovered.waiting {
+            if told.insert(at.clone()) {
+                warn(format!(
+                    "{} was being replaced when croft ended. The version it had before is in {} \
+                     and may be in use. croft settles it once no program has it open",
+                    path.display(),
+                    at.display()
+                ));
+            }
+        }
+        std::thread::sleep(RETRY);
     }
 }
 
+/// Consume every overlay's one-shot image-clear latch; true when any fired.
 /// Shared by the pre-draw and post-draw eviction checks in [`main_loop`].
 fn consume_any_image_clear(app: &mut App) -> bool {
     let fired = [

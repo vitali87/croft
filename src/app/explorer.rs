@@ -411,6 +411,10 @@ pub(super) fn zoxide_jump_status(jump: &crate::widgets::zoxide_jump::ZoxideJump)
     format!("Jump: {}", msg.lines().next().unwrap_or_default())
 }
 
+/// What a TIMELINE lookup brings back: the file, the canonical target its rows
+/// are for (`None` when a link in it moved on during the lookup), and the rows.
+pub(super) type TimelineFetched = (PathBuf, Option<PathBuf>, Vec<crate::git::FileHistoryEntry>);
+
 impl App {
     /// The Explorer's right-click menu (see [`build_tree_context_menu_items`]),
     /// with the viewer row read from the extensions under the app's config
@@ -423,7 +427,7 @@ impl App {
         selection: &[PathBuf],
         target_dir: &Path,
     ) -> Vec<(String, MenuAction)> {
-        build_tree_context_menu_items_with(
+        let mut items = build_tree_context_menu_items_with(
             node,
             &self.tree.root,
             selection,
@@ -438,7 +442,14 @@ impl App {
                 )
                 .map(|v| (v.label.clone(), v.key()))
             },
-        )
+        );
+        if let Some(label) = self.explorer_undo.undo_label() {
+            items.push((format!("Undo {label}"), MenuAction::ExplorerUndo));
+        }
+        if let Some(label) = self.explorer_undo.redo_label() {
+            items.push((format!("Redo {label}"), MenuAction::ExplorerRedo));
+        }
+        items
     }
 
     /// What the poll stats for open tabs: each tab's file, and for a SQLite
@@ -863,12 +874,21 @@ impl App {
                                 // history only exists inside the workspace, but
                                 // snapshots are path-keyed and repo-free, so a
                                 // file outside the root still lists its versions.
+                                let resolved = crate::history::resolved_path(&abs);
                                 let commits = rel
                                     .map(|rel| crate::git::file_history(&root, &rel, 50))
                                     .unwrap_or_default();
-                                let snaps = crate::history::entries_in(&history_root, &abs);
+                                let snaps = crate::history::entries_in_resolved(
+                                    &history_root,
+                                    &abs,
+                                    &resolved,
+                                );
                                 let entries = crate::history::merged_timeline(commits, &snaps, now);
-                                (path, entries)
+                                // A link that moved on meanwhile is listed
+                                // again. Asked here, as the first frame can
+                                // wait for neither (#983).
+                                let settled = crate::history::resolved_path(&abs) == resolved;
+                                (path, settled.then_some(resolved), entries)
                             },
                         );
                         // A lookup still running, for this file or the one
@@ -877,6 +897,7 @@ impl App {
                             Ok(job) => self.timeline_fetch = Some(job),
                             Err(e) => {
                                 self.timeline_fetch = None;
+                                self.timeline_target = None;
                                 self.timeline.set_failed();
                                 self.status = format!("Could not load the file's history: {e}");
                             }
@@ -886,6 +907,7 @@ impl App {
                 None => {
                     if self.timeline_fetched.is_some() {
                         self.timeline_fetched = None;
+                        self.timeline_target = None;
                         self.timeline_fetch = None;
                         self.timeline.clear();
                         changed = true;
@@ -917,8 +939,12 @@ impl App {
         // look at its history again, which now holds the snapshot and who
         // typed each line of it (#2925).
         while let Ok(path) = self.history_done_rx.try_recv() {
-            if self.editor.path.as_deref() == Some(path.as_path()) {
+            if self.editor.path.as_deref().is_some_and(|active| {
+                active == path.as_path()
+                    || crate::history::resolved_path(active) == crate::history::resolved_path(&path)
+            }) {
                 self.timeline_fetched = None;
+                self.timeline_target = None;
                 changed = true;
             }
             for ed in self
@@ -992,13 +1018,22 @@ impl App {
         if let Some(reply) = settled {
             self.timeline_fetch = None;
             match reply {
-                Some((path, entries)) => {
-                    if self.editor.path.as_deref() == Some(path.as_path()) {
+                Some((path, resolved, entries)) => {
+                    if self.editor.path.as_deref() == Some(path.as_path())
+                        && let Some(resolved) = resolved
+                    {
+                        self.timeline_target = Some(resolved);
                         self.timeline.set_history(path, entries);
+                        changed = true;
+                    } else if self.editor.path.as_deref() == Some(path.as_path()) {
+                        self.timeline_fetched = None;
+                        self.timeline_target = None;
+                        self.timeline.clear();
                         changed = true;
                     }
                 }
                 None => {
+                    self.timeline_target = None;
                     self.timeline.set_failed();
                     changed = true;
                 }
@@ -1140,6 +1175,7 @@ impl App {
         // Disarm first: every early exit below must leave "Restore Snapshot"
         // pointing at nothing, never at whatever snapshot was viewed before.
         self.history_restore = None;
+        self.history_restore_target = None;
         let rel = match path.strip_prefix(&self.tree.root) {
             Ok(r) => r.to_string_lossy().into_owned(),
             Err(_) => path.display().to_string(),
@@ -1147,9 +1183,38 @@ impl App {
         // A local-history row: diff the snapshot against the working file and
         // remember it so "Restore Snapshot" can write it back.
         if let Some(millis) = crate::history::snapshot_millis(&hash) {
-            let Some(snap_file) =
-                crate::history::snapshot_file_in(&self.history_root, &path, millis)
-            else {
+            let current_target = crate::history::resolved_path(&path);
+            if self.timeline_fetched.as_deref() == Some(path.as_path())
+                && self
+                    .timeline_target
+                    .as_deref()
+                    .is_some_and(|listed| listed != current_target.as_path())
+            {
+                self.timeline_fetched = None;
+                self.timeline_target = None;
+                self.timeline_fetch = None;
+                self.timeline.clear();
+                self.status = String::from("File target changed; refresh TIMELINE");
+                return;
+            }
+            if self.timeline_fetched.as_deref() == Some(path.as_path())
+                && self.timeline_fetch.is_some()
+                && self.timeline_target.is_none()
+            {
+                self.status = String::from("TIMELINE is still refreshing; try again once loaded");
+                return;
+            }
+            // The very snapshot the row was made from, when the row says so.
+            let snap_file = crate::history::snapshot_file_of_row(&self.history_root, &hash)
+                .unwrap_or_else(|| {
+                    crate::history::snapshot_file_in_resolved(
+                        &self.history_root,
+                        &path,
+                        &current_target,
+                        millis,
+                    )
+                });
+            let Some(snap_file) = snap_file else {
                 self.status = String::from("Snapshot no longer available");
                 return;
             };
@@ -1173,7 +1238,10 @@ impl App {
                 return;
             }
             self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft { left_text: text });
+            self.history_restore_seats =
+                crate::history::seats_beside(&snap_file).unwrap_or_default();
             self.history_restore = Some((path, millis, content));
+            self.history_restore_target = Some(current_target);
             self.focus_pane(Pane::Editor);
             self.status = format!("Showing {rel} at a local snapshot");
             return;
@@ -1216,10 +1284,25 @@ impl App {
     /// contents back to the file and reload the buffer. Reachable from the
     /// Command Palette once a snapshot diff is open (which records the target).
     pub(super) fn restore_history_snapshot(&mut self) {
-        let Some((file, millis, content)) = self.history_restore.clone() else {
+        let Some((file, _, content)) = self.history_restore.clone() else {
             self.status = String::from("Open a local snapshot from the TIMELINE first");
             return;
         };
+        let current_target = crate::history::resolved_path(&file);
+        if self
+            .history_restore_target
+            .as_deref()
+            .is_some_and(|expected| current_target != expected)
+        {
+            self.history_restore = None;
+            self.history_restore_target = None;
+            self.timeline_fetched = None;
+            self.timeline_target = None;
+            self.timeline_fetch = None;
+            self.timeline.clear();
+            self.status = String::from("Restore cancelled: file target changed");
+            return;
+        }
         // What is on disk now is kept first: it may never have been
         // snapshotted (an agent's write, a checkout), and the restore
         // overwrites it. Refused if it cannot be kept.
@@ -1239,9 +1322,10 @@ impl App {
         // restore records below. No open tab's map can serve instead: a
         // reverted tab has just had its map cleared, and an unreverted one
         // still describes the text the restore replaced. A snapshot with no
-        // sidecar restores every line unknown, which is what it knows.
-        let seats =
-            crate::history::seats_for(&self.history_root, &file, millis).unwrap_or_default();
+        // sidecar restores every line unknown, which is what it knows. They
+        // were read along with the snapshot: by now it may be pruned, and
+        // another one of that time and text have seats of its own (#983).
+        let seats = self.history_restore_seats.clone();
         // If that file is the active tab (the snapshot diff opened it), reload
         // so the editor shows the restored contents and the disk stamp resyncs.
         // `holds_exactly` re-checks rather than assuming the reload landed the
@@ -1327,7 +1411,10 @@ impl App {
         let now_visible = self.explorer_views.toggle(view);
         if now_visible {
             match view {
-                ExplorerView::Timeline => self.timeline_fetched = None,
+                ExplorerView::Timeline => {
+                    self.timeline_fetched = None;
+                    self.timeline_target = None;
+                }
                 ExplorerView::Dependencies => self.invalidate_dependencies(),
                 _ => {}
             }
@@ -1945,6 +2032,7 @@ impl App {
         let dest_dir = self.paste_target_dir();
         let total = paths.len();
         let mut placed: Vec<PathBuf> = Vec::new();
+        let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         affected.insert(dest_dir.clone());
@@ -1952,11 +2040,18 @@ impl App {
             if let Some(parent) = src.parent() {
                 affected.insert(parent.to_path_buf());
             }
+            let pending = super::explorer_undo::PendingMoveStamp::capture(src.clone());
             match crate::widgets::file_tree::move_into(&dest_dir, src) {
-                Ok(p) => placed.push(p),
+                Ok(p) => {
+                    if &p != src {
+                        moved_entries.push(pending.into_moved(p.clone()));
+                    }
+                    placed.push(p);
+                }
                 Err(e) => errors.push(format!("{}: {e}", src.display())),
             }
         }
+        self.explorer_undo.record_moves("Move", moved_entries);
         for dir in &affected {
             if let Some(idx) = self.tree.index_of_dir(dir) {
                 self.tree.refresh_children(idx);
@@ -2444,6 +2539,7 @@ impl App {
             );
             return;
         }
+        self.reset_explorer_history();
         self.tree.remove_root(&path);
         self.forget_refactorings_under(&path);
         self.install_file_associations(self.files_associations.clone());
@@ -2720,6 +2816,7 @@ impl App {
         self.python_interpreter_status = String::from(" python3 ");
         self.python_interpreter_jobs.clear();
         self.roots.replace_primary(new_root.clone());
+        self.reset_explorer_history();
         // The old repository's snippets go, the new one's apply (#1484).
         self.reload_project_snippets();
         self.restore_python_interpreter_for(&new_root);
@@ -2886,8 +2983,16 @@ impl App {
     /// target node is whichever row the user has highlighted; folder-only
     /// actions (Make root) are no-ops on file selections.
     pub(super) fn handle_explorer_shortcut(&mut self, key: KeyEvent) -> bool {
+        if is_tree_redo_key(key) {
+            self.redo_explorer_op();
+            return true;
+        }
         if is_tree_zoxide_jump_key(key) {
-            self.open_zoxide_jump();
+            if self.explorer_undo.can_undo() {
+                self.undo_explorer_op();
+            } else {
+                self.open_zoxide_jump();
+            }
             return true;
         }
         if is_tree_new_file_key(key) {
@@ -3219,70 +3324,7 @@ impl App {
 
     /// Perform the confirmed trash of `paths` (the popup's Enter path).
     pub(super) fn perform_delete_paths(&mut self, paths: Vec<PathBuf>) {
-        let total = paths.len();
-        if total == 0 {
-            return;
-        }
-        let mut affected_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for path in &paths {
-            let parent = path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.tree.root.clone());
-            affected_dirs.insert(parent);
-        }
-        // One trash call for the whole batch — on macOS this routes through
-        // Finder so the trash sound effect fires once for the operation
-        // instead of once per file. The single-path path keeps the cheaper
-        // NSFileManager backend.
-        let result = if total == 1 {
-            crate::widgets::file_tree::move_to_trash(&paths[0])
-        } else {
-            crate::widgets::file_tree::move_to_trash_bulk(&paths)
-        };
-        match result {
-            Ok(()) => {
-                // Every group's tabs, and files under a deleted folder too.
-                // A tab with unsaved edits is kept open: closing it threw the
-                // edits away while the trash only held the saved copy.
-                let mut kept = 0;
-                for path in &paths {
-                    for group in self.editor_layout.all_groups_mut(&mut self.editor) {
-                        kept += group.close_clean_tabs_under(path);
-                    }
-                }
-                self.sync_open_file_poll_mtime();
-                for dir in &affected_dirs {
-                    if let Some(idx) = self.tree.index_of_dir(dir) {
-                        self.tree.refresh_children(idx);
-                    }
-                }
-                self.tree.clear_marks();
-                self.status = if total == 1 {
-                    format!("Moved {} to Trash", paths[0].display())
-                } else {
-                    format!("Moved {total} items to Trash")
-                };
-                if kept > 0 {
-                    self.status.push_str(&format!(
-                        "; {kept} tab{} with unsaved changes kept open",
-                        if kept == 1 { "" } else { "s" }
-                    ));
-                }
-            }
-            Err(e) => {
-                for dir in &affected_dirs {
-                    if let Some(idx) = self.tree.index_of_dir(dir) {
-                        self.tree.refresh_children(idx);
-                    }
-                }
-                self.status = if total == 1 {
-                    format!("Delete failed: {e}")
-                } else {
-                    format!("Bulk delete failed: {e}")
-                };
-            }
-        }
+        self.trash_explorer_entries(paths);
     }
 
     /// Stash the current action paths into the explorer clipboard. The
@@ -3431,7 +3473,7 @@ impl App {
     pub(super) fn start_file_move(
         &mut self,
         op: FileMove,
-        renames: Vec<crate::lsp::manager::FileRenameOp>,
+        mut renames: Vec<crate::lsp::manager::FileRenameOp>,
     ) {
         // A second move while one is pending runs the first now: two moves
         // must not reorder, and the first has waited long enough.
@@ -3444,10 +3486,12 @@ impl App {
             .as_mut()
             .filter(|l| l.any_server_wants_file_renames())
         else {
-            if self.run_file_move(op)
-                && let Some(lsp) = self.lsp.manager.as_mut()
-            {
-                lsp.did_rename_files(renames);
+            let revision = self.explorer_undo.revision();
+            if self.run_file_move(op) {
+                let _ = self.explorer_undo.landed_renames(revision, &mut renames);
+                if let Some(lsp) = self.lsp.manager.as_mut() {
+                    lsp.did_rename_files(renames);
+                }
             }
             return;
         };
@@ -3456,6 +3500,7 @@ impl App {
         self.pending_file_move = Some(PendingFileMove {
             request_id,
             op,
+            sources: explorer_undo::MoveSources::capture(renames.iter().map(|r| r.old.clone())),
             renames,
             deadline: std::time::Instant::now() + FILE_MOVE_DEADLINE,
             baseline: self.edit_seqs_in_every_group(),
@@ -3492,14 +3537,33 @@ impl App {
     /// their old paths, so they are carried to where the move put them.
     pub(super) fn finish_file_move(
         &mut self,
-        pending: PendingFileMove,
+        mut pending: PendingFileMove,
         edits: Vec<(PathBuf, Vec<crate::widgets::editor::TextSpanEdit>)>,
     ) {
+        // Another file has come to the path meanwhile, by an undo for one. It
+        // was never picked to move, and the edits are for its predecessor.
+        if let Some(path) = pending.sources.replaced() {
+            self.status = format!(
+                "Nothing moved: {} was replaced while the server was working",
+                self.status_path(path)
+            );
+            return;
+        }
+        let revision = self.explorer_undo.revision();
         if !self.run_file_move(pending.op) {
             return;
         }
         let moved_status = self.status.clone();
-        if !edits.is_empty() {
+        // The edits name the item as planned. With that name taken since, by
+        // an undo for one, they would point its importers at another file.
+        let elsewhere = self
+            .explorer_undo
+            .landed_renames(revision, &mut pending.renames);
+        if elsewhere && !edits.is_empty() {
+            self.status = format!(
+                "{moved_status}; references not updated: the name was taken while the server was working"
+            );
+        } else if !edits.is_empty() {
             let edits: Vec<_> = edits
                 .into_iter()
                 .map(|(path, e)| (moved_path(&path, &pending.renames), e))
@@ -3516,7 +3580,24 @@ impl App {
                     "{moved_status}; references not updated: {file} changed while the server was working"
                 );
             } else {
-                match self.apply_move_edits(&edits) {
+                let mut seen = std::collections::HashSet::new();
+                let before: Vec<_> = edits
+                    .iter()
+                    .filter(|(path, e)| !e.is_empty() && seen.insert(path.clone()))
+                    .filter_map(|(path, _)| Some((path.clone(), self.ref_version(path).ok()?)))
+                    .collect();
+                let result = self.apply_move_edits(&edits);
+                // On an error too: the files edited before it changed all the
+                // same, and undoing the move has to change them back.
+                let ref_edits = before
+                    .into_iter()
+                    .filter_map(|(path, before)| {
+                        let after = self.ref_version(&path).ok()?;
+                        explorer_undo::RefEdit::reverting(path, before, after)
+                    })
+                    .collect();
+                self.explorer_undo.attach_move_ref_edits(ref_edits);
+                match result {
                     Ok((files, _)) => {
                         self.status =
                             format!("{moved_status}, references updated in {files} file(s)");
@@ -3548,8 +3629,15 @@ impl App {
                     return false;
                 }
                 let root = self.roots.owning_root(&old).unwrap_or(&parent);
+                let pending_stamp = explorer_undo::PendingMoveStamp::capture(old.clone());
                 match crate::widgets::file_tree::rename_in(root, &old, &new_name) {
                     Ok(new_path) => {
+                        if new_path != old {
+                            self.explorer_undo.record_moves(
+                                "Rename",
+                                vec![pending_stamp.into_moved(new_path.clone())],
+                            );
+                        }
                         self.status = format!("Renamed to {}", self.status_path(&new_path));
                         if new_path.parent() != Some(&parent)
                             && let Some(idx) = self.tree.index_of_dir(&parent)
@@ -3584,8 +3672,11 @@ impl App {
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         affected.insert(dest_dir.to_path_buf());
         let mut placed: Vec<PathBuf> = Vec::new();
+        let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         for src in paths {
+            let pending_stamp = matches!(mode, ExplorerClipMode::Cut)
+                .then(|| explorer_undo::PendingMoveStamp::capture(src.clone()));
             let result = match mode {
                 ExplorerClipMode::Cut => {
                     let parent = src
@@ -3602,6 +3693,11 @@ impl App {
                     // Every tab, not just the active one: a background tab of
                     // a moved file kept the old path and recreated it on save.
                     if matches!(mode, ExplorerClipMode::Cut) {
+                        if &p != src
+                            && let Some(stamp) = pending_stamp
+                        {
+                            moved_entries.push(stamp.into_moved(p.clone()));
+                        }
                         self.rename_open_path_everywhere(src, &p);
                         self.rename_review_boxes_path(src, &p);
                         crate::history::move_path(&self.history_root, src, &p);
@@ -3610,6 +3706,10 @@ impl App {
                 }
                 Err(e) => errors.push(format!("{}: {e}", src.display())),
             }
+        }
+        match mode {
+            ExplorerClipMode::Cut => self.explorer_undo.record_moves("Move", moved_entries),
+            ExplorerClipMode::Copy => self.explorer_undo.record_created("Copy", &placed),
         }
         for dir in &affected {
             if let Some(idx) = self.tree.index_of_dir(dir) {
@@ -3648,6 +3748,14 @@ impl App {
         }
         errors.is_empty()
     }
+}
+
+/// Remap `path` across `renames` for Explorer undo/redo reference updates.
+pub(super) fn moved_path_for_undo(
+    path: &Path,
+    renames: &[crate::lsp::manager::FileRenameOp],
+) -> PathBuf {
+    moved_path(path, renames)
 }
 
 /// Map a screen row to the tree row that should be highlighted as a drop

@@ -468,8 +468,13 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             },
             ShortcutEntry {
                 keys: "Cmd+Z",
-                description: "Jump to a directory via zoxide; re-roots the workspace and cd's the active terminal (also the palette's Explorer: Jump to Directory (zoxide))",
+                description: "Undo the last Explorer file operation, or jump to a directory via zoxide when there is nothing to undo (also the palette's Explorer: Jump to Directory (zoxide))",
                 handler: "is_tree_zoxide_jump_key",
+            },
+            ShortcutEntry {
+                keys: "Cmd/Ctrl+Shift+Z",
+                description: "Redo the last undone Explorer file operation",
+                handler: "is_tree_redo_key",
             },
             ShortcutEntry {
                 keys: "Cmd/Ctrl+D",
@@ -1538,6 +1543,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ShortcutEntry {
                 keys: "Cmd/Ctrl+K Shift+F / Cmd/Ctrl+K Shift+R",
                 description: "Open the results in a Search Editor / rerun the active Search Editor",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd/Ctrl+K Cmd/Ctrl+Z",
+                description: "Undo the most recent Search Replace All",
                 handler: "",
             },
             ShortcutEntry {

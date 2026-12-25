@@ -69,22 +69,35 @@ pub fn replace_if(
 pub fn read(target: &Path) -> std::io::Result<Option<Vec<u8>>> {
     #[cfg(unix)]
     return unix::read(target);
+    // Nothing here can write it back, so there is no reason to read it.
     #[cfg(not(unix))]
-    std::fs::read(target).map(Some)
+    {
+        let _ = target;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// What [`recover`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Recovered {
+    /// Files whose last save is back, at the path or with `keep`.
+    pub back: Vec<PathBuf>,
+    /// Files whose displaced version another program still has open, each with
+    /// where that version is.
+    pub waiting: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Settle what a croft that ended in the middle of [`replace_if`] left behind:
 /// put a file back at its empty path, and a version croft displaced but had
 /// not accepted back on top, or hand it to `keep` when a newer one is there.
-/// Returns the files it did that for. One that can't be settled yet is left
-/// for the next call.
-pub fn recover(keep: impl Fn(&Path, &[u8]) -> bool) -> Vec<PathBuf> {
+/// One that can't be settled yet is left for the next call.
+pub fn recover(keep: impl Fn(&Path, &[u8]) -> bool) -> Recovered {
     #[cfg(unix)]
     return unix::recover(&keep);
     #[cfg(not(unix))]
     {
         let _ = keep;
-        Vec::new()
+        Recovered::default()
     }
 }
 
@@ -101,7 +114,7 @@ pub fn replace_if(
 
 #[cfg(unix)]
 mod unix {
-    use super::{FileId, Outcome};
+    use super::{FileId, Outcome, Recovered};
     use std::ffi::{CStr, CString, OsStr};
     use std::io::{Error, ErrorKind, Read as _, Result, Write as _};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -360,6 +373,47 @@ mod unix {
             true
         }
 
+        /// Undo a swap that put `placed` at `name` and left `displaced`, a
+        /// newer save, at `stage`. If going back displaces anything but what
+        /// was just put there, yet another save landed meanwhile and belongs
+        /// on top instead, so swap again until nothing new turns up.
+        fn put_back(
+            &self,
+            stage: &CStr,
+            name: &CStr,
+            placed: Version,
+            mut displaced: Option<Version>,
+        ) -> PutBack {
+            let mut placed = Some(placed);
+            let mut first = true;
+            for _ in 1..MAX_SWAPS {
+                // Let go of it, so a program waiting to write to it does.
+                if let Some(Version {
+                    writers: Writers::None(held),
+                    ..
+                }) = &mut displaced
+                {
+                    *held = None;
+                }
+                if self.swap(stage, name).is_err() {
+                    return PutBack::Not;
+                }
+                let returned = self.version(stage);
+                if let (Some(a), Some(b)) = (&returned, &placed)
+                    && a.same(b)
+                {
+                    return match returned {
+                        Some(v) if first => PutBack::First(v),
+                        _ => PutBack::Newer,
+                    };
+                }
+                placed = displaced;
+                displaced = returned;
+                first = false;
+            }
+            PutBack::Newer
+        }
+
         /// The outcome when `name` holds a version of someone else's that is
         /// not at its own path any more: `keep` it, or leave it and say where.
         fn superseded(
@@ -382,6 +436,16 @@ mod unix {
                 stranded: Some(self.path.join(OsStr::from_bytes(name.to_bytes()))),
             }
         }
+    }
+
+    /// What is left at the staging name after [`Folder::put_back`].
+    enum PutBack {
+        /// The version the undone swap had placed.
+        First(Version),
+        /// A save that a newer one took the path from.
+        Newer,
+        /// The swap failed, so either may be at the path.
+        Not,
     }
 
     /// Whether any program has `file` open for writing, or `None` where that
@@ -549,10 +613,21 @@ mod unix {
         /// The file croft staged, and what it held.
         ours: FileId,
         new: String,
-        /// What the version croft accepted held.
+        /// The version croft accepted: what it held, and which file it was.
+        /// Notes from before the latter was written down lack it.
         was: String,
+        was_id: Option<FileId>,
         stage: CString,
         target: PathBuf,
+    }
+
+    /// How far [`Noted::settle`] got.
+    enum Settled {
+        Done,
+        /// Only croft's own text is left to clean up.
+        Later,
+        /// Someone's version is still at this path, and in use.
+        Waiting(PathBuf),
     }
 
     impl Underway {
@@ -563,7 +638,7 @@ mod unix {
         }
 
         /// `None` when the state folder takes no note.
-        fn note(target: &Path, stage: &CStr, ours: &Version, was: &str) -> Option<Self> {
+        fn note(target: &Path, stage: &CStr, ours: &Version, was: &Was) -> Option<Self> {
             let dir = Self::dir();
             private_dir(&dir)?;
             let note = dir.join(crate::paths::random_hex_nonce());
@@ -573,7 +648,9 @@ mod unix {
                 .open(&note)
                 .ok()?;
             let ((dev, ino), new) = (ours.id, digest(&ours.bytes));
-            let says = format!("{dev} {ino} {new} {was} {}\n", stage.to_str().ok()?);
+            let stage = stage.to_str().ok()?;
+            let (held, (was_dev, was_ino)) = (&was.held, was.id);
+            let says = format!("{dev} {ino} {new} {held} {stage} {was_dev} {was_ino}\n");
             // Locked while still empty: with anything in it, it has an owner.
             let noted = file.lock().and_then(|()| {
                 file.write_all(&[says.as_bytes(), target.as_os_str().as_bytes(), b"\n"].concat())
@@ -603,78 +680,142 @@ mod unix {
                 new: next()?.to_string(),
                 was: next()?.to_string(),
                 stage: CString::new(next()?).ok()?,
+                was_id: match (next(), next()) {
+                    (Some(dev), Some(ino)) => Some((dev.parse().ok()?, ino.parse().ok()?)),
+                    _ => None,
+                },
                 target: OsStr::from_bytes(note[end + 1..].strip_suffix(b"\n")?).into(),
             })
         }
 
-        /// Whether nothing is left to do, or an error when that can't be told.
-        /// `rescued` is set when the target got a version of someone's back.
-        fn settle(&self, keep: &dyn Fn(&Path, &[u8]) -> bool, rescued: &mut bool) -> Result<bool> {
+        /// Whether `v` is the file croft staged, as croft left it.
+        fn is_ours(&self, v: &Version) -> bool {
+            v.id == self.ours && digest(&v.bytes) == self.new
+        }
+
+        /// Whether `v` is the version croft had accepted for replacement.
+        fn is_accepted(&self, v: &Version) -> bool {
+            digest(&v.bytes) == self.was && self.was_id.is_none_or(|id| id == v.id)
+        }
+
+        /// Finish or undo the replacement; an error when neither can be told
+        /// to be right. `rescued` is set when someone's version is back.
+        fn settle(
+            &self,
+            keep: &dyn Fn(&Path, &[u8]) -> bool,
+            rescued: &mut bool,
+        ) -> Result<Settled> {
             let (Some(parent), Some(leaf)) = (self.target.parent(), self.target.file_name()) else {
-                return Ok(true);
+                return Ok(Settled::Done);
             };
             let folder = match Folder::open(parent) {
                 Ok(folder) => folder,
                 Err(e) => {
                     return match e.raw_os_error() {
-                        Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => Ok(true),
+                        Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => Ok(Settled::Done),
                         _ => Err(e),
                     };
                 }
             };
             let target = c_name(leaf)?;
             for name in [&self.stage, &aside(&self.stage)?] {
-                if folder.file(name)?.is_none() {
-                    continue;
-                }
-                let Some(left) = folder.held_version(name).filter(|v| !v.in_use()) else {
-                    return Ok(false);
-                };
-                let now = folder.file(&target)?;
-                let now = now.map(|(_, meta)| (meta.dev(), meta.ino()));
-                let held = digest(&left.bytes);
-                if left.id == self.ours && (held == self.new || now == Some(self.ours)) {
-                    folder.remove(name);
-                    continue;
-                }
-                if now.is_none() {
-                    folder.link(name, &target)?;
-                    folder.remove(name);
-                    *rescued = true;
-                    continue;
-                }
-                let mut parked = Vec::new();
-                if held == self.was {
-                    if folder.discard(name, &left, &mut parked) {
-                        continue;
-                    }
-                    return Ok(false);
-                }
-                // Someone's save, and croft's text at its path: trade places.
-                let ours = |v: Option<Version>| {
-                    v.is_some_and(|v| v.id == self.ours && digest(&v.bytes) == self.new)
-                };
-                if now == Some(self.ours)
-                    && ours(folder.version(&target))
-                    && folder.swap(name, &target).is_ok()
-                {
-                    *rescued = true;
-                    if ours(folder.version(name)) {
-                        folder.remove(name);
-                        continue;
-                    }
-                    // A newer save got there first: next time round.
-                    return Ok(false);
-                }
-                if !keep(&self.target, &left.bytes) {
-                    return Ok(false);
-                }
-                *rescued = true;
-                if !folder.discard(name, &left, &mut parked) {
-                    return Ok(false);
+                let settled = self.settle_name(&folder, name, &target, keep, rescued)?;
+                if !matches!(settled, Settled::Done) {
+                    return Ok(settled);
                 }
             }
-            Ok(true)
+            Ok(Settled::Done)
+        }
+
+        /// [`Self::settle`] for what is left at `name`.
+        fn settle_name(
+            &self,
+            folder: &Folder,
+            name: &CStr,
+            target: &CStr,
+            keep: &dyn Fn(&Path, &[u8]) -> bool,
+            rescued: &mut bool,
+        ) -> Result<Settled> {
+            if folder.file(name)?.is_none() {
+                return Ok(Settled::Done);
+            }
+            let waiting = || Settled::Waiting(folder.path.join(OsStr::from_bytes(name.to_bytes())));
+            let Some(left) = folder.held_version(name) else {
+                return Ok(Settled::Later);
+            };
+            let mut parked = Vec::new();
+            let now = folder.file(target)?;
+            let now = now.map(|(_, meta)| (meta.dev(), meta.ino()));
+            if left.id == self.ours && now == Some(self.ours) {
+                // Two names for one file, and the other one stays.
+                folder.remove(name);
+                return Ok(Settled::Done);
+            }
+            if self.is_ours(&left) {
+                return Ok(match folder.discard(name, &left, &mut parked) {
+                    true => Settled::Done,
+                    false => Settled::Later,
+                });
+            }
+            if left.in_use() {
+                return Ok(waiting());
+            }
+            if now.is_none() {
+                folder.link(name, target)?;
+                folder.remove(name);
+                *rescued = true;
+                return Ok(Settled::Done);
+            }
+            if self.is_accepted(&left) {
+                return Ok(match folder.discard(name, &left, &mut parked) {
+                    true => Settled::Done,
+                    false => waiting(),
+                });
+            }
+            // Someone's save, and croft's text at its path: trade places.
+            if let Some(at) = folder.version(target).filter(|v| self.is_ours(v)) {
+                if at.in_use() || folder.swap(name, target).is_err() {
+                    return Ok(waiting());
+                }
+                let displaced = folder.held_version(name);
+                if let Some(v) = &displaced
+                    && self.is_ours(v)
+                    && folder.discard(name, v, &mut parked)
+                {
+                    *rescued = true;
+                    return Ok(Settled::Done);
+                }
+                // A newer save got there first, or is about to: that one
+                // belongs on top.
+                if !matches!(folder.put_back(name, target, left, displaced), PutBack::Not)
+                    && !folder.version(target).is_none_or(|v| self.is_ours(&v))
+                {
+                    return Ok(self.keep_left(folder, name, keep, rescued));
+                }
+                return Ok(waiting());
+            }
+            drop(left);
+            Ok(self.keep_left(folder, name, keep, rescued))
+        }
+
+        /// Hand the superseded save at `name` to `keep`.
+        fn keep_left(
+            &self,
+            folder: &Folder,
+            name: &CStr,
+            keep: &dyn Fn(&Path, &[u8]) -> bool,
+            rescued: &mut bool,
+        ) -> Settled {
+            let keep = |bytes: &[u8]| keep(&self.target, bytes);
+            match folder.superseded(name, &keep, &mut Vec::new()) {
+                Outcome::Changed {
+                    stranded: Some(path),
+                } => Settled::Waiting(path),
+                _ => {
+                    *rescued = true;
+                    Settled::Done
+                }
+            }
         }
     }
 
@@ -683,8 +824,8 @@ mod unix {
         c_name(OsStr::from_bytes(&[stage.to_bytes(), b"-old"].concat()))
     }
 
-    pub(super) fn recover(keep: &dyn Fn(&Path, &[u8]) -> bool) -> Vec<PathBuf> {
-        let mut found = Vec::new();
+    pub(super) fn recover(keep: &dyn Fn(&Path, &[u8]) -> bool) -> Recovered {
+        let mut found = Recovered::default();
         let notes = std::fs::read_dir(Underway::dir());
         for note in notes.into_iter().flatten().flatten() {
             let path = note.path();
@@ -704,11 +845,15 @@ mod unix {
                 continue;
             };
             let mut rescued = false;
-            if noted.settle(keep, &mut rescued).unwrap_or(false) {
-                let _ = std::fs::remove_file(&path);
+            match noted.settle(keep, &mut rescued) {
+                Ok(Settled::Done) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Ok(Settled::Waiting(at)) => found.waiting.push((noted.target.clone(), at)),
+                Ok(Settled::Later) | Err(_) => {}
             }
             if rescued {
-                found.push(noted.target);
+                found.back.push(noted.target);
             }
         }
         found
@@ -895,7 +1040,13 @@ mod unix {
             }
             _ => Vec::new(),
         };
-        let was = now.map(|v| digest(&v.bytes)).unwrap_or_default();
+        let Some(now) = now else {
+            return Ok(changed());
+        };
+        let was = Was {
+            id: now.id,
+            held: digest(&now.bytes),
+        };
         let terms = Terms {
             accepts: &accepts,
             keep,
@@ -917,8 +1068,13 @@ mod unix {
     struct Terms<'a> {
         accepts: &'a dyn Fn(Option<&Version>) -> bool,
         keep: &'a dyn Fn(&[u8]) -> bool,
-        /// The contents accepted when last looked at.
-        was: String,
+        /// The version accepted when last looked at.
+        was: Was,
+    }
+
+    struct Was {
+        id: FileId,
+        held: String,
     }
 
     /// Stage `bytes` beside `name` and put them there, if `terms` still accept
@@ -977,7 +1133,7 @@ mod unix {
                 }
             };
         }
-        let mut displaced = folder.held_version(stage);
+        let displaced = folder.held_version(stage);
         if (terms.accepts)(displaced.as_ref())
             && let Some(old) = &displaced
             && folder.discard(stage, old, parked)
@@ -987,38 +1143,20 @@ mod unix {
                 stranded: None,
             });
         }
-        // Let go of it, so a program waiting to write to it does.
-        if let Some(Version {
-            writers: Writers::None(held),
-            ..
-        }) = &mut displaced
-        {
-            *held = None;
-        }
-        // Someone saved in the gap, or is about to. Put their version back; if
-        // that displaces anything but what was just put there, a newer save
-        // landed meanwhile and belongs on top instead, so swap again until
-        // nothing new turns up.
-        let mut placed = Some(ours);
-        let mut placed_is_ours = true;
-        for _ in 1..MAX_SWAPS {
-            if folder.swap(stage, name).is_err() {
-                // Croft's version may still be the one at the path, so theirs
-                // stays in plain sight rather than only in `keep`.
-                return Ok(folder.stranded(stage));
-            }
-            let returned = folder.version(stage);
-            let settled = matches!((&returned, &placed), (Some(a), Some(b)) if a.same(b));
-            placed = displaced;
-            displaced = returned;
-            if settled {
-                if placed_is_ours {
-                    folder.remove(stage);
+        // Someone saved in the gap, or is about to: their version goes back.
+        match folder.put_back(stage, name, ours, displaced) {
+            // Croft's version may still be the one at the path, so theirs
+            // stays in plain sight rather than only in `keep`.
+            PutBack::Not => return Ok(folder.stranded(stage)),
+            PutBack::First(ours) => {
+                if folder
+                    .held_version(stage)
+                    .is_some_and(|v| v.same(&ours) && folder.discard(stage, &v, parked))
+                {
                     return Ok(changed());
                 }
-                break;
             }
-            placed_is_ours = false;
+            PutBack::Newer => {}
         }
         Ok(folder.superseded(stage, terms.keep, parked))
     }
@@ -1372,12 +1510,14 @@ mod tests {
         unix::prune_parked(&park.path().join("replaced"), later);
         assert!(parked().is_empty());
 
-        // Put back at its own path, it keeps no second name; and with nowhere
-        // to park it, it is not replaced at all.
+        // Put back at its own path, it keeps no second name, but croft's text,
+        // which was there for a moment, does; and with nowhere to park it, it
+        // is not replaced at all.
         std::fs::write(&file, "old").unwrap();
         assert_eq!(race(&file, &[("theirs", false)], true).0, CHANGED);
         assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
-        assert!(parked().is_empty());
+        assert_eq!(parked().len(), 2);
+        assert_eq!(std::fs::read(&parked()[0]).unwrap(), b"new");
         std::fs::write(&file, "old").unwrap();
         std::fs::write(park.path().join("file"), "").unwrap();
         test_hooks::PARK_DIR.set(Some(park.path().join("file")));
@@ -1527,11 +1667,13 @@ mod tests {
             let mut kept = RefCell::new(Vec::new());
             let mut found = Vec::new();
             for _ in 0..100 {
-                found.extend(recover(|_, bytes| {
+                let now = recover(|_, bytes| {
                     kept.borrow_mut()
                         .push(String::from_utf8_lossy(bytes).into_owned());
                     true
-                }));
+                });
+                assert_eq!(now.waiting, []);
+                found.extend(now.back);
                 let left = std::fs::read_dir(state.path().join("replaced-underway"));
                 if left.unwrap().next().is_none() {
                     return (found, std::mem::take(kept.get_mut()));
@@ -1580,8 +1722,111 @@ mod tests {
         let (dir, file) = setup();
         cut(&file, false, None, "empty");
         assert!(!file.exists());
-        assert_eq!(recovered(), (vec![file.clone()], none));
+        assert_eq!(recovered(), (vec![file.clone()], none.clone()));
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(names(&dir), ["f.txt"]);
+
+        // Someone saves once more while croft puts their earlier save back:
+        // the later one stays on top.
+        let (dir, file) = setup();
+        cut(&file, true, Some("theirs"), "");
+        let mut saves = vec!["later"];
+        let save = move |target: &Path| match saves.pop() {
+            Some(text) => std::fs::write(target, text),
+            None => Ok(()),
+        };
+        assert_eq!(
+            test_hooks::with_before_swap(save, recovered),
+            (vec![file.clone()], vec!["theirs".to_string()])
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"later");
+        assert_eq!(names(&dir), ["f.txt"]);
+
+        // The same text in another file is not what croft had accepted.
+        let (dir, file) = setup();
+        let resaved = dir.path().join("resaved");
+        std::fs::write(&resaved, "old").unwrap();
+        let mut once = Some(resaved.clone());
+        let id = |p: &Path| {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(p).unwrap().ino()
+        };
+        let theirs = id(&resaved);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let hook = move |target: &Path| match once.take() {
+                Some(resaved) => std::fs::rename(resaved, target),
+                None => panic!("cut short"),
+            };
+            test_hooks::with_before_swap(hook, || {
+                let first = std::cell::Cell::new(true);
+                replace_if(&file, b"new", |_, _| first.replace(false), |_| true)
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(
+            test_hooks::with_before_swap(|_| Ok(()), recovered),
+            (vec![file.clone()], none)
+        );
+        assert_eq!(id(&file), theirs);
+        assert_eq!(names(&dir), ["f.txt"]);
+        test_hooks::PARK_DIR.set(None);
+    }
+
+    /// While a program has croft's text open, recovery leaves both files be;
+    /// what that program then writes is not lost.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn recovery_waits_for_a_program_writing_to_either_file() {
+        let state = tempfile::tempdir().unwrap();
+        test_hooks::PARK_DIR.set(Some(state.path().join("replaced")));
+        let (dir, file) = setup();
+        let mut swapped = 0;
+        let hook = move |target: &Path| {
+            swapped += 1;
+            assert!(swapped < 2, "cut short");
+            std::fs::write(target, "theirs")
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            test_hooks::with_before_swap(hook, || {
+                replace_if(&file, b"new", |_, now| now == b"old", |_| true)
+            })
+        }))
+        .unwrap_err();
+        let open = |p: &Path| std::fs::File::options().append(true).open(p).unwrap();
+        let stage = names(&dir).into_iter().find(|n| n != "f.txt").unwrap();
+        let stage = dir.path().join(stage);
+        let kept = RefCell::new(Vec::new());
+        // Another test's child process can hold the note's lock for a moment.
+        let recover = || {
+            for _ in 0..100 {
+                let now = recover(|_, bytes| {
+                    kept.borrow_mut().push(bytes.to_vec());
+                    true
+                });
+                if now != Recovered::default() {
+                    return now;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("never settled");
+        };
+        let waiting = Recovered {
+            back: vec![],
+            waiting: vec![(file.clone(), stage.clone())],
+        };
+        for path in [&stage, &file] {
+            let writer = open(path);
+            assert_eq!(recover(), waiting);
+            drop(writer);
+        }
+        let mut writer = open(&file);
+        assert_eq!(recover(), waiting);
+        std::io::Write::write_all(&mut writer, b" and more").unwrap();
+        drop(writer);
+        assert_eq!(recover().back, std::slice::from_ref(&file));
+        assert_eq!(std::fs::read(&file).unwrap(), b"new and more");
+        assert_eq!(kept.into_inner(), [b"theirs"]);
         assert_eq!(names(&dir), ["f.txt"]);
         test_hooks::PARK_DIR.set(None);
     }
