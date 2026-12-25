@@ -432,6 +432,9 @@ fn run_bridge(
     // Read once: the interpreter tried and the one the kernel is pinned to
     // stay the same choice if another is made meanwhile.
     let explicit = crate::python_env::explicit_interpreter(workspace);
+    let own = explicit
+        .clone()
+        .or_else(|| crate::python_env::active_project_python(workspace));
     let everywhere =
         |kernel: &str| python_candidates(workspace, venv.as_deref(), explicit.as_deref(), kernel);
     let no_host = || {
@@ -459,7 +462,7 @@ fn run_bridge(
         return;
     };
     let child = bridge_command(&python, kernel, cwd)
-        .args((explicit.as_ref() == Some(&python)).then_some("--own-python"))
+        .args((own.as_ref() == Some(&python)).then_some("--own-python"))
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -1606,12 +1609,23 @@ mod tests {
         assert!(!ran.exists());
 
         // A bridge that never reads what it is sent is killed all the same.
-        let up = dir.path().join("up");
+        // What takes its place looks whether it is still there.
+        let (up, seen) = (dir.path().join("up"), dir.path().join("seen"));
         let deaf = python(
             "deaf",
             &format!(
-                "#!/bin/sh\n[ $# -gt 3 ] || exit 0\n: > '{}'\nexec sleep 1000\n",
+                "#!/bin/sh\n[ $# -gt 3 ] || exit 0\necho $$ > '{0}.new'\nmv '{0}.new' '{0}'\n\
+                 exec sleep 1000\n",
                 up.display()
+            ),
+        );
+        let next = python(
+            "next",
+            &format!(
+                "#!/bin/sh\n[ $# -gt 3 ] || exit 0\n\
+                 kill -0 $(cat '{}') 2>/dev/null && echo both > '{1}' || echo one > '{1}'\n",
+                up.display(),
+                seen.display()
             ),
         );
         let session = start(&deaf, None);
@@ -1625,9 +1639,51 @@ mod tests {
                 code: "x".repeat(256 * 1024),
             });
         }
+        // The pipe holds far less, so by now its write is stuck.
+        std::thread::sleep(std::time::Duration::from_millis(300));
         let begun = std::time::Instant::now();
-        session.hand_over().0.wait();
-        assert!(begun.elapsed() < STOP_TIMEOUT * 5);
+        let replacement = start(&next, Some(session.hand_over()));
+        while !seen.exists() {
+            assert!(begun.elapsed() < STOP_TIMEOUT * 5, "still waiting");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        replacement.hand_over().0.wait();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "one\n");
+    }
+
+    /// #1373: the default kernel runs on the workspace's Python whichever way
+    /// it was chosen, not on the one the installed kernelspec names.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_kernel_is_pinned_to_the_python_of_the_workspace() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (python, args) = (dir.path().join("python"), dir.path().join("args"));
+        let script = format!(
+            "#!/bin/sh\n[ $# -gt 3 ] || exit 0\nshift 2\necho \"$*\" > '{}'\n",
+            args.display()
+        );
+        std::fs::write(&python, script).unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        crate::python_env::set_user_default(Some(python));
+        let (requests, queued) = channel();
+        requests.send(Request::Shutdown).unwrap();
+        run_bridge(
+            &ws,
+            &ws,
+            "python3",
+            None,
+            &Arc::default(),
+            queued,
+            channel().0,
+        );
+        crate::python_env::set_user_default(None);
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap(),
+            format!("python3 {} --own-python\n", ws.display())
+        );
     }
 
     /// Runs a real kernel. Set `CROFT_TEST_JUPYTER_PYTHON` to the `python`
