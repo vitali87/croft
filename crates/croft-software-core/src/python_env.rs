@@ -425,6 +425,19 @@ pub fn save_workspace_interpreter(
         .mode(0o600)
         .open(store_path.with_extension("lock"))?;
     lock.try_lock().map_err(std::io::Error::other)?;
+    let saved = store_interpreter(store_path, root, interpreter);
+    // Not left to the close: a program started meanwhile holds a copy of the
+    // file until it runs, and the lock with it.
+    let _ = lock.unlock();
+    saved
+}
+
+/// [`save_workspace_interpreter`], for the holder of the store's lock.
+fn store_interpreter(
+    store_path: &Path,
+    root: &Path,
+    interpreter: Option<&Path>,
+) -> std::io::Result<()> {
     let mut map = load_saved_interpreters(store_path)?;
     let key = canonical_key(root).display().to_string();
     let raw_key = root.display().to_string();

@@ -49,6 +49,9 @@ pub struct Task {
     /// expanded and arguments quoted when the task runs; `command` is only
     /// its display line then. None for convention-derived sources.
     pub vscode: Option<VscodeCommand>,
+    /// Croft's own pytest task for a `pyproject.toml`: a script of the
+    /// project can have the same label.
+    pub runs_pytest: bool,
 }
 
 /// The runnable parts of a tasks.json entry (see [`Task::command_line`]).
@@ -509,6 +512,7 @@ fn tsconfig_tasks(root: &Path) -> Vec<Task> {
                 is_build: true,
                 is_default: false,
                 problem_matcher: Some(serde_json::Value::String(String::from("$tsc"))),
+                runs_pytest: false,
                 is_background: false,
                 vscode: None,
             }
@@ -630,6 +634,7 @@ fn vscode_tasks(root: &Path) -> Vec<Task> {
                 is_build,
                 is_default,
                 problem_matcher: t.get("problemMatcher").cloned(),
+                runs_pytest: false,
                 is_background: t
                     .get("isBackground")
                     .and_then(serde_json::Value::as_bool)
@@ -969,6 +974,7 @@ fn makefile_tasks(root: &Path) -> Vec<Task> {
                 is_build: name == "build" || name == "all",
                 is_default: false,
                 problem_matcher: None,
+                runs_pytest: false,
                 is_background: false,
                 vscode: None,
             });
@@ -1027,6 +1033,7 @@ fn justfile_tasks(root: &Path) -> Vec<Task> {
             is_build: name == "build",
             is_default: false,
             problem_matcher: None,
+            runs_pytest: false,
             is_background: false,
             vscode: None,
         });
@@ -1055,6 +1062,7 @@ fn package_json_tasks(root: &Path) -> Vec<Task> {
             is_build: name == "build",
             is_default: false,
             problem_matcher: None,
+            runs_pytest: false,
             is_background: false,
             vscode: None,
         })
@@ -1083,6 +1091,7 @@ fn package_json_tasks(root: &Path) -> Vec<Task> {
                 is_build: false,
                 is_default: false,
                 problem_matcher: None,
+                runs_pytest: false,
                 is_background: false,
                 vscode: Some(VscodeCommand {
                     command: runner.to_string(),
@@ -1231,6 +1240,7 @@ fn cargo_tasks(root: &Path) -> Vec<Task> {
         is_build,
         is_default: false,
         problem_matcher: None,
+        runs_pytest: false,
         is_background: false,
         vscode: None,
     })
@@ -1247,6 +1257,7 @@ fn convention_task(command: String, source: &str, is_build: bool, matcher: Optio
         is_build,
         is_default: false,
         problem_matcher: matcher.map(serde_json::Value::from),
+        runs_pytest: false,
         is_background: false,
         vscode: None,
     }
@@ -1571,14 +1582,8 @@ pub fn refreshed(task: Task, root: &Path) -> Option<Task> {
     if task.source != PYPROJECT_SOURCE {
         return Some(task);
     }
-    // A script may be called what the pytest task is labelled.
-    let runs_module = |t: &Task| t.command.ends_with(" -m pytest");
-    let mut now = pyproject_tasks(root);
-    now.retain(|now| now.label == task.label);
-    let same = now
-        .iter()
-        .position(|t| runs_module(t) == runs_module(&task));
-    (!now.is_empty()).then(|| now.swap_remove(same.unwrap_or(0)))
+    let same = |now: &Task| now.label == task.label && now.runs_pytest == task.runs_pytest;
+    pyproject_tasks(root).into_iter().find(same)
 }
 
 fn pyproject_tasks(root: &Path) -> Vec<Task> {
@@ -1689,6 +1694,7 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
         is_build: false,
         is_default: false,
         problem_matcher: None,
+        runs_pytest: false,
         is_background: false,
         vscode: None,
     };
@@ -1706,7 +1712,10 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
         })
         .collect();
     if text.contains("pytest") {
-        out.push(task(pytest_label, pytest));
+        out.push(Task {
+            runs_pytest: true,
+            ..task(pytest_label, pytest)
+        });
     }
     out
 }
@@ -2876,6 +2885,14 @@ after:
         for task in tasks {
             assert_eq!(refreshed(task.clone(), twin.path()), Some(task));
         }
+        // Nor is the pytest task run in place of a script since removed.
+        let script = pyproject_tasks(twin.path()).remove(0);
+        std::fs::write(
+            twin.path().join("pyproject.toml"),
+            "[project]\nname = \"x\"\ndependencies = [\"pytest\"]\n",
+        )
+        .unwrap();
+        assert_eq!(refreshed(script, twin.path()), None);
         crate::python_env::clear_workspace(twin.path());
 
         // PDM's own tasks only run under PDM, whatever interpreter is chosen.

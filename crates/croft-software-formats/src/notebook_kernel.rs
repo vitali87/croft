@@ -327,13 +327,87 @@ fn has_kernel(python: &Path, kernel: &str, retired: &AtomicBool) -> bool {
     probe(python, &["-c", LOOK, kernel], retired)
 }
 
+/// Those of `candidates` that can host the bridge.
+fn jupyter_hosts(
+    candidates: Vec<PathBuf>,
+    retired: &AtomicBool,
+) -> impl Iterator<Item = PathBuf> + '_ {
+    candidates
+        .into_iter()
+        .filter(|p| !retired.load(Ordering::Relaxed) && has_jupyter(p, retired))
+}
+
+/// The bridge for `kernel` on `python`, talking over pipes.
+fn bridge_command(python: &Path, kernel: &str, cwd: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(python);
+    command
+        .arg("-c")
+        .arg(BRIDGE)
+        .arg(kernel)
+        .arg(cwd)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+/// Every kernel any of `candidates` has, each with the Python it is found on:
+/// the first one for a name several have. `None` when none can say.
+fn list_kernels(
+    candidates: Vec<PathBuf>,
+    cwd: &Path,
+    retired: &AtomicBool,
+) -> Option<Vec<KernelSpec>> {
+    let mut found: Option<Vec<KernelSpec>> = None;
+    for python in jupyter_hosts(candidates, retired) {
+        let Ok(mut child) = bridge_command(&python, LIST_KERNELS, cwd).spawn() else {
+            continue;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            continue;
+        };
+        let reader = std::thread::spawn(move || events_of(stdout, &python).collect::<Vec<_>>());
+        let listed = wait_or_kill(&mut child, PROBE_TIMEOUT, retired).is_some();
+        for event in listed
+            .then(|| reader.join().ok())
+            .flatten()
+            .unwrap_or_default()
+        {
+            let Event::Specs { specs } = event else {
+                continue;
+            };
+            let all = found.get_or_insert_default();
+            for spec in specs {
+                if !all.iter().any(|s| s.name.eq_ignore_ascii_case(&spec.name)) {
+                    all.push(spec);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What a bridge on `python` says, until it closes `stdout`.
+fn events_of(stdout: std::process::ChildStdout, python: &Path) -> impl Iterator<Item = Event> + '_ {
+    use std::io::BufRead as _;
+    let lines = std::io::BufReader::new(stdout).lines();
+    lines.map_while(Result::ok).filter_map(move |line| {
+        let mut event = serde_json::from_str::<Event>(&line).ok()?;
+        if let Event::Specs { specs } | Event::Missing { specs, .. } = &mut event {
+            for spec in specs {
+                spec.python = Some(python.to_path_buf());
+            }
+        }
+        Some(event)
+    })
+}
+
 /// The first of `candidates` that can host the bridge, and of those the first
 /// that has the named `kernel`, if one does.
 fn bridge_python(candidates: Vec<PathBuf>, kernel: &str, retired: &AtomicBool) -> Option<PathBuf> {
-    let mut hosts = candidates
-        .into_iter()
-        .filter(|p| !retired.load(Ordering::Relaxed) && has_jupyter(p, retired));
-    if kernel == LIST_KERNELS || kernel.eq_ignore_ascii_case("python3") {
+    let mut hosts = jupyter_hosts(candidates, retired);
+    if kernel.eq_ignore_ascii_case("python3") {
         return hosts.next();
     }
     let first = hosts.next()?;
@@ -349,41 +423,43 @@ fn run_bridge(
     cwd: &Path,
     kernel: &str,
     host: Option<PathBuf>,
-    retired: &AtomicBool,
+    retired: &Arc<AtomicBool>,
     requests: Receiver<Request>,
     events: Sender<Event>,
 ) {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     let venv = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
     // Read once: the interpreter tried and the one the kernel is pinned to
     // stay the same choice if another is made meanwhile.
     let explicit = crate::python_env::explicit_interpreter(workspace);
+    let everywhere =
+        |kernel: &str| python_candidates(workspace, venv.as_deref(), explicit.as_deref(), kernel);
+    let no_host = || {
+        Event::Error {
+        message: "no Python with jupyter_client and ipykernel found (install ipykernel in the project's .venv)".into(),
+    }
+    };
+    if kernel == LIST_KERNELS {
+        let listed = list_kernels(everywhere(kernel), cwd, retired);
+        let _ = events.send(listed.map_or_else(no_host, |specs| Event::Specs { specs }));
+        return;
+    }
     // The default kernel follows the workspace's interpreter; a named one is
     // what the picked host has under that name, or is reported missing.
     let candidates = match host {
         Some(host) if !kernel.eq_ignore_ascii_case("python3") => vec![host],
-        _ => python_candidates(workspace, venv.as_deref(), explicit.as_deref(), kernel),
+        _ => everywhere(kernel),
     };
     let python = bridge_python(candidates, kernel, retired);
     if retired.load(Ordering::Relaxed) {
         return;
     }
     let Some(python) = python else {
-        let _ = events.send(Event::Error {
-            message: "no Python with jupyter_client and ipykernel found (install ipykernel in the project's .venv)".into(),
-        });
+        let _ = events.send(no_host());
         return;
     };
-    let child = std::process::Command::new(&python)
-        .arg("-c")
-        .arg(BRIDGE)
-        .arg(kernel)
-        .arg(cwd)
+    let child = bridge_command(&python, kernel, cwd)
         .args((explicit.as_ref() == Some(&python)).then_some("--own-python"))
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -398,17 +474,14 @@ fn run_bridge(
         return;
     };
     let reader_events = events.clone();
-    let host = python.clone();
+    let (others, dir, gone) = (everywhere(LIST_KERNELS), cwd.to_path_buf(), retired.clone());
     let reader = std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            let Ok(mut ev) = serde_json::from_str::<Event>(&line) else {
-                continue;
-            };
-            if let Event::Specs { specs } | Event::Missing { specs, .. } = &mut ev {
-                for spec in specs {
-                    spec.python = Some(host.clone());
-                }
+        for mut ev in events_of(stdout, &python) {
+            // This Python doesn't have it; the user picks from all there is.
+            if let Event::Missing { specs, .. } = &mut ev
+                && let Some(all) = list_kernels(others.clone(), &dir, &gone)
+            {
+                *specs = all;
             }
             if reader_events.send(ev).is_err() {
                 break;
@@ -1452,7 +1525,7 @@ mod tests {
         let hosts = || vec![missing.clone(), chosen.clone(), venv.clone()];
         let wanted = AtomicBool::new(false);
         assert_eq!(bridge_python(hosts(), "ir", &wanted), Some(venv.clone()));
-        for kernel in ["python3", LIST_KERNELS, "julia"] {
+        for kernel in ["python3", "julia"] {
             assert_eq!(
                 bridge_python(hosts(), kernel, &wanted),
                 Some(chosen.clone())
@@ -1461,6 +1534,43 @@ mod tests {
         assert_eq!(bridge_python(vec![missing.clone()], "ir", &wanted), None);
         wanted.store(true, Ordering::Relaxed);
         assert_eq!(bridge_python(hosts(), "ir", &wanted), None, "retired");
+    }
+
+    /// #1373: the picker offers what every Python with Jupyter has, and knows
+    /// which one has it.
+    #[cfg(unix)]
+    #[test]
+    fn the_kernels_of_every_jupyter_are_listed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let python = |name: &str, kernels: &[&str]| {
+            let path = dir.path().join(name);
+            let specs: Vec<_> = kernels
+                .iter()
+                .map(|k| serde_json::json!({"name": k, "display": name}))
+                .collect();
+            let listing = serde_json::json!({"ev": "specs", "specs": specs});
+            let script = format!("#!/bin/sh\n[ \"$3\" = --list ] && echo '{listing}'\nexit 0\n");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let chosen = python("chosen", &["python3", "ir"]);
+        let venv = python("venv", &["IR", "project"]);
+        let hosts = vec![dir.path().join("none"), chosen.clone(), venv.clone()];
+        let wanted = AtomicBool::new(false);
+        let listed = list_kernels(hosts, dir.path(), &wanted).unwrap();
+        let listed: Vec<_> = listed.into_iter().map(|s| (s.name, s.python)).collect();
+        let on = |name: &str, python: &PathBuf| (name.to_string(), Some(python.clone()));
+        assert_eq!(
+            listed,
+            [
+                on("python3", &chosen),
+                on("ir", &chosen),
+                on("project", &venv)
+            ]
+        );
+        assert!(list_kernels(vec![dir.path().join("none")], dir.path(), &wanted).is_none());
     }
 
     /// #1373: a Python that hangs doesn't hold up the kernel that replaces it,

@@ -1948,6 +1948,7 @@ fn watch_pre_launch_task_blocks_on_errors_and_ordinary_task_waits_for_exit() {
         is_build: false,
         is_default: false,
         problem_matcher: matcher,
+        runs_pytest: false,
         is_background: background,
         vscode: None,
     };

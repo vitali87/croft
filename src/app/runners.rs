@@ -2879,11 +2879,11 @@ impl App {
         crate::notebook_kernel::KernelSession::start(root, dir, kernel, host, replaced)
     }
 
-    /// The Python the user picked `kernel` with for the notebook at `path`,
-    /// while it is still there.
+    /// The Python the user picked `kernel` with for the notebook at `path`: a
+    /// path, or a name found on `PATH`.
     pub(super) fn picked_kernel_host(&self, path: &Path, kernel: &str) -> Option<&Path> {
         let (name, host) = self.picked_kernels.get(path)?;
-        (name == kernel && host.exists()).then_some(host.as_path())
+        (name == kernel).then_some(host.as_path())
     }
 
     /// The installed kernels arriving for Select Kernel.
