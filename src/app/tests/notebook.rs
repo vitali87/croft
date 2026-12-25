@@ -298,11 +298,13 @@ fn installed_kernels() -> Vec<crate::notebook_kernel::KernelSpec> {
             name: "ir".into(),
             display: "R".into(),
             language: "R".into(),
+            python: None,
         },
         crate::notebook_kernel::KernelSpec {
             name: "python3".into(),
             display: "Python 3 (ipykernel)".into(),
             language: "python".into(),
+            python: None,
         },
     ]
 }
@@ -1407,6 +1409,7 @@ fn notebook_pending_undo_guard_finished_display_remap_and_kernel_dirty() {
             name: String::from("py312"),
             display: String::from("Python 3.12"),
             language: String::from("python"),
+            python: None,
         }],
         None,
     ));

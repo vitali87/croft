@@ -1260,8 +1260,8 @@ impl App {
                     compound.answers = run.answers;
                     self.launch_compound(&compound);
                 }
-                InputThen::Task(task) => {
-                    self.run_project_task(with_answers(*task, &run.answers));
+                InputThen::Task(task, folder) => {
+                    self.run_project_task_from(with_answers(*task, &run.answers), folder);
                 }
             }
             return;
@@ -1292,7 +1292,7 @@ impl App {
                 self.open_list_picker(picker, "");
             }
             InputKind::Command { command } => {
-                let task = matches!(run.then, InputThen::Task(_));
+                let task = matches!(run.then, InputThen::Task(..));
                 self.input_run = None;
                 let msg = format!(
                     "${{input:{}}} runs the command \"{command}\", which croft cannot run",
@@ -1371,6 +1371,13 @@ impl App {
     /// correlate the task's FinishedCommand (the preLaunchTask gate, #250);
     /// `None` when no pane could be started (already reported in `status`).
     pub fn run_project_task(&mut self, task: crate::tasks::Task) -> Option<u64> {
+        let root = self.active_workspace_root();
+        self.run_project_task_from(task, root)
+    }
+
+    /// [`Self::run_project_task`] in the workspace folder `folder`, whichever
+    /// is active by the time its inputs are answered.
+    fn run_project_task_from(&mut self, task: crate::tasks::Task, folder: PathBuf) -> Option<u64> {
         // Its `${input:…}` values first (#1424); the task runs once they
         // are answered.
         let refs = task.input_refs();
@@ -1385,7 +1392,7 @@ impl App {
                 &refs,
                 &defs,
                 &answers,
-                InputThen::Task(Box::new(task.clone())),
+                InputThen::Task(Box::new(task.clone()), folder.clone()),
             ) {
                 Ok(true) => {}
                 Ok(false) => return None,
@@ -1395,8 +1402,7 @@ impl App {
                 }
             }
         }
-        let root = self.active_workspace_root();
-        self.run_project_task_in(task, root)
+        self.run_project_task_in(task, folder)
     }
 
     /// [`Self::run_project_task`] in the workspace folder `folder`: the pane
@@ -1535,7 +1541,16 @@ impl App {
         match self.last_task.clone() {
             Some(task) => {
                 let label = task.label.clone();
-                let Some(mut task) = crate::tasks::refreshed(task, &self.last_task_root) else {
+                // Where it ran, not where the focus has gone since: the
+                // command is that folder's.
+                let folder = self.last_task_root.clone();
+                if !self.roots.iter().any(|root| root == folder) {
+                    self.status = format!(
+                        "Task \u{201c}{label}\u{201d} not run: its folder is no longer in the workspace"
+                    );
+                    return;
+                }
+                let Some(mut task) = crate::tasks::refreshed(task, &folder) else {
                     self.status = format!(
                         "Task \u{201c}{label}\u{201d} not run: pyproject.toml no longer gives it. Pick one with Run Task"
                     );
@@ -1546,7 +1561,9 @@ impl App {
                 if let Some(v) = task.vscode.as_mut() {
                     v.answers.clear();
                 }
-                self.start_project_task(task)
+                self.run_with_unsaved_saved("the task", |app| {
+                    app.run_project_task_from(task, folder);
+                });
             }
             None => self.status = "No task has run yet".to_string(),
         }
@@ -2699,7 +2716,7 @@ impl App {
         let starting = !self.notebook_kernels.contains_key(&path);
         if starting {
             let text = self.editor.lines.join("\n");
-            let session = self.start_kernel_session(&path, &kernel_name(&text), None);
+            let session = self.start_kernel_session(&path, &kernel_name(&text), None, None);
             self.notebook_kernels
                 .insert(path.clone(), NotebookRun::new(session));
         }
@@ -2843,7 +2860,8 @@ impl App {
             self.status = String::from("Select Kernel works on a notebook's rendered view");
             return;
         };
-        let listing = self.start_kernel_session(&path, crate::notebook_kernel::LIST_KERNELS, None);
+        let listing =
+            self.start_kernel_session(&path, crate::notebook_kernel::LIST_KERNELS, None, None);
         self.kernel_listing = Some((path, listing));
         self.status = String::from("Looking for installed kernels…");
     }
@@ -2856,11 +2874,13 @@ impl App {
     }
 
     /// A kernel bridge for the notebook at `path`, run in its folder on the
-    /// Python of the workspace folder it is in, once `replaced` has stopped.
+    /// Python of the workspace folder it is in, or on `host`, the one a picked
+    /// kernel was found with, once `replaced` has stopped.
     pub(super) fn start_kernel_session(
         &self,
         path: &Path,
         kernel: &str,
+        host: Option<&Path>,
         replaced: Option<crate::notebook_kernel::KernelSession>,
     ) -> crate::notebook_kernel::KernelSession {
         #[cfg(test)]
@@ -2869,7 +2889,7 @@ impl App {
         }
         let root = self.notebook_root(path);
         let dir = path.parent().unwrap_or(root);
-        crate::notebook_kernel::KernelSession::start(root, dir, kernel, replaced)
+        crate::notebook_kernel::KernelSession::start(root, dir, kernel, host, replaced)
     }
 
     /// The installed kernels arriving for Select Kernel.
@@ -2954,16 +2974,19 @@ impl App {
             self.editor
                 .replace_notebook_backing_lines(next.lines().map(str::to_string).collect());
         }
-        if !self.notebook_kernels.contains_key(&path) {
+        let Some(mut run) = self.notebook_kernels.remove(&path) else {
             self.status = format!("Kernel: {} (starts on the next run)", spec.display);
             return;
-        }
-        let session = self.start_kernel_session(&path, &spec.name, None);
-        if let Some(run) = self.notebook_kernels.get_mut(&path) {
-            run.restart_with(session);
-            self.editor.set_notebook_running(run.running_indices());
-            self.status = format!("Starting kernel {}…", spec.display);
-        }
+        };
+        // After the one it replaces, which may itself be waiting for another
+        // to stop: that one then never starts.
+        run.restart_with(|old| {
+            self.start_kernel_session(&path, &spec.name, spec.python.as_deref(), Some(old))
+        });
+        self.stale_python_kernels.remove(&path);
+        self.editor.set_notebook_running(run.running_indices());
+        self.notebook_kernels.insert(path, run);
+        self.status = format!("Starting kernel {}…", spec.display);
     }
 
     /// The kernel picker closed without a choice. Cells waiting on a
@@ -3016,7 +3039,7 @@ impl App {
         if restart {
             let text = self.editor.lines.join("\n");
             let replaced = replaced.map(NotebookRun::into_session);
-            let session = self.start_kernel_session(&path, &kernel_name(&text), replaced);
+            let session = self.start_kernel_session(&path, &kernel_name(&text), None, replaced);
             self.notebook_kernels
                 .insert(path, NotebookRun::new(session));
             self.status = String::from(if stale {

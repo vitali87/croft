@@ -353,6 +353,9 @@ pub fn env_name_for_python(python: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The most [`read_small`] reads.
+const LIMIT: usize = 1024 * 1024;
+
 /// Only read small regular files. Environment markers in a project can be
 /// malformed, unexpectedly large or named pipes.
 pub fn read_small(path: &Path) -> std::io::Result<String> {
@@ -369,7 +372,6 @@ pub fn read_small(path: &Path) -> std::io::Result<String> {
         ));
     }
     let mut text = String::new();
-    const LIMIT: usize = 1024 * 1024;
     file.take((LIMIT + 1) as u64).read_to_string(&mut text)?;
     if text.len() > LIMIT {
         return Err(Error::new(ErrorKind::InvalidData, "file too large"));
@@ -436,6 +438,10 @@ pub fn save_workspace_interpreter(
         }
     }
     let body = serde_json::to_vec_pretty(&map).map_err(std::io::Error::other)?;
+    // No window could read it back, not even to take a choice out again.
+    if body.len() > LIMIT {
+        return Err(std::io::Error::other("too many saved interpreters"));
+    }
     crate::session_state::write_private_atomically(store_path, &body)
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
@@ -1190,6 +1196,11 @@ mod tests {
             std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        // One choice too many is refused, and the others stay readable.
+        let huge = Path::new("/").join("x".repeat(LIMIT));
+        save_workspace_interpreter(&store, &ws, Some(&huge)).unwrap_err();
+        assert_eq!(saved_interpreter_for(&store, &ws), None);
+        save_workspace_interpreter(&store, &ws, None).unwrap();
         std::fs::write(&store, "{bad").unwrap();
         assert!(save_workspace_interpreter(&store, &ws, None).is_err());
         assert_eq!(std::fs::read_to_string(&store).unwrap(), "{bad");
