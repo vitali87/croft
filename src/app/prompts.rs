@@ -871,6 +871,10 @@ impl App {
                 self.close_input_prompt();
                 self.perform_delete_paths(paths);
             }
+            InputPurpose::ExplorerUndoConfirm { revision } => {
+                self.close_input_prompt();
+                self.confirm_explorer_undo(revision);
+            }
             InputPurpose::ReloadConflict { paths } => {
                 self.close_input_prompt();
                 if value.trim().eq_ignore_ascii_case("compare") {
@@ -1883,6 +1887,12 @@ impl App {
                 match result {
                     Ok(path) => {
                         self.prompt = None;
+                        let label = match create_kind {
+                            CreateKind::Folder => "New Folder",
+                            CreateKind::File => "New File",
+                        };
+                        self.explorer_undo
+                            .record_created(label, std::slice::from_ref(&path));
                         self.status = match create_kind {
                             CreateKind::File => format!("Created file {}", self.status_path(&path)),
                             CreateKind::Folder => {

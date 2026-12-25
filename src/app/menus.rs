@@ -24,6 +24,8 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::Cut(_) => Some("⌘X"),
         MenuAction::Copy(_) => Some("⌘C"),
         MenuAction::Paste(_) => Some("⌘V"),
+        MenuAction::ExplorerUndo => Some("⌘Z"),
+        MenuAction::ExplorerRedo => Some("⌘⇧Z"),
         MenuAction::Rename(_) => Some("⌘R"),
         MenuAction::MakeRoot(_) => Some("⌘/"),
         MenuAction::AddWorkspaceFolder => None,
@@ -183,6 +185,8 @@ pub(super) fn menu_action_command(
     use crate::widgets::command_palette::Command as Cmd;
     Some(match action {
         MenuAction::ClearTerminal(_) => Cmd::TerminalClear,
+        MenuAction::ExplorerUndo => Cmd::ExplorerUndo,
+        MenuAction::ExplorerRedo => Cmd::ExplorerRedo,
         MenuAction::RenameTerminal(_) => Cmd::TerminalRename,
         MenuAction::TerminalQuickSelect => Cmd::TerminalQuickSelect,
         MenuAction::TerminalCopyMode => Cmd::TerminalCopyMode,
@@ -1303,6 +1307,8 @@ impl App {
                 };
             }
             MenuAction::Paste(dest) => self.paste_into(dest),
+            MenuAction::ExplorerUndo => self.undo_explorer_op(),
+            MenuAction::ExplorerRedo => self.redo_explorer_op(),
             MenuAction::SelectForCompare(path) => {
                 let label = path
                     .file_name()

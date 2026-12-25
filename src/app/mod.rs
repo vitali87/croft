@@ -35,6 +35,7 @@ mod editor_input;
 mod editor_layout;
 mod editor_tabs;
 mod explorer;
+mod explorer_undo;
 mod frame;
 mod fs_watch;
 mod git_worker;
@@ -704,6 +705,10 @@ enum MenuAction {
     Copy(Vec<PathBuf>),
     /// Paste the explorer clipboard's payload into `target_dir`.
     Paste(PathBuf),
+    /// Undo the most recent Explorer file operation (#984).
+    ExplorerUndo,
+    /// Redo the most recently undone Explorer file operation (#984).
+    ExplorerRedo,
     /// Stash this path as the "compare anchor" so the next file the user
     /// right-clicks can be diffed against it.
     SelectForCompare(PathBuf),
@@ -1175,11 +1180,12 @@ struct ExplorerClipboard {
     paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
 struct PendingFileMove {
     request_id: u64,
     op: FileMove,
     renames: Vec<crate::lsp::manager::FileRenameOp>,
+    /// What was to move when the request went out (#984).
+    sources: explorer_undo::MoveSources,
     deadline: std::time::Instant,
     /// The open buffers' `edit_seq`s when the request went out (#1151).
     baseline: Vec<(PathBuf, u64)>,
@@ -2350,6 +2356,12 @@ pub struct App {
     /// (which carries text), this stores filesystem paths and the intent
     /// (move vs. copy) until the next Paste consumes it.
     tree_clipboard: Option<ExplorerClipboard>,
+    /// Bounded undo/redo stack for Explorer file operations (#984).
+    explorer_undo: explorer_undo::ExplorerUndoStack,
+    /// Optional hermetic trash directory override used by tests so delete/undo
+    /// tests never mutate the host user's OS Trash (#984).
+    #[cfg(test)]
+    explorer_trash_dir: Option<PathBuf>,
     /// Explorer type-to-jump buffer. Each printable keystroke within
     /// `TREE_TYPEAHEAD_WINDOW` of the previous one accumulates; a
     /// keystroke after the gap resets the buffer and cycles past the
@@ -4399,6 +4411,9 @@ impl App {
             }),
             lane_panes: std::collections::BTreeMap::new(),
             tree_clipboard: None,
+            explorer_undo: explorer_undo::ExplorerUndoStack::default(),
+            #[cfg(test)]
+            explorer_trash_dir: None,
             tree_typeahead: None,
             compare_anchor: None,
             last_frame_area: Rect::default(),

@@ -1,14 +1,66 @@
-//! Moving an entry to the trash on Android, where the `trash` crate has none: the
-//! freedesktop.org home trash, moved out of file_tree.rs (#2062).
+//! croft's own way into the freedesktop.org trash: on Android, where the `trash`
+//! crate has none (#2062), and for an entry that must get there as it is, where
+//! that crate may copy it instead (#984).
 
+use super::new_and_rename::rename_noreplace;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn trash_one(path: &Path) -> io::Result<()> {
-    let trash = trash_dir()?;
+#[cfg(target_os = "android")]
+pub fn trash_one(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    trash_into(&trash_dir()?, path, move_entry)
+}
+
+/// Move `path` to a trash on its own filesystem, by a rename and never by a
+/// copy, so that what a program still writes to it is there too. With no such
+/// trash it fails, and `path` stays.
+#[cfg_attr(any(test, feature = "test-hooks"), allow(dead_code))]
+pub fn trash_by_rename(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    match trash_dir().and_then(|home| trash_into(&home, path, rename_noreplace)) {
+        Err(_) => trash_into(&mounted_trash(path)?, path, rename_noreplace),
+        trashed => trashed,
+    }
+}
+
+/// The user's trash at the top of the filesystem `path` is on.
+fn mounted_trash(path: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("path has no folder"))?
+        .canonicalize()?;
+    let on = fs::metadata(&dir)?.dev();
+    let top = dir
+        .ancestors()
+        .take_while(|a| fs::metadata(a).is_ok_and(|m| m.dev() == on))
+        .last()
+        .unwrap_or(&dir);
+    let uid = unsafe { libc::getuid() };
+    let trash = top.join(format!(".Trash-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&trash) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let meta = fs::symlink_metadata(&trash)?;
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(io::Error::other(format!(
+            "{} is not the user's trash",
+            trash.display()
+        )));
+    }
+    Ok(trash)
+}
+
+/// Move `path` into the folder `trash` with `move_entry`, which must not
+/// replace what is there.
+fn trash_into(
+    trash: &Path,
+    path: &Path,
+    move_entry: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<(PathBuf, PathBuf)> {
     let files = trash.join("files");
     let info = trash.join("info");
     fs::create_dir_all(&files)?;
@@ -23,7 +75,7 @@ pub fn trash_one(path: &Path) -> io::Result<()> {
     // never sees a trashed file whose origin has not been recorded yet.
     let info_path = info.join(format!("{name}.trashinfo"));
     let origin = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut entry = fs::File::create(&info_path)?;
+    let mut entry = fs::File::create_new(&info_path)?;
     write!(
         entry,
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
@@ -38,7 +90,7 @@ pub fn trash_one(path: &Path) -> io::Result<()> {
         let _ = fs::remove_file(&info_path);
         return Err(e);
     }
-    Ok(())
+    Ok((dest, info_path))
 }
 
 fn trash_dir() -> io::Result<PathBuf> {
@@ -118,6 +170,7 @@ fn deletion_date() -> String {
 
 /// Rename when possible; fall back to recursive copy+remove across a
 /// filesystem boundary (EXDEV), e.g. trashing from /sdcard into $HOME.
+#[cfg(target_os = "android")]
 fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
@@ -129,6 +182,7 @@ fn move_entry(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "android")]
 fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     if fs::symlink_metadata(src)?.is_dir() {
         fs::create_dir_all(dst)?;
@@ -142,10 +196,53 @@ fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "android")]
 fn remove_recursive(src: &Path) -> io::Result<()> {
     if fs::symlink_metadata(src)?.is_dir() {
         fs::remove_dir_all(src)
     } else {
         fs::remove_file(src)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_is_trashed_as_it_is_or_not_at_all() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let trash = tmp.path().join("Trash");
+        for (contents, name) in [("one", "a b"), ("two", "a b.1")] {
+            let entry = tmp.path().join("a b");
+            fs::create_dir(&entry).unwrap();
+            fs::write(entry.join("f"), contents).unwrap();
+            let inode = fs::metadata(entry.join("f")).unwrap().ino();
+            let (at, info) = trash_into(&trash, &entry, rename_noreplace).unwrap();
+            assert_eq!(at, trash.join("files").join(name));
+            assert_eq!(fs::metadata(at.join("f")).unwrap().ino(), inode);
+            let info = fs::read_to_string(info).unwrap();
+            assert!(info.contains("/a%20b\n"), "{info}");
+            assert!(!entry.exists());
+        }
+
+        // A trash on another filesystem, where there is one to try.
+        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let dev = |path: &Path| fs::metadata(path).unwrap().dev();
+        if dev(other.path()) == dev(tmp.path()) {
+            return;
+        }
+        let entry = tmp.path().join("stays");
+        fs::write(&entry, "here").unwrap();
+        assert!(trash_into(other.path(), &entry, rename_noreplace).is_err());
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "here");
+        for dir in ["files", "info"] {
+            let left = fs::read_dir(other.path().join(dir)).unwrap().count();
+            assert_eq!(left, 0, "{dir}");
+        }
     }
 }

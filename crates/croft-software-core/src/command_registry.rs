@@ -3051,6 +3051,19 @@ commands! {
         title: "Undo Last Refactoring",
         hint: "Cmd+K Cmd+U",
     }
+    /// Undo the most recent Explorer file operation (rename, move, copy,
+    /// create, or delete) (#984).
+    ExplorerUndo {
+        id: "explorer_undo",
+        title: "Explorer: Undo File Operation",
+        hint: "Cmd+Z in Explorer",
+    }
+    /// Redo the most recently undone Explorer file operation (#984).
+    ExplorerRedo {
+        id: "explorer_redo",
+        title: "Explorer: Redo File Operation",
+        hint: "Cmd+Shift+Z in Explorer",
+    }
     /// Restore the files rewritten by the most recent Search Replace All (#983).
     SearchUndoReplaceAll {
         id: "search_undo_replace_all",
