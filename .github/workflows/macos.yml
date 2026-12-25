@@ -16,6 +16,7 @@ name: macOS
 # so a failure would disappear from the pull request. Here nothing else runs.
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -47,8 +48,13 @@ jobs:
     # refactor pull request that gains any other label re-runs the check
     # rather than skipping it, so a skip never hides an earlier failure on
     # the same commit.
-    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'refactor')
-    runs-on: macos-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'refactor')
+    # Each trusted run attempt can request its own one-job Mac.
+    runs-on: >-
+      ${{ vars.CI_MACOS_POOL == 'croft-aci-mac' && github.actor == github.repository_owner &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+          format('croft-aci-{0}-m{1}', github.run_id, github.run_attempt) || 'macos-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
