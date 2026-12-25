@@ -2551,6 +2551,8 @@ pub struct App {
     run_tasks: Vec<crate::tasks::Task>,
     /// The most recently run task, for "Tasks: Rerun Last Task".
     last_task: Option<crate::tasks::Task>,
+    /// The workspace folder `last_task` ran in.
+    last_task_root: PathBuf,
     /// Set on startup (after `init_graphics` resolves the inline-image
     /// protocol) when the host terminal can't render croft's icons/images
     /// and the user hasn't silenced the nudge. Drawn as a dismissible modal
@@ -4470,6 +4472,7 @@ impl App {
             closed_bookmarks: std::collections::HashMap::new(),
             run_tasks: Vec::new(),
             last_task: None,
+            last_task_root: PathBuf::new(),
             pending_terminal_warning: false,
             message_card: None,
             default_branch_label: None,

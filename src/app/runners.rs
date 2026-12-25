@@ -529,10 +529,30 @@ impl App {
     /// Install the runner's coverage tool in a terminal pane, where its
     /// output and any prompt are visible.
     pub(super) fn install_coverage_tool(&mut self) {
+        let offered = self.coverage_install.clone();
         let Some((tool, command)) = self.resolve_coverage_install() else {
             self.status = String::from("No coverage tool is missing");
             return;
         };
+        // The offer named another environment, and the one picked since may
+        // be shared with other projects: ask before writing to it (#1373).
+        let root = &self.active_test_root;
+        let shared = [
+            crate::python_env::explicit_interpreter(root),
+            crate::python_env::discovered_interpreter(root),
+            crate::python_env::user_default_interpreter(),
+        ];
+        if offered.is_some_and(|(_, offer)| offer != command)
+            && shared
+                .iter()
+                .flatten()
+                .filter_map(|py| crate::python_env::quote_path(py))
+                .any(|py| command.contains(&*py))
+        {
+            self.status =
+                format!("The Python interpreter changed. Install again to run: {command}");
+            return;
+        }
         match crate::widgets::terminal::PtyTerminal::new(&self.active_test_root) {
             Ok(mut term) => {
                 let uid = term.uid();
@@ -1420,6 +1440,7 @@ impl App {
         };
         let command = format!("{}{line}\r", crate::widgets::terminal::CLEAR_TYPED_LINE);
         self.last_task = Some(task.clone());
+        self.last_task_root = folder.clone();
         // Reuse only a pane whose shell is standing exactly where this
         // task will run: after a re-root the old pane's label still
         // matches, and running the new project's build there builds the
@@ -1513,7 +1534,13 @@ impl App {
     pub fn rerun_last_task(&mut self) {
         match self.last_task.clone() {
             Some(task) => {
-                let mut task = crate::tasks::refreshed(task, &self.active_workspace_root());
+                let label = task.label.clone();
+                let Some(mut task) = crate::tasks::refreshed(task, &self.last_task_root) else {
+                    self.status = format!(
+                        "Task \u{201c}{label}\u{201d} not run: pyproject.toml no longer gives it. Pick one with Run Task"
+                    );
+                    return;
+                };
                 // The last run's `${input:…}` answers are asked again rather
                 // than reused, as VS Code does (#1424).
                 if let Some(v) = task.vscode.as_mut() {
@@ -1914,8 +1941,9 @@ impl App {
     /// session on their next restart, on the interpreter it now has.
     fn mark_python_kernels_stale(&mut self, root: &Path) {
         let notebooks = self.notebook_kernels.keys();
-        let owned = notebooks.filter(|p| self.roots.owning_root(p) == Some(root));
-        self.stale_python_kernels.extend(owned.cloned());
+        let owned = notebooks.filter(|p| self.notebook_root(p) == root);
+        let owned: Vec<PathBuf> = owned.cloned().collect();
+        self.stale_python_kernels.extend(owned);
     }
 
     /// Resolve a user-typed interpreter path (accepting `~/...`, relative
@@ -2979,6 +3007,10 @@ impl App {
         {
             return;
         }
+        // What the old kernel has said by now still belongs in the notebook.
+        if stale {
+            self.poll_notebook_kernels();
+        }
         let replaced = self.notebook_kernels.remove(&path);
         self.editor.set_notebook_running(Vec::new());
         if restart {
@@ -2987,7 +3019,11 @@ impl App {
             let session = self.start_kernel_session(&path, &kernel_name(&text), replaced);
             self.notebook_kernels
                 .insert(path, NotebookRun::new(session));
-            self.status = String::from("Starting kernel…");
+            self.status = String::from(if stale {
+                "Stopping the old kernel, then starting the new one…"
+            } else {
+                "Starting kernel…"
+            });
         } else {
             self.status = String::from("The kernel had stopped: the next run starts it again");
         }

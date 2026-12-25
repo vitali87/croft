@@ -123,8 +123,10 @@ pub struct KernelSession {
     events: Receiver<Event>,
 }
 
-/// How long a kernel being replaced has to stop.
-const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the bridge has to shut its kernel down, which may first have to
+/// come back from a restart. It gives up by itself before that; one that hangs
+/// is killed.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
 
 impl KernelSession {
     /// Start `kernel`, once `replaced`, the session it takes over from, has
@@ -136,11 +138,8 @@ impl KernelSession {
         let cwd = cwd.to_path_buf();
         let kernel = kernel.to_string();
         std::thread::spawn(move || {
-            if replaced.is_some_and(|old| !old.stop()) {
-                let _ = ev_tx.send(Event::Error {
-                    message: "the old kernel did not stop; run a cell to start the new one".into(),
-                });
-                return;
+            if let Some(old) = replaced {
+                old.stop();
             }
             run_bridge(&workspace, &cwd, &kernel, req_rx, ev_tx)
         });
@@ -151,19 +150,11 @@ impl KernelSession {
     }
 
     /// Shut the kernel down and wait until its bridge has gone, so nothing it
-    /// was running goes on beside the kernel that takes its place. False when
-    /// it is still there after [`STOP_TIMEOUT`].
-    fn stop(self) -> bool {
+    /// was running goes on beside the kernel that takes its place. The wait
+    /// ends because [`run_bridge`] kills a bridge that hangs.
+    fn stop(self) {
         let _ = self.requests.send(Request::Shutdown);
-        let deadline = std::time::Instant::now() + STOP_TIMEOUT;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match self.events.recv_timeout(left) {
-                Ok(_) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return false,
-            }
-        }
+        while self.events.recv().is_ok() {}
     }
 
     /// A session whose kernel is the test.
@@ -242,6 +233,37 @@ fn has_jupyter(python: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Whether the bridge finds `kernel` when `python` runs it. A named kernel can
+/// be installed in one environment only.
+fn has_kernel(python: &Path, kernel: &str) -> bool {
+    const LOOK: &str = "import sys\n\
+        from jupyter_client.kernelspec import KernelSpecManager\n\
+        names = {n.lower() for n in KernelSpecManager().get_all_specs()}\n\
+        sys.exit(sys.argv[1].lower() not in names)";
+    std::process::Command::new(python)
+        .args(["-c", LOOK, kernel])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The first of `candidates` that can host the bridge, and of those the first
+/// that has the named `kernel`, if one does.
+fn bridge_python(candidates: Vec<PathBuf>, kernel: &str) -> Option<PathBuf> {
+    let mut hosts = candidates.into_iter().filter(|p| has_jupyter(p));
+    if kernel == LIST_KERNELS || kernel.eq_ignore_ascii_case("python3") {
+        return hosts.next();
+    }
+    let first = hosts.next()?;
+    if has_kernel(&first, kernel) {
+        return Some(first);
+    }
+    let other = hosts.find(|p| has_kernel(p, kernel));
+    Some(other.unwrap_or(first))
+}
+
 fn run_bridge(
     workspace: &Path,
     cwd: &Path,
@@ -254,10 +276,8 @@ fn run_bridge(
     // Read once: the interpreter tried and the one the kernel is pinned to
     // stay the same choice if another is made meanwhile.
     let explicit = crate::python_env::explicit_interpreter(workspace);
-    let Some(python) = python_candidates(workspace, venv.as_deref(), explicit.as_deref(), kernel)
-        .into_iter()
-        .find(|p| has_jupyter(p))
-    else {
+    let candidates = python_candidates(workspace, venv.as_deref(), explicit.as_deref(), kernel);
+    let Some(python) = bridge_python(candidates, kernel) else {
         let _ = events.send(Event::Error {
             message: "no Python with jupyter_client and ipykernel found (install ipykernel in the project's .venv)".into(),
         });
@@ -315,7 +335,15 @@ fn run_bridge(
         }
     }
     drop(stdin);
-    let _ = child.wait();
+    let deadline = std::time::Instant::now() + STOP_TIMEOUT;
+    while matches!(child.try_wait(), Ok(None)) {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let _ = reader.join();
 }
 
@@ -1264,8 +1292,36 @@ mod tests {
             events.send(Event::Exited).unwrap();
             last
         });
-        assert!(old.stop());
+        old.stop();
         assert!(matches!(bridge.join().unwrap(), Request::Shutdown));
+    }
+
+    /// #1373: a named kernel is looked for in every Python that can host the
+    /// bridge, not only in the chosen one.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_kernel_is_run_by_the_python_that_has_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let python = |name: &str, kernels: &str| {
+            let path = dir.path().join(name);
+            // `$3` is the kernel, when it is asked for one.
+            let script = format!(
+                "#!/bin/sh\n[ -z \"$3\" ] && exit 0\nfor k in {kernels}; do \
+                 [ \"$k\" = \"$3\" ] && exit 0; done\nexit 1\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let (chosen, venv) = (python("chosen", "python3"), python("venv", "python3 ir"));
+        let missing = dir.path().join("missing");
+        let hosts = || vec![missing.clone(), chosen.clone(), venv.clone()];
+        assert_eq!(bridge_python(hosts(), "ir"), Some(venv.clone()));
+        for kernel in ["python3", LIST_KERNELS, "julia"] {
+            assert_eq!(bridge_python(hosts(), kernel), Some(chosen.clone()));
+        }
+        assert_eq!(bridge_python(vec![missing.clone()], "ir"), None);
     }
 
     /// Runs a real kernel. Set `CROFT_TEST_JUPYTER_PYTHON` to the `python`

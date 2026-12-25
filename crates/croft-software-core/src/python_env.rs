@@ -481,8 +481,9 @@ impl DiscoveryEnv {
 /// called off the UI thread and cached per workspace. It runs when a folder
 /// is opened, before anyone has trusted it, so nothing here may run the
 /// repository's own code: Poetry loads no plugins (it would import those in
-/// the project's `.poetry/plugins`), and Hatch, whose every command imports
-/// the project's environment collectors, is never started.
+/// the project's `.poetry/plugins`) and is not asked where it would start a
+/// Python the project brings along, and Hatch, whose every command imports the
+/// project's environment collectors, is never started.
 pub fn discover_interpreters(
     root: &Path,
     saved_workspace: Option<&Path>,
@@ -529,6 +530,7 @@ pub fn discover_interpreters(
         || pyproject
             .as_deref()
             .is_some_and(|s| s.contains("[tool.poetry]")))
+        && !poetry_may_run_a_local_python(root)
         && let Some(prefix) =
             run_tool_stdout(root, "poetry", &["--no-plugins", "env", "info", "-p"], env)
         && let Some(py) = env_bin_python(Path::new(&prefix))
@@ -592,6 +594,17 @@ pub fn discover_interpreters(
     }
 
     found
+}
+
+/// Whether `poetry env info` in `root` could run a Python the repository put
+/// there. Poetry starts the environment it finds to ask for its base, and that
+/// is a `.venv` beside the project file, in `root` or above it, or wherever
+/// the project's own `poetry.toml` says environments are kept.
+fn poetry_may_run_a_local_python(root: &Path) -> bool {
+    root.ancestors().any(|dir| {
+        let there = |name: &str| dir.join(name).symlink_metadata().is_ok();
+        there(".venv") || there("poetry.toml")
+    })
 }
 
 /// Build a single [`PythonInterpreter`] descriptor for a known path and source
@@ -1084,9 +1097,18 @@ mod tests {
         };
         discover_interpreters(&root, None, None, &env);
         assert_eq!(
-            std::fs::read_to_string(args).unwrap(),
+            std::fs::read_to_string(&args).unwrap(),
             "--no-plugins env info -p\n"
         );
+
+        // Nor is it asked where it would start a Python the project brought.
+        for name in [".venv", "poetry.toml"] {
+            std::fs::remove_file(&args).ok();
+            std::fs::write(root.join(name), "").unwrap();
+            discover_interpreters(&root, None, None, &env);
+            assert!(!args.exists(), "{name}");
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
     }
 
     #[cfg(unix)]
