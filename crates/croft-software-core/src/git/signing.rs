@@ -8,7 +8,9 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 
 #[derive(Clone)]
 pub struct Terminal {
@@ -19,16 +21,92 @@ pub struct Terminal {
 pub struct Request {
     ready: Sender<()>,
     finished: Receiver<()>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Request {
     /// Called only after Croft has left raw mode. Dropping the worker's
-    /// sender ends the wait on every path, including spawn errors.
-    pub fn grant_and_wait(self) {
-        if self.ready.send(()).is_ok() {
-            let _ = self.finished.recv();
+    /// sender ends the wait on every path, including spawn errors. Ctrl+C
+    /// caught by `interrupts` stops the signer, as the prompt's Cancel does.
+    pub fn grant_and_wait(self, interrupts: &Interrupts) {
+        if self.ready.send(()).is_err() {
+            return;
+        }
+        while let Err(RecvTimeoutError::Timeout) = self
+            .finished
+            .recv_timeout(std::time::Duration::from_millis(20))
+        {
+            if interrupts.cancelled() {
+                self.cancel.store(true, Ordering::Release);
+            }
         }
     }
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::Release);
+}
+
+extern "C" fn on_suspend(_: libc::c_int) {}
+
+/// Outside raw mode the terminal turns Ctrl+C, Ctrl+\ and Ctrl+Z into
+/// signals for its foreground process group. That is Croft, because Git and
+/// pinentry run in sessions of their own, so the default actions would kill
+/// or stop the editor behind the prompt. Hold this while the terminal is
+/// lent: the first two ask for a cancel, Ctrl+Z does nothing.
+pub struct Interrupts {
+    previous: [(libc::c_int, libc::sigaction); 3],
+}
+
+impl Interrupts {
+    pub fn catch() -> Self {
+        INTERRUPTED.store(false, Ordering::Release);
+        // Handlers rather than SIG_IGN, which a child started meanwhile
+        // would inherit.
+        let previous = [
+            (libc::SIGINT, on_interrupt as extern "C" fn(libc::c_int)),
+            (libc::SIGQUIT, on_interrupt),
+            (libc::SIGTSTP, on_suspend),
+        ]
+        .map(|(signal, handler)| {
+            // SAFETY: both structs are plain data that sigaction reads or
+            // fills, and the handlers only touch an atomic.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handler as *const () as usize;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, &action, &mut old);
+                (signal, old)
+            }
+        });
+        Self { previous }
+    }
+
+    fn cancelled(&self) -> bool {
+        INTERRUPTED.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Interrupts {
+    fn drop(&mut self) {
+        for (signal, old) in &self.previous {
+            // SAFETY: `old` is the action sigaction returned in `catch`.
+            unsafe {
+                libc::sigaction(*signal, old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// The worker's side of a granted terminal, given back when dropped.
+#[derive(Debug)]
+struct Lease {
+    _finished: Sender<()>,
+    cancel: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -67,15 +145,23 @@ impl Terminal {
         });
     }
 
-    fn acquire(&self) -> io::Result<Sender<()>> {
+    fn acquire(&self) -> io::Result<Lease> {
         let (ready, wait) = mpsc::channel();
         let (lease, finished) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = || io::Error::other("signing cancelled before the terminal was available");
         self.requests
-            .send(Request { ready, finished })
+            .send(Request {
+                ready,
+                finished,
+                cancel: cancel.clone(),
+            })
             .map_err(|_| cancelled())?;
         wait.recv().map_err(|_| cancelled())?;
-        Ok(lease)
+        Ok(Lease {
+            _finished: lease,
+            cancel,
+        })
     }
 
     fn run(&self, root: &Path, mut command: Command) -> io::Result<Output> {
@@ -120,15 +206,22 @@ impl Terminal {
         let ready = dir.join("ready");
         let pending = dir.join("pending");
         let finished = dir.join("finished");
+        let cancel = dir.join("cancel");
         // Git can run hooks on either side of signing and can sign several
         // commits during a rebase. Each invocation waits for its own grant.
         std::thread::scope(|scope| {
             let git = scope.spawn(move || command.output());
-            let mut lease = None;
+            let mut lease: Option<Lease> = None;
             while !git.is_finished() {
                 if lease.is_some() && finished.exists() {
                     drop(lease.take());
                     std::fs::remove_file(&finished)?;
+                }
+                if lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.cancel.load(Ordering::Acquire))
+                {
+                    std::fs::write(&cancel, "")?;
                 }
                 if lease.is_none() && request.exists() {
                     std::fs::remove_file(&request)?;
@@ -138,7 +231,7 @@ impl Terminal {
                         Ok(lease)
                     });
                     match grant {
-                        Ok(sender) => lease = Some(sender),
+                        Ok(granted) => lease = Some(granted),
                         Err(err) => {
                             drop(scratch);
                             return Err(err);
@@ -163,6 +256,8 @@ impl Drop for Scratch {
 
 // Leave the signing payload on stdin and pass the configured executable
 // and every Git argument literally. Only the signer receives GPG_TTY.
+// Ending gpg makes its agent close the prompt, which is how a cancel gets
+// there. The watcher keeps none of Git's pipes open.
 const SIGNER: &str = r#"#!/bin/sh
 set -eu
 dir=$CROFT_SIGN_DIR
@@ -174,7 +269,19 @@ done
 tty=$(cat "$dir/ready")
 rm -f "$dir/ready"
 trap ': > "$dir/finished"' EXIT
-GPG_TTY="$tty" "$CROFT_SIGN_PROGRAM" "$@"
+exec 3<&0
+GPG_TTY="$tty" "$CROFT_SIGN_PROGRAM" "$@" <&3 3<&- &
+signer=$!
+exec 3<&-
+(
+    while [ -d "$dir" ] && [ ! -f "$dir/cancel" ]; do sleep 0.05; done
+    kill -TERM "$signer"
+) >/dev/null 2>&1 </dev/null &
+watcher=$!
+status=0
+wait "$signer" || status=$?
+kill "$watcher" 2>/dev/null || :
+exit "$status"
 "#;
 
 fn config(root: &Path, key: &str) -> io::Result<Option<OsString>> {
@@ -324,10 +431,63 @@ mod tests {
                 "unset"
             );
             assert!(!seen.exists(), "must wait for the UI to leave raw mode");
-            request.grant_and_wait();
+            request.grant_and_wait(&Interrupts::catch());
             assert!(worker.join().unwrap().is_err());
         });
         assert_eq!(std::fs::read_to_string(seen).unwrap(), "/dev/test");
+    }
+
+    /// Ctrl+C at the prompt reaches Croft, the terminal's foreground group,
+    /// as a signal. It must end the signer and leave the editor running.
+    #[test]
+    fn ctrl_c_during_the_handoff_cancels_the_signer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git_init_with_identity(dir);
+        let signer = dir.join("signer");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\ncat >/dev/null\n: > prompting\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (key, value) in [
+            ("commit.gpgsign", "true"),
+            ("gpg.format", "openpgp"),
+            ("user.signingkey", "test"),
+            ("gpg.openpgp.program", signer.to_str().unwrap()),
+        ] {
+            git_ok(dir, &["config", key, value]);
+        }
+        std::fs::write(dir.join("file"), "pending").unwrap();
+        git_ok(dir, &["add", "file"]);
+        let (requests, ui) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                Terminal {
+                    tty: "/dev/test".into(),
+                    requests,
+                }
+                .install_for_worker();
+                crate::git::commit_staged(dir, "foreground")
+            });
+            let request = ui.recv_timeout(Duration::from_secs(10)).unwrap();
+            let interrupts = Interrupts::catch();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            scope.spawn(move || {
+                while !dir.join("prompting").exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                for signal in [libc::SIGTSTP, libc::SIGINT] {
+                    // SAFETY: `interrupts` handles both signals.
+                    unsafe { libc::raise(signal) };
+                }
+            });
+            let start = std::time::Instant::now();
+            request.grant_and_wait(&interrupts);
+            assert!(worker.join().unwrap().is_err());
+            assert!(start.elapsed() < Duration::from_secs(30));
+        });
     }
 
     #[test]

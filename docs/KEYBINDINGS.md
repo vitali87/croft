@@ -818,9 +818,10 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 * With GPG signing enabled, a private Croft terminal can show a passphrase
   prompt for commits and tags. Set `export GPG_TTY=$(tty)` in the shell
-  before starting Croft. Background Git commands and shared sessions do
-  not receive the terminal address. Use a GUI pinentry or cache the
-  passphrase with `gpg-agent` in those sessions.
+  before starting Croft. Ctrl+C cancels the prompt and the commit, and
+  keeps your message. Background Git commands and shared sessions do not
+  receive the terminal address. Use a GUI pinentry or cache the passphrase
+  with `gpg-agent` in those sessions.
 
 * Commit is refused during a merge because Commit, Commit All, Commit & Push and Commit & Sync can stage on your behalf, which would record the `<<<<<<<` markers.
 
