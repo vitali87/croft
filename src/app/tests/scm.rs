@@ -2144,6 +2144,64 @@ fn rebase_continue_skip_and_commit_mid_rebase_finish_on_branch() {
     assert_eq!(std::fs::read_to_string(p.join("f")).unwrap(), "mainline\n");
 }
 
+/// #1387 review: a commit whose hooks outlast a switch to another repository
+/// reports there what it left undone. It neither pushes the repository now
+/// shown nor continues the rebase behind the user's back.
+#[test]
+fn a_commit_finishing_after_a_repository_switch_runs_nothing_in_the_other_one() {
+    use crate::git::RepoOp;
+    let (_tmp, mut app, a, b) = scm_with_two_repositories();
+    app.pin_scm_repository(a.clone());
+    let a_root = app.scm_root();
+    let gate = a_root.join(".git/go");
+    let hook = a_root.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nwhile [ ! -f .git/go ]; do sleep 0.02; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    std::fs::write(a_root.join("one"), "1").unwrap();
+    git_ok(&a_root, &["add", "one"]);
+    app.source_control.message = String::from("one");
+    app.commit_and_push_source_control();
+    app.pin_scm_repository(b.clone());
+    std::fs::write(&gate, "").unwrap();
+    wait_for_git_net(&mut app);
+    assert!(app.status.contains("Push did not run"), "{}", app.status);
+    assert_eq!(git_stdout(&a_root, &["log", "--format=%s", "-1"]), "one");
+
+    // The same commit, with a rebase waiting for it.
+    app.pin_scm_repository(a);
+    let base = git_stdout(&a_root, &["rev-parse", "HEAD"]);
+    std::fs::write(a_root.join("one"), "ours").unwrap();
+    git_ok(&a_root, &["commit", "-q", "-a", "-m", "ours"]);
+    git_ok(&a_root, &["branch", "other", &base]);
+    git_ok(&a_root, &["checkout", "-q", "other"]);
+    std::fs::write(a_root.join("one"), "theirs").unwrap();
+    git_ok(&a_root, &["commit", "-q", "-a", "-m", "theirs"]);
+    assert!(!git_succeeds(&a_root, &["rebase", "-"]));
+    std::fs::write(a_root.join("one"), "both").unwrap();
+    git_ok(&a_root, &["add", "one"]);
+    std::fs::remove_file(&gate).unwrap();
+    app.source_control.message = String::from("both");
+    app.commit_and_push_source_control();
+    app.pin_scm_repository(b);
+    std::fs::write(&gate, "").unwrap();
+    wait_for_git_net(&mut app);
+    assert!(
+        app.status.contains("rebase was not continued and Push"),
+        "{}",
+        app.status
+    );
+    assert!(matches!(
+        crate::git::repo_operation(&a_root),
+        Some(RepoOp::Rebase { .. })
+    ));
+}
+
 /// #1647: mid-rebase HEAD names the branch being rebased in status pill and
 /// Source Control (for both merge and apply backends), while plain detached
 /// HEAD and rebasing a detached HEAD still show the commit hash.
