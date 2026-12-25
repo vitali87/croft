@@ -245,6 +245,12 @@ impl Terminal {
             } else if done {
                 return Ok(());
             } else if request.exists() {
+                // A signer given up on after a cancel may still have written
+                // it since. Git starts the next one only after that, so this
+                // can't be the new signer's.
+                if finished.exists() {
+                    std::fs::remove_file(&finished)?;
+                }
                 let wrapper = std::fs::read_to_string(&request)?;
                 let wrapper = wrapper.trim().parse().map_err(io::Error::other)?;
                 let current = signing.insert(Signing::new(wrapper));
@@ -322,7 +328,7 @@ impl Signing {
         // Listed afresh each time: a signer can start another process while
         // it is being cancelled.
         let left = self.signer_processes();
-        if finished && (left.is_empty() || since > CANCEL_GRACE + KILL_GRACE) {
+        if (finished && left.is_empty()) || since > CANCEL_GRACE + KILL_GRACE {
             return true;
         }
         let signal = if since < CANCEL_GRACE {
@@ -446,6 +452,7 @@ impl Drop for Scratch {
 // request names this process, so a cancel can end what runs below it: once
 // gpg is gone, its agent closes the prompt.
 const SIGNER: &str = r#"#!/bin/sh
+[ "${1-}" = --croft-probe ] && exit 0
 set -eu
 dir=$CROFT_SIGN_DIR
 echo "$$" > "$dir/asking"
@@ -463,8 +470,20 @@ GPG_TTY="$tty" "$CROFT_SIGN_PROGRAM" "$@"
 fn write_wrapper(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, SIGNER)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    // A temporary folder may refuse to run programs (`noexec`). Find out
+    // before Git starts and changes anything.
+    let probe =
+        crate::proc::output_retrying_busy(crate::proc::command_at("croft-sign", path).arg(PROBE))?;
+    if probe.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("the signing wrapper does not run"))
+    }
 }
+
+/// Asks the wrapper only whether it can run. Git never passes it.
+const PROBE: &str = "--croft-probe";
 
 /// The setting that names the signing program and the program it names, or
 /// `None` for ssh signing, which asks for a passphrase its own way.
@@ -899,6 +918,33 @@ mod tests {
         git.wait().unwrap();
         assert!(ended);
         assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    /// Not even SIGKILL ends a process stuck in the kernel, and the wrapper
+    /// then never finishes either. The editor must come back all the same.
+    #[test]
+    fn a_cancel_gives_up_on_a_signer_that_cannot_be_killed() {
+        // Above any real process number.
+        const WRAPPER: libc::pid_t = 2_000_000_000;
+        let (finished, _ui) = mpsc::channel();
+        let mut signing = Signing::new(WRAPPER);
+        signing.list = || {
+            let stuck = Process {
+                parent: WRAPPER,
+                group: 0,
+            };
+            Some(Processes::from([(WRAPPER + 1, stuck)]))
+        };
+        signing.lease = Some(Lease {
+            _finished: finished,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        let start = Instant::now();
+        while !signing.may_end(false) {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(start.elapsed() > CANCEL_GRACE + KILL_GRACE);
     }
 
     /// A commit that needs no prompt must not fail for want of a folder to

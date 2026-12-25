@@ -781,6 +781,10 @@ impl App {
                 );
             }
             InputPurpose::CreateTagMessage { name } => {
+                // Keep what was typed until the tag can be made.
+                if self.git_net_busy() {
+                    return;
+                }
                 self.close_input_prompt();
                 self.spawn_scm_op("tag", "Created tag", "Create tag", move |root| {
                     let message = (!value.is_empty()).then_some(value.as_str());
@@ -788,6 +792,10 @@ impl App {
                 });
             }
             InputPurpose::CreateTagAt { target } => {
+                // Keep what was typed until the tag can be made.
+                if self.git_net_busy() {
+                    return;
+                }
                 self.close_input_prompt();
                 self.spawn_scm_op("tag (at)", "Created tag", "Create tag", move |root| {
                     crate::git::create_tag_at(root, &value, &target)

@@ -1645,6 +1645,26 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
     );
     git_ok(tmp.path(), &["tag", "-d", "v9.9.9"]);
 
+    // While another Git job runs the prompt keeps what was typed.
+    app.dispatch_scm_action(ScmAction::CreateTag);
+    append_and_submit_prompt(&mut app, "v0.1");
+    let (_running, rx) = std::sync::mpsc::channel();
+    app.git_net_job = Some((String::from("clone"), tmp.path().to_path_buf(), rx));
+    append_and_submit_prompt(&mut app, "Drafted");
+    assert_eq!(app.status, "Git: clone is still running");
+    assert!(app.input_prompt.is_some());
+    app.git_net_job = None;
+    app.submit_input_prompt();
+    wait_for_git_net(&mut app);
+    assert_eq!(
+        git_stdout(
+            tmp.path(),
+            &["tag", "-l", "--format=%(contents:subject)", "v0.1"]
+        ),
+        "Drafted"
+    );
+    git_ok(tmp.path(), &["tag", "-d", "v0.1"]);
+
     // Annotated tag, pushed to bare origin.
     app.dispatch_scm_action(ScmAction::CreateTag);
     append_and_submit_prompt(&mut app, "v1.0");
