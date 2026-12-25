@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software"
-version = "0.2.311"
+version = "0.2.312"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-core"
-version = "0.2.311"
+version = "0.2.312"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-formats"
-version = "0.2.311"
+version = "0.2.312"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-lang"
-version = "0.2.311"
+version = "0.2.312"
 dependencies = [
  "anyhow",
  "async-lsp",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-ts-pack"
-version = "0.2.311"
+version = "0.2.312"
 dependencies = [
  "cc",
  "tree-sitter-bash",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-widgets"
-version = "0.2.311"
+version = "0.2.312"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

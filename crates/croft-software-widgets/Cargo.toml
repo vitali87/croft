@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-widgets"
-version = "0.2.311"
+version = "0.2.312"
 edition = "2024"
 description = "Interactive ratatui UI widgets, test runner views, notebook controller, and terminal pane host for croft-software"
 license = "MIT"

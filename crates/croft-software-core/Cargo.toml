@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-core"
-version = "0.2.311"
+version = "0.2.312"
 edition = "2024"
 description = "Core foundational primitives, process runner, git, session host, and collaboration layer for croft-software"
 license = "MIT"
