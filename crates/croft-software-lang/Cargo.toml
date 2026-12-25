@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-lang"
-version = "0.2.310"
+version = "0.2.311"
 edition = "2024"
 description = "LSP, DAP, SARIF, tree-sitter highlighting, Markdown, search, themes, preferences, and CodeQL engines for croft-software"
 license = "MIT"
