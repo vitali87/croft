@@ -177,9 +177,7 @@ impl Terminal {
             ),
             _ => (
                 "gpg.openpgp.program",
-                config(root, "gpg.openpgp.program")?
-                    .or(config(root, "gpg.program")?)
-                    .unwrap_or_else(|| "gpg".into()),
+                openpgp_program(root)?.unwrap_or_else(|| "gpg".into()),
             ),
         };
         let scratch = Scratch(crate::paths::create_fresh_private_scratch("croft-sign")?);
@@ -286,9 +284,38 @@ exit "$status"
 
 fn config(root: &Path, key: &str) -> io::Result<Option<OsString>> {
     use std::os::unix::ffi::OsStringExt;
-    let mut out = Git::new()
+    let out = config_output(root, &["--get", key])?;
+    Ok(out.map(|mut value| {
+        if value.last() == Some(&0) {
+            value.pop();
+        }
+        OsString::from_vec(value)
+    }))
+}
+
+/// `gpg.program` is another name for `gpg.openpgp.program`, not a fallback:
+/// Git takes whichever was set last, so a repository's `gpg.program`
+/// overrides a user's `gpg.openpgp.program`.
+fn openpgp_program(root: &Path) -> io::Result<Option<OsString>> {
+    use std::os::unix::ffi::OsStrExt;
+    let pattern = r"^gpg\.(openpgp\.)?program$";
+    let out = config_output(root, &["--get-regexp", pattern])?.unwrap_or_default();
+    // Each entry is the key, a newline, the value and a NUL.
+    Ok(out
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let newline = entry.iter().position(|byte| *byte == b'\n')?;
+            Some(OsStr::from_bytes(&entry[newline + 1..]).to_owned())
+        })
+        .next_back())
+}
+
+/// What `git config -z` prints for `query`, `None` when nothing is set.
+fn config_output(root: &Path, query: &[&str]) -> io::Result<Option<Vec<u8>>> {
+    let out = Git::new()
         .at(root)
-        .args(["config", "-z", "--get", key])
+        .args(["config", "-z"])
+        .args(query)
         .never_prompting()
         .into_command()
         .output()?;
@@ -300,10 +327,7 @@ fn config(root: &Path, key: &str) -> io::Result<Option<OsString>> {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         ));
     }
-    if out.stdout.last() == Some(&0) {
-        out.stdout.pop();
-    }
-    Ok(Some(OsString::from_vec(out.stdout)))
+    Ok(Some(out.stdout))
 }
 
 /// Read repository, user and conditional Git settings with Git's own
@@ -367,6 +391,22 @@ mod tests {
         assert!(!needs_terminal(dir, &["rebase", "--abort"], tty));
         assert!(!needs_terminal(dir, &["tag", "v1"], tty));
         assert!(!needs_terminal(dir, &["push"], tty));
+    }
+
+    #[test]
+    fn the_openpgp_program_set_last_wins_under_either_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git_init_with_identity(dir);
+        git_ok(dir, &["config", "gpg.openpgp.program", "/wide/gpg"]);
+        assert_eq!(openpgp_program(dir).unwrap().unwrap(), "/wide/gpg");
+        git_ok(dir, &["config", "gpg.program", "/repo/gpg"]);
+        assert_eq!(openpgp_program(dir).unwrap().unwrap(), "/repo/gpg");
+        git_ok(dir, &["config", "--unset", "gpg.program"]);
+        git_ok(dir, &["config", "--unset", "gpg.openpgp.program"]);
+        git_ok(dir, &["config", "gpg.program", "/repo/gpg"]);
+        git_ok(dir, &["config", "gpg.openpgp.program", "/named/gpg"]);
+        assert_eq!(openpgp_program(dir).unwrap().unwrap(), "/named/gpg");
     }
 
     #[test]
