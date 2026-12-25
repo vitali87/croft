@@ -7686,6 +7686,14 @@ fn branch_picker_merges_the_fetched_upstream_even_with_a_local_copy() {
         );
         assert!(!picker.branches.iter().any(|b| b.display.ends_with("/HEAD")));
         if action == ScmAction::Merge {
+            // A clone running elsewhere puts it off and keeps the choice.
+            let (_running, rx) = std::sync::mpsc::channel();
+            app.git_net_job = Some((String::from("clone"), clone.clone(), rx));
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            assert_eq!(app.status, "Git: clone is still running");
+            assert!(app.branch_picker.is_some());
+            app.git_net_job = None;
             app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
                 .unwrap();
         } else {

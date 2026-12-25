@@ -328,7 +328,15 @@ impl Signing {
         // Listed afresh each time: a signer can start another process while
         // it is being cancelled.
         let left = self.signer_processes();
-        if (finished && left.is_empty()) || since > CANCEL_GRACE + KILL_GRACE {
+        if finished && left.is_empty() {
+            return true;
+        }
+        if since > CANCEL_GRACE + KILL_GRACE {
+            if !finished {
+                // It may only have been slow, and must not start the signer
+                // once the editor has the terminal back.
+                signal_process(self.wrapper, libc::SIGKILL);
+            }
             return true;
         }
         let signal = if since < CANCEL_GRACE {
@@ -945,6 +953,24 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(start.elapsed() > CANCEL_GRACE + KILL_GRACE);
+    }
+
+    /// A wrapper too slow to have started the signer before the wait ended
+    /// must not start it on a terminal the editor has taken back.
+    #[test]
+    fn a_wrapper_that_never_got_going_ends_with_the_cancel() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut wrapper = Command::new("sleep").arg("60").spawn().unwrap();
+        let (finished, _ui) = mpsc::channel();
+        let mut signing = Signing::new(libc::pid_t::try_from(wrapper.id()).unwrap());
+        signing.lease = Some(Lease {
+            _finished: finished,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        while !signing.may_end(false) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(wrapper.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     /// A commit that needs no prompt must not fail for want of a folder to
