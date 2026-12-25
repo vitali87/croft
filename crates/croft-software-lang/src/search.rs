@@ -33,10 +33,10 @@ use matcher::*;
 pub use path_filter::PathFilter;
 pub use path_filter::invalid_globs;
 pub use replace::preserve_case;
+#[cfg(test)]
+pub(crate) use replace::replace_in_file;
 use replace::*;
-pub use replace::{
-    expand_replacement, is_whole_word_match, replace_in_file, replace_in_text, trim_leading_context,
-};
+pub use replace::{expand_replacement, is_whole_word_match, replace_in_text, trim_leading_context};
 pub use walk::as_typed;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use walk::collect_matches_in_text;

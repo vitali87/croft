@@ -773,6 +773,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "sha2",
  "shlex",
  "similar",
  "tar",

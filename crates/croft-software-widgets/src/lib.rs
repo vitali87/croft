@@ -17,15 +17,15 @@ pub(crate) use croft_software_core::{
 };
 pub(crate) use croft_software_formats::{
     agent_lane, agents, ansi_backend, archive, code_lens, dependencies, docx, emmet, file_ref,
-    fleet, hex, iterm2_inline, live_run, media, merge, merge_editor, notebook_kernel, pdf,
+    fleet, hex, history, iterm2_inline, live_run, media, merge, merge_editor, notebook_kernel, pdf,
     port_detect, pr_review, provenance, rewind, sheet, sqlite_view, svg, triggers, undo_rebase,
 };
 pub(crate) use croft_software_lang::{
     agent_approval, ansi_text, codeql_ast, codeql_db, codeql_evallog, codeql_model, codeql_query,
-    codeql_variant, config_layers, config_sync, dap, find, highlight, i18n, icons, inline_complete,
-    log_view, lsp, markdown, node, notebook_edit, prefs, problem_matchers, sarif, search,
-    settings_editor, settings_table, symbol_range, theme, view_ipc, voice, vscode_extensions,
-    zoxide,
+    codeql_variant, config_layers, config_sync, dap, find, guarded_replace, highlight, i18n, icons,
+    inline_complete, log_view, lsp, markdown, node, notebook_edit, prefs, problem_matchers, sarif,
+    search, settings_editor, settings_table, symbol_range, theme, view_ipc, voice,
+    vscode_extensions, zoxide,
 };
 #[cfg(test)]
 pub(crate) use croft_software_lang::{import_vscode, mcp, outline_syntax};

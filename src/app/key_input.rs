@@ -511,6 +511,12 @@ impl App {
                 self.copy_into_new_window(self.editor.active_index());
                 true
             }
+            // Cmd+K Cmd+Z: undo the most recent Search Replace All (#983). Must
+            // precede the plain Cmd+K Z (Zen Mode) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'z') => {
+                self.undo_last_replace_all();
+                true
+            }
             // Cmd+K Z: toggle Zen Mode (VS Code's binding).
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'z') => {
                 self.toggle_zen_mode();

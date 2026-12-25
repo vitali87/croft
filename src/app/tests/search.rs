@@ -1652,6 +1652,493 @@ fn replace_all_names_external_links_and_rechecks_targets_on_confirmation() {
     assert!(app.status.contains("outside the workspace"));
 }
 
+/// #983: Search Replace All must leave every rewritten file recoverable:
+/// 1) a labelled kept snapshot is written to local history (TIMELINE) before
+///    each file is rewritten on disk, even when an older unlabelled save held
+///    identical bytes;
+/// 2) open clean tabs reloaded after Replace All keep an undo step for Ctrl+Z;
+/// 3) one-shot `Search: Undo Replace All` (palette + Search header action)
+///    restores open and closed files that still hold the replaced text while
+///    skipping files modified since or carrying unsaved edits.
+#[test]
+fn search_replace_all_snapshots_local_history_preserves_undo_and_supports_one_shot_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let open_file = tmp.path().join("open.py");
+    let closed_file = tmp.path().join("closed.py");
+    let modified_file = tmp.path().join("later.py");
+    std::fs::write(&open_file, "def greet(name):\n    return name\n").unwrap();
+    std::fs::write(&closed_file, "def calc(val):\n    return val\n").unwrap();
+    std::fs::write(&modified_file, "def keep(arg):\n    return arg\n").unwrap();
+
+    // Seed an older unlabelled snapshot with the exact pre-replace text so we
+    // prove Replace All still records a fresh labelled TIMELINE checkpoint.
+    crate::history::record_in(
+        hist.path(),
+        &open_file,
+        b"def greet(name):\n    return name\n",
+        1_000,
+    )
+    .unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.open_pinned(&open_file).unwrap();
+
+    // Before Replace All, Undo Replace All is hidden from Command Palette so
+    // the empty-state command list is unchanged.
+    app.open_command_palette();
+    assert!(
+        !app.command_palette
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|i| i.title() == "Search: Undo Replace All"),
+        "Undo Replace All should be hidden until a Replace All has run"
+    );
+    app.close_command_palette();
+
+    // Run regex Replace All: `def (\w+)\((\w+)` -> `def ${1}_v2($2`
+    app.search.root = tmp.path().to_path_buf();
+    app.search.opts.use_regex = true;
+    app.search.query = String::from(r"def (\w+)\((\w+)");
+    app.search.replace = String::from("def ${1}_v2($2");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((3, 3, 0)));
+    app.confirm_pending_replace_all();
+
+    // 1. All three files were rewritten on disk, and each got a labelled kept
+    //    local-history snapshot of its exact pre-replace bytes.
+    assert_eq!(
+        std::fs::read_to_string(&open_file).unwrap(),
+        "def greet_v2(name):\n    return name\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&closed_file).unwrap(),
+        "def calc_v2(val):\n    return val\n"
+    );
+    for (path, expected_before) in [
+        (
+            &open_file,
+            b"def greet(name):\n    return name\n".as_slice(),
+        ),
+        (&closed_file, b"def calc(val):\n    return val\n".as_slice()),
+        (
+            &modified_file,
+            b"def keep(arg):\n    return arg\n".as_slice(),
+        ),
+    ] {
+        let snaps = crate::history::entries_in(hist.path(), path);
+        assert!(
+            !snaps.is_empty(),
+            "expected pre-replace local-history snapshot for {}",
+            path.display()
+        );
+        assert_eq!(std::fs::read(&snaps[0].file).unwrap(), expected_before);
+        let rows = crate::history::to_timeline_entries(&snaps, super::now_millis());
+        // Neither text typed is kept with the snapshot.
+        assert_eq!(rows[0].summary, "Before Replace All");
+    }
+
+    // 2. Ctrl+Z in the reloaded open tab restores the old text, and redo puts
+    //    the replaced text back (leaving the tab clean again for batch undo).
+    assert_eq!(app.editor.lines[0], "def greet_v2(name):");
+    assert!(
+        app.editor.undo(),
+        "open tab should carry an undo step across Replace All"
+    );
+    assert_eq!(app.editor.lines[0], "def greet(name):");
+    assert!(app.editor.redo());
+    app.editor.dirty = false;
+
+    // 3. Command Palette now exposes `Search: Undo Replace All`, and Search
+    //    header renders the clickable Undo Replace All icon with tooltip.
+    app.open_command_palette();
+    assert!(
+        app.command_palette
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .any(|i| i.title() == "Search: Undo Replace All"),
+        "Undo Replace All should appear in Command Palette after Replace All"
+    );
+    app.close_command_palette();
+
+    app.set_sidebar_view(SidebarView::Search);
+    let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 32, 16));
+    app.search.draw(
+        &crate::widgets::view_cx::ViewCx {
+            focused: true,
+            theme: app.theme,
+            pointer: None,
+        },
+        ratatui::layout::Rect::new(0, 0, 32, 16),
+        &mut buf,
+    );
+    assert_ne!(app.search.undo_replace_all_x, 0);
+    assert_eq!(
+        app.search
+            .tooltip_at(app.search.undo_replace_all_x, app.search.undo_replace_all_y),
+        Some("Undo Replace All")
+    );
+
+    // Edit `later.py` on disk after Replace All — Undo Replace All must NOT
+    // clobber that newer edit, while still restoring open.py and closed.py.
+    std::fs::write(&modified_file, "def keep_v2(arg):\n    return arg + 1\n").unwrap();
+
+    app.run_command(crate::widgets::command_palette::Command::SearchUndoReplaceAll);
+    assert_eq!(
+        std::fs::read_to_string(&open_file).unwrap(),
+        "def greet(name):\n    return name\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&closed_file).unwrap(),
+        "def calc(val):\n    return val\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&modified_file).unwrap(),
+        "def keep_v2(arg):\n    return arg + 1\n",
+        "Undo Replace All must never overwrite files changed since Replace All"
+    );
+    assert_eq!(app.editor.lines[0], "def greet(name):");
+    assert!(
+        app.status.contains("restored 2 file(s)") && app.status.contains("later.py"),
+        "status should summarize restored and skipped files; got {:?}",
+        app.status
+    );
+    assert!(
+        app.search.last_replace_all.is_none(),
+        "Undo Replace All is one-shot and clears after running"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_replace_all_checks_dirty_aliases_redirects_and_snapshot_contents() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let files = ["good", "dirty", "moved", "damaged", "changed"].map(|s| dir.join(s));
+    for file in &files {
+        std::fs::write(file, b"start\nend\n").unwrap();
+    }
+    let alias = dir.join("alias");
+    symlink(&files[1], &alias).unwrap();
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.search.opts.use_regex = true;
+    app.search.query = r"start\nend".into();
+    app.search.replace = "done".into();
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((5, 5, 0)));
+    app.confirm_pending_replace_all();
+    app.editor.open_pinned(&alias).unwrap();
+    app.editor.dirty = true;
+    let outside = tmp.path().join("external");
+    std::fs::write(&outside, b"done\n").unwrap();
+    std::fs::remove_file(&files[2]).unwrap();
+    symlink(&outside, &files[2]).unwrap();
+    let snap = &crate::history::entries_in(hist.path(), &files[3])[0].file;
+    std::fs::write(snap, b"bad").unwrap();
+    std::fs::write(&files[4], b"edit\n").unwrap();
+
+    app.undo_last_replace_all();
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"start\nend\n");
+    assert_eq!(std::fs::read(&files[1]).unwrap(), b"done\n");
+    assert!(files[2].is_symlink());
+    assert_eq!(std::fs::read(outside).unwrap(), b"done\n");
+    assert_eq!(std::fs::read(&files[3]).unwrap(), b"done\n");
+    assert_eq!(std::fs::read(&files[4]).unwrap(), b"edit\n");
+    assert!(app.status.contains("restored 1 file"), "{}", app.status);
+}
+
+/// #983: when a file is opened through a symlink alias, Replace All checkpoints
+/// the canonical target, invalidates the active aliased tab's TIMELINE cache,
+/// and surfaces the labelled checkpoint through `entries_in` and
+/// `open_timeline_diff` using the editor's aliased path.
+#[cfg(unix)]
+#[test]
+fn replace_all_checkpoint_is_visible_and_openable_in_timeline_for_aliased_tab() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let real = dir.join("real.py");
+    let alias = dir.join("alias.py");
+    std::fs::write(&real, "def alpha():\n    return 1\n").unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.editor.open_pinned(&alias).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(alias.as_path()));
+    app.timeline_fetched = Some(alias.clone());
+
+    app.search.query = String::from("alpha");
+    app.search.replace = String::from("beta");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+
+    assert!(
+        app.timeline_fetched.is_none(),
+        "TIMELINE cache for an aliased active tab must invalidate after Replace All"
+    );
+    let snaps = crate::history::entries_in(hist.path(), &alias);
+    assert_eq!(snaps.len(), 1, "aliased tab must see canonical checkpoint");
+    let rows = crate::history::to_timeline_entries(&snaps, super::now_millis());
+    assert_eq!(rows[0].summary, "Before Replace All");
+
+    app.open_timeline_diff(alias.clone(), rows[0].short_hash.clone());
+    assert!(
+        app.history_restore.is_some(),
+        "opening the checkpoint from TIMELINE via the aliased path must load the snapshot; status={:?}",
+        app.status
+    );
+    assert_eq!(
+        app.history_restore.as_ref().unwrap().2,
+        b"def alpha():\n    return 1\n"
+    );
+
+    // Retargeting the symlink after TIMELINE loaded must refuse to open or
+    // restore another target's snapshot that happens to share the timestamp.
+    let other = dir.join("other.py");
+    std::fs::write(&other, "def other():\n    return 2\n").unwrap();
+    let other_canon = other.canonicalize().unwrap();
+    let snap_ms = snaps[0].millis;
+    crate::history::record_kept_labeled_in(
+        hist.path(),
+        &other_canon,
+        b"other snapshot\n",
+        snap_ms,
+        "Before Replace All",
+    )
+    .unwrap();
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_target = Some(real.canonicalize().unwrap());
+    std::fs::remove_file(&alias).unwrap();
+    symlink(&other, &alias).unwrap();
+
+    // Armed restore for the old target must refuse once the link retargets.
+    app.restore_history_snapshot();
+    assert!(
+        app.status.contains("target changed"),
+        "restore must refuse retargeted symlink; status={:?}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read(&other).unwrap(),
+        b"def other():\n    return 2\n"
+    );
+
+    // Reopening the stale TIMELINE row must also refuse instead of loading `other`'s snapshot,
+    // and clear stale rows so an in-flight refresh for `other` cannot accept a click before
+    // the replacement rows land.
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_target = Some(real.canonicalize().unwrap());
+    app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
+    assert!(app.history_restore.is_none());
+    assert!(app.timeline_target.is_none());
+    assert!(
+        app.status.contains("target changed"),
+        "stale TIMELINE row must refuse retargeted symlink; status={:?}",
+        app.status
+    );
+    app.timeline_fetched = Some(alias.clone());
+    app.timeline_fetch = Some(
+        crate::jobs::Job::spawn("test-timeline-pending", crate::jobs::Start::Now, || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            (PathBuf::new(), None, Vec::new())
+        })
+        .unwrap(),
+    );
+    app.open_timeline_diff(alias.clone(), format!("local:{snap_ms}"));
+    assert!(
+        app.history_restore.is_none(),
+        "click while new target's TIMELINE fetch is still in flight must be rejected"
+    );
+    app.timeline_fetch = None;
+}
+
+/// #983: hard-linked files in one Replace All batch are treated as a single
+/// subject, an out-of-workspace hard link never suppresses an eligible
+/// workspace hard link, and neither Replace All nor Undo writes a hard-linked
+/// file (no safe swap reaches every name). Undo leaves external saves alone,
+/// skips busy-locked files without blocking, and keeps busy and failed ones
+/// for a retry.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn replace_all_deduplicates_hard_links_and_guarded_undo_preserves_external_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let link_a = dir.join("a.txt");
+    let link_b = dir.join("b.txt");
+    let race_file = dir.join("race.txt");
+    let outside_link = tmp.path().join("outside_hard.txt");
+    let inside_link = dir.join("inside_hard.txt");
+    std::fs::write(&link_a, "foo_1 foo_2\n").unwrap();
+    std::fs::hard_link(&link_a, &link_b).unwrap();
+    std::fs::write(&race_file, "foo_3\n").unwrap();
+    std::fs::write(&outside_link, "foo_4\n").unwrap();
+    std::fs::hard_link(&outside_link, &inside_link).unwrap();
+
+    let mut app = App::new(dir.clone()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.search.query = String::from("foo");
+    app.search.replace = String::from("foo_next");
+    app.search.run_query();
+    // Prepend an out-of-workspace hit sharing inside_link's inode: the outside
+    // hit must be skipped without suppressing the eligible workspace hit.
+    let mut outside_hit = app
+        .search
+        .hits
+        .iter()
+        .find(|h| h.path == inside_link)
+        .expect("inside_link hit")
+        .clone();
+    outside_hit.path = outside_link.clone();
+    app.search.hits.insert(0, outside_hit);
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    // Both workspace hard links share one inode: counted once alongside
+    // race.txt and inside_link (3 eligible files), while outside_link counts as 1 skipped.
+    assert_eq!(app.pending_replace_all, Some((4, 3, 1)));
+    app.confirm_pending_replace_all();
+    for link in [&link_a, &link_b] {
+        assert_eq!(std::fs::read_to_string(link).unwrap(), "foo_1 foo_2\n");
+    }
+    assert_eq!(std::fs::read_to_string(&inside_link).unwrap(), "foo_4\n");
+    assert_eq!(std::fs::read_to_string(&race_file).unwrap(), "foo_next_3\n");
+    assert!(app.status.contains("other hard links"), "{}", app.status);
+
+    // With their other names gone they are ordinary files, until one gets
+    // another name before Undo.
+    std::fs::remove_file(&link_b).unwrap();
+    std::fs::remove_file(&outside_link).unwrap();
+    std::fs::write(&race_file, "foo_3\n").unwrap();
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n"
+    );
+    std::fs::hard_link(&link_a, &link_b).unwrap();
+
+    // An external atomic-rename save on race.txt before Undo runs, and a lock
+    // on inside_link.
+    let tmp_ext = dir.join(".ext-save");
+    std::fs::write(&tmp_ext, "external save\n").unwrap();
+    std::fs::rename(&tmp_ext, &race_file).unwrap();
+    let locker = std::fs::File::open(&inside_link).unwrap();
+    locker.lock().unwrap();
+
+    app.undo_last_replace_all();
+    for link in [&link_a, &link_b] {
+        assert_eq!(
+            std::fs::read_to_string(link).unwrap(),
+            "foo_next_1 foo_next_2\n"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&race_file).unwrap(),
+        "external save\n",
+        "guarded undo must never overwrite an externally saved file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n",
+        "busy locked file must be skipped without blocking"
+    );
+    assert!(
+        app.status.contains("restored 0 file")
+            && app.status.contains("race.txt")
+            && app.status.contains("other hard links")
+            && app.status.contains("busy/locked"),
+        "status={:?}",
+        app.status
+    );
+    // A process another test forks can hold a copy of the handle a moment
+    // longer, so closing this one may not release the lock at once.
+    locker.unlock().unwrap();
+
+    // A restore that fails changes nothing and can be retried too.
+    crate::guarded_replace::test_hooks::with_before_swap(
+        |_| Err(std::io::Error::other("disk trouble")),
+        || app.undo_last_replace_all(),
+    );
+    assert!(app.status.contains("could not restore"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&inside_link).unwrap(),
+        "foo_next_4\n"
+    );
+
+    app.undo_last_replace_all();
+    assert_eq!(std::fs::read_to_string(&inside_link).unwrap(), "foo_4\n");
+    assert!(app.search.last_replace_all.is_none());
+}
+
+/// #983: a save landing after the last check of Replace All, or of its Undo,
+/// stays on disk and is not reported as replaced or restored.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn replace_all_and_undo_keep_a_save_that_lands_after_their_last_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "foo\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_owned();
+    app.search.query = String::from("foo");
+    app.search.replace = String::from("bar");
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    let save_first = |text: &'static str| {
+        let mut saved = false;
+        move |target: &Path| {
+            if !std::mem::replace(&mut saved, true) {
+                std::fs::write(target, text)?;
+            }
+            Ok(())
+        }
+    };
+    app.run_search_replace_all();
+    crate::guarded_replace::test_hooks::with_before_swap(save_first("foo two\n"), || {
+        app.confirm_pending_replace_all()
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo two\n");
+    assert!(app.status.contains("could not rewrite"), "{}", app.status);
+    assert!(app.search.last_replace_all.is_none());
+
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    app.confirm_pending_replace_all();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar two\n");
+    crate::guarded_replace::test_hooks::with_before_swap(save_first("new\n"), || {
+        app.undo_last_replace_all()
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
+    assert!(
+        app.status.contains("restored 0 file") && app.status.contains("a.txt"),
+        "{}",
+        app.status
+    );
+}
+
 /// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
 /// tab (or non-UTF-8 file), the dirty file stays untouched on disk, the open
 /// clean tab reloads immediately as part of Replace All, a subsequent

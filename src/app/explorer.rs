@@ -411,6 +411,10 @@ pub(super) fn zoxide_jump_status(jump: &crate::widgets::zoxide_jump::ZoxideJump)
     format!("Jump: {}", msg.lines().next().unwrap_or_default())
 }
 
+/// What a TIMELINE lookup brings back: the file, the canonical target its rows
+/// are for (`None` when a link in it moved on during the lookup), and the rows.
+pub(super) type TimelineFetched = (PathBuf, Option<PathBuf>, Vec<crate::git::FileHistoryEntry>);
+
 impl App {
     /// The Explorer's right-click menu (see [`build_tree_context_menu_items`]),
     /// with the viewer row read from the extensions under the app's config
@@ -870,12 +874,21 @@ impl App {
                                 // history only exists inside the workspace, but
                                 // snapshots are path-keyed and repo-free, so a
                                 // file outside the root still lists its versions.
+                                let resolved = crate::history::resolved_path(&abs);
                                 let commits = rel
                                     .map(|rel| crate::git::file_history(&root, &rel, 50))
                                     .unwrap_or_default();
-                                let snaps = crate::history::entries_in(&history_root, &abs);
+                                let snaps = crate::history::entries_in_resolved(
+                                    &history_root,
+                                    &abs,
+                                    &resolved,
+                                );
                                 let entries = crate::history::merged_timeline(commits, &snaps, now);
-                                (path, entries)
+                                // A link that moved on meanwhile is listed
+                                // again. Asked here, as the first frame can
+                                // wait for neither (#983).
+                                let settled = crate::history::resolved_path(&abs) == resolved;
+                                (path, settled.then_some(resolved), entries)
                             },
                         );
                         // A lookup still running, for this file or the one
@@ -884,6 +897,7 @@ impl App {
                             Ok(job) => self.timeline_fetch = Some(job),
                             Err(e) => {
                                 self.timeline_fetch = None;
+                                self.timeline_target = None;
                                 self.timeline.set_failed();
                                 self.status = format!("Could not load the file's history: {e}");
                             }
@@ -893,6 +907,7 @@ impl App {
                 None => {
                     if self.timeline_fetched.is_some() {
                         self.timeline_fetched = None;
+                        self.timeline_target = None;
                         self.timeline_fetch = None;
                         self.timeline.clear();
                         changed = true;
@@ -924,8 +939,12 @@ impl App {
         // look at its history again, which now holds the snapshot and who
         // typed each line of it (#2925).
         while let Ok(path) = self.history_done_rx.try_recv() {
-            if self.editor.path.as_deref() == Some(path.as_path()) {
+            if self.editor.path.as_deref().is_some_and(|active| {
+                active == path.as_path()
+                    || crate::history::resolved_path(active) == crate::history::resolved_path(&path)
+            }) {
                 self.timeline_fetched = None;
+                self.timeline_target = None;
                 changed = true;
             }
             for ed in self
@@ -999,13 +1018,22 @@ impl App {
         if let Some(reply) = settled {
             self.timeline_fetch = None;
             match reply {
-                Some((path, entries)) => {
-                    if self.editor.path.as_deref() == Some(path.as_path()) {
+                Some((path, resolved, entries)) => {
+                    if self.editor.path.as_deref() == Some(path.as_path())
+                        && let Some(resolved) = resolved
+                    {
+                        self.timeline_target = Some(resolved);
                         self.timeline.set_history(path, entries);
+                        changed = true;
+                    } else if self.editor.path.as_deref() == Some(path.as_path()) {
+                        self.timeline_fetched = None;
+                        self.timeline_target = None;
+                        self.timeline.clear();
                         changed = true;
                     }
                 }
                 None => {
+                    self.timeline_target = None;
                     self.timeline.set_failed();
                     changed = true;
                 }
@@ -1147,6 +1175,7 @@ impl App {
         // Disarm first: every early exit below must leave "Restore Snapshot"
         // pointing at nothing, never at whatever snapshot was viewed before.
         self.history_restore = None;
+        self.history_restore_target = None;
         let rel = match path.strip_prefix(&self.tree.root) {
             Ok(r) => r.to_string_lossy().into_owned(),
             Err(_) => path.display().to_string(),
@@ -1154,9 +1183,38 @@ impl App {
         // A local-history row: diff the snapshot against the working file and
         // remember it so "Restore Snapshot" can write it back.
         if let Some(millis) = crate::history::snapshot_millis(&hash) {
-            let Some(snap_file) =
-                crate::history::snapshot_file_in(&self.history_root, &path, millis)
-            else {
+            let current_target = crate::history::resolved_path(&path);
+            if self.timeline_fetched.as_deref() == Some(path.as_path())
+                && self
+                    .timeline_target
+                    .as_deref()
+                    .is_some_and(|listed| listed != current_target.as_path())
+            {
+                self.timeline_fetched = None;
+                self.timeline_target = None;
+                self.timeline_fetch = None;
+                self.timeline.clear();
+                self.status = String::from("File target changed; refresh TIMELINE");
+                return;
+            }
+            if self.timeline_fetched.as_deref() == Some(path.as_path())
+                && self.timeline_fetch.is_some()
+                && self.timeline_target.is_none()
+            {
+                self.status = String::from("TIMELINE is still refreshing; try again once loaded");
+                return;
+            }
+            // The very snapshot the row was made from, when the row says so.
+            let snap_file = crate::history::snapshot_file_of_row(&self.history_root, &hash)
+                .unwrap_or_else(|| {
+                    crate::history::snapshot_file_in_resolved(
+                        &self.history_root,
+                        &path,
+                        &current_target,
+                        millis,
+                    )
+                });
+            let Some(snap_file) = snap_file else {
                 self.status = String::from("Snapshot no longer available");
                 return;
             };
@@ -1180,7 +1238,10 @@ impl App {
                 return;
             }
             self.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft { left_text: text });
+            self.history_restore_seats =
+                crate::history::seats_beside(&snap_file).unwrap_or_default();
             self.history_restore = Some((path, millis, content));
+            self.history_restore_target = Some(current_target);
             self.focus_pane(Pane::Editor);
             self.status = format!("Showing {rel} at a local snapshot");
             return;
@@ -1223,10 +1284,25 @@ impl App {
     /// contents back to the file and reload the buffer. Reachable from the
     /// Command Palette once a snapshot diff is open (which records the target).
     pub(super) fn restore_history_snapshot(&mut self) {
-        let Some((file, millis, content)) = self.history_restore.clone() else {
+        let Some((file, _, content)) = self.history_restore.clone() else {
             self.status = String::from("Open a local snapshot from the TIMELINE first");
             return;
         };
+        let current_target = crate::history::resolved_path(&file);
+        if self
+            .history_restore_target
+            .as_deref()
+            .is_some_and(|expected| current_target != expected)
+        {
+            self.history_restore = None;
+            self.history_restore_target = None;
+            self.timeline_fetched = None;
+            self.timeline_target = None;
+            self.timeline_fetch = None;
+            self.timeline.clear();
+            self.status = String::from("Restore cancelled: file target changed");
+            return;
+        }
         // What is on disk now is kept first: it may never have been
         // snapshotted (an agent's write, a checkout), and the restore
         // overwrites it. Refused if it cannot be kept.
@@ -1246,9 +1322,10 @@ impl App {
         // restore records below. No open tab's map can serve instead: a
         // reverted tab has just had its map cleared, and an unreverted one
         // still describes the text the restore replaced. A snapshot with no
-        // sidecar restores every line unknown, which is what it knows.
-        let seats =
-            crate::history::seats_for(&self.history_root, &file, millis).unwrap_or_default();
+        // sidecar restores every line unknown, which is what it knows. They
+        // were read along with the snapshot: by now it may be pruned, and
+        // another one of that time and text have seats of its own (#983).
+        let seats = self.history_restore_seats.clone();
         // If that file is the active tab (the snapshot diff opened it), reload
         // so the editor shows the restored contents and the disk stamp resyncs.
         // `holds_exactly` re-checks rather than assuming the reload landed the
@@ -1334,7 +1411,10 @@ impl App {
         let now_visible = self.explorer_views.toggle(view);
         if now_visible {
             match view {
-                ExplorerView::Timeline => self.timeline_fetched = None,
+                ExplorerView::Timeline => {
+                    self.timeline_fetched = None;
+                    self.timeline_target = None;
+                }
                 ExplorerView::Dependencies => self.invalidate_dependencies(),
                 _ => {}
             }

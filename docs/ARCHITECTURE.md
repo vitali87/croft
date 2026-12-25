@@ -281,7 +281,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── live_run.rs           Python Live Run, its worker and its line-by-line report. `assets/live_run/instrument.py` records attribute and subscript assignments from the right-hand value after a successful store, without invoking a getter.
 │       ├── hex.rs                hex viewer/editor core and the routing fallback for files the text heuristic rejects; pure state + windowed file IO, never loads the file whole
 │       ├── archive.rs            archive browser core: zip-based packages (zip/jar/whl/apk/vsix/epub/...) and tar/tar.gz/tar.xz/tar.bz2/tar.zst member listing without payload reads, size-gated before the parse; extract_member writes one member under a strictly lexical containment check; the tab is read-only
-│       ├── history.rs            local history: per-save snapshots under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
+│       ├── history.rs            local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
 │       ├── iterm2.rs             iTerm2 plist mutation helpers for fonts and Croft key mappings; forwarders are tracked in a `Croft User Keymap Forwarders` ledger and swept before inserts, only while still the exact croft forwarder
 │       ├── iterm2_inline.rs      inline-image baking pipeline and protocol dispatch (iTerm2 OSC 1337 / Kitty graphics / DEC sixel): wordmark, image and PDF previews, activity-bar icons, minimap
 │       ├── notebook_kernel.rs    Jupyter kernels for notebook cells: jupyter_client bridge (assets/jupyter/bridge.py) over JSON lines, outputs folded into the .ipynb buffer
@@ -561,7 +561,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             │   ├── fields.rs        the input fields: caret, selection, typing, focus, the Replace and details rows
             │   ├── hit_test.rs      what a click or the pointer lands on: toggles, buttons, fields, result rows
             │   ├── render.rs        drawing the panel and each input field
-            │   ├── replace.rs       Replace All counts and writes each resolved target once, skipping dirty files and paths outside the workspace roots
+            │   ├── replace.rs       Replace All checkpoints each resolved target before writing and verifies both versions before Undo, skipping dirty files and paths outside the workspace roots
             │   ├── results.rs       the results list: hits in order, counts, selection, scrolling, the mode toggles
             │   ├── tests.rs         the Search view's own tests
             ├── shortcuts.rs     F1 shortcuts modal: every binding grouped by pane, scrollable
@@ -1770,7 +1770,7 @@ A read-only preview for docx and odt. Both are zip+XML, so the walker emits mark
 
 ### history.rs
 
-Local history: per-save snapshots under `~/.config/croft/history`, FNV-keyed with legacy-key migration, stored as raw bytes so any encoding round-trips, deduped and capped. It merges into the Explorer TIMELINE beside git commits (out-of-root files list snapshots only) and backs snapshot diff and restore. Recording runs off the render thread.
+Local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history`, FNV-keyed with legacy-key migration, stored as raw bytes so any encoding round-trips, deduped and capped. It merges into the Explorer TIMELINE beside git commits (out-of-root files list snapshots only) and backs snapshot diff and restore. Recording runs off the render thread.
 
 **Saves inside a 10s merge window replace the newest entry**, the way VS Code's mergeWindow does.
 

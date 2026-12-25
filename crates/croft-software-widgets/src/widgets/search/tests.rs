@@ -1021,6 +1021,29 @@ fn replace_all_and_query_whitespace_handling() {
     );
 }
 
+#[test]
+fn replace_all_refuses_a_failed_snapshot_or_a_save_during_the_checkpoint() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("data.txt");
+    write(&file, "before\n");
+    let mut panel = SearchPanel::new(dir.path().to_path_buf());
+    panel.query = "before".into();
+    panel.replace = "after".into();
+    panel.run_query();
+    let skip = HashSet::new();
+    let report = panel.replace_all_skipping_with_snapshot(&skip, |_, _| None);
+    assert_eq!(report.no_snapshot, std::slice::from_ref(&file));
+    assert_eq!(report.replaced, 0);
+    assert_eq!(fs::read(&file).unwrap(), b"before\n");
+    let report = panel.replace_all_skipping_with_snapshot(&skip, |path, _| {
+        write(path, "edited\n");
+        Some(5)
+    });
+    assert_eq!(report.failed, std::slice::from_ref(&file));
+    assert!(report.undo_files.is_empty());
+    assert_eq!(fs::read(&file).unwrap(), b"edited\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn replace_all_deduplicates_aliases_respects_dirty_targets_and_skips_escaping_links() {
