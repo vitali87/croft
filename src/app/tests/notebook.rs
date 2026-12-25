@@ -525,7 +525,6 @@ fn notebook_kernel_recovers_from_start_error_exit_and_restart() {
     drop(requests);
     app.run_command(Command::NotebookRestart);
     assert_eq!(started.borrow().len(), 2, "a new kernel starts");
-    assert!(app.editor.notebook_running.is_empty());
     assert_eq!(app.status, "Starting kernel…");
 
     // 3) Unexpected bridge exit after Ready forgets the kernel and frees cells.
@@ -537,6 +536,7 @@ fn notebook_kernel_recovers_from_start_error_exit_and_restart() {
         })
         .unwrap();
     app.poll_notebook_kernels();
+    assert!(app.editor.notebook_running.is_empty());
     app.run_command(Command::NotebookRunAll);
     assert_eq!(app.editor.notebook_running, [0]);
     started.borrow()[1].1.send(Event::Exited).unwrap();

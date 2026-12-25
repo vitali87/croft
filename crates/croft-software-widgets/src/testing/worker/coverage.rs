@@ -268,6 +268,30 @@ pub fn refresh_coverage_install(tool: &str, root: &Path) -> Option<String> {
     coverage_install(runner, root).map(|(_, command)| command)
 }
 
+/// What `command`, an install of pytest-cov, writes to: a venv in the project,
+/// the project's own dependencies, or an environment that may be shared.
+pub fn pytest_cov_target(command: &str) -> PytestCovTarget {
+    let local = |word: &str| {
+        crate::python_env::VENV_NAMES
+            .iter()
+            .any(|name| word.strip_prefix(name) == Some("/bin/python"))
+    };
+    if command.ends_with(" add --dev pytest-cov") {
+        PytestCovTarget::Dependencies
+    } else if command.split(' ').any(local) {
+        PytestCovTarget::ProjectVenv
+    } else {
+        PytestCovTarget::External
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PytestCovTarget {
+    ProjectVenv,
+    Dependencies,
+    External,
+}
+
 /// What installs a runner's coverage tool, picked from the project's own
 /// package manager. `None` for jest, whose coverage is built in.
 pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static str, String)> {

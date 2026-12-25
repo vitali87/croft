@@ -1766,9 +1766,9 @@ pub struct App {
     /// Folders whose saved interpreter and status label wait for the first
     /// frame, since reading them touches the disk.
     python_roots_deferred: Vec<PathBuf>,
-    /// Notebooks whose kernel started under an interpreter since changed. A
-    /// restart starts them a new session.
-    stale_python_kernels: std::collections::HashSet<PathBuf>,
+    /// The interpreter each notebook's workspace had when its kernel started.
+    /// Once it has another, a restart starts the notebook a new session.
+    kernel_pythons: std::collections::HashMap<PathBuf, Option<PathBuf>>,
     /// The kernel picked for a notebook by path, and the Python it was found
     /// with: another one can have a different kernel of that name.
     picked_kernels: std::collections::HashMap<PathBuf, (String, PathBuf)>,
@@ -4198,7 +4198,7 @@ impl App {
             pending_python_interpreters: Vec::new(),
             python_picker_root: None,
             python_roots_deferred: Vec::new(),
-            stale_python_kernels: std::collections::HashSet::new(),
+            kernel_pythons: std::collections::HashMap::new(),
             picked_kernels: std::collections::HashMap::new(),
             log_highlight: !built.disable_log_highlight,
             secret_redaction: !built.disable_secret_redaction,

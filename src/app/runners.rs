@@ -529,28 +529,20 @@ impl App {
     /// Install the runner's coverage tool in a terminal pane, where its
     /// output and any prompt are visible.
     pub(super) fn install_coverage_tool(&mut self) {
+        use crate::testing::worker::{PytestCovTarget, pytest_cov_target};
         let offered = self.coverage_install.clone();
         let Some((tool, command)) = self.resolve_coverage_install() else {
             self.status = String::from("No coverage tool is missing");
             return;
         };
-        // The offer named another environment, and the one picked since may
-        // be shared with other projects: ask before writing to it (#1373).
-        let root = &self.active_test_root;
-        let shared = [
-            crate::python_env::explicit_interpreter(root),
-            crate::python_env::discovered_interpreter(root),
-            crate::python_env::user_default_interpreter(),
-        ];
-        if offered.is_some_and(|(_, offer)| offer != command)
-            && shared
-                .iter()
-                .flatten()
-                .filter_map(|py| crate::python_env::quote_path(py))
-                .any(|py| command.contains(&*py))
+        // Agreeing to one target is not agreeing to another (#1373): only a
+        // retry in the project's own venv may change its command unasked.
+        if tool == "pytest-cov"
+            && let Some((_, offer)) = offered.filter(|(_, offer)| *offer != command)
+            && let target = pytest_cov_target(&command)
+            && (target == PytestCovTarget::External || target != pytest_cov_target(&offer))
         {
-            self.status =
-                format!("The Python interpreter changed. Install again to run: {command}");
+            self.status = format!("The install target changed. Install again to run: {command}");
             return;
         }
         match crate::widgets::terminal::PtyTerminal::new(&self.active_test_root) {
@@ -1915,7 +1907,6 @@ impl App {
                     }
                 }
                 crate::python_env::set_workspace_explicit(&root, Some(path.clone()));
-                self.mark_python_kernels_stale(&root);
                 let desc = crate::python_env::describe_interpreter(
                     path.clone(),
                     crate::python_env::InterpreterSource::SavedWorkspace,
@@ -1942,7 +1933,6 @@ impl App {
                     }
                 }
                 crate::python_env::set_workspace_explicit(&root, None);
-                self.mark_python_kernels_stale(&root);
                 self.python_interpreters_by_root.remove(&root);
                 self.cache_python_status_for(&root);
                 self.restart_python_language_servers();
@@ -1952,15 +1942,6 @@ impl App {
                 self.status = String::from("Python interpreter: auto-detect");
             }
         }
-    }
-
-    /// Have the running notebooks of the workspace folder `root` start a new
-    /// session on their next restart, on the interpreter it now has.
-    fn mark_python_kernels_stale(&mut self, root: &Path) {
-        let notebooks = self.notebook_kernels.keys();
-        let owned = notebooks.filter(|p| self.notebook_root(p) == root);
-        let owned: Vec<PathBuf> = owned.cloned().collect();
-        self.stale_python_kernels.extend(owned);
     }
 
     /// Resolve a user-typed interpreter path (accepting `~/...`, relative
@@ -2719,6 +2700,8 @@ impl App {
             let session = self.start_kernel_session(&path, &kernel_name(&text), None);
             self.notebook_kernels
                 .insert(path.clone(), NotebookRun::new(session));
+            let python = self.notebook_python(&path);
+            self.kernel_pythons.insert(path.clone(), python);
         }
         let Some(run) = self.notebook_kernels.get_mut(&path) else {
             return;
@@ -2865,6 +2848,11 @@ impl App {
         self.status = String::from("Looking for installed kernels…");
     }
 
+    /// The Python the workspace has for the notebook at `path` now.
+    fn notebook_python(&self, path: &Path) -> Option<PathBuf> {
+        crate::python_env::active_project_python(self.notebook_root(path))
+    }
+
     /// The workspace folder whose Python runs the notebook at `path` (#1373).
     pub(super) fn notebook_root(&self, path: &Path) -> &Path {
         self.roots
@@ -2879,7 +2867,7 @@ impl App {
         &self,
         path: &Path,
         kernel: &str,
-        replaced: Option<crate::notebook_kernel::KernelSession>,
+        replaced: Option<crate::notebook_kernel::Stopping>,
     ) -> crate::notebook_kernel::KernelSession {
         #[cfg(test)]
         if let Some(start) = &self.kernel_start_override {
@@ -2991,7 +2979,8 @@ impl App {
         // After the one it replaces, which may itself be waiting for another
         // to stop: that one then never starts.
         run.restart_with(|old| self.start_kernel_session(&path, &spec.name, Some(old)));
-        self.stale_python_kernels.remove(&path);
+        let python = self.notebook_python(&path);
+        self.kernel_pythons.insert(path.clone(), python);
         self.editor.set_notebook_running(run.running_indices());
         self.notebook_kernels.insert(path, run);
         self.status = format!("Starting kernel {}…", spec.display);
@@ -3016,7 +3005,7 @@ impl App {
     /// bridge is gone takes neither (#878): its cells stop waiting, and a
     /// restart starts a new kernel.
     pub(super) fn notebook_kernel_request(&mut self, request: crate::notebook_kernel::Request) {
-        use crate::notebook_kernel::{NotebookRun, Request, kernel_name};
+        use crate::notebook_kernel::{Request, kernel_name};
         let Some(path) = self
             .editor
             .path
@@ -3029,7 +3018,12 @@ impl App {
         let restart = matches!(request, Request::Restart);
         // The bridge would restart the kernel on the interpreter it began
         // with, so one picked since needs a session of its own.
-        let stale = restart && self.stale_python_kernels.remove(&path);
+        let python = self.notebook_python(&path);
+        let stale = restart
+            && self
+                .kernel_pythons
+                .get(&path)
+                .is_some_and(|began| *began != python);
         if !stale
             && self
                 .notebook_kernels
@@ -3038,24 +3032,25 @@ impl App {
         {
             return;
         }
-        // What the old kernel has said by now still belongs in the notebook.
-        if stale {
-            self.poll_notebook_kernels();
-        }
-        let replaced = self.notebook_kernels.remove(&path);
-        self.editor.set_notebook_running(Vec::new());
+        let Some(mut run) = self.notebook_kernels.remove(&path) else {
+            return;
+        };
         if restart {
             let text = self.editor.lines.join("\n");
-            let replaced = replaced.map(NotebookRun::into_session);
-            let session = self.start_kernel_session(&path, &kernel_name(&text), replaced);
-            self.notebook_kernels
-                .insert(path, NotebookRun::new(session));
+            run.replace_with(|old| {
+                self.start_kernel_session(&path, &kernel_name(&text), Some(old))
+            });
+            self.kernel_pythons.insert(path.clone(), python);
+            // Those the old kernel is still settling.
+            self.editor.set_notebook_running(run.running_indices());
+            self.notebook_kernels.insert(path, run);
             self.status = String::from(if stale {
                 "Stopping the old kernel, then starting the new one…"
             } else {
                 "Starting kernel…"
             });
         } else {
+            self.editor.set_notebook_running(Vec::new());
             self.status = String::from("The kernel had stopped: the next run starts it again");
         }
     }

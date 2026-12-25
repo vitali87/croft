@@ -1051,7 +1051,25 @@ fn coverage_install_regenerates_command_on_retry_after_venv_creation() {
     assert_eq!(app.terminals.len(), panes);
     app.install_coverage_tool();
     assert!(app.status.starts_with("Installing: "), "{}", app.status);
+
+    // Back on the project, the install edits its dependencies instead.
+    std::fs::write(root.join("uv.lock"), "").unwrap();
     crate::python_env::clear_workspace(root);
+    let panes = app.terminals.len();
+    app.install_coverage_tool();
+    assert!(
+        app.status.contains("Install again to run: "),
+        "{}",
+        app.status
+    );
+    assert!(
+        app.status.ends_with(" add --dev pytest-cov"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.terminals.len(), panes);
+    app.install_coverage_tool();
+    assert!(app.status.starts_with("Installing: "), "{}", app.status);
 }
 
 /// Acceptance for #263 against real pytest-cov: "Run All Tests with

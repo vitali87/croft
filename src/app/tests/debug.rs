@@ -751,6 +751,7 @@ fn select_python_interpreter_overrides_venv_persists_and_shows_status_chip() {
     std::fs::write(&outside, cells).unwrap();
     let (run, _kernel, requests) = crate::notebook_kernel::NotebookRun::for_test();
     app.notebook_kernels.insert(outside.clone(), run);
+    app.kernel_pythons.insert(outside.clone(), None);
     app.select_python_interpreter(Some(external_py.clone()));
     let before = app.editor.path.clone().unwrap();
     app.editor.open(&outside).unwrap();

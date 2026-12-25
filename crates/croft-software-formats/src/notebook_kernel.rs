@@ -10,9 +10,9 @@
 //! persists them the way Jupyter does and Undo takes a run back.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,6 +130,20 @@ pub struct KernelSession {
     /// Set once nobody wants this kernel any more: a worker still on its way
     /// to starting one gives up, and nothing queued is run.
     retired: Arc<AtomicBool>,
+    /// Set once the bridge has gone, and its kernel with it.
+    stopped: Arc<OnceLock<()>>,
+}
+
+/// A session on its way out, for the one that takes its place to wait on.
+pub struct Stopping(Arc<OnceLock<()>>);
+
+/// Marks a session stopped when its worker ends, however it does.
+struct StoppedOnDrop(Arc<OnceLock<()>>);
+
+impl Drop for StoppedOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.set(());
+    }
 }
 
 /// How long a Python has to say what it has. One that hangs is passed over.
@@ -138,7 +152,12 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long the bridge has to shut its kernel down, which may first have to
 /// come back from a restart. It gives up by itself before that; one that hangs
 /// is killed.
-const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(100);
+const STOP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 3 } else { 100 });
+
+/// How long the output of a bridge that has gone may stay open: a process it
+/// left behind can hold on to it.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl KernelSession {
     /// Start `kernel`, on the Python `host` when the user picked the one it
@@ -148,7 +167,7 @@ impl KernelSession {
         cwd: &Path,
         kernel: &str,
         host: Option<&Path>,
-        replaced: Option<Self>,
+        replaced: Option<Stopping>,
     ) -> Self {
         let (req_tx, req_rx) = channel::<Request>();
         let (ev_tx, ev_rx) = channel::<Event>();
@@ -158,9 +177,13 @@ impl KernelSession {
         let host = host.map(Path::to_path_buf);
         let retired = Arc::new(AtomicBool::new(false));
         let gone = retired.clone();
+        let stopped = Arc::new(OnceLock::new());
+        let done = StoppedOnDrop(stopped.clone());
         std::thread::spawn(move || {
-            if let Some(old) = replaced {
-                old.stop();
+            let _done = done;
+            // Nothing the old kernel was running may go on beside this one.
+            if let Some(Stopping(old)) = replaced {
+                old.wait();
             }
             run_bridge(&workspace, &cwd, &kernel, host, &gone, req_rx, ev_tx)
         });
@@ -168,29 +191,20 @@ impl KernelSession {
             requests: req_tx,
             events: ev_rx,
             retired,
+            stopped,
         }
     }
 
-    /// Shut the kernel down and wait until its bridge has gone, so nothing it
-    /// was running goes on beside the kernel that takes its place. The wait
-    /// ends because [`run_bridge`] kills a bridge that hangs.
-    fn stop(self) {
+    /// Shut the kernel down. What it still says can be read until it has
+    /// stopped, which is bounded: [`run_bridge`] kills a bridge that hangs.
+    fn hand_over(&self) -> Stopping {
         self.retire();
-        while self.events.recv().is_ok() {}
+        Stopping(self.stopped.clone())
     }
 
     fn retire(&self) {
         self.retired.store(true, Ordering::Relaxed);
         let _ = self.requests.send(Request::Shutdown);
-    }
-
-    /// A session whose kernel is gone already.
-    fn ended() -> Self {
-        Self {
-            requests: channel().0,
-            events: channel().1,
-            retired: Arc::default(),
-        }
     }
 
     /// A session whose kernel is the test.
@@ -202,6 +216,7 @@ impl KernelSession {
             requests: req_tx,
             events: ev_rx,
             retired: Arc::default(),
+            stopped: Arc::new(OnceLock::from(())),
         };
         (session, ev_tx, req_rx)
     }
@@ -401,29 +416,41 @@ fn run_bridge(
         }
         let _ = reader_events.send(Event::Exited);
     });
-    // The session hanging up (its notebook closed) is a shutdown too.
-    for request in requests.iter().chain(std::iter::once(Request::Shutdown)) {
-        let request = match retired.load(Ordering::Relaxed) {
-            true => Request::Shutdown,
-            false => request,
-        };
-        let stop = matches!(request, Request::Shutdown);
-        let Ok(mut line) = serde_json::to_string(&request) else {
-            continue;
-        };
-        line.push('\n');
-        if stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.flush())
-            .is_err()
-            || stop
-        {
-            break;
+    // Written on a thread of its own: a bridge that doesn't read would hold
+    // the write up, and with it the shutdown.
+    let (lines, queued) = channel::<Request>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for request in queued {
+                let request = match retired.load(Ordering::Relaxed) {
+                    true => Request::Shutdown,
+                    false => request,
+                };
+                let stop = matches!(request, Request::Shutdown);
+                let Ok(mut line) = serde_json::to_string(&request) else {
+                    continue;
+                };
+                line.push('\n');
+                let written = stdin.write_all(line.as_bytes());
+                if written.and_then(|_| stdin.flush()).is_err() || stop {
+                    break;
+                }
+            }
+        });
+        // The session hanging up (its notebook closed) is a shutdown too.
+        for request in requests.iter().chain(std::iter::once(Request::Shutdown)) {
+            let stop = matches!(request, Request::Shutdown);
+            if lines.send(request).is_err() || stop {
+                break;
+            }
         }
+        drop(lines);
+        wait_or_kill(&mut child, STOP_TIMEOUT, &AtomicBool::new(false));
+    });
+    let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
+    while !reader.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    drop(stdin);
-    wait_or_kill(&mut child, STOP_TIMEOUT, &AtomicBool::new(false));
-    let _ = reader.join();
 }
 
 /// Bound the work done between input polls, even when a kernel is
@@ -442,6 +469,9 @@ pub struct KernelInputRequest {
 /// that arrived while the notebook was not the active tab.
 pub struct NotebookRun {
     session: KernelSession,
+    /// The run this one took over from, until its kernel has stopped and all
+    /// it said is in the notebook. This run's own events wait for that.
+    previous: Option<Box<Self>>,
     pending: Vec<(String, CellRef)>,
     /// Runs that finished, each cell's latest only, so a display it made
     /// can still be updated from a later cell (#1475).
@@ -469,6 +499,7 @@ impl NotebookRun {
     pub fn new(session: KernelSession) -> Self {
         Self {
             session,
+            previous: None,
             pending: Vec::new(),
             finished: Vec::new(),
             backlog: Vec::new(),
@@ -536,24 +567,23 @@ impl NotebookRun {
         self.ended
     }
 
-    /// The run's session alone, for the kernel that replaces it.
-    pub fn into_session(self) -> KernelSession {
-        self.session
+    /// Go on with a new kernel, which starts once this one has stopped. What
+    /// this one says until then still goes into the notebook; the cells it
+    /// didn't get to are not run again.
+    pub fn replace_with(&mut self, start: impl FnOnce(Stopping) -> KernelSession) {
+        let session = start(self.session.hand_over());
+        let old = std::mem::replace(self, Self::new(session));
+        self.sent = old.sent;
+        self.previous = Some(Box::new(old));
     }
 
     /// Run on `session`'s kernel from now on: the old one is shut down and
     /// the cells still waiting are sent again, so a Run All that stopped
     /// on a missing kernel carries on with the chosen one.
-    pub fn restart_with(&mut self, start: impl FnOnce(KernelSession) -> KernelSession) {
-        let old = std::mem::replace(&mut self.session, KernelSession::ended());
-        let session = start(old);
-        self.session = session;
-        self.kernel = None;
-        self.choice = None;
-        self.input_request = None;
-        self.backlog.clear();
-        self.parsed = None;
-        self.last_stream = None;
+    pub fn restart_with(&mut self, start: impl FnOnce(Stopping) -> KernelSession) {
+        let pending = self.pending.clone();
+        self.replace_with(start);
+        self.pending = pending;
         for (id, cell) in &self.pending {
             self.session.send(Request::Execute {
                 id: id.clone(),
@@ -580,6 +610,13 @@ impl NotebookRun {
     /// registration and notifies the bridge so later `update_display_data`
     /// events cannot overwrite another cell's output.
     pub fn remap_finished_indices(&mut self, mut map: impl FnMut(usize) -> Option<usize>) {
+        self.remap_finished(&mut map);
+    }
+
+    fn remap_finished(&mut self, map: &mut dyn FnMut(usize) -> Option<usize>) {
+        if let Some(previous) = &mut self.previous {
+            previous.remap_finished(map);
+        }
         let mut kept = Vec::with_capacity(self.finished.len());
         let mut gone = Vec::new();
         for (id, mut cell) in std::mem::take(&mut self.finished) {
@@ -609,18 +646,42 @@ impl NotebookRun {
 
     /// Cells running or queued, for the `In [*]` marks.
     pub fn running_indices(&self) -> Vec<usize> {
-        self.pending.iter().map(|(_, c)| c.index).collect()
+        let mut running = match &self.previous {
+            Some(previous) => previous.running_indices(),
+            None => Vec::new(),
+        };
+        let before = running.len();
+        for (_, cell) in &self.pending {
+            if !running[..before].contains(&cell.index) {
+                running.push(cell.index);
+            }
+        }
+        running
     }
 
     /// Take a bounded batch from the bridge. Let adjacent stream packets
     /// accumulate briefly to avoid an undo snapshot per print. A full batch,
     /// completion, clear or other control event never waits for this timer.
     pub fn collect(&mut self) -> bool {
+        // Cells the old kernel never settled lose their mark with it.
+        let mut unmark = false;
+        if let Some(previous) = &mut self.previous {
+            // Read before its events, so none can follow the last look.
+            let stopped = previous.session.stopped.get().is_some();
+            if previous.collect() {
+                return true;
+            }
+            if !stopped || !previous.backlog.is_empty() || previous.previous.is_some() {
+                return false;
+            }
+            unmark = !previous.running_indices().is_empty();
+            self.previous = None;
+        }
         let room = MAX_EVENTS_PER_TICK.saturating_sub(self.backlog.len());
         self.backlog
             .extend(self.session.events.try_iter().take(room));
-        if self.backlog.is_empty() {
-            return false;
+        if self.backlog.is_empty() || unmark {
+            return unmark;
         }
         let streams = self.backlog.iter().all(|event| {
             matches!(event, Event::Output { output, .. } if output["output_type"] == "stream")
@@ -669,6 +730,10 @@ impl NotebookRun {
     /// Fold a batch into a single parsed notebook. No serialization while
     /// walking the events, including Run All and display updates (#971).
     pub fn fold_into(&mut self, doc: &mut Value) -> (bool, Vec<String>) {
+        if let Some(previous) = &mut self.previous {
+            // The status line belongs to the kernel that takes over.
+            return (previous.fold_into(doc).0, Vec::new());
+        }
         let mut changed = false;
         let mut notes = Vec::new();
         for event in std::mem::take(&mut self.backlog) {
@@ -1364,20 +1429,6 @@ mod tests {
         }
     }
 
-    /// #1373: a kernel being replaced is told to shut down and waited for, so
-    /// the new one never runs beside it.
-    #[test]
-    fn a_replaced_session_is_waited_for() {
-        let (old, events, requests) = KernelSession::for_test();
-        let bridge = std::thread::spawn(move || {
-            let last = requests.recv().unwrap();
-            events.send(Event::Exited).unwrap();
-            last
-        });
-        old.stop();
-        assert!(matches!(bridge.join().unwrap(), Request::Shutdown));
-    }
-
     /// #1373: a named kernel is looked for in every Python that can host the
     /// bridge, not only in the chosen one.
     #[cfg(unix)]
@@ -1430,21 +1481,43 @@ mod tests {
             KernelSession::start(dir.path(), dir.path(), "ir", Some(host), replaced)
         };
         let begun = std::time::Instant::now();
-        start(&hangs, None).stop();
+        start(&hangs, None).hand_over().0.wait();
         assert!(begun.elapsed() < PROBE_TIMEOUT);
 
         let ran = dir.path().join("ran");
         let marks = python("marks", &format!("#!/bin/sh\n: > '{}'\n", ran.display()));
-        let (old, events, requests) = KernelSession::for_test();
-        let waiting = start(&marks, Some(old));
-        assert!(matches!(requests.recv().unwrap(), Request::Shutdown));
-        let bridge = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            drop(events);
-        });
-        waiting.stop();
-        bridge.join().unwrap();
+        let old = Arc::new(OnceLock::new());
+        let waiting = start(&marks, Some(Stopping(old.clone())));
+        let last = waiting.hand_over();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(last.0.get().is_none(), "still behind the first one");
+        old.set(()).unwrap();
+        last.0.wait();
         assert!(!ran.exists());
+
+        // A bridge that never reads what it is sent is killed all the same.
+        let up = dir.path().join("up");
+        let deaf = python(
+            "deaf",
+            &format!(
+                "#!/bin/sh\n[ $# -gt 3 ] || exit 0\n: > '{}'\nexec sleep 1000\n",
+                up.display()
+            ),
+        );
+        let session = start(&deaf, None);
+        while !up.exists() {
+            assert!(session.try_events().is_empty(), "the bridge didn't start");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for _ in 0..4 {
+            session.send(Request::Execute {
+                id: String::from("0-1"),
+                code: "x".repeat(256 * 1024),
+            });
+        }
+        let begun = std::time::Instant::now();
+        session.hand_over().0.wait();
+        assert!(begun.elapsed() < STOP_TIMEOUT * 5);
     }
 
     /// Runs a real kernel. Set `CROFT_TEST_JUPYTER_PYTHON` to the `python`
