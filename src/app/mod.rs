@@ -1769,6 +1769,9 @@ pub struct App {
     /// Notebooks whose kernel started under an interpreter since changed. A
     /// restart starts them a new session.
     stale_python_kernels: std::collections::HashSet<PathBuf>,
+    /// The kernel picked for a notebook by path, and the Python it was found
+    /// with: another one can have a different kernel of that name.
+    picked_kernels: std::collections::HashMap<PathBuf, (String, PathBuf)>,
     /// Tailspin highlighting in rendered log views (#466): the inverse of
     /// the `disable_log_highlight` preference. Pushed into `log_view`'s
     /// default for views opened later and into every open view on toggle.
@@ -4196,6 +4199,7 @@ impl App {
             python_picker_root: None,
             python_roots_deferred: Vec::new(),
             stale_python_kernels: std::collections::HashSet::new(),
+            picked_kernels: std::collections::HashMap::new(),
             log_highlight: !built.disable_log_highlight,
             secret_redaction: !built.disable_secret_redaction,
             redaction_reveal_until: None,

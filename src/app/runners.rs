@@ -2716,7 +2716,7 @@ impl App {
         let starting = !self.notebook_kernels.contains_key(&path);
         if starting {
             let text = self.editor.lines.join("\n");
-            let session = self.start_kernel_session(&path, &kernel_name(&text), None, None);
+            let session = self.start_kernel_session(&path, &kernel_name(&text), None);
             self.notebook_kernels
                 .insert(path.clone(), NotebookRun::new(session));
         }
@@ -2860,8 +2860,7 @@ impl App {
             self.status = String::from("Select Kernel works on a notebook's rendered view");
             return;
         };
-        let listing =
-            self.start_kernel_session(&path, crate::notebook_kernel::LIST_KERNELS, None, None);
+        let listing = self.start_kernel_session(&path, crate::notebook_kernel::LIST_KERNELS, None);
         self.kernel_listing = Some((path, listing));
         self.status = String::from("Looking for installed kernels…");
     }
@@ -2874,13 +2873,12 @@ impl App {
     }
 
     /// A kernel bridge for the notebook at `path`, run in its folder on the
-    /// Python of the workspace folder it is in, or on `host`, the one a picked
-    /// kernel was found with, once `replaced` has stopped.
+    /// Python of the workspace folder it is in, or on the one a picked kernel
+    /// was found with, once `replaced` has stopped.
     pub(super) fn start_kernel_session(
         &self,
         path: &Path,
         kernel: &str,
-        host: Option<&Path>,
         replaced: Option<crate::notebook_kernel::KernelSession>,
     ) -> crate::notebook_kernel::KernelSession {
         #[cfg(test)]
@@ -2889,7 +2887,15 @@ impl App {
         }
         let root = self.notebook_root(path);
         let dir = path.parent().unwrap_or(root);
+        let host = self.picked_kernel_host(path, kernel);
         crate::notebook_kernel::KernelSession::start(root, dir, kernel, host, replaced)
+    }
+
+    /// The Python the user picked `kernel` with for the notebook at `path`,
+    /// while it is still there.
+    pub(super) fn picked_kernel_host(&self, path: &Path, kernel: &str) -> Option<&Path> {
+        let (name, host) = self.picked_kernels.get(path)?;
+        (name == kernel && host.exists()).then_some(host.as_path())
     }
 
     /// The installed kernels arriving for Select Kernel.
@@ -2974,15 +2980,17 @@ impl App {
             self.editor
                 .replace_notebook_backing_lines(next.lines().map(str::to_string).collect());
         }
+        if let Some(python) = spec.python {
+            self.picked_kernels
+                .insert(path.clone(), (spec.name.clone(), python));
+        }
         let Some(mut run) = self.notebook_kernels.remove(&path) else {
             self.status = format!("Kernel: {} (starts on the next run)", spec.display);
             return;
         };
         // After the one it replaces, which may itself be waiting for another
         // to stop: that one then never starts.
-        run.restart_with(|old| {
-            self.start_kernel_session(&path, &spec.name, spec.python.as_deref(), Some(old))
-        });
+        run.restart_with(|old| self.start_kernel_session(&path, &spec.name, Some(old)));
         self.stale_python_kernels.remove(&path);
         self.editor.set_notebook_running(run.running_indices());
         self.notebook_kernels.insert(path, run);
@@ -3039,7 +3047,7 @@ impl App {
         if restart {
             let text = self.editor.lines.join("\n");
             let replaced = replaced.map(NotebookRun::into_session);
-            let session = self.start_kernel_session(&path, &kernel_name(&text), None, replaced);
+            let session = self.start_kernel_session(&path, &kernel_name(&text), replaced);
             self.notebook_kernels
                 .insert(path, NotebookRun::new(session));
             self.status = String::from(if stale {

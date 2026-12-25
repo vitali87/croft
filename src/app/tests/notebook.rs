@@ -1409,11 +1409,14 @@ fn notebook_pending_undo_guard_finished_display_remap_and_kernel_dirty() {
             name: String::from("py312"),
             display: String::from("Python 3.12"),
             language: String::from("python"),
-            python: None,
+            python: Some(path.clone()),
         }],
         None,
     ));
     app.choose_notebook_kernel("py312");
+    // #1373: later starts stay on the Python it was found with, too.
+    assert_eq!(app.picked_kernel_host(&path, "py312"), Some(path.as_path()));
+    assert_eq!(app.picked_kernel_host(&path, "ir"), None);
     // Revert inline draft back to original source: kernelspec change must
     // keep the tab dirty!
     app.notebook_history(false);
