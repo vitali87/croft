@@ -163,6 +163,7 @@ Per platform:
 | `Cmd+K` `Shift+U` | Show supertypes: the classes, traits or interfaces the type at the caret extends or implements |
 | `Cmd+K` `Shift+D` | Show subtypes: the types that extend or implement the one at the caret |
 | `Cmd+K` `Cmd+S` | Keyboard Shortcuts editor. Choose a command, press a shortcut, then press Enter to save or Esc to cancel. Also in Settings |
+| `Cmd+K` `Cmd+U` / `Ctrl+K` `Ctrl+U` | **Undo Last Refactoring** from any tab. An intervening edit blocks the whole operation and names the affected file |
 | `Cmd+K` `Shift+F` | Open the Search sidebar's query and results as a Search Editor tab; `Enter` or `F12` on a result line opens the match |
 | `Cmd+K` `Shift+R` | Search Editor: Rerun: search again with the tab's `# Query:` header |
 | `Cmd+K` `Cmd+Z` / `Ctrl+K` `Ctrl+Z` | Undo the last Search Replace All. Restores unchanged files from local history, skipping later edits and unsaved tabs |
@@ -670,7 +671,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Cmd`+`Opt`+`Shift`+`C` / `Ctrl`+`Opt`+`Shift`+`C` | Copy Relative Path: copy the active file's path relative to the workspace root |
 | `Ctrl`+`X` / `Cmd`+`X` | Cut the selection |
 | `Ctrl`+`V` / `Cmd`+`V` | Paste at the cursor (replaces any selection) |
-| `Ctrl`+`Z` / `Cmd`+`Z` | Undo (typing bursts coalesce; backspace, paste, cut, replace are each one step) |
+| `Ctrl`+`Z` / `Cmd`+`Z` | Undo. For a multi-file rename or code action, choose all affected files or just this file. Redo offers the same choice |
 | `Shift`+`Ctrl`+`Z` / `Shift`+`Cmd`+`Z` | Redo the most recently undone step; a new edit after an undo discards the redo branch (palette: "Redo") |
 | `Cmd`+`A` / `Ctrl`+`A` | Select the entire buffer. Also in the palette and editor context menu alongside Cut, Copy and Paste |
 | `Ctrl`+`f` / `Cmd`+`f` | Inline Find bar, pre-filled from the selection or word under the cursor: `Enter`/`F3` forward, `Shift+Enter`/`Shift+F3` back, `Esc` closes |

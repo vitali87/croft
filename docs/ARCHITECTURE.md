@@ -152,7 +152,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     │   ├── source_save.rs       per-language source actions on save, run in sequence on the saving tab before formatting
     │   ├── sync.rs              keeping servers in step with the open files, their diagnostics, and restarts
     │   ├── typing.rs            on-type formatting, linked editing, parameter-hint triggers and snippet items
-    │   ├── workspace_edits.rs   applying workspace edits to buffers and files, and refusing stale ones
+    │   ├── workspace_edits.rs   preflighting workspace edits, applying them to buffers and disk, and coordinating multi-file undo and redo across splits
     │   ├── workspace_symbols.rs Go to Symbol in Workspace: the debounced query, replies and the picker
     ├── memory_report.rs Developer: Show Memory Usage: the per-subsystem figures laid out as Markdown, opened as a rendered preview so typing can't edit it
     ├── menus.rs         right-click and dropdown menus: shortcut hints, ContextMenu methods, geometry, keys, drawing, `dispatch_menu_action`, and the status-bar click menus

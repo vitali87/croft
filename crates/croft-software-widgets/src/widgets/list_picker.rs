@@ -99,6 +99,13 @@ pub enum ListPurpose {
     /// Action on one participant: `id` is `grant:<id>` / `revoke:<id>` /
     /// `kick:<id>`, applied through the session host's control channel.
     SessionParticipantAction,
+    /// Confirm whether `Ctrl+Z` / Undo after a multi-file workspace edit
+    /// (Rename Symbol / code action) reverts all affected files or only the
+    /// active file (#990). `id` is `all` or `one`.
+    WorkspaceUndo(u64),
+    /// Confirm whether `Ctrl+Shift+Z` / Redo after a workspace undo reapplies
+    /// all affected files or only the active file (#990). `id` is `all` or `one`.
+    WorkspaceRedo(u64),
     /// `"processId": "${command:pickProcess}"` (#250): the rows are the
     /// user's processes; `id` is the pid the parked attach launches against.
     AttachProcess,

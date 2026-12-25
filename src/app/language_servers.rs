@@ -52,6 +52,7 @@ pub(super) use sync::tool_on_path;
 use sync::*;
 pub(super) use typing::is_signature_help_trigger;
 pub(super) use typing::snippet_completion_item;
+pub(super) use workspace_edits::WorkspaceEditBatch;
 
 /// The language servers' own state on croft's side: the manager that runs
 /// them, what each open buffer last sent them, the diagnostics and

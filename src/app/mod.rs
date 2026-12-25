@@ -2930,6 +2930,10 @@ pub struct App {
     /// The open buffers' `edit_seq`s when the in-flight rename went out
     /// (#1151): a reply for a buffer edited since is refused.
     rename_baseline: Vec<(PathBuf, u64)>,
+    /// Multi-file workspace edits (Rename Symbol, multi-file code actions)
+    /// retained for workspace-wide Undo/Redo (#990).
+    workspace_undo_stack: Vec<language_servers::WorkspaceEditBatch>,
+    workspace_redo_stack: Vec<language_servers::WorkspaceEditBatch>,
     /// An Explorer rename or move waiting on the servers' `willRenameFiles`
     /// edit (#610); it runs when the answer lands or its deadline passes.
     pending_file_move: Option<PendingFileMove>,
@@ -4743,6 +4747,8 @@ impl App {
             signature_help_anchor: None,
             rename_request_id: None,
             rename_baseline: Vec::new(),
+            workspace_undo_stack: Vec::new(),
+            workspace_redo_stack: Vec::new(),
             pending_file_move: None,
             prepare_rename_request: None,
             format_request_id: None,

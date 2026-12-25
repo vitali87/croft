@@ -553,6 +553,9 @@ impl App {
                     .filter(|c| c.is_codeql()),
             );
         }
+        if self.workspace_undo_stack.is_empty() {
+            hidden.push(crate::widgets::command_palette::Command::UndoLastRefactoring);
+        }
         // One-shot Undo Replace All (#983) only while a Replace All batch can
         // be taken back.
         if self.search.last_replace_all.is_none() {
@@ -1544,20 +1547,9 @@ impl App {
                     self.editor.refresh_notebook_edit();
                 }
             }
-            Cmd::Undo => {
-                self.status = if self.editor.undo() {
-                    String::from("Undo")
-                } else {
-                    String::from("Nothing to undo")
-                };
-            }
-            Cmd::Redo => {
-                self.status = if self.editor.redo() {
-                    String::from("Redo")
-                } else {
-                    String::from("Nothing to redo")
-                };
-            }
+            Cmd::Undo => self.undo_active_editor(),
+            Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
+            Cmd::Redo => self.redo_active_editor(),
             Cmd::EditorCopy => self.copy_editor_selection(),
             Cmd::EditorCut | Cmd::EditorPaste => {
                 if self.editor_blocked_by_history() {

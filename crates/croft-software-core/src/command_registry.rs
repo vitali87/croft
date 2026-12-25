@@ -3045,6 +3045,12 @@ commands! {
         title: "Change Language Mode",
         hint: "",
     }
+    /// Revert the last multi-file workspace edit from any tab (#990).
+    UndoLastRefactoring {
+        id: "undo_last_refactoring",
+        title: "Undo Last Refactoring",
+        hint: "Cmd+K Cmd+U",
+    }
     /// Restore the files rewritten by the most recent Search Replace All (#983).
     SearchUndoReplaceAll {
         id: "search_undo_replace_all",
