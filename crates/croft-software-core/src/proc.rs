@@ -45,6 +45,18 @@ pub fn command(name: &str) -> Command {
     Command::new(program(name))
 }
 
+/// A [`Command`] for an already-resolved executable path, still honoring any
+/// test stand-in registered under `name`.
+pub(crate) fn command_at(name: &str, path: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(test)]
+    if let Some(stand_in) = STAND_INS.with(|s| s.borrow().get(name).cloned()) {
+        return Command::new(stand_in);
+    }
+    #[cfg(not(test))]
+    let _ = name;
+    Command::new(path)
+}
+
 /// Spawn `cmd`, trying again for a moment while its program is "Text file
 /// busy" (ETXTBSY). A file just written is busy while any process forked
 /// meanwhile still holds the write descriptor, until that child execs,

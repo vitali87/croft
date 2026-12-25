@@ -29,10 +29,12 @@ ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+shlex = { workspace = true }
 similar = { workspace = true }
 socket2 = { workspace = true }
 sysinfo = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 

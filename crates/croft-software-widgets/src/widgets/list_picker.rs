@@ -146,6 +146,9 @@ pub enum ListPurpose {
     /// A language server's `window/showMessageRequest` (#1599): the rows
     /// are its actions, `id` an index into them; Esc answers no action.
     ServerQuestion,
+    /// Python: Select Interpreter (#1373): discovered Python environments for
+    /// the workspace, plus "Enter interpreter path…" and optional auto reset.
+    PythonInterpreter,
     /// Notebook: Select Kernel (#1377): the installed kernelspecs, `id`
     /// the kernel's name.
     NotebookKernel,

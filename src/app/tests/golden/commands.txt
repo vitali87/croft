@@ -529,6 +529,7 @@
 526 | ExplorerUndo | explorer_undo | Explorer: Undo File Operation |  | Cmd+Z in Explorer | Ctrl+Z in Explorer |
 527 | ExplorerRedo | explorer_redo | Explorer: Redo File Operation |  | Cmd+Shift+Z in Explorer | Ctrl+Shift+Z in Explorer |
 528 | SearchUndoReplaceAll | search_undo_replace_all | Search: Undo Replace All |  | Cmd+K Cmd+Z | Ctrl+K Ctrl+Z |
+529 | SelectPythonInterpreter | python_select_interpreter | Python: Select Interpreter |  | Cmd+K Cmd+Shift+P | Ctrl+K Ctrl+Shift+P |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

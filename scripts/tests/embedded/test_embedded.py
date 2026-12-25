@@ -77,6 +77,31 @@ sys.stdout.buffer.write('ç'.encode())
 
 
 class Notebook(unittest.TestCase):
+    def test_the_picked_python_runs_only_the_default_kernel(self):
+        for name, ran in (("Python3", sys.executable), ("other", "spec-python")):
+            manager = MagicMock()
+            kernel = manager.KernelManager.return_value
+            kernel.kernel_spec.display_name = name
+            kernel.kernel_spec.argv = ["spec-python", "-m", "kernel"]
+            client = kernel.client.return_value
+            client.get_iopub_msg.side_effect = queue.Empty
+            client.get_stdin_msg.side_effect = queue.Empty
+            client.get_shell_msg.side_effect = queue.Empty
+            specs = MagicMock()
+            specs.KernelSpecManager.return_value.get_all_specs.return_value = {
+                kind: {"spec": {"display_name": kind, "language": "python"}}
+                for kind in ("python3", "other")
+            }
+            modules = {"jupyter_client": MagicMock(), "jupyter_client.manager": manager,
+                       "jupyter_client.kernelspec": specs}
+            argv = ["bridge.py", name, "/work", "--own-python"]
+            with patch.dict(sys.modules, modules), patch.object(sys, "argv", argv), \
+                    patch.object(sys, "stdin", io.StringIO('{"op":"shutdown"}\n')), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                runpy.run_path(str(ASSETS / "jupyter/bridge.py"))
+            kernel.start_kernel.assert_called_once_with(cwd="/work")
+            self.assertEqual(kernel.kernel_spec.argv, [ran, "-m", "kernel"])
+
     def test_kernel_protocol(self):
         manager = MagicMock()
         kernel = manager.KernelManager.return_value

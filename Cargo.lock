@@ -595,11 +595,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shlex",
  "similar",
  "socket2",
  "sysinfo",
  "tempfile",
  "tokio",
+ "toml",
  "unicode-segmentation",
  "unicode-width",
 ]

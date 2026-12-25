@@ -669,15 +669,16 @@ fn resolve_server_program(
         .and_then(|program| std::path::absolute(program).ok())
 }
 
-/// The project venv a Python language server analyses against (#1372):
-/// `.venv`, `venv` or `.env` in the workspace root
-/// ([`crate::python_env::venv_dir_in`]), the one Run, Debug and Testing
-/// use. `None` for other languages, or when the project has none.
-fn python_server_venv(config: &ServerConfig, workspace_root: &Path) -> Option<std::path::PathBuf> {
+/// Python language servers analyze against the selected interpreter or
+/// local venv. Keep the exact executable path for the pyright family.
+fn python_server_env(
+    config: &ServerConfig,
+    workspace_root: &Path,
+) -> Option<crate::python_env::PythonLspEnv> {
     if config.language.lsp_id() != "python" {
         return None;
     }
-    crate::python_env::venv_dir_in(workspace_root)
+    crate::python_env::lsp_env_for_root(workspace_root)
 }
 
 /// Environment for a spawned language server:
@@ -687,8 +688,8 @@ fn python_server_venv(config: &ServerConfig, workspace_root: &Path) -> Option<st
 ///   which `ty` reads (#1372). Its `bin` folder stays OFF `PATH`: the
 ///   launcher looks programs up by name there (`#!/usr/bin/env node`, a
 ///   pyenv shim's `bash`), and a workspace's `.venv/bin/node` would run in
-///   their place. The pyright family is told the venv's python in its
-///   settings instead ([`venv_settings`]).
+///   their place. The type checkers are told the python itself in their
+///   settings ([`venv_settings`]).
 fn configure_server_env(
     command: &mut Command,
     venv: Option<&Path>,
@@ -702,17 +703,23 @@ fn configure_server_env(
     }
 }
 
-/// Settings pointing a pyright-family server at the project venv's python
-/// (#1372). pyright and basedpyright read `python.pythonPath` and run that
+/// Settings pointing a type checker at the selected Python interpreter
+/// (#1372, #1373). ty reads `VIRTUAL_ENV`, but a system Python has none to
+/// name, and ty then takes the project's `.venv` over the selection; its own
+/// `environment.python` setting comes before both. pyright and basedpyright read `python.pythonPath` and run that
 /// interpreter to find its packages; without it they run whichever
 /// `python3` is on their `PATH`, which the venv is kept off. Preserve
 /// the interpreter in both configuration notifications and pull replies.
-fn venv_settings(config: &ServerConfig, venv: &Path) -> Option<serde_json::Value> {
-    matches!(config.name, "pyright" | "basedpyright").then(|| {
-        serde_json::json!({
-            "python": { "pythonPath": venv.join("bin").join("python") }
-        })
-    })
+fn venv_settings(config: &ServerConfig, python: &Path) -> Option<serde_json::Value> {
+    match config.name {
+        "pyright" | "basedpyright" => Some(serde_json::json!({
+            "python": { "pythonPath": python }
+        })),
+        "ty" => Some(serde_json::json!({
+            "ty": { "configuration": { "environment": { "python": python } } }
+        })),
+        _ => None,
+    }
 }
 
 impl LspClient {
@@ -782,10 +789,21 @@ impl LspClient {
                 config.command
             )
         })?;
-        let venv = python_server_venv(config, workspace_root);
+        let python = python_server_env(config, workspace_root);
         let mut command = Command::new(&program);
         command.args(&config.args).current_dir(workspace_root);
-        configure_server_env(&mut command, venv.as_deref(), extra_path);
+        let venv = python.as_ref().and_then(|p| p.virtual_env.as_deref());
+        configure_server_env(&mut command, venv, extra_path);
+        if python.is_some() {
+            if venv.is_none() {
+                command.env_remove("VIRTUAL_ENV");
+            }
+            if let Some(dir) = venv.filter(|v| v.join("conda-meta").is_dir()) {
+                command.env("CONDA_PREFIX", dir);
+            } else {
+                command.env_remove("CONDA_PREFIX");
+            }
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -814,7 +832,11 @@ impl LspClient {
 
         let name = config.name.to_string();
         let settings_base = server_defaults
-            .or_else(|| venv.as_deref().and_then(|venv| venv_settings(config, venv)))
+            .or_else(|| {
+                python
+                    .as_ref()
+                    .and_then(|p| venv_settings(config, &p.python))
+            })
             .unwrap_or_else(|| serde_json::json!({}));
         let initial = settings::effective(config.name, &settings_base, configured);
         let configuration = Arc::new(Mutex::new(initial.clone()));
@@ -2855,6 +2877,12 @@ mod tests {
         }
     }
 
+    /// The virtual environment this server inherits from the active Python
+    /// selection, or none when the server is for another language.
+    fn python_server_venv(config: &ServerConfig, root: &Path) -> Option<std::path::PathBuf> {
+        python_server_env(config, root).and_then(|p| p.virtual_env)
+    }
+
     /// #1372: a Python language server gets the project venv (`.venv`,
     /// `venv`, then `.env`) as `VIRTUAL_ENV` and, for the pyright family, as
     /// `python.pythonPath`; the venv's `bin` never goes on its `PATH`; no
@@ -2941,11 +2969,10 @@ mod tests {
             None
         );
 
-        // The pyright family is told the venv's python; ty and ruff read
-        // `VIRTUAL_ENV` and get no settings.
+        // The type checkers are told the python itself; ruff needs none.
         for cfg in [ServerConfig::pyright(), ServerConfig::basedpyright()] {
             assert_eq!(
-                venv_settings(&cfg, &dot_venv),
+                venv_settings(&cfg, &dot_venv.join("bin/python")),
                 Some(serde_json::json!({
                     "python": { "pythonPath": dot_venv.join("bin").join("python") }
                 })),
@@ -2953,7 +2980,13 @@ mod tests {
                 cfg.name
             );
         }
-        assert_eq!(venv_settings(&ServerConfig::ty(), &dot_venv), None);
+        // A system Python has no `VIRTUAL_ENV` to say, so ty is told too.
+        assert_eq!(
+            venv_settings(&ServerConfig::ty(), Path::new("/usr/bin/python3")),
+            Some(serde_json::json!({
+                "ty": { "configuration": { "environment": { "python": "/usr/bin/python3" } } }
+            }))
+        );
         assert_eq!(venv_settings(&ServerConfig::ruff(), &dot_venv), None);
 
         // Security (#1372): a bare server name must resolve from trusted

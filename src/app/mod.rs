@@ -267,6 +267,9 @@ struct StatusHitAreas {
     indent: Rect,
     encoding: Rect,
     eol: Rect,
+    /// Active Python interpreter chip on Python files (#1373); a click opens
+    /// **Python: Select Interpreter**.
+    python_interpreter: Rect,
     language: Rect,
     /// The agents chip; empty when no agent is seated.
     agents: Rect,
@@ -1739,6 +1742,36 @@ pub struct App {
     /// The `files_encoding` default (#1432) as last applied, for a folder
     /// added to the workspace later.
     files_encoding: Option<crate::file_encoding::Charset>,
+    /// Preformatted fallback label so rendering a Python status item never
+    /// stats a file.
+    python_interpreter_status: String,
+    /// Per-root preformatted status-bar labels for multi-root workspaces (#1373).
+    python_interpreter_statuses: std::collections::HashMap<PathBuf, String>,
+    /// Discovered/selected Python interpreters cached per workspace root (#1373).
+    pub(super) python_interpreters_by_root:
+        std::collections::HashMap<PathBuf, Vec<crate::python_env::PythonInterpreter>>,
+    /// Off-UI-thread Python interpreter discovery, one job per workspace
+    /// folder (#1373).
+    python_interpreter_jobs: std::collections::HashMap<
+        PathBuf,
+        crate::jobs::Job<Vec<crate::python_env::PythonInterpreter>>,
+    >,
+    /// User-level `python_interpreter` setting as last applied (#1373).
+    python_interpreter_setting: Option<String>,
+    /// Interpreter paths backing the open `ListPurpose::PythonInterpreter` picker.
+    pending_python_interpreters: Vec<PathBuf>,
+    /// The workspace folder that picker, or the path prompt it opened, chooses
+    /// for: the focused file can change while it is up.
+    python_picker_root: Option<PathBuf>,
+    /// Folders whose saved interpreter and status label wait for the first
+    /// frame, since reading them touches the disk.
+    python_roots_deferred: Vec<PathBuf>,
+    /// The interpreter each notebook's workspace had when its kernel started.
+    /// Once it has another, a restart starts the notebook a new session.
+    kernel_pythons: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    /// The kernel picked for a notebook by path, and the Python it was found
+    /// with: another one can have a different kernel of that name.
+    picked_kernels: std::collections::HashMap<PathBuf, (String, PathBuf)>,
     /// Tailspin highlighting in rendered log views (#466): the inverse of
     /// the `disable_log_highlight` preference. Pushed into `log_view`'s
     /// default for views opened later and into every open view on toggle.
@@ -2543,6 +2576,8 @@ pub struct App {
     run_tasks: Vec<crate::tasks::Task>,
     /// The most recently run task, for "Tasks: Rerun Last Task".
     last_task: Option<crate::tasks::Task>,
+    /// The workspace folder `last_task` ran in.
+    last_task_root: PathBuf,
     /// Set on startup (after `init_graphics` resolves the inline-image
     /// protocol) when the host terminal can't render croft's icons/images
     /// and the user hasn't silenced the nudge. Drawn as a dismissible modal
@@ -4155,6 +4190,16 @@ impl App {
             files_associations: std::collections::BTreeMap::new(),
             files_associations_roots: Vec::new(),
             files_encoding: None,
+            python_interpreter_status: String::from(" python3 "),
+            python_interpreter_statuses: std::collections::HashMap::new(),
+            python_interpreters_by_root: std::collections::HashMap::new(),
+            python_interpreter_jobs: std::collections::HashMap::new(),
+            python_interpreter_setting: None,
+            pending_python_interpreters: Vec::new(),
+            python_picker_root: None,
+            python_roots_deferred: Vec::new(),
+            kernel_pythons: std::collections::HashMap::new(),
+            picked_kernels: std::collections::HashMap::new(),
             log_highlight: !built.disable_log_highlight,
             secret_redaction: !built.disable_secret_redaction,
             redaction_reveal_until: None,
@@ -4459,6 +4504,7 @@ impl App {
             closed_bookmarks: std::collections::HashMap::new(),
             run_tasks: Vec::new(),
             last_task: None,
+            last_task_root: PathBuf::new(),
             pending_terminal_warning: false,
             message_card: None,
             default_branch_label: None,
@@ -4894,6 +4940,10 @@ impl App {
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
         app.watch_project_snippets();
+        app.restore_python_interpreter_for(&root);
+        if !cfg!(test) {
+            app.kick_python_interpreter_discovery_for(&root);
+        }
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
         Ok(app)
