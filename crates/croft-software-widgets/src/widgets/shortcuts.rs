@@ -728,6 +728,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_editor_undo_key",
             },
             REDO_ENTRY,
+            ShortcutEntry {
+                keys: "Cmd/Ctrl+K Cmd/Ctrl+U",
+                description: "Undo Last Refactoring: revert the last multi-file workspace edit from any tab",
+                handler: "",
+            },
             SELECT_ALL_ENTRY,
             ShortcutEntry {
                 keys: "Cmd/Ctrl+W",

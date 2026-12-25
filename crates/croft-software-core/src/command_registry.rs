@@ -3045,6 +3045,12 @@ commands! {
         title: "Change Language Mode",
         hint: "",
     }
+    /// Revert the last multi-file workspace edit from any tab (#990).
+    UndoLastRefactoring {
+        id: "undo_last_refactoring",
+        title: "Undo Last Refactoring",
+        hint: "Cmd+K Cmd+U",
+    }
     /// Undo the most recent Explorer file operation (rename, move, copy,
     /// create, or delete) (#984).
     ExplorerUndo {

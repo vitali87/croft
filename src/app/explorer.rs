@@ -2457,6 +2457,7 @@ impl App {
         }
         self.reset_explorer_history();
         self.tree.remove_root(&path);
+        self.forget_refactorings_under(&path);
         self.install_file_associations(self.files_associations.clone());
         crate::file_encoding::set_workspace_default(&path, None);
         self.snippets = load_all_snippets(self.roots.iter());
@@ -2809,6 +2810,8 @@ impl App {
             self.discover_tests();
         }
         self.rebind_search(&new_root);
+        self.workspace_undo_stack.clear();
+        self.workspace_redo_stack.clear();
         self.restart_file_index();
         // Rebind the resident navigator: the activation record, relay
         // socket, and single-host lock are all keyed by workspace root, so
@@ -3487,7 +3490,7 @@ impl App {
                     .filter(|(path, e)| !e.is_empty() && seen.insert(path.clone()))
                     .filter_map(|(path, _)| Some((path.clone(), self.ref_version(path).ok()?)))
                     .collect();
-                let result = self.apply_rename_edits(&edits);
+                let result = self.apply_move_edits(&edits);
                 // On an error too: the files edited before it changed all the
                 // same, and undoing the move has to change them back.
                 let ref_edits = before

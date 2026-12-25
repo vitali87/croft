@@ -392,6 +392,9 @@ fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
         }
         KeyCode::Char('c') if plain => Vec::new(),
         KeyCode::Char('w') if plain => vec![Command::CloseAllEditors],
+        KeyCode::Char('u') if plain && cmd_held && !shifted => {
+            vec![Command::UndoLastRefactoring]
+        }
         KeyCode::Char('u') if plain => vec![Command::CloseSavedEditors],
         KeyCode::Char('e') if plain => vec![Command::RevealActiveFileInExplorer],
         KeyCode::Char('h') if shifted && plain => vec![Command::ShowOutgoingCalls],

@@ -2872,6 +2872,546 @@ fn workspace_edits_shift_caret_for_same_file_and_leave_other_tabs_alone() {
     );
 }
 
+#[test]
+fn workspace_undo_follows_splits_local_typing_cancel_and_one_file_choice() {
+    use crate::widgets::editor::TextSpanEdit;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    for file in [&a, &b] {
+        std::fs::write(file, "old\r\n").unwrap();
+    }
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    app.editor.open_pinned(&a).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+    let replace = |file: &Path| {
+        (
+            file.to_owned(),
+            vec![TextSpanEdit {
+                start: (0, 0),
+                end: (0, 3),
+                new_text: "new".into(),
+                utf16: true,
+            }],
+        )
+    };
+    app.apply_rename_edits(&[replace(&a), replace(&b)]).unwrap();
+    app.focus_editor_group(true);
+    assert_eq!(app.editor.lines[0], "new");
+    app.editor.insert_char('x');
+    app.undo_active_editor();
+    assert!(app.list_picker.is_none());
+    assert_eq!(app.editor.lines[0], "new");
+    app.undo_active_editor();
+    assert!(app.list_picker.is_some());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "new");
+    assert_eq!(std::fs::read(&b).unwrap(), b"new\r\n");
+
+    app.undo_active_editor();
+    app.list_picker.as_mut().unwrap().select_next();
+    app.confirm_list_picker();
+    assert!(app.status.contains("1 other file"), "{}", app.status);
+    assert_eq!(app.editor.lines[0], "old");
+    assert_eq!(std::fs::read(&b).unwrap(), b"new\r\n");
+    app.focus_editor_group(false);
+    assert_eq!(app.editor.lines[0], "old");
+    app.redo_active_editor();
+    assert_eq!(app.editor.lines[0], "new");
+}
+
+#[test]
+fn workspace_undo_checks_all_targets_and_never_writes_through_a_changed_buffer() {
+    use crate::widgets::editor::TextSpanEdit;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    let c = tmp.path().join("c.txt");
+    let targets = [&a, &b, &c].map(|path| {
+        (
+            path.clone(),
+            vec![TextSpanEdit {
+                start: (0, 0),
+                end: (0, 3),
+                new_text: "new".into(),
+                utf16: true,
+            }],
+        )
+    });
+    std::fs::write(&a, "old\n").unwrap();
+    std::fs::write(&b, "old\n").unwrap();
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    app.editor.open_pinned(&a).unwrap();
+    assert!(app.apply_rename_edits(&targets).is_err());
+    assert_eq!(app.editor.lines[0], "old");
+    assert_eq!(std::fs::read(&b).unwrap(), b"old\n");
+    std::fs::write(&c, "old\n").unwrap();
+    app.apply_rename_edits(&targets).unwrap();
+    app.editor.open_pinned(&c).unwrap();
+    app.editor.insert_char('!');
+    app.run_command(crate::widgets::command_palette::Command::UndoLastRefactoring);
+    app.confirm_list_picker();
+    assert!(app.status.contains("c.txt"), "{}", app.status);
+    assert_eq!(std::fs::read(&b).unwrap(), b"new\n");
+    assert!(app.editor.lines[0].contains('!'));
+    app.undo_active_editor();
+    app.undo_last_refactoring();
+    app.confirm_list_picker();
+    assert_eq!(std::fs::read(&b).unwrap(), b"old\n");
+    assert_eq!(std::fs::read(&c).unwrap(), b"old\n");
+}
+
+/// #990: Undo after a multi-file Rename Symbol prompts to revert all affected
+/// files (open tabs AND closed files written on disk), supports Redo across
+/// all files, works when triggered from a formerly-closed file opened later,
+/// supports single-file undo, refuses to partially undo after a conflicting save,
+/// and does not prompt on single-file renames.
+#[test]
+fn undo_after_multifile_rename_reverts_open_and_closed_files_and_supports_redo() {
+    use crate::widgets::editor::TextSpanEdit;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cart = tmp.path().join("cart.py");
+    let pricing = tmp.path().join("pricing.py");
+    let init = tmp.path().join("__init__.py");
+    let test_file = tmp.path().join("test_pricing.py");
+    std::fs::write(&cart, "class LineItem:\n    pass\n").unwrap();
+    std::fs::write(&pricing, "from cart import LineItem\n").unwrap();
+    std::fs::write(&init, "from cart import LineItem\n").unwrap();
+    std::fs::write(&test_file, "assert LineItem is not None\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&cart).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    let span = |row, s, e| TextSpanEdit {
+        start: (row, s),
+        end: (row, e),
+        new_text: String::from("OrderLine"),
+        utf16: false,
+    };
+    let edits = vec![
+        (cart.clone(), vec![span(0, 6, 14)]),
+        (pricing.clone(), vec![span(0, 17, 25)]),
+        (init.clone(), vec![span(0, 17, 25)]),
+        (test_file.clone(), vec![span(0, 7, 15)]),
+    ];
+    let (files, occ) = app.apply_rename_edits(&edits).unwrap();
+    assert_eq!((files, occ), (4, 4));
+    assert_eq!(app.editor.lines[0], "class OrderLine:");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import OrderLine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&init).unwrap(),
+        "from cart import OrderLine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&test_file).unwrap(),
+        "assert OrderLine is not None\n"
+    );
+
+    // Pressing Ctrl+Z in the open tab opens the workspace-undo prompt.
+    app.undo_active_editor();
+    {
+        let picker = app
+            .list_picker
+            .as_ref()
+            .expect("multi-file rename undo must ask to revert all files");
+        assert!(matches!(picker.purpose, ListPurpose::WorkspaceUndo(_)));
+        assert!(picker.title.contains("4 files"), "{}", picker.title);
+        assert_eq!(picker.rows[0].id, "all");
+        assert_eq!(picker.rows[1].id, "one");
+    }
+    // Accepting default row ("Undo in all 4 files") reverts open tab + all 3 closed files.
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "class LineItem:");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import LineItem\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&init).unwrap(),
+        "from cart import LineItem\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&test_file).unwrap(),
+        "assert LineItem is not None\n"
+    );
+
+    // Redo re-applies across all 4 files.
+    app.redo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceRedo(_))
+    ));
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "class OrderLine:");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import OrderLine\n"
+    );
+
+    // Opening a formerly-closed file (`pricing.py`) and pressing Undo there
+    // also offers workspace undo. A conflicting save blocks the entire operation.
+    std::fs::write(&test_file, "# edited externally\nassert OrderLine\n").unwrap();
+    app.editor.open_pinned(&pricing).unwrap();
+    app.undo_active_editor();
+    assert!(
+        matches!(
+            app.list_picker.as_ref().map(|p| p.purpose),
+            Some(ListPurpose::WorkspaceUndo(_))
+        ),
+        "opening a closed file edited by rename must still offer workspace undo"
+    );
+    app.confirm_list_picker();
+    assert!(app.status.contains("test_pricing.py"), "{}", app.status);
+    assert_eq!(app.editor.lines[0], "from cart import OrderLine");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import OrderLine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&init).unwrap(),
+        "from cart import OrderLine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&test_file).unwrap(),
+        "# edited externally\nassert OrderLine\n"
+    );
+    std::fs::write(&test_file, "assert OrderLine is not None\n").unwrap();
+    app.undo_active_editor();
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "from cart import LineItem");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import LineItem\n"
+    );
+    app.redo_active_editor();
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "from cart import OrderLine");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import OrderLine\n"
+    );
+
+    // Single-file rename never opens a confirmation picker on Undo.
+    let solo = tmp.path().join("solo.py");
+    std::fs::write(&solo, "x = old_name\n").unwrap();
+    app.editor.open_pinned(&solo).unwrap();
+    app.apply_rename_edits(&[(
+        solo.clone(),
+        vec![TextSpanEdit {
+            start: (0, 4),
+            end: (0, 12),
+            new_text: String::from("new_name"),
+            utf16: false,
+        }],
+    )])
+    .unwrap();
+    app.undo_active_editor();
+    assert!(
+        app.list_picker.is_none(),
+        "single-file rename must undo directly without prompting"
+    );
+    assert_eq!(app.editor.lines[0], "x = old_name");
+}
+
+/// Code actions mixing open and closed files record every file in the workspace
+/// undo batch; reloading a formerly closed disk-backed target during workspace
+/// undo does not add a fresh native undo step; atomic CAS preserves concurrent
+/// edits; touched write failures recover the failing file or name unrecovered
+/// targets; and Vim Normal mode clears selections after deferred confirmation.
+#[test]
+fn workspace_undo_handles_code_action_disk_reloads_cas_touched_and_vim_cleanup() {
+    use crate::lsp::manager::WorkspaceEditOp;
+    use crate::widgets::editor::TextSpanEdit;
+    use crate::widgets::list_picker::ListPurpose;
+
+    // 1. Code action touching 1 open + 1 closed file records both files.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let open_f = root.join("open.py");
+    let closed_f = root.join("closed.py");
+    std::fs::write(&open_f, "old_sym = 1\n").unwrap();
+    std::fs::write(&closed_f, "val = old_sym\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&open_f).unwrap();
+    // Hold a selection when the refactoring runs so the native undo snapshot
+    // stores a selection (reproducing Visual -> F2 -> Normal -> u).
+    app.editor.select_all();
+    app.code_action_baseline = app.edit_seqs_in_every_group();
+    app.submit_server_edit(
+        String::from("basedpyright"),
+        Some(String::from("Extract")),
+        Ok(vec![
+            WorkspaceEditOp::TextEdits {
+                path: open_f.clone(),
+                version: None,
+                edits: vec![TextSpanEdit {
+                    start: (0, 0),
+                    end: (0, 7),
+                    new_text: String::from("new_sym"),
+                    utf16: false,
+                }],
+            },
+            WorkspaceEditOp::TextEdits {
+                path: closed_f.clone(),
+                version: None,
+                edits: vec![TextSpanEdit {
+                    start: (0, 6),
+                    end: (0, 13),
+                    new_text: String::from("new_sym"),
+                    utf16: false,
+                }],
+            },
+        ]),
+        crate::app::language_servers::EditOrigin::Action {
+            path: Some(open_f.clone()),
+            command: None,
+        },
+    );
+    assert_eq!(app.editor.lines[0], "new_sym = 1");
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = new_sym\n"
+    );
+
+    // 2. Open the formerly closed file before workspace undo, undo all 2 files,
+    //    and confirm pressing Undo again in that tab does NOT restore `new_sym`.
+    //    Steps it holds from before the undo, here an edit typed, taken back
+    //    and saved, contain `new_sym` too and must not bring it back either.
+    app.editor.open_pinned(&closed_f).unwrap();
+    app.editor.insert_char('x');
+    app.editor.backspace();
+    app.editor.save_to_disk().unwrap();
+    app.undo_last_refactoring();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceUndo(_))
+    ));
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().rows[0].label,
+        "Undo in all 2 files"
+    );
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "val = old_sym");
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = old_sym\n"
+    );
+    let open_idx = app.editor.find_buffer_tab(&open_f).unwrap();
+    assert_eq!(app.editor.editors[open_idx].lines[0], "old_sym = 1");
+
+    // Pressing Undo again in the reloaded disk-backed tab must not resurrect `new_sym`.
+    app.undo_active_editor();
+    assert!(app.list_picker.is_none());
+    assert_eq!(app.editor.lines[0], "val = old_sym");
+    assert_eq!(app.status, "Nothing to undo");
+
+    // Redo still triggers workspace redo across both files.
+    app.redo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceRedo(_))
+    ));
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "val = new_sym");
+
+    // 3. A save landing in closed.py after undo's last check is left on disk
+    //    and undo is cancelled; once the refactored text is back, it can retry.
+    let hist = tempfile::tempdir().unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.close_active(); // close closed_f so undo writes it on disk
+    app.undo_active_editor();
+    let mut saved = false;
+    crate::guarded_replace::test_hooks::with_before_swap(
+        move |target| {
+            if !std::mem::replace(&mut saved, true) {
+                std::fs::write(target, "someone else's save\n")?;
+            }
+            Ok(())
+        },
+        || app.confirm_list_picker(),
+    );
+    assert!(app.status.starts_with("Undo cancelled,"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "someone else's save\n"
+    );
+    std::fs::write(&closed_f, "val = new_sym\n").unwrap();
+
+    // 4. A failed swap changes nothing either.
+    app.undo_active_editor();
+    crate::guarded_replace::test_hooks::with_before_swap(
+        |_| Err(std::io::Error::other("disk trouble")),
+        || app.confirm_list_picker(),
+    );
+    assert!(app.status.starts_with("Undo cancelled,"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = new_sym\n"
+    );
+
+    // 5. Vim Normal mode clears snapshot-restored selection after deferred confirmation.
+    app.editor.open_pinned(&open_f).unwrap();
+    app.vim.enabled = true;
+    app.editor.clear_selection();
+    app.undo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceUndo(_))
+    ));
+    app.confirm_list_picker();
+    assert!(
+        app.editor.selection.is_none(),
+        "Vim Normal mode must clear selection after confirmed workspace undo"
+    );
+}
+
+/// #990: the references that follow an Explorer move are not a refactoring to
+/// undo on their own, and one reaching into a folder leaves with that folder.
+#[test]
+fn workspace_undo_leaves_explorer_moves_and_removed_folders_alone() {
+    use crate::widgets::editor::TextSpanEdit;
+
+    let (tmp, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = tmp.path().canonicalize().unwrap();
+    let other = other.path().canonicalize().unwrap();
+    let files = [root.join("a.py"), root.join("b.py"), other.join("c.py")];
+    for file in &files {
+        std::fs::write(file, "import util\n").unwrap();
+    }
+    std::fs::write(root.join("util.py"), "").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.add_workspace_folder(other.clone());
+    let edit = |path: &Path, name: &str| {
+        let edits = vec![TextSpanEdit {
+            start: (0, 7),
+            end: (0, 11),
+            new_text: String::from(name),
+            utf16: false,
+        }];
+        (path.to_path_buf(), edits)
+    };
+    let moved = PendingFileMove {
+        request_id: 1,
+        op: FileMove::Rename {
+            parent: root.clone(),
+            old: root.join("util.py"),
+            new_name: String::from("tool.py"),
+        },
+        renames: vec![crate::lsp::manager::FileRenameOp {
+            old: root.join("util.py"),
+            new: root.join("tool.py"),
+            is_dir: false,
+        }],
+        deadline: std::time::Instant::now(),
+        baseline: Vec::new(),
+        sources: Default::default(),
+    };
+    app.finish_file_move(
+        moved,
+        vec![edit(&files[0], "tool"), edit(&files[1], "tool")],
+    );
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&files[0]), "import tool\n", "{}", app.status);
+    app.undo_last_refactoring();
+    assert_eq!(app.status, "No workspace edit to undo");
+
+    for (last, name) in [(1, "pipe"), (2, "wire")] {
+        app.apply_rename_edits(&[edit(&files[0], name), edit(&files[last], name)])
+            .unwrap();
+    }
+    assert_eq!(app.workspace_undo_stack.len(), 2);
+    app.remove_workspace_folder(other);
+    assert_eq!(app.workspace_undo_stack.len(), 1, "{}", app.status);
+    app.undo_last_refactoring();
+    app.confirm_list_picker();
+    assert!(app.status.contains("a.py"), "{}", app.status);
+    assert_eq!(
+        read(&files[2]),
+        "import wire
+"
+    );
+}
+
+/// #990: a file with another hard link can't be swapped safely, so neither a
+/// rename nor its undo writes it, or leaves the other files half done. One
+/// saved by another program while being put back keeps that save and is named.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn workspace_undo_refuses_a_hard_linked_file_and_puts_the_others_back() {
+    use crate::widgets::editor::TextSpanEdit;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (plain, linked, alias) = (root.join("a.py"), root.join("b.py"), root.join("alias"));
+    std::fs::write(&plain, "old\n").unwrap();
+    std::fs::write(&linked, "old\n").unwrap();
+    std::fs::hard_link(&linked, &alias).unwrap();
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    let edit = |path: &Path| {
+        let edits = vec![TextSpanEdit {
+            start: (0, 0),
+            end: (0, 3),
+            new_text: String::from("new"),
+            utf16: false,
+        }];
+        (path.to_path_buf(), edits)
+    };
+    let edits = [edit(&plain), edit(&linked)];
+    let refusal = app.apply_rename_edits(&edits).unwrap_err().to_string();
+    assert!(refusal.contains("Open it in a tab"), "{refusal}");
+    assert_eq!(
+        [read(&plain), read(&linked), read(&alias)],
+        ["old\n", "old\n", "old\n"]
+    );
+
+    std::fs::remove_file(&alias).unwrap();
+    app.apply_rename_edits(&edits).unwrap();
+    std::fs::hard_link(&linked, &alias).unwrap();
+    app.undo_last_refactoring();
+    app.confirm_list_picker();
+    assert!(
+        app.status.starts_with("Undo cancelled,") && app.status.contains("hard links"),
+        "{}",
+        app.status
+    );
+    assert_eq!(
+        [read(&plain), read(&linked), read(&alias)],
+        ["new\n", "new\n", "new\n"]
+    );
+
+    // The second swap of a.py is the one putting it back.
+    app.undo_last_refactoring();
+    let mut swaps = 0;
+    crate::guarded_replace::test_hooks::with_before_swap(
+        move |target| {
+            swaps += 1;
+            if swaps == 2 {
+                std::fs::write(target, "theirs\n")?;
+            }
+            Ok(())
+        },
+        || app.confirm_list_picker(),
+    );
+    assert!(
+        app.status.contains("Undo failed, could not restore a.py"),
+        "{}",
+        app.status
+    );
+    assert_eq!(read(&plain), "theirs\n");
+    assert_eq!(read(&linked), "new\n");
+}
+
 /// Rename replies are refused when a target buffer was edited since the
 /// baseline, still apply after a caret move, still rewrite untouched closed
 /// files when another buffer changed, and apply when no baseline was recorded.

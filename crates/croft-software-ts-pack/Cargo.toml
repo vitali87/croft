@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-ts-pack"
-version = "0.2.308"
+version = "0.2.309"
 edition = "2024"
 description = "Compressed tree-sitter grammar tables and cold-pager bridge for croft-software"
 license = "MIT"

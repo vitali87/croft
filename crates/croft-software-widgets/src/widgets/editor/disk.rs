@@ -859,6 +859,32 @@ impl Editor {
             .rev()
             .chain(self.redo_stack.iter().rev())
             .find(|s| !s.dirty && s.save_seq == self.save_seq)?;
+        let (encoded, had_errors) = self.encode_for_disk(&self.snapshot_text(snap));
+        (!had_errors).then_some(encoded)
+    }
+
+    /// The actual next step matters for a workspace undo. Typing then
+    /// undoing a local edit changes the step ID even though the original
+    /// refactoring is once more on top of the stack.
+    pub fn workspace_step_matches(&self, redo: bool, target: &[u8]) -> bool {
+        let stack = if redo {
+            &self.redo_stack
+        } else {
+            &self.undo_stack
+        };
+        stack.last().is_some_and(|snap| {
+            let text = self.snapshot_text(snap);
+            let (encoded, had_errors) = self.encode_for_disk(&text);
+            let bytes = if had_errors {
+                text.as_bytes()
+            } else {
+                &encoded
+            };
+            bytes == target
+        })
+    }
+
+    fn snapshot_text(&self, snap: &Snapshot) -> String {
         let mut content = snap
             .lines
             .iter()
@@ -867,8 +893,7 @@ impl Editor {
         if snap.final_newline && !content.is_empty() {
             content.push_str(self.eol.sequence());
         }
-        let (encoded, had_errors) = self.encode_for_disk(&content);
-        (!had_errors).then_some(encoded)
+        content
     }
 
     /// [`Self::last_saved_bytes`], for the sweep about to reload this tab
@@ -1156,6 +1181,16 @@ impl Editor {
     /// far as the new contents allow. Updates the disk stamp so the reloaded
     /// state is the new sync point.
     pub(super) fn reload_from_disk(&mut self) -> Result<()> {
+        self.reload_from_disk_inner(true)
+    }
+
+    /// Reload a disk-backed target after a workspace undo or redo (#990)
+    /// without recording the reverted text as a fresh native undo step.
+    pub(super) fn reload_from_disk_for_workspace_history(&mut self) -> Result<()> {
+        self.reload_from_disk_inner(false)
+    }
+
+    fn reload_from_disk_inner(&mut self, record_reload_step: bool) -> Result<()> {
         let Some(path) = self.path.as_ref().cloned() else {
             return Ok(());
         };
@@ -1205,7 +1240,14 @@ impl Editor {
         });
         let result = self.open(&path);
         if let Some((before, undo, redo, encoding)) = history {
-            self.carry_history_across_reload(before, undo, redo, encoding, result.is_ok());
+            self.carry_history_across_reload(
+                before,
+                undo,
+                redo,
+                encoding,
+                result.is_ok(),
+                record_reload_step,
+            );
         }
         if let (Some(old), Some(view)) = (old_sarif.as_ref(), self.sarif.as_mut()) {
             view.carry_from(old);
@@ -1238,10 +1280,10 @@ impl Editor {
     }
 
     /// Put back the history [`Self::reload_from_disk`] took aside, with the
-    /// pre-reload text as one more step when the reload changed it. Dropped
-    /// when the file came back as something other than text in the same
-    /// encoding, where the old lines mean nothing; kept untouched when the
-    /// open failed and the buffer was never replaced.
+    /// pre-reload text as one more step when `record_reload_step` is true and
+    /// the reload changed it. Dropped when the file came back as something
+    /// other than text in the same encoding, where the old lines mean nothing;
+    /// kept untouched when the open failed and the buffer was never replaced.
     pub(super) fn carry_history_across_reload(
         &mut self,
         before: Snapshot,
@@ -1249,6 +1291,7 @@ impl Editor {
         redo: Vec<Snapshot>,
         encoding: &'static encoding_rs::Encoding,
         reloaded: bool,
+        record_reload_step: bool,
     ) {
         if !reloaded {
             self.undo_stack = undo;
@@ -1263,12 +1306,21 @@ impl Editor {
             // do): no step that undoes to the same text.
             self.undo_stack = undo;
             self.redo_stack = redo;
-        } else {
+        } else if record_reload_step {
             // Its own step, never merged with typing; like any new edit it
             // ends the redo branch.
             undo.push(before);
             self.undo_stack = undo;
             self.trim_undo_stack();
+            self.undo_step_id = next_undo_step_id();
+            self.mirrored_step = None;
+        } else {
+            // The file was closed when the refactoring reached it, so every
+            // step in this tab holds text from the other side of the undo or
+            // redo that just ran: stepping back into one would take the
+            // refactoring back in this file alone (#990).
+            self.undo_stack.clear();
+            self.redo_stack.clear();
             self.undo_step_id = next_undo_step_id();
             self.mirrored_step = None;
         }
