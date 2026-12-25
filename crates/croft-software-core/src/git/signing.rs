@@ -300,7 +300,9 @@ impl Signing {
 
     /// Whether Croft can have the terminal back. Carries out a cancel, which
     /// ends only once the signer and everything it started are gone: asked
-    /// first, killed after [`CANCEL_GRACE`], so no signer can keep it.
+    /// first, killed after [`CANCEL_GRACE`], so no signer can keep it. After
+    /// [`KILL_GRACE`] only a process that even SIGKILL can't end is left, and
+    /// the editor doesn't wait for that.
     fn may_end(&mut self, finished: bool) -> bool {
         let cancel = self
             .lease
@@ -337,6 +339,11 @@ impl Signing {
     /// Everything the signer started. A script around gpg can end before
     /// gpg does, which leaves gpg without a parent below the wrapper but
     /// still in Git's process group.
+    ///
+    /// One that moved to a session of its own and lost its parent is left
+    /// alone on purpose: that is how gpg starts gpg-agent, which holds the
+    /// passphrases for every other program. It has no controlling terminal,
+    /// and the agent closes its prompt once the gpg that asked is gone.
     ///
     /// When the system lists no processes, that whole group stands in for
     /// them, as the negative number `kill` takes. Git then ends too, which
@@ -767,6 +774,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// gpg starts gpg-agent as a daemon when none runs. A cancel must not
+    /// wait for it or end it: it serves every other program too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancel_leaves_a_daemon_the_signer_started() {
+        let _handlers = handlers();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git_init_with_identity(dir);
+        let signer = dir.join("signer");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\ncat >/dev/null\n\
+             (setsid sh -c 'echo $$ >new; mv new agent; exec sleep 60' >/dev/null 2>&1 &)\n\
+             while [ ! -f agent ]; do sleep 0.01; done\n\
+             : >prompting\nsleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (key, value) in [
+            ("commit.gpgsign", "true"),
+            ("gpg.format", "openpgp"),
+            ("user.signingkey", "test"),
+            ("gpg.openpgp.program", signer.to_str().unwrap()),
+        ] {
+            git_ok(dir, &["config", key, value]);
+        }
+        std::fs::write(dir.join("file"), "pending").unwrap();
+        git_ok(dir, &["add", "file"]);
+        let (requests, ui) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                Terminal {
+                    tty: "/dev/test".into(),
+                    requests,
+                }
+                .install_for_worker();
+                crate::git::commit_staged(dir, "foreground")
+            });
+            let request = ui.recv_timeout(Duration::from_secs(10)).unwrap();
+            let interrupts = Interrupts::catch();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            scope.spawn(move || {
+                while !dir.join("prompting").exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: `interrupts` handles the signal.
+                unsafe { libc::raise(libc::SIGINT) };
+            });
+            request.grant_and_wait(&interrupts);
+            assert!(worker.join().unwrap().is_err());
+        });
+        let agent = std::fs::read_to_string(dir.join("agent")).unwrap();
+        let agent = agent.trim().parse().unwrap();
+        let running = processes().unwrap().contains_key(&agent);
+        signal_process(agent, libc::SIGKILL);
+        assert!(running);
     }
 
     /// When the exchange with the wrapper breaks, Git must still end and the
