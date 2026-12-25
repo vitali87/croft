@@ -4,6 +4,7 @@
 
 use super::Git;
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::path::Path;
@@ -11,6 +12,7 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Terminal {
@@ -32,9 +34,8 @@ impl Request {
         if self.ready.send(()).is_err() {
             return;
         }
-        while let Err(RecvTimeoutError::Timeout) = self
-            .finished
-            .recv_timeout(std::time::Duration::from_millis(20))
+        while let Err(RecvTimeoutError::Timeout) =
+            self.finished.recv_timeout(Duration::from_millis(20))
         {
             if interrupts.cancelled() {
                 self.cancel.store(true, Ordering::Release);
@@ -200,48 +201,171 @@ impl Terminal {
             .env("CROFT_SIGN_DIR", &dir)
             .env("CROFT_SIGN_PROGRAM", program);
 
-        let request = dir.join("request");
-        let ready = dir.join("ready");
-        let pending = dir.join("pending");
-        let finished = dir.join("finished");
-        let cancel = dir.join("cancel");
         // Git can run hooks on either side of signing and can sign several
         // commits during a rebase. Each invocation waits for its own grant.
         std::thread::scope(|scope| {
             let git = scope.spawn(move || command.output());
-            let mut lease: Option<Lease> = None;
-            while !git.is_finished() {
-                if lease.is_some() && finished.exists() {
-                    drop(lease.take());
-                    std::fs::remove_file(&finished)?;
+            let mut signing = None;
+            let served = self.serve_signers(&dir, &mut signing, || git.is_finished());
+            if served.is_err() {
+                // The wrapper may still wait for a grant that won't come,
+                // and Git for the wrapper. End both waits.
+                drop(scratch);
+                if let Some(signing) = &mut signing {
+                    signing.stop_wrapper();
                 }
-                if lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.cancel.load(Ordering::Acquire))
-                {
-                    std::fs::write(&cancel, "")?;
-                }
-                if lease.is_none() && request.exists() {
-                    std::fs::remove_file(&request)?;
-                    let grant = self.acquire().and_then(|lease| {
-                        std::fs::write(&pending, self.tty.as_encoded_bytes())?;
-                        std::fs::rename(&pending, &ready)?;
-                        Ok(lease)
-                    });
-                    match grant {
-                        Ok(granted) => lease = Some(granted),
-                        Err(err) => {
-                            drop(scratch);
-                            return Err(err);
-                        }
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(15));
             }
-            git.join()
-                .map_err(|_| io::Error::other("Git worker stopped"))?
+            drop(signing);
+            let output = git
+                .join()
+                .map_err(|_| io::Error::other("Git worker stopped"))?;
+            served.and(output)
         })
     }
+
+    /// Lend the terminal to each signer Git starts, until `git_done`.
+    fn serve_signers(
+        &self,
+        dir: &Path,
+        signing: &mut Option<Signing>,
+        git_done: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let request = dir.join("request");
+        let ready = dir.join("ready");
+        let pending = dir.join("pending");
+        let finished = dir.join("finished");
+        while !git_done() {
+            if let Some(current) = signing {
+                if current.may_end(finished.exists()) {
+                    *signing = None;
+                    std::fs::remove_file(&finished)?;
+                }
+            } else if request.exists() {
+                let wrapper = std::fs::read_to_string(&request)?;
+                let wrapper = wrapper.trim().parse().map_err(io::Error::other)?;
+                let current = signing.insert(Signing::new(wrapper));
+                std::fs::remove_file(&request)?;
+                current.lease = Some(self.acquire()?);
+                std::fs::write(&pending, self.tty.as_encoded_bytes())?;
+                std::fs::rename(&pending, &ready)?;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    }
+}
+
+/// How long a cancelled signer has to end by itself before it is killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// One run of the wrapper, from its request until the terminal is back.
+struct Signing {
+    wrapper: libc::pid_t,
+    lease: Option<Lease>,
+    cancelled_at: Option<Instant>,
+    last_signal: Option<Instant>,
+    killed: bool,
+    /// Every process the signer was seen to have when it was cancelled. A
+    /// signer can be a script around gpg, which outlives that script.
+    processes: BTreeSet<libc::pid_t>,
+}
+
+impl Signing {
+    fn new(wrapper: libc::pid_t) -> Self {
+        Self {
+            wrapper,
+            lease: None,
+            cancelled_at: None,
+            last_signal: None,
+            killed: false,
+            processes: BTreeSet::new(),
+        }
+    }
+
+    /// Whether Croft can have the terminal back. Carries out a cancel, which
+    /// ends only once the signer and everything it started are gone: asked
+    /// first, killed after [`CANCEL_GRACE`], so no signer can keep it.
+    fn may_end(&mut self, finished: bool) -> bool {
+        let cancel = self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.cancel.load(Ordering::Acquire));
+        if !cancel || self.killed {
+            return finished;
+        }
+        self.processes.retain(|pid| signal_process(*pid, 0).is_ok());
+        if finished && self.processes.is_empty() {
+            return true;
+        }
+        let since = *self.cancelled_at.get_or_insert_with(Instant::now);
+        if self
+            .last_signal
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(100))
+        {
+            return false;
+        }
+        self.last_signal = Some(Instant::now());
+        self.processes.extend(descendants(self.wrapper));
+        let signal = if since.elapsed() < CANCEL_GRACE {
+            libc::SIGTERM
+        } else {
+            self.killed = !self.processes.is_empty();
+            libc::SIGKILL
+        };
+        for pid in &self.processes {
+            let _ = signal_process(*pid, signal);
+        }
+        false
+    }
+
+    fn stop_wrapper(&mut self) {
+        self.processes.extend(descendants(self.wrapper));
+        self.processes.insert(self.wrapper);
+        for pid in &self.processes {
+            let _ = signal_process(*pid, libc::SIGTERM);
+        }
+    }
+}
+
+fn signal_process(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // 0 and negative numbers name whole process groups.
+    if pid <= 1 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // SAFETY: kill takes two integers and touches no memory.
+    match unsafe { libc::kill(pid, signal) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The processes below `root`, from one `ps` listing, which macOS has too.
+fn descendants(root: libc::pid_t) -> Vec<libc::pid_t> {
+    let Ok(out) = crate::proc::command("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let parents: Vec<(libc::pid_t, libc::pid_t)> = listing
+        .lines()
+        .filter_map(|line| {
+            let (pid, parent) = line.trim().split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, parent.trim().parse().ok()?))
+        })
+        .collect();
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        for (pid, of) in &parents {
+            if *of == parent && !found.contains(pid) {
+                found.push(*pid);
+            }
+        }
+        next += 1;
+    }
+    found.split_off(1)
 }
 
 struct Scratch(std::path::PathBuf);
@@ -253,13 +377,14 @@ impl Drop for Scratch {
 }
 
 // Leave the signing payload on stdin and pass the configured executable
-// and every Git argument literally. Only the signer receives GPG_TTY.
-// Ending gpg makes its agent close the prompt, which is how a cancel gets
-// there. The watcher keeps none of Git's pipes open.
+// and every Git argument literally. Only the signer receives GPG_TTY. The
+// request names this process, so a cancel can end what runs below it: once
+// gpg is gone, its agent closes the prompt.
 const SIGNER: &str = r#"#!/bin/sh
 set -eu
 dir=$CROFT_SIGN_DIR
-: > "$dir/request"
+echo "$$" > "$dir/asking"
+mv "$dir/asking" "$dir/request"
 while [ ! -f "$dir/ready" ]; do
     [ -d "$dir" ] || exit 1
     sleep 0.02
@@ -267,19 +392,7 @@ done
 tty=$(cat "$dir/ready")
 rm -f "$dir/ready"
 trap ': > "$dir/finished"' EXIT
-exec 3<&0
-GPG_TTY="$tty" "$CROFT_SIGN_PROGRAM" "$@" <&3 3<&- &
-signer=$!
-exec 3<&-
-(
-    while [ -d "$dir" ] && [ ! -f "$dir/cancel" ]; do sleep 0.05; done
-    kill -TERM "$signer"
-) >/dev/null 2>&1 </dev/null &
-watcher=$!
-status=0
-wait "$signer" || status=$?
-kill "$watcher" 2>/dev/null || :
-exit "$status"
+GPG_TTY="$tty" "$CROFT_SIGN_PROGRAM" "$@"
 "#;
 
 fn config(root: &Path, key: &str) -> io::Result<Option<OsString>> {
@@ -368,7 +481,13 @@ mod tests {
     use super::*;
     use crate::test_git::{git_init_with_identity, git_ok};
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
+
+    /// Signal handlers belong to the whole process: one test at a time.
+    static HANDLERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn handlers() -> std::sync::MutexGuard<'static, ()> {
+        HANDLERS.lock().unwrap_or_else(|held| held.into_inner())
+    }
 
     #[test]
     fn signing_decision_checks_operation_repo_boolean_and_tty() {
@@ -411,6 +530,7 @@ mod tests {
 
     #[test]
     fn fake_signer_sees_gpg_tty_only_while_ui_yields_and_returns_it_on_failure() {
+        let _handlers = handlers();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         git_init_with_identity(dir);
@@ -478,56 +598,98 @@ mod tests {
     }
 
     /// Ctrl+C at the prompt reaches Croft, the terminal's foreground group,
-    /// as a signal. It must end the signer and leave the editor running.
+    /// as a signal. It must end the signer with everything it started, even
+    /// one that ignores SIGTERM, and leave the editor running.
     #[test]
-    fn ctrl_c_during_the_handoff_cancels_the_signer() {
+    fn ctrl_c_during_the_handoff_cancels_the_signer_and_its_children() {
+        let _handlers = handlers();
+        for setup in ["", "trap '' TERM"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            git_init_with_identity(dir);
+            let signer = dir.join("signer");
+            std::fs::write(
+                &signer,
+                format!(
+                    "#!/bin/sh\n{setup}\ncat >/dev/null\nsleep 60 &\necho $! >child\nmv child prompting\nwait\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for (key, value) in [
+                ("commit.gpgsign", "true"),
+                ("gpg.format", "openpgp"),
+                ("user.signingkey", "test"),
+                ("gpg.openpgp.program", signer.to_str().unwrap()),
+            ] {
+                git_ok(dir, &["config", key, value]);
+            }
+            std::fs::write(dir.join("file"), "pending").unwrap();
+            git_ok(dir, &["add", "file"]);
+            let (requests, ui) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    Terminal {
+                        tty: "/dev/test".into(),
+                        requests,
+                    }
+                    .install_for_worker();
+                    crate::git::commit_staged(dir, "foreground")
+                });
+                let request = ui.recv_timeout(Duration::from_secs(10)).unwrap();
+                let interrupts = Interrupts::catch();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                scope.spawn(move || {
+                    while !dir.join("prompting").exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    for signal in [libc::SIGTSTP, libc::SIGINT] {
+                        // SAFETY: `interrupts` handles both signals.
+                        unsafe { libc::raise(signal) };
+                    }
+                });
+                let start = Instant::now();
+                request.grant_and_wait(&interrupts);
+                assert!(worker.join().unwrap().is_err());
+                assert!(start.elapsed() < Duration::from_secs(30), "{setup}");
+            });
+            let child = std::fs::read_to_string(dir.join("prompting")).unwrap();
+            let child = child.trim().parse().unwrap();
+            // Whoever adopts a killed orphan may take a moment to reap it.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while signal_process(child, 0).is_ok() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(signal_process(child, 0).is_err(), "{setup}");
+        }
+    }
+
+    /// When the exchange with the wrapper breaks, Git must still end and the
+    /// error must come back, or the only Git job slot stays taken.
+    #[test]
+    fn a_broken_exchange_ends_the_commit_with_its_error() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        git_init_with_identity(dir);
-        let signer = dir.join("signer");
-        std::fs::write(
-            &signer,
-            "#!/bin/sh\ncat >/dev/null\n: > prompting\nexec sleep 60\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for (key, value) in [
-            ("commit.gpgsign", "true"),
-            ("gpg.format", "openpgp"),
-            ("user.signingkey", "test"),
-            ("gpg.openpgp.program", signer.to_str().unwrap()),
-        ] {
-            git_ok(dir, &["config", key, value]);
-        }
-        std::fs::write(dir.join("file"), "pending").unwrap();
-        git_ok(dir, &["add", "file"]);
-        let (requests, ui) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(move || {
-                Terminal {
-                    tty: "/dev/test".into(),
-                    requests,
-                }
-                .install_for_worker();
-                crate::git::commit_staged(dir, "foreground")
-            });
+        let mut wrapper = Command::new("sleep").arg("60").spawn().unwrap();
+        std::fs::write(dir.join("request"), wrapper.id().to_string()).unwrap();
+        // A folder in the way of the grant.
+        std::fs::create_dir_all(dir.join("pending")).unwrap();
+        let (requests, ui) = mpsc::channel::<Request>();
+        let ui = std::thread::spawn(move || {
             let request = ui.recv_timeout(Duration::from_secs(10)).unwrap();
-            let interrupts = Interrupts::catch();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            scope.spawn(move || {
-                while !dir.join("prompting").exists() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                for signal in [libc::SIGTSTP, libc::SIGINT] {
-                    // SAFETY: `interrupts` handles both signals.
-                    unsafe { libc::raise(signal) };
-                }
-            });
-            let start = std::time::Instant::now();
-            request.grant_and_wait(&interrupts);
-            assert!(worker.join().unwrap().is_err());
-            assert!(start.elapsed() < Duration::from_secs(30));
+            request.ready.send(()).unwrap();
+            assert!(request.finished.recv().is_err());
         });
+        let mut signing = None;
+        let terminal = Terminal {
+            tty: "/dev/test".into(),
+            requests,
+        };
+        assert!(terminal.serve_signers(dir, &mut signing, || false).is_err());
+        signing.as_mut().unwrap().stop_wrapper();
+        drop(signing);
+        assert!(!wrapper.wait().unwrap().success());
+        ui.join().unwrap();
     }
 
     #[test]
