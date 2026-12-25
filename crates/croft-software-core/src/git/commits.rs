@@ -28,13 +28,10 @@ pub fn commit(root: &Path, message: &str) -> Result<String, String> {
     // No controlling terminal for hooks (#1153). The signing helper
     // can get the address of a terminal explicitly yielded by the UI.
     let args = ["commit", flags, message];
-    let command = Git::new()
-        .at(path_str)
-        .args(args)
-        .never_prompting()
-        .into_command();
-    let output =
-        signing::output(root, &args, command).map_err(|e| format!("failed to spawn git: {e}"))?;
+    let output = signing::output(root, &args, |git| {
+        git.at(path_str).args(args).never_prompting().into_command()
+    })
+    .map_err(|e| format!("failed to spawn git: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.success() {

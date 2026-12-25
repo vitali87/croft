@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,39 +165,38 @@ impl Terminal {
         })
     }
 
-    fn run(&self, root: &Path, mut command: Command) -> io::Result<Output> {
-        use std::os::unix::fs::PermissionsExt;
-        let (key, program) = match config(root, "gpg.format")?
-            .as_deref()
-            .and_then(OsStr::to_str)
-        {
-            Some("ssh") => return command.output(),
-            Some("x509") => (
-                "gpg.x509.program",
-                config(root, "gpg.x509.program")?.unwrap_or_else(|| "gpgsm".into()),
-            ),
-            _ => (
-                "gpg.openpgp.program",
-                openpgp_program(root)?.unwrap_or_else(|| "gpg".into()),
-            ),
+    /// Run the Git command `build` makes, lending the terminal to its signer.
+    /// Without a private folder from `scratch` the command runs as it would
+    /// without a handoff: it may well sign nothing, or need no prompt.
+    fn run(
+        &self,
+        root: &Path,
+        scratch: impl FnOnce() -> io::Result<PathBuf>,
+        build: impl FnOnce(Git) -> Command,
+    ) -> io::Result<Output> {
+        let Some((key, program)) = signer(root)? else {
+            return build(Git::new()).output();
         };
-        let scratch = Scratch(crate::paths::create_fresh_private_scratch("croft-sign")?);
+        let scratch = match scratch().map(Scratch).and_then(|scratch| {
+            write_wrapper(&scratch.0.join("sign"))?;
+            Ok(scratch)
+        }) {
+            Ok(scratch) => scratch,
+            Err(error) => {
+                crate::output::push(
+                    crate::output::CHANNEL_GIT,
+                    crate::output::OutputLevel::Warn,
+                    &format!("no terminal for a signing prompt: {error}"),
+                );
+                return build(Git::new()).output();
+            }
+        };
         let dir = scratch.0.clone();
-        let wrapper = dir.join("sign");
-        std::fs::write(&wrapper, SIGNER)?;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
-        // Extend Git's per-invocation configuration without rewriting the
-        // repository, or losing any inherited command-line settings.
-        let count = std::env::var("GIT_CONFIG_COUNT").unwrap_or_default();
-        let count = if count.is_empty() {
-            0
-        } else {
-            count.parse::<u32>().map_err(io::Error::other)?
-        };
+        // `-c` comes after every inherited setting, also those of an outer
+        // `git -c`, so Git calls the wrapper whoever chose the signer. The
+        // repository's own configuration stays as it is.
+        let mut command = build(Git::new().config(key, dir.join("sign")));
         command
-            .env("GIT_CONFIG_COUNT", (u64::from(count) + 1).to_string())
-            .env(format!("GIT_CONFIG_KEY_{count}"), key)
-            .env(format!("GIT_CONFIG_VALUE_{count}"), &wrapper)
             .env("CROFT_SIGN_DIR", &dir)
             .env("CROFT_SIGN_PROGRAM", program);
 
@@ -234,12 +233,17 @@ impl Terminal {
         let ready = dir.join("ready");
         let pending = dir.join("pending");
         let finished = dir.join("finished");
-        while !git_done() {
+        loop {
+            let done = git_done();
             if let Some(current) = signing {
-                if current.may_end(finished.exists()) {
+                if current.may_end(done || finished.exists()) {
                     *signing = None;
-                    std::fs::remove_file(&finished)?;
+                    if finished.exists() {
+                        std::fs::remove_file(&finished)?;
+                    }
                 }
+            } else if done {
+                return Ok(());
             } else if request.exists() {
                 let wrapper = std::fs::read_to_string(&request)?;
                 let wrapper = wrapper.trim().parse().map_err(io::Error::other)?;
@@ -251,7 +255,6 @@ impl Terminal {
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        Ok(())
     }
 }
 
@@ -270,19 +273,16 @@ struct Signing {
     lease: Option<Lease>,
     cancelled_at: Option<Instant>,
     last_signal: Option<Instant>,
+    list: fn() -> Option<Processes>,
 }
 
 impl Signing {
     fn new(wrapper: libc::pid_t) -> Self {
-        let processes = processes();
-        // SAFETY: getpgrp takes nothing and cannot fail.
-        let own = unsafe { libc::getpgrp() };
-        let group = processes
-            .get(&wrapper)
-            .map(|process| process.group)
-            .filter(|group| *group != own)
-            .unwrap_or(0);
-        let before = processes
+        // SAFETY: both calls only read process groups.
+        let (group, own) = unsafe { (libc::getpgid(wrapper), libc::getpgrp()) };
+        let group = if group > 1 && group != own { group } else { 0 };
+        let before = processes()
+            .unwrap_or_default()
             .iter()
             .filter(|(pid, process)| process.group == group && **pid != wrapper)
             .map(|(pid, _)| *pid)
@@ -294,6 +294,7 @@ impl Signing {
             lease: None,
             cancelled_at: None,
             last_signal: None,
+            list: processes,
         }
     }
 
@@ -336,8 +337,21 @@ impl Signing {
     /// Everything the signer started. A script around gpg can end before
     /// gpg does, which leaves gpg without a parent below the wrapper but
     /// still in Git's process group.
+    ///
+    /// When the system lists no processes, that whole group stands in for
+    /// them, as the negative number `kill` takes. Git then ends too, which
+    /// is what a cancelled signature does to it anyway.
     fn signer_processes(&self) -> Vec<libc::pid_t> {
-        let processes = processes();
+        let Some(processes) = (self.list)() else {
+            let all = if self.group == 0 {
+                self.wrapper
+            } else {
+                -self.group
+            };
+            // SAFETY: signal 0 only asks whether anyone is there.
+            let any = unsafe { libc::kill(all, 0) } == 0;
+            return if any { vec![all] } else { Vec::new() };
+        };
         let from_signer = |pid: libc::pid_t| {
             let mut at = pid;
             for _ in 0..processes.len() {
@@ -368,8 +382,9 @@ impl Signing {
 }
 
 fn signal_process(pid: libc::pid_t, signal: libc::c_int) {
-    // 0 and negative numbers name whole process groups.
-    if pid > 1 {
+    // 0 names Croft's own process group, 1 the system's first process and
+    // -1 every process.
+    if !(-1..=1).contains(&pid) {
         // SAFETY: kill takes two integers and touches no memory.
         unsafe { libc::kill(pid, signal) };
     }
@@ -380,27 +395,38 @@ struct Process {
     group: libc::pid_t,
 }
 
-/// Every running process, from one `ps` listing, which macOS has too.
-fn processes() -> BTreeMap<libc::pid_t, Process> {
-    let Ok(out) = crate::proc::command("ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid="])
-        .output()
-    else {
-        return BTreeMap::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace().map(|field| field.parse().ok());
-            let pid = fields.next()??;
-            let parent = fields.next()??;
-            let group = fields.next()??;
+type Processes = BTreeMap<libc::pid_t, Process>;
+
+/// Every running process, or `None` when the system won't list them. A
+/// listing without Croft itself is not one to conclude anything from. One
+/// that ended but is not reaped yet doesn't count: whoever adopts a killed
+/// signer may take seconds over it, as a container's first process does.
+fn processes() -> Option<Processes> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    let pid_of = |pid: sysinfo::Pid| libc::pid_t::try_from(pid.as_u32()).ok();
+    let processes: Processes = system
+        .processes()
+        .values()
+        .filter(|process| process.status() != sysinfo::ProcessStatus::Zombie)
+        .filter_map(|process| {
+            let pid = pid_of(process.pid())?;
+            let parent = process.parent().and_then(pid_of).unwrap_or(0);
+            // SAFETY: getpgid only reads, and fails for a pid that is gone.
+            let group = unsafe { libc::getpgid(pid) };
             Some((pid, Process { parent, group }))
         })
-        .collect()
+        .collect();
+    let own = libc::pid_t::try_from(std::process::id()).ok()?;
+    processes.contains_key(&own).then_some(processes)
 }
 
-struct Scratch(std::path::PathBuf);
+struct Scratch(PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -426,6 +452,33 @@ rm -f "$dir/ready"
 trap ': > "$dir/finished"' EXIT
 GPG_TTY="$tty" "$CROFT_SIGN_PROGRAM" "$@"
 "#;
+
+fn write_wrapper(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, SIGNER)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+/// The setting that names the signing program and the program it names, or
+/// `None` for ssh signing, which asks for a passphrase its own way.
+fn signer(root: &Path) -> io::Result<Option<(&'static str, OsString)>> {
+    Ok(
+        match config(root, "gpg.format")?
+            .as_deref()
+            .and_then(OsStr::to_str)
+        {
+            Some("ssh") => None,
+            Some("x509") => Some((
+                "gpg.x509.program",
+                config(root, "gpg.x509.program")?.unwrap_or_else(|| "gpgsm".into()),
+            )),
+            _ => Some((
+                "gpg.openpgp.program",
+                openpgp_program(root)?.unwrap_or_else(|| "gpg".into()),
+            )),
+        },
+    )
+}
 
 fn config(root: &Path, key: &str) -> io::Result<Option<OsString>> {
     use std::os::unix::ffi::OsStringExt;
@@ -499,13 +552,20 @@ fn needs_terminal(root: &Path, args: &[&str], tty: Option<&OsStr>) -> bool {
         .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true")
 }
 
-pub(super) fn output(root: &Path, args: &[&str], mut command: Command) -> io::Result<Output> {
+/// Run the Git command `build` makes from the [`Git`] it is handed. `args`
+/// are the command's own arguments, which tell whether it can sign.
+pub(super) fn output(
+    root: &Path,
+    args: &[&str],
+    build: impl FnOnce(Git) -> Command,
+) -> io::Result<Output> {
     if let Some(terminal) = TERMINAL.with(|slot| slot.get().cloned())
         && needs_terminal(root, args, Some(&terminal.tty))
     {
-        return terminal.run(root, command);
+        let scratch = || crate::paths::create_fresh_private_scratch("croft-sign");
+        return terminal.run(root, scratch, build);
     }
-    command.output()
+    build(Git::new()).output()
 }
 
 #[cfg(test)]
@@ -696,12 +756,15 @@ mod tests {
                     continue;
                 };
                 let child = child.trim().parse().unwrap();
-                // Whoever adopts a killed orphan may take a moment to reap it.
+                // A killed process may take a moment to end.
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while processes().contains_key(&child) && Instant::now() < deadline {
+                while processes().unwrap().contains_key(&child) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                assert!(!processes().contains_key(&child), "{name}: {setup}");
+                assert!(
+                    !processes().unwrap().contains_key(&child),
+                    "{name}: {setup}"
+                );
             }
         }
     }
@@ -732,6 +795,115 @@ mod tests {
         drop(signing);
         assert!(!wrapper.wait().unwrap().success());
         ui.join().unwrap();
+    }
+
+    /// Without a process list a cancel still has to end the signer, or the
+    /// editor stays behind the prompt.
+    #[test]
+    fn a_cancel_works_without_a_process_list() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ready = tmp.path().join("ready");
+        // It ignores SIGTERM, as a stuck signer might.
+        let mut git = Command::new("sh")
+            .args(["-c", "trap '' TERM; sleep 60 & : >\"$0\"; wait"])
+            .arg(&ready)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = libc::pid_t::try_from(git.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (finished, _ui) = mpsc::channel();
+        let mut signing = Signing::new(group);
+        signing.list = || None;
+        signing.lease = Some(Lease {
+            _finished: finished,
+            cancel: Arc::new(AtomicBool::new(true)),
+        });
+        let start = Instant::now();
+        let mut ended = false;
+        while !signing.may_end(ended) && start.elapsed() < Duration::from_secs(30) {
+            ended = git.try_wait().unwrap().is_some();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = git.kill();
+        git.wait().unwrap();
+        assert!(ended);
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    /// A commit that needs no prompt must not fail for want of a folder to
+    /// arrange one in.
+    #[test]
+    fn a_commit_runs_without_a_folder_for_the_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git_init_with_identity(dir);
+        let (requests, _ui) = mpsc::channel();
+        let terminal = Terminal {
+            tty: "/dev/test".into(),
+            requests,
+        };
+        let full = || Err(io::Error::from(io::ErrorKind::StorageFull));
+        let out = terminal
+            .run(dir, full, |git| {
+                git.at(dir)
+                    .args(["commit", "--allow-empty", "--no-gpg-sign", "-m", "one"])
+                    .never_prompting()
+                    .into_command()
+            })
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// The signer an outer `git -c` chose outranks `GIT_CONFIG_COUNT`. It
+    /// must still be the one that signs, and must get the terminal.
+    #[test]
+    fn a_signer_from_an_outer_git_command_line_gets_the_terminal() {
+        let _handlers = handlers();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git_init_with_identity(dir);
+        git_ok(dir, &["config", "gpg.format", "openpgp"]);
+        git_ok(dir, &["config", "gpg.program", "/not/this/one"]);
+        git_ok(dir, &["config", "user.signingkey", "test"]);
+        let signer = dir.join("signer");
+        let seen = dir.join("seen");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$GPG_TTY\" > seen\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (requests, ui) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                // What a Croft started from `git -c gpg.program=…` inherits.
+                let outer = format!(
+                    "GIT_CONFIG_PARAMETERS=\"'gpg.program={}'\" exec git \"$@\"\n",
+                    signer.display()
+                );
+                crate::proc::stand_in_script(dir, "git", &outer);
+                let terminal = Terminal {
+                    tty: "/dev/test".into(),
+                    requests,
+                };
+                let scratch = || crate::paths::create_fresh_private_scratch("croft-sign");
+                terminal.run(dir, scratch, |git| {
+                    git.at(dir)
+                        .args(["commit", "--allow-empty", "-S", "-m", "one"])
+                        .never_prompting()
+                        .into_command()
+                })
+            });
+            let request = ui.recv_timeout(Duration::from_secs(10)).unwrap();
+            request.grant_and_wait(&Interrupts::catch());
+            assert!(!worker.join().unwrap().unwrap().status.success());
+        });
+        assert_eq!(std::fs::read_to_string(seen).unwrap(), "/dev/test");
     }
 
     #[test]

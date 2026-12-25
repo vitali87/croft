@@ -8049,7 +8049,7 @@ fn scm_with_two_repositories() -> (
     let mk_repo = |name: &str| {
         let dir = tmp.path().join(name);
         std::fs::create_dir(&dir).unwrap();
-        git_ok(&dir, &["init", "-q"]);
+        crate::test_git::git_init_with_identity(&dir);
         std::fs::write(dir.join("f.txt"), "x\n").unwrap();
         dir.canonicalize().unwrap()
     };

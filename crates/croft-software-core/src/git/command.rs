@@ -42,8 +42,10 @@ impl Git {
     }
 
     /// Set `key` to `value` for this call only: `-c key=value`.
-    pub fn config(mut self, key: &str, value: &str) -> Self {
-        self.0.arg("-c").arg(format!("{key}={value}"));
+    pub fn config(mut self, key: &str, value: impl AsRef<OsStr>) -> Self {
+        let mut setting = std::ffi::OsString::from(format!("{key}="));
+        setting.push(value);
+        self.0.arg("-c").arg(setting);
         self
     }
 
