@@ -4,7 +4,7 @@
 
 use super::Git;
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use std::path::Path;
@@ -211,7 +211,7 @@ impl Terminal {
                 // The wrapper may still wait for a grant that won't come,
                 // and Git for the wrapper. End both waits.
                 drop(scratch);
-                if let Some(signing) = &mut signing {
+                if let Some(signing) = &signing {
                     signing.stop_wrapper();
                 }
             }
@@ -257,28 +257,43 @@ impl Terminal {
 
 /// How long a cancelled signer has to end by itself before it is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(2);
+/// How long to wait after that for killed processes to disappear.
+const KILL_GRACE: Duration = Duration::from_secs(1);
 
 /// One run of the wrapper, from its request until the terminal is back.
 struct Signing {
     wrapper: libc::pid_t,
+    /// Git's process group, which the signer shares, and who was in it
+    /// before the signer started: Git, and what its hooks left running.
+    group: libc::pid_t,
+    before: BTreeSet<libc::pid_t>,
     lease: Option<Lease>,
     cancelled_at: Option<Instant>,
     last_signal: Option<Instant>,
-    killed: bool,
-    /// Every process the signer was seen to have when it was cancelled. A
-    /// signer can be a script around gpg, which outlives that script.
-    processes: BTreeSet<libc::pid_t>,
 }
 
 impl Signing {
     fn new(wrapper: libc::pid_t) -> Self {
+        let processes = processes();
+        // SAFETY: getpgrp takes nothing and cannot fail.
+        let own = unsafe { libc::getpgrp() };
+        let group = processes
+            .get(&wrapper)
+            .map(|process| process.group)
+            .filter(|group| *group != own)
+            .unwrap_or(0);
+        let before = processes
+            .iter()
+            .filter(|(pid, process)| process.group == group && **pid != wrapper)
+            .map(|(pid, _)| *pid)
+            .collect();
         Self {
             wrapper,
+            group,
+            before,
             lease: None,
             cancelled_at: None,
             last_signal: None,
-            killed: false,
-            processes: BTreeSet::new(),
         }
     }
 
@@ -290,14 +305,10 @@ impl Signing {
             .lease
             .as_ref()
             .is_some_and(|lease| lease.cancel.load(Ordering::Acquire));
-        if !cancel || self.killed {
+        if !cancel {
             return finished;
         }
-        self.processes.retain(|pid| signal_process(*pid, 0).is_ok());
-        if finished && self.processes.is_empty() {
-            return true;
-        }
-        let since = *self.cancelled_at.get_or_insert_with(Instant::now);
+        let since = self.cancelled_at.get_or_insert_with(Instant::now).elapsed();
         if self
             .last_signal
             .is_some_and(|last| last.elapsed() < Duration::from_millis(100))
@@ -305,67 +316,88 @@ impl Signing {
             return false;
         }
         self.last_signal = Some(Instant::now());
-        self.processes.extend(descendants(self.wrapper));
-        let signal = if since.elapsed() < CANCEL_GRACE {
+        // Listed afresh each time: a signer can start another process while
+        // it is being cancelled.
+        let left = self.signer_processes();
+        if finished && (left.is_empty() || since > CANCEL_GRACE + KILL_GRACE) {
+            return true;
+        }
+        let signal = if since < CANCEL_GRACE {
             libc::SIGTERM
         } else {
-            self.killed = !self.processes.is_empty();
             libc::SIGKILL
         };
-        for pid in &self.processes {
-            let _ = signal_process(*pid, signal);
+        for pid in left {
+            signal_process(pid, signal);
         }
         false
     }
 
-    fn stop_wrapper(&mut self) {
-        self.processes.extend(descendants(self.wrapper));
-        self.processes.insert(self.wrapper);
-        for pid in &self.processes {
-            let _ = signal_process(*pid, libc::SIGTERM);
+    /// Everything the signer started. A script around gpg can end before
+    /// gpg does, which leaves gpg without a parent below the wrapper but
+    /// still in Git's process group.
+    fn signer_processes(&self) -> Vec<libc::pid_t> {
+        let processes = processes();
+        let from_signer = |pid: libc::pid_t| {
+            let mut at = pid;
+            for _ in 0..processes.len() {
+                if self.before.contains(&at) || at == self.wrapper {
+                    return false;
+                }
+                match processes.get(&at) {
+                    Some(process) if process.parent == self.wrapper => return true,
+                    Some(process) => at = process.parent,
+                    None => break,
+                }
+            }
+            self.group != 0 && processes[&pid].group == self.group
+        };
+        processes
+            .keys()
+            .copied()
+            .filter(|pid| from_signer(*pid))
+            .collect()
+    }
+
+    fn stop_wrapper(&self) {
+        for pid in self.signer_processes() {
+            signal_process(pid, libc::SIGTERM);
         }
+        signal_process(self.wrapper, libc::SIGTERM);
     }
 }
 
-fn signal_process(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+fn signal_process(pid: libc::pid_t, signal: libc::c_int) {
     // 0 and negative numbers name whole process groups.
-    if pid <= 1 {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    // SAFETY: kill takes two integers and touches no memory.
-    match unsafe { libc::kill(pid, signal) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    if pid > 1 {
+        // SAFETY: kill takes two integers and touches no memory.
+        unsafe { libc::kill(pid, signal) };
     }
 }
 
-/// The processes below `root`, from one `ps` listing, which macOS has too.
-fn descendants(root: libc::pid_t) -> Vec<libc::pid_t> {
+struct Process {
+    parent: libc::pid_t,
+    group: libc::pid_t,
+}
+
+/// Every running process, from one `ps` listing, which macOS has too.
+fn processes() -> BTreeMap<libc::pid_t, Process> {
     let Ok(out) = crate::proc::command("ps")
-        .args(["-A", "-o", "pid=,ppid="])
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
         .output()
     else {
-        return Vec::new();
+        return BTreeMap::new();
     };
-    let listing = String::from_utf8_lossy(&out.stdout);
-    let parents: Vec<(libc::pid_t, libc::pid_t)> = listing
+    String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
-            let (pid, parent) = line.trim().split_once(char::is_whitespace)?;
-            Some((pid.parse().ok()?, parent.trim().parse().ok()?))
+            let mut fields = line.split_whitespace().map(|field| field.parse().ok());
+            let pid = fields.next()??;
+            let parent = fields.next()??;
+            let group = fields.next()??;
+            Some((pid, Process { parent, group }))
         })
-        .collect();
-    let mut found = vec![root];
-    let mut next = 0;
-    while let Some(&parent) = found.get(next) {
-        for (pid, of) in &parents {
-            if *of == parent && !found.contains(pid) {
-                found.push(*pid);
-            }
-        }
-        next += 1;
-    }
-    found.split_off(1)
+        .collect()
 }
 
 struct Scratch(std::path::PathBuf);
@@ -599,11 +631,16 @@ mod tests {
 
     /// Ctrl+C at the prompt reaches Croft, the terminal's foreground group,
     /// as a signal. It must end the signer with everything it started, even
-    /// one that ignores SIGTERM, and leave the editor running.
+    /// one that ignores SIGTERM or starts another process on its way out,
+    /// and leave the editor running.
     #[test]
     fn ctrl_c_during_the_handoff_cancels_the_signer_and_its_children() {
         let _handlers = handlers();
-        for setup in ["", "trap '' TERM"] {
+        for setup in [
+            "",
+            "trap '' TERM",
+            "trap 'sleep 60 & echo $! >late; exit 1' TERM",
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path();
             git_init_with_identity(dir);
@@ -653,14 +690,19 @@ mod tests {
                 assert!(worker.join().unwrap().is_err());
                 assert!(start.elapsed() < Duration::from_secs(30), "{setup}");
             });
-            let child = std::fs::read_to_string(dir.join("prompting")).unwrap();
-            let child = child.trim().parse().unwrap();
-            // Whoever adopts a killed orphan may take a moment to reap it.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while signal_process(child, 0).is_ok() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
+            assert_eq!(dir.join("late").exists(), setup.contains("late"));
+            for name in ["prompting", "late"] {
+                let Ok(child) = std::fs::read_to_string(dir.join(name)) else {
+                    continue;
+                };
+                let child = child.trim().parse().unwrap();
+                // Whoever adopts a killed orphan may take a moment to reap it.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while processes().contains_key(&child) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!processes().contains_key(&child), "{name}: {setup}");
             }
-            assert!(signal_process(child, 0).is_err(), "{setup}");
         }
     }
 
@@ -686,7 +728,7 @@ mod tests {
             requests,
         };
         assert!(terminal.serve_signers(dir, &mut signing, || false).is_err());
-        signing.as_mut().unwrap().stop_wrapper();
+        signing.as_ref().unwrap().stop_wrapper();
         drop(signing);
         assert!(!wrapper.wait().unwrap().success());
         ui.join().unwrap();
