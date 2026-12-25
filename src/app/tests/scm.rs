@@ -4186,6 +4186,9 @@ fn restoring_a_snapshot_carries_or_clears_provenance_seats() {
 
     app.open_timeline_diff(f.clone(), String::from("local:1000"));
     assert!(app.history_restore.is_some());
+    // Its seats are the ones it had when shown, whatever is there by now.
+    let shown = crate::history::snapshot_file_in(hist.path(), &f, 1_000).unwrap();
+    std::fs::remove_file(shown.with_extension("seats")).unwrap();
     app.editor.open(&f).unwrap();
     app.restore_history_snapshot();
     assert_eq!(std::fs::read(&f).unwrap(), v1);

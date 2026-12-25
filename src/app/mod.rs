@@ -35,6 +35,7 @@ mod editor_input;
 mod editor_layout;
 mod editor_tabs;
 mod explorer;
+mod explorer_undo;
 mod frame;
 mod fs_watch;
 mod git_worker;
@@ -266,6 +267,9 @@ struct StatusHitAreas {
     indent: Rect,
     encoding: Rect,
     eol: Rect,
+    /// Active Python interpreter chip on Python files (#1373); a click opens
+    /// **Python: Select Interpreter**.
+    python_interpreter: Rect,
     language: Rect,
     /// The agents chip; empty when no agent is seated.
     agents: Rect,
@@ -704,6 +708,10 @@ enum MenuAction {
     Copy(Vec<PathBuf>),
     /// Paste the explorer clipboard's payload into `target_dir`.
     Paste(PathBuf),
+    /// Undo the most recent Explorer file operation (#984).
+    ExplorerUndo,
+    /// Redo the most recently undone Explorer file operation (#984).
+    ExplorerRedo,
     /// Stash this path as the "compare anchor" so the next file the user
     /// right-clicks can be diffed against it.
     SelectForCompare(PathBuf),
@@ -1084,12 +1092,13 @@ enum MenuAction {
     ToggleMinimap,
     /// Minimap right-click menu: move the strip to the given editor edge.
     SetMinimapSide(MinimapSide),
-    /// Status-bar language picker: set the active buffer's language mode.
-    SetLanguage(Option<crate::highlight::LangKind>),
     /// Status-bar EOL picker: switch the buffer's line-ending style.
     SetLineEnding(crate::widgets::editor::LineEnding),
     /// Status-bar encoding picker: reopen the file decoded with this encoding.
     SetEncoding(&'static encoding_rs::Encoding),
+    /// Status-bar / palette encoding picker: switch the buffer's encoding and
+    /// save the current text to disk (#1088).
+    SaveWithEncoding(&'static encoding_rs::Encoding),
     /// Status-bar indentation picker: pin spaces-vs-tabs and width for newly
     /// typed indentation.
     SetIndentStyle(crate::widgets::editor::IndentStyle),
@@ -1174,11 +1183,12 @@ struct ExplorerClipboard {
     paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
 struct PendingFileMove {
     request_id: u64,
     op: FileMove,
     renames: Vec<crate::lsp::manager::FileRenameOp>,
+    /// What was to move when the request went out (#984).
+    sources: explorer_undo::MoveSources,
     deadline: std::time::Instant,
     /// The open buffers' `edit_seq`s when the request went out (#1151).
     baseline: Vec<(PathBuf, u64)>,
@@ -1384,6 +1394,7 @@ struct PendingRevertHunk {
 /// middle and used to cut exactly the warning out of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LossySave {
+    tab_id: u64,
     /// The tab's file when asked, so the answer never writes another tab.
     path: Option<PathBuf>,
     encoding: &'static str,
@@ -1731,6 +1742,36 @@ pub struct App {
     /// The `files_encoding` default (#1432) as last applied, for a folder
     /// added to the workspace later.
     files_encoding: Option<crate::file_encoding::Charset>,
+    /// Preformatted fallback label so rendering a Python status item never
+    /// stats a file.
+    python_interpreter_status: String,
+    /// Per-root preformatted status-bar labels for multi-root workspaces (#1373).
+    python_interpreter_statuses: std::collections::HashMap<PathBuf, String>,
+    /// Discovered/selected Python interpreters cached per workspace root (#1373).
+    pub(super) python_interpreters_by_root:
+        std::collections::HashMap<PathBuf, Vec<crate::python_env::PythonInterpreter>>,
+    /// Off-UI-thread Python interpreter discovery, one job per workspace
+    /// folder (#1373).
+    python_interpreter_jobs: std::collections::HashMap<
+        PathBuf,
+        crate::jobs::Job<Vec<crate::python_env::PythonInterpreter>>,
+    >,
+    /// User-level `python_interpreter` setting as last applied (#1373).
+    python_interpreter_setting: Option<String>,
+    /// Interpreter paths backing the open `ListPurpose::PythonInterpreter` picker.
+    pending_python_interpreters: Vec<PathBuf>,
+    /// The workspace folder that picker, or the path prompt it opened, chooses
+    /// for: the focused file can change while it is up.
+    python_picker_root: Option<PathBuf>,
+    /// Folders whose saved interpreter and status label wait for the first
+    /// frame, since reading them touches the disk.
+    python_roots_deferred: Vec<PathBuf>,
+    /// The interpreter each notebook's workspace had when its kernel started.
+    /// Once it has another, a restart starts the notebook a new session.
+    kernel_pythons: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    /// The kernel picked for a notebook by path, and the Python it was found
+    /// with: another one can have a different kernel of that name.
+    picked_kernels: std::collections::HashMap<PathBuf, (String, PathBuf)>,
     /// Tailspin highlighting in rendered log views (#466): the inverse of
     /// the `disable_log_highlight` preference. Pushed into `log_view`'s
     /// default for views opened later and into every open view on toggle.
@@ -1779,15 +1820,19 @@ pub struct App {
     /// file unformatted (#1491). Set with `save_after_format`.
     format_save_deadline: Option<std::time::Instant>,
     /// The TIMELINE lookup for the active file, while it runs, tagged with
-    /// the file it describes. Starting another drops it, so an older list can
-    /// never replace a newer one (#2575).
-    timeline_fetch: Option<crate::jobs::Job<(PathBuf, Vec<crate::git::FileHistoryEntry>)>>,
+    /// the file and canonical target it describes. Starting another drops it,
+    /// so an older list can never replace a newer one (#2575, #983).
+    timeline_fetch: Option<crate::jobs::Job<explorer::TimelineFetched>>,
     /// CodeQL's CLI, its running jobs and queue, and what they last reported
     /// (see [`codeql::CodeqlJobs`]); the view is [`Self::codeql`].
     codeql_jobs: codeql::CodeqlJobs,
     /// The file the TIMELINE has been fetched (or is being fetched) for, so the
     /// fetch fires exactly once per active-file change.
     timeline_fetched: Option<PathBuf>,
+    /// Canonical target of the currently displayed TIMELINE rows, published
+    /// only when a fetch lands so retargeting a symlink cannot bind stale rows
+    /// to a new target (#983).
+    timeline_target: Option<PathBuf>,
     /// When and for which folder the subfolder-repo scan behind the
     /// Source Control empty state last ran (#1227); rescanned at most
     /// every couple of seconds while that card shows.
@@ -1912,6 +1957,12 @@ pub struct App {
     /// Snapshot" can write it back and carry its seats (#349). Cleared when a
     /// non-snapshot diff opens.
     history_restore: Option<(PathBuf, u64, Vec<u8>)>,
+    /// Who typed each line of the snapshot in `history_restore`, read with it.
+    history_restore_seats: crate::provenance::Provenance,
+    /// Canonical target path resolved when `history_restore` was armed so
+    /// retargeting a symlink before restoring refuses to overwrite the new
+    /// target (#983).
+    history_restore_target: Option<PathBuf>,
     /// Completed off-thread history recordings, drained to refresh the
     /// TIMELINE once the snapshot actually exists on disk.
     history_done_rx: std::sync::mpsc::Receiver<PathBuf>,
@@ -2340,6 +2391,12 @@ pub struct App {
     /// (which carries text), this stores filesystem paths and the intent
     /// (move vs. copy) until the next Paste consumes it.
     tree_clipboard: Option<ExplorerClipboard>,
+    /// Bounded undo/redo stack for Explorer file operations (#984).
+    explorer_undo: explorer_undo::ExplorerUndoStack,
+    /// Optional hermetic trash directory override used by tests so delete/undo
+    /// tests never mutate the host user's OS Trash (#984).
+    #[cfg(test)]
+    explorer_trash_dir: Option<PathBuf>,
     /// Explorer type-to-jump buffer. Each printable keystroke within
     /// `TREE_TYPEAHEAD_WINDOW` of the previous one accumulates; a
     /// keystroke after the gap resets the buffer and cycles past the
@@ -2521,6 +2578,8 @@ pub struct App {
     run_tasks: Vec<crate::tasks::Task>,
     /// The most recently run task, for "Tasks: Rerun Last Task".
     last_task: Option<crate::tasks::Task>,
+    /// The workspace folder `last_task` ran in.
+    last_task_root: PathBuf,
     /// Set on startup (after `init_graphics` resolves the inline-image
     /// protocol) when the host terminal can't render croft's icons/images
     /// and the user hasn't silenced the nudge. Drawn as a dismissible modal
@@ -2920,6 +2979,10 @@ pub struct App {
     /// The open buffers' `edit_seq`s when the in-flight rename went out
     /// (#1151): a reply for a buffer edited since is refused.
     rename_baseline: Vec<(PathBuf, u64)>,
+    /// Multi-file workspace edits (Rename Symbol, multi-file code actions)
+    /// retained for workspace-wide Undo/Redo (#990).
+    workspace_undo_stack: Vec<language_servers::WorkspaceEditBatch>,
+    workspace_redo_stack: Vec<language_servers::WorkspaceEditBatch>,
     /// An Explorer rename or move waiting on the servers' `willRenameFiles`
     /// edit (#610); it runs when the answer lands or its deadline passes.
     pending_file_move: Option<PendingFileMove>,
@@ -4129,6 +4192,16 @@ impl App {
             files_associations: std::collections::BTreeMap::new(),
             files_associations_roots: Vec::new(),
             files_encoding: None,
+            python_interpreter_status: String::from(" python3 "),
+            python_interpreter_statuses: std::collections::HashMap::new(),
+            python_interpreters_by_root: std::collections::HashMap::new(),
+            python_interpreter_jobs: std::collections::HashMap::new(),
+            python_interpreter_setting: None,
+            pending_python_interpreters: Vec::new(),
+            python_picker_root: None,
+            python_roots_deferred: Vec::new(),
+            kernel_pythons: std::collections::HashMap::new(),
+            picked_kernels: std::collections::HashMap::new(),
             log_highlight: !built.disable_log_highlight,
             secret_redaction: !built.disable_secret_redaction,
             redaction_reveal_until: None,
@@ -4186,6 +4259,7 @@ impl App {
             test_jump_rx,
             test_jump_tx,
             timeline_fetched: None,
+            timeline_target: None,
             nested_repo_scan: None,
             blame_rx,
             blame_tx,
@@ -4235,6 +4309,8 @@ impl App {
                 crate::history::history_dir()
             },
             history_restore: None,
+            history_restore_seats: Default::default(),
+            history_restore_target: None,
             deps_fetch: None,
             deps_fetched: None,
             deps_refresh_at: None,
@@ -4383,6 +4459,9 @@ impl App {
             }),
             lane_panes: std::collections::BTreeMap::new(),
             tree_clipboard: None,
+            explorer_undo: explorer_undo::ExplorerUndoStack::default(),
+            #[cfg(test)]
+            explorer_trash_dir: None,
             tree_typeahead: None,
             compare_anchor: None,
             last_frame_area: Rect::default(),
@@ -4428,6 +4507,7 @@ impl App {
             closed_bookmarks: std::collections::HashMap::new(),
             run_tasks: Vec::new(),
             last_task: None,
+            last_task_root: PathBuf::new(),
             pending_terminal_warning: false,
             message_card: None,
             default_branch_label: None,
@@ -4731,6 +4811,8 @@ impl App {
             signature_help_anchor: None,
             rename_request_id: None,
             rename_baseline: Vec::new(),
+            workspace_undo_stack: Vec::new(),
+            workspace_redo_stack: Vec::new(),
             pending_file_move: None,
             prepare_rename_request: None,
             format_request_id: None,
@@ -4861,6 +4943,10 @@ impl App {
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
         app.watch_project_snippets();
+        app.restore_python_interpreter_for(&root);
+        if !cfg!(test) {
+            app.kick_python_interpreter_discovery_for(&root);
+        }
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
         Ok(app)
@@ -5909,6 +5995,7 @@ pub fn run(
     // (see `startup_gate`), so the UI thread has the CPU to itself.
     crate::startup_gate::arm();
     crate::startup_gate::spawn_after_first_frame(crate::agents::prewarm_builtin);
+    crate::startup_gate::spawn_after_first_frame(recover_interrupted_replacements);
     // Termux ships no font with codicon glyphs, so the activity-bar glyph
     // fallback renders blank cells out of the box. Install the Meslo Nerd
     // Font Mono into ~/.termux/font.ttf in the background (no-op on every
@@ -5997,12 +6084,13 @@ pub fn run(
         }
     }
     crate::startup_trace::mark("session restored");
-    // A ZIP signature can identify a workbook under any extension. Do
-    // not add a pre-frame read to decide which files need deferral. Apply
-    // the file, link and tour in order after restoring the launch workspace.
+    // A ZIP signature can identify a workbook under any extension, and a file
+    // its name says nothing about has its first line matched against the
+    // languages' patterns (#1066), which compile on first use. Do not add a
+    // pre-frame read to decide which files need deferral. Apply the file,
+    // link and tour in order after restoring the launch workspace.
     let launch_focus = std::env::var("CROFT_FOCUS").ok();
-    let defer_file =
-        app.editor.csv_viewer_enabled && (open_file.is_some() || launch_focus.is_some());
+    let defer_file = open_file.is_some() || launch_focus.is_some();
     let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
         state
             .tabs
@@ -6487,6 +6575,51 @@ impl App {
         let ceiling = Duration::from_secs(1);
         let fs_due = self.fs_watch.time_until_poll();
         ceiling.min(fs_due.max(fast)).min(remaining)
+    }
+}
+
+/// Settle file replacements a croft that ended halfway left behind, and say in
+/// the Output panel which files got a version back (#983, #990). One that
+/// another program still has open is named too, and tried again until that
+/// program is done with it.
+fn recover_interrupted_replacements() {
+    const RETRY: Duration = Duration::from_secs(10);
+    let history = crate::history::history_dir();
+    let warn = |text: String| {
+        crate::output::push(
+            crate::output::CHANNEL_MESSAGES,
+            crate::output::OutputLevel::Warn,
+            &text,
+        );
+    };
+    let mut told = std::collections::HashSet::new();
+    loop {
+        let recovered = crate::guarded_replace::recover(|path, theirs| {
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            crate::history::record_kept_in(&history, path, theirs, millis).is_ok()
+        });
+        for path in recovered.back {
+            warn(format!(
+                "{} was being replaced when croft ended. Its last save is back, or in its Timeline",
+                path.display()
+            ));
+        }
+        if recovered.waiting.is_empty() {
+            return;
+        }
+        for (path, at) in recovered.waiting {
+            if told.insert(at.clone()) {
+                warn(format!(
+                    "{} was being replaced when croft ended. The version it had before is in {} \
+                     and may be in use. croft settles it once no program has it open",
+                    path.display(),
+                    at.display()
+                ));
+            }
+        }
+        std::thread::sleep(RETRY);
     }
 }
 

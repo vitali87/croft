@@ -68,4 +68,4 @@ jobs:
         # Clippy runs everything `cargo check` does before it lints, so a
         # compile error fails this step too; a separate check would only
         # type-check the whole crate twice.
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

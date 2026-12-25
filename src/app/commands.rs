@@ -553,6 +553,14 @@ impl App {
                     .filter(|c| c.is_codeql()),
             );
         }
+        if self.workspace_undo_stack.is_empty() {
+            hidden.push(crate::widgets::command_palette::Command::UndoLastRefactoring);
+        }
+        // One-shot Undo Replace All (#983) only while a Replace All batch can
+        // be taken back.
+        if self.search.last_replace_all.is_none() {
+            hidden.push(crate::widgets::command_palette::Command::SearchUndoReplaceAll);
+        }
         palette.set_hidden(hidden);
         palette.set_pinned(crate::user_menu::UserMenu::load().pinned());
         // The chords as keybindings.json leaves them (#1482): a user's own
@@ -1539,20 +1547,9 @@ impl App {
                     self.editor.refresh_notebook_edit();
                 }
             }
-            Cmd::Undo => {
-                self.status = if self.editor.undo() {
-                    String::from("Undo")
-                } else {
-                    String::from("Nothing to undo")
-                };
-            }
-            Cmd::Redo => {
-                self.status = if self.editor.redo() {
-                    String::from("Redo")
-                } else {
-                    String::from("Nothing to redo")
-                };
-            }
+            Cmd::Undo => self.undo_active_editor(),
+            Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
+            Cmd::Redo => self.redo_active_editor(),
             Cmd::EditorCopy => self.copy_editor_selection(),
             Cmd::EditorCut | Cmd::EditorPaste => {
                 if self.editor_blocked_by_history() {
@@ -1680,6 +1677,7 @@ impl App {
                 self.set_sidebar_view(SidebarView::Search);
                 self.search.toggle_details();
             }
+            Cmd::SearchUndoReplaceAll => self.undo_last_replace_all(),
             Cmd::ShowSourceControl => self.set_sidebar_view(SidebarView::SourceControl),
             Cmd::AddWorkspaceFolder => self.open_add_folder_picker(),
             Cmd::SaveWorkspaceAs => {
@@ -2264,6 +2262,7 @@ impl App {
                     self.status = format!("Split terminal failed: {e}");
                 }
             },
+            Cmd::SelectPythonInterpreter => self.open_python_interpreter_picker(),
             Cmd::StartDebugging => self.debug_start_or_continue(),
             Cmd::SelectDebugConfig => self.open_debug_config_picker(),
             Cmd::AddDebugConfig => self.open_add_debug_config(),
@@ -2510,6 +2509,11 @@ impl App {
             Cmd::IgnoreComment => self.ignore_focused_comment(),
             Cmd::CompareActiveFileWithSaved => self.compare_active_file_with_saved(),
             Cmd::CompareActiveFileWithClipboard => self.compare_active_file_with_clipboard(),
+            Cmd::ReopenWithEncoding => self.open_palette_encoding_menu(false),
+            Cmd::SaveWithEncoding => self.open_palette_encoding_menu(true),
+            Cmd::ChangeLanguageMode => self.open_language_mode_picker(),
+            Cmd::ExplorerUndo => self.undo_explorer_op(),
+            Cmd::ExplorerRedo => self.redo_explorer_op(),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),
             Cmd::RerunLastTask => self.rerun_last_task(),

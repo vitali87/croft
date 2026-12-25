@@ -1652,11 +1652,12 @@ impl App {
         // Clickable status-bar segments: encoding / EOL / language open a
         // "change" picker; the diagnostics counts jump to the PROBLEMS panel.
         if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if rect_contains(self.status_hits.python_interpreter, m.column, m.row) {
+                self.open_python_interpreter_picker();
+                return;
+            }
             if rect_contains(self.status_hits.language, m.column, m.row) {
-                self.open_status_language_menu(
-                    self.status_hits.language.x,
-                    self.status_hits.language.y,
-                );
+                self.open_language_mode_picker();
                 return;
             }
             if rect_contains(self.status_hits.eol, m.column, m.row) {
@@ -2932,6 +2933,11 @@ impl App {
                     if self.search.paste_button_at(m.column, m.row) {
                         let text = self.clipboard_text();
                         self.paste_clipboard_into_search(text.as_deref());
+                        return;
+                    }
+                    // Header "Undo Replace All" restores the most recent Replace All batch (#983).
+                    if self.search.undo_replace_all_at(m.column, m.row) {
+                        self.undo_last_replace_all();
                         return;
                     }
                     // Header "Refresh" re-runs the current query.

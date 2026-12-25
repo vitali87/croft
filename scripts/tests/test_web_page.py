@@ -37,7 +37,7 @@ class IconFont(unittest.TestCase):
             from fontTools.ttLib import TTFont
         except ImportError:
             self.skipTest("fontTools is not installed")
-        font = TTFont(ROOT / "src" / "web" / "page" / "icons.woff2")
+        font = TTFont(web_icon_font.OUT)
         have = set(font.getBestCmap())
         missing = web_icon_font.used_codepoints() - have - self.NOT_IN_NERD_FONTS
         self.assertFalse(

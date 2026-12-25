@@ -1031,6 +1031,45 @@ fn coverage_install_regenerates_command_on_retry_after_venv_creation() {
         retry.contains(".venv/bin/python") && retry.contains("pytest pytest-cov"),
         "retry must install pytest and pytest-cov into .venv: {retry}"
     );
+
+    // Another environment picked since the offer may be shared with other
+    // projects, so the changed command is shown before it can run (#1373).
+    let shared = tempfile::tempdir().unwrap();
+    std::fs::create_dir(shared.path().join("bin")).unwrap();
+    std::fs::copy(&python, shared.path().join("bin/python")).unwrap();
+    std::fs::write(shared.path().join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    let picked = shared.path().join("bin/python");
+    crate::python_env::set_workspace_explicit(root, Some(picked.clone()));
+    let panes = app.terminals.len();
+    app.install_coverage_tool();
+    assert!(
+        app.status.contains("Install again to run: "),
+        "{}",
+        app.status
+    );
+    assert!(app.status.contains(&picked.display().to_string()));
+    assert_eq!(app.terminals.len(), panes);
+    app.install_coverage_tool();
+    assert!(app.status.starts_with("Installing: "), "{}", app.status);
+
+    // Back on the project, the install edits its dependencies instead.
+    std::fs::write(root.join("uv.lock"), "").unwrap();
+    crate::python_env::clear_workspace(root);
+    let panes = app.terminals.len();
+    app.install_coverage_tool();
+    assert!(
+        app.status.contains("Install again to run: "),
+        "{}",
+        app.status
+    );
+    assert!(
+        app.status.ends_with(" add --dev pytest-cov"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.terminals.len(), panes);
+    app.install_coverage_tool();
+    assert!(app.status.starts_with("Installing: "), "{}", app.status);
 }
 
 /// Acceptance for #263 against real pytest-cov: "Run All Tests with

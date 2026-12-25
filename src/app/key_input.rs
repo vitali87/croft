@@ -435,6 +435,11 @@ impl App {
                 self.close_all_tabs();
                 true
             }
+            // Cmd+K Cmd+U: the last refactoring, even from an unrelated file.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'u') => {
+                self.undo_last_refactoring();
+                true
+            }
             // Cmd+K U: close all saved (non-dirty) editor tabs.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'u') => {
                 self.close_saved_tabs();
@@ -478,6 +483,12 @@ impl App {
                 self.open_symbol_tab();
                 true
             }
+            // Cmd+K Cmd+Shift+P selects a Python interpreter. Keep the
+            // unmodified leader's Shift+P available for Keep Editor.
+            KeyCode::Char(c) if plain && shifted && cmd_held && c.eq_ignore_ascii_case(&'p') => {
+                self.open_python_interpreter_picker();
+                true
+            }
             // Cmd+K P: pin / unpin the active tab. This chord was Cmd+K
             // Shift+Enter (and Keep Open bare Cmd+K Enter) — both silently
             // SHADOWED the later, documented Cmd+K Enter run-test-at-cursor
@@ -504,6 +515,12 @@ impl App {
             // Cmd+K O: copy the active tab into a new window (VS Code's binding).
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'o') => {
                 self.copy_into_new_window(self.editor.active_index());
+                true
+            }
+            // Cmd+K Cmd+Z: undo the most recent Search Replace All (#983). Must
+            // precede the plain Cmd+K Z (Zen Mode) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'z') => {
+                self.undo_last_replace_all();
                 true
             }
             // Cmd+K Z: toggle Zen Mode (VS Code's binding).
@@ -1066,6 +1083,7 @@ impl App {
             let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
             match key.code {
                 KeyCode::Char('s' | 'S') if plain => self.confirm_lossy_save(),
+                KeyCode::Char('u' | 'U') if plain => self.confirm_save_as_utf8(),
                 KeyCode::Char('n' | 'N') if plain => self.cancel_lossy_save(),
                 KeyCode::Enter | KeyCode::Esc => self.cancel_lossy_save(),
                 _ => {}
@@ -2382,6 +2400,21 @@ pub(super) fn is_tree_zoxide_jump_key(key: KeyEvent) -> bool {
         return false;
     }
     if key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
+}
+
+/// Explorer-pane shortcut: `Cmd+Shift+Z` / `Ctrl+Shift+Z` — redo the last
+/// undone Explorer file operation (#984).
+pub(super) fn is_tree_redo_key(key: KeyEvent) -> bool {
+    let KeyCode::Char(c) = key.code else {
+        return false;
+    };
+    if !c.eq_ignore_ascii_case(&'z') {
+        return false;
+    }
+    if !key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT) {
         return false;
     }
     key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)

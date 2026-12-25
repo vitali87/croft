@@ -12,14 +12,14 @@ caret: hidden
 03|   ▏  ▏    greeting.rs           ▕    1  //! A tiny greeter.                  |
 04|    ▏  ▏    main.rs               ▕    2                                       |
 05|   ▏     notes.txt               ▕    3  use std::fmt;                        |
-06|    ▔  SAVE WOULD LOSE DATA ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔    |
-07|   ▏ windows-1252 cannot represent ア in notes.txt.                       ▕    |
-08|    ▏                                                                      ▕    |
-09|   ▏ Saving writes them as &#…; references: the characters are lost for   ▕    |
-10|    ▏ good.                                                                ▕    |
-11|   ▏                                                                      ▕    |
-12|    ▏ To keep them, take them out, or undo the edits that added them       ▕  ━ |
-13|   ▏ (Cmd+Z).                                                             ▕▄   |
+06|    ▏     README.md               ▕    4                                       |
+07|   ▔  SAVE WOULD LOSE DATA ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔    |
+08|    ▏ windows-1252 cannot represent ア in notes.txt.                       ▕    |
+09|   ▏                                                                      ▕    |
+10|    ▏ Saving writes them as &#…; references: the characters are lost for   ▕    |
+11|   ▏ good.                                                                ▕    |
+12|    ▏                                                                      ▕  ━ |
+13|   ▏ Press U to save as UTF-8 and keep every character.                   ▕▄   |
 14|    ▏                                                                      ▕▁▁▁▁|
 15|    ▏ [S] save anyway   [Esc] keep the file as it is                       ▕   C|
 16|    ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁ed▔▔|
@@ -46,9 +46,10 @@ r03 c011 icon U+E7A8
 r04 c011 icon U+E7A8
 r05 c002 icon U+EA68
 r05 c009 icon U+F15C
-r06 c006 icon U+EA6C
+r06 c009 icon U+F48A
 r07 c002 icon U+EB91
-r07 c036 wide "ア" 2 cells
+r07 c006 icon U+EA6C
+r08 c036 wide "ア" 2 cells
 r09 c002 icon U+EB39
 r11 c002 icon U+EAE6
 r13 c002 icon U+EA79
@@ -164,30 +165,34 @@ r05 c056-077 fg=reset bg=#000000
 r05 c078-078 fg=reset bg=#3a4041
 r05 c079-079 fg=reset bg=#000000
 r06 c000-003 fg=reset bg=#0e1011
-r06 c004-004 fg=#e77070 bg=#151819
-r06 c005-028 fg=#e77070 bg=#151819 mod=BOLD
-r06 c029-029 fg=#1f1c1d bg=#151819
-r06 c030-030 fg=#1b1a1b bg=#151819
-r06 c031-031 fg=#17191a bg=#151819
-r06 c032-075 fg=#151819 bg=#151819
-r06 c076-077 fg=reset bg=#000000
+r06 c004-004 fg=#23282a bg=#0e1011
+r06 c005-008 fg=reset bg=#0e1011
+r06 c009-010 fg=#519aba bg=#0e1011
+r06 c011-019 fg=#d8dbdb bg=#0e1011
+r06 c020-034 fg=reset bg=#0e1011
+r06 c035-035 fg=#23282a bg=#0e1011
+r06 c036-036 fg=reset bg=#000000
+r06 c037-041 fg=#414646 bg=#000000
+r06 c042-077 fg=reset bg=#000000
 r06 c078-078 fg=reset bg=#3a4041
 r06 c079-079 fg=reset bg=#000000
 r07 c000-001 fg=reset bg=#0e1011
 r07 c002-002 fg=#7d8786 bg=#0e1011
 r07 c003-003 fg=reset bg=#0e1011
-r07 c004-004 fg=#151819 bg=#151819
-r07 c005-036 fg=#d8dbdb bg=#151819
-r07 c037-037 fg=reset bg=reset
-r07 c038-074 fg=#d8dbdb bg=#151819
-r07 c075-075 fg=#151819 bg=#151819
-r07 c076-076 fg=#000000 bg=#000000
-r07 c077-077 fg=reset bg=#000000
+r07 c004-004 fg=#e77070 bg=#151819
+r07 c005-028 fg=#e77070 bg=#151819 mod=BOLD
+r07 c029-029 fg=#1f1c1d bg=#151819
+r07 c030-030 fg=#1b1a1b bg=#151819
+r07 c031-031 fg=#17191a bg=#151819
+r07 c032-075 fg=#151819 bg=#151819
+r07 c076-077 fg=reset bg=#000000
 r07 c078-078 fg=reset bg=#3a4041
 r07 c079-079 fg=reset bg=#000000
 r08 c000-003 fg=reset bg=#0e1011
 r08 c004-004 fg=#151819 bg=#151819
-r08 c005-074 fg=#d8dbdb bg=#151819
+r08 c005-036 fg=#d8dbdb bg=#151819
+r08 c037-037 fg=reset bg=reset
+r08 c038-074 fg=#d8dbdb bg=#151819
 r08 c075-075 fg=#151819 bg=#151819
 r08 c076-076 fg=#000000 bg=#000000
 r08 c077-079 fg=reset bg=#000000
@@ -195,17 +200,15 @@ r09 c000-001 fg=reset bg=#0e1011
 r09 c002-002 fg=#7d8786 bg=#0e1011
 r09 c003-003 fg=reset bg=#0e1011
 r09 c004-004 fg=#151819 bg=#151819
-r09 c005-005 fg=#d8dbdb bg=#151819
-r09 c006-071 fg=#e77070 bg=#151819
-r09 c072-074 fg=#d8dbdb bg=#151819
+r09 c005-074 fg=#d8dbdb bg=#151819
 r09 c075-075 fg=#151819 bg=#151819
 r09 c076-076 fg=#000000 bg=#000000
 r09 c077-079 fg=reset bg=#000000
 r10 c000-003 fg=reset bg=#0e1011
 r10 c004-004 fg=#151819 bg=#151819
 r10 c005-005 fg=#d8dbdb bg=#151819
-r10 c006-010 fg=#e77070 bg=#151819
-r10 c011-074 fg=#d8dbdb bg=#151819
+r10 c006-071 fg=#e77070 bg=#151819
+r10 c072-074 fg=#d8dbdb bg=#151819
 r10 c075-075 fg=#151819 bg=#151819
 r10 c076-076 fg=#000000 bg=#000000
 r10 c077-079 fg=reset bg=#000000
@@ -213,15 +216,15 @@ r11 c000-001 fg=reset bg=#0e1011
 r11 c002-002 fg=#7d8786 bg=#0e1011
 r11 c003-003 fg=reset bg=#0e1011
 r11 c004-004 fg=#151819 bg=#151819
-r11 c005-074 fg=#d8dbdb bg=#151819
+r11 c005-005 fg=#d8dbdb bg=#151819
+r11 c006-010 fg=#e77070 bg=#151819
+r11 c011-074 fg=#d8dbdb bg=#151819
 r11 c075-075 fg=#151819 bg=#151819
 r11 c076-076 fg=#000000 bg=#000000
 r11 c077-079 fg=reset bg=#000000
 r12 c000-003 fg=reset bg=#0e1011
 r12 c004-004 fg=#151819 bg=#151819
-r12 c005-005 fg=#d8dbdb bg=#151819
-r12 c006-067 fg=#7d8786 bg=#151819
-r12 c068-074 fg=#d8dbdb bg=#151819
+r12 c005-074 fg=#d8dbdb bg=#151819
 r12 c075-075 fg=#151819 bg=#151819
 r12 c076-076 fg=#000000 bg=#000000
 r12 c077-077 fg=reset bg=#000000
@@ -232,8 +235,8 @@ r13 c002-002 fg=#7d8786 bg=#0e1011
 r13 c003-003 fg=reset bg=#0e1011
 r13 c004-004 fg=#151819 bg=#151819
 r13 c005-005 fg=#d8dbdb bg=#151819
-r13 c006-013 fg=#7d8786 bg=#151819
-r13 c014-074 fg=#d8dbdb bg=#151819
+r13 c006-055 fg=#7d8786 bg=#151819
+r13 c056-074 fg=#d8dbdb bg=#151819
 r13 c075-075 fg=#151819 bg=#151819
 r13 c076-076 fg=#000000 bg=#000000
 r13 c077-079 fg=reset bg=#000000

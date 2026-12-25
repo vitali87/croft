@@ -979,6 +979,252 @@ fn vs_code_files_encoding_applies_to_root_and_clears_on_change_workspace_root() 
     assert_eq!(app.editor.lines[0], "Grüße aus Köln");
 }
 
+/// #1088: "Save with Encoding" converts and writes a dirty (or clean) buffer
+/// in the chosen encoding without discarding edits, the status-bar encoding
+/// menu offers both Reopen and Save submenus, palette commands reach both,
+/// an unmappable target encoding refuses without changing the buffer's
+/// encoding, and `U` in the lossy-save modal saves directly as UTF-8.
+#[test]
+fn save_with_encoding_converts_dirty_legacy_buffer_to_utf8_and_exposes_menus() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sjis_path = tmp.path().join("sjis.txt");
+    let (sjis_bytes, _, had_err) = encoding_rs::SHIFT_JIS.encode("日本語のテキストです。\n");
+    assert!(!had_err);
+    std::fs::write(&sjis_path, sjis_bytes.as_ref()).unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&sjis_path).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::SHIFT_JIS)
+        .unwrap();
+    assert_eq!(app.editor.encoding, encoding_rs::SHIFT_JIS);
+
+    // Status-bar pill offers VS Code's two actions: Reopen and Save with Encoding.
+    app.open_status_encoding_menu(10, 10);
+    let menu = app.context_menu.as_ref().expect("encoding menu opens");
+    let top_labels: Vec<&str> = menu
+        .items
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Submenu { label, .. } => Some(label.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        top_labels,
+        vec!["Reopen with Encoding", "Save with Encoding"]
+    );
+    app.context_menu = None;
+
+    // Palette commands open their respective encoding menus.
+    app.run_command(crate::widgets::command_palette::Command::SaveWithEncoding);
+    assert!(app.context_menu.is_some());
+    app.context_menu = None;
+    app.run_command(crate::widgets::command_palette::Command::ReopenWithEncoding);
+    assert!(app.context_menu.is_some());
+    app.context_menu = None;
+
+    // Type an emoji Shift_JIS cannot hold: normal save opens lossy modal,
+    // Save with Encoding -> UTF-8 writes the buffer intact as UTF-8.
+    app.editor.lines[0].push_str(" 😀");
+    app.editor.dirty = true;
+    app.save();
+    assert!(app.pending_lossy_save.is_some());
+    app.pending_lossy_save = None;
+
+    app.dispatch_menu_action(
+        MenuAction::SaveWithEncoding(encoding_rs::UTF_8),
+        tmp.path().to_path_buf(),
+    );
+    assert!(!app.editor.dirty);
+    assert_eq!(app.editor.encoding, encoding_rs::UTF_8);
+    assert_eq!(
+        std::fs::read_to_string(&sjis_path).unwrap(),
+        "日本語のテキストです。 😀\n"
+    );
+
+    // Negative: Save with Encoding into a legacy encoding that cannot represent
+    // the emoji refuses without mutating the buffer's encoding or disk bytes.
+    app.dispatch_menu_action(
+        MenuAction::SaveWithEncoding(encoding_rs::SHIFT_JIS),
+        tmp.path().to_path_buf(),
+    );
+    assert_eq!(app.editor.encoding, encoding_rs::UTF_8);
+    assert!(
+        app.status.contains("Shift_JIS") && app.status.contains('😀'),
+        "refusal should name the target encoding and unmappable char: {}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sjis_path).unwrap(),
+        "日本語のテキストです。 😀\n"
+    );
+
+    // Converting a clean windows-1252 file to UTF-8 rewrites bytes on disk,
+    // and pressing `U` in the lossy-save modal converts directly to UTF-8.
+    let win_path = tmp.path().join("win.txt");
+    std::fs::write(&win_path, b"caf\xe9\n").unwrap();
+    app.editor.open_pinned(&win_path).unwrap();
+    app.editor
+        .reopen_with_encoding(encoding_rs::WINDOWS_1252)
+        .unwrap();
+    assert!(!app.editor.dirty);
+    app.dispatch_menu_action(
+        MenuAction::SaveWithEncoding(encoding_rs::UTF_8),
+        tmp.path().to_path_buf(),
+    );
+    assert_eq!(std::fs::read_to_string(&win_path).unwrap(), "café\n");
+
+    // Convert back in the editor, add unmappable kanji, then choose U.
+    app.save_with_encoding(encoding_rs::WINDOWS_1252);
+    assert_eq!(std::fs::read(&win_path).unwrap(), b"caf\xe9\n");
+    app.editor.lines[0].push('日');
+    app.editor.dirty = true;
+    app.save();
+    assert!(app.pending_lossy_save.is_some());
+    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.pending_lossy_save.is_none());
+    assert!(!app.editor.dirty);
+    assert_eq!(app.editor.encoding, encoding_rs::UTF_8);
+    assert_eq!(std::fs::read_to_string(&win_path).unwrap(), "café日\n");
+}
+
+/// #1088: encoding is the only change, even with save cleanup enabled.
+#[test]
+fn save_with_encoding_preserves_endings_and_handles_boms() {
+    use encoding_rs::{UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("note.txt");
+    let text = "café  \r\nlast ";
+    let mut app = app_with_open_file(tmp.path(), "note.txt", &format!("\u{feff}{text}"));
+    app.save_cleanup.trim_trailing_whitespace = true;
+    app.save_cleanup.insert_final_newline = true;
+    app.save_with_encoding(UTF_8);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("\u{feff}{text}")
+    );
+    for enc in [UTF_16LE, UTF_16BE] {
+        app.save_with_encoding(enc);
+        let bytes: Vec<_> = format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(|c| {
+                if enc == UTF_16LE {
+                    c.to_le_bytes()
+                } else {
+                    c.to_be_bytes()
+                }
+            })
+            .collect();
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(app.editor.content_for_disk(), text);
+        assert!(!app.editor.dirty);
+    }
+    app.save_with_encoding(UTF_8);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    app.save_with_encoding(WINDOWS_1252);
+    assert_eq!(std::fs::read(&file).unwrap(), b"caf\xe9  \r\nlast ");
+    let mut reopened = App::new(tmp.path().to_path_buf()).unwrap();
+    reopened.editor.open_pinned(&file).unwrap();
+    assert_eq!(reopened.editor.encoding, WINDOWS_1252);
+    assert_eq!(reopened.editor.content_for_disk(), text);
+}
+
+/// #1088: a conversion refused for data loss or a conflict cannot edit
+/// the buffer, strand the wrong BOM or arm the next ordinary save.
+#[test]
+fn failed_encoding_conversion_preserves_text_bom_and_disk_guards() {
+    use encoding_rs::{UTF_8, UTF_16BE, WINDOWS_1252};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("note.txt");
+    let original = "\u{feff}x\n";
+    let mut app = app_with_open_file(tmp.path(), "note.txt", original);
+    app.editor.lines[0].push_str("🎈  ");
+    app.editor.dirty = true;
+    app.save_cleanup.trim_trailing_whitespace = true;
+    app.editor.lossy_save_armed = true;
+    app.save_with_encoding(WINDOWS_1252);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.encoding, UTF_8);
+    assert_eq!(
+        app.editor.bytes_for_disk().unwrap(),
+        "\u{feff}x🎈  \n".as_bytes()
+    );
+    assert!(!app.editor.lossy_save_armed);
+
+    std::fs::write(&file, "outside edit").unwrap();
+    app.save_with_encoding(UTF_16BE);
+    assert!(app.status.contains("changed on disk"), "{}", app.status);
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.encoding, UTF_8);
+    assert!(!app.force_save_armed);
+    app.save();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "outside edit");
+    assert!(app.force_save_armed);
+}
+
+/// #1088: a new tab has no path to bind the encoding to until Save As succeeds.
+#[test]
+fn save_with_encoding_on_untitled_waits_for_a_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Editor);
+    type_keys(&mut app, "café  ");
+    app.save_cleanup.trim_trailing_whitespace = true;
+    app.save_with_encoding(encoding_rs::WINDOWS_1252);
+    assert!(matches!(
+        app.prompt.as_ref().unwrap().kind,
+        PromptKind::SaveAs
+    ));
+    assert!(app.editor.dirty);
+    assert!(app.editor.path.is_none());
+    let file = tmp.path().join("new.txt");
+    app.save_as(&file).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"caf\xe9  ");
+    let mut reopened = App::new(tmp.path().to_path_buf()).unwrap();
+    reopened.editor.open_pinned(&file).unwrap();
+    assert_eq!(reopened.editor.lines, ["café  "]);
+}
+
+/// #1088: an old prompt cannot convert another tab showing the same file.
+#[test]
+fn convert_to_utf8_consent_is_specific_to_one_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("note.txt");
+    let mut app = app_with_open_file(tmp.path(), "note.txt", "hello");
+    app.editor
+        .reopen_with_encoding(encoding_rs::WINDOWS_1252)
+        .unwrap();
+    app.editor.insert_char('日');
+    app.save();
+    assert!(app.pending_lossy_save.is_some());
+    app.editor.tab_id += 1;
+    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.pending_lossy_save.is_none());
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.encoding, encoding_rs::WINDOWS_1252);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
+}
+
+#[cfg(unix)]
+#[test]
+fn save_with_encoding_cannot_arm_a_write_protected_overwrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, file) = app_with_protected_file(tmp.path(), "original\n");
+    app.editor.insert_char('x');
+    app.save_with_encoding(encoding_rs::UTF_16LE);
+    assert!(app.status.contains("write-protected"));
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.encoding, encoding_rs::UTF_8);
+    assert!(!app.editor.overwrite_protected_armed);
+    app.save();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original\n");
+    assert_eq!(file_mode(&file), 0o444);
+}
+
 /// #1432: without a declared encoding a legacy file opens lossily as UTF-8,
 /// Reopen with Encoding refuses to discard unsaved edits (pointing to undo,
 /// never "save first"), and a clean status-bar encoding pick survives closing
@@ -1552,11 +1798,9 @@ fn local_history_covers_out_of_root_non_utf8_and_copied_files() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert_eq!(
-        target,
-        Some((outside_file, "local:1000".to_string())),
-        "the out-of-root file's snapshot never reached the TIMELINE"
-    );
+    let (file, row) = target.expect("the out-of-root file's snapshot in the TIMELINE");
+    assert_eq!(file, outside_file);
+    assert_eq!(crate::history::snapshot_millis(&row), Some(1_000));
 
     // Saving a Windows-1252 file records a byte-exact snapshot.
     app.editor.open(&latin).unwrap();
@@ -2153,7 +2397,12 @@ fn lossy_utf8_save_modal_renders_announces_and_requires_s_consent() {
         )
     );
 
-    for answer in [ctrl_s, key(KeyCode::Char('d'), KeyModifiers::NONE)] {
+    assert!(!screen.contains("Press U"));
+    for answer in [
+        ctrl_s,
+        key(KeyCode::Char('d'), KeyModifiers::NONE),
+        key(KeyCode::Char('u'), KeyModifiers::NONE),
+    ] {
         app.handle_key(answer).unwrap();
         assert!(app.pending_lossy_save.is_some(), "{answer:?} is no answer");
     }
@@ -2196,6 +2445,13 @@ fn lossy_encoding_save_prompt_handles_consent_disk_conflict_and_modal_stacking()
     );
     let [what, ..] = app.pending_lossy_save.as_ref().expect("it asks").text();
     assert_eq!(what, "windows-1252 cannot represent 日 本 語 in a.txt.");
+    assert!(app.pending_lossy_save.as_ref().unwrap().text()[2].contains("Press U"));
+    assert!(
+        app.a11y_snapshot()
+            .item
+            .unwrap()
+            .contains("U saves as UTF-8")
+    );
     assert!(
         !app.editor.lossy_save_armed,
         "nothing is consented to until the prompt is answered"
@@ -3425,6 +3681,7 @@ fn project_check_auto_scope_threshold_mode_normalization_and_noise_exclusion() {
 fn move_calc_to_sums(app: &App, file: &Path) -> PendingFileMove {
     let root = app.tree.root.clone();
     PendingFileMove {
+        sources: Default::default(),
         request_id: 9,
         op: FileMove::Rename {
             parent: root.clone(),
@@ -3502,6 +3759,7 @@ fn file_move_updates_on_disk_references_and_proceeds_on_server_deadline() {
 
     // Server edits applied alongside rename.
     let pending = PendingFileMove {
+        sources: Default::default(),
         request_id: 7,
         op: FileMove::Rename {
             parent: root.clone(),
@@ -3541,6 +3799,7 @@ fn file_move_updates_on_disk_references_and_proceeds_on_server_deadline() {
 
     // Expired deadline proceeds without blocking on a silent server.
     app.pending_file_move = Some(PendingFileMove {
+        sources: Default::default(),
         request_id: u64::MAX,
         op: FileMove::Rename {
             parent: root.clone(),
@@ -4443,4 +4702,46 @@ fn a_read_that_began_before_a_write_settled_does_not_undo_it() {
                 .contains("a.rs")
         );
     });
+}
+
+/// #1088 review fix: running Save with Encoding while an earlier save is
+/// waiting on an LSP or Prettier format reply cancels the matching format
+/// request and deferred save before converting, so no late reply or deadline
+/// rewrites the converted file.
+#[test]
+fn save_with_encoding_cancels_pending_format_on_save_without_rewriting_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("note.txt");
+    std::fs::write(&f, "caf\u{00e9}\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    let tab_id = app.editor.tab_id;
+
+    // Arm a deferred format-on-save with an in-flight LSP request id and a
+    // Prettier job holding the exact pre-conversion text.
+    app.arm_deferred_save_for(f.clone(), Some(tab_id), false);
+    app.format_request_id = Some(42);
+    app.format_request_seq = Some(app.editor.edit_seq);
+    app.format_request_buffer = Some(tab_id);
+    app.format_request_held_path = Some(f.clone());
+    app.prettier_job = Some(crate::prettier::Job::spawn(
+        tmp.path().join("fake-prettier"),
+        f.clone(),
+        app.editor.document_text(),
+    ));
+    app.prettier_job_buffer = Some(tab_id);
+
+    app.save_with_encoding(encoding_rs::WINDOWS_1252);
+
+    assert_eq!(std::fs::read(&f).unwrap(), b"caf\xe9\n");
+    assert!(app.save_after_format.is_none());
+    assert!(app.format_request_id.is_none());
+    assert!(app.prettier_job.is_none());
+    assert!(app.format_save_deadline.is_none());
+    assert!(!app.drain_prettier_format());
+    assert!(!app.drain_lsp_format_at(std::time::Instant::now() + FORMAT_ON_SAVE_TIMEOUT * 2));
+    assert_eq!(std::fs::read(&f).unwrap(), b"caf\xe9\n");
+    assert_eq!(app.editor.lines[0], "caf\u{00e9}");
 }
