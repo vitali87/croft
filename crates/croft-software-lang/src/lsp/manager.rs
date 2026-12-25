@@ -202,6 +202,11 @@ enum Cmd {
     RestartServersFor {
         path: PathBuf,
     },
+    /// Stop and start again every running server for `language` (e.g. Python
+    /// after changing the workspace's Python interpreter, #1373).
+    RestartLanguage {
+        language: Language,
+    },
     /// Serve from `registry` from now on: the installed extensions or the
     /// disable set changed (#1842).
     ReplaceRegistry {

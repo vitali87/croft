@@ -75,6 +75,9 @@ pub(super) async fn worker_loop(
                     )
                     .await
             }
+            Cmd::RestartLanguage { language } => {
+                state.restart_servers_for_language(language).await;
+            }
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
             Cmd::AllowEslint { project, lang } => {
                 state.enable_eslint(project, lang).await;

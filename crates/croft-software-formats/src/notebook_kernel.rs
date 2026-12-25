@@ -10,7 +10,9 @@
 //! persists them the way Jupyter does and Undo takes a run back.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,6 +107,10 @@ pub struct KernelSpec {
     pub display: String,
     #[serde(default)]
     pub language: String,
+    /// The Python whose Jupyter has it, set by croft: another one can have a
+    /// different kernel of this name.
+    #[serde(skip)]
+    pub python: Option<PathBuf>,
 }
 
 /// A notebook whose kernel is not installed, waiting for the user to pick
@@ -121,20 +127,84 @@ pub struct KernelChoice {
 pub struct KernelSession {
     requests: Sender<Request>,
     events: Receiver<Event>,
+    /// Set once nobody wants this kernel any more: a worker still on its way
+    /// to starting one gives up, and nothing queued is run.
+    retired: Arc<AtomicBool>,
+    /// Set once the bridge has gone, and its kernel with it.
+    stopped: Arc<OnceLock<()>>,
 }
 
+/// A session on its way out, for the one that takes its place to wait on.
+pub struct Stopping(Arc<OnceLock<()>>);
+
+/// Marks a session stopped when its worker ends, however it does.
+struct StoppedOnDrop(Arc<OnceLock<()>>);
+
+impl Drop for StoppedOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.set(());
+    }
+}
+
+/// How long a Python has to say what it has. One that hangs is passed over.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the bridge has to shut its kernel down, which may first have to
+/// come back from a restart. It gives up by itself before that; one that hangs
+/// is killed.
+const STOP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 3 } else { 100 });
+
+/// How long the output of a bridge that has gone may stay open: a process it
+/// left behind can hold on to it.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl KernelSession {
-    pub fn start(workspace: &Path, cwd: &Path, kernel: &str) -> Self {
+    /// Start `kernel`, on the Python `host` when the user picked the one it
+    /// has, once `replaced`, the session it takes over from, has stopped.
+    pub fn start(
+        workspace: &Path,
+        cwd: &Path,
+        kernel: &str,
+        host: Option<&Path>,
+        replaced: Option<Stopping>,
+    ) -> Self {
         let (req_tx, req_rx) = channel::<Request>();
         let (ev_tx, ev_rx) = channel::<Event>();
         let workspace = workspace.to_path_buf();
         let cwd = cwd.to_path_buf();
         let kernel = kernel.to_string();
-        std::thread::spawn(move || run_bridge(&workspace, &cwd, &kernel, req_rx, ev_tx));
+        let host = host.map(Path::to_path_buf);
+        let retired = Arc::new(AtomicBool::new(false));
+        let gone = retired.clone();
+        let stopped = Arc::new(OnceLock::new());
+        let done = StoppedOnDrop(stopped.clone());
+        std::thread::spawn(move || {
+            let _done = done;
+            // Nothing the old kernel was running may go on beside this one.
+            if let Some(Stopping(old)) = replaced {
+                old.wait();
+            }
+            run_bridge(&workspace, &cwd, &kernel, host, &gone, req_rx, ev_tx)
+        });
         Self {
             requests: req_tx,
             events: ev_rx,
+            retired,
+            stopped,
         }
+    }
+
+    /// Shut the kernel down. What it still says can be read until it has
+    /// stopped, which is bounded: [`run_bridge`] kills a bridge that hangs.
+    fn hand_over(&self) -> Stopping {
+        self.retire();
+        Stopping(self.stopped.clone())
+    }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+        let _ = self.requests.send(Request::Shutdown);
     }
 
     /// A session whose kernel is the test.
@@ -145,6 +215,8 @@ impl KernelSession {
         let session = Self {
             requests: req_tx,
             events: ev_rx,
+            retired: Arc::default(),
+            stopped: Arc::new(OnceLock::from(())),
         };
         (session, ev_tx, req_rx)
     }
@@ -162,19 +234,37 @@ impl KernelSession {
 
 impl Drop for KernelSession {
     fn drop(&mut self) {
-        let _ = self.requests.send(Request::Shutdown);
+        self.retire();
     }
 }
 
 /// Pythons worth trying, most specific first: the workspace's own venv
 /// (where a project's kernel and its dependencies live), the active venv,
-/// then whatever `python3` is on PATH.
-pub fn python_candidates(workspace: &Path, virtual_env: Option<&Path>) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = crate::python_env::VENV_NAMES
-        .iter()
-        .map(|d| workspace.join(d).join("bin").join("python"))
-        .filter(|p| crate::proc::find::runnable(p))
-        .collect();
+/// then whatever `python3` is on PATH. The default `kernel` runs on the
+/// `explicit` choice or not at all (#1373); listing the kernels, or running a
+/// named one, only needs a Python that can host the bridge.
+pub fn python_candidates(
+    workspace: &Path,
+    virtual_env: Option<&Path>,
+    explicit: Option<&Path>,
+    kernel: &str,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = explicit.map(Path::to_path_buf).into_iter().collect();
+    if explicit.is_some() && kernel.eq_ignore_ascii_case("python3") {
+        return out;
+    }
+    if let Some(selected) = crate::python_env::active_project_python(workspace)
+        && crate::proc::find::runnable(&selected)
+        && !out.contains(&selected)
+    {
+        out.push(selected);
+    }
+    for d in crate::python_env::VENV_NAMES {
+        let p = workspace.join(d).join("bin").join("python");
+        if crate::proc::find::runnable(&p) && !out.contains(&p) {
+            out.push(p);
+        }
+    }
     if let Some(v) = virtual_env {
         let p = v.join("bin").join("python");
         if crate::proc::find::runnable(&p) && !out.contains(&p) {
@@ -185,35 +275,72 @@ pub fn python_candidates(workspace: &Path, virtual_env: Option<&Path>) -> Vec<Pa
     out
 }
 
-fn has_jupyter(python: &Path) -> bool {
-    std::process::Command::new(python)
-        .args(["-c", "import jupyter_client, ipykernel"])
+/// Whether `python` runs `args` well before [`PROBE_TIMEOUT`], and before the
+/// kernel is `retired`.
+fn probe(python: &Path, args: &[&str], retired: &AtomicBool) -> bool {
+    let child = std::process::Command::new(python)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .spawn();
+    let Ok(mut child) = child else {
+        return false;
+    };
+    wait_or_kill(&mut child, PROBE_TIMEOUT, retired).is_some_and(|s| s.success())
 }
 
-fn run_bridge(
-    workspace: &Path,
-    cwd: &Path,
-    kernel: &str,
-    requests: Receiver<Request>,
-    events: Sender<Event>,
-) {
-    use std::io::{BufRead, Write};
-    let venv = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
-    let Some(python) = python_candidates(workspace, venv.as_deref())
+/// The exit status of `child`, or `None` when it had to be killed because it
+/// ran longer than `limit` or `cancelled` was set.
+fn wait_or_kill(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+    cancelled: &AtomicBool,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(status) => return status,
+            Err(_) => return None,
+        }
+        if cancelled.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn has_jupyter(python: &Path, retired: &AtomicBool) -> bool {
+    probe(python, &["-c", "import jupyter_client, ipykernel"], retired)
+}
+
+/// Whether the bridge finds `kernel` when `python` runs it. A named kernel can
+/// be installed in one environment only.
+fn has_kernel(python: &Path, kernel: &str, retired: &AtomicBool) -> bool {
+    const LOOK: &str = "import sys\n\
+        from jupyter_client.kernelspec import KernelSpecManager\n\
+        names = {n.lower() for n in KernelSpecManager().get_all_specs()}\n\
+        sys.exit(sys.argv[1].lower() not in names)";
+    probe(python, &["-c", LOOK, kernel], retired)
+}
+
+/// Those of `candidates` that can host the bridge.
+fn jupyter_hosts(
+    candidates: Vec<PathBuf>,
+    retired: &AtomicBool,
+) -> impl Iterator<Item = PathBuf> + '_ {
+    candidates
         .into_iter()
-        .find(|p| has_jupyter(p))
-    else {
-        let _ = events.send(Event::Error {
-            message: "no Python with jupyter_client and ipykernel found (install ipykernel in the project's .venv)".into(),
-        });
-        return;
-    };
-    let child = std::process::Command::new(&python)
+        .filter(|p| !retired.load(Ordering::Relaxed) && has_jupyter(p, retired))
+}
+
+/// The bridge for `kernel` on `python`, talking over pipes.
+fn bridge_command(python: &Path, kernel: &str, cwd: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(python);
+    command
         .arg("-c")
         .arg(BRIDGE)
         .arg(kernel)
@@ -221,7 +348,121 @@ fn run_bridge(
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+/// Every kernel any of `candidates` has, each with the Python it is found on:
+/// the first one for a name several have. `None` when none can say.
+fn list_kernels(
+    candidates: Vec<PathBuf>,
+    cwd: &Path,
+    retired: &AtomicBool,
+) -> Option<Vec<KernelSpec>> {
+    let mut found: Option<Vec<KernelSpec>> = None;
+    for python in jupyter_hosts(candidates, retired) {
+        let Ok(mut child) = bridge_command(&python, LIST_KERNELS, cwd).spawn() else {
+            continue;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            continue;
+        };
+        let reader = std::thread::spawn(move || events_of(stdout, &python).collect::<Vec<_>>());
+        let listed = wait_or_kill(&mut child, PROBE_TIMEOUT, retired).is_some();
+        for event in listed
+            .then(|| reader.join().ok())
+            .flatten()
+            .unwrap_or_default()
+        {
+            let Event::Specs { specs } = event else {
+                continue;
+            };
+            let all = found.get_or_insert_default();
+            for spec in specs {
+                if !all.iter().any(|s| s.name.eq_ignore_ascii_case(&spec.name)) {
+                    all.push(spec);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What a bridge on `python` says, until it closes `stdout`.
+fn events_of(stdout: std::process::ChildStdout, python: &Path) -> impl Iterator<Item = Event> + '_ {
+    use std::io::BufRead as _;
+    let lines = std::io::BufReader::new(stdout).lines();
+    lines.map_while(Result::ok).filter_map(move |line| {
+        let mut event = serde_json::from_str::<Event>(&line).ok()?;
+        if let Event::Specs { specs } | Event::Missing { specs, .. } = &mut event {
+            for spec in specs {
+                spec.python = Some(python.to_path_buf());
+            }
+        }
+        Some(event)
+    })
+}
+
+/// The first of `candidates` that can host the bridge, and of those the first
+/// that has the named `kernel`, if one does.
+fn bridge_python(candidates: Vec<PathBuf>, kernel: &str, retired: &AtomicBool) -> Option<PathBuf> {
+    let mut hosts = jupyter_hosts(candidates, retired);
+    if kernel.eq_ignore_ascii_case("python3") {
+        return hosts.next();
+    }
+    let first = hosts.next()?;
+    if has_kernel(&first, kernel, retired) {
+        return Some(first);
+    }
+    let other = hosts.find(|p| has_kernel(p, kernel, retired));
+    Some(other.unwrap_or(first))
+}
+
+fn run_bridge(
+    workspace: &Path,
+    cwd: &Path,
+    kernel: &str,
+    host: Option<PathBuf>,
+    retired: &Arc<AtomicBool>,
+    requests: Receiver<Request>,
+    events: Sender<Event>,
+) {
+    use std::io::Write;
+    let venv = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    // Read once: the interpreter tried and the one the kernel is pinned to
+    // stay the same choice if another is made meanwhile.
+    let explicit = crate::python_env::explicit_interpreter(workspace);
+    let own = explicit
+        .clone()
+        .or_else(|| crate::python_env::active_project_python(workspace));
+    let everywhere =
+        |kernel: &str| python_candidates(workspace, venv.as_deref(), explicit.as_deref(), kernel);
+    let no_host = || {
+        Event::Error {
+        message: "no Python with jupyter_client and ipykernel found (install ipykernel in the project's .venv)".into(),
+    }
+    };
+    if kernel == LIST_KERNELS {
+        let listed = list_kernels(everywhere(kernel), cwd, retired);
+        let _ = events.send(listed.map_or_else(no_host, |specs| Event::Specs { specs }));
+        return;
+    }
+    // The default kernel follows the workspace's interpreter; a named one is
+    // what the picked host has under that name, or is reported missing.
+    let candidates = match host {
+        Some(host) if !kernel.eq_ignore_ascii_case("python3") => vec![host],
+        _ => everywhere(kernel),
+    };
+    let python = bridge_python(candidates, kernel, retired);
+    if retired.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(python) = python else {
+        let _ = events.send(no_host());
+        return;
+    };
+    let child = bridge_command(&python, kernel, cwd)
+        .args((own.as_ref() == Some(&python)).then_some("--own-python"))
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -236,36 +477,56 @@ fn run_bridge(
         return;
     };
     let reader_events = events.clone();
+    let (others, dir, gone) = (everywhere(LIST_KERNELS), cwd.to_path_buf(), retired.clone());
     let reader = std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if let Ok(ev) = serde_json::from_str::<Event>(&line)
-                && reader_events.send(ev).is_err()
+        for mut ev in events_of(stdout, &python) {
+            // This Python doesn't have it; the user picks from all there is.
+            if let Event::Missing { specs, .. } = &mut ev
+                && let Some(all) = list_kernels(others.clone(), &dir, &gone)
             {
+                *specs = all;
+            }
+            if reader_events.send(ev).is_err() {
                 break;
             }
         }
         let _ = reader_events.send(Event::Exited);
     });
-    // The session hanging up (its notebook closed) is a shutdown too.
-    for request in requests.iter().chain(std::iter::once(Request::Shutdown)) {
-        let stop = matches!(request, Request::Shutdown);
-        let Ok(mut line) = serde_json::to_string(&request) else {
-            continue;
-        };
-        line.push('\n');
-        if stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.flush())
-            .is_err()
-            || stop
-        {
-            break;
+    // Written on a thread of its own: a bridge that doesn't read would hold
+    // the write up, and with it the shutdown.
+    let (lines, queued) = channel::<Request>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for request in queued {
+                let request = match retired.load(Ordering::Relaxed) {
+                    true => Request::Shutdown,
+                    false => request,
+                };
+                let stop = matches!(request, Request::Shutdown);
+                let Ok(mut line) = serde_json::to_string(&request) else {
+                    continue;
+                };
+                line.push('\n');
+                let written = stdin.write_all(line.as_bytes());
+                if written.and_then(|_| stdin.flush()).is_err() || stop {
+                    break;
+                }
+            }
+        });
+        // The session hanging up (its notebook closed) is a shutdown too.
+        for request in requests.iter().chain(std::iter::once(Request::Shutdown)) {
+            let stop = matches!(request, Request::Shutdown);
+            if lines.send(request).is_err() || stop {
+                break;
+            }
         }
+        drop(lines);
+        wait_or_kill(&mut child, STOP_TIMEOUT, &AtomicBool::new(false));
+    });
+    let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
+    while !reader.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    drop(stdin);
-    let _ = child.wait();
-    let _ = reader.join();
 }
 
 /// Bound the work done between input polls, even when a kernel is
@@ -284,6 +545,9 @@ pub struct KernelInputRequest {
 /// that arrived while the notebook was not the active tab.
 pub struct NotebookRun {
     session: KernelSession,
+    /// The run this one took over from, until its kernel has stopped and all
+    /// it said is in the notebook. This run's own events wait for that.
+    previous: Option<Box<Self>>,
     pending: Vec<(String, CellRef)>,
     /// Runs that finished, each cell's latest only, so a display it made
     /// can still be updated from a later cell (#1475).
@@ -311,6 +575,7 @@ impl NotebookRun {
     pub fn new(session: KernelSession) -> Self {
         Self {
             session,
+            previous: None,
             pending: Vec::new(),
             finished: Vec::new(),
             backlog: Vec::new(),
@@ -378,17 +643,23 @@ impl NotebookRun {
         self.ended
     }
 
+    /// Go on with a new kernel, which starts once this one has stopped. What
+    /// this one says until then still goes into the notebook; the cells it
+    /// didn't get to are not run again.
+    pub fn replace_with(&mut self, start: impl FnOnce(Stopping) -> KernelSession) {
+        let session = start(self.session.hand_over());
+        let old = std::mem::replace(self, Self::new(session));
+        self.sent = old.sent;
+        self.previous = Some(Box::new(old));
+    }
+
     /// Run on `session`'s kernel from now on: the old one is shut down and
     /// the cells still waiting are sent again, so a Run All that stopped
     /// on a missing kernel carries on with the chosen one.
-    pub fn restart_with(&mut self, session: KernelSession) {
-        self.session = session;
-        self.kernel = None;
-        self.choice = None;
-        self.input_request = None;
-        self.backlog.clear();
-        self.parsed = None;
-        self.last_stream = None;
+    pub fn restart_with(&mut self, start: impl FnOnce(Stopping) -> KernelSession) {
+        let pending = self.pending.clone();
+        self.replace_with(start);
+        self.pending = pending;
         for (id, cell) in &self.pending {
             self.session.send(Request::Execute {
                 id: id.clone(),
@@ -415,6 +686,13 @@ impl NotebookRun {
     /// registration and notifies the bridge so later `update_display_data`
     /// events cannot overwrite another cell's output.
     pub fn remap_finished_indices(&mut self, mut map: impl FnMut(usize) -> Option<usize>) {
+        self.remap_finished(&mut map);
+    }
+
+    fn remap_finished(&mut self, map: &mut dyn FnMut(usize) -> Option<usize>) {
+        if let Some(previous) = &mut self.previous {
+            previous.remap_finished(map);
+        }
         let mut kept = Vec::with_capacity(self.finished.len());
         let mut gone = Vec::new();
         for (id, mut cell) in std::mem::take(&mut self.finished) {
@@ -444,18 +722,42 @@ impl NotebookRun {
 
     /// Cells running or queued, for the `In [*]` marks.
     pub fn running_indices(&self) -> Vec<usize> {
-        self.pending.iter().map(|(_, c)| c.index).collect()
+        let mut running = match &self.previous {
+            Some(previous) => previous.running_indices(),
+            None => Vec::new(),
+        };
+        let before = running.len();
+        for (_, cell) in &self.pending {
+            if !running[..before].contains(&cell.index) {
+                running.push(cell.index);
+            }
+        }
+        running
     }
 
     /// Take a bounded batch from the bridge. Let adjacent stream packets
     /// accumulate briefly to avoid an undo snapshot per print. A full batch,
     /// completion, clear or other control event never waits for this timer.
     pub fn collect(&mut self) -> bool {
+        // Cells the old kernel never settled lose their mark with it.
+        let mut unmark = false;
+        if let Some(previous) = &mut self.previous {
+            // Read before its events, so none can follow the last look.
+            let stopped = previous.session.stopped.get().is_some();
+            if previous.collect() {
+                return true;
+            }
+            if !stopped || !previous.backlog.is_empty() || previous.previous.is_some() {
+                return false;
+            }
+            unmark = !previous.running_indices().is_empty();
+            self.previous = None;
+        }
         let room = MAX_EVENTS_PER_TICK.saturating_sub(self.backlog.len());
         self.backlog
             .extend(self.session.events.try_iter().take(room));
-        if self.backlog.is_empty() {
-            return false;
+        if self.backlog.is_empty() || unmark {
+            return unmark;
         }
         let streams = self.backlog.iter().all(|event| {
             matches!(event, Event::Output { output, .. } if output["output_type"] == "stream")
@@ -504,6 +806,10 @@ impl NotebookRun {
     /// Fold a batch into a single parsed notebook. No serialization while
     /// walking the events, including Run All and display updates (#971).
     pub fn fold_into(&mut self, doc: &mut Value) -> (bool, Vec<String>) {
+        if let Some(previous) = &mut self.previous {
+            // The status line belongs to the kernel that takes over.
+            return (previous.fold_into(doc).0, Vec::new());
+        }
         let mut changed = false;
         let mut notes = Vec::new();
         for event in std::mem::take(&mut self.backlog) {
@@ -1034,6 +1340,7 @@ mod tests {
             name: name.into(),
             display: display.into(),
             language: language.into(),
+            python: None,
         }
     }
 
@@ -1167,7 +1474,7 @@ mod tests {
         std::fs::write(&py, "").unwrap();
         std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            python_candidates(dir.path(), None),
+            python_candidates(dir.path(), None, None, "python3"),
             [py, PathBuf::from("python3")]
         );
 
@@ -1181,8 +1488,201 @@ mod tests {
         std::fs::write(&env_py, "").unwrap();
         std::fs::set_permissions(&env_py, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            python_candidates(dir2.path(), None),
-            [env_py, PathBuf::from("python3")]
+            python_candidates(dir2.path(), None, None, "python3"),
+            [env_py.clone(), PathBuf::from("python3")]
+        );
+
+        // #1373: the default kernel runs on the chosen interpreter alone;
+        // the kernel list and a named kernel can use any that has Jupyter.
+        let chosen = Path::new("/envs/chosen/bin/python");
+        let candidates = |kernel: &str| python_candidates(dir2.path(), None, Some(chosen), kernel);
+        assert_eq!(candidates("Python3"), [chosen]);
+        for kernel in [LIST_KERNELS, "ir"] {
+            assert_eq!(
+                candidates(kernel),
+                [chosen, env_py.as_path(), Path::new("python3")]
+            );
+        }
+    }
+
+    /// #1373: a named kernel is looked for in every Python that can host the
+    /// bridge, not only in the chosen one.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_kernel_is_run_by_the_python_that_has_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let python = |name: &str, kernels: &str| {
+            let path = dir.path().join(name);
+            // `$3` is the kernel, when it is asked for one.
+            let script = format!(
+                "#!/bin/sh\n[ -z \"$3\" ] && exit 0\nfor k in {kernels}; do \
+                 [ \"$k\" = \"$3\" ] && exit 0; done\nexit 1\n"
+            );
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let (chosen, venv) = (python("chosen", "python3"), python("venv", "python3 ir"));
+        let missing = dir.path().join("missing");
+        let hosts = || vec![missing.clone(), chosen.clone(), venv.clone()];
+        let wanted = AtomicBool::new(false);
+        assert_eq!(bridge_python(hosts(), "ir", &wanted), Some(venv.clone()));
+        for kernel in ["python3", "julia"] {
+            assert_eq!(
+                bridge_python(hosts(), kernel, &wanted),
+                Some(chosen.clone())
+            );
+        }
+        assert_eq!(bridge_python(vec![missing.clone()], "ir", &wanted), None);
+        wanted.store(true, Ordering::Relaxed);
+        assert_eq!(bridge_python(hosts(), "ir", &wanted), None, "retired");
+    }
+
+    /// #1373: the picker offers what every Python with Jupyter has, and knows
+    /// which one has it.
+    #[cfg(unix)]
+    #[test]
+    fn the_kernels_of_every_jupyter_are_listed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let python = |name: &str, kernels: &[&str]| {
+            let path = dir.path().join(name);
+            let specs: Vec<_> = kernels
+                .iter()
+                .map(|k| serde_json::json!({"name": k, "display": name}))
+                .collect();
+            let listing = serde_json::json!({"ev": "specs", "specs": specs});
+            let script = format!("#!/bin/sh\n[ \"$3\" = --list ] && echo '{listing}'\nexit 0\n");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let chosen = python("chosen", &["python3", "ir"]);
+        let venv = python("venv", &["IR", "project"]);
+        let hosts = vec![dir.path().join("none"), chosen.clone(), venv.clone()];
+        let wanted = AtomicBool::new(false);
+        let listed = list_kernels(hosts, dir.path(), &wanted).unwrap();
+        let listed: Vec<_> = listed.into_iter().map(|s| (s.name, s.python)).collect();
+        let on = |name: &str, python: &PathBuf| (name.to_string(), Some(python.clone()));
+        assert_eq!(
+            listed,
+            [
+                on("python3", &chosen),
+                on("ir", &chosen),
+                on("project", &venv)
+            ]
+        );
+        assert!(list_kernels(vec![dir.path().join("none")], dir.path(), &wanted).is_none());
+    }
+
+    /// #1373: a Python that hangs doesn't hold up the kernel that replaces it,
+    /// and one given up on while it waits never starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_retired_session_starts_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let python = |name: &str, script: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let hangs = python("hangs", "#!/bin/sh\nexec sleep 1000\n");
+        let start = |host: &Path, replaced| {
+            KernelSession::start(dir.path(), dir.path(), "ir", Some(host), replaced)
+        };
+        let begun = std::time::Instant::now();
+        start(&hangs, None).hand_over().0.wait();
+        assert!(begun.elapsed() < PROBE_TIMEOUT);
+
+        let ran = dir.path().join("ran");
+        let marks = python("marks", &format!("#!/bin/sh\n: > '{}'\n", ran.display()));
+        let old = Arc::new(OnceLock::new());
+        let waiting = start(&marks, Some(Stopping(old.clone())));
+        let last = waiting.hand_over();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(last.0.get().is_none(), "still behind the first one");
+        old.set(()).unwrap();
+        last.0.wait();
+        assert!(!ran.exists());
+
+        // A bridge that never reads what it is sent is killed all the same.
+        // What takes its place looks whether it is still there.
+        let (up, seen) = (dir.path().join("up"), dir.path().join("seen"));
+        let deaf = python(
+            "deaf",
+            &format!(
+                "#!/bin/sh\n[ $# -gt 3 ] || exit 0\necho $$ > '{0}.new'\nmv '{0}.new' '{0}'\n\
+                 exec sleep 1000\n",
+                up.display()
+            ),
+        );
+        let next = python(
+            "next",
+            &format!(
+                "#!/bin/sh\n[ $# -gt 3 ] || exit 0\n\
+                 kill -0 $(cat '{}') 2>/dev/null && echo both > '{1}' || echo one > '{1}'\n",
+                up.display(),
+                seen.display()
+            ),
+        );
+        let session = start(&deaf, None);
+        while !up.exists() {
+            assert!(session.try_events().is_empty(), "the bridge didn't start");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for _ in 0..4 {
+            session.send(Request::Execute {
+                id: String::from("0-1"),
+                code: "x".repeat(256 * 1024),
+            });
+        }
+        // The pipe holds far less, so by now its write is stuck.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let begun = std::time::Instant::now();
+        let replacement = start(&next, Some(session.hand_over()));
+        while !seen.exists() {
+            assert!(begun.elapsed() < STOP_TIMEOUT * 5, "still waiting");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        replacement.hand_over().0.wait();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "one\n");
+    }
+
+    /// #1373: the default kernel runs on the workspace's Python whichever way
+    /// it was chosen, not on the one the installed kernelspec names.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_kernel_is_pinned_to_the_python_of_the_workspace() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (python, args) = (dir.path().join("python"), dir.path().join("args"));
+        let script = format!(
+            "#!/bin/sh\n[ $# -gt 3 ] || exit 0\nshift 2\necho \"$*\" > '{}'\n",
+            args.display()
+        );
+        std::fs::write(&python, script).unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        crate::python_env::set_user_default(Some(python));
+        let (requests, queued) = channel();
+        requests.send(Request::Shutdown).unwrap();
+        run_bridge(
+            &ws,
+            &ws,
+            "python3",
+            None,
+            &Arc::default(),
+            queued,
+            channel().0,
+        );
+        crate::python_env::set_user_default(None);
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap(),
+            format!("python3 {} --own-python\n", ws.display())
         );
     }
 
@@ -1197,7 +1697,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let venv = python.parent().and_then(Path::parent).unwrap();
         std::os::unix::fs::symlink(venv, dir.path().join(".venv")).unwrap();
-        let k = KernelSession::start(dir.path(), dir.path(), "python3");
+        let k = KernelSession::start(dir.path(), dir.path(), "python3", None, None);
         let wait = |pred: &dyn Fn(&Event) -> bool| -> Vec<Event> {
             let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let mut seen = Vec::new();
@@ -1305,7 +1805,7 @@ mod tests {
         );
         assert_eq!(missing.running_indices(), [1]);
         let (session, _events, requests) = KernelSession::for_test();
-        missing.restart_with(session);
+        missing.restart_with(|_| session);
         assert!(missing.choice.is_none());
         match requests.try_iter().collect::<Vec<_>>().as_slice() {
             [Request::Execute { code, .. }] => assert_eq!(code, "print(1+1)\n40+2"),

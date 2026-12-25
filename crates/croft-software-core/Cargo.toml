@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-core"
-version = "0.2.311"
+version = "0.2.312"
 edition = "2024"
 description = "Core foundational primitives, process runner, git, session host, and collaboration layer for croft-software"
 license = "MIT"
@@ -29,10 +29,12 @@ ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+shlex = { workspace = true }
 similar = { workspace = true }
 socket2 = { workspace = true }
 sysinfo = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 

@@ -201,6 +201,7 @@ pub static SETTINGS: &[Setting] = &[
     user("screen_reader_command").values(Values::OptionalText),
     user("software_cursor_blink"),
     user("codeql_cli_path").values(Values::OptionalText),
+    user("python_interpreter").values(Values::OptionalText),
     user("locale")
         .applies(Applies::NextStart)
         .values(Values::Language),
@@ -282,6 +283,7 @@ screen_reader | Screen reader mode | Keep a steady caret and describe changes in
 screen_reader_command | Speech command | Set the program that reads screen reader messages aloud.
 software_cursor_blink | Blink software cursor | Blink the caret drawn by Croft.
 codeql_cli_path | CodeQL executable | Choose the path to the CodeQL CLI.
+python_interpreter | Python interpreter | Set the path to the Python executable to use when a workspace has no interpreter selected.
 locale | Language | Choose the display language for menus and messages or follow the system.
 notifications | Notifications | Choose where Croft sends notifications.
 http_request_timeout_secs | HTTP request timeout | Set the timeout in seconds for .http requests.
@@ -371,7 +373,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 73);
+        assert_eq!(seen.len(), 74);
     }
 
     /// An optional setting is `null` by default and a declared optional

@@ -154,12 +154,14 @@ fn tick_agents_and_collaborators(app: &mut App) -> bool {
     app.sync_approval_check();
     app.persist_agent_ledger(false);
     let kernel_changed = app.poll_notebook_kernels();
+    let python_changed = app.poll_python_interpreters();
     let ports_changed = app.drain_ports_and_poll();
     let session_presence_changed = app.poll_session_presence();
     let session_typing_changed = app.poll_session_typing();
     let collab_changed = app.poll_collab();
     crate::startup_trace::mark("agents, ports and collaborators polled");
     kernel_changed
+        || python_changed
         || ports_changed
         || session_presence_changed
         || session_typing_changed
