@@ -252,9 +252,8 @@ impl App {
             );
             named.session.disconnect();
             let panes = std::mem::take(&mut named.session.terminal_panes);
-            self.debug
-                .ending_terminals
-                .extend(panes.into_iter().map(|pane| (pane, end_at)));
+            let due = panes.into_iter().map(|pane| (pane, end_at));
+            self.debug.ending_terminals.extend(due);
         }
         self.debug.sessions.clear();
         // A `cargo` build still running for a launch (#1392) must not start

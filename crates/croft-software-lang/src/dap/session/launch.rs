@@ -123,9 +123,17 @@ impl DapSession {
             host.to_string(),
         ];
         let node_dir = crate::dap::install::node_bin_dir(node);
-        let transport =
-            DapTransport::connect_tcp_server(node, &args, cwd, host, port, node_dir.as_deref())?;
         let terminal_root = terminal_launch_root(&start_request, cwd);
+        let transport = DapTransport::connect_tcp_server(
+            node,
+            &args,
+            cwd,
+            host,
+            port,
+            node_dir.as_deref(),
+            terminal_root.is_some(),
+        )?;
+        let terminal_root = terminal_root.filter(|_| may_start_programs(&transport));
         transport.send(initialize_request(true, terminal_root.is_some()))?;
         let attached = is_attach(&start_request);
         let no_debug = is_no_debug(&start_request);
@@ -158,6 +166,7 @@ impl DapSession {
         let host = "127.0.0.1";
         let port = crate::dap::transport::free_port()?;
         let args = vec![String::from("dap"), format!("--listen={host}:{port}")];
+        let terminal_root = terminal_launch_root(&start_request, cwd);
         let transport =
             // delve runs `go build`: the Go croft found, put on its PATH
             // when croft's own does not reach it (#2807).
@@ -168,8 +177,9 @@ impl DapSession {
                 host,
                 port,
                 crate::proc::find::go_dir_off_path().as_deref(),
+                terminal_root.is_some(),
             )?;
-        let terminal_root = terminal_launch_root(&start_request, cwd);
+        let terminal_root = terminal_root.filter(|_| may_start_programs(&transport));
         transport.send(initialize_request(false, terminal_root.is_some()))?;
         let attached = is_attach(&start_request);
         let no_debug = is_no_debug(&start_request);
@@ -277,6 +287,17 @@ impl DapSession {
         self.exception_info_seq = None;
         self.pending_pytest_exception_stop = None;
     }
+}
+
+/// Whether the server at the other end of `transport` may have croft start a
+/// program in a terminal (#1032): only the adapter croft spawned may.
+fn may_start_programs(transport: &DapTransport) -> bool {
+    if !transport.listener_proven {
+        crate::dap::log::log(
+            "the debug server never said it listens on its port; it gets no terminal",
+        );
+    }
+    transport.listener_proven
 }
 
 /// Whether `launch_request` runs the `pytest` module under debugpy (#1397).
