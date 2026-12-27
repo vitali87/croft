@@ -644,9 +644,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// #1417: direct attach tries every resolved address (`localhost` reaches an
-    /// IPv4-only listener even where `::1` resolves first) and fails fast when
-    /// nothing listens instead of sitting out the spawn-retry window.
     /// #1032: only the server that bound the port says it listens on it.
     #[test]
     fn a_debug_server_proves_its_listener_by_announcing_the_port() {
@@ -660,6 +657,9 @@ mod tests {
         assert!(!says(""));
     }
 
+    /// #1417: direct attach tries every resolved address (`localhost` reaches an
+    /// IPv4-only listener even where `::1` resolves first) and fails fast when
+    /// nothing listens instead of sitting out the spawn-retry window.
     #[test]
     fn connect_once_reaches_ipv4_localhost_and_fails_fast_when_unserved() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
