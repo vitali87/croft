@@ -95,6 +95,16 @@ impl<S> DebugSessions<S> {
         self.sessions.len()
     }
 
+    /// The session at `index`, if still in flight (#1032).
+    pub fn get(&self, index: usize) -> Option<&S> {
+        self.sessions.get(index).map(|s| &s.session)
+    }
+
+    /// Mutable counterpart of [`get`](Self::get).
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut S> {
+        self.sessions.get_mut(index).map(|s| &mut s.session)
+    }
+
     /// The session the UI is looking at: the call stack, the variables view,
     /// the stepping commands and the status line all mean this one.
     pub fn focused(&self) -> Option<&S> {

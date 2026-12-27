@@ -447,8 +447,40 @@ fn delve_config_modes_and_remote_attach() {
     }
 }
 
+/// CodeLLDB's terminal setting maps to lldb-dap, preserving a native
+/// runInTerminal value when both are provided (#1032).
+#[test]
+fn lldb_terminal_setting_requests_a_pty_for_a_launch() {
+    let mut rc = resolve(
+        &config(r#"[{"name":"CLI","type":"lldb","program":"/work/cli","terminal":"integrated"}]"#),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(lldb_request(&rc)["arguments"]["runInTerminal"], true);
+    let mut request = lldb_request(&rc);
+    request["arguments"]["preRunCommands"] =
+        json!(["settings set target.x86-disassembly-flavor intel"]);
+    lldb_terminal_io(&mut request, Path::new("/dev/ttys052")).unwrap();
+    assert_eq!(request["arguments"]["runInTerminal"], false);
+    assert!(request["arguments"].get("terminal").is_none());
+    assert_eq!(
+        request["arguments"]["preRunCommands"],
+        json!([
+            "settings set target.x86-disassembly-flavor intel",
+            "settings set target.input-path /dev/ttys052",
+            "settings set target.output-path /dev/ttys052",
+            "settings set target.error-path /dev/ttys052"
+        ])
+    );
+    assert!(lldb_terminal_io(&mut request, Path::new("/dev/tty\nquit")).is_err());
+    request["arguments"]["preRunCommands"] = json!(42);
+    assert!(lldb_terminal_io(&mut request, Path::new("/dev/ttys052")).is_err());
+    rc.extra.insert("runInTerminal".into(), json!(false));
+    assert_eq!(lldb_request(&rc)["arguments"]["runInTerminal"], false);
+}
+
 /// Builds debugpy launch requests: `justMyCode` default/override (#1519),
-/// forced `internalConsole`, module launch, and `python`/`pythonPath` (#864).
+/// explicit and default consoles, module launch, and `python`/`pythonPath` (#864).
 #[test]
 fn debugpy_launch_request_options_and_interpreter_selection() {
     let default_req = debugpy_request(
@@ -492,8 +524,7 @@ fn debugpy_launch_request_options_and_interpreter_selection() {
     assert_eq!(full["arguments"]["args"][0], "--serve");
     assert_eq!(full["arguments"]["env"]["MODE"], "dev");
     assert_eq!(full["arguments"]["python"][0], "/venv/bin/python");
-    // integratedTerminal would hang on the declined runInTerminal.
-    assert_eq!(full["arguments"]["console"], "internalConsole");
+    assert_eq!(full["arguments"]["console"], "integratedTerminal");
 
     let module_req = debugpy_request(
         &resolve(
@@ -506,6 +537,7 @@ fn debugpy_launch_request_options_and_interpreter_selection() {
         Path::new("/venv/bin/python"),
     );
     assert_eq!(module_req["arguments"]["module"], "pytest");
+    assert_eq!(module_req["arguments"]["console"], "internalConsole");
     assert!(module_req["arguments"].get("program").is_none());
 
     let own_py = debugpy_request(
@@ -639,7 +671,7 @@ fn debug_test_config_discovery_and_pytest_overlay() {
     assert_eq!(a["subProcess"], true);
     assert_eq!(a["args"], json!(["-v", "-k", "test_mode", "--maxfail=1"]));
     assert_eq!(a["module"], "pytest");
-    assert_eq!(a["console"], "internalConsole");
+    assert_eq!(a["console"], "integratedTerminal");
     assert_eq!(a["python"], json!(["/venv/bin/python"]));
     assert!(a.get("purpose").is_none(), "{a}");
 
@@ -941,6 +973,11 @@ fn js_node_requests_and_workspace_folder() {
         "user value respected"
     );
     assert_eq!(req["arguments"]["console"], "internalConsole");
+    for terminal in ["integratedTerminal", "externalTerminal"] {
+        let mut cli = launch_rc.clone();
+        cli.extra.insert("console".into(), json!(terminal));
+        assert_eq!(js_request(&cli)["arguments"]["console"], terminal);
+    }
 
     let attach_rc = resolve(
         &config(r#"[{ "name": "A", "type": "node", "request": "attach", "port": 9229 }]"#),

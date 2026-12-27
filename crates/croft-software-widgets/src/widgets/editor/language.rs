@@ -223,6 +223,17 @@ impl Editor {
         self.recompute_highlights();
     }
 
+    /// The rules behind this tab's language changed: drop what the old ones
+    /// produced, a pass still running included, whose strings and comments
+    /// would otherwise count as current until the next pass lands. The parser
+    /// may be another one too, so its tree goes as well.
+    pub fn restart_highlighting(&mut self) {
+        self.highlight_job = None;
+        self.syntax_tree = None;
+        self.highlight_window = None;
+        self.recompute_highlights();
+    }
+
     /// [`Self::set_language`] for a language the user picked (#1574): the
     /// tab keeps it when `files_associations` change, even when it is the
     /// language the file's name would give it anyway.
@@ -405,36 +416,7 @@ pub(super) fn indent_unit_for(lang: Option<LangKind>) -> &'static str {
 /// `scope` field names these). Lowercase, matching VS Code's identifiers so a
 /// config copied from there just works.
 pub fn language_scope_id(lang: Option<LangKind>) -> &'static str {
-    match lang {
-        None => "plaintext",
-        Some(LangKind::Rust) => "rust",
-        Some(LangKind::Python) => "python",
-        Some(LangKind::JavaScript) => "javascript",
-        Some(LangKind::TypeScript) => "typescript",
-        Some(LangKind::Tsx) => "typescriptreact",
-        Some(LangKind::Json) => "json",
-        Some(LangKind::Xml) => "xml",
-        Some(LangKind::Toml) => "toml",
-        Some(LangKind::Yaml) => "yaml",
-        Some(LangKind::Markdown) => "markdown",
-        Some(LangKind::Go) => "go",
-        Some(LangKind::Html) => "html",
-        Some(LangKind::Css) => "css",
-        Some(LangKind::Bash) => "shellscript",
-        Some(LangKind::C) => "c",
-        Some(LangKind::Cpp) => "cpp",
-        Some(LangKind::Lua) => "lua",
-        Some(LangKind::Ql) => "ql",
-        Some(LangKind::Dbscheme) => "dbscheme",
-        Some(LangKind::Java) => "java",
-        Some(LangKind::Ruby) => "ruby",
-        Some(LangKind::CSharp) => "csharp",
-        Some(LangKind::Sql) => "sql",
-        Some(LangKind::Make) => "makefile",
-        Some(LangKind::Dockerfile) => "dockerfile",
-        Some(LangKind::Vue) => "vue",
-        Some(LangKind::Svelte) => "svelte",
-    }
+    crate::highlight::language_names(lang).1
 }
 
 /// Every selectable language mode, in the order the status-bar picker lists
@@ -466,4 +448,17 @@ pub const SELECTABLE_LANGUAGES: &[LangKind] = &[
     LangKind::Dockerfile,
     LangKind::Vue,
     LangKind::Svelte,
+    LangKind::Astro,
+    LangKind::Php,
+    LangKind::Kotlin,
+    LangKind::Swift,
+    LangKind::Dart,
+    LangKind::Elixir,
+    LangKind::Hcl,
+    LangKind::GraphQl,
+    LangKind::Protobuf,
+    LangKind::Ini,
+    LangKind::Haskell,
+    LangKind::Zig,
+    LangKind::R,
 ];

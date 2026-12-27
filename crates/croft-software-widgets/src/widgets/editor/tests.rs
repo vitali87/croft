@@ -20232,6 +20232,23 @@ fn auto_close_tags_skips_generics_expressions_strings_and_comments() {
     }
 }
 
+/// The TypeScript between an Astro component's `---` fences is not markup.
+#[test]
+fn astro_frontmatter_never_auto_closes_tags() {
+    let typed = |text: &str, row: usize| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Astro);
+        e.cursor_row = row;
+        e.cursor_col = e.lines[row].chars().count();
+        e.insert_char('>');
+        e.lines[row].clone()
+    };
+    assert_eq!(typed("---\nconst id = <T\n---\n", 1), "const id = <T>");
+    assert_eq!(typed("---\nconst id = <T", 1), "const id = <T>");
+    assert_eq!(typed("---\nlet n = 1;\n---\n<div", 3), "<div></div>");
+    assert_eq!(typed("<div", 0), "<div></div>");
+}
+
 /// #1632: a Vue or Svelte component's template closes tags like HTML,
 /// but its `<script>` and `<style>` blocks are code, where a `>` after
 /// a generic or inside a string must stay a single `>`.

@@ -172,6 +172,52 @@ typing path. The plan:
 Largest grammar sources today: C# (29 MB of C), SQL and C++ (17 MB each), Ruby
 (15 MB), Bash (10 MB), TypeScript (9 MB), Rust (7 MB).
 
+### Adding a syntax grammar
+
+Put an `extension.toml` under `~/.config/croft/extensions/<id>/`. Reload the
+extension or restart Croft, then open a matching file. A grammar contributes
+a language ID, a status bar label, file extensions, optional filename patterns
+and token rules. The first line and block delimiters also drive the comment
+commands.
+
+```toml
+id = "lang-gleam"
+name = "Gleam"
+api_version = 1
+
+[[grammars]]
+id = "gleam"
+name = "Gleam"
+extensions = ["gleam"]
+filenames = ["Gleamfile"]
+line_comments = ["//"]
+keywords = ["pub", "fn", "let", "case", "type"]
+types = ["Int", "String", "Float"]
+constants = ["True", "False"]
+```
+
+For a dialect of a bundled language, reuse its parser and supply a
+Tree-sitter highlight query. A manifest may contain multiple grammar blocks.
+
+```toml
+[[grammars]]
+id = "invoice"
+name = "Invoice"
+extensions = ["invoice"]
+parser = "json"
+highlights = "colors.scm"
+```
+
+Save `(number) @keyword` in `colors.scm` beside the manifest. Numbers in an
+`.invoice` file now use the theme’s keyword colour. Query files must stay
+inside the extension directory, including through symlinks. When a query
+is missing or invalid, Croft can use token rules in the same block.
+
+This interface accepts data only. It works on static Linux builds and does
+not load native libraries. The token grammars provide highlighting, comments
+and string boundaries. Structural parser features require a compatible
+bundled parser.
+
 ## Splitting the core
 
 * The core becomes a Cargo workspace of crates by area, compiled in parallel.

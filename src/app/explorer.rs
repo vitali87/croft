@@ -2822,7 +2822,7 @@ impl App {
         // reported goes with them: the next sync_lsp() re-opens every live
         // tab against the new servers, and their questions, whose answers
         // would go back to a server that is gone, are dropped (#2880).
-        if let Some(msg) = self.lsp.rebind(&new_root) {
+        if let Some(msg) = self.lsp.rebind(&new_root, &self.disabled_extensions) {
             // Not stderr: the TUI owns the screen here, and text written
             // around ratatui stays on it (#537's class of leak).
             crate::output::push("Language Servers", crate::output::OutputLevel::Error, &msg);
