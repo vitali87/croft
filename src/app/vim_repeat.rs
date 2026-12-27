@@ -1,17 +1,44 @@
 //! Vim `.` repeats buffer edits only. Keep the resolved operator and a
-//! bounded sequence of literal Insert-mode keys, never commands dispatched
+//! bounded sequence of literal Insert-mode input, never commands dispatched
 //! to the application, prompts, the terminal or a macro register.
 
 use super::*;
-use crate::vim::{Op, VimAction, VimMode};
+use crate::vim::{InsertAt, Op, VimAction, VimMode};
 
 const MAX_INPUT: usize = 16_384;
+
+/// One piece of Insert-mode input that can be replayed.
+#[derive(Clone, Debug)]
+enum Input {
+    Key(KeyCode),
+    /// Text that arrived at once, such as an accepted completion.
+    Text(String),
+}
+
+impl Input {
+    fn len(&self) -> usize {
+        match self {
+            Input::Key(_) => 1,
+            Input::Text(text) => text.len(),
+        }
+    }
+}
+
+/// Where Insert mode stood before a key, to see what the key changed.
+pub(super) struct InsertSnapshot {
+    recorded: usize,
+    edit_seq: u64,
+    row: usize,
+    col: usize,
+    line: String,
+    lines: usize,
+}
 
 #[derive(Clone, Debug)]
 struct Change {
     action: VimAction,
     register: Option<char>,
-    typed: Vec<KeyCode>,
+    typed: Vec<Input>,
     before: u64,
 }
 
@@ -43,7 +70,7 @@ impl RepeatState {
                     KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace
                 )
             {
-                change.typed.push(key.code);
+                change.typed.push(Input::Key(key.code));
             } else {
                 self.cancel_input();
             }
@@ -52,6 +79,81 @@ impl RepeatState {
 }
 
 impl App {
+    /// Taken before each key while an Insert change is being recorded.
+    pub(super) fn vim_insert_snapshot(&self) -> Option<InsertSnapshot> {
+        let change = self.vim_extra.repeat.inserting.as_ref()?;
+        let (row, col) = (self.editor.cursor_row, self.editor.cursor_col);
+        Some(InsertSnapshot {
+            recorded: change.typed.len(),
+            edit_seq: self.editor.edit_seq,
+            row,
+            col,
+            line: self.editor.lines.get(row)?.to_string(),
+            lines: self.editor.lines.len(),
+        })
+    }
+
+    /// The completion list, an inline suggestion and editor shortcuts take
+    /// their keys before Vim sees them. Record what such a key changed when
+    /// it only replaced text just before the cursor; anything else cannot be
+    /// replayed elsewhere, so the change is no longer repeatable.
+    pub(super) fn vim_record_unseen_edit(&mut self, key: KeyEvent, before: InsertSnapshot) {
+        let Some(change) = &mut self.vim_extra.repeat.inserting else {
+            return;
+        };
+        if change.typed.len() != before.recorded || self.editor.edit_seq == before.edit_seq {
+            return;
+        }
+        // Typing on while the completion list is open is still typing.
+        let typing = matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace);
+        if typing && !self.editor.has_multi_cursor() {
+            return self.vim_extra.repeat.typed(key);
+        }
+        let ed = &self.editor;
+        let (row, col) = (ed.cursor_row, ed.cursor_col);
+        let old: Vec<char> = before.line.chars().collect();
+        let plain = !ed.has_multi_cursor() && !ed.snippet_active() && ed.selection.is_none();
+        let new: Option<Vec<char>> = (plain
+            && row >= before.row
+            && ed.lines.len() == before.lines + (row - before.row)
+            && ed.lines[row]
+                .chars()
+                .skip(col)
+                .eq(old[before.col..].iter().copied()))
+        .then(|| {
+            let mut text = Vec::new();
+            for r in before.row..row {
+                text.extend(ed.lines[r].chars());
+                text.push('\n');
+            }
+            text.extend(ed.lines[row].chars().take(col));
+            text
+        });
+        let Some(new) = new else {
+            return self.vim_extra.repeat.cancel_input();
+        };
+        let kept = old[..before.col]
+            .iter()
+            .zip(&new)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let erased = before.col - kept;
+        // Backspace takes one character only within a plain word: it can take a
+        // whole indent, a bracket pair or a composed character elsewhere.
+        let word = old[kept..before.col]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == '_');
+        if !word || change.typed.len() + erased + new.len() > MAX_INPUT {
+            return self.vim_extra.repeat.cancel_input();
+        }
+        change
+            .typed
+            .extend(std::iter::repeat_n(Input::Key(KeyCode::Backspace), erased));
+        if kept < new.len() {
+            change.typed.push(Input::Text(new[kept..].iter().collect()));
+        }
+    }
+
     /// Capture the edit that actually ran. A missing target or a motion
     /// leaves the last successful change available.
     pub(super) fn vim_run_change(&mut self, action: VimAction) {
@@ -123,7 +225,9 @@ impl App {
                 _ => return,
             }
         }
-        if times.saturating_mul(change.typed.len().max(1)) > MAX_INPUT {
+        if times.saturating_mul(change.typed.iter().map(Input::len).sum::<usize>().max(1))
+            > MAX_INPUT
+        {
             self.status = String::from("Vim repeat count is too large");
             return;
         }
@@ -134,15 +238,26 @@ impl App {
         ) {
             self.vim.enter_insert_mode();
         }
+        let opened = match change.action {
+            VimAction::Insert(at @ (InsertAt::Below | InsertAt::Above)) => Some(at),
+            _ => None,
+        };
         self.apply_vim_action(change.action);
         if self.vim.mode() == VimMode::Insert {
-            for _ in 0..times {
+            for n in 0..times {
+                // `3.` after `o` opens three lines, not one line typed thrice.
+                if let Some(at) = opened
+                    && n > 0
+                {
+                    self.vim_enter_insert(at);
+                }
                 for input in &change.typed {
                     match input {
-                        KeyCode::Char(c) => self.editor.insert_char(*c),
-                        KeyCode::Enter => self.editor.insert_newline(),
-                        KeyCode::Backspace => self.editor.backspace(),
-                        _ => unreachable!(),
+                        Input::Key(KeyCode::Char(c)) => self.editor.insert_char(*c),
+                        Input::Key(KeyCode::Enter) => self.editor.insert_newline(),
+                        Input::Key(KeyCode::Backspace) => self.editor.backspace(),
+                        Input::Text(text) => self.editor.insert_str(text),
+                        Input::Key(_) => unreachable!(),
                     }
                 }
             }

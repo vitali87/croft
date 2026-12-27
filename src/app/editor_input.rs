@@ -349,6 +349,14 @@ impl App {
     }
 
     pub(super) fn handle_editor_key(&mut self, key: KeyEvent) {
+        let before = self.vim_insert_snapshot();
+        self.run_editor_key(key);
+        if let Some(before) = before {
+            self.vim_record_unseen_edit(key, before);
+        }
+    }
+
+    fn run_editor_key(&mut self, key: KeyEvent) {
         let key = editor_erase_key(key, self.kitty_keyboard_supported);
         // Inline find bar (Cmd+F / Ctrl+F) eats every key while open.
         if self.editor_find.is_some() {

@@ -1389,6 +1389,65 @@ fn vim_dot_repeats_a_completed_change_with_one_undo_step() {
 }
 
 #[test]
+fn vim_dot_after_open_line_repeats_the_whole_line_count_times() {
+    let (mut app, _tmp) = vim_app("top");
+    type_keys(&mut app, "ohello");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "3.");
+    assert_eq!(
+        app.editor.lines,
+        ["top", "hello", "hello", "hello", "hello"]
+    );
+    assert_eq!(app.vim.mode(), crate::vim::VimMode::Normal);
+    type_char(&mut app, 'u');
+    assert_eq!(app.editor.lines, ["top", "hello"]);
+
+    let (mut app, _tmp) = vim_app("end");
+    type_keys(&mut app, "Ohi");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "2.");
+    assert_eq!(app.editor.lines, ["hi", "hi", "hi", "end"]);
+}
+
+/// The completion list takes its keys before Vim sees them, so `.` has to
+/// replay the text it left, or nothing at all.
+#[test]
+fn vim_dot_repeats_an_accepted_completion() {
+    use crate::widgets::completion_popup::CompletionPopup;
+    let open_list = |app: &mut App, prefix: &str, label: &str, insert: &str| {
+        let item = crate::lsp::manager::CompletionItem {
+            label: label.into(),
+            insert_text: Some(insert.into()),
+            ..Default::default()
+        };
+        app.completion.popup = Some(CompletionPopup::new(
+            vec![item],
+            prefix.into(),
+            (0, 0),
+            app.editor.path.clone().unwrap(),
+            0,
+        ));
+    };
+    let (mut app, _tmp) = vim_app("old one\nold two");
+    type_keys(&mut app, "ciwp");
+    open_list(&mut app, "p", "println", "println");
+    type_keys(&mut app, "rin");
+    assert!(app.completion.popup.is_some());
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "println one");
+    type_char(&mut app, 'X');
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "j0.");
+    assert_eq!(app.editor.lines, ["printlnX one", "printlnX two"]);
+    type_char(&mut app, 'u');
+    assert_eq!(app.editor.lines, ["printlnX one", "old two"]);
+}
+
+#[test]
 fn vim_block_uses_inclusive_display_cells_and_exits_cleanly() {
     let (mut app, _tmp) = vim_app("abcd\ne\u{301}fgh\n界jk");
     app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
