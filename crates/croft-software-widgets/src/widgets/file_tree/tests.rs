@@ -1723,6 +1723,25 @@ fn a_cross_device_move_keeps_a_save_made_during_the_copy() {
     assert!(!src.exists());
 }
 
+/// A handle that is let go of at once does not stop a cross-device move: a
+/// child being started has its parent's until it runs its program.
+#[test]
+fn a_cross_device_move_waits_for_a_handle_about_to_close() {
+    let tmp = TempDir::new().unwrap();
+    let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+    fs::write(&src, "one").unwrap();
+    let writer = fs::OpenOptions::new().append(true).open(&src).unwrap();
+    let closing = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(writer);
+    });
+    let moved = move_exact_cross_device(&src, &dest);
+    closing.join().unwrap();
+    moved.unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "one");
+    assert!(!src.exists());
+}
+
 /// #984: where nothing says who has a file open, the source of a cross-device
 /// move goes to the Trash, not away: a save through a handle opened earlier is
 /// still found there.

@@ -686,12 +686,14 @@ impl App {
     /// Put the folders a relaunch handed over in the saved session: until
     /// they are open, the handoff file holds the only copy.
     pub(super) fn save_pending_folders(&self) -> Result<()> {
-        let Some(path) = self.saved_session_path() else {
-            return Ok(());
-        };
+        // Asked first: finding the path reads the disk, before the first frame
+        // when the relaunch has no folders to open.
         if self.saved_folders.is_none() {
             return Ok(());
         }
+        let Some(path) = self.saved_session_path() else {
+            return Ok(());
+        };
         // The marks go into the same file, from other crofts too.
         let _turn = crate::session_state::hold_for_update(&path)?;
         let mut state = crate::session_state::SessionState::load(&path)

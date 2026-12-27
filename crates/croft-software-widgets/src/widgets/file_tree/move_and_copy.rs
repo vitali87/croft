@@ -423,10 +423,21 @@ fn open_for_writing(file: &std::fs::File) -> Option<bool> {
         if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } != 0 {
             return None;
         }
-        if unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
-            return Some(false);
+        // A child being started, by croft too, shares what its parent has open
+        // until it runs its program, and lets go of it then.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            if unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
+                return Some(false);
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
+                return None;
+            }
+            if std::time::Instant::now() >= until {
+                return Some(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        (std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)).then_some(true)
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
