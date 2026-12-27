@@ -14,6 +14,8 @@ pub(super) enum SavedFolders {
         job: crate::jobs::Job<crate::widgets::file_tree::RestoredFolders>,
         excludes: Vec<String>,
     },
+    /// They could not be read. Still the layout to save, for a later launch.
+    Unread(crate::session_state::ExplorerState),
 }
 
 /// What an unsaved-changes prompt (#862) goes on to do once it is answered.
@@ -645,7 +647,7 @@ impl App {
     /// or one the user opened first, is not covered over. Returns whether
     /// anything changed, for a redraw.
     pub(super) fn poll_saved_session(&mut self) -> bool {
-        if self.saved_folders.is_some() {
+        if !matches!(self.saved_folders, None | Some(SavedFolders::Unread(_))) {
             return self.poll_saved_folders();
         }
         let Some((rx, tabs)) = self.saved_session.as_ref() else {
@@ -684,11 +686,11 @@ impl App {
     /// The Explorer's open folders, or the saved ones it is about to open.
     fn folders_to_save(&self) -> crate::session_state::ExplorerState {
         match &self.saved_folders {
-            Some(SavedFolders::Waiting(saved) | SavedFolders::Reading { saved, .. })
-                if self.tree.can_restore_folders() =>
-            {
-                saved.clone()
-            }
+            Some(
+                SavedFolders::Waiting(saved)
+                | SavedFolders::Reading { saved, .. }
+                | SavedFolders::Unread(saved),
+            ) if self.tree.can_restore_folders() => saved.clone(),
             _ => self.tree.capture_folders(),
         }
     }
@@ -729,11 +731,14 @@ impl App {
                                 excludes: self.files_exclude.clone(),
                             })
                         }
-                        Err(error) => crate::output::push(
-                            "Explorer",
-                            crate::output::OutputLevel::Warn,
-                            &error.to_string(),
-                        ),
+                        Err(error) => {
+                            crate::output::push(
+                                "Explorer",
+                                crate::output::OutputLevel::Warn,
+                                &error.to_string(),
+                            );
+                            self.saved_folders = Some(SavedFolders::Unread(state));
+                        }
                     }
                 }
                 false
@@ -757,11 +762,16 @@ impl App {
                             return true;
                         }
                     }
-                    _ => {}
+                    // Read with excludes that have changed since.
+                    Poll::Done(_) => self.saved_folders = Some(SavedFolders::Waiting(saved)),
+                    Poll::Died => self.saved_folders = Some(SavedFolders::Unread(saved)),
                 }
                 false
             }
-            None => false,
+            unread_or_none => {
+                self.saved_folders = unread_or_none;
+                false
+            }
         }
     }
 

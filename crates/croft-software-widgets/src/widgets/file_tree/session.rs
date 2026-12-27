@@ -75,7 +75,7 @@ impl FileTree {
                     path.to_path_buf(),
                     path.metadata().and_then(|m| m.modified()).ok(),
                 );
-                super::listing::list_directory(&scratch.root, path, &scratch.exclude, None)
+                super::listing::list_whole_directory(&scratch.root, path, &scratch.exclude)
             };
             for mut row in branches {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {

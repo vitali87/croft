@@ -2325,6 +2325,14 @@ fn saved_folders_outlive_an_app_that_ends_before_opening_them() {
         assert!(next.tree.nodes.iter().any(|n| n.path == child));
     }
 
+    // Nor does a worker that dies.
+    let Some(save_restore::SavedFolders::Reading { job, .. }) = &waiting.saved_folders else {
+        panic!("the folder job is under way");
+    };
+    job.wait(); // Its answer is gone, as from one that died.
+    waiting.poll_saved_session();
+    assert_eq!(waiting.capture_session_state().explorer, open.explorer);
+
     // What the user did in the Explorer meanwhile is the newer layout.
     waiting.tree.selected = 1;
     assert!(waiting.capture_session_state().explorer.is_empty());

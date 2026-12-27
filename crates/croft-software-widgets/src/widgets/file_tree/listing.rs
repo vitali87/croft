@@ -12,15 +12,43 @@ pub(super) struct DirEntryInfo {
 }
 
 /// Read a directory with the Explorer's filter, including when a new
-/// workspace is still being prepared and has no live FileTree yet.
+/// workspace is still being prepared and has no live FileTree yet. Entries
+/// that cannot be read are left out.
 pub(super) fn list_directory(
     root: &Path,
     dir: &Path,
     exclude: &crate::search::PathFilter,
     defer_links_for: Option<&FileTree>,
 ) -> std::io::Result<Vec<DirEntryInfo>> {
-    Ok(std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
+    let entries = std::fs::read_dir(dir)?.filter_map(Result::ok);
+    Ok(shown_entries(entries, root, exclude, defer_links_for))
+}
+
+/// [`list_directory`], failing unless every entry can be read.
+pub(super) fn list_whole_directory(
+    root: &Path,
+    dir: &Path,
+    exclude: &crate::search::PathFilter,
+) -> std::io::Result<Vec<DirEntryInfo>> {
+    whole_listing(std::fs::read_dir(dir)?, root, exclude)
+}
+
+pub(super) fn whole_listing(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    root: &Path,
+    exclude: &crate::search::PathFilter,
+) -> std::io::Result<Vec<DirEntryInfo>> {
+    let entries = entries.collect::<std::io::Result<Vec<_>>>()?;
+    Ok(shown_entries(entries.into_iter(), root, exclude, None))
+}
+
+fn shown_entries(
+    entries: impl Iterator<Item = std::fs::DirEntry>,
+    root: &Path,
+    exclude: &crate::search::PathFilter,
+    defer_links_for: Option<&FileTree>,
+) -> Vec<DirEntryInfo> {
+    entries
         .filter_map(|e| {
             let path = e.path();
             if exclude.excludes(root, &path) {
@@ -51,7 +79,7 @@ pub(super) fn list_directory(
                 symlink,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// The same order and unloaded child rows for roots and expansions.
