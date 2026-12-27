@@ -3210,18 +3210,23 @@ fn one_dotnet_test_is_judged_by_its_own_result() {
         owners: None,
         tag: None,
     };
-    let run = |name: &str| {
+    let sh = |script: &str| {
         let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            "echo '  Passed reads files [1 ms]'; echo '  Failed reads files twice [1 ms]'; exit 1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        run_dotnet_case_cmd(&etx, cmd, name)
+        cmd.args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    let run = |name: &str| {
+        // The second run is for a test the first did not report.
+        let first =
+            "echo '  Passed reads files [1 ms]'; echo '  Failed reads files twice [1 ms]'; exit 1";
+        let second = "echo '  Passed nunit one [1 ms]'; echo '  Failed reads files [1 ms]'; exit 1";
+        run_dotnet_case_cmds(&etx, [sh(first), sh(second)].into_iter(), name)
     };
     assert_eq!(run("reads files"), Some(true));
     assert_eq!(run("reads files twice"), Some(false));
+    assert_eq!(run("nunit one"), Some(true));
     assert_eq!(run("never reported"), Some(false));
 }

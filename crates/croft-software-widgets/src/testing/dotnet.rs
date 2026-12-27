@@ -70,43 +70,63 @@ pub fn all_args() -> Vec<String> {
     ]
 }
 
-/// Run a listed test. A name shaped like `Class.Method` selects that method,
-/// and VSTest runs all rows of a parameterized one, even if a single row was
-/// picked in the tree. A title someone wrote can have that shape too
-/// (`checkout.succeeds`), so the name is also looked up as a display name.
-/// `nunit` says whether a project here uses NUnit ([`uses_nunit`]).
-pub fn one_args(name: &str, nunit: bool) -> Vec<String> {
-    let method = vstest_fqn(name);
-    let mut filter = display_name_filter(name, nunit);
-    if is_method_path(&method) {
-        filter = format!("FullyQualifiedName={}|{filter}", escape_filter(&method));
-    }
-    let mut args = all_args();
-    args.extend([String::from("--filter"), filter]);
-    args
+/// The test frameworks a workspace's projects name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frameworks {
+    pub nunit: bool,
+    /// xUnit or MSTest, or none that was recognised.
+    pub other: bool,
 }
 
-/// Whether a project under `root`, or a `Directory.Build` file at or above
-/// it, names NUnit.
-pub fn uses_nunit(root: &Path) -> bool {
-    let names_nunit = |path: &Path| {
-        std::fs::read_to_string(path).is_ok_and(|text| text.to_ascii_lowercase().contains("nunit"))
+/// The runs that select one listed test, in order: the next is for when the
+/// one before did not report that test. xUnit and MSTest select it exactly.
+/// NUnit's adapter re-parses the filter and rejects a value with a space, a
+/// quote or a bracket in it, running nothing, so its test of such a name
+/// needs a filter of its own.
+pub fn one_runs(name: &str, frameworks: Frameworks) -> Vec<Vec<String>> {
+    let mut filters = Vec::new();
+    let words = nunit_words(name).filter(|_| frameworks.nunit);
+    if frameworks.other || words.is_none() {
+        filters.push(exact_filter(name));
+    }
+    filters.extend(words);
+    let args = |filter| {
+        let mut args = all_args();
+        args.extend([String::from("--filter"), filter]);
+        args
     };
-    root.ancestors().any(|dir| {
-        ["Directory.Build.props", "Directory.Build.targets"]
-            .iter()
-            .any(|file| names_nunit(&dir.join(file)))
-    }) || ignore::WalkBuilder::new(root)
-        .require_git(false)
-        .build()
-        .flatten()
-        .any(|entry| {
-            let extension = entry.path().extension().and_then(|e| e.to_str());
-            matches!(
-                extension,
-                Some("csproj" | "fsproj" | "vbproj" | "props" | "targets")
-            ) && names_nunit(entry.path())
-        })
+    filters.into_iter().map(args).collect()
+}
+
+/// The frameworks named by the projects under `root` and by any
+/// `Directory.Build` file at or above it.
+pub fn frameworks(root: &Path) -> Frameworks {
+    let mut nunit = false;
+    let mut other = false;
+    let mut read = |path: &Path| {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let text = text.to_ascii_lowercase();
+        nunit |= text.contains("nunit");
+        other |= text.contains("xunit") || text.contains("mstest");
+    };
+    for dir in root.ancestors().skip(1) {
+        read(&dir.join("Directory.Build.props"));
+        read(&dir.join("Directory.Build.targets"));
+    }
+    let entries = ignore::WalkBuilder::new(root).require_git(false).build();
+    for entry in entries.flatten() {
+        let extension = entry.path().extension().and_then(|e| e.to_str());
+        if matches!(
+            extension,
+            Some("csproj" | "fsproj" | "vbproj" | "props" | "targets")
+        ) {
+            read(entry.path());
+        }
+    }
+    Frameworks {
+        nunit,
+        other: other || !nunit,
+    }
 }
 
 /// Whether `name` is `Class.Method`, with any namespace before it, rather
@@ -121,25 +141,35 @@ fn is_method_path(name: &str) -> bool {
         })
 }
 
-/// The filter for a test by its display name. NUnit and MSTest call that
-/// property `Name` and xUnit calls it `DisplayName`; each passes over the
-/// other. NUnit's adapter re-parses the filter and rejects a value with a
-/// space, a quote or a bracket in it, so where NUnit is in use a name that has
-/// any is selected by the words in it: every test whose name has them all.
-fn display_name_filter(name: &str, nunit: bool) -> String {
+/// The filter that takes in the test `name` and no other. A name shaped like
+/// `Class.Method` selects that method, and VSTest runs all rows of a
+/// parameterized one, even if a single row was picked in the tree. A title
+/// someone wrote can have that shape too (`checkout.succeeds`), so every name
+/// is also looked up as a display name. NUnit and MSTest call that property
+/// `Name` and xUnit calls it `DisplayName`; each passes over the other.
+fn exact_filter(name: &str) -> String {
+    let shown = escape_property(&escape_filter(&name.replace("::", ".")));
+    let by_title = format!("Name={shown}|DisplayName={shown}");
+    let method = vstest_fqn(name);
+    if is_method_path(&method) {
+        format!("FullyQualifiedName={}|{by_title}", escape_filter(&method))
+    } else {
+        by_title
+    }
+}
+
+/// The filter for a test whose name NUnit's adapter does not take in an
+/// exact one: every test whose name has all the words in it. `None` when the
+/// exact filter does.
+fn nunit_words(name: &str) -> Option<String> {
     let shown = name.replace("::", ".");
-    let words: Vec<&str> = shown
+    let words: Vec<String> = shown
         .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))
         .filter(|word| !word.is_empty())
+        .map(|word| format!("Name~{word}"))
         .collect();
-    let on = |property: &str| match words[..] {
-        [_, ..] if nunit && words != [shown.as_str()] => {
-            let each: Vec<String> = words.iter().map(|w| format!("{property}~{w}")).collect();
-            format!("({})", each.join("&"))
-        }
-        _ => format!("{property}={}", escape_property(&escape_filter(&shown))),
-    };
-    format!("{}|{}", on("Name"), on("DisplayName"))
+    let plain = words.first().is_some_and(|w| w["Name~".len()..] == shown);
+    (!words.is_empty() && !plain).then(|| words.join("&"))
 }
 
 /// Escape the characters MSBuild takes out of a property's value: `dotnet
@@ -317,49 +347,59 @@ The following Tests are available:
 
     #[test]
     fn builds_escaped_vstest_filter_arguments() {
-        assert_eq!(
-            one_args("MyApp.Tests.CalcTests::Adds", false),
-            vec![
-                "test",
-                "--nologo",
-                "--logger",
-                "console;verbosity=normal",
-                "--filter",
-                "FullyQualifiedName=MyApp.Tests.CalcTests.Adds\
-                 |Name=MyApp.Tests.CalcTests.Adds\
-                 |DisplayName=MyApp.Tests.CalcTests.Adds",
-            ]
-        );
-        // As listed by NUnit and MSTest, and by xUnit for a given title.
-        let selects = |name: &str, nunit| one_args(name, nunit).pop().unwrap();
-        for nunit in [false, true] {
-            assert_eq!(selects("Adds", nunit), "Name=Adds|DisplayName=Adds");
+        let runs = |name: &str, nunit, other| -> Vec<String> {
+            let runs = one_runs(name, Frameworks { nunit, other });
+            runs.into_iter()
+                .map(|mut args| {
+                    let filter = args.pop().unwrap();
+                    assert_eq!(
+                        args,
+                        [
+                            "test",
+                            "--nologo",
+                            "--logger",
+                            "console;verbosity=normal",
+                            "--filter"
+                        ]
+                    );
+                    filter
+                })
+                .collect()
+        };
+        for (nunit, other) in [(false, true), (true, false), (true, true)] {
+            assert_eq!(
+                runs("MyApp.Tests.CalcTests::Adds", nunit, other),
+                ["FullyQualifiedName=MyApp.Tests.CalcTests.Adds\
+                  |Name=MyApp.Tests.CalcTests.Adds\
+                  |DisplayName=MyApp.Tests.CalcTests.Adds"]
+            );
+            // As listed by NUnit and MSTest, and by xUnit for a given title.
+            assert_eq!(runs("Adds", nunit, other), ["Name=Adds|DisplayName=Adds"]);
             // A title that looks like a method's name.
             assert_eq!(
-                selects(&canonicalize_name("checkout.succeeds"), nunit),
-                "FullyQualifiedName=checkout.succeeds\
-                 |Name=checkout.succeeds|DisplayName=checkout.succeeds"
+                runs(&canonicalize_name("checkout.succeeds"), nunit, other),
+                ["FullyQualifiedName=checkout.succeeds\
+                  |Name=checkout.succeeds|DisplayName=checkout.succeeds"]
             );
         }
-        // Exact, so that `reads files twice` stays out of it.
+        // Exact, so that `reads files twice` stays out of it, also beside
+        // NUnit projects, whose own test of that name comes second.
+        let exact = "Name=reads files|DisplayName=reads files";
+        let words = "Name~reads&Name~files";
+        assert_eq!(runs("reads files", false, true), [exact]);
+        assert_eq!(runs("reads files", true, true), [exact, words]);
+        assert_eq!(runs("reads files", true, false), [words]);
         assert_eq!(
-            selects("reads files", false),
-            "Name=reads files|DisplayName=reads files"
+            runs("Rows(1; \"5% b\")", false, true),
+            [r"Name=Rows\(1%3B %225%25 b%22\)|DisplayName=Rows\(1%3B %225%25 b%22\)"]
         );
         assert_eq!(
-            selects("Rows(1; \"5% b\")", false),
-            r"Name=Rows\(1%3B %225%25 b%22\)|DisplayName=Rows\(1%3B %225%25 b%22\)"
-        );
-        // NUnit takes no such value.
-        assert_eq!(
-            selects("Pairs(1,\"a b\")", true),
-            "(Name~Pairs&Name~1&Name~a&Name~b)\
-             |(DisplayName~Pairs&DisplayName~1&DisplayName~a&DisplayName~b)"
+            runs("Pairs(1,\"a b\")", true, false),
+            ["Name~Pairs&Name~1&Name~a&Name~b"]
         );
         assert_eq!(
-            selects(&canonicalize_name("reads v1.2 files"), true),
-            "(Name~reads&Name~v1.2&Name~files)\
-             |(DisplayName~reads&DisplayName~v1.2&DisplayName~files)"
+            runs(&canonicalize_name("reads v1.2 files"), true, false),
+            ["Name~reads&Name~v1.2&Name~files"]
         );
         assert_eq!(
             filter_args("MyApp.Tests.CalcTests", true),
@@ -387,22 +427,25 @@ The following Tests are available:
     }
 
     #[test]
-    fn finds_nunit_in_nested_projects_and_shared_build_files() {
+    fn finds_frameworks_in_nested_projects_and_shared_build_files() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("app");
         std::fs::create_dir_all(root.join("tests")).unwrap();
+        let found = |nunit, other| {
+            assert_eq!(frameworks(&root), Frameworks { nunit, other });
+        };
+        found(false, true);
         let project = root.join("tests/Tests.csproj");
-        std::fs::write(&project, r#"<PackageReference Include="xunit" />"#).unwrap();
-        assert!(!uses_nunit(&root));
         std::fs::write(&project, r#"<PackageReference Include="NUnit" />"#).unwrap();
-        assert!(uses_nunit(&root));
-        std::fs::remove_file(&project).unwrap();
+        found(true, false);
+        std::fs::write(&project, r#"<PackageReference Include="xunit" />"#).unwrap();
+        found(false, true);
         let shared = tmp.path().join("Directory.Build.props");
         std::fs::write(
             shared,
             r#"<PackageReference Include="NUnit3TestAdapter" />"#,
         )
         .unwrap();
-        assert!(uses_nunit(&root));
+        found(true, true);
     }
 }

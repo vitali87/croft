@@ -33,21 +33,33 @@ pub(super) fn run_dotnet<S: AsRef<std::ffi::OsStr>>(
     run_streaming(tx, cmd, one(crate::testing::dotnet::parse_result_line))
 }
 
-/// Run the one test `name`. The filter can take in more than that test, so
-/// how the run went is that test's own outcome where it reported one.
+/// Run the one test `name`. A run can take in more than that test, so how it
+/// went is that test's own outcome, and the next run is tried until one
+/// reports it.
 pub(super) fn run_dotnet_case(tx: &EpochTx, root: &Path, name: &str) -> Option<bool> {
-    let args = crate::testing::dotnet::one_args(name, crate::testing::dotnet::uses_nunit(root));
-    run_dotnet_case_cmd(tx, dotnet_cmd(root, &args), name)
+    let frameworks = crate::testing::dotnet::frameworks(root);
+    let runs = crate::testing::dotnet::one_runs(name, frameworks);
+    run_dotnet_case_cmds(tx, runs.iter().map(|args| dotnet_cmd(root, args)), name)
 }
 
-pub(super) fn run_dotnet_case_cmd(tx: &EpochTx, cmd: Command, name: &str) -> Option<bool> {
-    let mut passed = None;
-    let exited_ok = run_streaming(tx, cmd, |line| {
-        let case = crate::testing::dotnet::parse_result_line(line);
-        if let Some(case) = case.as_ref().filter(|case| case.name == name) {
-            passed = Some(passed.unwrap_or(true) && case.status != TestStatus::Failed);
+pub(super) fn run_dotnet_case_cmds(
+    tx: &EpochTx,
+    cmds: impl Iterator<Item = Command>,
+    name: &str,
+) -> Option<bool> {
+    let mut exited_ok = false;
+    for cmd in cmds {
+        let mut passed = None;
+        exited_ok = run_streaming(tx, cmd, |line| {
+            let case = crate::testing::dotnet::parse_result_line(line);
+            if let Some(case) = case.as_ref().filter(|case| case.name == name) {
+                passed = Some(passed.unwrap_or(true) && case.status != TestStatus::Failed);
+            }
+            case.into_iter().collect()
+        })?;
+        if passed.is_some() {
+            return passed;
         }
-        case.into_iter().collect()
-    })?;
-    Some(passed.unwrap_or(exited_ok))
+    }
+    Some(exited_ok)
 }
