@@ -635,25 +635,23 @@ impl App {
         self.saved_session = None;
         self.settle_marks_base(&mut state);
         let restore = tabs && self.editor.is_blank_initial();
+        let mut early = self.take_early_marks();
         if restore && !state.tabs.is_empty() {
             // No unsaved text, so nothing is left over to keep.
             let _ = self.apply_session_state(&state);
             self.sync_open_file_poll_mtime();
+            // The blank tab was replaced, and held none.
+            early.tabs.clear();
         } else {
             if restore {
                 // An Explorer-only session has no tabs to reopen.
                 self.queue_saved_folders(&state.explorer);
             }
             self.restore_bookmarks_everywhere(&state.bookmarks);
-            // The user's own breakpoints win in a file they set one in
-            // meanwhile, also over its unsaved text.
-            let mut state = state;
-            state
-                .breakpoints
-                .retain(|path, _| self.breakpoint_source(path).is_none());
             self.restore_debug_marks(&state);
             self.carry_saved_marks_onto_unsaved_tabs(&state.bookmarks, &state.breakpoints);
         }
+        self.add_early_marks(early);
         self.launch_with_marks_read();
         true
     }

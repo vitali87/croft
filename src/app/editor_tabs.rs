@@ -1600,6 +1600,7 @@ impl App {
     /// to the tabs that show it again. Run every tick, before anything
     /// reads the marks. Returns whether a tab took marks back.
     pub(crate) fn settle_bookmarks(&mut self) -> bool {
+        self.follow_temp_breakpoint();
         let released: Vec<_> = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
@@ -1611,7 +1612,15 @@ impl App {
                     .editors_in_bookmark_order()
                     .any(|e| e.bookmarks.contains_key(&path))
                 {
-                    self.closed_bookmarks.insert(path, set);
+                    let set = if set.is_empty() {
+                        // The file can't be read now: as last saved, then.
+                        self.saved_bookmarks(&path)
+                    } else {
+                        set
+                    };
+                    if !set.is_empty() {
+                        self.closed_bookmarks.insert(path, set);
+                    }
                 }
             }
         }
@@ -1626,7 +1635,14 @@ impl App {
                     .editors_in_bookmark_order()
                     .any(|e| e.breakpoints.contains_key(&path))
                 {
-                    self.closed_breakpoints.insert(path, bps);
+                    let bps = if bps.is_empty() {
+                        self.saved_breakpoints(&path)
+                    } else {
+                        bps
+                    };
+                    if !bps.is_empty() {
+                        self.closed_breakpoints.insert(path, bps);
+                    }
                 }
             }
         }

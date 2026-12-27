@@ -177,10 +177,10 @@ impl SessionState {
                 continue;
             };
             let lines: Vec<_> = decoded.lines().collect();
-            if let Some(text) = self.bookmark_text.get(&path)
+            if let Some(text) = self.bookmark_text.get_mut(&path)
                 && let Some(set) = self.bookmarks.get_mut(&path)
             {
-                *set = relocate_marks(set, text, &lines);
+                (*set, *text) = relocate_marks(set, text, &lines);
             }
             if let Some(bps) = self.breakpoints.get_mut(&path) {
                 *bps = relocate_breakpoints(bps, &lines);
@@ -240,18 +240,26 @@ fn relocate_line(mark: usize, want: Option<&str>, lines: &[&str]) -> Option<usiz
 /// `marks` (1-based lines) moved onto `lines` by the text each read when
 /// it was set (`text`): kept where its line still reads the same, else on
 /// the nearest line that does, else on its number. A blank line is no
-/// anchor, since any blank line would match it.
+/// anchor, since any blank line would match it. Each mark's text goes along.
 fn relocate_marks(
     marks: &std::collections::BTreeSet<usize>,
     text: &std::collections::BTreeMap<usize, String>,
     lines: &[&str],
-) -> std::collections::BTreeSet<usize> {
-    marks
-        .iter()
-        .map(|&mark| {
-            relocate_line(mark, text.get(&mark).map(String::as_str), lines).unwrap_or(mark)
-        })
-        .collect()
+) -> (
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeMap<usize, String>,
+) {
+    let mut moved = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeMap::new(),
+    );
+    for &mark in marks {
+        let own = text.get(&mark);
+        let line = relocate_line(mark, own.map(String::as_str), lines).unwrap_or(mark);
+        moved.0.insert(line);
+        moved.1.extend(own.map(|own| (line, own.clone())));
+    }
+    moved
 }
 
 /// Move saved breakpoints onto `lines` by their anchor `line_text`, carrying
@@ -292,6 +300,12 @@ pub fn create_executable_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     publish_private(path, bytes, false, 0o700)
 }
 
+/// Whether a file could not be locked because its file system has no locks,
+/// which waiting would not change.
+fn has_no_locks(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported
+}
+
 /// Hold the session file at `path` for a read and a write over it, so two
 /// crofts take turns. Fails on one that does not let go: a write past it could
 /// lose that one's marks. A file system without locks has no turns (`None`).
@@ -317,7 +331,10 @@ pub fn hold_for_update(path: &Path) -> Result<Option<std::fs::File>> {
             Err(std::fs::TryLockError::WouldBlock) => {
                 anyhow::bail!("another croft is writing {}", path.display())
             }
-            Err(std::fs::TryLockError::Error(_)) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) if has_no_locks(&e) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", lock_path.display()));
+            }
         }
     }
 }
@@ -428,10 +445,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_file_system_without_locks_is_written_without_one() {
+        use std::io::{Error, ErrorKind};
+        assert!(has_no_locks(&Error::from(ErrorKind::Unsupported)));
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            assert!(!has_no_locks(&Error::from(kind)), "{kind}");
+        }
+    }
+
+    #[test]
     fn a_mark_whose_line_reads_the_same_stays() {
         let lines = ["a", "b", "c"];
         assert_eq!(
-            relocate_marks(&marks(&[2]), &text(&[(2, "b")]), &lines),
+            relocate_marks(&marks(&[2]), &text(&[(2, "b")]), &lines).0,
             marks(&[2])
         );
     }
@@ -441,13 +471,13 @@ mod tests {
         // "b" moved down two lines, and another "b" sits further away.
         let lines = ["x", "y", "a", "b", "c", "d", "e", "b"];
         assert_eq!(
-            relocate_marks(&marks(&[2]), &text(&[(2, "b")]), &lines),
+            relocate_marks(&marks(&[2]), &text(&[(2, "b")]), &lines).0,
             marks(&[4])
         );
         // Moved up, past the end of the file it now has.
         let lines = ["b"];
         assert_eq!(
-            relocate_marks(&marks(&[3]), &text(&[(3, "b")]), &lines),
+            relocate_marks(&marks(&[3]), &text(&[(3, "b")]), &lines).0,
             marks(&[1])
         );
     }
@@ -456,17 +486,17 @@ mod tests {
     fn a_mark_with_no_line_reading_its_text_or_a_blank_one_keeps_its_number() {
         let lines = ["a", "", "c"];
         assert_eq!(
-            relocate_marks(&marks(&[2]), &text(&[(2, "gone")]), &lines),
+            relocate_marks(&marks(&[2]), &text(&[(2, "gone")]), &lines).0,
             marks(&[2])
         );
         let lines = ["", "a", ""];
         assert_eq!(
-            relocate_marks(&marks(&[2]), &text(&[(2, "  ")]), &lines),
+            relocate_marks(&marks(&[2]), &text(&[(2, "  ")]), &lines).0,
             marks(&[2]),
             "a blank line is no anchor"
         );
         assert_eq!(
-            relocate_marks(&marks(&[2]), &text(&[]), &lines),
+            relocate_marks(&marks(&[2]), &text(&[]), &lines).0,
             marks(&[2]),
             "a mark saved without its text"
         );

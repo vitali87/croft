@@ -239,6 +239,186 @@ impl App {
         }
     }
 
+    /// Run `launch` with the file in front that was when it was asked for: it
+    /// decides what a launch runs, and where.
+    fn launch_from(&mut self, file: Option<&Path>, launch: impl FnOnce(&mut Self)) {
+        if self.editor.path.as_deref() == file {
+            launch(self);
+            return;
+        }
+        let now = self.editor.active_index();
+        let Some(tab) = file.and_then(|file| self.editor.find_tab_with_path(file)) else {
+            self.status = String::from("Another file is in front now: start the launch again");
+            return;
+        };
+        self.editor.select(tab);
+        launch(self);
+        if self.editor.active_index() == tab {
+            self.editor.select(now);
+        }
+    }
+
+    /// The breakpoints of `path` as the session file last had them.
+    pub(super) fn saved_breakpoints(&self, path: &Path) -> Vec<SavedBreakpoint> {
+        lock_base(&self.marks_base)
+            .as_ref()
+            .and_then(|base| base.breakpoints.get(path).cloned())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn saved_bookmarks(&self, path: &Path) -> BTreeSet<usize> {
+        lock_base(&self.marks_base)
+            .as_ref()
+            .and_then(|base| base.bookmarks.get(path).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Follow the failure breakpoint through edits to its line, so it is told
+    /// from the user's own ones by where it is now.
+    pub(super) fn follow_temp_breakpoint(&mut self) {
+        let Some((path, line)) = &self.debug.temp_breakpoint else {
+            return;
+        };
+        let Some(source) = self
+            .breakpoint_source(path)
+            .filter(|source| source.path.as_ref() == Some(path))
+        else {
+            return;
+        };
+        let moved = match &self.debug.temp_text {
+            Some(text) if *text == source.lines => return,
+            Some(text) => {
+                let at = std::collections::BTreeSet::from([*line]);
+                let at = crate::widgets::editor::carry_marks(&at, text, &source.lines);
+                at.first().copied()
+            }
+            None => Some(*line),
+        };
+        let text = source.lines.clone();
+        // Its line was deleted, and it with the line.
+        self.debug.temp_breakpoint = moved.map(|line| (path.clone(), line));
+        self.debug.temp_text = moved.map(|_| text);
+    }
+
+    /// Take the marks set while the saved ones were being read out of the way.
+    /// [`Self::add_early_marks`] puts them on top of those.
+    pub(super) fn take_early_marks(&mut self) -> EarlyMarks {
+        self.settle_bookmarks();
+        let own = |ed: &mut Editor| {
+            let paths: Vec<_> = ed.breakpoints.keys().cloned().collect();
+            let bps = paths
+                .into_iter()
+                .map(|path| {
+                    let bps = ed.breakpoints_for_file(&path);
+                    ed.adopt_breakpoints(&path, &[]);
+                    (path, bps)
+                })
+                .collect();
+            (std::mem::take(&mut ed.bookmarks), bps)
+        };
+        EarlyMarks {
+            tabs: self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| &mut g.editors)
+                .map(own)
+                .collect(),
+            closed: (
+                std::mem::take(&mut self.closed_bookmarks),
+                std::mem::take(&mut self.closed_breakpoints),
+            ),
+        }
+    }
+
+    pub(super) fn add_early_marks(&mut self, early: EarlyMarks) {
+        let paths: BTreeSet<PathBuf> = early
+            .tabs
+            .iter()
+            .chain([&early.closed])
+            .flat_map(|(_, bps)| bps.keys().cloned())
+            .collect();
+        let bookmarked: BTreeSet<PathBuf> = early
+            .tabs
+            .iter()
+            .flat_map(|(set, _)| set.keys().cloned())
+            .collect();
+        // Each tab's are on its own text.
+        for (ed, (bookmarks, bps)) in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| &mut g.editors)
+            .zip(early.tabs)
+        {
+            for (path, set) in bookmarks {
+                ed.bookmarks.entry(path).or_default().extend(set);
+            }
+            for (path, own) in bps {
+                let all = with_own(ed.breakpoints_for_file(&path), own);
+                ed.adopt_breakpoints(&path, &all);
+            }
+        }
+        // A tab of another file holds a copy, which is to say the same.
+        for path in bookmarked {
+            let all = self
+                .bookmark_source(&path)
+                .map(|ed| ed.bookmarks[&path].clone());
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| &mut g.editors)
+                .filter(|ed| ed.path.as_ref() != Some(&path) && ed.bookmarks.contains_key(&path))
+            {
+                ed.adopt_bookmarks(&path, all.as_ref());
+            }
+        }
+        for (path, set) in early.closed.0 {
+            match self
+                .bookmark_source(&path)
+                .map(|ed| ed.bookmarks[&path].clone())
+            {
+                Some(mut all) => {
+                    all.extend(set);
+                    for ed in self
+                        .editor_layout
+                        .all_groups_mut(&mut self.editor)
+                        .flat_map(|g| &mut g.editors)
+                        .filter(|ed| ed.bookmarks.contains_key(&path))
+                    {
+                        ed.adopt_bookmarks(&path, Some(&all));
+                    }
+                }
+                None => self.closed_bookmarks.entry(path).or_default().extend(set),
+            }
+        }
+        for (path, own) in early.closed.1 {
+            match self
+                .breakpoint_source(&path)
+                .map(|ed| ed.breakpoints_for_file(&path))
+            {
+                Some(saved) => {
+                    let all = with_own(saved, own);
+                    for ed in self
+                        .editor_layout
+                        .all_groups_mut(&mut self.editor)
+                        .flat_map(|g| &mut g.editors)
+                        .filter(|ed| ed.breakpoints.contains_key(&path))
+                    {
+                        ed.adopt_breakpoints(&path, &all);
+                    }
+                }
+                None => {
+                    let saved = self.closed_breakpoints.remove(&path).unwrap_or_default();
+                    self.closed_breakpoints.insert(path, with_own(saved, own));
+                }
+            }
+        }
+        self.settle_bookmarks();
+        self.sync_breakpoint_list();
+        for path in &paths {
+            self.resend_breakpoints(path);
+        }
+    }
+
     pub(super) fn finish_marks_writer(&mut self) {
         if let Some(writer) = self.marks_writer.take() {
             let _ = writer.wait();
@@ -249,7 +429,10 @@ impl App {
     /// starts without them runs past the first stop.
     pub(super) fn with_saved_marks(&mut self, launch: impl FnOnce(&mut Self) + 'static) {
         if self.saved_session.is_some() {
-            self.launch_after_marks = Some(Box::new(launch));
+            let asked_in = self.editor.path.clone();
+            self.launch_after_marks = Some(Box::new(move |app| {
+                app.launch_from(asked_in.as_deref(), launch)
+            }));
             self.status = String::from("Reading the saved breakpoints before the launch…");
         } else {
             launch(self);
@@ -392,6 +575,26 @@ impl App {
     }
 }
 
+type MarksByFile = (
+    HashMap<PathBuf, BTreeSet<usize>>,
+    HashMap<PathBuf, Vec<SavedBreakpoint>>,
+);
+
+/// Marks set while the saved session was being read: each tab's, in order,
+/// and those of files closed again.
+pub(super) struct EarlyMarks {
+    pub(super) tabs: Vec<MarksByFile>,
+    closed: MarksByFile,
+}
+
+/// `saved` and `own` together. On one line, `own` wins.
+fn with_own(mut saved: Vec<SavedBreakpoint>, own: Vec<SavedBreakpoint>) -> Vec<SavedBreakpoint> {
+    saved.retain(|bp| !own.iter().any(|mine| mine.line == bp.line));
+    saved.extend(own);
+    saved.sort_by_key(|bp| bp.line);
+    saved
+}
+
 fn report_error(error: &str) {
     crate::output::push(
         "Session",
@@ -497,7 +700,9 @@ impl MarkSnapshot {
                         previous.take_marks(state.clone());
                     } else {
                         self.cleared.apply(&mut previous);
-                        previous.merge_marks(lock_base(&self.base).as_ref(), &state);
+                        // Reads files: the UI must not wait for the base.
+                        let base = lock_base(&self.base).clone();
+                        previous.merge_marks(base.as_ref(), &state);
                     }
                     if how == MarkWrite::Session {
                         let mut session = state.clone();
