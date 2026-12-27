@@ -6174,6 +6174,8 @@ pub fn run(
                         let _ = std::fs::remove_file(session_path);
                     }
                     Err(e) => {
+                        // The tabs are back, so only the layout is still owed.
+                        let _ = state.without_unsaved_text().save(session_path);
                         app.status = format!(
                             "Could not save the open folders ({e:#}); the session is kept at {}",
                             session_path.display()
