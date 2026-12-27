@@ -1,0 +1,1616 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// What activating a link region on a PDF page does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// External target (`https://…`, `mailto:…`) opened with the OS opener.
+    Url(String),
+    /// Internal link to another page of the same document (1-based).
+    Page(u32),
+}
+
+/// One link region on a PDF page. `rect` is (left, top, right, bottom) in the
+/// coordinate space declared by the owning [`PageLinks`] (top-left origin).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfLink {
+    pub rect: (u32, u32, u32, u32),
+    pub target: LinkTarget,
+}
+
+/// The clickable link regions of one PDF page, in pdftohtml's page space.
+/// Kept in integer page units (not fractions) so the type stays `Eq` for the
+/// editor's tab-state comparisons; [`Self::link_at`] does the normalising.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PageLinks {
+    pub page_w: u32,
+    pub page_h: u32,
+    pub links: Vec<PdfLink>,
+}
+
+impl PageLinks {
+    /// The link whose region intersects the page-fraction rect
+    /// `(x0, y0, x1, y1)` (0..1 on both axes, top-left origin). The caller
+    /// passes the whole area a terminal cell covers, so a click needs no
+    /// pixel-perfect aim on the (thin) text-line rects poppler reports.
+    /// Adjacent TOC lines produce rects that overlap each other and one
+    /// coarse cell can straddle two of them, so among several hits the link
+    /// covering the largest share of the cell wins - not the first one in
+    /// document order.
+    pub fn link_at(&self, frac: (f64, f64, f64, f64)) -> Option<&PdfLink> {
+        if self.page_w == 0 || self.page_h == 0 {
+            return None;
+        }
+        let (w, h) = (self.page_w as f64, self.page_h as f64);
+        self.links
+            .iter()
+            .filter_map(|l| {
+                let (lx0, ly0, lx1, ly1) = l.rect;
+                let ox = (frac.2.min(lx1 as f64 / w) - frac.0.max(lx0 as f64 / w)).max(0.0);
+                let oy = (frac.3.min(ly1 as f64 / h) - frac.1.max(ly0 as f64 / h)).max(0.0);
+                (ox > 0.0 && oy > 0.0).then_some((l, ox * oy))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(l, _)| l)
+    }
+}
+
+/// Extract the link regions of `page` (1-based) via `pdftohtml -xml`, which
+/// reports each text run a link annotation covers as `<text top= left= …>
+/// <a href=…>`. Text-anchored only: a link drawn over a bare image has no
+/// text run and is not reported — the common case (hyperref/beamer URLs)
+/// is always text.
+pub fn page_links(pdf: &Path, page: u32) -> std::io::Result<PageLinks> {
+    let program = which("pdftohtml")
+        .ok_or_else(|| std::io::Error::other("install poppler (pdftohtml) to open PDF links"))?;
+    page_links_from(&program, pdf, page)
+}
+
+/// [`page_links`] with `program` as pdftohtml.
+fn page_links_from(program: &Path, pdf: &Path, page: u32) -> std::io::Result<PageLinks> {
+    let p = page.to_string();
+    // Bounded: this runs on the UI thread from a click, and a wedged
+    // pdftohtml (a file pdflatex is still writing) would otherwise freeze
+    // the editor for as long as it hangs. The runner also keeps the child
+    // off croft's TTY.
+    let flags = ["-xml", "-stdout", "-i", "-f", &p, "-l", &p];
+    let args: Vec<&std::ffi::OsStr> = flags
+        .iter()
+        .map(std::ffi::OsStr::new)
+        .chain(std::iter::once(pdf.as_os_str()))
+        .collect();
+    let (status, out) = run_bounded_stdout(program, &args, PDF_LINKS_BUDGET, MAX_LINKS_STDOUT)
+        .map_err(|e| match e {
+            crate::proc::RunError::TooLong { cap, .. } => std::io::Error::other(format!(
+                "pdftohtml's answer for page {page} passed {} MiB",
+                cap / (1024 * 1024)
+            )),
+            crate::proc::RunError::Spawn(e) => {
+                std::io::Error::other(format!("pdftohtml could not start: {e}"))
+            }
+            _ => std::io::Error::other("pdftohtml did not finish in time"),
+        })?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "pdftohtml exited with {status}"
+        )));
+    }
+    Ok(parse_pdf2xml_links(&out, page).unwrap_or_default())
+}
+
+/// Parse pdftohtml's `-xml` output, returning the links of `page` (matched
+/// against the `<page number=…>` attribute — poppler keeps original numbers
+/// when a `-f`/`-l` range is used). None when that page is absent.
+pub fn parse_pdf2xml_links(xml: &str, page: u32) -> Option<PageLinks> {
+    let mut in_page = false;
+    let mut out = PageLinks::default();
+    let mut found = false;
+    // pdftohtml emits one element per line, but poppler also chats onto
+    // stdout (a GoTo annotation prints " link to page N" glued to the
+    // start of the <page> line), so elements are located with find(), never
+    // by line prefix.
+    for line in xml.lines() {
+        if let Some(pos) = line.find("<page ") {
+            let tag = &line[pos + "<page ".len()..];
+            in_page = attr_u32(tag, "number") == Some(page);
+            if in_page {
+                found = true;
+                out.page_w = attr_u32(tag, "width").unwrap_or(0);
+                out.page_h = attr_u32(tag, "height").unwrap_or(0);
+            }
+            continue;
+        }
+        if !in_page {
+            continue;
+        }
+        if line.contains("</page>") {
+            break;
+        }
+        let Some(pos) = line.find("<text ") else {
+            continue;
+        };
+        let tag = &line[pos + "<text ".len()..];
+        let (Some(left), Some(top), Some(w), Some(h)) = (
+            attr_u32(tag, "left"),
+            attr_u32(tag, "top"),
+            attr_u32(tag, "width"),
+            attr_u32(tag, "height"),
+        ) else {
+            continue;
+        };
+        // poppler often wraps only part of the run in the <a> (") is another "
+        // inside a longer sentence), and pdf2xml carries no per-<a> geometry.
+        // Each link therefore gets the proportional horizontal slice of the
+        // run rect its own characters cover, so the words next to a link do
+        // not become clickable with it.
+        let Some(gt) = tag.find('>') else { continue };
+        let content = tag[gt + 1..].split("</text>").next().unwrap_or("");
+        let total = visible_chars(content);
+        let mut pre = 0usize;
+        let mut rest = content;
+        while let Some(pos) = rest.find("<a href=\"") {
+            pre += visible_chars(&rest[..pos]);
+            let after = &rest[pos + "<a href=\"".len()..];
+            let Some(end) = after.find('"') else { break };
+            let href = xml_unescape(&after[..end]);
+            let Some(tag_close) = after[end..].find('>') else {
+                break;
+            };
+            let (inner, after_anchor) = after[end + tag_close + 1..]
+                .split_once("</a>")
+                .unwrap_or((&after[end + tag_close + 1..], ""));
+            let inner_len = visible_chars(inner);
+            if let Some(target) = classify_href(&href) {
+                // Extents clamp to at least one page unit: the hit test
+                // demands positive overlap area, so a zero-width or
+                // zero-height run would otherwise be unclickable forever.
+                let (x0, x1) = if total == 0 {
+                    (left, left + w.max(1))
+                } else {
+                    let at = |chars: usize| {
+                        left + (w as f64 * chars.min(total) as f64 / total as f64).round() as u32
+                    };
+                    // The forced one-unit width of an empty anchor is carved
+                    // out of the run (x0 shifts left at the right edge), so
+                    // no slice ever extends past the run into its neighbour.
+                    let run_right = left + w.max(1);
+                    let x0 = at(pre).min(run_right - 1);
+                    (x0, at(pre + inner_len).clamp(x0 + 1, run_right))
+                };
+                out.links.push(PdfLink {
+                    rect: (x0, top, x1, top + h.max(1)),
+                    target,
+                });
+            }
+            pre += inner_len;
+            rest = after_anchor;
+        }
+    }
+    found.then_some(out)
+}
+
+/// Visible character count of a pdf2xml text-run fragment: markup tags
+/// contribute nothing and an escaped entity counts as the one character it
+/// stands for. Only a well-formed entity (`&` + a short alphanumeric/`#`
+/// name + `;`) collapses; a bare `&` counts as itself - swallowing to some
+/// distant `;` (or the end) would make the counts on the two sides of an
+/// anchor disagree and push a link's slice past its own run rect.
+fn visible_chars(s: &str) -> usize {
+    let mut n = 0;
+    let mut in_tag = false;
+    let mut it = s.char_indices();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            '&' if !in_tag => {
+                let rest = &s[i + 1..];
+                if let Some(semi) = rest.find(';')
+                    && (1..=8).contains(&semi)
+                    && rest[..semi]
+                        .chars()
+                        .all(|c| c == '#' || c.is_ascii_alphanumeric())
+                {
+                    // The name is ASCII (just checked), so chars == bytes.
+                    for _ in 0..=semi {
+                        it.next();
+                    }
+                }
+                n += 1;
+            }
+            _ if !in_tag => n += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
+/// `name="value"` attribute lookup on a single tag line. Values poppler emits
+/// here are plain integers.
+fn attr_u32(tag: &str, name: &str) -> Option<u32> {
+    let pat = format!("{name}=\"");
+    let start = tag.find(&pat)? + pat.len();
+    let rest = &tag[start..];
+    rest[..rest.find('"')?].parse().ok()
+}
+
+/// External hrefs open through the OS - but a document-supplied URI is
+/// untrusted input, so only web and mail schemes qualify (`file://` or a
+/// registered custom scheme would be a one-click app launch from a click on
+/// what looks like plain text). Internal page links come out as
+/// `docname.html#page`. Anything else (a relative file link) is dropped.
+fn classify_href(href: &str) -> Option<LinkTarget> {
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        return Some(LinkTarget::Url(href.to_string()));
+    }
+    if lower.contains("://") {
+        return None;
+    }
+    let (_, frag) = href.rsplit_once('#')?;
+    frag.parse().ok().map(LinkTarget::Page)
+}
+
+/// The five entities pdftohtml escapes in attribute values.
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Rasteriser preference order:
+/// 1. `pdftoppm` (poppler) — supports page selection, cross-platform when
+///    poppler-utils is installed (`brew install poppler`, `apt install
+///    poppler-utils`).
+/// 2. `sips` — macOS built-in. Page 1 only; used as a fallback so the
+///    feature works out of the box on every Mac without external deps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfBackend {
+    PdftoppmCli,
+    SipsCli,
+}
+
+pub fn detect_backend() -> Option<PdfBackend> {
+    if which("pdftoppm").is_some() {
+        return Some(PdfBackend::PdftoppmCli);
+    }
+    if cfg!(target_os = "macos") && which("sips").is_some() {
+        return Some(PdfBackend::SipsCli);
+    }
+    None
+}
+
+fn which(cmd: &str) -> Option<PathBuf> {
+    crate::proc::find::on_path(cmd)
+}
+
+/// Total pages in `pdf`. Returns None when no detector is available so the
+/// caller renders page 1 with no navigation rather than refusing the file.
+// Bounded (#493). These run on the frame-loop open path, just before the
+// render that `run_pdftoppm` already bounds, so an unbounded one parks the
+// editor exactly as a hung renderer would - one call earlier. `croft view`
+// makes that reachable from any pane.
+//
+// The budget is separate from and much smaller than the render's: reading a
+// page count is a header parse, not a rasterisation, so a `pdfinfo` still
+// running after this long is wedged rather than slow. Losing the count
+// degrades to the single-page path; it does not fail the open.
+pub fn detect_page_count(pdf: &Path) -> Option<u32> {
+    if let Some(n) = page_count_via_pdfinfo(pdf) {
+        return Some(n);
+    }
+    if cfg!(target_os = "macos")
+        && let Some(n) = page_count_via_mdls(pdf)
+    {
+        return Some(n);
+    }
+    None
+}
+
+fn page_count_via_pdfinfo(pdf: &Path) -> Option<u32> {
+    let program = which("pdfinfo")?;
+    let (status, out) = run_bounded_stdout(
+        &program,
+        &[pdf.as_os_str()],
+        PDF_INFO_BUDGET,
+        MAX_PROBE_STDOUT,
+    )
+    .ok()?;
+    // The guard the unbounded version had: stdout from a failed run is not a
+    // page count, and every other subprocess in this file checks the same.
+    if !status.success() {
+        return None;
+    }
+    parse_pdfinfo_pages(&out)
+}
+
+pub fn parse_pdfinfo_pages(out: &str) -> Option<u32> {
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("Pages:")
+            && let Ok(n) = rest.trim().parse::<u32>()
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// The argv for the `mdls` page-count query, split out so it can be asserted
+/// without spawning anything. A reordering or a misspelt attribute name is
+/// otherwise invisible: `mdls` may be absent on the machine running the
+/// tests, and a test that silently no-ops when its subject is missing is not
+/// a test.
+fn mdls_argv(pdf: &Path) -> [&std::ffi::OsStr; 4] {
+    [
+        std::ffi::OsStr::new("-raw"),
+        std::ffi::OsStr::new("-name"),
+        std::ffi::OsStr::new("kMDItemNumberOfPages"),
+        pdf.as_os_str(),
+    ]
+}
+
+fn page_count_via_mdls(pdf: &Path) -> Option<u32> {
+    let (status, out) = run_bounded_stdout(
+        std::path::Path::new("mdls"),
+        &mdls_argv(pdf),
+        PDF_INFO_BUDGET,
+        MAX_PROBE_STDOUT,
+    )
+    .ok()?;
+    // mdls exits 0 and prints "(null)" for a file with no page count, and
+    // exits non-zero on a missing one. Both fail the parse below today, but
+    // the guard is what keeps that true.
+    if !status.success() {
+        return None;
+    }
+    out.trim().parse::<u32>().ok()
+}
+
+/// Run `program` with a deadline, returning its exit status and stdout
+/// (#493), through [`crate::proc::Bounded`] (#2062).
+///
+/// The status reaches the caller: both page-count probes must reject stdout
+/// from a failed run - `mdls` exits non-zero on a missing file and prints to
+/// a stderr this deliberately drops. Stdout is decoded lossily, so one bad
+/// byte (a title in another encoding echoed into pdfinfo's header block)
+/// cannot lose a `Pages:` line that is itself valid, and kept whole up to
+/// `cap` bytes: an answer past it is refused, never parsed in part.
+///
+/// Not run apart, unlike `run_pdftoppm`, which kills its process group so a
+/// forked descendant dies with it. Neither probe forks: `pdfinfo` and
+/// `pdftohtml` are single poppler processes, and `mdls` queries `mdworker`
+/// over Mach IPC rather than spawning.
+fn run_bounded_stdout(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    budget: std::time::Duration,
+    cap: usize,
+) -> Result<(std::process::ExitStatus, String), crate::proc::RunError> {
+    let ran = crate::proc::Bounded {
+        stdout: crate::proc::Keep::All { cap },
+        // Null, never inherited: the child must not touch croft's TTY.
+        stderr: crate::proc::Keep::Nothing,
+        apart: crate::proc::Apart::No,
+        limit: budget,
+        retry_busy: false,
+    }
+    .run(Command::new(program).args(args))?;
+    Ok((ran.status, ran.stdout.text()))
+}
+
+/// How long one page render may take before the renderer is killed and the
+/// open reports a failure instead of parking the frame loop (#493).
+const PDF_RENDER_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Deadline for the page-count probes (#493). Far below `PDF_RENDER_BUDGET`
+/// on purpose: `pdfinfo` and `mdls` parse a header rather than rasterise, so
+/// one still running after two seconds is wedged, not slow. Overrunning costs
+/// only the page count, and the viewer degrades to the single-page path.
+const PDF_INFO_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Deadline for one page's link extraction. pdftohtml parses a single page
+/// without rasterising, so this sits between the probe and render budgets.
+const PDF_LINKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Cap on a page-count probe's stdout. `pdfinfo` prints a header block of a
+/// few hundred bytes and `mdls -raw` prints one number, so this is orders
+/// above either; it exists so a program that prints without end cannot fill
+/// memory while the budget runs down.
+const MAX_PROBE_STDOUT: usize = 1 << 20;
+
+/// Cap on `pdftohtml -xml`'s answer for one page: a line for each text run,
+/// so a page of the smallest, densest text comes to a few MiB. Far above
+/// that, for the same reason as [`MAX_PROBE_STDOUT`]. The old reader shared
+/// that 1 MiB cap and stopped reading there, so pdftohtml died on its next
+/// write and such a page got no links at all.
+const MAX_LINKS_STDOUT: usize = 32 << 20;
+
+/// How long a failed render's stderr is given to finish arriving after the
+/// exit was observed (#493). The settle poll reads it once it has been
+/// quiet for ~60 ms of ticks (≈85 ms of wall clock on a quiet machine, more
+/// under load, since each tick's sleep overshoots),
+/// so this is sized to leave that early exit real headroom rather than
+/// being the exit itself; the worst case, a renderer that keeps writing,
+/// pays the whole grace once, on a path that has already failed.
+const STDERR_SETTLE_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How the settle poll ended, recorded under `cfg(test)` only (#548).
+///
+/// This is what diagnosed #548, and it is kept for the next occurrence. Which
+/// exit the poll took is the whole diagnosis, and the old failure message
+/// could not say:
+///
+/// - ended on the QUIET RUN holding less than expected: the window closed
+///   while the writer was still going. Measured under load at 69 ms against
+///   the 60 ms run, holding only the first of two writes;
+/// - ended on the DEADLINE: the grace ran out with the buffer still growing,
+///   which is a different bug and a different fix.
+///
+/// Guessing between those two is what this exists to stop - and it earned its
+/// keep, since two plausible diagnoses were wrong before the numbers arrived.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct SettleOutcome {
+    waited: std::time::Duration,
+    on_quiet: bool,
+    bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per THREAD, so tests running in parallel cannot read each other's.
+    static LAST_SETTLE: std::cell::Cell<Option<SettleOutcome>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// One poll of the renderer's stderr buffer.
+const SETTLE_TICK: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// How often the wait loop checks for the renderer's exit and drains its
+/// stderr. Five milliseconds rather than the thirty it polled before: the
+/// same loop now empties the pipe, so the gap between drains is what a very
+/// chatty renderer would have to fill to block, and 64 KB in 5 ms is an
+/// order of magnitude beyond anything a page render produces.
+const EXIT_POLL_TICK: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Append everything the pipe has RIGHT NOW, and stop.
+///
+/// The point of the whole change (#553): after the renderer exits, whatever
+/// it wrote is sitting in the pipe, and this takes all of it without waiting
+/// on a clock or a thread. `WouldBlock` means "nothing more available", not
+/// "nothing more coming", which is exactly the distinction a blocking read
+/// cannot make and a descendant holding the write end would otherwise hide.
+fn drain_available(pipe: Option<&mut std::process::ChildStderr>, into: &mut Vec<u8>) {
+    let Some(pipe) = pipe else {
+        return;
+    };
+    use std::io::Read;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => into.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// ONE read, for a pipe that could not be made non-blocking.
+///
+/// `drain_available` reads until `WouldBlock`, which a blocking pipe never
+/// reports - so on that pipe it is a loop with no exit until every holder of
+/// the write end is gone. A single read has no such problem once the child is
+/// reaped: what the child wrote is buffered and comes back immediately. Only
+/// a SECOND read would wait on a surviving descendant, so there isn't one.
+///
+/// The cost is a message truncated at one buffer rather than a hang, and a
+/// renderer that wrote nothing before dying still blocks here until its
+/// descendants exit - which is why the caller only reaches this after
+/// `try_wait` has already returned.
+fn read_once(pipe: Option<&mut std::process::ChildStderr>, into: &mut Vec<u8>) {
+    let Some(pipe) = pipe else {
+        return;
+    };
+    use std::io::Read;
+    let mut chunk = [0u8; 4096];
+    if let Ok(n) = pipe.read(&mut chunk) {
+        into.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// How many quiet ticks mean the renderer has stopped writing: twelve, 60 ms,
+/// which bridges the gaps measured between a renderer's own writes.
+///
+/// Pinned by `the_settle_rule_bridges_a_gap_shorter_than_the_quiet_run` with
+/// no clock involved, so cutting it fails a test rather than only showing up
+/// as half an error message on a loaded machine.
+const QUIET_RUN_TICKS: u32 = 12;
+
+#[cfg(test)]
+fn record_settle(outcome: SettleOutcome) {
+    LAST_SETTLE.with(|c| c.set(Some(outcome)));
+}
+
+/// How the settle poll on this thread last ended, for a failure message.
+/// `unix` too, because the only consumer is a `unix`-gated test.
+#[cfg(all(test, unix))]
+fn last_settle() -> String {
+    match LAST_SETTLE.with(std::cell::Cell::get) {
+        Some(o) => format!(
+            "settle ended on {} after {:?} holding {} byte(s)",
+            if o.on_quiet {
+                "the QUIET RUN"
+            } else {
+                "the DEADLINE"
+            },
+            o.waited,
+            o.bytes
+        ),
+        None => String::from("settle did not run"),
+    }
+}
+
+/// Test-only: the next `rasterize_page_while_wanted` call for exactly this (path, page)
+/// fails once, simulating a transient rasteriser failure (a spawn refused
+/// under load, an OOM-killed child). Keyed on the full path so parallel
+/// tests rendering the same page number of their own tempdir files never
+/// see each other's injection.
+#[cfg(any(test, feature = "test-hooks"))]
+pub static FAIL_RASTERIZE_ONCE_FOR_TEST: std::sync::Mutex<Option<(PathBuf, u32)>> =
+    std::sync::Mutex::new(None);
+
+/// Rasterise `page` (1-based) of `pdf` to PNG bytes at ~144 DPI. Returns
+/// the encoded PNG. The caller is responsible for cleaning up no temp
+/// files — every backend writes to a per-call temp path that we delete
+/// before returning.
+///
+/// The renderer is stopped once `unwanted` is set: a page the reader has
+/// left, or a tab now showing another file, does not keep it running to the
+/// end of its budget. The `sips` path renders in one call and runs to its
+/// end.
+pub fn rasterize_page_while_wanted(
+    pdf: &Path,
+    page: u32,
+    backend: PdfBackend,
+    unwanted: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<u8>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        let mut fail = FAIL_RASTERIZE_ONCE_FOR_TEST.lock().unwrap();
+        if fail.as_ref() == Some(&(pdf.to_path_buf(), page)) {
+            *fail = None;
+            return Err(std::io::Error::other("transient failure injected by test"));
+        }
+    }
+    match backend {
+        PdfBackend::PdftoppmCli => rasterize_with_pdftoppm(pdf, page, unwanted),
+        PdfBackend::SipsCli => {
+            if page != 1 {
+                return Err(std::io::Error::other("sips backend can only render page 1"));
+            }
+            rasterize_with_sips(pdf)
+        }
+    }
+}
+
+fn rasterize_with_pdftoppm(
+    pdf: &Path,
+    page: u32,
+    unwanted: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<u8>> {
+    run_pdftoppm(
+        Path::new("pdftoppm"),
+        pdf,
+        page,
+        PDF_RENDER_BUDGET,
+        unwanted,
+    )
+}
+
+/// Render `page` of `pdf` with the pdftoppm at `program` (a parameter so a
+/// test can hand in a script without touching PATH), within `budget`.
+///
+/// Bounded (#493): this runs on the frame loop, so a renderer that hangs on
+/// a malformed document or a stalled filesystem must not park the editor.
+/// The child is spawned in its own process group and polled, and at the
+/// deadline the whole group is killed and the child reaped, as the video
+/// poster's ffmpeg run is bounded; `.output()` would block for as long as
+/// the child cared to run. Stderr is drained on its own thread into a
+/// shared buffer that is never joined on: a descendant the child left
+/// behind (a helper it forked) keeps the pipe's write end open, and a join
+/// would wait on that descendant past the budget, on the success path too.
+/// The timeout error carries no stderr on purpose: a hung renderer's partial
+/// spray is rarely the reason it hung, and settling it would add to an
+/// overrun the user is already waiting through.
+fn run_pdftoppm(
+    program: &Path,
+    pdf: &Path,
+    page: u32,
+    budget: std::time::Duration,
+    unwanted: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<u8>> {
+    use std::process::Stdio;
+    let dir = unique_temp_dir("croft-pdf")?;
+    let guard = TempDirGuard(dir.clone());
+    let prefix = dir.join("page");
+    // Null and piped, never inherited: the child must not touch croft's TTY.
+    // A half-written PDF (pdflatex rewriting the open file) made pdftoppm
+    // spray "Syntax Error: Couldn't find trailer dictionary" over the UI.
+    let mut cmd = Command::new(program);
+    cmd.arg("-f")
+        .arg(page.to_string())
+        .arg("-l")
+        .arg(page.to_string())
+        .arg("-r")
+        .arg("144")
+        .args(["-png", "-singlefile"])
+        .arg(pdf)
+        .arg(&prefix)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own group, so the kill at the deadline reaches a descendant
+        // the renderer forked and not only the renderer itself.
+        cmd.process_group(0);
+    }
+    // Waited on below: never during a key press, click or frame (#2827).
+    crate::proc::about_to_wait(program.as_os_str());
+    let mut child = cmd.spawn()?;
+    let mut stderr_pipe = child.stderr.take();
+    // Non-blocking, and read from ONE place: this thread (#553).
+    //
+    // A reader thread published chunk by chunk, which was right about the
+    // problem - the pipe only reaches end of file once every holder of its
+    // write end has gone, and a descendant the renderer forked can hold it
+    // long after the renderer itself exited - but it made the answer depend
+    // on that thread being SCHEDULED. Measured on a loaded machine, the
+    // renderer's second write was still in the pipe when the poll gave up,
+    // and the user got half the error.
+    //
+    // Non-blocking removes the question. Everything the renderer itself
+    // wrote is in the pipe by the time it exits, so a drain-until-EAGAIN
+    // after the exit takes all of it, with no window to lose and nothing to
+    // schedule.
+    // Whether the in-loop drain below is safe at all. If the pipe could not
+    // be made non-blocking, a read here waits on a live renderer and the
+    // budget check and kill path never run - worse than the buffer pressure
+    // the in-loop drain exists to relieve, so it is skipped rather than
+    // risked. The after-exit drain is unaffected: the child is gone by then.
+    let nonblocking = crate::proc::set_nonblocking(stderr_pipe.as_ref());
+    let mut stderr_bytes: Vec<u8> = Vec::new();
+    let deadline = std::time::Instant::now() + budget;
+    let status = loop {
+        // Drained every tick as well, so a renderer spraying more than a
+        // pipeful cannot block on a full buffer waiting for us.
+        if nonblocking {
+            drain_available(stderr_pipe.as_mut(), &mut stderr_bytes);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if unwanted.load(std::sync::atomic::Ordering::Relaxed) => {
+                kill_group(child, guard);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    format!("page {page} is no longer wanted; its render was stopped"),
+                ));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(EXIT_POLL_TICK);
+            }
+            Ok(None) => {
+                kill_group(child, guard);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "{} took longer than {:.1} s rendering page {page}; killed",
+                        program.display(),
+                        budget.as_secs_f64()
+                    ),
+                ));
+            }
+            Err(e) => {
+                kill_group(child, guard);
+                return Err(e);
+            }
+        }
+    };
+    if !status.success() {
+        // Everything the renderer itself wrote is readable NOW - it exited,
+        // so it has written all it will. Take that first, before any timing
+        // question is asked (#553).
+        //
+        // ...but only on a pipe that reads without blocking. Reaping the
+        // child does not close the write end if a DESCENDANT still holds it,
+        // and on a blocking pipe a read then waits on that descendant rather
+        // than returning EOF.
+        //
+        // Measured on a blocking pipe whose grandchild outlives the child:
+        // the FIRST read after the reap returns what the child wrote, and the
+        // SECOND blocks until the grandchild exits, because end of file waits
+        // for every holder of the write end. So one read is safe here and a
+        // loop is not - which is exactly the asymmetry `drain_available`
+        // cannot exploit, since it reads until EAGAIN and EAGAIN never comes.
+        //
+        // Hence one bounded read on the blocking path: the renderer's own
+        // message is what the user needs, and skipping the read entirely
+        // would report the exit status with no text at all.
+        let text = if nonblocking {
+            drain_available(stderr_pipe.as_mut(), &mut stderr_bytes);
+            settle_late_writes(stderr_pipe.as_mut(), &mut stderr_bytes, STDERR_SETTLE_GRACE)
+        } else {
+            read_once(stderr_pipe.as_mut(), &mut stderr_bytes);
+            String::from_utf8_lossy(&stderr_bytes).trim().to_string()
+        };
+        return Err(std::io::Error::other(format!(
+            "{} exited with {status}: {text}",
+            program.display()
+        )));
+    }
+    let png_path = prefix.with_extension("png");
+    std::fs::read(&png_path)
+}
+
+/// The renderer's last words, once its own output has already been taken.
+///
+/// By the time this runs, `drain_available` has emptied the pipe of
+/// everything the renderer wrote, so this is only about a DESCENDANT that
+/// outlived it and may still write - the case the pipe cannot signal, because
+/// end of file waits for every holder of the write end (#553).
+///
+/// So the grace here is genuinely optional generosity rather than the thing
+/// standing between the user and half an error message. It drains on each
+/// tick and settles once the bytes stop arriving for a run of them, or once
+/// the grace is spent. An empty buffer counts as quiet, so a renderer that
+/// said nothing settles immediately.
+fn settle_late_writes(
+    mut pipe: Option<&mut std::process::ChildStderr>,
+    into: &mut Vec<u8>,
+    grace: std::time::Duration,
+) -> String {
+    let started = std::time::Instant::now();
+    let deadline = started + grace;
+    let (text, on_quiet) = settle_over(QUIET_RUN_TICKS, |_| {
+        drain_available(pipe.as_deref_mut(), into);
+        let text = String::from_utf8_lossy(into).trim().to_string();
+        if std::time::Instant::now() >= deadline {
+            return Sample::Last(text);
+        }
+        std::thread::sleep(SETTLE_TICK);
+        Sample::More(text)
+    });
+    #[cfg(test)]
+    record_settle(SettleOutcome {
+        waited: started.elapsed(),
+        on_quiet,
+        bytes: text.len(),
+    });
+    // Read only under `cfg(test)`, by the recording above.
+    let _ = on_quiet;
+    text
+}
+
+/// What the poll saw on one tick, and whether another tick is allowed.
+enum Sample {
+    /// This reading, and there is time for another.
+    More(String),
+    /// This reading, and the budget is spent - stop whatever it says.
+    Last(String),
+}
+
+/// The settle decision, driven by TICKS rather than by a clock (#548).
+///
+/// Extracted so the rule can be tested without a wall clock: the caller
+/// supplies the readings and says when the budget is spent, and this decides
+/// when the buffer has stopped growing. Returns the text it settled on, and
+/// whether it settled because the buffer went quiet (rather than because the
+/// budget ran out).
+///
+/// The clock lived inside this loop before, which meant the ONLY way to test
+/// the rule was to race a real one - and the test that did so was the flake
+/// this issue is about. Worse, the wall-clock test could not pin
+/// `QUIET_RUN_TICKS` at all: the run was silently clamped to a function of the
+/// grace, so the constant could be cut in half and every test still passed.
+///
+/// TERMINATION IS THE CALLER'S: this loops until the buffer goes quiet or the
+/// sampler says `Last`, so a sampler that never says `Last` while the text
+/// keeps changing never returns. Production guarantees it with the deadline
+/// check; the test bounds its script.
+fn settle_over(quiet_run: u32, mut sample: impl FnMut(u32) -> Sample) -> (String, bool) {
+    let quiet_run = quiet_run.max(1);
+    let mut seen = 0usize;
+    let mut quiet = 0u32;
+    let mut tick = 0u32;
+    loop {
+        let (text, last) = match sample(tick) {
+            Sample::More(t) => (t, false),
+            Sample::Last(t) => (t, true),
+        };
+        quiet = if text.len() == seen { quiet + 1 } else { 0 };
+        if quiet >= quiet_run || last {
+            // `&& !last` matters on the tick where both fire: the recorded
+            // outcome exists to tell a quiet exit from a deadline one, so
+            // labelling the boundary as quiet mislabels precisely the case
+            // the record is for.
+            return (text, quiet >= quiet_run && !last);
+        }
+        seen = text.len();
+        tick += 1;
+    }
+}
+
+/// Kill the renderer's whole process group on the budget's overrun (and on
+/// a wait error); a renderer that exited on its own is not chased, whatever
+/// it forked. The reap still happens, on its own thread: a renderer stalled
+/// in uninterruptible I/O (a stuck filesystem is one of the hangs this
+/// bound exists for) keeps SIGKILL pending until the kernel lets it go, and
+/// a synchronous `wait` here would hold the frame loop for exactly as long
+/// as the budget was meant to stop it being held. The scratch dir's guard
+/// goes with the child, so the dir is removed only once the renderer is
+/// reaped; deleting it under a child still stalled in I/O would orphan its
+/// output. One such thread exists per overrun of a user-initiated render,
+/// each blocked in `wait` for as long as its renderer stays stuck, which is
+/// bounded by the user's page turns rather than by the frame rate. Off unix
+/// only the child itself can be killed.
+fn kill_group(mut child: std::process::Child, scratch: TempDirGuard) {
+    #[cfg(unix)]
+    {
+        // SAFETY: a negative pid addresses the process group the child was
+        // started in (`process_group(0)` above); the call only sends a signal.
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    std::thread::spawn(move || {
+        // The non-unix path, and a no-op on unix after the group signal.
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(scratch);
+    });
+}
+
+// Unbounded (#493): the follow-up that moves the open off the frame loop
+// covers this backend too; the pdftoppm runner above is the shape to reuse.
+fn rasterize_with_sips(pdf: &Path) -> std::io::Result<Vec<u8>> {
+    let dir = unique_temp_dir("croft-pdf")?;
+    let _guard = TempDirGuard(dir.clone());
+    let out = dir.join("page.png");
+    // Waited on below: never during a key press, click or frame (#2827).
+    crate::proc::about_to_wait(std::ffi::OsStr::new("sips"));
+    let status = Command::new("sips")
+        .args(["-s", "format", "png"])
+        .arg(pdf)
+        .arg("--out")
+        .arg(&out)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("sips exited with {status}")));
+    }
+    std::fs::read(&out)
+}
+
+fn unique_temp_dir(stem: &str) -> std::io::Result<PathBuf> {
+    // pid + a process-wide counter, never a clock reading: two renders that
+    // landed in the same nanosecond bucket used to pick the same directory,
+    // and the second one's `remove_dir_all` below deleted the first one's
+    // output from under `pdftoppm` - a page turn that silently did nothing.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Under croft's own cache dir, never the system temp dir: /tmp is
+    // world-writable on Linux, so a same-named leftover owned by another
+    // user would make the remove_dir_all below fail and the render with it.
+    let base = crate::session_state::dirs_cache_croft().join("tmp");
+    std::fs::create_dir_all(&base)?;
+    let path = base.join(format!("{stem}-{pid}-{seq}"));
+    if path.exists() {
+        std::fs::remove_dir_all(&path)?;
+    }
+    std::fs::create_dir_all(&path)?;
+    Ok(path)
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A wait handed to a spawned process, scaled for a loaded host as the
+    /// repo's spawn waits are (CONTRIBUTING: never a fresh fixed constant).
+    #[cfg(unix)]
+    fn budget(base_ms: u64) -> std::time::Duration {
+        crate::test_budget::spawn_budget(std::time::Duration::from_millis(base_ms))
+    }
+
+    /// A pdftoppm script that behaves as told: `sleep <secs>` to hang, or
+    /// write a byte to the `<prefix>.png` it is asked for and exit 0.
+    #[cfg(unix)]
+    fn fake_pdftoppm(dir: &Path, name: &str, body: &str) -> PathBuf {
+        crate::proc::stand_in_script(dir, name, body)
+    }
+
+    /// #2827: the renderer tells the UI-turn check before it waits, so a
+    /// render during a key press, click or frame fails a test.
+    #[cfg(unix)]
+    #[test]
+    fn the_renderer_may_not_wait_during_a_ui_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = fake_pdftoppm(tmp.path(), "pdftoppm", "exit 0");
+        let pdf = tmp.path().join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        let turn = crate::proc::UiTurn::enter();
+        let waited = std::panic::catch_unwind(|| {
+            run_pdftoppm(&script, &pdf, 1, budget(5_000), &AtomicBool::new(false))
+        });
+        drop(turn);
+        assert!(
+            waited.is_err(),
+            "a render during a UI turn must fail the test"
+        );
+        let _ = run_pdftoppm(&script, &pdf, 1, budget(5_000), &AtomicBool::new(false));
+    }
+
+    /// A render nobody wants any more (the reader left the page, or the tab
+    /// moved on to another file) is stopped, instead of running to the end
+    /// of its budget beside the renders that replaced it (#2829 review).
+    #[cfg(unix)]
+    #[test]
+    fn an_unwanted_render_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let timeout = budget(5_000);
+        let script = fake_pdftoppm(
+            tmp.path(),
+            "pdftoppm",
+            &format!("sleep {}", timeout.as_secs() * 4),
+        );
+        let pdf = tmp.path().join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        let unwanted = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = unwanted.clone();
+        let started = std::time::Instant::now();
+        let render = std::thread::spawn(move || run_pdftoppm(&script, &pdf, 1, timeout, &flag));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unwanted.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = render
+            .join()
+            .unwrap()
+            .expect_err("an unwanted render is not a page");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted, "{err}");
+        assert!(
+            started.elapsed() < timeout,
+            "stopped once unwanted, not at the budget: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #493: a renderer that overruns the budget is killed promptly (reporting
+    /// `TimedOut` and naming the budget), and the process-group kill takes any
+    /// forked descendant down with it so helpers cannot outlive the open.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_pdftoppm_takes_its_descendants_down_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("alive");
+        let timeout = budget(300);
+        let helper_delay = timeout.as_secs_f64() * 3.0;
+        let script = fake_pdftoppm(
+            tmp.path(),
+            "pdftoppm",
+            &format!(
+                "(sleep {helper_delay}; touch '{}') & sleep {}",
+                marker.display(),
+                helper_delay * 10.0
+            ),
+        );
+        let pdf = tmp.path().join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        let started = std::time::Instant::now();
+        let err = run_pdftoppm(&script, &pdf, 1, timeout, &AtomicBool::new(false))
+            .expect_err("an overrunning renderer is a failure, not a wait");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < timeout * 4,
+            "the open returned at the budget, not when the child felt like it: {elapsed:?}"
+        );
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            err.to_string().contains("longer than"),
+            "the error names the budget: {err}"
+        );
+        std::thread::sleep(std::time::Duration::from_secs_f64(helper_delay * 2.0));
+        assert!(
+            !marker.exists(),
+            "the forked helper survived the group kill"
+        );
+    }
+
+    /// A renderer that finishes inside the budget hands back its PNG bytes,
+    /// including when a forked descendant lingers with the stderr pipe open
+    /// (#548).
+    #[cfg(unix)]
+    #[test]
+    fn pdftoppm_success_returns_png_with_and_without_lingering_descendant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf = tmp.path().join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+
+        let clean = fake_pdftoppm(
+            tmp.path(),
+            "pdftoppm-clean",
+            r#"for last; do :; done; printf 'x' > "$last.png""#,
+        );
+        let bytes = run_pdftoppm(&clean, &pdf, 1, budget(5_000), &AtomicBool::new(false))
+            .expect("a renderer that finishes is not a failure");
+        assert_eq!(bytes, b"x");
+
+        let timeout = budget(500);
+        let linger = timeout.as_secs_f64() * 6.0;
+        let lingering = fake_pdftoppm(
+            tmp.path(),
+            "pdftoppm-linger",
+            &format!(r#"sleep {linger} & for last; do :; done; printf 'x' > "$last.png""#),
+        );
+        let started = std::time::Instant::now();
+        let bytes = run_pdftoppm(&lingering, &pdf, 1, timeout, &AtomicBool::new(false))
+            .unwrap_or_else(|e| {
+                panic!("the page was written; a lingering descendant is not a failure: {e}")
+            });
+        let elapsed = started.elapsed();
+        assert_eq!(bytes, b"x");
+        assert!(
+            elapsed < std::time::Duration::from_secs_f64(linger / 2.0),
+            "the call returned when the page was ready, not when the descendant exited: {elapsed:?}"
+        );
+    }
+
+    /// A failing renderer reports its exit status and every line of stderr it
+    /// wrote—silently failing, spraying stderr, leaving a lingering descendant
+    /// on the pipe, or writing multiple lines across a pause (#548, #553).
+    #[cfg(unix)]
+    #[test]
+    fn pdftoppm_failure_reports_stderr_and_exit_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pdf = tmp.path().join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+
+        let silent = fake_pdftoppm(tmp.path(), "pdftoppm-silent", "exit 3");
+        let err = run_pdftoppm(&silent, &pdf, 1, budget(5_000), &AtomicBool::new(false))
+            .expect_err("silent non-zero exit is a failure");
+        assert!(err.to_string().contains("exited with"), "{err}");
+
+        let basic = fake_pdftoppm(
+            tmp.path(),
+            "pdftoppm-basic",
+            r#"echo "Syntax Error: no trailer" >&2; exit 1"#,
+        );
+        let err = run_pdftoppm(&basic, &pdf, 1, budget(5_000), &AtomicBool::new(false))
+            .expect_err("a non-zero exit is a failure");
+        let text = err.to_string();
+        assert!(
+            text.contains("exited with") && text.contains("Syntax Error: no trailer"),
+            "the error carries the exit and the stderr: {text}"
+        );
+
+        let linger = fake_pdftoppm(
+            tmp.path(),
+            "pdftoppm-linger-err",
+            r#"sleep 5 & echo "Syntax Error: no trailer" >&2; exit 1"#,
+        );
+        let err = run_pdftoppm(&linger, &pdf, 1, budget(5_000), &AtomicBool::new(false))
+            .expect_err("a non-zero exit with a lingering descendant is a failure");
+        assert!(
+            err.to_string().contains("Syntax Error: no trailer"),
+            "the stderr is reported despite the lingering descendant: {err}"
+        );
+
+        let multi = fake_pdftoppm(
+            tmp.path(),
+            "pdftoppm-multi",
+            r#"echo "Syntax Error: couldn't find trailer dictionary" >&2; sleep 0.05; echo "Syntax Error: Couldn't read xref table" >&2; exit 1"#,
+        );
+        for _ in 0..3 {
+            let err = run_pdftoppm(&multi, &pdf, 1, budget(5_000), &AtomicBool::new(false))
+                .expect_err("a non-zero exit is a failure");
+            let text = err.to_string();
+            assert!(
+                text.contains("trailer dictionary") && text.contains("xref table"),
+                "both of the renderer's own lines reach the error: {text}\n[#548] {}",
+                last_settle()
+            );
+        }
+    }
+
+    /// The settle rule (#548): driven deterministically by tick index, it
+    /// bridges a gap shorter than `QUIET_RUN_TICKS`, does not wait for a
+    /// longer gap, settles stopped (including empty) streams on the quiet run,
+    /// and cuts off continuously growing streams at the deadline.
+    #[test]
+    fn the_settle_rule_bridges_a_gap_shorter_than_the_quiet_run() {
+        // Absolute gap ticks (10 and 15) straddle QUIET_RUN_TICKS (12) so the
+        // constant cannot drift far in either direction without failing.
+        let script = |gap: u32| {
+            move |tick: u32| {
+                let text = if tick < gap {
+                    String::from("Syntax Error: first")
+                } else {
+                    String::from("Syntax Error: first\nSyntax Error: second")
+                };
+                if tick > gap + 60 {
+                    Sample::Last(text)
+                } else {
+                    Sample::More(text)
+                }
+            }
+        };
+
+        let (text, on_quiet) = settle_over(QUIET_RUN_TICKS, script(10));
+        assert!(
+            text.contains("second") && on_quiet,
+            "a 10-tick gap is inside the production run and must be bridged on quiet: {text:?}"
+        );
+
+        let (text, _) = settle_over(QUIET_RUN_TICKS, script(15));
+        assert!(
+            !text.contains("second"),
+            "a 15-tick gap is outside the quiet run and must not be waited for: {text:?}"
+        );
+
+        for seed in ["Syntax Error: complete", ""] {
+            let (text, on_quiet) = settle_over(QUIET_RUN_TICKS, |tick| {
+                let text = seed.to_string();
+                if tick > QUIET_RUN_TICKS * 10 {
+                    Sample::Last(text)
+                } else {
+                    Sample::More(text)
+                }
+            });
+            assert!(
+                on_quiet,
+                "a stopped stream settles on the quiet run, not the deadline: {text:?}"
+            );
+            assert_eq!(text, seed.trim());
+        }
+
+        let limit = QUIET_RUN_TICKS * 3;
+        let (text, on_quiet) = settle_over(QUIET_RUN_TICKS, |tick| {
+            let text = "x".repeat(tick as usize + 1);
+            if tick >= limit {
+                Sample::Last(text)
+            } else {
+                Sample::More(text)
+            }
+        });
+        assert!(
+            !on_quiet,
+            "a stream that never pauses exits at the deadline: {text:?}"
+        );
+        assert_eq!(text.len() as u32, limit + 1);
+    }
+
+    /// The blocking-pipe fallback (`read_once`) still yields what the renderer
+    /// wrote when `fcntl` fails to make stderr non-blocking.
+    #[cfg(unix)]
+    #[test]
+    fn a_blocking_pipe_still_yields_what_the_renderer_wrote() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo 'Syntax Error: no trailer' >&2; exit 1"])
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut pipe = child.stderr.take().expect("piped stderr");
+        let status = child.wait().expect("wait");
+        assert!(!status.success(), "the fixture must fail");
+
+        let mut buf = Vec::new();
+        read_once(Some(&mut pipe), &mut buf);
+        let text = String::from_utf8_lossy(&buf).trim().to_string();
+        assert_eq!(
+            text, "Syntax Error: no trailer",
+            "the renderer's own line must survive the blocking path"
+        );
+    }
+
+    /// Two renders in flight at once must never share a scratch directory:
+    /// the loser's `remove_dir_all` used to delete the winner's PNG before it
+    /// was read, and the page turn silently did nothing.
+    #[test]
+    fn concurrent_scratch_dirs_are_distinct() {
+        let dirs: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| s.spawn(|| unique_temp_dir("croft-pdf-test").unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let unique: std::collections::HashSet<_> = dirs.iter().collect();
+        assert_eq!(unique.len(), dirs.len(), "every render needs its own dir");
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// pdftoppm's stderr must be captured into the returned error, never
+    /// inherited: with a half-written PDF (pdflatex rewriting the open file)
+    /// the child used to spray "Syntax Error: Couldn't find trailer
+    /// dictionary" straight onto croft's TTY, corrupting the whole UI.
+    #[test]
+    fn pdftoppm_failure_captures_stderr_instead_of_writing_to_tty() {
+        if which("pdftoppm").is_none() {
+            eprintln!("skipping: pdftoppm not installed");
+            return;
+        }
+        let dir = unique_temp_dir("croft-pdf-test-stderr").unwrap();
+        let truncated = dir.join("half-written.pdf");
+        std::fs::write(&truncated, b"%PDF-1.7\ntruncated mid-write, no xref").unwrap();
+        let err = rasterize_with_pdftoppm(&truncated, 1, &AtomicBool::new(false)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Syntax Error") || msg.contains("trailer"),
+            "error must carry the child's stderr, got: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A page whose listing passes the page-count probes' 1 MiB still gets
+    /// its links, the last one included (#2767). Before, the reader stopped
+    /// at 1 MiB, pdftohtml died on its next write, and the page got none.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_listing_past_a_mib_still_gives_its_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("pdftohtml");
+        let run =
+            r#"<text top="10" left="10" width="50" height="9" font="0">dense table cell</text>"#;
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n\
+                 echo '<page number=\"1\" position=\"absolute\" top=\"0\" left=\"0\" height=\"1188\" width=\"918\">'\n\
+                 i=0; while [ $i -lt 2048 ]; do printf '%s\\n' {line}; i=$((i+1)); done\n\
+                 echo '<text top=\"192\" left=\"283\" width=\"65\" height=\"13\" font=\"1\"><a href=\"https://a.b/\">last</a></text>'\n\
+                 echo '</page>'\n",
+                line = shell_quote(&run.repeat(8)),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let links = page_links_from(&program, Path::new("a.pdf"), 1).unwrap();
+        assert_eq!(
+            links.links,
+            [PdfLink {
+                rect: (283, 192, 348, 205),
+                target: LinkTarget::Url(String::from("https://a.b/")),
+            }]
+        );
+    }
+
+    /// `text` as one single-quoted shell word.
+    #[cfg(unix)]
+    fn shell_quote(text: &str) -> String {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+
+    /// `parse_pdf2xml_links` selects the requested page, decodes entities,
+    /// slices partial-run anchors proportionally, clamps zero-extent and
+    /// right-edge empty anchors inside their run, and handles bare `&` vs
+    /// valid XML entities in visible character counts.
+    #[test]
+    fn parses_links_from_pdf2xml_output() {
+        let xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<pdf2xml producer="poppler" version="25.04.0">
+ link to page 2 <page number="1" position="absolute" top="0" left="0" height="1188" width="918">
+<text top="192" left="223" width="55" height="13" font="0">Jump to</text>
+<text top="192" left="283" width="65" height="13" font="1"><a href="ilink.html#2">the target</a></text>
+</page>
+<page number="2" position="absolute" top="0" left="0" height="1188" width="918">
+<text top="192" left="511" width="58" height="13" font="3"><a href="https://a.b/c?d=1&amp;e=2">amp link</a></text>
+<text top="300" left="100" width="90" height="12" font="2"><a href="mailto:x@y.z">mailto:x@y.z</a></text>
+<text top="500" left="100" width="90" height="12" font="0">plain text</text>
+</page>
+</pdf2xml>
+"##;
+        let p1 = parse_pdf2xml_links(xml, 1).unwrap();
+        assert_eq!((p1.page_w, p1.page_h), (918, 1188));
+        assert_eq!(
+            p1.links,
+            [PdfLink {
+                rect: (283, 192, 348, 205),
+                target: LinkTarget::Page(2),
+            }]
+        );
+        let p2 = parse_pdf2xml_links(xml, 2).unwrap();
+        assert_eq!(
+            p2.links,
+            [
+                PdfLink {
+                    rect: (511, 192, 569, 205),
+                    target: LinkTarget::Url(String::from("https://a.b/c?d=1&e=2")),
+                },
+                PdfLink {
+                    rect: (100, 300, 190, 312),
+                    target: LinkTarget::Url(String::from("mailto:x@y.z")),
+                },
+            ]
+        );
+        assert!(
+            parse_pdf2xml_links(xml, 3).is_none(),
+            "a page absent from the output has no links"
+        );
+
+        let page_xml = |body: &str| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <pdf2xml>\n<page number=\"1\" height=\"1000\" width=\"1000\">\n{body}\n</page>\n</pdf2xml>\n"
+            )
+        };
+
+        // Partial-run link (13 of 28 visible chars in a 196-wide run -> x1 ~ 605).
+        let partial = parse_pdf2xml_links(
+            &page_xml(
+                r#"<text top="700" left="514" width="196" height="21" font="3"><a href="https://pycoders.com">) is another </a>popular weekly </text>"#,
+            ),
+            1,
+        )
+        .unwrap();
+        assert_eq!(partial.links.len(), 1);
+        let (x0, y0, x1, y1) = partial.links[0].rect;
+        assert_eq!((x0, y0, y1), (514, 700, 721));
+        assert!((600..=610).contains(&x1), "partial link rect x1={x1}");
+
+        // Zero-extent runs clamp to positive-area clickable rects.
+        let deg = parse_pdf2xml_links(
+            &page_xml(
+                r#"<text top="100" left="50" width="120" height="0"><a href="https://a.b/">flat</a></text>
+<text top="300" left="50" width="0" height="12"><a href="https://c.d/"></a></text>"#,
+            ),
+            1,
+        )
+        .unwrap();
+        assert_eq!(deg.links.len(), 2);
+        for l in &deg.links {
+            assert!(
+                l.rect.2 > l.rect.0 && l.rect.3 > l.rect.1,
+                "degenerate rect survived: {:?}",
+                l.rect
+            );
+        }
+        assert!(deg.link_at((0.05, 0.099, 0.18, 0.102)).is_some());
+        assert!(deg.link_at((0.049, 0.30, 0.052, 0.312)).is_some());
+
+        // Empty anchor at right edge stays inside its run (200..320).
+        let edge = parse_pdf2xml_links(
+            &page_xml(
+                r#"<text top="100" left="200" width="120" height="12">text<a href="https://a.b/"></a></text>"#,
+            ),
+            1,
+        )
+        .unwrap();
+        let (x0, _, x1, _) = edge.links[0].rect;
+        assert!(
+            x0 >= 200 && x1 <= 320 && x0 < x1,
+            "forced width must stay inside 200..320, got {x0}..{x1}"
+        );
+
+        // Bare `&` counts as 1 char (cannot push slice past run), while `&amp;` collapses to 1 char.
+        let bare = parse_pdf2xml_links(
+            &page_xml(
+                r#"<text top="100" left="200" width="120" height="12">a & b<a href="https://a.b/">L</a></text>"#,
+            ),
+            1,
+        )
+        .unwrap();
+        let (x0, _, x1, _) = bare.links[0].rect;
+        assert!(
+            x0 >= 200 && x1 <= 320 && x0 < x1,
+            "unterminated entity must stay inside 200..320, got {x0}..{x1}"
+        );
+        let ent = parse_pdf2xml_links(
+            &page_xml(
+                r#"<text top="100" left="0" width="600" height="12">&amp; ab<a href="https://a.b/">cd</a></text>"#,
+            ),
+            1,
+        )
+        .unwrap();
+        assert_eq!(ent.links[0].rect.0, 400, "4 of 6 chars precede the anchor");
+    }
+
+    /// `PageLinks::link_at` matches on overlap rather than containment,
+    /// returns `None` on misses or empty page dimensions, and picks the link
+    /// covering the largest share of a straddling terminal cell.
+    #[test]
+    fn link_at_resolves_overlap_and_prefers_most_covered_rect() {
+        assert!(PageLinks::default().link_at((0.0, 0.0, 1.0, 1.0)).is_none());
+
+        let single = PageLinks {
+            page_w: 1000,
+            page_h: 1000,
+            links: vec![PdfLink {
+                rect: (100, 100, 200, 113),
+                target: LinkTarget::Page(2),
+            }],
+        };
+        assert!(single.link_at((0.15, 0.110, 0.16, 0.130)).is_some());
+        assert!(single.link_at((0.15, 0.120, 0.16, 0.140)).is_none());
+        assert!(single.link_at((0.05, 0.105, 0.09, 0.110)).is_none());
+
+        let toc = PageLinks {
+            page_w: 1000,
+            page_h: 1188,
+            links: vec![
+                PdfLink {
+                    rect: (100, 189, 400, 212),
+                    target: LinkTarget::Page(509),
+                },
+                PdfLink {
+                    rect: (100, 208, 400, 231),
+                    target: LinkTarget::Page(511),
+                },
+            ],
+        };
+        // Cell covers page-y 203.7..237.6: 8 units of first rect, 23 of second.
+        let hit = toc
+            .link_at((0.15, 203.7 / 1188.0, 0.30, 237.6 / 1188.0))
+            .expect("the cell overlaps both rects");
+        assert_eq!(hit.target, LinkTarget::Page(511));
+    }
+
+    /// A document-supplied href is untrusted input: only web and mail links
+    /// may reach the OS opener. `file://` (one-click app launch on macOS)
+    /// and arbitrary registered schemes must be dropped, not opened.
+    #[test]
+    fn only_web_and_mail_hrefs_open_externally() {
+        let cases = [
+            ("file:///System/Applications/Calculator.app", None),
+            ("vscode://extension/whatever", None),
+            ("ssh://root@host", None),
+            ("relative/file.pdf", None),
+            (
+                "http://a.b/c",
+                Some(LinkTarget::Url(String::from("http://a.b/c"))),
+            ),
+            (
+                "https://a.b/c",
+                Some(LinkTarget::Url(String::from("https://a.b/c"))),
+            ),
+            (
+                "HTTPS://A.B/c",
+                Some(LinkTarget::Url(String::from("HTTPS://A.B/c"))),
+            ),
+            (
+                "mailto:x@y.z",
+                Some(LinkTarget::Url(String::from("mailto:x@y.z"))),
+            ),
+            ("doc.html#4", Some(LinkTarget::Page(4))),
+        ];
+        for (href, expected) in cases {
+            assert_eq!(classify_href(href), expected, "href={href:?}");
+        }
+    }
+
+    /// Page-count probe metadata (#493): `parse_pdfinfo_pages` parses standard
+    /// and whitespace-padded output and returns `None` when missing, `mdls_argv`
+    /// keeps its exact argument order, and the probe budget stays below the
+    /// render budget.
+    #[test]
+    fn pdfinfo_parsing_mdls_argv_and_probe_budget() {
+        let cases = [
+            (
+                "full header",
+                "Title:          \nAuthor:         \nPages:          12\nEncrypted:      no\n",
+                Some(12),
+            ),
+            ("extra whitespace", "Pages:    7\n", Some(7)),
+            ("missing Pages", "Title:  Untitled\nAuthor:  Anon\n", None),
+        ];
+        for (label, input, expected) in cases {
+            assert_eq!(parse_pdfinfo_pages(input), expected, "{label}");
+        }
+
+        let pdf = Path::new("/tmp/doc.pdf");
+        let argv = mdls_argv(pdf);
+        assert_eq!(
+            argv,
+            [
+                std::ffi::OsStr::new("-raw"),
+                std::ffi::OsStr::new("-name"),
+                std::ffi::OsStr::new("kMDItemNumberOfPages"),
+                pdf.as_os_str(),
+            ]
+        );
+        assert!(
+            PDF_INFO_BUDGET < PDF_RENDER_BUDGET,
+            "a page-count probe must not be allowed to outlive a rasterisation"
+        );
+    }
+
+    /// `run_bounded_stdout` (#493) returns stdout on timely completion,
+    /// preserves non-zero exit status even when stdout is parseable, refuses
+    /// answers past the byte cap whole (`TooLong`), and kills hanging children
+    /// at the deadline (`TimedOut`).
+    #[cfg(unix)]
+    #[test]
+    fn bounded_stdout_probe_enforces_timeout_status_and_cap() {
+        // Timely child that exits while parent is waiting.
+        let (status, out) = run_bounded_stdout(
+            Path::new("sh"),
+            &[
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new("sleep 0.05; echo 'Pages:          7'"),
+            ],
+            budget(2000),
+            MAX_PROBE_STDOUT,
+        )
+        .expect("a child that exits in time yields its stdout");
+        assert!(status.success(), "a clean exit is reported as success");
+        assert_eq!(parse_pdfinfo_pages(&out), Some(7));
+
+        // Failed run still surfaces non-zero status so callers reject its stdout.
+        let (status, out) = run_bounded_stdout(
+            Path::new("sh"),
+            &[
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new("echo 'Pages:          9'; exit 1"),
+            ],
+            budget(2000),
+            MAX_PROBE_STDOUT,
+        )
+        .expect("output is still returned; the status says to ignore it");
+        assert!(!status.success(), "a non-zero exit must be visible");
+        assert_eq!(parse_pdfinfo_pages(&out), Some(9));
+
+        // Answer past the cap is refused whole rather than parsed in part.
+        let capped = run_bounded_stdout(
+            Path::new("sh"),
+            &[
+                std::ffi::OsStr::new("-c"),
+                std::ffi::OsStr::new("echo 'Pages:          9'; head -c 4096 /dev/zero"),
+            ],
+            budget(2000),
+            1024,
+        );
+        assert!(
+            matches!(capped, Err(crate::proc::RunError::TooLong { .. })),
+            "{:?}",
+            capped.map(|(status, text)| (status, text.len()))
+        );
+
+        // Hanging child is killed at the budget rather than waited on.
+        let timeout = budget(150);
+        let start = std::time::Instant::now();
+        let hung = run_bounded_stdout(
+            Path::new("sleep"),
+            &[std::ffi::OsStr::new("30")],
+            timeout,
+            MAX_PROBE_STDOUT,
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(hung, Err(crate::proc::RunError::TimedOut)),
+            "a child that outruns the budget is killed: {hung:?}"
+        );
+        assert!(
+            elapsed < timeout.mul_f64(20.0),
+            "the deadline must fire rather than wait out the child: took {elapsed:?}"
+        );
+    }
+}

@@ -198,6 +198,9 @@ impl App {
     /// F6: interrupt a running program so it stops at the current line.
     pub fn debug_pause(&mut self) {
         match self.debug.sessions.focused_mut() {
+            Some(session) if session.no_debug => {
+                self.status = "Pause is unavailable while running without debugging".into();
+            }
             Some(session) => {
                 session.pause();
                 self.status = String::from("Pausing");
@@ -207,12 +210,18 @@ impl App {
     }
 
     /// Restart: tear down the current session and relaunch the active file with
-    /// the same breakpoints.
+    /// the same breakpoints (preserving Run Without Debugging when that is how
+    /// the session started, #1404).
     pub fn debug_restart(&mut self) {
+        let no_debug = self.debug.sessions.focused().is_some_and(|s| s.no_debug);
         if !self.debug.sessions.is_empty() {
             self.debug_stop();
         }
-        self.start_selected_debug();
+        if no_debug {
+            self.debug_run_without_debugging();
+        } else {
+            self.start_selected_debug();
+        }
     }
 
     /// Shift+F5 and Debug: Stop Debugging. The user ending the run is when a
@@ -234,6 +243,7 @@ impl App {
         // several; disconnecting only the one the user happens to be looking
         // at would leave its siblings running with nothing on screen owning
         // them, which is the orphaning the issue names.
+        let end_at = std::time::Instant::now() + TERMINAL_END_GRACE;
         for (_, named) in self.debug.sessions.iter_named_mut_indexed() {
             mirror_open_console_lines(
                 &mut named.console,
@@ -241,12 +251,15 @@ impl App {
                 self.debug.console_dropped,
             );
             named.session.disconnect();
+            let panes = std::mem::take(&mut named.session.terminal_panes);
+            let due = panes.into_iter().map(|pane| (pane, end_at));
+            self.debug.ending_terminals.extend(due);
         }
         self.debug.sessions.clear();
         // A `cargo` build still running for a launch (#1392) must not start
         // its debuggee after the user stopped debugging, nor a launch
         // waiting for its debugger to be set up (#2803).
-        self.pending_cargo_launches.clear();
+        self.pending_program_launches.clear();
         self.forget_parked_setup_launches();
         self.debug.compound = None;
         // A C/C++ build still running must not launch once it finishes

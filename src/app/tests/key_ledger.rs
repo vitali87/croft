@@ -1494,12 +1494,14 @@ fn build(ctx: &Context) -> Built {
     app.lsp.manager = None;
     app.session.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
-    let quiet = PtyTerminal::new_running(
+    let mut quiet = PtyTerminal::new_running(
         "/bin/sh",
         &[String::from("-c"), String::from("exec sleep 600")],
         &root,
     )
     .unwrap();
+    // It stands in for the shell, so a new root still types its `cd`.
+    quiet.act_as_shell_for_test();
     let shell = std::mem::replace(&mut app.terminals[0], quiet);
     app.clipboard_reader = || Some(String::from("CLIP"));
     crate::clipboard::test_clip::mock_write("CLIP");
@@ -2248,6 +2250,43 @@ const PROOF_PLACES: &[ProofPlace] = &[
             },
         },
         commands: &[Command::CancelHttpRequest],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Explorer after renaming a file",
+            repo: false,
+            setup: |app| {
+                let root = app.workspace_root().to_path_buf();
+                let old = root.join("scratch.txt");
+                std::fs::write(&old, "hello\n").unwrap();
+                assert!(app.run_file_move(FileMove::Rename {
+                    parent: root,
+                    old,
+                    new_name: String::from("scratch-renamed.txt"),
+                }));
+                app.focus_pane(Pane::Tree);
+            },
+        },
+        commands: &[Command::ExplorerUndo],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Explorer after undoing a rename",
+            repo: false,
+            setup: |app| {
+                let root = app.workspace_root().to_path_buf();
+                let old = root.join("scratch.txt");
+                std::fs::write(&old, "hello\n").unwrap();
+                assert!(app.run_file_move(FileMove::Rename {
+                    parent: root,
+                    old,
+                    new_name: String::from("scratch-renamed.txt"),
+                }));
+                app.undo_explorer_op();
+                app.focus_pane(Pane::Tree);
+            },
+        },
+        commands: &[Command::ExplorerRedo],
     },
 ];
 

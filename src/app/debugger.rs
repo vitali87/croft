@@ -151,7 +151,15 @@ pub(super) struct DebugState {
     /// (breakpoint / step / exception). Drives the "exited without hitting a
     /// breakpoint" end message. Reset when a new session starts.
     pub(super) ever_stopped: bool,
+    /// Panes of stopped sessions (#1032) and when to end the programs still
+    /// running in them. Stopping is the adapter's to do; one whose
+    /// connection broke never does.
+    pub(super) ending_terminals: Vec<(u64, std::time::Instant)>,
 }
+
+/// How long a stopped session's adapter has to end the program it had croft
+/// start in a terminal.
+pub(super) const TERMINAL_END_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl DebugState {
     /// No session, config or console line yet.
@@ -161,6 +169,7 @@ impl DebugState {
             revealed_stop: None,
             temp_breakpoint: None,
             temp_note: None,
+            ending_terminals: Vec::new(),
             sessions: Default::default(),
             configs: Vec::new(),
             config_draft: None,
@@ -247,7 +256,8 @@ pub(super) enum LaunchSlot {
 pub(super) enum InputThen {
     Launch(Box<crate::dap::configs::DebugConfig>),
     Compound(Box<crate::dap::configs::Compound>),
-    Task(Box<crate::tasks::Task>),
+    /// In this workspace folder.
+    Task(Box<crate::tasks::Task>, PathBuf),
 }
 
 /// How a launch waits on its `preLaunchTask` (#1541), as VS Code does.

@@ -17,9 +17,23 @@ impl App {
             .clone()
             .unwrap_or_else(|| self.active_workspace_root());
         let line = format!("cargo {}", spec.args.join(" "));
+        self.start_program_build(rc, slot, line, move || {
+            crate::dap::configs::build_cargo_program(&spec, &cwd)
+        });
+    }
+
+    /// Build off the UI thread. A stop or workspace switch discards the
+    /// result before a session can start, even with a long SDK restore.
+    pub(in crate::app) fn start_program_build(
+        &mut self,
+        rc: crate::dap::configs::ResolvedConfig,
+        slot: LaunchSlot,
+        line: String,
+        build: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::dap::configs::build_cargo_program(&spec, &cwd));
+            let _ = tx.send(build());
         });
         self.run_debug.feedback = Some(format!("Building with {line}\u{2026}"));
         self.run_debug.feedback_is_error = false;
@@ -28,18 +42,18 @@ impl App {
             rc.name
         );
         let root = self.tree.root.clone();
-        self.pending_cargo_launches
+        self.pending_program_launches
             .push((rx, Box::new(rc), slot, root));
     }
 
-    /// Launch every `cargo` config whose build finished, or report why it
+    /// Launch every config whose build finished, or report why it
     /// did not. True when anything landed.
-    pub(in crate::app) fn drain_pending_cargo_launch(&mut self) -> bool {
+    pub(in crate::app) fn drain_pending_program_launch(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let mut landed = false;
         let mut i = 0;
-        while i < self.pending_cargo_launches.len() {
-            let result = match self.pending_cargo_launches[i].0.try_recv() {
+        while i < self.pending_program_launches.len() {
+            let result = match self.pending_program_launches[i].0.try_recv() {
                 Ok(r) => r,
                 Err(TryRecvError::Empty) => {
                     i += 1;
@@ -47,14 +61,19 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => Err(String::from("the build thread died")),
             };
-            let (_, mut rc, slot, build_root) = self.pending_cargo_launches.remove(i);
+            let (_, mut rc, slot, build_root) = self.pending_program_launches.remove(i);
             landed = true;
             // Re-rooting mid-build would otherwise launch the old
             // workspace's binary in the new one.
             if build_root != self.tree.root {
                 self.status = format!(
-                    "config \"{}\": cargo finished, but the workspace changed — launch it again from its workspace",
-                    rc.name
+                    "config \"{}\": {} finished, but the workspace changed — launch it again from its workspace",
+                    rc.name,
+                    if rc.kind == crate::dap::session::AdapterKind::Netcoredbg {
+                        "dotnet"
+                    } else {
+                        "cargo"
+                    }
                 );
                 continue;
             }

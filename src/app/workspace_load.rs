@@ -14,7 +14,10 @@ pub(super) enum Request {
     File(PathBuf),
     Add(PathBuf),
     Codeql(crate::codeql_db::DbEntry),
+    /// The folders saved for the open primary root.
     Restore(Vec<PathBuf>),
+    /// The folders a launch named: exactly these, whatever is saved.
+    Launch(Vec<PathBuf>),
 }
 
 pub(super) type AfterLoad = Box<dyn FnOnce(&mut App) + Send>;
@@ -23,11 +26,39 @@ pub(super) struct WorkspaceLoad {
     pub(super) request: Request,
     sync_terminals: bool,
     then: Option<AfterLoad>,
+    /// The startup folders this request was made ahead of. They are asked
+    /// for again once it is done, so adding a folder early loses none.
+    resume: Option<Request>,
+}
+
+/// What an installed workspace changes in the saved folder set.
+enum Save {
+    /// The set is the live one: a workspace file named it.
+    Exact,
+    /// Only these entries. Another window, or a restore still to come, may
+    /// know of folders this one does not have open.
+    Change {
+        add: Vec<PathBuf>,
+        remove: Vec<PathBuf>,
+        /// The saved list `remove` was worked out from. It holds for no
+        /// other list: a folder that was gone may be back and saved again.
+        read: Vec<PathBuf>,
+    },
+}
+
+/// Older extractions of a CodeQL database's source, and the open roots that
+/// are real folders by the very path they were opened by.
+#[derive(Default)]
+pub(super) struct OutdatedSources {
+    pub(super) folders: Vec<PathBuf>,
+    pub(super) real_roots: Vec<PathBuf>,
 }
 
 pub(super) struct Prepared {
     primary: Option<Primary>,
     extra: Vec<RootListing>,
+    save: Save,
+    outdated_sources: OutdatedSources,
     snippets: crate::snippets::SnippetSet,
     watch: crate::config_sync::ConfigWatch,
     adding: bool,
@@ -70,6 +101,8 @@ impl Current {
         check()?;
         let workspace_file = matches!(request, Request::File(_));
         let adding = matches!(request, Request::Add(_) | Request::Codeql(_));
+        let exact = matches!(request, Request::File(_) | Request::Launch(_));
+        let mut outdated_sources = OutdatedSources::default();
         let (new_root, folders) = match request {
             Request::Root(path) => {
                 let mut saved = crate::workspace::load_folders(&self.folders_path);
@@ -85,10 +118,28 @@ impl Current {
                 (folders.next(), folders.collect())
             }
             Request::Add(path) => (None, vec![path]),
-            Request::Codeql(db) => (None, vec![App::prepare_codeql_source(&db, &self.roots)?]),
-            Request::Restore(folders) => (None, folders),
+            Request::Codeql(db) => {
+                let (folder, outdated) = App::prepare_codeql_source(&db, &self.roots)?;
+                // Asked of the file system here, off the UI thread.
+                outdated_sources = OutdatedSources {
+                    folders: outdated,
+                    real_roots: self
+                        .roots
+                        .iter()
+                        .chain([folder.as_path()])
+                        .filter(|root| root.canonicalize().is_ok_and(|real| real == *root))
+                        .map(Path::to_path_buf)
+                        .collect(),
+                };
+                (None, vec![folder])
+            }
+            Request::Restore(folders) | Request::Launch(folders) => (None, folders),
         };
-        let (primary, mut watch) = if let Some(path) = new_root {
+        // Stamped before any of these files is read: a save made meanwhile
+        // then shows as newer than what was read.
+        let mut watch =
+            crate::config_sync::ConfigWatch::new(config_watch_paths(&self.settings_chain));
+        let primary = if let Some(path) = new_root {
             check()?;
             if !path.is_dir() {
                 if workspace_file {
@@ -96,10 +147,19 @@ impl Current {
                 }
                 return Err(format!("Not a folder: {}", path.display()));
             }
-            let settings = crate::config_layers::load_merged(Some(&path));
-            // Keep the stamp from the settings read. A config edit made
-            // while listing a slow directory should trigger a live reload.
-            let watch = crate::config_sync::ConfigWatch::new(config_watch_paths(&settings.chain));
+            // The first read says which files the settings come from. They
+            // are stamped, then read for good, so that an edit made during
+            // the read shows as newer here too.
+            let mut settings = crate::config_layers::load_merged(Some(&path));
+            for _ in 0..3 {
+                let chain = std::mem::take(&mut settings.chain);
+                watch.set_paths(config_watch_paths(&chain));
+                settings = crate::config_layers::load_merged(Some(&path));
+                if settings.chain == chain {
+                    break;
+                }
+            }
+            watch.set_paths(config_watch_paths(&settings.chain));
             self.exclude = crate::search::PathFilter::excluding(&settings.prefs.files_exclude);
             check()?;
             let tree = RootListing::read(path.clone(), None, &self.exclude)
@@ -110,21 +170,17 @@ impl Current {
                 &tree.canonical.display().to_string(),
             );
             self.roots.replace_primary(path);
-            (
-                Some(Primary {
-                    tree,
-                    settings,
-                    ledger,
-                }),
-                watch,
-            )
+            Some(Primary {
+                tree,
+                settings,
+                ledger,
+            })
         } else {
-            (
-                None,
-                crate::config_sync::ConfigWatch::new(config_watch_paths(&self.settings_chain)),
-            )
+            None
         };
+        let read = folders.clone();
         let mut extra = Vec::new();
+        let (mut add, mut remove) = (Vec::new(), Vec::new());
         for path in folders {
             check()?;
             let listing =
@@ -141,10 +197,16 @@ impl Current {
                         if adding {
                             return Err(format!("Not a folder: {}", path.display()));
                         }
+                        remove.push(path);
                         continue;
                     }
                     Err(e) => return Err(format!("Could not open {}: {e}", path.display())),
                 };
+            // Saved under the name the live root gets.
+            if adding || listing.path != path {
+                add.push(listing.path.clone());
+                remove.extend((listing.path != path).then_some(path));
+            }
             if self.roots.add(listing.path.clone()) {
                 extra.push(listing);
             } else if adding {
@@ -160,6 +222,12 @@ impl Current {
         Ok(Prepared {
             primary,
             extra,
+            save: if exact {
+                Save::Exact
+            } else {
+                Save::Change { add, remove, read }
+            },
+            outdated_sources,
             snippets,
             watch,
             adding,
@@ -174,14 +242,30 @@ impl App {
         sync_terminals: bool,
         then: Option<AfterLoad>,
     ) {
-        let description = match &request {
+        let resume = self.workspace_load.take().and_then(|old| {
+            matches!(request, Request::Add(_) | Request::Codeql(_))
+                .then_some(match old.request {
+                    startup @ (Request::Restore(_) | Request::Launch(_)) => Some(startup),
+                    _ => old.resume,
+                })
+                .flatten()
+        });
+        self.ask_for_workspace(WorkspaceLoad {
+            request,
+            sync_terminals,
+            then,
+            resume,
+        });
+    }
+
+    fn ask_for_workspace(&mut self, load: WorkspaceLoad) {
+        let description = match &load.request {
             Request::Root(path) | Request::File(path) | Request::Add(path) => {
                 path.display().to_string()
             }
             Request::Codeql(db) => format!("source of CodeQL database {}", db.name),
-            Request::Restore(_) => String::from("workspace folders"),
+            Request::Restore(_) | Request::Launch(_) => String::from("workspace folders"),
         };
-        self.workspace_load = None;
         self.close_zoxide_jump();
         let current = Current {
             roots: self.roots.clone(),
@@ -190,13 +274,9 @@ impl App {
             exclude: self.tree.exclude.clone(),
             settings_chain: self.settings_chain.clone(),
         };
-        match self.workspace_loader.ask((current, request.clone())) {
+        match self.workspace_loader.ask((current, load.request.clone())) {
             Ok(()) => {
-                self.workspace_load = Some(WorkspaceLoad {
-                    request,
-                    sync_terminals,
-                    then,
-                });
+                self.workspace_load = Some(load);
                 self.status = format!("Loading {description} (Esc to cancel)");
             }
             Err(e) => self.status = format!("Could not load {description}: {e}"),
@@ -209,31 +289,68 @@ impl App {
         pending
     }
 
-    /// The old request may have captured settings or snippets before
-    /// a live reload. Prepare again from the current inputs.
+    /// The old request may have captured settings, snippets or an agent
+    /// ledger before a live change. Prepare again from the current inputs.
     pub(super) fn refresh_pending_workspace(&mut self) {
         if let Some(load) = self.workspace_load.take() {
-            self.load_workspace(load.request, load.sync_terminals, load.then);
+            self.ask_quietly(load);
+        }
+    }
+
+    /// Ask without replacing what the status line says.
+    fn ask_quietly(&mut self, load: WorkspaceLoad) {
+        let status = self.status.clone();
+        self.ask_for_workspace(load);
+        if self.workspace_load.is_some() {
+            self.status = status;
         }
     }
 
     pub(super) fn poll_workspace_load(&mut self) -> bool {
+        // Installing a workspace looks at files: not before the first frame.
+        if crate::startup_gate::first_frame_pending() {
+            return false;
+        }
         let result = match self.workspace_loader.poll() {
             Poll::Pending => return false,
             Poll::Died => Err(String::from("Workspace loader stopped")),
             Poll::Done(outcome) => outcome,
         };
-        let Some(load) = self.workspace_load.take() else {
+        self.finish_workspace_load(result)
+    }
+
+    pub(super) fn finish_workspace_load(&mut self, result: Result<Prepared, String>) -> bool {
+        let Some(mut load) = self.workspace_load.take() else {
             return false;
         };
+        let resume = load.resume.take();
         match result {
             Err(error) => self.status = error,
+            // A setting saved while the folder was read is newer than the
+            // prepared ones. Installing those would undo it, and the watch
+            // passes over croft's own saves, so nothing would correct it.
+            Ok(ready) if ready.watch.outdated_beside(&self.config_watch) => {
+                load.resume = resume;
+                self.ask_quietly(load);
+                return true;
+            }
             Ok(ready) => {
                 self.install_workspace(ready, load.sync_terminals);
                 if let Some(done) = load.then {
                     done(self);
                 }
             }
+        }
+        // What followed may have asked for another workspace already.
+        if let Some(request) = resume
+            && self.workspace_load.is_none()
+        {
+            self.ask_quietly(WorkspaceLoad {
+                request,
+                sync_terminals: true,
+                then: None,
+                resume: None,
+            });
         }
         true
     }
@@ -267,6 +384,10 @@ impl App {
             self.roots.add(path.clone());
             self.tree.add_root_listing(listing);
             crate::file_encoding::set_workspace_default(&path, self.files_encoding);
+            self.restore_python_interpreter_for(&path);
+            if !cfg!(test) {
+                self.kick_python_interpreter_discovery_for(&path);
+            }
             self.git_extra.push((path.clone(), GitWorker::spawn(path)));
         }
         self.snippets = ready.snippets;
@@ -296,6 +417,51 @@ impl App {
         } else {
             self.status = format!("Restored {count} workspace folder(s)");
         }
-        self.save_workspace_folders();
+        match ready.save {
+            Save::Exact => self.save_workspace_folders(),
+            Save::Change { add, remove, read } => {
+                self.change_saved_folders(&add, &remove, Some(&read));
+            }
+        }
+        self.drop_outdated_sources(ready.outdated_sources);
     }
+
+    /// Drop older extractions of a CodeQL database's source, unless a root is
+    /// one of them or lies within one. All of them stay while a root is open
+    /// that is not known to be a real folder: a link can be pointed at an
+    /// extraction at any time. Each moves away first, here where roots are
+    /// opened and closed, so no workspace can open one that is being deleted.
+    pub(super) fn drop_outdated_sources(&mut self, outdated: OutdatedSources) {
+        let open = self.roots.as_slice();
+        if !open.iter().all(|root| outdated.real_roots.contains(root)) {
+            return;
+        }
+        let moved: Vec<PathBuf> = outdated
+            .folders
+            .into_iter()
+            .filter(|path| !open.iter().any(|root| root.starts_with(path)))
+            .filter_map(|path| {
+                let mut name = path.file_name()?.to_os_string();
+                name.push(".outdated");
+                let away = path.with_file_name(name);
+                std::fs::rename(&path, &away).ok().map(|()| away)
+            })
+            .collect();
+        remove_in_background(moved);
+    }
+}
+
+/// Delete `folders` on a thread of their own. What croft's exit cuts short is
+/// swept the next time their owner looks for leftovers.
+fn remove_in_background(folders: Vec<PathBuf>) {
+    if folders.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name(String::from("remove-folders"))
+        .spawn(move || {
+            for folder in folders {
+                let _ = std::fs::remove_dir_all(folder);
+            }
+        });
 }

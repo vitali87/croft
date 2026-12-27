@@ -2191,7 +2191,8 @@ fn change_workspace_root_seeds_cd_while_shell_startup_owns_the_tty() {
         tmp.path(),
     )
     .unwrap();
-
+    let active = app.active_terminal;
+    app.terminals[active].act_as_shell_for_test();
     crate::test_budget::await_spawned(
         crate::test_budget::tests::SHELL_PAINT_BASE,
         "the startup child to take the foreground group from the shell",

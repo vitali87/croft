@@ -81,11 +81,13 @@ impl App {
     /// set as they are now (#1842): one added, removed or toggled serves its
     /// files, or stops serving them, without a relaunch.
     pub(super) fn reload_lsp_extensions(&mut self) {
+        let user_with_dirs =
+            crate::lsp::manifest::read_extension_sources_with_dirs(&self.extensions_dir());
+        self.reload_grammars(&user_with_dirs);
         if self.lsp.manager.is_none() {
             return;
         }
-        let sources = crate::lsp::manifest::read_extension_sources(&self.extensions_dir());
-        let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+        let sources: Vec<&str> = user_with_dirs.iter().map(|(_, s)| s.as_str()).collect();
         let gone = match self.lsp.manager.as_mut() {
             Some(lsp) => lsp.reload_extensions(&sources, &self.disabled_extensions),
             None => return,
@@ -104,6 +106,55 @@ impl App {
             .diagnostics
             .retain(|_, by_source| !by_source.is_empty());
         self.rebuild_problems();
+    }
+
+    /// Take the syntax grammars of the enabled extensions as they are now
+    /// (#1632). An open file follows one that appeared, changed or went away,
+    /// unless its language was picked by hand.
+    fn reload_grammars(&mut self, sources: &[(PathBuf, String)]) {
+        use crate::widgets::editor::Editor;
+        let detected = |tab: &Editor| {
+            let first_line = tab.lines.first().map(String::as_str);
+            crate::highlight::lang_for_path_and_first_line(tab.path.as_ref()?, first_line)
+        };
+        let following: std::collections::HashSet<u64> = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .filter(|tab| tab.path.is_some() && !tab.has_non_text_view())
+            .filter(|tab| !tab.language_picked_by_hand() && tab.language() == detected(tab))
+            .map(|tab| tab.tab_id)
+            .collect();
+        crate::highlight::reload_enabled_grammars(sources, &self.disabled_extensions);
+        let shown = self.editor.language();
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|group| group.editors.iter_mut())
+        {
+            let now = match following.contains(&tab.tab_id) {
+                true => detected(tab),
+                false => tab.language(),
+            };
+            // The rules behind an extension's language may have changed too.
+            let stale = matches!(now, Some(crate::highlight::LangKind::Custom(_)));
+            if now == tab.language() {
+                if stale {
+                    tab.restart_highlighting();
+                }
+                continue;
+            }
+            match tab.language_picked_by_hand() {
+                true => tab.pick_language(now),
+                false => tab.set_language(now),
+            }
+        }
+        if self.editor.language() != shown {
+            self.outline_synced = None;
+            self.outline_parsed_for = None;
+            self.outline_parse = None;
+            self.outline.clear();
+        }
     }
 
     /// Extensions: Compare with VS Code (#352). Lists what VS Code has
@@ -552,6 +603,9 @@ impl App {
                     .copied()
                     .filter(|c| c.is_codeql()),
             );
+        }
+        if self.workspace_undo_stack.is_empty() {
+            hidden.push(crate::widgets::command_palette::Command::UndoLastRefactoring);
         }
         // One-shot Undo Replace All (#983) only while a Replace All batch can
         // be taken back.
@@ -1545,20 +1599,9 @@ impl App {
                     self.editor.refresh_notebook_edit();
                 }
             }
-            Cmd::Undo => {
-                self.status = if self.editor.undo() {
-                    String::from("Undo")
-                } else {
-                    String::from("Nothing to undo")
-                };
-            }
-            Cmd::Redo => {
-                self.status = if self.editor.redo() {
-                    String::from("Redo")
-                } else {
-                    String::from("Nothing to redo")
-                };
-            }
+            Cmd::Undo => self.undo_active_editor(),
+            Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
+            Cmd::Redo => self.redo_active_editor(),
             Cmd::EditorCopy => self.copy_editor_selection(),
             Cmd::EditorCut | Cmd::EditorPaste => {
                 if self.editor_blocked_by_history() {
@@ -2274,7 +2317,9 @@ impl App {
                     self.status = format!("Split terminal failed: {e}");
                 }
             },
+            Cmd::SelectPythonInterpreter => self.open_python_interpreter_picker(),
             Cmd::StartDebugging => self.debug_start_or_continue(),
+            Cmd::DebugRunWithoutDebugging => self.debug_run_without_debugging(),
             Cmd::SelectDebugConfig => self.open_debug_config_picker(),
             Cmd::AddDebugConfig => self.open_add_debug_config(),
             Cmd::StopDebugging => self.debug_stop_by_user(),
@@ -2520,6 +2565,11 @@ impl App {
             Cmd::IgnoreComment => self.ignore_focused_comment(),
             Cmd::CompareActiveFileWithSaved => self.compare_active_file_with_saved(),
             Cmd::CompareActiveFileWithClipboard => self.compare_active_file_with_clipboard(),
+            Cmd::ReopenWithEncoding => self.open_palette_encoding_menu(false),
+            Cmd::SaveWithEncoding => self.open_palette_encoding_menu(true),
+            Cmd::ChangeLanguageMode => self.open_language_mode_picker(),
+            Cmd::ExplorerUndo => self.undo_explorer_op(),
+            Cmd::ExplorerRedo => self.redo_explorer_op(),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),
             Cmd::RerunLastTask => self.rerun_last_task(),

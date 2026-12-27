@@ -66,11 +66,15 @@ impl App {
 
     /// Source discovery and archive extraction may touch the same slow
     /// mount as the incoming folder. Both run on the workspace worker.
+    /// Also names the older extractions of this source, which are out of
+    /// date: their archive changed. They are only named, since the roots a
+    /// worker was handed may no longer be the open ones.
     pub(in crate::app) fn prepare_codeql_source(
         db: &crate::codeql_db::DbEntry,
         roots: &crate::workspace::WorkspaceRoots,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<(PathBuf, Vec<PathBuf>), String> {
         use crate::codeql_db::DbSource;
+        let mut outdated = Vec::new();
         let folder = match crate::codeql_db::database_source(&db.path) {
             None => {
                 return Err(format!(
@@ -83,25 +87,18 @@ impl App {
                 let cache = Self::codeql_source_cache_dir();
                 let dest = cache.join(crate::codeql_db::source_cache_name(&db.path, &zip));
                 if !dest.is_dir() {
-                    // An older extraction of this database's source is out
-                    // of date: its archive changed, which is why the name
-                    // no longer matches. Drop it, unless it is open as a
-                    // workspace root.
                     let prefix = crate::codeql_db::source_cache_prefix(&db.path);
-                    for old in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-                        let path = old.path();
-                        let stale = old.file_name().to_string_lossy().starts_with(&prefix);
-                        let open = path
-                            .canonicalize()
-                            .is_ok_and(|p| roots.iter().any(|r| r == p));
-                        if stale
-                            && !open
-                            && path != dest
-                            && path.extension().is_none_or(|ext| ext != "partial")
-                        {
-                            let _ = std::fs::remove_dir_all(&path);
-                        }
-                    }
+                    outdated = std::fs::read_dir(&cache)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|old| old.file_name().to_string_lossy().starts_with(&prefix))
+                        .map(|old| old.path())
+                        .filter(|path| {
+                            *path != dest && path.extension().is_none_or(|ext| ext != "partial")
+                        })
+                        .filter_map(|path| path.canonicalize().ok())
+                        .collect();
                     // Extract beside it and rename, so an interrupted
                     // extraction never passes for a finished one.
                     static NEXT: std::sync::atomic::AtomicU64 =
@@ -132,7 +129,7 @@ impl App {
                 db.name
             ));
         }
-        Ok(folder)
+        Ok((folder, outdated))
     }
 }
 
