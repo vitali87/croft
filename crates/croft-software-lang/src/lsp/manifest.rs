@@ -40,6 +40,8 @@ pub const BUNDLED_MANIFESTS: &[&str] = &[
     include_str!("../../assets/extensions/lsp-json/extension.toml"),
     include_str!("../../assets/extensions/lsp-html/extension.toml"),
     include_str!("../../assets/extensions/lsp-css/extension.toml"),
+    include_str!("../../assets/extensions/lsp-angular/extension.toml"),
+    include_str!("../../assets/extensions/lsp-tailwindcss/extension.toml"),
     include_str!("../../assets/extensions/lsp-bash/extension.toml"),
     include_str!("../../assets/extensions/lsp-toml/extension.toml"),
     include_str!("../../assets/extensions/lsp-cpp/extension.toml"),
@@ -459,6 +461,20 @@ pub struct LanguageServerDecl {
     /// the common case.
     #[serde(default)]
     pub initialization_options: Option<serde_json::Value>,
+    /// Additive (framework / supplementary) server (#2276): contributes
+    /// completions, hovers, definitions and colours alongside the language's
+    /// primary server instead of acting as a first-registered-wins fallback.
+    #[serde(default)]
+    pub additive: bool,
+    /// Project marker filenames at the project root that activate this server.
+    /// Empty (together with `package_deps`) means unconditional.
+    #[serde(default)]
+    pub workspace_markers: Vec<String>,
+    /// `package.json` dependency names (`dependencies`, `devDependencies`, or
+    /// `peerDependencies`) that activate this server. Empty (together with
+    /// `workspace_markers`) means unconditional.
+    #[serde(default)]
+    pub package_deps: Vec<String>,
 }
 
 /// How croft provisions the server when it isn't on PATH (maps to [`Provision`]).
@@ -533,13 +549,97 @@ pub enum TermuxPkgDecl {
     Flag(bool),
 }
 
+/// When and how a registered language server activates for a project root (#2276).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerActivation {
+    /// Supplementary framework server: fans out alongside the primary server
+    /// rather than acting as a fallback shadowed by first-registered-wins.
+    pub additive: bool,
+    /// Marker filenames at the project root (any match activates).
+    pub workspace_markers: Vec<String>,
+    /// `package.json` dependency names (any match activates).
+    pub package_deps: Vec<String>,
+}
+
+impl ServerActivation {
+    /// Whether this server is gated on project-root markers or dependencies.
+    pub fn is_conditional(&self) -> bool {
+        !self.workspace_markers.is_empty() || !self.package_deps.is_empty()
+    }
+
+    /// Whether this server should activate for `root`. Unconditional servers
+    /// always match; conditional servers match when any marker file sits in
+    /// `root` or `root/package.json` declares any of `package_deps`.
+    pub fn matches_root(&self, root: &Path) -> bool {
+        if !self.is_conditional() {
+            return true;
+        }
+        self.workspace_markers
+            .iter()
+            .any(|marker| root.join(marker).is_file())
+            || package_json_declares(root, &self.package_deps)
+    }
+
+    /// Whether this server should activate for a project at `root` inside
+    /// workspace `bound` (#2276). Walks from `root` up to `bound` (inclusive)
+    /// so monorepos whose `angular.json` or `package.json` sits at the
+    /// workspace root still activate for a sub-project with its own
+    /// `tsconfig.json`.
+    pub fn matches_within(&self, root: &Path, bound: &Path) -> bool {
+        if !self.is_conditional() {
+            return true;
+        }
+        if !root.starts_with(bound) {
+            return false;
+        }
+        let mut dir = Some(root);
+        while let Some(d) = dir {
+            if self.matches_root(d) {
+                return true;
+            }
+            if d == bound {
+                break;
+            }
+            dir = d.parent();
+        }
+        false
+    }
+}
+
+/// Whether `root/package.json` declares any of `deps` in `dependencies`,
+/// `devDependencies`, or `peerDependencies`.
+fn package_json_declares(root: &Path, deps: &[String]) -> bool {
+    if deps.is_empty() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(root.join("package.json")) else {
+        return false;
+    };
+    let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ]
+    .iter()
+    .any(|section| {
+        pkg.get(section)
+            .and_then(|d| d.as_object())
+            .is_some_and(|d| deps.iter().any(|dep| d.contains_key(dep)))
+    })
+}
+
 /// A server registration extracted from a manifest: its priority, the language
-/// it is registered under, and the spawnable config.
+/// it is registered under, the spawnable config, and its activation policy.
 #[derive(Debug, Clone)]
 pub struct ServerEntry {
     pub priority: i64,
     pub language: Language,
     pub config: ServerConfig,
+    pub activation: ServerActivation,
 }
 
 mod bundled_codegen {
@@ -834,11 +934,17 @@ pub fn entries(manifest: &ExtensionManifest) -> Vec<ServerEntry> {
             initialization_options: decl.initialization_options.clone(),
             provision: decl.provision.as_ref().map(ProvisionDecl::to_provision),
         };
+        let activation = ServerActivation {
+            additive: decl.additive,
+            workspace_markers: decl.workspace_markers.clone(),
+            package_deps: decl.package_deps.clone(),
+        };
         for id in &lang_ids {
             out.push(ServerEntry {
                 priority: decl.priority,
                 language: Language(intern(id)),
                 config: config.clone(),
+                activation: activation.clone(),
             });
         }
     }
