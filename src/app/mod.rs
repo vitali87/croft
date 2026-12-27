@@ -2231,6 +2231,8 @@ pub struct App {
     /// Keeps the extracted CodeQL sources open here from being deleted by
     /// any croft, by the root that is one or lies in one.
     source_holds: Vec<(PathBuf, codeql::SourceHold)>,
+    /// The same for the root croft was launched in, on its way.
+    launch_hold: Option<crate::jobs::Job<codeql::LaunchHold>>,
     /// Opened explicitly, never inferred by scanning a folder (#1425).
     workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
@@ -2599,6 +2601,13 @@ pub struct App {
     /// Coalesce rapid edits into one private workspace state write (#1049).
     marks_save_due: Option<std::time::Instant>,
     marks_writer: Option<crate::jobs::Job<anyhow::Result<()>>>,
+    /// Hangs up when the last write started is over: a read of the same file
+    /// waits for it.
+    marks_written: Option<std::sync::mpsc::Receiver<()>>,
+    marks_base: saved_marks::MarksBase,
+    early_clears: saved_marks::EarlyClears,
+    /// A debug launch asked for while the saved session was being read.
+    launch_after_marks: Option<saved_marks::ParkedLaunch>,
     /// The tasks backing the open Run Task picker; the picker row `id`
     /// indexes into this list.
     run_tasks: Vec<crate::tasks::Task>,
@@ -3988,6 +3997,9 @@ static DEFER_STARTUP_TERMINAL: std::sync::atomic::AtomicBool =
 
 impl App {
     pub fn new(root: PathBuf) -> Result<Self> {
+        let source_hold = codeql::SourceHold::at_launch(&root)
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
         #[cfg(not(test))]
         let zen = DEFER_STARTUP_TERMINAL.swap(false, std::sync::atomic::Ordering::AcqRel);
         #[cfg(test)]
@@ -4433,6 +4445,7 @@ impl App {
             workspace_loader: workspace_load::loader(),
             lane_launches: Vec::new(),
             source_holds: Vec::new(),
+            launch_hold: None,
             workspace_load: None,
             workspace_file: None,
             git_head_oids: std::collections::BTreeMap::new(),
@@ -4555,6 +4568,10 @@ impl App {
             closed_breakpoints: std::collections::HashMap::new(),
             marks_save_due: None,
             marks_writer: None,
+            marks_written: None,
+            marks_base: Default::default(),
+            early_clears: Default::default(),
+            launch_after_marks: None,
             run_tasks: Vec::new(),
             last_task: None,
             last_task_root: PathBuf::new(),
@@ -5004,8 +5021,15 @@ impl App {
         if !cfg!(test) {
             app.kick_python_interpreter_discovery_for(&root);
         }
-        if let Ok(Some(hold)) = codeql::SourceHold::keep(&root) {
+        if let Some(hold) = source_hold {
             app.source_holds.push((root.clone(), hold));
+        } else {
+            let root = root.clone();
+            app.launch_hold =
+                crate::jobs::Job::spawn("source-hold", crate::jobs::Start::Now, move || {
+                    codeql::SourceHold::behind_link(root)
+                })
+                .ok();
         }
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
@@ -6183,9 +6207,9 @@ pub fn run(
     let mut launch = Some(|app: &mut App| {
         if let Some((session_path, state)) = handoff {
             let left = app.apply_session_state(&state);
-            if app.hold_unrestored_tabs(left) {
-                let _ = std::fs::remove_file(session_path);
-            } else {
+            let held = app.hold_unrestored_tabs(left);
+            app.adopt_handoff_marks(session_path.clone(), state.marks_saved, !held);
+            if !held {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(
                     "Some unsaved xlsx cells could not be restored; the session is kept at {}",
@@ -6429,7 +6453,7 @@ pub fn run(
     // there is no reconnect - the user sees a redraw, not a dropped
     // session. No shell is involved; args are passed as an argv vector.
     if app.pending_reexec {
-        let state = app.capture_session_state();
+        let state = app.capture_handoff();
         let session_path = crate::session_state::handoff_path();
         // Saved once already when the relaunch was armed; this refresh is
         // best-effort, and a failure leaves that copy in place.

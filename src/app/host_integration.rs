@@ -970,7 +970,7 @@ impl App {
         } else {
             crate::session_state::handoff_path()
         };
-        if let Err(e) = self.capture_session_state().save(&path) {
+        if let Err(e) = self.capture_handoff().save(&path) {
             self.status = format!("Relaunch cancelled: could not save the session ({e:#})");
             return;
         }

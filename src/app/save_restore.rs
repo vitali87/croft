@@ -2,6 +2,7 @@
 //! prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the
 //! launch file.
 
+use super::saved_marks::MarkWrite;
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, confirm_width, draw_confirm};
 
@@ -308,7 +309,9 @@ impl App {
     /// unsaved buffer, a merge editor's Result included, since the
     /// relaunch exits at once and the Result exists nowhere else.
     pub fn capture_session_state(&self) -> crate::session_state::SessionState {
-        self.capture_session_state_with(true)
+        let mut state = self.capture_session_state_with(true);
+        self.carry_marks_onto_handoff(&mut state);
+        state
     }
 
     /// `keep_merge_results` false leaves a merge editor's unsaved Result
@@ -558,15 +561,21 @@ impl App {
         };
         // Finish an earlier checkpoint first, so its older marks cannot
         // overwrite the session after a quick edit and quit.
-        if let Some(writer) = self.marks_writer.take() {
-            let _ = writer.wait();
-        }
+        self.finish_marks_writer();
         self.marks_save_due = None;
         self.settle_bookmarks();
         let state = self
             .capture_session_state_with(false)
             .without_unsaved_text();
-        self.mark_snapshot(state).save(&file, false)
+        // Quit before the saved tabs came back: they are still the ones to
+        // reopen, not the blank one shown meanwhile.
+        let unread = matches!(self.saved_session, Some((_, true)));
+        let how = if unread && self.editor.is_blank_initial() {
+            MarkWrite::Marks
+        } else {
+            MarkWrite::Session
+        };
+        self.mark_snapshot(state).save(&file, how)
     }
 
     /// Read the session the last clean exit saved on a thread of its own,
@@ -581,7 +590,13 @@ impl App {
         };
         let root = self.workspace_root().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
+        // Back in a workspace just left, its marks may still be on their way
+        // to the file.
+        let written = self.marks_written.take();
         crate::startup_gate::spawn_after_first_frame(move || {
+            if let Some(written) = written {
+                let _ = written.recv();
+            }
             let path = crate::session_state::saved_path(&dir, &root);
             if let Ok(mut state) = crate::session_state::SessionState::load(&path)
                 && state.is_of(&root)
@@ -605,16 +620,18 @@ impl App {
         let Some((rx, tabs)) = self.saved_session.as_ref() else {
             return false;
         };
-        let state = match rx.try_recv() {
+        let mut state = match rx.try_recv() {
             Ok(state) => state,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.saved_session = None;
-                return false;
+                self.early_clears = Default::default();
+                return self.launch_with_marks_read();
             }
         };
         let tabs = *tabs;
         self.saved_session = None;
+        self.settle_marks_base(&mut state);
         let restore = tabs && self.editor.is_blank_initial();
         if restore && !state.tabs.is_empty() {
             // No unsaved text, so nothing is left over to keep.
@@ -626,9 +643,24 @@ impl App {
                 self.queue_saved_folders(&state.explorer);
             }
             self.restore_bookmarks_everywhere(&state.bookmarks);
+            // The user's own breakpoints win in a file they set one in
+            // meanwhile, also over its unsaved text.
+            let mut state = state;
+            state
+                .breakpoints
+                .retain(|path, _| self.breakpoint_source(path).is_none());
             self.restore_debug_marks(&state);
             self.carry_saved_marks_onto_unsaved_tabs(&state.bookmarks, &state.breakpoints);
         }
+        self.launch_with_marks_read();
+        true
+    }
+
+    fn launch_with_marks_read(&mut self) -> bool {
+        let Some(launch) = self.launch_after_marks.take() else {
+            return false;
+        };
+        launch(self);
         true
     }
 

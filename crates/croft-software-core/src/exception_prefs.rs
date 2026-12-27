@@ -63,6 +63,26 @@ impl ExceptionPrefs {
         }
     }
 
+    /// Put the choices that changed from `base` to `mine` into these.
+    pub fn merge(&mut self, base: &Self, mine: &Self) {
+        if mine.raised != base.raised {
+            self.raised = mine.raised;
+            // As in `set_raised`: the switch covers every language's.
+            self.overrides
+                .retain(|id, _| !THROW_FILTER_IDS.contains(&id.as_str()));
+        }
+        if mine.uncaught != base.uncaught {
+            self.uncaught = mine.uncaught;
+        }
+        for id in base.overrides.keys().chain(mine.overrides.keys()) {
+            let on = mine.overrides.get(id);
+            if on != base.overrides.get(id) {
+                self.overrides.remove(id);
+                self.overrides.extend(on.map(|on| (id.clone(), *on)));
+            }
+        }
+    }
+
     /// Resolve once the adapter has listed the ids it understands. Keep
     /// existing order for active filters and append newly enabled ids in
     /// adapter order. An override from another debugger cannot leak through.
@@ -92,5 +112,35 @@ impl ExceptionPrefs {
             }
         }
         enabled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_merge_takes_only_the_choices_that_changed() {
+        let mut saved = ExceptionPrefs::default();
+        saved.set_filter("uncaught", false);
+        saved.set_filter("cpp_throw", true);
+        saved.set_filter("userUnhandled", true);
+        let mut mine = ExceptionPrefs::default();
+        mine.set_filter("other", true);
+        let mut both = saved.clone();
+        both.merge(&ExceptionPrefs::default(), &mine);
+        assert_eq!(both.uncaught, Some(false));
+        assert_eq!(both.overrides.len(), 3);
+
+        let mut mine = both.clone();
+        mine.set_raised(true);
+        mine.overrides.remove("other");
+        saved.set_filter("objc_throw", true);
+        saved.merge(&both, &mine);
+        assert_eq!(saved.raised, Some(true));
+        assert_eq!(
+            saved.overrides.keys().collect::<Vec<_>>(),
+            ["userUnhandled"]
+        );
     }
 }

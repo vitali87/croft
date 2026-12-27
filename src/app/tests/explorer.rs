@@ -5695,7 +5695,7 @@ fn explorer_undo_reverts_lsp_reference_edits_refreshes_moved_stamps_and_reconcil
     crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
     app.undo_explorer_op();
     crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
-    assert!(guarded.exists());
+    assert!(guarded.exists(), "{}", app.status);
     app.undo_explorer_op();
     assert!(
         app.status.starts_with("Undo failed:"),

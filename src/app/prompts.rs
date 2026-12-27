@@ -1300,7 +1300,7 @@ impl App {
                         self.debug.selected_origin =
                             compound.root.clone().map(|root| (root, compound.source));
                         self.run_debug.selected_config = Some(compound.name.clone());
-                        self.launch_with_unsaved_saved(|app| app.launch_compound(&compound));
+                        self.launch_with_unsaved_saved(move |app| app.launch_compound(&compound));
                     }
                 } else if row.id == "add" {
                     self.open_add_debug_config();
@@ -1321,7 +1321,7 @@ impl App {
                     self.debug.selected_origin = cfg.root.clone().map(|root| (root, cfg.source));
                     self.selected_debug_compound = None;
                     self.run_debug.selected_config = Some(cfg.name.clone());
-                    self.launch_with_unsaved_saved(|app| app.launch_debug_config(&cfg));
+                    self.launch_with_unsaved_saved(move |app| app.launch_debug_config(&cfg));
                 }
             }
             ListPurpose::SessionParticipant => {

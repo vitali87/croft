@@ -157,8 +157,6 @@ pub(super) struct DebugState {
     pub(super) ever_stopped: bool,
     /// Workspace choices applied before the adapter configures the program (#975).
     pub(super) exception_prefs: crate::dap::session::ExceptionPrefs,
-    /// An edit made before the saved session arrives takes precedence.
-    pub(super) exception_prefs_changed: bool,
     /// Panes of stopped sessions (#1032) and when to end the programs still
     /// running in them. Stopping is the adapter's to do; one whose
     /// connection broke never does.
@@ -197,7 +195,6 @@ impl DebugState {
             console_dropped: 0,
             ever_stopped: false,
             exception_prefs: Default::default(),
-            exception_prefs_changed: false,
         }
     }
 }
