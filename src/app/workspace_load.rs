@@ -9,12 +9,15 @@ use crate::python_env::FolderPython;
 use crate::widgets::file_tree::RootListing;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Where a database's source was found or extracted, once the worker knows.
+pub(super) type SourceFolder = std::sync::Arc<std::sync::OnceLock<PathBuf>>;
+
 #[derive(Clone)]
 pub(super) enum Request {
     Root(PathBuf),
     File(PathBuf),
     Add(PathBuf),
-    Codeql(crate::codeql_db::DbEntry),
+    Codeql(crate::codeql_db::DbEntry, SourceFolder),
     /// The folders saved for the open primary root.
     Restore(Vec<PathBuf>),
     /// The folders a launch named: exactly these, whatever is saved.
@@ -122,7 +125,7 @@ impl Current {
             Request::File(path) => Some(path.clone()),
             _ => None,
         };
-        let adding = matches!(request, Request::Add(_) | Request::Codeql(_));
+        let adding = matches!(request, Request::Add(_) | Request::Codeql(..));
         let exact = matches!(request, Request::File(_) | Request::Launch(_));
         let (new_root, folders) = match request {
             Request::Root(path) => {
@@ -139,8 +142,9 @@ impl Current {
                 (folders.next(), folders.collect())
             }
             Request::Add(path) => (None, vec![path]),
-            Request::Codeql(db) => {
+            Request::Codeql(db, found) => {
                 let folder = App::prepare_codeql_source(&db)?;
+                let _ = found.set(folder.clone());
                 if self.roots.iter().any(|root| root == folder) {
                     return Err(format!(
                         "The source of CodeQL database {} is already in the workspace",
@@ -273,7 +277,7 @@ impl App {
         then: Option<AfterLoad>,
     ) {
         let resume = self.workspace_load.take().and_then(|old| {
-            matches!(request, Request::Add(_) | Request::Codeql(_))
+            matches!(request, Request::Add(_) | Request::Codeql(..))
                 .then_some(match old.request {
                     startup @ (Request::Restore(_) | Request::Launch(_)) => Some(startup),
                     _ => old.resume,
@@ -288,12 +292,16 @@ impl App {
         });
     }
 
-    fn ask_for_workspace(&mut self, load: WorkspaceLoad) {
+    fn ask_for_workspace(&mut self, mut load: WorkspaceLoad) {
+        // An earlier attempt may still be at work on the one it was given.
+        if let Request::Codeql(_, found) = &mut load.request {
+            *found = SourceFolder::default();
+        }
         let description = match &load.request {
             Request::Root(path) | Request::File(path) | Request::Add(path) => {
                 path.display().to_string()
             }
-            Request::Codeql(db) => format!("source of CodeQL database {}", db.name),
+            Request::Codeql(db, _) => format!("source of CodeQL database {}", db.name),
             Request::Restore(_) | Request::Launch(_) => String::from("workspace folders"),
         };
         self.close_zoxide_jump();
@@ -364,6 +372,10 @@ impl App {
             return false;
         };
         let resume = load.resume.take();
+        let source = match &load.request {
+            Request::Codeql(_, found) => found.get().cloned(),
+            _ => None,
+        };
         match result {
             Err(why) => self.status = why,
             // A setting saved while the folder was read is newer than the
@@ -380,6 +392,10 @@ impl App {
                     done(self);
                 }
             }
+        }
+        // Only now: a load that was cancelled or replaced changes nothing.
+        if let Some(source) = source.filter(|source| self.roots.iter().any(|root| root == source)) {
+            Self::note_codeql_source_added(&source);
         }
         // What followed may have asked for another workspace already.
         if let Some(request) = resume
