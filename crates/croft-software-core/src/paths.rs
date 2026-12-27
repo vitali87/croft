@@ -323,7 +323,7 @@ pub fn replace_private_no_follow(scratch: &Path, path: &Path, bytes: &[u8]) -> s
 
 /// Create a fresh, unpredictable, owner-only (`0o700`) scratch directory under
 /// `std::env::temp_dir()`. Never adopts a pre-existing path.
-fn create_fresh_private_scratch(prefix: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn create_fresh_private_scratch(prefix: &str) -> std::io::Result<PathBuf> {
     let base = std::env::temp_dir();
     let pid = std::process::id();
     for _ in 0..8 {

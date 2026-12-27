@@ -317,7 +317,7 @@ impl Destination {
 
 enum Step {
     Move {
-        from: Entry,
+        from: Box<Entry>,
         to: Destination,
         prior_stamp: Option<Stamp>,
         prior_trash_stamp: Option<Stamp>,
@@ -428,7 +428,8 @@ impl ExplorerUndoStack {
             .chain(&mut self.redo)
             .flat_map(|op| &mut op.steps)
             .filter_map(|step| match step {
-                Step::Move { from: entry, .. } | Step::Trash(entry) => Some(entry),
+                Step::Move { from, .. } => Some(&mut **from),
+                Step::Trash(entry) => Some(entry),
                 Step::Restore(..) => None,
             })
     }
@@ -512,7 +513,7 @@ impl ExplorerUndoStack {
             moves
                 .into_iter()
                 .map(|m| Step::Move {
-                    from: Entry::new(m.new),
+                    from: Box::new(Entry::new(m.new)),
                     to: Destination::new(m.old),
                     prior_stamp: m.prior_stamp,
                     prior_trash_stamp: m.prior_trash_stamp,
@@ -1010,7 +1011,7 @@ impl App {
                         affected.extend(to.path.parent().map(Path::to_owned));
                         select.push(to.path.clone());
                         Step::Move {
-                            from: Entry::new(to.path.clone()),
+                            from: Box::new(Entry::new(to.path.clone())),
                             to: Destination::new(from.path.clone()),
                             landed: Stamp::landed(
                                 &to.path,
