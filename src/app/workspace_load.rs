@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone)]
 pub(super) enum Request {
     Root(PathBuf),
+    /// A folder typed in Open Folder…, opened under its real name: its saved
+    /// folders and its Open Recent entry are kept under that one (#1498).
+    Folder(PathBuf),
     File(PathBuf),
     Add(PathBuf),
     Codeql(crate::codeql_db::DbEntry),
@@ -103,8 +106,12 @@ impl Current {
         let adding = matches!(request, Request::Add(_) | Request::Codeql(_));
         let exact = matches!(request, Request::File(_) | Request::Launch(_));
         let mut outdated_sources = OutdatedSources::default();
+        let request = match request {
+            Request::Folder(path) => Request::Root(path.canonicalize().unwrap_or(path)),
+            other => other,
+        };
         let (new_root, folders) = match request {
-            Request::Root(path) => {
+            Request::Root(path) | Request::Folder(path) => {
                 let mut saved = crate::workspace::load_folders(&self.folders_path);
                 let folders = saved
                     .remove(&path.display().to_string())
@@ -262,9 +269,10 @@ impl App {
 
     fn ask_for_workspace(&mut self, load: WorkspaceLoad) {
         let description = match &load.request {
-            Request::Root(path) | Request::File(path) | Request::Add(path) => {
-                path.display().to_string()
-            }
+            Request::Root(path)
+            | Request::Folder(path)
+            | Request::File(path)
+            | Request::Add(path) => path.display().to_string(),
             Request::Codeql(db) => format!("source of CodeQL database {}", db.name),
             Request::Restore(_) | Request::Launch(_) => String::from("workspace folders"),
         };

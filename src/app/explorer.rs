@@ -2099,7 +2099,9 @@ impl App {
         // A second jump must not disappear when the previous root finishes.
         if matches!(
             self.workspace_load.as_ref().map(|load| &load.request),
-            Some(WorkspaceRequest::Root(_) | WorkspaceRequest::File(_))
+            Some(
+                WorkspaceRequest::Root(_) | WorkspaceRequest::Folder(_) | WorkspaceRequest::File(_)
+            )
         ) {
             self.cancel_workspace_load();
         }

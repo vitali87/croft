@@ -3404,6 +3404,8 @@ pub struct App {
     path_loader: crate::widgets::file_finder::PathLoader,
     /// Most-recently-used workspace folders and files (`recent.json`, #1498).
     pub(super) recent: crate::recent::RecentList,
+    /// Writes `recent.json` off the UI thread.
+    pub(super) recent_saver: crate::recent::Saver,
     /// Targets backing the currently open **File: Open Recent…** picker
     /// (`(is_folder, path)`), indexed by row `id`.
     pending_recent: Vec<(bool, PathBuf)>,
@@ -4759,6 +4761,7 @@ impl App {
             file_finder: None,
             path_loader: crate::widgets::file_finder::path_loader(),
             recent: crate::recent::RecentList::default(),
+            recent_saver: crate::recent::Saver::default(),
             pending_recent: Vec::new(),
             quick_open_range: None,
             command_palette: None,
@@ -5109,7 +5112,6 @@ impl App {
         if !self.editor.scratch
             && self.tour.is_none()
             && let Some(path) = self.editor.path.clone()
-            && self.recent.files.first() != Some(&path)
         {
             self.record_recent_file(&path);
         }
@@ -6350,6 +6352,11 @@ pub fn run(
     // that dies mid-grace-kill leaves the claude child running.
     crate::pair_host::join_teardowns();
     crate::dap::transport::join_teardowns();
+
+    if let Err(error) = app.recent_saver.finish(Duration::from_secs(2)) {
+        app.exit_notes
+            .push(format!("could not save Open Recent: {error}"));
+    }
 
     // What croft could not do on the way out, said once the shell is the
     // user's again (#862).
