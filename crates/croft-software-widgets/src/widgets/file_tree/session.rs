@@ -70,11 +70,12 @@ impl FileTree {
             // Stamp before each read, even through compact chains. This
             // avoids a second listing on the first fallback watcher poll
             // without hiding a change made during the directory read.
-            let mut observe = |path: &Path| {
+            let mut list = |path: &Path| {
                 stamps.insert(
                     path.to_path_buf(),
                     path.metadata().and_then(|m| m.modified()).ok(),
                 );
+                super::listing::list_directory(&scratch.root, path, &scratch.exclude, None)
             };
             for mut row in branches {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -90,8 +91,9 @@ impl FileTree {
                     row.symlink = Some(LinkState::Linked);
                 }
                 let path = row.path.clone();
-                let branch = scratch.restored_branch(row, &saved.expanded, &mut observe);
-                expanded.insert(path, branch);
+                if let Ok(branch) = scratch.restored_branch(row, &saved.expanded, &mut list) {
+                    expanded.insert(path, branch);
+                }
             }
             RestoredFolders {
                 expanded,

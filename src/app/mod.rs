@@ -6187,8 +6187,16 @@ pub fn run(
     let mut launch = Some(|app: &mut App| {
         if let Some((session_path, state)) = handoff {
             let left = app.apply_session_state(&state);
+            let folders_saved = app.save_pending_folders();
             let held = app.hold_unrestored_tabs(left);
-            app.adopt_handoff_marks(session_path.clone(), &state, !held);
+            let spent = held && folders_saved.is_ok();
+            app.adopt_handoff_marks(session_path.clone(), &state, !spent);
+            if let Err(e) = folders_saved {
+                app.status = format!(
+                    "Could not save the open folders ({e:#}); the session is kept at {}",
+                    session_path.display()
+                );
+            }
             if !held {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(
