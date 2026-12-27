@@ -63,14 +63,6 @@ enum Save {
     },
 }
 
-/// Older extractions of a CodeQL database's source, and the open roots that
-/// are real folders by the very path they were opened by.
-#[derive(Default)]
-pub(super) struct OutdatedSources {
-    pub(super) folders: Vec<PathBuf>,
-    pub(super) real_roots: Vec<PathBuf>,
-}
-
 pub(super) struct Prepared {
     primary: Option<Primary>,
     extra: Vec<(RootListing, FolderPython)>,
@@ -78,7 +70,6 @@ pub(super) struct Prepared {
     /// Folders that are there but could not be read.
     unreadable: Vec<String>,
     save: Save,
-    outdated_sources: OutdatedSources,
     snippets: crate::snippets::SnippetSet,
     watch: crate::config_sync::ConfigWatch,
     adding: bool,
@@ -103,25 +94,9 @@ pub(super) struct Current {
     python_default: Option<PathBuf>,
 }
 
-/// Why no workspace was prepared, and what it leaves to clean up.
-#[derive(Default)]
-pub(super) struct Refused {
-    why: String,
-    outdated_sources: OutdatedSources,
-}
-
-impl From<String> for Refused {
-    fn from(why: String) -> Self {
-        Self {
-            why,
-            ..Self::default()
-        }
-    }
-}
-
 /// Repeated attempts against a stuck mount leave a bounded number of
 /// blocked system calls. Only the newest answer can reach the live UI.
-pub(super) type Loader = Latest<(Current, Request), Result<Prepared, Refused>>;
+pub(super) type Loader = Latest<(Current, Request), Result<Prepared, String>>;
 
 pub(super) fn loader() -> Loader {
     Latest::new(
@@ -131,7 +106,7 @@ pub(super) fn loader() -> Loader {
 }
 
 impl Current {
-    fn prepare(mut self, request: Request, stop: &AtomicBool) -> Result<Prepared, Refused> {
+    fn prepare(mut self, request: Request, stop: &AtomicBool) -> Result<Prepared, String> {
         let check = || {
             if stop.load(Ordering::Relaxed) {
                 Err(String::from("Workspace load cancelled"))
@@ -154,7 +129,6 @@ impl Current {
         };
         let adding = matches!(request, Request::Add(_) | Request::Codeql(_));
         let exact = matches!(request, Request::File(_) | Request::Launch(_));
-        let mut outdated_sources = OutdatedSources::default();
         let request = match request {
             Request::Folder(path) => Request::Root(path.canonicalize().unwrap_or(path)),
             other => other,
@@ -175,26 +149,12 @@ impl Current {
             }
             Request::Add(path) => (None, vec![path]),
             Request::Codeql(db) => {
-                let (folder, outdated) = App::prepare_codeql_source(&db)?;
-                // Asked of the file system here, off the UI thread.
-                outdated_sources = OutdatedSources {
-                    folders: outdated,
-                    real_roots: self
-                        .roots
-                        .iter()
-                        .chain([folder.as_path()])
-                        .filter(|root| root.canonicalize().is_ok_and(|real| real == *root))
-                        .map(Path::to_path_buf)
-                        .collect(),
-                };
+                let folder = App::prepare_codeql_source(&db)?;
                 if self.roots.iter().any(|root| root == folder) {
-                    return Err(Refused {
-                        why: format!(
-                            "The source of CodeQL database {} is already in the workspace",
-                            db.name
-                        ),
-                        outdated_sources,
-                    });
+                    return Err(format!(
+                        "The source of CodeQL database {} is already in the workspace",
+                        db.name
+                    ));
                 }
                 (None, vec![folder])
             }
@@ -207,14 +167,14 @@ impl Current {
         let mut source_holds = Vec::new();
         let primary = if let Some(path) = new_root {
             check()?;
-            if let Some(hold) = SourceHold::keep(&path)? {
+            if let Some(hold) = SourceHold::keep(&path) {
                 source_holds.push((path.clone(), hold));
             }
             if !path.is_dir() {
                 if workspace_file.is_some() {
-                    return Err(format!("Workspace file: missing folder {}", path.display()).into());
+                    return Err(format!("Workspace file: missing folder {}", path.display()));
                 }
-                return Err(format!("Not a folder: {}", path.display()).into());
+                return Err(format!("Not a folder: {}", path.display()));
             }
             // The first read says which files the settings come from. They
             // are stamped, then read for good, so that an edit made during
@@ -256,14 +216,7 @@ impl Current {
         let mut unreadable = Vec::new();
         for path in folders {
             check()?;
-            let hold = match SourceHold::keep(&path) {
-                Ok(hold) => hold,
-                Err(why) if adding => return Err(why.into()),
-                Err(why) => {
-                    unreadable.push(why);
-                    continue;
-                }
-            };
+            let hold = SourceHold::keep(&path);
             let listing =
                 match RootListing::read(path.clone(), Some(self.roots.primary()), &self.exclude) {
                     Ok(folder) => folder,
@@ -276,7 +229,7 @@ impl Current {
                         ) =>
                     {
                         if adding {
-                            return Err(format!("Not a folder: {}", path.display()).into());
+                            return Err(format!("Not a folder: {}", path.display()));
                         }
                         remove.push(path);
                         continue;
@@ -285,7 +238,7 @@ impl Current {
                     Err(e) => {
                         let why = format!("Could not open {}: {e}", path.display());
                         if adding {
-                            return Err(why.into());
+                            return Err(why);
                         }
                         unreadable.push(why);
                         continue;
@@ -301,7 +254,7 @@ impl Current {
                 source_holds.extend(hold.map(|hold| (listing.path.clone(), hold)));
                 extra.push((listing, python));
             } else if adding {
-                return Err(String::from("Folder is already in the workspace").into());
+                return Err(String::from("Folder is already in the workspace"));
             }
         }
         check()?;
@@ -321,7 +274,6 @@ impl Current {
                 Save::Change { add, remove, read }
             },
             unreadable,
-            outdated_sources,
             snippets,
             watch,
             adding,
@@ -416,10 +368,10 @@ impl App {
         if crate::startup_gate::first_frame_pending() {
             return false;
         }
-        let held = self.poll_launch_hold();
+        self.poll_launch_hold();
         let result = match self.workspace_loader.poll() {
-            Poll::Pending => return held,
-            Poll::Died => Err(String::from("Workspace loader stopped").into()),
+            Poll::Pending => return false,
+            Poll::Died => Err(String::from("Workspace loader stopped")),
             Poll::Done(outcome) => outcome,
         };
         self.finish_workspace_load(result)
@@ -427,43 +379,31 @@ impl App {
 
     /// Take the hold on the root croft was launched in, if it is an extracted
     /// source and still the root.
-    fn poll_launch_hold(&mut self) -> bool {
+    fn poll_launch_hold(&mut self) {
         let Some(job) = self.launch_hold.take() else {
-            return false;
+            return;
         };
         let (root, hold) = match job.poll() {
             Poll::Pending => {
                 self.launch_hold = Some(job);
-                return false;
+                return;
             }
-            Poll::Died => return false,
+            Poll::Died => return,
             Poll::Done(done) => done,
         };
         if self.workspace_root() != root {
-            return false;
+            return;
         }
-        match hold {
-            Ok(hold) => {
-                self.source_holds.extend(hold.map(|hold| (root, hold)));
-                false
-            }
-            Err(why) => {
-                self.status = format!("{why}: open another folder");
-                true
-            }
-        }
+        self.source_holds.extend(hold.map(|hold| (root, hold)));
     }
 
-    pub(super) fn finish_workspace_load(&mut self, result: Result<Prepared, Refused>) -> bool {
+    pub(super) fn finish_workspace_load(&mut self, result: Result<Prepared, String>) -> bool {
         let Some(mut load) = self.workspace_load.take() else {
             return false;
         };
         let resume = load.resume.take();
         match result {
-            Err(refused) => {
-                self.status = refused.why;
-                self.drop_outdated_sources(refused.outdated_sources);
-            }
+            Err(why) => self.status = why,
             // A setting saved while the folder was read is newer than the
             // prepared ones. Installing those would undo it, and the watch
             // passes over croft's own saves, so nothing would correct it.
@@ -567,83 +507,6 @@ impl App {
             Save::Change { add, remove, read } => {
                 self.change_saved_folders(&add, &remove, Some(&read));
             }
-        }
-        self.drop_outdated_sources(ready.outdated_sources);
-    }
-
-    /// Drop older extractions of a CodeQL database's source, unless a root is
-    /// one of them or lies within one. All of them stay while a root is open
-    /// that is not known to be a real folder: a link can be pointed at an
-    /// extraction at any time. One that another croft has open stays too
-    /// ([`SourceHold`]). Each moves away first, here where roots are
-    /// opened and closed, so no workspace can open one that is being deleted.
-    /// [`delete_moved`] then looks at the roots again.
-    pub(super) fn drop_outdated_sources(&mut self, outdated: OutdatedSources) {
-        let open = self.roots.as_slice();
-        if !open.iter().all(|root| outdated.real_roots.contains(root)) {
-            return;
-        }
-        let moved: Vec<Moved> = outdated
-            .folders
-            .into_iter()
-            .filter(|path| !open.iter().any(|root| root.starts_with(path)))
-            .filter_map(|path| {
-                let hold = SourceHold::take(&path)?;
-                // Moved already by a croft that ended before it was deleted.
-                if path.extension().is_some_and(|ext| ext == "outdated") {
-                    return Some(Moved {
-                        away: path,
-                        from: None,
-                        _hold: hold,
-                    });
-                }
-                // Its own name each time: one moved before may still be there.
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let mut name = path.file_name()?.to_os_string();
-                name.push(format!(".{}-{id}.outdated", std::process::id()));
-                let away = path.with_file_name(name);
-                std::fs::rename(&path, &away).ok()?;
-                Some(Moved {
-                    away,
-                    from: Some(path),
-                    _hold: hold,
-                })
-            })
-            .collect();
-        if moved.is_empty() {
-            return;
-        }
-        // What croft's exit cuts short is swept the next time.
-        let open = open.to_vec();
-        let _ = std::thread::Builder::new()
-            .name(String::from("remove-folders"))
-            .spawn(move || delete_moved(moved, &open));
-    }
-}
-
-/// An outdated extraction under the name it waits for its deletion with.
-struct Moved {
-    away: PathBuf,
-    /// The name it had, unless an earlier run moved it.
-    from: Option<PathBuf>,
-    /// No croft can open it meanwhile, by this name or the old one.
-    _hold: SourceHold,
-}
-
-/// Delete extractions that were moved away, unless one of the `open` roots,
-/// all real folders when they were opened, no longer is one. Another program
-/// may have put a link into an extraction in its place. That link leads
-/// nowhere since the move, and none made later can lead there, so this look
-/// cannot come too early: everything moves back and stays.
-fn delete_moved(moved: Vec<Moved>, open: &[PathBuf]) {
-    let real = |root: &PathBuf| root.canonicalize().is_ok_and(|path| path == *root);
-    let unchanged = open.iter().all(real);
-    for Moved { away, from, _hold } in moved {
-        if unchanged {
-            let _ = std::fs::remove_dir_all(away);
-        } else if let Some(from) = from {
-            let _ = std::fs::rename(away, from);
         }
     }
 }

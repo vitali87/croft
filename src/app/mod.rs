@@ -2231,7 +2231,7 @@ pub struct App {
     /// any croft, by the root that is one or lies in one.
     source_holds: Vec<(PathBuf, codeql::SourceHold)>,
     /// The same for the root croft was launched in, on its way.
-    launch_hold: Option<crate::jobs::Job<codeql::LaunchHold>>,
+    launch_hold: Option<crate::jobs::Job<(PathBuf, Option<codeql::SourceHold>)>>,
     /// Opened explicitly, never inferred by scanning a folder (#1425).
     workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
@@ -3982,9 +3982,6 @@ static DEFER_STARTUP_TERMINAL: std::sync::atomic::AtomicBool =
 
 impl App {
     pub fn new(root: PathBuf) -> Result<Self> {
-        let source_hold = codeql::SourceHold::at_launch(&root)
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
         #[cfg(not(test))]
         let zen = DEFER_STARTUP_TERMINAL.swap(false, std::sync::atomic::Ordering::AcqRel);
         #[cfg(test)]
@@ -4999,16 +4996,14 @@ impl App {
         if !cfg!(test) {
             app.kick_python_interpreter_discovery_for(&root);
         }
-        if let Some(hold) = source_hold {
-            app.source_holds.push((root.clone(), hold));
-        } else {
-            let root = root.clone();
-            app.launch_hold =
-                crate::jobs::Job::spawn("source-hold", crate::jobs::Start::Now, move || {
-                    codeql::SourceHold::behind_link(root)
-                })
-                .ok();
-        }
+        // Looked up on a thread of its own: the folder may be on a slow mount.
+        let held = root.clone();
+        app.launch_hold =
+            crate::jobs::Job::spawn("source-hold", crate::jobs::Start::Now, move || {
+                let hold = codeql::SourceHold::keep(&held);
+                (held, hold)
+            })
+            .ok();
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
         Ok(app)
