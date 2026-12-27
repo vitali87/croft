@@ -46,12 +46,12 @@ enum Save {
     },
 }
 
-/// Older extractions of a CodeQL database's source, and the real folder of
-/// each root that was open when they were looked up.
+/// Older extractions of a CodeQL database's source, and the open roots that
+/// are real folders by the very path they were opened by.
 #[derive(Default)]
 pub(super) struct OutdatedSources {
     pub(super) folders: Vec<PathBuf>,
-    pub(super) roots: Vec<(PathBuf, PathBuf)>,
+    pub(super) real_roots: Vec<PathBuf>,
 }
 
 pub(super) struct Prepared {
@@ -120,17 +120,15 @@ impl Current {
             Request::Add(path) => (None, vec![path]),
             Request::Codeql(db) => {
                 let (folder, outdated) = App::prepare_codeql_source(&db, &self.roots)?;
-                // Asked of the file system here, off the UI thread. A root
-                // that cannot be resolved stays out, and its absence keeps
-                // every extraction.
-                let real = |root: &Path| Some((root.to_path_buf(), root.canonicalize().ok()?));
+                // Asked of the file system here, off the UI thread.
                 outdated_sources = OutdatedSources {
                     folders: outdated,
-                    roots: self
+                    real_roots: self
                         .roots
                         .iter()
                         .chain([folder.as_path()])
-                        .filter_map(real)
+                        .filter(|root| root.canonicalize().is_ok_and(|real| real == *root))
+                        .map(Path::to_path_buf)
                         .collect(),
                 };
                 (None, vec![folder])
@@ -422,21 +420,19 @@ impl App {
     }
 
     /// Drop older extractions of a CodeQL database's source, unless a root is
-    /// one of them or lies within one, by whatever name it was opened. Each
-    /// moves away first, here where roots are opened and closed, so no
-    /// workspace can open one that is being deleted.
+    /// one of them or lies within one. All of them stay while a root is open
+    /// that is not known to be a real folder: a link can be pointed at an
+    /// extraction at any time. Each moves away first, here where roots are
+    /// opened and closed, so no workspace can open one that is being deleted.
     pub(super) fn drop_outdated_sources(&mut self, outdated: OutdatedSources) {
-        let OutdatedSources { folders, roots } = outdated;
-        if !self
-            .roots
-            .iter()
-            .all(|open| roots.iter().any(|(root, _)| root == open))
-        {
+        let open = self.roots.as_slice();
+        if !open.iter().all(|root| outdated.real_roots.contains(root)) {
             return;
         }
-        let moved: Vec<PathBuf> = folders
+        let moved: Vec<PathBuf> = outdated
+            .folders
             .into_iter()
-            .filter(|path| !roots.iter().any(|(_, real)| real.starts_with(path)))
+            .filter(|path| !open.iter().any(|root| root.starts_with(path)))
             .filter_map(|path| {
                 let mut name = path.file_name()?.to_os_string();
                 name.push(".outdated");

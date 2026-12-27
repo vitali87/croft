@@ -2302,26 +2302,32 @@ fn a_folder_added_during_startup_keeps_the_saved_ones() {
 fn an_outdated_codeql_source_stays_while_it_is_open() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let [linked, open, closed] = ["db-0", "db-1", "db-2"].map(|name| root.join(name));
+    let [work, open, closed] = ["work", "db-1", "db-2"].map(|name| root.join(name));
     let inside = open.join("sub");
-    for dir in [&linked, &inside, &closed] {
+    for dir in [&work, &inside, &closed] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    // The primary root keeps the name it was opened by, here a link.
-    let work = root.join("work");
-    std::os::unix::fs::symlink(&linked, &work).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&work, &link).unwrap();
+    let outdated = |real_roots: &[&PathBuf]| workspace_load::OutdatedSources {
+        folders: vec![open.clone(), closed.clone()],
+        real_roots: real_roots.iter().map(|root| (*root).clone()).collect(),
+    };
+    // The primary root keeps the name it was opened by. As a link it can come
+    // to lead into an extraction after anyone looked, so nothing is dropped.
+    let mut linked = App::new(link.clone()).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&closed, &link).unwrap();
+    linked.drop_outdated_sources(outdated(&[&work]));
+    assert!(open.is_dir() && closed.is_dir());
+
     let mut app = App::new(work.clone()).unwrap();
     app.add_workspace_folder(inside.clone());
     app.settle_workspace_load();
-    let roots = vec![(work, linked.clone()), (inside.clone(), inside.clone())];
-    let outdated = |roots: &[_]| workspace_load::OutdatedSources {
-        folders: vec![linked.clone(), open.clone(), closed.clone()],
-        roots: roots.to_vec(),
-    };
-    app.drop_outdated_sources(outdated(&roots[..1]));
+    app.drop_outdated_sources(outdated(&[&work]));
     assert!(closed.is_dir(), "a root opened since is unknown: keep all");
-    app.drop_outdated_sources(outdated(&roots));
-    assert!(linked.is_dir() && inside.is_dir() && !closed.exists());
+    app.drop_outdated_sources(outdated(&[&work, &inside]));
+    assert!(inside.is_dir() && !closed.exists());
     crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the deletion", || {
         !root.join("db-2.outdated").exists()
     });
