@@ -578,14 +578,15 @@ pub fn resolve_execution_plan(root: Task, tasks: &[Task]) -> Result<Vec<TaskPlan
         task: &'a Task,
         next: usize,
         deps: Vec<usize>,
-        // The preceding sibling of this branch in a sequential group.
-        after: Option<usize>,
+        // What the whole branch waits for: the preceding siblings in each
+        // sequential group it is in, its ancestors' included.
+        after: Vec<usize>,
     }
     let mut stack = vec![Visit {
         task: &root,
         next: 0,
         deps: Vec::new(),
-        after: None,
+        after: Vec::new(),
     }];
     let mut finished = std::collections::HashMap::<&str, usize>::new();
     let mut visiting = BTreeSet::from([root.label.as_str()]);
@@ -612,10 +613,12 @@ pub fn resolve_execution_plan(root: Task, tasks: &[Task]) -> Result<Vec<TaskPlan
             }
             // Delay the whole subtree, including the next sibling's own
             // prerequisites, until the previous one has succeeded.
-            let after = match parent.task.depends_order() {
-                DependsOrder::Sequence => parent.deps.last().copied().or(parent.after),
-                DependsOrder::Parallel => parent.after,
-            };
+            let mut after = parent.after.clone();
+            if parent.task.depends_order() == DependsOrder::Sequence {
+                // All of them: one planned earlier for another branch does
+                // not wait for the siblings before it.
+                after.extend(&parent.deps);
+            }
             stack.push(Visit {
                 task: child,
                 next: 0,
@@ -626,10 +629,10 @@ pub fn resolve_execution_plan(root: Task, tasks: &[Task]) -> Result<Vec<TaskPlan
         }
         let mut node = stack.pop().expect("current visit");
         visiting.remove(node.task.label.as_str());
-        if let Some(before) = node.after
-            && !node.deps.contains(&before)
-        {
-            node.deps.push(before);
+        for before in node.after {
+            if !node.deps.contains(&before) {
+                node.deps.push(before);
+            }
         }
         finished.insert(&node.task.label, plan.len());
         plan.push(TaskPlanNode {
@@ -3892,6 +3895,12 @@ after:
             {"label":"generate","command":"echo generate"},
             {"label":"compile","dependsOn":"generate","command":"echo compile"},
             {"label":"test","dependsOn":["lint","compile"],"command":"echo test"},
+            {"label":"check","dependsOn":"generate","command":"echo check"},
+            {"label":"assets","command":"echo assets"},
+            {"label":"bundle","dependsOn":["generate","assets"],"dependsOrder":"sequence","command":"echo bundle"},
+            {"label":"ship","dependsOn":["check","bundle"],"dependsOrder":"sequence"},
+            {"label":"last","command":"echo last"},
+            {"label":"shared","dependsOn":["check","generate","last"],"dependsOrder":"sequence"},
             {"label":"bad","command":"echo bad","dependsOn":["lint",{"unknown":"oops"}]},
             {"label":"bad order","command":"echo bad","dependsOn":"lint","dependsOrder":"other"},
             {"label":"bad env","command":"echo ok","options":{"env":{"A":"${notSupported}"}}},
@@ -3903,6 +3912,16 @@ after:
         let plan = resolve_execution_plan(find("test").clone(), &tasks).unwrap();
         assert_eq!(plan[1].task.label, "generate");
         assert_eq!(plan[1].deps, [0]);
+        // A prerequisite another branch already ran opens no gate: `assets`
+        // still waits for `check`, which comes before the whole of `bundle`,
+        // and `last` for `check` beyond the shared `generate`.
+        for (name, waiting) in [("ship", "assets"), ("shared", "last")] {
+            let plan = resolve_execution_plan(find(name).clone(), &tasks).unwrap();
+            let at = |label: &str| plan.iter().position(|n| n.task.label == label).unwrap();
+            let deps = &plan[at(waiting)].deps;
+            assert!(deps.contains(&at("check")), "{waiting}: {deps:?}");
+            assert!(deps.contains(&at("generate")), "{waiting}: {deps:?}");
+        }
         for (name, key) in [
             ("bad", "dependsOn"),
             ("bad order", "dependsOrder"),
