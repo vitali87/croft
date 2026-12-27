@@ -150,13 +150,13 @@ impl Current {
             Request::Add(path) => (None, vec![path]),
             Request::Codeql(db, found) => {
                 let folder = App::prepare_codeql_source(&db)?;
-                let _ = found.set(folder.clone());
                 if self.roots.iter().any(|root| root == folder) {
                     return Err(format!(
                         "The source of CodeQL database {} is already in the workspace",
                         db.name
                     ));
                 }
+                let _ = found.set(folder.clone());
                 (None, vec![folder])
             }
             Request::Restore(folders) | Request::Launch(folders) => (None, folders),

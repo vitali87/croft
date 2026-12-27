@@ -1212,13 +1212,26 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         // A result opens in the source of the archive that is there now, also
         // when that is the first one again.
         let opened = |app: &App| {
-            if let Some(note) = &app.codeql_jobs.source_note {
-                note.wait();
-            }
             app.codeql_source_file(Path::new("/proj/main.go"), Some(&zip_db))
                 .unwrap()
         };
         std::fs::write(extracted.join("later.txt"), "newer").unwrap();
+        // The next croft reads it from the notes on disk.
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the note of the added source",
+            || {
+                let known = std::mem::take(&mut app.codeql_jobs.sources_added);
+                let noted = opened(&app) == fresh.join("proj/main.go");
+                app.codeql_jobs.sources_added = known;
+                noted
+            },
+        );
+        // From here on no note gets to disk, and results open right all the
+        // same.
+        let (stuck, _requests) = std::sync::mpsc::channel();
+        let (_answers, none) = std::sync::mpsc::channel();
+        app.codeql_jobs.source_notes = Some(crate::jobs::Worker::from_channels(stuck, none));
         assert_eq!(opened(&app), fresh.join("proj/main.go"));
         write_zip(
             &zip_db.join("src.zip"),
@@ -1230,6 +1243,16 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.handle_codeql_key(w);
         app.settle_workspace_load();
         std::fs::write(fresh.join("later.txt"), "newer").unwrap();
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // A source already in the workspace is not added again.
+        write_zip(
+            &zip_db.join("src.zip"),
+            &[("proj/main.go", b"package main // v2\n")],
+        );
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        app.settle_workspace_load();
+        assert!(app.status.contains("already in"), "{}", app.status);
         assert_eq!(opened(&app), extracted.join("proj/main.go"));
         // An extraction whose load was cancelled is not the one they open in.
         let v3: &[(&str, &[u8])] = &[("proj/main.go", b"package main // v3\n")];
@@ -1260,6 +1283,13 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
             App::check_codeql_source_is_current(&db, &dir.join("proj/main.go")).is_ok()
         };
         assert!(current(&cancelled) && !current(&extracted));
+        // Preparing an archive another croft has just added leaves its note.
+        std::fs::remove_dir_all(&cancelled).unwrap();
+        let note = cancelled.with_added_extension("added");
+        std::fs::write(&note, "7").unwrap();
+        App::prepare_codeql_source(&db).unwrap();
+        assert!(cancelled.is_dir());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "7");
         assert!(!current(&fresh.canonicalize().unwrap()));
         assert!(current(tmp));
 
