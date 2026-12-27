@@ -771,15 +771,25 @@ impl App {
                 );
             }
             InputPurpose::CreateTagMessage { name } => {
+                // Keep what was typed until the tag can be made.
+                if self.git_net_busy() {
+                    return;
+                }
                 self.close_input_prompt();
-                let message = (!value.is_empty()).then_some(value.as_str());
-                let r = crate::git::create_tag(&self.scm_root(), &name, message);
-                self.run_scm_op("tag", r, "Created tag", "Create tag");
+                self.spawn_scm_op("tag", "Created tag", "Create tag", move |root| {
+                    let message = (!value.is_empty()).then_some(value.as_str());
+                    crate::git::create_tag(root, &name, message)
+                });
             }
             InputPurpose::CreateTagAt { target } => {
+                // Keep what was typed until the tag can be made.
+                if self.git_net_busy() {
+                    return;
+                }
                 self.close_input_prompt();
-                let r = crate::git::create_tag_at(&self.scm_root(), &value, &target);
-                self.run_scm_op("tag (at)", r, "Created tag", "Create tag");
+                self.spawn_scm_op("tag (at)", "Created tag", "Create tag", move |root| {
+                    crate::git::create_tag_at(root, &value, &target)
+                });
             }
             InputPurpose::DeleteRemoteTag { root, remote, name } => {
                 self.close_input_prompt();

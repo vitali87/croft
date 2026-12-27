@@ -188,6 +188,9 @@ pub fn conflict_summary(output: &str) -> Option<String> {
 /// it ([`with_listed_files`]), then [`summary_line`]. Failing all of those,
 /// the first line, so a refusal always says something.
 pub fn error_line(err: &str) -> String {
+    if err.contains("gpg failed to sign") || err.contains("gpg: signing failed") {
+        return "gpg failed to sign the data. Try GUI pinentry or cache the passphrase in gpg-agent.".into();
+    }
     if let Some(conflicts) = conflict_summary(err) {
         return conflicts;
     }
