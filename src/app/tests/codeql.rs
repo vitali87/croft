@@ -1187,7 +1187,21 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         assert!(has_root(&app, &extracted));
         assert!(extracted.join("mine.txt").exists());
 
-        // Replacing `src.zip` extracts afresh and removes the stale extraction.
+        // Replacing `src.zip` extracts afresh and removes the stale extraction,
+        // but not what a link in the cache leads to.
+        let prefix = crate::codeql_db::source_cache_prefix(&zip_db.canonicalize().unwrap());
+        assert!(
+            extracted
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix),
+            "precondition"
+        );
+        let linked = tmp.join("not-in-the-cache");
+        std::fs::create_dir(&linked).unwrap();
+        let link = App::codeql_source_cache_dir().join(format!("{prefix}link"));
+        std::os::unix::fs::symlink(&linked, link).unwrap();
         app.remove_workspace_folder(extracted.canonicalize().unwrap());
         write_zip(
             &zip_db.join("src.zip"),
@@ -1209,6 +1223,20 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         );
         assert!(has_root(&app, &fresh));
         assert!(!extracted.exists(), "the stale extraction is removed");
+        assert!(linked.is_dir());
+
+        // One left behind goes the next time, also when nothing is added.
+        std::fs::create_dir(&extracted).unwrap();
+        app.set_sidebar_view(SidebarView::CodeQL);
+        app.focus = Pane::Tree;
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        app.settle_workspace_load();
+        assert_eq!(
+            app.status,
+            "The source of CodeQL database zipped is already in the workspace"
+        );
+        assert!(!extracted.exists());
 
         select_codeql_database(&mut app, 2);
         app.handle_codeql_key(w);

@@ -73,6 +73,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.drain_agent_events",
     "app.drain_fleet_results",
     "app.flush_terminal_session",
+    "app.poll_recent_saver",
     "app.tick_auto_save",
     "app.tick_hot_exit",
     "app.sync_output_panel",

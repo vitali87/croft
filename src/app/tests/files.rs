@@ -4841,8 +4841,9 @@ fn open_file_and_open_folder_commands_work_outside_workspace() {
     use crate::widgets::command_palette::Command;
 
     let tmp = tempfile::tempdir().unwrap();
-    let ws = tmp.path().join("ws");
-    let other = tmp.path().join("other");
+    let base = tmp.path().canonicalize().unwrap();
+    let ws = base.join("ws");
+    let other = base.join("other");
     let at_dir = other.join("@scope");
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::create_dir_all(&at_dir).unwrap();
@@ -4885,6 +4886,44 @@ fn open_file_and_open_folder_commands_work_outside_workspace() {
     assert_eq!(app.workspace_root(), other.as_path());
 }
 
+/// #1498: a folder opened through a link opens under its real name, so the
+/// folders saved with it come back and Open Recent keeps that name.
+#[cfg(unix)]
+#[test]
+fn open_folder_through_a_link_restores_the_real_folders_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let [ws, real, extra] = ["ws", "real", "extra"].map(|name| {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    let alias = base.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let mut app = App::new(ws).unwrap();
+    app.workspace_folders_path = base.join("workspace_folders.json");
+    crate::workspace::save_folders_for_root(
+        &app.workspace_folders_path,
+        &real.display().to_string(),
+        vec![extra.clone()],
+    )
+    .unwrap();
+    app.run_command(crate::widgets::command_palette::Command::OpenFolder);
+    app.file_finder
+        .as_mut()
+        .unwrap()
+        .set_query(&alias.display().to_string());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    settle_path_completion(&mut app);
+    app.settle_workspace_load();
+
+    assert_eq!(app.workspace_root(), real.as_path());
+    assert!(app.roots.iter().any(|root| root == extra), "{}", app.status);
+    assert_eq!(app.recent.folders.first(), Some(&real));
+}
+
 /// #1498: File: Open Recent… persists recent folders and files across
 /// instances, re-roots or opens selections, and Ctrl+R respects Explorer
 /// rename and Vim redo.
@@ -4912,6 +4951,9 @@ fn open_recent_persists_across_launches_and_ctrl_r_respects_clashes() {
     app1.sync_open_file_poll_mtime();
     app1.change_workspace_root(ws2.clone());
     app1.settle_workspace_load();
+    app1.recent_saver
+        .finish(std::time::Duration::from_secs(20))
+        .unwrap();
     assert!(cfg.join("recent.json").is_file());
 
     // Second instance loads recent.json and sees ws2, ws1, and f1.
