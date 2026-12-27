@@ -73,6 +73,7 @@ fn diffing_a_lane_refuses_without_base_and_drops_on_root_switch() {
             branch: String::from("agent/fix"),
             agent: None,
             base: None,
+            launch_owed: false,
         },
     );
     app.diff_worktree_lane();
@@ -87,6 +88,7 @@ fn diffing_a_lane_refuses_without_base_and_drops_on_root_switch() {
             branch: String::from("agent/fix"),
             agent: None,
             base: Some(String::from("main")),
+            launch_owed: false,
         },
     );
     app.diff_worktree_lane();
@@ -2800,6 +2802,7 @@ fn worktree_lane_session_restore_local_and_respawn() {
                 branch: String::from("agent/gone"),
                 agent: None,
                 base: None,
+                launch_owed: false,
             }),
         }],
         active: 0,
@@ -2830,6 +2833,7 @@ fn worktree_lane_session_restore_local_and_respawn() {
                     branch: String::from("agent/fix-login"),
                     agent: None,
                     base: None,
+                    launch_owed: false,
                 }),
             },
         ],
@@ -2854,6 +2858,7 @@ fn worktree_lane_session_restore_local_and_respawn() {
         branch: String::from("agent/fix-login"),
         agent: Some(String::from(agent)),
         base: None,
+        launch_owed: false,
     };
     let respawn_rec = crate::terminal_session::SessionRecord {
         panes: vec![
@@ -2888,6 +2893,7 @@ fn worktree_lane_session_restore_local_and_respawn() {
                     branch: String::from("agent/gone"),
                     agent: Some(String::from("probe-c")),
                     base: None,
+                    launch_owed: false,
                 }),
             },
         ],
@@ -3203,6 +3209,7 @@ fn lane_root_badges_seat_precedence_and_duplicate_branch_disambiguation() {
             branch: String::from("agent/fix-login"),
             agent: None,
             base: None,
+            launch_owed: false,
         },
     );
     app.terminals.push(plain);
@@ -3246,6 +3253,7 @@ fn lane_root_badges_seat_precedence_and_duplicate_branch_disambiguation() {
                 branch: String::from("agent/fix"),
                 agent: None,
                 base: None,
+                launch_owed: false,
             },
         );
     }

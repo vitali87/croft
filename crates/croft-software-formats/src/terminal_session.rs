@@ -36,6 +36,10 @@ pub struct LaneRecord {
     /// outlives the session that made the lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// Its agent waited for the lane's folder to open when this was saved, so
+    /// the pane's shell may not have been given the launch line (#3121).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_owed: bool,
 }
 
 /// One pane to bring back.
@@ -206,6 +210,7 @@ mod tests {
             // A real base, so the round-trip below proves the field
             // survives rather than that `None` survives (#348).
             base: Some(String::from("main")),
+            launch_owed: false,
         };
         let rec = SessionRecord {
             panes: vec![

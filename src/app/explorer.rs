@@ -2670,6 +2670,15 @@ impl App {
     /// Save the folder set to the `.code-workspace` at `dest`: a new file,
     /// or the `folders` of an existing one (#1012), and say where.
     pub(super) fn save_workspace_file(&mut self, dest: &Path) {
+        if self
+            .workspace_load
+            .as_ref()
+            .is_some_and(|load| load.opens_startup_folders())
+        {
+            self.status =
+                String::from("Workspace not saved: its folders are still opening; try again");
+            return;
+        }
         let new_folder = dest.parent().filter(|p| !p.exists()).map(Path::to_path_buf);
         let folders: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         match crate::workspace::write_workspace_file(dest, &folders) {

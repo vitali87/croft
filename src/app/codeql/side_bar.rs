@@ -378,7 +378,14 @@ impl App {
                     self.status = format!("{}: {modeled}; no location", e.label());
                     return;
                 };
-                let Some(path) = self.codeql_source_file(&loc.path) else {
+                let db = self.codeql.model.as_ref().and_then(|view| {
+                    crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path())
+                        .databases
+                        .into_iter()
+                        .find(|d| d.name == view.database)
+                        .map(|d| d.path)
+                });
+                let Some(path) = self.codeql_source_file(&loc.path, db.as_deref()) else {
                     self.status = format!("{} is not on this machine", loc.path.display());
                     return;
                 };

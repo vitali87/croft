@@ -1211,7 +1211,13 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         assert!(extracted.is_dir(), "it may be open in another window");
         // A result opens in the source of the archive that is there now, also
         // when that is the first one again.
-        let opened = |app: &App| app.codeql_source_file(Path::new("/proj/main.go")).unwrap();
+        let opened = |app: &App| {
+            if let Some(note) = &app.codeql_jobs.source_note {
+                note.wait();
+            }
+            app.codeql_source_file(Path::new("/proj/main.go"), Some(&zip_db))
+                .unwrap()
+        };
         std::fs::write(extracted.join("later.txt"), "newer").unwrap();
         assert_eq!(opened(&app), fresh.join("proj/main.go"));
         write_zip(
@@ -1242,6 +1248,20 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         ));
         assert!(cancelled.is_dir());
         assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // Nor is a file missing from it looked for in the others.
+        std::fs::write(cancelled.join("proj/new.go"), "").unwrap();
+        std::fs::write(fresh.join("proj/new.go"), "").unwrap();
+        let new = Path::new("/proj/new.go");
+        assert_eq!(app.codeql_source_file(new, Some(&zip_db)), None);
+        assert_eq!(app.codeql_source_file(new, None), None);
+        // AST and CFG views refuse a file from another archive's source.
+        let db = store.databases[1].clone();
+        let current = |dir: &Path| {
+            App::check_codeql_source_is_current(&db, &dir.join("proj/main.go")).is_ok()
+        };
+        assert!(current(&cancelled) && !current(&extracted));
+        assert!(!current(&fresh.canonicalize().unwrap()));
+        assert!(current(tmp));
 
         select_codeql_database(&mut app, 2);
         app.handle_codeql_key(w);

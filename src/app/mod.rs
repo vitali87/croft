@@ -6178,11 +6178,13 @@ pub fn run(
     // link and tour in order after restoring the launch workspace.
     let launch_focus = std::env::var("CROFT_FOCUS").ok();
     let defer_file = open_file.is_some() || launch_focus.is_some();
+    // Its open folders go into the saved session, which is read and written.
     let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
-        state
-            .tabs
-            .iter()
-            .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
+        !state.explorer.is_empty()
+            || state
+                .tabs
+                .iter()
+                .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
     });
     let mut launch = Some(|app: &mut App| {
         if let Some((session_path, state)) = handoff {
