@@ -223,11 +223,22 @@ impl App {
             Poll::Died => Err(String::from("Workspace loader stopped")),
             Poll::Done(outcome) => outcome,
         };
+        self.finish_workspace_load(result)
+    }
+
+    pub(super) fn finish_workspace_load(&mut self, result: Result<Prepared, String>) -> bool {
         let Some(load) = self.workspace_load.take() else {
             return false;
         };
         match result {
             Err(error) => self.status = error,
+            // A setting saved while the folder was read is newer than the
+            // prepared ones. Installing those would undo it, and the watch
+            // passes over croft's own saves, so nothing would correct it.
+            Ok(ready) if ready.watch.outdated_beside(&self.config_watch) => {
+                self.workspace_load = Some(load);
+                self.refresh_pending_workspace();
+            }
             Ok(ready) => {
                 self.install_workspace(ready, load.sync_terminals);
                 if let Some(done) = load.then {

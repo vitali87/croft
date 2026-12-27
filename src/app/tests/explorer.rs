@@ -2214,6 +2214,40 @@ fn workspace_load_is_cancellable_and_ignores_superseded_work() {
     assert_eq!(app.editor.lines[0], "atext");
 }
 
+/// #3121 review: a setting croft saves while the next folder is being read is
+/// not undone by the settings that were read before it.
+#[test]
+fn a_setting_saved_during_a_workspace_load_survives_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().join("team.json");
+    std::fs::write(&shared, r#"{ "render_whitespace": "none" }"#).unwrap();
+    let folder = |name: &str| {
+        let root = tmp.path().join(name);
+        std::fs::create_dir_all(root.join(".croft")).unwrap();
+        let config = serde_json::json!({ "extends": &shared });
+        std::fs::write(root.join(".croft/config.json"), config.to_string()).unwrap();
+        root
+    };
+    let (old, new) = (folder("old"), folder("new"));
+    let mut app = App::new(old).unwrap();
+    app.remerge_settings();
+    assert!(app.config_watch.watches(&shared), "precondition");
+    app.change_workspace_root(new.clone());
+    let mut read = None;
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the folder", || {
+        if let crate::jobs::Poll::Done(outcome) = app.workspace_loader.poll() {
+            read = Some(outcome);
+        }
+        read.is_some()
+    });
+    crate::config_sync::write_own(&shared, r#"{ "render_whitespace": "all" }"#).unwrap();
+    assert!(app.finish_workspace_load(read.unwrap()));
+    assert_ne!(app.workspace_root(), new, "read again first");
+    app.settle_workspace_load();
+    assert_eq!(app.workspace_root(), new);
+    assert_eq!(app.applied_settings.render_whitespace, "all");
+}
+
 #[test]
 fn workspace_load_keeps_live_state_until_a_successful_reply() {
     let tmp = tempfile::tempdir().unwrap();

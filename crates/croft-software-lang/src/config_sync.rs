@@ -217,6 +217,15 @@ impl ConfigWatch {
         self.files = next.files;
     }
 
+    /// Whether a file that `live` watches too changed since this watch
+    /// stamped it: croft's own save or an outside edit made while a worker
+    /// prepared a workspace, whose settings are then out of date (#3121).
+    pub fn outdated_beside(&self, live: &Self) -> bool {
+        self.files
+            .iter()
+            .any(|(path, seen)| live.files.iter().any(|(p, _)| p == path) && stamp(path) != *seen)
+    }
+
     /// Whether `path` is one of the watched files.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn watches(&self, path: &std::path::Path) -> bool {
@@ -1038,6 +1047,12 @@ mod tests {
         std::fs::write(&shared, "{}").unwrap();
         let ready = ConfigWatch::new(vec![shared.clone(), added.clone()]);
         std::fs::write(&added, "{}").unwrap();
+        assert!(
+            !ready.outdated_beside(&live),
+            "only the new root's file moved"
+        );
+        assert!(!live.outdated_beside(&ConfigWatch::new(vec![added.clone()])));
+        assert!(live.outdated_beside(&ready), "the shared file moved");
         live.install_prepared(ready);
         let later = std::time::Instant::now() + ConfigWatch::INTERVAL * 2;
         assert_eq!(live.poll(later), [shared, added]);
