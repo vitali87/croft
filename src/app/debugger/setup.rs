@@ -213,13 +213,16 @@ impl App {
         }
     }
 
-    /// Drop every launch still waiting to start, behind its
-    /// `preLaunchTask` (#567) or for its debugger (#2803). Every launch the
-    /// user starts does this first: left in place, an older one would start
-    /// when its wait ends and replace the newer one.
+    /// Drop every launch still waiting to start: behind its `preLaunchTask`
+    /// (#567), for its debugger (#2803) or for its program to be built
+    /// (#997, #1392, #2021). Every launch the user starts does this first:
+    /// left in place, an older one would start when its wait ends and
+    /// replace the newer one.
     pub(in crate::app) fn supersede_waiting_launches(&mut self) {
         self.pending_debug_launch = None;
         self.pending_task_chains.retain(|c| c.launch.is_none());
+        self.debug.build = None;
+        self.pending_program_launches.clear();
         self.forget_parked_setup_launches();
     }
 

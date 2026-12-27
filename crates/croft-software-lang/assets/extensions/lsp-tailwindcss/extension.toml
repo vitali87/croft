@@ -1,0 +1,49 @@
+# Bundled croft extension: Tailwind CSS language support (#2276).
+# Activates alongside HTML, CSS/SCSS/LESS, JS/JSX, TS/TSX, Vue and Svelte in
+# Tailwind workspaces (detected by tailwind.config.* or tailwindcss packages
+# in package.json, covering both Tailwind CSS v3 and v4).
+# croft owns an npm-installed copy pinned for local/remote parity; a global
+# tailwindcss-language-server on PATH is the fallback (see src/lsp/install.rs).
+id = "lsp-tailwindcss"
+name = "Tailwind CSS (@tailwindcss/language-server)"
+description = "Tailwind CSS utility class completion, hover, linting and colour swatches via @tailwindcss/language-server."
+builtin = true
+api_version = 1
+
+[[language_servers]]
+name = "tailwindcss-language-server"
+command = "tailwindcss-language-server"
+args = ["--stdio"]
+languages = [
+  "html",
+  "css",
+  "scss",
+  "less",
+  "javascript",
+  "javascriptreact",
+  "typescript",
+  "typescriptreact",
+  "vue",
+  "svelte",
+]
+priority = 3
+additive = true
+workspace_markers = [
+  "tailwind.config.js",
+  "tailwind.config.cjs",
+  "tailwind.config.mjs",
+  "tailwind.config.ts",
+  "tailwind.config.cts",
+  "tailwind.config.mts",
+]
+package_deps = [
+  "tailwindcss",
+  "@tailwindcss/vite",
+  "@tailwindcss/postcss",
+  "@tailwindcss/cli",
+]
+provision = { kind = "npm", package = "@tailwindcss/language-server", version = "0.16.0", bin = "tailwindcss-language-server" }
+# Include Angular's `ngClass` and Astro's `class:list` alongside HTML `class`
+# and JSX `className` so Angular + Tailwind projects get completions out of
+# the box.
+initialization_options = { tailwindCSS = { classAttributes = ["class", "className", "ngClass", "class:list"] } }

@@ -12,3 +12,11 @@ description = "File-type identities for formats with no bundled language server.
 builtin = true
 hidden = true
 api_version = 1
+
+[[languages]]
+id = "vue"
+extensions = ["vue"]
+
+[[languages]]
+id = "svelte"
+extensions = ["svelte"]

@@ -185,14 +185,18 @@ impl DapSession {
         let Some((host, port)) = self.js_server.clone() else {
             return;
         };
-        match DapTransport::connect_tcp(&host, port) {
+        // The port was the server's when the parent connected. It must still be
+        // for a child to get a terminal.
+        let server = self
+            .terminal_root
+            .as_ref()
+            .and(self.transport.proven_server);
+        match DapTransport::connect_tcp(&host, port, server) {
             Ok(child) => {
                 let mut start = js_child_launch_request(config, outer_request);
-                self.child_launched = start["command"] == "launch";
-                let _ = child.send(initialize_request(
-                    true,
-                    self.child_launched && self.terminal_root.is_some(),
-                ));
+                self.child_gets_terminal =
+                    start["command"] == "launch" && child.proven_server.is_some();
+                let _ = child.send(initialize_request(true, self.child_gets_terminal));
                 if self.no_debug && start["command"] == "launch" && start["arguments"].is_object() {
                     start["arguments"]["noDebug"] = json!(true);
                     start["arguments"]["stopOnEntry"] = json!(false);

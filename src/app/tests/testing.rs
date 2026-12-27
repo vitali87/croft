@@ -596,6 +596,7 @@ fn file_test_suite_maps_paths_across_runners_and_workspace_members() {
     assert_eq!(at(Runner::Go, "a_test.go").as_deref(), Some("."));
     assert_eq!(at(Runner::Jest, "src/a.test.ts"), None);
     assert_eq!(at(Runner::Vitest, "src/a.test.ts"), None);
+    assert_eq!(at(Runner::Dotnet, "Tests/CalcTests.cs"), None);
     assert_eq!(
         super::file_test_suite(Runner::Pytest, root, Path::new("/elsewhere/t.py")),
         None,

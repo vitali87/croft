@@ -2090,6 +2090,7 @@ fn run_without_debugging_sets_no_debug_and_clears_stop_on_entry() {
         ("lldb", "${workspaceFolder}/app"),
         ("go", "${workspaceFolder}"),
         ("node", "${workspaceFolder}/index.js"),
+        ("coreclr", "/app.dll"),
     ] {
         let mut cfg = config(&format!(
             r#"[{{ "name": "Run {type_name}", "type": "{type_name}", "request": "launch", "program": "{prog}", "stopOnEntry": true }}]"#
@@ -2100,10 +2101,16 @@ fn run_without_debugging_sets_no_debug_and_clears_stop_on_entry() {
             AdapterKind::LldbDap => lldb_request(&rc),
             AdapterKind::Delve => delve_request(&rc),
             AdapterKind::JsDebug => js_request(&rc),
+            AdapterKind::Netcoredbg => netcoredbg_request(&rc),
             AdapterKind::Debugpy => unreachable!(),
         };
         assert_eq!(req["arguments"]["noDebug"], true, "type {type_name}");
-        assert_eq!(req["arguments"]["stopOnEntry"], false, "type {type_name}");
+        let stop = if rc.kind == AdapterKind::Netcoredbg {
+            "stopAtEntry"
+        } else {
+            "stopOnEntry"
+        };
+        assert_eq!(req["arguments"][stop], false, "type {type_name}");
     }
 
     // Normal debugging does not inject `noDebug`.

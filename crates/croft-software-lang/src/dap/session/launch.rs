@@ -205,7 +205,7 @@ impl DapSession {
         attach_request: Value,
         breakpoints: BTreeMap<PathBuf, Vec<SourceBreakpoint>>,
     ) -> Result<DapSession> {
-        let transport = DapTransport::connect_tcp(host, port)?;
+        let transport = DapTransport::connect_tcp(host, port, None)?;
         transport.send(initialize_request(false, false))?;
         transport.send(attach_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
@@ -262,7 +262,7 @@ impl DapSession {
             terminal_panes: Vec::new(),
             child_number: 0,
             child_polled: 0,
-            child_launched: false,
+            child_gets_terminal: false,
             terminal_slave: None,
             no_debug: false,
             skip_pytest_system_exit: false,
@@ -292,12 +292,13 @@ impl DapSession {
 /// Whether the server at the other end of `transport` may have croft start a
 /// program in a terminal (#1032): only the adapter croft spawned may.
 fn may_start_programs(transport: &DapTransport) -> bool {
-    if !transport.listener_proven {
+    let proven = transport.proven_server.is_some();
+    if !proven {
         crate::dap::log::log(
-            "the debug server never said it listens on its port; it gets no terminal",
+            "another process may be behind the debug server's port; it gets no terminal",
         );
     }
-    transport.listener_proven
+    proven
 }
 
 /// Whether `launch_request` runs the `pytest` module under debugpy (#1397).
