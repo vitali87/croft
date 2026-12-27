@@ -1637,6 +1637,13 @@ impl App {
         self.cache_python_status_for(root);
     }
 
+    /// [`Self::restore_python_interpreter_for`] a folder whose Python a
+    /// worker has looked up already.
+    pub(super) fn install_folder_python(&mut self, python: &crate::python_env::FolderPython) {
+        python.install();
+        self.set_python_status(&python.root, &python.label);
+    }
+
     /// Do what [`Self::restore_python_interpreter_for`] put off.
     fn restore_deferred_python_interpreters(&mut self) -> bool {
         if self.python_roots_deferred.is_empty() || crate::startup_gate::first_frame_pending() {
@@ -2019,6 +2026,10 @@ impl App {
                     })
             })
             .unwrap_or_else(|| String::from("python3"));
+        self.set_python_status(root, &label);
+    }
+
+    fn set_python_status(&mut self, root: &Path, label: &str) {
         let formatted = format!(" {label} ");
         if root == self.workspace_root() {
             self.python_interpreter_status = formatted.clone();

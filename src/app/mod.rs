@@ -2224,6 +2224,7 @@ pub struct App {
     /// and its completion without waiting on a blocked filesystem call.
     workspace_loader: workspace_load::Loader,
     workspace_load: Option<workspace_load::WorkspaceLoad>,
+    lane_launches: Vec<agents_collab::LaneLaunch>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
     /// commit-graph invalidation per repository (#149).
     git_head_oids: std::collections::BTreeMap<PathBuf, Option<String>>,
@@ -4400,6 +4401,7 @@ impl App {
             test_root_follow: None,
             test_root_pending: None,
             workspace_loader: workspace_load::loader(),
+            lane_launches: Vec::new(),
             workspace_load: None,
             git_head_oids: std::collections::BTreeMap::new(),
             git,

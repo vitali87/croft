@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::jobs::{Latest, Poll};
+use crate::python_env::FolderPython;
 use crate::widgets::file_tree::RootListing;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -56,7 +57,7 @@ pub(super) struct OutdatedSources {
 
 pub(super) struct Prepared {
     primary: Option<Primary>,
-    extra: Vec<RootListing>,
+    extra: Vec<(RootListing, FolderPython)>,
     save: Save,
     outdated_sources: OutdatedSources,
     snippets: crate::snippets::SnippetSet,
@@ -66,6 +67,7 @@ pub(super) struct Prepared {
 
 struct Primary {
     tree: RootListing,
+    python: FolderPython,
     settings: crate::config_layers::MergedConfig,
     ledger: crate::agent_lane::AgentLedger,
 }
@@ -76,11 +78,29 @@ pub(super) struct Current {
     ledger_store: Option<PathBuf>,
     exclude: crate::search::PathFilter,
     settings_chain: Vec<PathBuf>,
+    python_store: Option<PathBuf>,
+    python_default: Option<PathBuf>,
+}
+
+/// Why no workspace was prepared, and what it leaves to clean up.
+#[derive(Default)]
+pub(super) struct Refused {
+    why: String,
+    outdated_sources: OutdatedSources,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            ..Self::default()
+        }
+    }
 }
 
 /// Repeated attempts against a stuck mount leave a bounded number of
 /// blocked system calls. Only the newest answer can reach the live UI.
-pub(super) type Loader = Latest<(Current, Request), Result<Prepared, String>>;
+pub(super) type Loader = Latest<(Current, Request), Result<Prepared, Refused>>;
 
 pub(super) fn loader() -> Loader {
     Latest::new(
@@ -90,7 +110,7 @@ pub(super) fn loader() -> Loader {
 }
 
 impl Current {
-    fn prepare(mut self, request: Request, stop: &AtomicBool) -> Result<Prepared, String> {
+    fn prepare(mut self, request: Request, stop: &AtomicBool) -> Result<Prepared, Refused> {
         let check = || {
             if stop.load(Ordering::Relaxed) {
                 Err(String::from("Workspace load cancelled"))
@@ -99,6 +119,14 @@ impl Current {
             }
         };
         check()?;
+        let python = |root: &Path| {
+            FolderPython::look_up(
+                root,
+                self.python_store.as_deref(),
+                self.python_default.as_deref(),
+                std::env::var_os("PATH").as_deref(),
+            )
+        };
         let workspace_file = matches!(request, Request::File(_));
         let adding = matches!(request, Request::Add(_) | Request::Codeql(_));
         let exact = matches!(request, Request::File(_) | Request::Launch(_));
@@ -119,7 +147,7 @@ impl Current {
             }
             Request::Add(path) => (None, vec![path]),
             Request::Codeql(db) => {
-                let (folder, outdated) = App::prepare_codeql_source(&db, &self.roots)?;
+                let (folder, outdated) = App::prepare_codeql_source(&db)?;
                 // Asked of the file system here, off the UI thread.
                 outdated_sources = OutdatedSources {
                     folders: outdated,
@@ -131,6 +159,15 @@ impl Current {
                         .map(Path::to_path_buf)
                         .collect(),
                 };
+                if self.roots.iter().any(|root| root == folder) {
+                    return Err(Refused {
+                        why: format!(
+                            "The source of CodeQL database {} is already in the workspace",
+                            db.name
+                        ),
+                        outdated_sources,
+                    });
+                }
                 (None, vec![folder])
             }
             Request::Restore(folders) | Request::Launch(folders) => (None, folders),
@@ -143,9 +180,9 @@ impl Current {
             check()?;
             if !path.is_dir() {
                 if workspace_file {
-                    return Err(format!("Workspace file: missing folder {}", path.display()));
+                    return Err(format!("Workspace file: missing folder {}", path.display()).into());
                 }
-                return Err(format!("Not a folder: {}", path.display()));
+                return Err(format!("Not a folder: {}", path.display()).into());
             }
             // The first read says which files the settings come from. They
             // are stamped, then read for good, so that an edit made during
@@ -169,8 +206,10 @@ impl Current {
                 self.ledger_store.as_deref(),
                 &tree.canonical.display().to_string(),
             );
+            let python = python(&path);
             self.roots.replace_primary(path);
             Some(Primary {
+                python,
                 tree,
                 settings,
                 ledger,
@@ -195,12 +234,12 @@ impl Current {
                         ) =>
                     {
                         if adding {
-                            return Err(format!("Not a folder: {}", path.display()));
+                            return Err(format!("Not a folder: {}", path.display()).into());
                         }
                         remove.push(path);
                         continue;
                     }
-                    Err(e) => return Err(format!("Could not open {}: {e}", path.display())),
+                    Err(e) => return Err(format!("Could not open {}: {e}", path.display()).into()),
                 };
             // Saved under the name the live root gets.
             if adding || listing.path != path {
@@ -208,9 +247,10 @@ impl Current {
                 remove.extend((listing.path != path).then_some(path));
             }
             if self.roots.add(listing.path.clone()) {
-                extra.push(listing);
+                let python = python(&listing.path);
+                extra.push((listing, python));
             } else if adding {
-                return Err(String::from("Folder is already in the workspace"));
+                return Err(String::from("Folder is already in the workspace").into());
             }
         }
         check()?;
@@ -273,6 +313,10 @@ impl App {
             ledger_store: self.agent_ledger_store.clone(),
             exclude: self.tree.exclude.clone(),
             settings_chain: self.settings_chain.clone(),
+            python_store: self
+                .python_interpreters_disk_enabled()
+                .then(|| self.python_interpreters_store_path()),
+            python_default: crate::python_env::configured_user_default(),
         };
         match self.workspace_loader.ask((current, load.request.clone())) {
             Ok(()) => {
@@ -307,25 +351,34 @@ impl App {
     }
 
     pub(super) fn poll_workspace_load(&mut self) -> bool {
+        let changed = self.poll_loaded_workspace();
+        self.start_lane_agents();
+        changed
+    }
+
+    fn poll_loaded_workspace(&mut self) -> bool {
         // Installing a workspace looks at files: not before the first frame.
         if crate::startup_gate::first_frame_pending() {
             return false;
         }
         let result = match self.workspace_loader.poll() {
             Poll::Pending => return false,
-            Poll::Died => Err(String::from("Workspace loader stopped")),
+            Poll::Died => Err(String::from("Workspace loader stopped").into()),
             Poll::Done(outcome) => outcome,
         };
         self.finish_workspace_load(result)
     }
 
-    pub(super) fn finish_workspace_load(&mut self, result: Result<Prepared, String>) -> bool {
+    pub(super) fn finish_workspace_load(&mut self, result: Result<Prepared, Refused>) -> bool {
         let Some(mut load) = self.workspace_load.take() else {
             return false;
         };
         let resume = load.resume.take();
         match result {
-            Err(error) => self.status = error,
+            Err(refused) => {
+                self.status = refused.why;
+                self.drop_outdated_sources(refused.outdated_sources);
+            }
             // A setting saved while the folder was read is newer than the
             // prepared ones. Installing those would undo it, and the watch
             // passes over croft's own saves, so nothing would correct it.
@@ -359,7 +412,12 @@ impl App {
         let mut shell_synced = true;
         let settings = ready.primary.map(|primary| {
             self.fs_watch.seed_folder(&primary.tree, true);
-            shell_synced = self.apply_workspace_root(primary.tree, primary.ledger, sync_terminals);
+            shell_synced = self.apply_workspace_root(
+                primary.tree,
+                primary.ledger,
+                &primary.python,
+                sync_terminals,
+            );
             // The worker used this exclusion set for the first listing.
             // Applying the settings must not trigger a second, blocking read.
             self.files_exclude
@@ -368,13 +426,13 @@ impl App {
             primary.settings
         });
         let count = ready.extra.len();
-        for listing in ready.extra {
+        for (listing, python) in ready.extra {
             self.fs_watch.seed_folder(&listing, false);
             let path = listing.path.clone();
             self.roots.add(path.clone());
             self.tree.add_root_listing(listing);
             crate::file_encoding::set_workspace_default(&path, self.files_encoding);
-            self.restore_python_interpreter_for(&path);
+            self.install_folder_python(&python);
             if !cfg!(test) {
                 self.kick_python_interpreter_discovery_for(&path);
             }
@@ -431,6 +489,10 @@ impl App {
             .into_iter()
             .filter(|path| !open.iter().any(|root| root.starts_with(path)))
             .filter_map(|path| {
+                // Moved already by a croft that ended before it was deleted.
+                if path.extension().is_some_and(|ext| ext == "outdated") {
+                    return Some(path);
+                }
                 let mut name = path.file_name()?.to_os_string();
                 name.push(".outdated");
                 let away = path.with_file_name(name);
