@@ -247,7 +247,8 @@ pub(super) enum LaunchSlot {
 pub(super) enum InputThen {
     Launch(Box<crate::dap::configs::DebugConfig>),
     Compound(Box<crate::dap::configs::Compound>),
-    Task(Box<crate::tasks::Task>),
+    /// In this workspace folder.
+    Task(Box<crate::tasks::Task>, PathBuf),
 }
 
 /// How a launch waits on its `preLaunchTask` (#1541), as VS Code does.
