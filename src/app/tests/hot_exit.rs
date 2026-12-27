@@ -2920,13 +2920,15 @@ fn a_root_switch_keeps_marks_with_their_own_debugger_and_edited_lines() {
     app.add_watch_expression("next_too".into());
     // Nor does its late reply answer the same expression here.
     let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
-    named.backlog.push(crate::dap::session::DapEvent::Evaluated {
-        context: String::from("watch"),
-        expression: String::from("next_only"),
-        result: String::from("old value"),
-        success: true,
-        variables_ref: 7,
-    });
+    named
+        .backlog
+        .push(crate::dap::session::DapEvent::Evaluated {
+            context: String::from("watch"),
+            expression: String::from("next_only"),
+            result: String::from("old value"),
+            success: true,
+            variables_ref: 7,
+        });
     app.poll_dap();
     assert!(app.watch_vals.is_empty() && app.watch_refs.is_empty());
 
