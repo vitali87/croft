@@ -3,10 +3,10 @@
 //! registering it, and adding a database's source to the workspace.
 
 use super::*;
-use std::io::Write as _;
 
 /// The extension of the note beside an extracted source that says when it was
-/// last added to a workspace, or that it was not yet.
+/// last added to a workspace. An empty one: not yet. Preparing a source only
+/// ever creates it empty, so it cannot write over what another croft noted.
 const SOURCE_ADDED: &str = "added";
 
 impl App {
@@ -108,7 +108,7 @@ impl App {
                         // Another croft may be at the same archive, and its
                         // workspace may have taken it by now.
                         match std::fs::File::create_new(note) {
-                            Ok(mut note) => note.write_all(b"prepared"),
+                            Ok(_) => Ok(()),
                             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
                             Err(e) => Err(e),
                         }
