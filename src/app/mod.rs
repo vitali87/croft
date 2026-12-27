@@ -69,6 +69,9 @@ mod terminal_panes;
 mod terminal_tools;
 mod tick;
 mod viewers;
+mod vim_marks;
+mod vim_ops;
+mod vim_repeat;
 mod welcome;
 mod welcome_screen;
 mod workbench;
@@ -1875,6 +1878,8 @@ pub struct App {
     /// that lands once another repository is shown (a workspace switch, or
     /// another folder's) leaves the line under the commit box alone (#2901).
     git_net_job: Option<(String, PathBuf, std::sync::mpsc::Receiver<GitNetDone>)>,
+    /// Only the live, private terminal can yield its input to a signing worker.
+    git_signing: Option<crate::git::signing::Terminal>,
     /// A read-only git view being computed off the UI thread (a TIMELINE
     /// commit diff, a COMMITS patch): a large repo's `git show` or rename
     /// walk froze the editor when run inline. A newer click replaces it.
@@ -2463,6 +2468,9 @@ pub struct App {
     /// One Jupyter kernel per notebook that has run a cell (#355), by path.
     /// Dropping one (the map entry going) shuts its kernel down.
     notebook_kernels: std::collections::HashMap<PathBuf, crate::notebook_kernel::NotebookRun>,
+    /// The notebook, interpreter and exact command offered when its project
+    /// environment needs ipykernel. Rechecked before opening a terminal.
+    notebook_install: Option<(PathBuf, PathBuf, String)>,
     /// Notebook: Select Kernel asking for the installed kernels (#1377):
     /// the notebook it is for and the bridge listing them.
     kernel_listing: Option<(PathBuf, crate::notebook_kernel::KernelSession)>,
@@ -2499,8 +2507,8 @@ pub struct App {
     /// unsaved edits (#1438). The write records the files on disk, so the
     /// modal asks first: save them all, go ahead without them, or cancel.
     pending_unsaved_scm: Option<PendingUnsavedScm>,
-    /// The repository the open Delete Remote Tag picker listed (#1582),
-    /// so the deletion stays bound to it if Source Control moves.
+    /// The repository the remote or tag picker listed (#1582), so a push
+    /// or deletion stays bound to it if Source Control moves.
     remote_tag_root: Option<PathBuf>,
     /// Set for the one call that runs a write the prompt already cleared.
     scm_unsaved_cleared: bool,
@@ -3154,6 +3162,8 @@ pub struct App {
     /// Whether the active visual selection is linewise (`V`), so the pending
     /// visual operator deletes/yanks whole lines.
     vim_visual_line: bool,
+    /// Extended Vim state (registers, marks, `gv` selection, untitled jumps).
+    vim_extra: vim_ops::VimAppState,
     shortcuts_modal: Option<crate::widgets::shortcuts::ShortcutsModal>,
     /// The Settings editor (#612).
     settings_editor: Option<crate::widgets::settings_editor::SettingsEditor>,
@@ -3443,11 +3453,11 @@ pub struct App {
     /// name rides along for the launch. Drained per tick; a second request
     /// while one is pending is refused with a status line.
     pending_test_debug: Option<PendingTestDebug>,
-    /// CodeLLDB `cargo` launches building their programs on background
+    /// CodeLLDB and .NET launches building their programs on background
     /// threads (#1392): each receiver yields the executable (or the build
     /// error), and its config launches into its slot when it lands. One per
     /// compound member that builds; Stop Debugging drops them all.
-    pending_cargo_launches: Vec<PendingCargoLaunch>,
+    pending_program_launches: Vec<PendingProgramLaunch>,
     /// Debugger watch expressions (#112), in display order. Session-scoped.
     pub watch_exprs: Vec<String>,
     /// Latest evaluate result per expression: `(value, success)`.
@@ -4272,6 +4282,7 @@ impl App {
             git_gutter_gen: 0,
             git_gutter_in_flight: std::collections::HashMap::new(),
             git_net_job: None,
+            git_signing: None,
             git_view_job: None,
             git_file_lookup: None,
             git_file_queue: std::collections::VecDeque::new(),
@@ -4475,6 +4486,7 @@ impl App {
             approval_edit: None,
             approval_merge_into: None,
             notebook_kernels: std::collections::HashMap::new(),
+            notebook_install: None,
             kernel_listing: None,
             kernel_choice: None,
             coverage_at: None,
@@ -4624,6 +4636,7 @@ impl App {
             vim: crate::vim::VimState::new(),
             vim_last_find: None,
             vim_visual_line: false,
+            vim_extra: vim_ops::VimAppState::default(),
             shortcuts_modal: None,
             settings_editor: None,
             status_hits: StatusHitAreas::default(),
@@ -4751,7 +4764,7 @@ impl App {
             input_run: None,
             pending_attach: None,
             pending_test_debug: None,
-            pending_cargo_launches: Vec::new(),
+            pending_program_launches: Vec::new(),
             watch_exprs: Vec::new(),
             watch_vals: std::collections::HashMap::new(),
             watch_refs: std::collections::HashMap::new(),
@@ -6654,6 +6667,8 @@ fn main_loop(
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
+    let mut signing_requests: Option<std::sync::mpsc::Receiver<crate::git::signing::Request>> =
+        None;
     // Force the very first frame to render so the user sees the UI even
     // before the first event arrives or any timer fires.
     let mut needs_redraw = true;
@@ -6716,6 +6731,12 @@ fn main_loop(
             fps_window_start = std::time::Instant::now();
         }
         let iter_start = std::time::Instant::now();
+        if let Some(requests) = &signing_requests
+            && let Ok(request) = requests.try_recv()
+        {
+            yield_to_pinentry(app, terminal, request)?;
+            needs_redraw = true;
+        }
         // If the user dropped files onto the Remote Explorer, suspend the
         // alt-screen and run scp in the host shell so the user sees its
         // progress, can answer password / FIDO / known_hosts prompts,
@@ -7010,6 +7031,14 @@ fn main_loop(
                 crate::startup_trace::mark("first frame on screen");
                 // The work held back for the frame starts now.
                 crate::startup_gate::open();
+                // TTY validation reads device metadata. Do it only once the
+                // frame is visible, and never for a shared session's PTY.
+                if app.session_channel.is_none()
+                    && let Some((signing, requests)) = crate::git::signing::Terminal::current()
+                {
+                    app.git_signing = Some(signing);
+                    signing_requests = Some(requests);
+                }
                 // Pre-warm the workspace's evident language servers
                 // (Cargo.toml -> rust-analyzer, and so on), VS Code's
                 // `workspaceContains` activation: the cold indexing overlaps

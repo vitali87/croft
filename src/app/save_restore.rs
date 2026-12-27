@@ -1625,6 +1625,17 @@ impl App {
                 self.status = String::from(
                     "Shared file no longer exists on disk — use Save As to keep your edits",
                 );
+            } else if self
+                .editor
+                .path
+                .as_ref()
+                .is_some_and(|p| collab_file_key(&self.tree.root, p).is_none())
+            {
+                // Opened by a link from elsewhere: this tab is not the live
+                // copy, so its edits reach nobody.
+                self.status = String::from(
+                    "Shared file: only the session owner can save it (open it from the shared folder to edit it live)",
+                );
             } else {
                 self.status = String::from(
                     "Shared file: the session owner saves (your edits are already live)",
@@ -2038,17 +2049,45 @@ impl App {
     /// to the session owner to write (see `save`).
     pub(super) fn owner_saves_active_file(&self) -> bool {
         self.is_collab_guest()
+            && self.collab.session.is_some()
             && self
                 .editor
                 .path
                 .as_ref()
-                .and_then(|p| collab_file_key(&self.tree.root, p))
-                .is_some_and(|file| {
-                    self.collab
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| !s.is_local_only(&file) && !s.owner_gone())
-                })
+                .is_some_and(|path| self.owner_saves(path))
+    }
+
+    /// Whether the session owner alone may write the file `path` leads to,
+    /// under any name it has: its name in the workspace, a link to it from
+    /// elsewhere, or the name another participant opened it by. True while
+    /// the link to the session is down.
+    fn owner_saves(&self, path: &Path) -> bool {
+        let root = &self.tree.root;
+        let spelled = collab_file_key(root, path);
+        let target = real_path(path);
+        let Some(session) = self.collab.session.as_ref() else {
+            return spelled.is_some() || target.starts_with(real_path(root));
+        };
+        if session.owner_gone() {
+            return false;
+        }
+        // A file no owner answered for is this guest's own to write.
+        spelled
+            .or_else(|| collab_file_key(&real_path(root), &target))
+            .is_some_and(|file| !session.is_local_only(&file))
+            || self.is_live_in_session(&target)
+    }
+
+    /// Whether a file being edited in this session is `target`, a path with
+    /// its links followed. Shared files go by the name they were opened by,
+    /// which can be a link.
+    fn is_live_in_session(&self, target: &Path) -> bool {
+        self.collab.session.as_ref().is_some_and(|session| {
+            session
+                .tracked_files()
+                .iter()
+                .any(|(file, live)| *live && real_path(&self.tree.root.join(file)) == target)
+        })
     }
 
     /// Report a failed explicit save. One that failed for want of
@@ -3271,14 +3310,50 @@ impl App {
         });
     }
 
+    /// Whether the active tab's buffer may be written to `path`; the error
+    /// says why not. A file shared in this session
+    /// has one writer, its owner, and a file that is open elsewhere has its
+    /// own live text, which this buffer's must not be taken for.
+    fn may_save_as(&self, path: &Path) -> Result<(), String> {
+        let target = real_path(path);
+        if self.is_collab_guest() && self.owner_saves(path) {
+            return Err(String::from(
+                "Shared folder: only the session owner can save a file here",
+            ));
+        }
+        if self.editor.path.as_deref() == Some(path) {
+            return Ok(());
+        }
+        let open = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .filter(|e| e.tab_id != self.editor.tab_id)
+            .filter_map(|e| e.path.as_deref())
+            .any(|p| p == path || real_path(p) == target);
+        if open {
+            return Err(format!("{} is open in another tab", path.display()));
+        }
+        if self.is_live_in_session(&target) {
+            return Err(format!(
+                "{} is being edited in this session",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Write the active tab's buffer to `path` and move the tab there; the
     /// error says why not, with the tab left as it was.
     pub(super) fn save_as(&mut self, path: &Path) -> Result<(), String> {
         use crate::widgets::editor::SaveOutcome;
+        self.may_save_as(path)?;
+        let from = self.vim_buffer();
         let scope = path_scope_id(path);
         self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         match self.editor.save_as(path) {
             Ok(SaveOutcome::Saved) => {
+                self.vim_rename_buffer(&from);
                 self.status = self.editor.status.clone();
                 let seats = self.editor.provenance_to_record();
                 let described = self.editor.bytes_for_disk();
@@ -3302,6 +3377,15 @@ impl App {
             Err(e) => Err(format!("Save failed: {e}")),
         }
     }
+}
+
+/// The file `path` leads to, wherever a link or `..` puts it. One that does
+/// not exist yet is placed in its real folder.
+fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .ok()
+        .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// How long a format-on-save waits for the formatter before writing the

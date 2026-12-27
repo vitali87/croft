@@ -236,6 +236,13 @@ pub(super) const RESTART_WINDOW: std::time::Duration = std::time::Duration::from
 pub(super) const INSTALLED_SERVER_INIT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
+/// How long a server started for a file or a workspace has to answer
+/// `initialize` before it is left off. The worker loop waits for it, so
+/// one that never answers would otherwise stop every other language's
+/// features and could not even be turned off. Longer than for a server
+/// installed mid-session: a cold JVM or .NET server loads the project first.
+pub(super) const SERVER_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl ServerRestarts {
     pub(super) fn reporting_to(restarted: Arc<AtomicBool>) -> Self {
         Self {
@@ -577,6 +584,7 @@ impl WorkerState {
         }
         self.docs.retain(|_, doc| doc.client_key() != *key);
         self.restarts.gave_up.remove(key);
+        self.restarts.unanswered.retain(|(k, _)| k != key);
         self.restarts.attempts.remove(key);
         self.publish_running_servers();
         names
@@ -644,16 +652,17 @@ impl WorkerState {
     /// Spawn `resolved` server configs concurrently against `root` and return
     /// the successfully initialized clients.
     ///
-    /// With `init_timeout`, a server that has not answered `initialize` by
-    /// then counts as failed: its process is killed (the client's child is
+    /// A server that has not answered `initialize` within `init_timeout`
+    /// counts as failed: its process is killed (the client's child is
     /// `kill_on_drop`) and the others are returned without it, so a server
-    /// that never answers cannot hold the worker loop (#1119).
+    /// that never answers cannot hold the worker loop (#1119). The names of
+    /// those servers are returned beside the clients.
     async fn spawn_resolved_clients(
         &self,
         root: &Path,
         resolved: Vec<(ServerConfig, Vec<PathBuf>)>,
-        init_timeout: Option<std::time::Duration>,
-    ) -> Vec<ManagedClient> {
+        init_timeout: std::time::Duration,
+    ) -> (Vec<ManagedClient>, Vec<&'static str>) {
         let outcomes =
             futures::future::join_all(resolved.into_iter().map(|(config, extra_path)| {
                 let caps = build_client_capabilities();
@@ -676,33 +685,24 @@ impl WorkerState {
                         diagnostics,
                         progress,
                     );
-                    let result = match init_timeout {
-                        None => spawn.await,
-                        Some(limit) => match tokio::time::timeout(limit, spawn).await {
-                            Ok(result) => result,
-                            Err(_) => {
-                                let msg = format!(
-                                    "{} did not answer initialize within {limit:?}; left it off for {}",
-                                    config.name,
-                                    root.display()
-                                );
-                                crate::output::push(
-                                    "Language Servers",
-                                    crate::output::OutputLevel::Error,
-                                    &msg,
-                                );
-                                Err(anyhow::anyhow!(msg))
-                            }
-                        },
-                    };
+                    let result = tokio::time::timeout(init_timeout, spawn).await;
                     (config, result)
                 }
             }))
             .await;
         let mut spawned: Vec<ManagedClient> = Vec::new();
+        let mut unanswered = Vec::new();
         for (config, result) in outcomes {
             match result {
-                Ok(client) => {
+                Err(_) => {
+                    self.report_gave_up(&format!(
+                        "{} did not answer initialize within {init_timeout:?}; left it off for {}",
+                        config.name,
+                        root.display()
+                    ));
+                    unanswered.push(config.name);
+                }
+                Ok(Ok(client)) => {
                     let support =
                         server_support(client.capabilities(), client.supports_type_hierarchy());
                     log_file::log(&format!(
@@ -721,12 +721,12 @@ impl WorkerState {
                     ));
                     spawned.push(ManagedClient::new(config.name.to_string(), client, support));
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     log_file::log(&format!("lsp[{}] spawn failed: {e}", config.name));
                 }
             }
         }
-        spawned
+        (spawned, unanswered)
     }
 
     /// Publish per-language and per-root capability flags from `self.clients`
@@ -871,8 +871,8 @@ impl WorkerState {
         let this: &Self = self;
         let started =
             futures::future::join_all(pending.into_iter().map(|(key, resolved)| async move {
-                let spawned = this
-                    .spawn_resolved_clients(&key.1, resolved, Some(init_timeout))
+                let (spawned, _) = this
+                    .spawn_resolved_clients(&key.1, resolved, init_timeout)
                     .await;
                 (key, spawned)
             }))
@@ -985,6 +985,18 @@ impl WorkerState {
     }
 
     pub(super) async fn ensure_clients(&mut self, lang: Language, root: &Path) -> &[ManagedClient] {
+        self.ensure_clients_within(lang, root, SERVER_START_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::ensure_clients`] with the time each server has to answer
+    /// `initialize`, so a test can take the timeout path quickly.
+    pub(super) async fn ensure_clients_within(
+        &mut self,
+        lang: Language,
+        root: &Path,
+        init_timeout: std::time::Duration,
+    ) -> &[ManagedClient] {
         // Re-probe when the cached list is empty: a server (e.g. the managed
         // vtsls) may have finished its background install since the first
         // attempt, so this is how TS LSP comes alive without a relaunch.
@@ -1029,6 +1041,7 @@ impl WorkerState {
                 .for_language(server_lang)
                 .iter()
                 .filter(|c| self.eslint_allowed(c.name, root))
+                .filter(|c| !self.restarts.unanswered.contains(&(key.clone(), c.name)))
                 .cloned()
                 .map(ServerConfig::with_user_args)
                 .collect();
@@ -1057,7 +1070,11 @@ impl WorkerState {
             {
                 report_missing_servers_once(server_lang, &note);
             }
-            let spawned = self.spawn_resolved_clients(root, resolved, None).await;
+            let (spawned, unanswered) = self
+                .spawn_resolved_clients(root, resolved, init_timeout)
+                .await;
+            let unanswered = unanswered.into_iter().map(|name| (key.clone(), name));
+            self.restarts.unanswered.extend(unanswered);
             // The first pull (#533). A server that answers workspace
             // diagnostics reports on files no editor has opened, and firing
             // here is what puts them in PROBLEMS without a manual command -
@@ -1077,10 +1094,17 @@ impl WorkerState {
             }
             // A restart that lost a server which ran before it is retried as
             // a set by the next `restart_dead_servers` pass. One that never
-            // came up, or was intentionally excluded by ESLint approval/config
-            // gating, is not a reason to restart the others.
+            // came up, never answered, or was intentionally excluded by ESLint
+            // approval/config gating, is not a reason to restart the others.
             let respawn = respawn.map(|mut expected| {
-                expected.retain(|name| self.eslint_allowed(name, root));
+                expected.retain(|name| {
+                    self.eslint_allowed(name, root)
+                        && !self
+                            .restarts
+                            .unanswered
+                            .iter()
+                            .any(|(k, silent)| *k == key && silent == name)
+                });
                 expected
             });
             match respawn {

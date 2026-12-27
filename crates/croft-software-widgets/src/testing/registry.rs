@@ -31,6 +31,7 @@ fn kind_of(decl: RunnerKindDecl) -> Runner {
         RunnerKindDecl::NodeTest => Runner::NodeTest,
         RunnerKindDecl::Mocha => Runner::Mocha,
         RunnerKindDecl::Go => Runner::Go,
+        RunnerKindDecl::Dotnet => Runner::Dotnet,
         RunnerKindDecl::Codeql => Runner::Codeql,
     }
 }
@@ -121,7 +122,11 @@ fn decl_matches(decl: &TestRunnerDecl, root: &Path) -> bool {
     if decl.kind == RunnerKindDecl::NodeTest {
         return super::nodetest::is_node_test_project(root);
     }
-    if decl.markers.iter().any(|m| root.join(m).is_file())
+    if decl
+        .markers
+        .iter()
+        .any(|m| !m.starts_with("*.") && root.join(m).is_file())
+        || crate::lsp::languages::has_suffix_marker(root, &decl.markers)
         || package_declares(root, &decl.package_deps)
     {
         return true;
@@ -766,6 +771,24 @@ markers = ["noxfile.py"]
         );
         let bare = tempfile::tempdir().unwrap();
         assert!(workspace_packages(bare.path()).is_empty());
+    }
+
+    /// #2021: `.csproj`, `.sln`, and `.slnx` projects resolve to `Runner::Dotnet`
+    /// through wildcard marker matching, and disabling `test-dotnet` turns it off.
+    #[test]
+    fn bundled_manifest_detects_dotnet_projects_by_csproj_and_sln() {
+        let s = bundled();
+        for marker in ["App.csproj", "Solution.sln", "Solution.slnx", "Lib.fsproj"] {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join(marker), "<Project/>").unwrap();
+            assert_eq!(
+                resolve(&s, &none(), tmp.path()),
+                Some(Runner::Dotnet),
+                "marker {marker}"
+            );
+            let disabled: BTreeSet<String> = ["test-dotnet".to_string()].into();
+            assert_eq!(resolve(&s, &disabled, tmp.path()), None);
+        }
     }
 
     /// #999: node:test, mocha, npm test fallback, and accurate no-runner status.

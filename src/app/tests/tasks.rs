@@ -251,6 +251,26 @@ fn ctrl_enter_is_not_the_fence_chord_on_macos() {
     assert!(is_run_fence_key(key(KeyCode::Enter, KeyModifiers::SUPER)));
 }
 
+/// Run C# from the closest project. Spaces are part of the path, never
+/// shell syntax, and an unrelated workspace cannot supply the project.
+#[test]
+fn run_spec_for_dotnet_uses_the_nearest_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Store Front");
+    std::fs::create_dir_all(app.join("Models")).unwrap();
+    let project = app.join("Store Front.csproj");
+    std::fs::write(&project, "<Project/>").unwrap();
+    std::fs::write(tmp.path().join("Outer.csproj"), "<Project/>").unwrap();
+    let file = app.join("Models").join("Invoice.cs");
+    std::fs::write(&file, "class Invoice {}").unwrap();
+
+    let spec = App::run_spec_for(&file, tmp.path()).unwrap();
+    assert!(Path::new(&spec.program).ends_with("dotnet"));
+    assert_eq!(spec.args, ["run", "--project", project.to_str().unwrap()]);
+    assert_eq!(spec.cwd, app);
+    assert!(App::run_spec_for(&file, &tmp.path().join("Elsewhere")).is_none());
+}
+
 /// #1162: `App::run_spec_for` maps script extensions (including `.mts`/`.cts`),
 /// passes apostrophe paths verbatim in argv, runs `+x` binaries directly, skips
 /// unknown non-executables, and resolves `.venv`/`venv` up to the workspace root.
@@ -294,17 +314,24 @@ fn run_spec_for_interpreters_executables_and_python_venvs() {
         );
     }
 
-    // `.venv` in file dir and in ancestor dir set cwd to the venv-owning dir.
+    // A nested venv selects the executable. Run still starts in the workspace (#1407).
     let project = tmp.path().join("project");
     let nested = project.join("src").join("pkg");
     std::fs::create_dir_all(&nested).unwrap();
+    let script = nested.join("load.py");
+    std::fs::write(&script, "print(open('data/x.csv').read())").unwrap();
+    let plain_python = App::run_spec_for(&script, tmp.path()).unwrap();
+    assert_eq!(plain_python.cwd, tmp.path());
+    assert_eq!(plain_python.program, "python3");
+    let js = App::run_spec_for(&nested.join("load.js"), tmp.path()).unwrap();
+    assert_eq!(js.cwd, nested);
     let venv_python = make_venv(&project, ".venv");
     for f in [project.join("main.py"), nested.join("main.py")] {
         std::fs::write(&f, b"").unwrap();
         let spec = App::run_spec_for(&f, tmp.path()).unwrap();
         assert_eq!(spec.program, venv_python.to_string_lossy().into_owned());
         assert_eq!(spec.args, vec![f.to_string_lossy().into_owned()]);
-        assert_eq!(spec.cwd, project);
+        assert_eq!(spec.cwd, tmp.path());
     }
 
     // Plain `venv` directory is also discovered.

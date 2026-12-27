@@ -28,7 +28,11 @@ impl Git {
     /// `git`, with nothing asked of it yet. Named through
     /// [`crate::proc::command`], so a test can put a stand-in in its place.
     pub fn new() -> Self {
-        Self(crate::proc::command("git"))
+        // setsid alone does not stop a curses pinentry opening an
+        // inherited GPG_TTY. Only a granted UI handoff restores it.
+        let mut command = crate::proc::command("git");
+        command.env_remove("GPG_TTY");
+        Self(command)
     }
 
     /// Run as if started in `dir`: `-C dir`.
@@ -38,8 +42,10 @@ impl Git {
     }
 
     /// Set `key` to `value` for this call only: `-c key=value`.
-    pub fn config(mut self, key: &str, value: &str) -> Self {
-        self.0.arg("-c").arg(format!("{key}={value}"));
+    pub fn config(mut self, key: &str, value: impl AsRef<OsStr>) -> Self {
+        let mut setting = std::ffi::OsString::from(format!("{key}="));
+        setting.push(value);
+        self.0.arg("-c").arg(setting);
         self
     }
 

@@ -98,7 +98,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── cursor_blink.rs  caret blink timing
     ├── debugger.rs      Run and Debug: launch configs and Add Configuration, compounds and preLaunchTask waits, adapters, debug builds, attach pickers, the paused view, watches, the console, stepping, every kind of breakpoint, Debug Test and inline values: what every part shares (a launch parked behind its `preLaunchTask` and how it waits, what became of a compound member, whether a launch replaces the running set or joins it, what runs once a launch's `${input:...}` questions are answered, and the js-debug teardown grace); each feature is in a file in `debugger/` below
     ├── debugger/        the Run and Debug feature files, beside debugger.rs; each file's `//!` doc says what it holds
-    │   ├── active_file.rs      running and debugging the active file, the adapter picked by its kind
+    │   ├── active_file.rs      running and debugging the active file, the adapter picked by its kind, Python Run and F5 in the owning workspace folder
     │   ├── adapters.rs         finding lldb-dap, telling a runnable binary, and installing delve
     │   ├── attach.rs           the attach process pickers and attaching to the chosen process
     │   ├── breakpoint_list.rs  the BREAKPOINTS list: its rows, clicks and removal
@@ -111,13 +111,16 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     │   ├── debug_test.rs       Debug Test: the test at the caret or by name, its build, launch and failure breakpoint
     │   ├── events.rs           the sessions' events, drained each frame: stops, output and endings
     │   ├── inline_values.rs    inline values beside the paused lines
-    │   ├── launch.rs           F5 and launching a configuration: saving first, resolving, spawning, installing
+    │   ├── launch.rs           F5 and Run Without Debugging share saving, resolving configurations, spawning and installing
     │   ├── python.rs           which Python a debugged program runs under, and the note on an old one
     │   ├── view.rs             the view: its keys, button, paused-state tree, clicks, row menu and errors
     │   ├── watches.rs          watch expressions: adding, removing and evaluating them
     ├── diff_edit.rs     maps the editable right column of a working-tree or file comparison to a shared text tab for typing, undo, save and conflict detection
     ├── diff_merge.rs    diff editor upkeep and navigation, merge conflicts and the three-way merge editor, the history scrubber, local history and the who-wrote-this lens
     ├── editor_input.rs  editor keys, vim mode, macros, multi-cursor movement, word edits and line commands, typing toggles, copy, cut and paste routing and the clipboard, and reading dropped file paths out of a paste
+    ├── vim_ops.rs       applying Vim objects, marks, registers, block selections, jumps, scrolling and Ex commands
+    ├── vim_repeat.rs    repeat the last completed Vim change with bounded Insert text and one undo step
+    ├── vim_marks.rs     keep Vim marks and the last Visual selection on the lines they name through edits, undo and Save As
     ├── editor_layout.rs the tree of editor groups: splitting, moving focus between and collapsing them, and each group's rectangle; the focused group's tabs live in `App::editor`
     ├── editor_tabs.rs   tabs and editor groups, tab menus and pickers, Go Back/Forward, bookmarks, shared split buffers, symbol tabs, and moving or copying an editor into a new window
     ├── explorer.rs      the file tree (keys, type-to-jump, preview and pin gestures, context actions for paths, search, terminals and side editors, cut, copy and paste, rename and move with server fixes, delete, drag targets), Explorer sections, workspace folders and .code-workspace files, re-rooting, file watching and outside changes, zoxide jump
@@ -208,7 +211,8 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   ├── messages.rs       one-line summaries of git's output: results, conflicts, errors and refusals
 │       │   ├── operations.rs     a merge, rebase, cherry-pick, revert or bisect in progress; continuing, skipping or aborting it
 │       │   ├── patches.rs        applying a hunk or line patch to the index or working tree, CRLF endings kept
-│       │   ├── remotes.rs        pull, push, publish, fetch and clone; add and remove remotes; a file's web link
+│       │   ├── remotes.rs        pull, push with optional annotated tags, publish, fetch and clone; add and remove remotes; a file's web link
+│       │   ├── signing.rs        let a signing worker use GPG_TTY while the private terminal yields to pinentry
 │       │   ├── staging.rs        stage, unstage, remove and discard paths, one or all
 │       │   ├── stash.rs          stash, list, show, apply, pop and drop stashes
 │       │   ├── state_watch.rs    noticing git used outside croft: stamps on the few files in git's own folder a commit, checkout, staging, fetch or push writes
@@ -284,7 +288,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── history.rs            local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
 │       ├── iterm2.rs             iTerm2 plist mutation helpers for fonts and Croft key mappings; forwarders are tracked in a `Croft User Keymap Forwarders` ledger and swept before inserts, only while still the exact croft forwarder
 │       ├── iterm2_inline.rs      inline-image baking pipeline and protocol dispatch (iTerm2 OSC 1337 / Kitty graphics / DEC sixel): wordmark, image and PDF previews, activity-bar icons, minimap
-│       ├── notebook_kernel.rs    Jupyter kernels for notebook cells: jupyter_client bridge (assets/jupyter/bridge.py) over JSON lines, outputs folded into the .ipynb buffer
+│       ├── notebook_kernel.rs    Jupyter kernels for notebook cells through the jupyter_client bridge (assets/jupyter/bridge.py) over JSON lines, project Python selection and explicit ipykernel setup (#1376), JSON outputs folded into the .ipynb buffer
 │       ├── pdf.rs                PDF rasteriser (pdftoppm, falling back to macOS sips) plus link extraction via `pdftohtml -xml` and click hit-testing against cached link rects
 │       ├── plot.rs               `croft plot`: numbers, CSV/TSV or JSON lines on stdin drawn as a line, bar, spark or histogram chart — an SVG emitted with the inline-image escape, or braille and blocks with `--text`, a width-aware series legend, TTY colours, and distinct bar labels. Long series are bucketed to the dot width
 │       ├── port_detect.rs        loopback-port detection behind the PORTS panel: an output-stream scraper in the terminal reader thread plus a subtree-scoped lsof/ss poll, and the Cmd/Ctrl+click URL resolver; the scoped scan says what to SURFACE, never what is still up
@@ -305,7 +309,10 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── agents.rs             agent lanes: which panes are running a coding agent (claude, codex, aider, gemini, crush built in, extended by `~/.config/croft/agents.json`) and whether it is working, waiting or idle, taken from the agent's own OSC 7501 report when it gives one, else judged from output stamps and prompt patterns rather than OSC 133 marks
 │       ├── undo_rebase.rs        carries a collab peer's edit into this user's undo and redo states (#919), so Ctrl+Z reverts only your own steps: text a step left alone maps by offset, and an edit ending inside text the step wrote ends at its edge
 │       ├── update_watch.rs      remote self-update: watch for a newer binary installed under a running remote croft
-│       └── vim.rs               native modal (vim-style) editing: a pure key state machine (modes, counts, operators, text objects, f/t, search, ex-commands) that emits editing intents the app applies; toggled with Cmd+E
+│       ├── vim.rs               Vim key parser for modes, pending operations, counts, motions and searches
+│       └── vim/
+│           ├── objects.rs        character and line ranges for Vim word, quote, bracket, tag, paragraph and sentence objects
+│           └── ex.rs             Ex command and range parser, substitution and global deletion with Vim search patterns
 ├── croft-software-lang/     LSP, DAP, SARIF, CodeQL, tree-sitter highlighting, Markdown, search, prefs, themes, and web server (Layer 1)
 │   └── src/
 │       ├── find.rs              Find and Replace inside one buffer's lines: each line's matches, the count, the next and previous match, Replace All and a replacement's case and escapes, each optionally limited to a range (Find in Selection); the editor's Find bar (`widgets/editor_find.rs`) and the log view search with it
@@ -380,7 +387,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   │   ├── exceptions.rs        the exception filters an adapter offers, breaking on raised exceptions, and what was thrown
 │       │   │   ├── inspection.rs        threads, the call stack, frame-scoped variable reads and writes, evaluate, and locals for inline values
 │       │   │   ├── launch.rs            spawning or reaching each adapter, delve's build folder, the fresh session, and disconnecting
-│       │   │   ├── messages.rs          the per-frame poll: the handshake, each message's effect on the session, and the adapter's capabilities
+│       │   │   ├── messages.rs          the per-frame poll, the handshake (skipping breakpoints for `noDebug` launches), message handling and adapter capabilities
 │       │   │   ├── running_set.rs       the sessions in flight: their names, console streams and backlogs, and which one is focused
 │       │   │   ├── session_set_tests.rs the tests of the set of debug sessions in flight
 │       │   │   ├── start_requests.rs    `initialize`, each adapter family's `launch`, `configurationDone` and `disconnect`
@@ -392,6 +399,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   │   ├── compounds.rs         compounds: reading them and resolving their members
 │       │   │   ├── debug_test.rs        the configuration for debugging tests, laid over croft's pytest launch
 │       │   │   ├── discovery.rs         finding every launch.json and what it declares, and the folders a name points at
+│       │   │   ├── dotnet.rs            C# project lookup, Debug builds and netcoredbg launch and attach requests
 │       │   │   ├── env_files.rs         reading a dotenv `envFile`: quotes, escapes, comments and `${NAME}` references
 │       │   │   ├── go.rs                delve's requests, `auto` mode, and Connect to server
 │       │   │   ├── inputs.rs            the `inputs` array, the `${input:id}` ids a configuration uses, and which are still to ask
@@ -421,7 +429,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │           ├── config.rs             per-language LSP config (basedpyright, ruff, ty, vtsls, rust-analyzer, gopls); the ServerConfig factories are the executable spec the bundled manifests reproduce, and Language is an open newtype so extensions can add one
 │           ├── rust_analyzer.rs      rust-analyzer's non-LSP requests (expandMacro, parentModule, openCargoToml, rebuildProcMacros, reloadWorkspace) sent as raw JSON, their params and how their answers read
 │           ├── install.rs            croft-managed server provisioning: lazy background installs into `~/.croft/servers` via four backends — npm, uv (rerouted to Termux `pkg` on Android), Binary (per-platform release download, PATH-first), and Go (`go install` with the user's toolchain, PATH-first); owns the detached, marker-based shell probe for `node` that the JavaScript debugger shares
-│           ├── languages.rs     language table: filenames, extensions, first-line patterns, root markers and server family, all built from extension manifests' [[languages]] blocks (replaces the old hardcoded Language enum match arms), rebuilt when an extension is added or removed
+│           ├── languages.rs     language table: filenames, extensions, first-line patterns, literal and suffix root markers and server family, all built from extension manifests' [[languages]] blocks (replaces the old hardcoded Language enum match arms), rebuilt when an extension is added or removed
 │           ├── settings.rs      per-server settings from the merged preferences, initial and live LSP configuration, default JSON associations and bounded offline schema cache (#1026)
 │           ├── log_file.rs      LSP stderr / debug log sink at ~/.croft/lsp.log
 │           ├── manager.rs            the language-server manager: the `LspManager` type, its constructor and the command enum, the worker's and each server's state, and the helpers several features share; each feature lives in a file in `manager/` below
@@ -456,6 +464,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
         ├── testing/              Test Runner: a background worker runs the project's test tool off the render loop (cargo/pytest/vitest/jest/go/codeql, picked by `registry::runner_for`) and streams parsed cases into the Testing panel
         │   ├── mod.rs           shared NO_RUNNER_STATUS, `suite_pattern` (anchors a suite as `parse::` so cargo's substring filter and the panel's marking cannot sweep `parse_utils::b`), and `regex_escape` (shared by the JS `-t` argv builders and the locator; test titles are arbitrary strings)
         │   ├── codeqltest.rs         `codeql test run` (#578): test packs (a pack file declaring `tests:`, or `extractor:` with tests), `.ql`/`.qlref` tests with a `.expected` beside them as `dir::File.ql` ids, and a streaming parser pairing each result line with its diff or compile errors
+        │   ├── dotnet.rs             VSTest discovery and result parsing, and the filters for .NET methods and suites
         │   ├── gotest.rs             `go test -json` (#264): `./pkg::TestName` ids from the module path, the event and `-list` parsers, per-level anchored `-run` selectors, and the cover profile turned into LCOV
         │   ├── failure_site.rs       per-run failure reasons and locations, parsing libtest, pytest, Go and jest/vitest frames to a `file:line` in the user's own code, rejecting registry/`node_modules`/`site-packages`/stdlib locations; the last location in a block wins
         │   ├── locate.rs             test-name → source location: `find_test_source` walks the workspace grepping `fn <leaf>` and ranks by module path, while pytest and JS node IDs grep just their own file; run on a background thread so a big workspace cannot freeze the render loop
@@ -470,6 +479,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
         │       ├── control.rs           cancelling a run by killing its runner's process group, as for a thread that crashed
         │       ├── coverage.rs          coverage runs, LCOV, scopes and coverage tool installation in the selected test environment
         │       ├── discovery.rs         listing each runner's tests without running them
+        │       ├── dotnet.rs            `dotnet test` child process, VSTest console locale and streaming results
         │       ├── go_and_codeql.rs     `go test -json` and `codeql test run`: their command lines and results
         │       ├── handle.rs            queueing runs and discoveries, cancelling, re-rooting, draining results, and a thread that crashed
         │       ├── node_runs.rs         stream structured node:test events, Mocha JSON reports and the exit status of custom npm test scripts
@@ -1081,7 +1091,7 @@ Fetches a theme from a marketplace. It resolves a `publisher.name` id, a marketp
 
 Test Runner. A background worker runs the project's test tool off the render loop and streams parsed cases into the Testing panel, mirroring the drain-per-tick pattern of app/git_worker and dap. It is a `jobs::Worker` on a thread named `test-runner`. `worker.rs` keeps what the app and the worker's parts share: `Runner`, `TestRequest` and the numbered `Sent` that carries it, `TestResponse` with the `CoverageError` it carries, `TestWorker`, and the `RunControl` and `EpochTx` structs whose fields several parts read. Each part of the worker lives in a file of its own in `worker/`.
 
-**Runner selection.** `cargo test` for Rust, `pytest` for Python, `vitest`, `jest`, `node --test` or Mocha for JS/TS, `npm test` for custom test scripts, `go test` for Go, picked per workspace by `registry::runner_for` from `[[test_runners]]` manifest data. When no enabled runner claims the root, the four run entry points refuse with a status, and the worker refuses a queued request with a dedicated `Refused` response *before* any `Started`. The panel rolls the Running marks back and keeps its tree. Neither layer ever falls through to cargo, so a disabled runner extension really does stop runs. Opening the Testing view never looks for the runner on the UI thread (#1841): finding it reads every runner manifest and can walk the tree for CodeQL test packs, so the view queues a *quiet* discover and the worker decides. The worker answers a quiet discover with a `QuietDiscovery` marker before anything else, and only that marker clears the view's queued flag, so another request's answers cannot let a reopen queue a second discover. A root no runner claims ends at the marker, which says nothing; `r` in the view asks loudly and gets the refusal.
+**Runner selection.** `cargo test` for Rust, `pytest` for Python, `vitest`, `jest`, `node --test` or Mocha for JS/TS, `npm test` for custom test scripts, `go test` for Go and `dotnet test` for .NET, picked per workspace by `registry::runner_for` from `[[test_runners]]` manifest data. When no enabled runner claims the root, the four run entry points refuse with a status, and the worker refuses a queued request with a dedicated `Refused` response *before* any `Started`. The panel rolls the Running marks back and keeps its tree. Neither layer ever falls through to cargo, so a disabled runner extension really does stop runs. Opening the Testing view never looks for the runner on the UI thread (#1841): finding it reads every runner manifest and can walk the tree for CodeQL test packs, so the view queues a *quiet* discover and the worker decides. The worker answers a quiet discover with a `QuietDiscovery` marker before anything else, and only that marker clears the view's queued flag, so another request's answers cannot let a reopen queue a second discover. A root no runner claims ends at the marker, which says nothing; `r` in the view asks loudly and gets the refusal.
 
 **Re-rooting.** An Explorer re-root rebinds the worker, resets the panel, and re-discovers. So does focusing a file in a different workspace folder under multi-root (`active_test_root`, the same focus-follow as the SCM surfaces; tasks, run-active-file, and the DAP launch cwd/venv ceiling resolve per owning folder too). Every request carries the epoch it was sent under, and its answers come back tagged with it, so a run still streaming for the old root is dropped by the drain — the commit graph's root-tag idea.
 
