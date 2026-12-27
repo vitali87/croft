@@ -1,0 +1,1 @@
+feature: Highlight Astro, PHP, Kotlin, Swift, Dart, Elixir, Terraform/HCL, GraphQL, Protobuf, INI, Haskell, Zig and R. Extensions can add languages with portable token rules or custom Tree-sitter highlight queries for bundled parsers (#1632).

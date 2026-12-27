@@ -1635,6 +1635,7 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
         })
     );
     app.submit_input_prompt();
+    wait_for_git_net(&mut app);
     assert!(app.input_prompt.is_none());
     assert!(
         crate::git::list_tags(tmp.path())
@@ -1647,10 +1648,31 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
     );
     git_ok(tmp.path(), &["tag", "-d", "v9.9.9"]);
 
+    // While another Git job runs the prompt keeps what was typed.
+    app.dispatch_scm_action(ScmAction::CreateTag);
+    append_and_submit_prompt(&mut app, "v0.1");
+    let (_running, rx) = std::sync::mpsc::channel();
+    app.git_net_job = Some((String::from("clone"), tmp.path().to_path_buf(), rx));
+    append_and_submit_prompt(&mut app, "Drafted");
+    assert_eq!(app.status, "Git: clone is still running");
+    assert!(app.input_prompt.is_some());
+    app.git_net_job = None;
+    app.submit_input_prompt();
+    wait_for_git_net(&mut app);
+    assert_eq!(
+        git_stdout(
+            tmp.path(),
+            &["tag", "-l", "--format=%(contents:subject)", "v0.1"]
+        ),
+        "Drafted"
+    );
+    git_ok(tmp.path(), &["tag", "-d", "v0.1"]);
+
     // Annotated tag, pushed to bare origin.
     app.dispatch_scm_action(ScmAction::CreateTag);
     append_and_submit_prompt(&mut app, "v1.0");
     append_and_submit_prompt(&mut app, "Release 1.0");
+    wait_for_git_net(&mut app);
     assert_eq!(git_stdout(tmp.path(), &["cat-file", "-t", "v1.0"]), "tag");
     assert_eq!(
         git_stdout(
@@ -1704,6 +1726,51 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
     app.dispatch_scm_action(ScmAction::DeleteRemoteTag);
     assert!(app.git_net_job.is_none());
     assert_eq!(app.status, "Delete remote tag: no remote to push tags to");
+}
+
+/// #1582: explicit tag actions choose a destination, including remotes
+/// other than the default, and preserve the separate delete confirmation.
+#[test]
+fn tag_remote_picker_preselects_the_default_and_guards_repo_changes() {
+    use crate::widgets::scm_menu::ScmAction;
+    let (tmp, remotes) = unpublished_topic_repo(&["backup", "origin"]);
+    let root = tmp.path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    git_ok(root, &["tag", "v1"]);
+    app.dispatch_scm_action(ScmAction::PushTags);
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.selected_row().unwrap().id, "origin");
+    assert!(app.git_net_job.is_none());
+    type_keys(&mut app, "backup");
+    app.confirm_list_picker();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "v1");
+    assert_eq!(git_ok(remotes[1].path(), &["tag"]), "");
+
+    git_ok(root, &["config", "remote.pushDefault", "backup"]);
+    app.dispatch_scm_action(ScmAction::DeleteRemoteTag);
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.selected_row().unwrap().id, "backup");
+    app.confirm_list_picker();
+    wait_for_git_net(&mut app);
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().title,
+        "Delete Remote Tag from backup"
+    );
+    app.confirm_list_picker();
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "v1");
+    app.submit_input_prompt();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remotes[0].path(), &["tag"]), "");
+    assert_eq!(git_ok(root, &["tag"]), "v1");
+
+    for action in [ScmAction::PushTags, ScmAction::DeleteRemoteTag] {
+        app.dispatch_scm_action(action);
+        app.remote_tag_root = Some(remotes[0].path().to_path_buf());
+        app.confirm_list_picker();
+        assert!(app.git_net_job.is_none());
+        assert!(app.status.contains("another repository"), "{}", app.status);
+    }
 }
 
 /// #1582: the remote-tag deletion stays bound to the repository whose
@@ -2043,6 +2110,7 @@ fn in_progress_merge_cherry_pick_bisect_and_idle_guards() {
     app.run_command(Command::GitAbortOperation);
     assert!(app.status.contains("No merge"), "{}", app.status);
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert!(app.status.contains("No "), "{}", app.status);
     assert_eq!(git_stdout(p, &["rev-parse", "HEAD"]), before);
     assert!(
@@ -2055,6 +2123,7 @@ fn in_progress_merge_cherry_pick_bisect_and_idle_guards() {
     assert!(!git_succeeds(p, &["merge", "feat"]), "merge must conflict");
     assert_eq!(crate::git::repo_operation(p), Some(RepoOp::Merge));
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), Some(RepoOp::Merge));
     assert!(app.status.contains("Commit"), "{}", app.status);
     app.dispatch_scm_action(ScmAction::AbortOperation);
@@ -2106,6 +2175,7 @@ fn rebase_continue_skip_and_commit_mid_rebase_finish_on_branch() {
     std::fs::write(p.join("f"), "resolved\n").unwrap();
     assert!(git_succeeds(p, &["add", "f"]));
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), None, "{}", app.status);
     assert_eq!(git_stdout(p, &["symbolic-ref", "--short", "HEAD"]), "feat");
     assert_eq!(git_stdout(p, &["log", "--format=%s", "-2"]), "feat\nmain");
@@ -2137,8 +2207,67 @@ fn rebase_continue_skip_and_commit_mid_rebase_finish_on_branch() {
     git_ok(p, &["reset", "-q", "--hard", &orig_feat]);
     assert!(!git_succeeds(p, &["rebase", "main"]));
     app.run_command(Command::GitSkipOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), None, "{}", app.status);
     assert_eq!(std::fs::read_to_string(p.join("f")).unwrap(), "mainline\n");
+}
+
+/// #1387 review: a commit whose hooks outlast a switch to another repository
+/// reports there what it left undone. It neither pushes the repository now
+/// shown nor continues the rebase behind the user's back.
+#[test]
+fn a_commit_finishing_after_a_repository_switch_runs_nothing_in_the_other_one() {
+    use crate::git::RepoOp;
+    let (_tmp, mut app, a, b) = scm_with_two_repositories();
+    app.pin_scm_repository(a.clone());
+    let a_root = app.scm_root();
+    let gate = a_root.join(".git/go");
+    let hook = a_root.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nwhile [ ! -f .git/go ]; do sleep 0.02; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    std::fs::write(a_root.join("one"), "1").unwrap();
+    git_ok(&a_root, &["add", "one"]);
+    app.source_control.message = String::from("one");
+    app.commit_and_push_source_control();
+    app.pin_scm_repository(b.clone());
+    std::fs::write(&gate, "").unwrap();
+    wait_for_git_net(&mut app);
+    assert!(app.status.contains("Push did not run"), "{}", app.status);
+    assert_eq!(git_stdout(&a_root, &["log", "--format=%s", "-1"]), "one");
+
+    // The same commit, with a rebase waiting for it.
+    app.pin_scm_repository(a);
+    let base = git_stdout(&a_root, &["rev-parse", "HEAD"]);
+    std::fs::write(a_root.join("one"), "ours").unwrap();
+    git_ok(&a_root, &["commit", "-q", "-a", "-m", "ours"]);
+    git_ok(&a_root, &["branch", "other", &base]);
+    git_ok(&a_root, &["checkout", "-q", "other"]);
+    std::fs::write(a_root.join("one"), "theirs").unwrap();
+    git_ok(&a_root, &["commit", "-q", "-a", "-m", "theirs"]);
+    assert!(!git_succeeds(&a_root, &["rebase", "-"]));
+    std::fs::write(a_root.join("one"), "both").unwrap();
+    git_ok(&a_root, &["add", "one"]);
+    std::fs::remove_file(&gate).unwrap();
+    app.source_control.message = String::from("both");
+    app.commit_and_push_source_control();
+    app.pin_scm_repository(b);
+    std::fs::write(&gate, "").unwrap();
+    wait_for_git_net(&mut app);
+    assert!(
+        app.status.contains("rebase was not continued and Push"),
+        "{}",
+        app.status
+    );
+    assert!(matches!(
+        crate::git::repo_operation(&a_root),
+        Some(RepoOp::Rebase { .. })
+    ));
 }
 
 /// #1647: mid-rebase HEAD names the branch being rebased in status pill and
@@ -2204,6 +2333,66 @@ fn unpublished_topic_repo(remotes: &[&str]) -> (tempfile::TempDir, Vec<tempfile:
     std::fs::write(tmp.path().join("seed.txt"), b"two\n").unwrap();
     git_stdout(tmp.path(), &["commit", "-qam", "two"]);
     (tmp, bares)
+}
+
+/// #1582: the user can follow annotated tags without publishing every tag.
+#[test]
+fn push_follow_tags_respects_reachability_and_the_applied_user_setting() {
+    let (tmp, bares) = unpublished_topic_repo(&["origin"]);
+    let root = tmp.path();
+    let remote = bares[0].path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    git_ok(root, &["tag", "local"]);
+    git_ok(root, &["tag", "-am", "Release", "v1"]);
+    let other = git_ok(root, &["commit-tree", "HEAD^{tree}", "-m", "Unpublished"]);
+    git_ok(root, &["tag", "-am", "Private", "private", &other]);
+
+    // An ordinary push obeys Git's configuration, even on first publication.
+    git_ok(root, &["config", "push.followTags", "false"]);
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert!(
+        !app.source_control.commit_feedback_is_error,
+        "{}",
+        app.status
+    );
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "");
+
+    // Reload the opt-in and push again with no new commits (#1582's repro).
+    app.apply_merged_settings(&crate::prefs::Prefs {
+        push_follow_tags: true,
+        ..Default::default()
+    });
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1");
+    assert_eq!(git_ok(remote, &["cat-file", "-t", "v1"]), "tag");
+
+    git_ok(root, &["tag", "-am", "Sync", "v2"]);
+    app.sync_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2");
+
+    // Commit & Push also follows tags when it has to set an upstream.
+    git_ok(root, &["checkout", "-qb", "next"]);
+    git_ok(root, &["tag", "-am", "Publish", "v3"]);
+    std::fs::write(root.join("seed.txt"), "three\n").unwrap();
+    app.source_control.message = String::from("three");
+    app.commit_and_push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2\nv3");
+    assert_eq!(
+        git_ok(remote, &["log", "-1", "--format=%s", "next"]),
+        "three"
+    );
+
+    // Turning the setting off leaves a user's own Git preference alone.
+    app.apply_merged_settings(&crate::prefs::Prefs::default());
+    git_ok(root, &["config", "push.followTags", "true"]);
+    git_ok(root, &["tag", "-am", "Configured", "v4"]);
+    app.push_source_control();
+    wait_for_git_net(&mut app);
+    assert_eq!(git_ok(remote, &["tag", "-l"]), "v1\nv2\nv3\nv4");
 }
 
 /// #1245 / #858: Push, Commit & Push, and Sync on unpublished branches each
@@ -4183,6 +4372,9 @@ fn restoring_a_snapshot_carries_or_clears_provenance_seats() {
 
     app.open_timeline_diff(f.clone(), String::from("local:1000"));
     assert!(app.history_restore.is_some());
+    // Its seats are the ones it had when shown, whatever is there by now.
+    let shown = crate::history::snapshot_file_in(hist.path(), &f, 1_000).unwrap();
+    std::fs::remove_file(shown.with_extension("seats")).unwrap();
     app.editor.open(&f).unwrap();
     app.restore_history_snapshot();
     assert_eq!(std::fs::read(&f).unwrap(), v1);
@@ -5121,6 +5313,7 @@ fn commit_graph_context_menu_actions_branch_tag_cherry_pick_revert_and_detach() 
     right_click_commit(&mut app, "add feature flag");
     pick_commit_menu(&mut app, None, "Create Tag Here...");
     append_and_submit_prompt(&mut app, "v0.1");
+    wait_for_git_net(&mut app);
     assert_eq!(git_stdout(p, &["rev-parse", "v0.1^{commit}"]), feat_tip);
     assert_eq!(git_stdout(p, &["rev-parse", "HEAD"]), head_before_tag);
 
@@ -6425,6 +6618,7 @@ fn pick_branch_858(app: &mut App, action: crate::widgets::scm_menu::ScmAction, b
     type_keys(app, branch);
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
+    wait_for_git_net(app);
 }
 
 /// #858: Merge and Rebase name conflicts instead of `Auto-merging` / progress
@@ -6556,6 +6750,7 @@ fn a_failed_scm_op_names_the_operation_and_git_s_error_line() {
     append_and_submit_prompt(&mut app, "v1");
     // The optional message (#1582), left blank.
     app.submit_input_prompt();
+    wait_for_git_net(&mut app);
     assert_eq!(
         app.status,
         "Create tag failed: fatal: tag 'v1' already exists"
@@ -7600,6 +7795,14 @@ fn branch_picker_merges_the_fetched_upstream_even_with_a_local_copy() {
         );
         assert!(!picker.branches.iter().any(|b| b.display.ends_with("/HEAD")));
         if action == ScmAction::Merge {
+            // A clone running elsewhere puts it off and keeps the choice.
+            let (_running, rx) = std::sync::mpsc::channel();
+            app.git_net_job = Some((String::from("clone"), clone.clone(), rx));
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            assert_eq!(app.status, "Git: clone is still running");
+            assert!(app.branch_picker.is_some());
+            app.git_net_job = None;
             app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
                 .unwrap();
         } else {
@@ -7607,6 +7810,7 @@ fn branch_picker_merges_the_fetched_upstream_even_with_a_local_copy() {
                 .unwrap();
         }
     }
+    wait_for_git_net(&mut app);
     assert_eq!(
         std::fs::read_to_string(clone.join("teammate.txt")).unwrap(),
         "from upstream\n"
@@ -7649,6 +7853,7 @@ fn branch_picker_disambiguates_branch_from_same_named_tag() {
     );
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
+    wait_for_git_net(&mut app);
     assert_eq!(
         std::fs::read_to_string(repo.join("release.txt")).unwrap(),
         "from branch\n"
@@ -7983,7 +8188,7 @@ fn scm_with_two_repositories() -> (
     let mk_repo = |name: &str| {
         let dir = tmp.path().join(name);
         std::fs::create_dir(&dir).unwrap();
-        git_ok(&dir, &["init", "-q"]);
+        crate::test_git::git_init_with_identity(&dir);
         std::fs::write(dir.join("f.txt"), "x\n").unwrap();
         dir.canonicalize().unwrap()
     };

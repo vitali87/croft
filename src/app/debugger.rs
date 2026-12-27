@@ -91,6 +91,9 @@ pub(super) struct DebugState {
     /// launch.json configurations discovered for the picker (#250); refreshed
     /// on every picker open so edits are picked up without a restart.
     pub(super) configs: Vec<crate::dap::configs::DebugConfig>,
+    /// F5 and Run re-read the exact file and root chosen in the picker.
+    /// Names alone can refer to different programs in different folders.
+    pub(super) selected_origin: Option<(PathBuf, &'static str)>,
     /// The configuration **Debug: Add Configuration…** is building (#250),
     /// between its steps.
     pub(super) config_draft: Option<crate::dap::configs::ConfigDraft>,
@@ -105,8 +108,9 @@ pub(super) struct DebugState {
     pub(super) stop_all: bool,
     /// The `postDebugTask`s of the configurations launched into the current
     /// run (#250), run once each when the run ends: the user stops it, or
-    /// the last session terminates. A new launch starts a fresh list.
-    pub(super) post_tasks: Vec<String>,
+    /// the last session terminates. Each task stays in its declaring
+    /// folder, even if a second folder has one with the same label.
+    pub(super) post_tasks: Vec<(PathBuf, String)>,
     /// The running compound's name, kept past launch so the report rebuilt
     /// when one member ends can still say which compound is live (#567).
     pub(super) compound: Option<String>,
@@ -155,7 +159,15 @@ pub(super) struct DebugState {
     pub(super) exception_prefs: crate::dap::session::ExceptionPrefs,
     /// An edit made before the saved session arrives takes precedence.
     pub(super) exception_prefs_changed: bool,
+    /// Panes of stopped sessions (#1032) and when to end the programs still
+    /// running in them. Stopping is the adapter's to do; one whose
+    /// connection broke never does.
+    pub(super) ending_terminals: Vec<(u64, std::time::Instant)>,
 }
+
+/// How long a stopped session's adapter has to end the program it had croft
+/// start in a terminal.
+pub(super) const TERMINAL_END_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl DebugState {
     /// No session, config or console line yet.
@@ -165,8 +177,10 @@ impl DebugState {
             revealed_stop: None,
             temp_breakpoint: None,
             temp_note: None,
+            ending_terminals: Vec::new(),
             sessions: Default::default(),
             configs: Vec::new(),
+            selected_origin: None,
             config_draft: None,
             compounds: Vec::new(),
             stop_all: false,
@@ -253,7 +267,8 @@ pub(super) enum LaunchSlot {
 pub(super) enum InputThen {
     Launch(Box<crate::dap::configs::DebugConfig>),
     Compound(Box<crate::dap::configs::Compound>),
-    Task(Box<crate::tasks::Task>),
+    /// In this workspace folder.
+    Task(Box<crate::tasks::Task>, PathBuf),
 }
 
 /// How a launch waits on its `preLaunchTask` (#1541), as VS Code does.

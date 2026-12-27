@@ -513,31 +513,34 @@ impl App {
             }
             (false, true) => {
                 self.lsp.paused_for_build = false;
-                self.lsp.manager =
-                    match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
-                        Ok(m) => {
-                            m.configure(&self.scoped_lsp_settings());
-                            m.set_extra_roots(
-                                self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
-                            );
-                            crate::output::push(
-                                "Language Servers",
-                                crate::output::OutputLevel::Info,
-                                "Update build finished; language servers restarted",
-                            );
-                            Some(m)
-                        }
-                        Err(e) => {
-                            let msg = format!("Language servers could not restart: {e}");
-                            crate::output::push(
-                                "Language Servers",
-                                crate::output::OutputLevel::Error,
-                                &msg,
-                            );
-                            self.status = msg;
-                            None
-                        }
-                    };
+                self.lsp.manager = match crate::lsp::LspManager::new_with_disabled(
+                    self.workspace_root().to_path_buf(),
+                    &self.disabled_extensions,
+                    false,
+                ) {
+                    Ok(m) => {
+                        m.configure(&self.scoped_lsp_settings());
+                        m.set_extra_roots(
+                            self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
+                        );
+                        crate::output::push(
+                            "Language Servers",
+                            crate::output::OutputLevel::Info,
+                            "Update build finished; language servers restarted",
+                        );
+                        Some(m)
+                    }
+                    Err(e) => {
+                        let msg = format!("Language servers could not restart: {e}");
+                        crate::output::push(
+                            "Language Servers",
+                            crate::output::OutputLevel::Error,
+                            &msg,
+                        );
+                        self.status = msg;
+                        None
+                    }
+                };
                 self.lsp.last_seen.clear();
                 self.lsp.last_seen_tab.clear();
                 self.lsp.progress.clear();
@@ -709,6 +712,7 @@ impl App {
         #[cfg(not(test))]
         match crate::update_watch::SelfInstall::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
+            env!("CARGO_PKG_NAME"),
             self_install_log_path(),
         ) {
             Ok(install) => self.self_install = Some(install),
@@ -1494,6 +1498,48 @@ impl App {
         self.run_command(crate::widgets::command_palette::Command::CloseEditor);
         self.status = String::from("Rebase aborted");
     }
+}
+
+/// Pinentry reads GPG_TTY directly. Stop both mouse reports and event
+/// polling before allowing the signer to start, then repaint on the alternate
+/// screen even when the signing program failed or the user cancelled.
+pub(super) fn yield_to_pinentry(
+    app: &mut App,
+    terminal: &mut CroftTerminal,
+    request: crate::git::signing::Request,
+) -> Result<()> {
+    use std::io::Write;
+    if app.kitty_keys {
+        execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
+    }
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        DisableFocusChange,
+        crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        LeaveAlternateScreen,
+    )?;
+    terminal.show_cursor()?;
+    let interrupts = crate::git::signing::Interrupts::catch();
+    disable_raw_mode()?;
+    request.grant_and_wait(&interrupts);
+    enable_raw_mode()?;
+    drop(interrupts);
+    let out = terminal.backend_mut();
+    out.write_all(&takeover_mode_seq())?;
+    if app.kitty_keys {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
+        )?;
+    }
+    out.flush()?;
+    app.caret_style_sent = (false, false);
+    terminal.clear()?;
+    app.overlays.activity.mark_dirty();
+    app.overlays.welcome.mark_dirty();
+    Ok(())
 }
 
 /// Kitty keyboard-protocol flags croft requests on startup.

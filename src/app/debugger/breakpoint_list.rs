@@ -48,6 +48,7 @@ impl App {
     ) -> Vec<crate::widgets::run_debug::ExceptionFilterItem> {
         use crate::widgets::run_debug::ExceptionFilterItem;
         if let Some(session) = self.debug.sessions.focused()
+            && session.belongs_to(self.roots.primary())
             && !session.capabilities.is_null()
         {
             return session

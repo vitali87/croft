@@ -239,7 +239,9 @@ impl App {
     pub(in crate::app) fn push_function_breakpoints(&mut self) {
         let names = self.function_breakpoints.clone();
         let mut refused = false;
-        for session in self.debug.sessions.iter_mut() {
+        let root = self.roots.primary();
+        let own = |session: &&mut crate::dap::session::DapSession| session.belongs_to(root);
+        for session in self.debug.sessions.iter_mut().filter(own) {
             // Saved marks can arrive between F5 and the initialize response.
             // Stash them as we do on launch until configuration starts.
             if session.capabilities.is_null() || session.supports("supportsFunctionBreakpoints") {
@@ -377,7 +379,9 @@ impl App {
     /// Toggle the workspace choice before F5 or change all live members
     /// together. Each adapter uses its own ids for raised exceptions.
     pub fn debug_toggle_raised_exceptions(&mut self) {
-        let (on, uncaught) = if let Some(session) = self.debug.sessions.focused_mut() {
+        let root = self.roots.primary();
+        let focused = self.debug.sessions.focused_mut();
+        let (on, uncaught) = if let Some(session) = focused.filter(|s| s.belongs_to(root)) {
             let Some(on) = session.toggle_raised_exceptions() else {
                 self.status = String::from(
                     "This debugger has no filter for raised exceptions; exception breakpoints are unchanged",
@@ -387,7 +391,7 @@ impl App {
             let uncaught = session.has_exception_filter("uncaught");
             let focus = self.debug.sessions.focused_index();
             for (i, other) in self.debug.sessions.iter_mut().enumerate() {
-                if i != focus {
+                if i != focus && other.belongs_to(root) {
                     other.set_raised_exceptions(on);
                 }
             }
@@ -425,7 +429,9 @@ impl App {
         }
         let on = !item.enabled;
         self.debug.exception_prefs.set_filter(id, on);
-        for session in self.debug.sessions.iter_mut() {
+        let root = self.roots.primary();
+        let own = |session: &&mut crate::dap::session::DapSession| session.belongs_to(root);
+        for session in self.debug.sessions.iter_mut().filter(own) {
             session.set_exception_filter_enabled(id, on);
         }
         self.exception_choices_changed();
@@ -436,7 +442,8 @@ impl App {
         };
     }
 
-    /// Send `path`'s current breakpoints to every debug session.
+    /// Send `path`'s current breakpoints to every debug session of this
+    /// workspace.
     pub(in crate::app) fn resend_breakpoints(&mut self, path: &Path) {
         if self.debug.sessions.is_empty() {
             return;
@@ -445,7 +452,9 @@ impl App {
             .collect_editor_breakpoints()
             .remove(path)
             .unwrap_or_default();
-        for session in self.debug.sessions.iter_mut() {
+        let root = self.roots.primary();
+        let own = |session: &&mut crate::dap::session::DapSession| session.belongs_to(root);
+        for session in self.debug.sessions.iter_mut().filter(own) {
             session.update_breakpoints(path, &specs);
         }
     }

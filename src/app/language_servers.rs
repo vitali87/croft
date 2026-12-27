@@ -36,6 +36,7 @@ pub(super) use breadcrumbs::breadcrumb_symbol_chain;
 #[cfg(test)]
 pub(super) use breadcrumbs::sibling_symbols;
 pub(super) use breadcrumbs::{BreadcrumbCacheKey, StickyCacheKey};
+pub(super) use format::prettier_for_tab;
 pub(super) use hover_text::compose_hover;
 pub(super) use hover_text::format_diagnostics;
 pub(super) use outline::syntax_kind_of;
@@ -43,12 +44,15 @@ pub(super) use outline::syntax_kind_of;
 pub(super) use peek::peek_excerpt;
 #[cfg(test)]
 pub(super) use semantic::semantic_reply_is_current;
+pub(super) use sync::just_installed_covers_lang;
 pub(super) use sync::just_installed_covers_path;
 pub(super) use sync::store_diagnostics_update;
+pub(super) use sync::tab_lsp_language;
 pub(super) use sync::tool_on_path;
 use sync::*;
 pub(super) use typing::is_signature_help_trigger;
 pub(super) use typing::snippet_completion_item;
+pub(super) use workspace_edits::WorkspaceEditBatch;
 
 /// The language servers' own state on croft's side: the manager that runs
 /// them, what each open buffer last sent them, the diagnostics and
@@ -69,6 +73,12 @@ pub(super) struct LspState {
     /// single-line O(edit) patches only apply when the same editor buffer is
     /// still speaking for the file.
     pub(super) last_seen_tab: std::collections::HashMap<PathBuf, u64>,
+    /// The language each file in `last_seen` was opened under (#1066). A tab
+    /// that now asks for another one is closed there and opened afresh.
+    pub(super) routes: std::collections::HashMap<PathBuf, crate::lsp::Language>,
+    /// The languages an open file's text no longer goes out as (#1066), so a
+    /// report their servers had already sent about it can be told apart.
+    pub(super) retired_routes: std::collections::HashMap<PathBuf, Vec<crate::lsp::Language>>,
     /// What the last full `sync_lsp` worked from and left behind (#2062):
     /// while none of it has moved, a pass has nothing to send, close or
     /// rebuild, and finds that out without copying anything.
@@ -129,10 +139,10 @@ pub(super) struct LspState {
 /// matches, running it again would do nothing.
 pub(super) struct LspSynced {
     /// Each tab whose text the servers are sent, in order: its file, its
-    /// edit seq, and whether it spoke for the file (the first tab holding
-    /// it, and not held back for a proposal check), so that the file's
-    /// `last_seen` entry is that seq.
-    pub(super) docs: Vec<(PathBuf, u64, bool)>,
+    /// edit seq, its effective LSP language (#1066), and whether it spoke for
+    /// the file (the first tab holding it, and not held back for a proposal
+    /// check), so that the file's `last_seen` entry is that seq.
+    pub(super) docs: Vec<(PathBuf, u64, crate::lsp::Language, bool)>,
     /// The file a proposal check held back (#347), and its `last_seen`
     /// entry then.
     pub(super) held: Option<(PathBuf, Option<u64>)>,
@@ -155,6 +165,8 @@ impl LspState {
             settings: Default::default(),
             last_seen: std::collections::HashMap::new(),
             last_seen_tab: std::collections::HashMap::new(),
+            routes: std::collections::HashMap::new(),
+            retired_routes: std::collections::HashMap::new(),
             synced: None,
             semantic_generation_seen: std::collections::HashMap::new(),
             diagnostics: std::collections::HashMap::new(),
@@ -177,7 +189,11 @@ impl LspState {
     /// whether a croft build has the servers stopped (#694); while it does,
     /// no manager starts, and the end of the build starts one at the new
     /// root. Returns why the new manager could not start, if it could not.
-    pub(super) fn rebind(&mut self, root: &Path) -> Option<String> {
+    pub(super) fn rebind(
+        &mut self,
+        root: &Path,
+        disabled: &std::collections::BTreeSet<String>,
+    ) -> Option<String> {
         if let Some(old) = self.manager.take() {
             fs_watch::offload_drop(old);
         }
@@ -185,7 +201,7 @@ impl LspState {
         let (manager, error) = if paused_for_build {
             (None, None)
         } else {
-            match crate::lsp::LspManager::new(root.to_path_buf()) {
+            match crate::lsp::LspManager::new_with_disabled(root.to_path_buf(), disabled, false) {
                 Ok(m) => (Some(m), None),
                 Err(e) => (
                     None,

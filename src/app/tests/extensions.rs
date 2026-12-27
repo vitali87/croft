@@ -163,7 +163,11 @@ fn sidecar_consent_gate_and_settings_reload_sync() {
 /// sibling extensions' records intact (#2920 review).
 #[test]
 fn uninstalling_an_extension_forgets_consents_disabled_state_and_fingerprints() {
-    const TIME: &str = include_str!("../../../assets/catalog/mcp-time/extension.toml");
+    let time = crate::lsp::manifest::CATALOG_MANIFESTS
+        .iter()
+        .copied()
+        .find(|m| m.contains("id = \"mcp-time\""))
+        .expect("mcp-time catalog manifest");
     const OTH: &str = r#"
 id = "oth"
 name = "oth"
@@ -180,7 +184,7 @@ tool = "go"
 
     // 1) Top-level config.json + config.local.json (preserving comments/keys)
     // + disabled state + tool fingerprints.
-    let (_scratch, croft) = scratch_config(&[("mcp-time", TIME), ("oth", OTH)]);
+    let (_scratch, croft) = scratch_config(&[("mcp-time", time), ("oth", OTH)]);
     std::fs::write(
         croft.join("config.local.json"),
         "{\n  // this box only\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"mcp-time\", \"other\"]\n}\n",
@@ -511,4 +515,34 @@ fn an_edit_between_refusal_and_consent_forces_a_fresh_prompt() {
         b"&#35486;&#26085;",
         "consent given after the prompt that named both characters writes"
     );
+}
+
+/// #1632: an open file follows a grammar that an extension brings, changes
+/// the state of or takes away, unless its language was picked by hand.
+#[test]
+fn open_files_follow_the_grammars_of_extensions() {
+    let label = |app: &App| app.editor.language_label().to_string();
+    let (_scratch, croft) = scratch_config(&[]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.gleam", "pub fn main() {}\n");
+    app.config_dir = croft.clone();
+    app.refresh_extensions();
+    let plain = label(&app);
+    let dir = croft.join("extensions/lang-gleam");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = "id = \"lang-gleam\"\nname = \"Gleam\"\napi_version = 1\n\
+                    [[grammars]]\nid = \"gleam\"\nname = \"Gleam\"\n\
+                    extensions = [\"gleam\"]\nkeywords = [\"pub\", \"fn\"]\n";
+    std::fs::write(dir.join("extension.toml"), manifest).unwrap();
+    app.refresh_extensions();
+    assert_eq!(label(&app), "Gleam");
+    app.set_extension_enabled("lang-gleam", false);
+    assert_eq!(label(&app), plain);
+    app.set_extension_enabled("lang-gleam", true);
+    assert_eq!(label(&app), "Gleam");
+
+    app.set_editor_language("rust");
+    app.set_extension_enabled("lang-gleam", false);
+    app.set_extension_enabled("lang-gleam", true);
+    assert_eq!(label(&app), "Rust");
 }

@@ -3,27 +3,7 @@
 
 use super::*;
 
-/// A value unique to THIS client process, for the session-host client
-/// identity (#229). Call once per process and carry the result; calling it
-/// twice yields different values by design.
-///
-/// pid alone is not enough — pids are recycled, and two croft clients on
-/// different machines attaching to one remote session can share one. Mixing
-/// in the start time and the address of a local allocation distinguishes
-/// those without needing a uuid dependency.
-pub(crate) fn client_process_nonce() -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::process::id().hash(&mut hasher);
-    if let Ok(since_epoch) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        since_epoch.as_nanos().hash(&mut hasher);
-    }
-    // ASLR plus allocator state: distinct between concurrent processes that
-    // started in the same nanosecond and share a recycled pid.
-    let here = Box::new(0u8);
-    (Box::as_ref(&here) as *const u8 as usize).hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
+pub(crate) use crate::session::client_process_nonce;
 
 pub fn remote_croft_command(path: Option<&str>, env: &[(String, String)], solo: bool) -> String {
     remote_croft_command_for_terminal(

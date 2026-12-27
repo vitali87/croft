@@ -90,14 +90,23 @@ impl App {
                     crate::dap::session::pytest_debug_launch_request(&project_py, &root, &name);
                 // A launch.json config for debugging tests (#1398) brings
                 // its env, cwd, args and debugpy settings, as in VS Code.
-                let configs = crate::dap::configs::discover_configs(&root);
+                let workspace = self.workspace_definition();
+                let launch = workspace
+                    .as_ref()
+                    .and_then(|w| w.launch.as_ref())
+                    .map(|launch| (root.as_path(), launch));
+                let configs =
+                    crate::dap::configs::launch_entries(std::iter::once(root.as_path()), launch).0;
                 let test_config = crate::dap::configs::debug_test_config(&configs);
                 if let Some(cfg) = test_config {
+                    let matches_editor = file.is_some() && self.editor.path == file;
                     let ctx = crate::dap::configs::SubstCtx {
                         workspace_folder: root.clone(),
                         file: file.clone(),
                         inputs: cfg.answers.clone(),
                         folders: self.workspace_folders(),
+                        line_number: matches_editor.then_some(self.editor.cursor_row + 1),
+                        selected_text: matches_editor.then(|| self.editor.selection_text()),
                     };
                     match crate::dap::configs::resolve(cfg, &ctx) {
                         Ok(rc) => {
@@ -165,6 +174,13 @@ impl App {
             }
             Some(crate::testing::worker::Runner::Go) => {
                 self.start_delve_test_session(&root, &name, breakpoints);
+            }
+            Some(crate::testing::worker::Runner::Dotnet) => {
+                // No session starts here either (#373).
+                self.disarm_failure_breakpoint();
+                self.status = String::from(
+                    "Debugging .NET tests from the gutter is not wired yet — use the play glyph or a launch.json config",
+                );
             }
             Some(
                 crate::testing::worker::Runner::Vitest

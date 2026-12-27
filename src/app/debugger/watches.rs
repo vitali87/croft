@@ -19,11 +19,11 @@ impl App {
                 .map(|(k, (v, _))| (k, v))
                 .collect();
         }
-        if let Some(session) = self
-            .debug
-            .sessions
-            .focused_mut()
-            .filter(|s| s.phase == crate::dap::session::SessionPhase::Stopped)
+        let root = self.roots.primary();
+        if let Some(session) =
+            self.debug.sessions.focused_mut().filter(|s| {
+                s.phase == crate::dap::session::SessionPhase::Stopped && s.belongs_to(root)
+            })
         {
             for expr in &self.watch_exprs {
                 session.evaluate(expr, "watch");
@@ -45,11 +45,11 @@ impl App {
         }
         self.watch_exprs.push(expr.clone());
         self.schedule_marks_save();
-        if let Some(session) = self
-            .debug
-            .sessions
-            .focused_mut()
-            .filter(|s| s.phase == crate::dap::session::SessionPhase::Stopped)
+        let root = self.roots.primary();
+        if let Some(session) =
+            self.debug.sessions.focused_mut().filter(|s| {
+                s.phase == crate::dap::session::SessionPhase::Stopped && s.belongs_to(root)
+            })
         {
             session.evaluate(&expr, "watch");
         }

@@ -183,8 +183,9 @@ impl App {
             self.debug
                 .exception_prefs
                 .clone_from(&state.exception_prefs);
+            let root = self.roots.primary();
             for session in self.debug.sessions.iter_mut() {
-                if session.capabilities.is_null() {
+                if session.belongs_to(root) && session.capabilities.is_null() {
                     session.apply_initial_exception_prefs(&self.debug.exception_prefs);
                 }
             }

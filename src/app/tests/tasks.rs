@@ -252,6 +252,26 @@ fn ctrl_enter_is_not_the_fence_chord_on_macos() {
     assert!(is_run_fence_key(key(KeyCode::Enter, KeyModifiers::SUPER)));
 }
 
+/// Run C# from the closest project. Spaces are part of the path, never
+/// shell syntax, and an unrelated workspace cannot supply the project.
+#[test]
+fn run_spec_for_dotnet_uses_the_nearest_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Store Front");
+    std::fs::create_dir_all(app.join("Models")).unwrap();
+    let project = app.join("Store Front.csproj");
+    std::fs::write(&project, "<Project/>").unwrap();
+    std::fs::write(tmp.path().join("Outer.csproj"), "<Project/>").unwrap();
+    let file = app.join("Models").join("Invoice.cs");
+    std::fs::write(&file, "class Invoice {}").unwrap();
+
+    let spec = App::run_spec_for(&file, tmp.path()).unwrap();
+    assert!(Path::new(&spec.program).ends_with("dotnet"));
+    assert_eq!(spec.args, ["run", "--project", project.to_str().unwrap()]);
+    assert_eq!(spec.cwd, app);
+    assert!(App::run_spec_for(&file, &tmp.path().join("Elsewhere")).is_none());
+}
+
 /// #1162: `App::run_spec_for` maps script extensions (including `.mts`/`.cts`),
 /// passes apostrophe paths verbatim in argv, runs `+x` binaries directly, skips
 /// unknown non-executables, and resolves `.venv`/`venv` up to the workspace root.
@@ -295,17 +315,24 @@ fn run_spec_for_interpreters_executables_and_python_venvs() {
         );
     }
 
-    // `.venv` in file dir and in ancestor dir set cwd to the venv-owning dir.
+    // A nested venv selects the executable. Run still starts in the workspace (#1407).
     let project = tmp.path().join("project");
     let nested = project.join("src").join("pkg");
     std::fs::create_dir_all(&nested).unwrap();
+    let script = nested.join("load.py");
+    std::fs::write(&script, "print(open('data/x.csv').read())").unwrap();
+    let plain_python = App::run_spec_for(&script, tmp.path()).unwrap();
+    assert_eq!(plain_python.cwd, tmp.path());
+    assert_eq!(plain_python.program, "python3");
+    let js = App::run_spec_for(&nested.join("load.js"), tmp.path()).unwrap();
+    assert_eq!(js.cwd, nested);
     let venv_python = make_venv(&project, ".venv");
     for f in [project.join("main.py"), nested.join("main.py")] {
         std::fs::write(&f, b"").unwrap();
         let spec = App::run_spec_for(&f, tmp.path()).unwrap();
         assert_eq!(spec.program, venv_python.to_string_lossy().into_owned());
         assert_eq!(spec.args, vec![f.to_string_lossy().into_owned()]);
-        assert_eq!(spec.cwd, project);
+        assert_eq!(spec.cwd, tmp.path());
     }
 
     // Plain `venv` directory is also discovered.
@@ -1155,13 +1182,13 @@ fn debug_pre_and_post_launch_tasks_and_stale_selection() {
 
     // Stopping with no running session does not trigger postDebugTask.
     let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     app.debug_stop_by_user();
     assert_eq!(last_task_label(&app), None);
 
     // User stop runs postDebugTask once and drains the list.
     app.debug.sessions.push("A", stub_member(false));
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     app.debug_stop_by_user();
     assert_eq!(last_task_label(&app).as_deref(), Some("cleanup"));
     assert!(app.debug.post_tasks.is_empty(), "it runs once, not again");
@@ -1169,7 +1196,7 @@ fn debug_pre_and_post_launch_tasks_and_stale_selection() {
     // Natural session termination runs postDebugTask too.
     let (_tmp, mut app) = app_with_cleanup_task();
     app.debug.sessions.push("A", stub_member(true));
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     poll_until_shrinks(&mut app, 1);
     assert!(app.debug.sessions.is_empty());
     assert_eq!(last_task_label(&app).as_deref(), Some("cleanup"));
@@ -1178,7 +1205,7 @@ fn debug_pre_and_post_launch_tasks_and_stale_selection() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("out.py", stub_member(true));
-    app.debug.post_tasks = vec![String::from("missing")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("missing"))];
     poll_until_shrinks(&mut app, 1);
     assert!(app.debug.sessions.is_empty());
     assert!(
@@ -1531,4 +1558,307 @@ fn a_relative_parent_step_shows_under_the_open_files_scope() {
     let groups = app.problems.groups().to_vec();
     assert_eq!(groups.len(), 1, "{groups:?}");
     assert_eq!(groups[0].path, ws.join("main.c"));
+}
+
+/// #1373: Rerun Last Task runs the task in the folder it ran in, on that
+/// folder's interpreter, also with a file of another folder focused.
+#[cfg(unix)]
+#[test]
+fn a_rerun_stays_in_the_folder_the_task_ran_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (a, b) = (base.join("a"), base.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"x\"\n\n[project.scripts]\nserve = \"x:main\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.py"), "").unwrap();
+    }
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
+    for dir in [&a, &b] {
+        let python = dir.join("env/bin/python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &python).unwrap();
+        crate::python_env::set_workspace_explicit(dir, Some(python));
+    }
+    app.editor.open_pinned(&a.join("main.py")).unwrap();
+    let task = crate::tasks::discover_tasks(&a).remove(0);
+    app.run_project_task(task);
+    app.editor.open_pinned(&b.join("main.py")).unwrap();
+    assert_eq!(app.active_workspace_root(), b);
+    app.rerun_last_task();
+    assert_eq!(app.last_task_root, a);
+    let ran = app.last_task.clone().unwrap().command;
+    assert!(ran.starts_with(a.to_str().unwrap()), "{ran}");
+
+    app.last_task_root = base.join("gone");
+    app.rerun_last_task();
+    assert!(
+        app.status.contains("no longer in the workspace"),
+        "{}",
+        app.status
+    );
+    for dir in [&a, &b] {
+        crate::python_env::clear_workspace(dir);
+    }
+}
+
+/// #967: running a tasks.json task with `dependsOn` runs each dependency in its
+/// own `Task: <label>` pane (honouring its `problemMatcher`), advances to the
+/// dependent task on exit 0, and stops before the dependent task on non-zero exit.
+#[test]
+fn tasks_json_depends_on_runs_dependencies_first_populates_problems_and_stops_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vscode = tmp.path().join(".vscode");
+    std::fs::create_dir(&vscode).unwrap();
+    std::fs::write(
+        vscode.join("tasks.json"),
+        r#"{
+          "version": "2.0.0",
+          "tasks": [
+            {
+              "label": "lint",
+              "type": "shell",
+              "command": "echo lint",
+              "problemMatcher": {
+                "owner": "mylint",
+                "fileLocation": ["relative", "${workspaceFolder}"],
+                "pattern": {
+                  "regexp": "^(.*):(\\d+):(\\d+) (E|W) (.*)$",
+                  "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+                }
+              }
+            },
+            {
+              "label": "build",
+              "type": "shell",
+              "command": "echo building",
+              "dependsOn": ["lint"],
+              "group": { "kind": "build", "isDefault": true }
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    // 1. Failing dependency populates PROBLEMS and stops `build` from running.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let tasks = crate::tasks::discover_tasks(tmp.path());
+    let build = tasks.iter().find(|t| t.label == "build").unwrap().clone();
+    let lint_pane = app
+        .run_project_task(build.clone())
+        .expect("lint dependency pane starts first");
+    assert!(
+        app.terminals.iter().any(|t| t.label() == "Task: lint"),
+        "dependency pane must open"
+    );
+    assert!(
+        !app.terminals.iter().any(|t| t.label() == "Task: build"),
+        "dependent task must wait for lint"
+    );
+    // A matching string in untrusted terminal output cannot release the gate.
+    app.terminals
+        .iter()
+        .find(|t| t.uid() == lint_pane)
+        .unwrap()
+        .finish_command_with_output_for_test(
+            "echo lint",
+            "",
+            Some(0),
+            std::time::Duration::ZERO,
+            false,
+        );
+    app.drain_terminal_bells();
+    assert!(!app.terminals.iter().any(|t| t.label() == "Task: build"));
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.terminals
+        .iter()
+        .find(|t| t.uid() == lint_pane)
+        .unwrap()
+        .finish_command_with_output_for_test(
+            "echo lint",
+            "src/a.py:4:2 E bad token\n",
+            Some(1),
+            std::time::Duration::from_millis(50),
+            true,
+        );
+    app.drain_terminal_bells();
+    assert_eq!(
+        app.problems.total_count(),
+        1,
+        "lint's problemMatcher must populate PROBLEMS"
+    );
+    assert!(
+        !app.terminals.iter().any(|t| t.label() == "Task: build"),
+        "build must NOT start after lint exited 1"
+    );
+    assert!(
+        app.status.contains("stopped") && app.status.contains("lint"),
+        "status must report the failing dependency: {}",
+        app.status
+    );
+
+    // 2. Passing dependency starts `Task: build` next.
+    let lint_pane2 = app.run_project_task(build).expect("lint starts again");
+    app.terminals
+        .iter()
+        .find(|t| t.uid() == lint_pane2)
+        .unwrap()
+        .finish_command_with_output_for_test(
+            "echo lint",
+            "ok\n",
+            Some(0),
+            std::time::Duration::from_millis(50),
+            true,
+        );
+    app.drain_terminal_bells();
+    assert!(
+        app.terminals.iter().any(|t| t.label() == "Task: build"),
+        "build must start once lint exits 0"
+    );
+    assert_eq!(app.status, "Running build");
+}
+
+/// #967: `dependsOrder: "parallel"` launches dependencies concurrently, a
+/// `dependsOn`-only compound task finishes cleanly without spawning an empty
+/// pane, and `${lineNumber}` / `${selectedText}` / `${relativeFile}` read from
+/// the active editor.
+#[test]
+fn tasks_json_depends_on_parallel_and_compound_only_and_editor_variables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vscode = tmp.path().join(".vscode");
+    std::fs::create_dir(&vscode).unwrap();
+    std::fs::create_dir(tmp.path().join("src")).unwrap();
+    let file = tmp.path().join("src/app.py");
+    std::fs::write(&file, "line1\nline2\nhello world\n").unwrap();
+    std::fs::write(
+        vscode.join("tasks.json"),
+        r#"{
+          "version": "2.0.0",
+          "tasks": [
+            { "label": "vars", "type": "shell", "command": "echo",
+              "args": ["${relativeFile}", "${lineNumber}", "${selectedText}"] },
+            { "label": "lint", "type": "shell", "command": "echo lint" },
+            { "label": "test", "type": "shell", "command": "echo test" },
+            { "label": "all", "dependsOn": ["lint", "test"], "dependsOrder": "parallel" }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&file));
+    app.editor.cursor_row = 2;
+    app.editor.cursor_col = 5;
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (2, 0),
+        head: (2, 5),
+    });
+    let tasks = crate::tasks::discover_tasks(tmp.path());
+    let vars = tasks.iter().find(|t| t.label == "vars").unwrap();
+    let line = app.task_command_line(vars).unwrap();
+    assert_eq!(line, "echo src/app.py 3 hello");
+
+    let all = tasks.iter().find(|t| t.label == "all").unwrap().clone();
+    assert!(app.run_project_task(all).is_some());
+    let lint_uid = app
+        .terminals
+        .iter()
+        .find(|t| t.label() == "Task: lint")
+        .expect("lint started immediately in parallel")
+        .uid();
+    let test_uid = app
+        .terminals
+        .iter()
+        .find(|t| t.label() == "Task: test")
+        .expect("test started immediately in parallel")
+        .uid();
+    assert!(
+        !app.terminals.iter().any(|t| t.label() == "Task: all"),
+        "compound-only task must not open an empty pane"
+    );
+    app.terminals
+        .iter()
+        .find(|t| t.uid() == lint_uid)
+        .unwrap()
+        .finish_command_with_output_for_test(
+            "echo lint",
+            "ok\n",
+            Some(0),
+            std::time::Duration::from_millis(20),
+            true,
+        );
+    app.drain_terminal_bells();
+    assert_ne!(
+        app.status, "all finished",
+        "compound waits until test also finishes"
+    );
+    app.terminals
+        .iter()
+        .find(|t| t.uid() == test_uid)
+        .unwrap()
+        .finish_command_with_output_for_test(
+            "echo test",
+            "ok\n",
+            Some(0),
+            std::time::Duration::from_millis(20),
+            true,
+        );
+    app.drain_terminal_bells();
+    assert_eq!(app.status, "all finished");
+    assert!(!app.terminals.iter().any(|t| t.label() == "Task: all"));
+}
+
+/// Validate all commands before opening a pane and wait for an actual
+/// watch cycle. A failed build, missing matcher or closed pane blocks the
+/// dependent task.
+#[test]
+fn task_dependencies_preflight_watch_readiness_and_aborts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/tasks.json"),
+        r#"{"tasks":[
+        {"label":"watch","isBackground":true,"problemMatcher":"$tsc-watch","command":"sleep 5"},
+        {"label":"serve","dependsOn":"watch","command":"echo serve"},
+        {"label":"broken","dependsOn":"watch","command":"echo ${oops}"},
+        {"label":"untracked","isBackground":true,"command":"sleep 5"},
+        {"label":"unknown","dependsOn":"untracked","command":"echo start"}
+    ]}"#,
+    )
+    .unwrap();
+    let tasks = crate::tasks::discover_tasks(&root);
+    let find = |name: &str| tasks.iter().find(|t| t.label == name).unwrap().clone();
+    let mut app = App::new(root).unwrap();
+    for (name, reason) in [("broken", "${oops}"), ("unknown", "matcher")] {
+        assert!(app.run_project_task(find(name)).is_none());
+        assert!(app.status.contains(reason), "{}", app.status);
+        assert!(app.pending_task_chains.is_empty());
+        assert!(
+            !app.terminals
+                .iter()
+                .any(|t| t.label().starts_with("Task: "))
+        );
+    }
+    let pane = app.run_project_task(find("serve")).unwrap();
+    assert!(!app.settle_task_chains(&[], &[(pane + 1, 0)], &[]));
+    assert!(app.settle_task_chains(&[], &[(pane, 1)], &[]));
+    assert!(app.status.contains("1 build error"), "{}", app.status);
+    assert!(!app.terminals.iter().any(|t| t.label() == "Task: serve"));
+
+    let pane = app.run_project_task(find("serve")).unwrap();
+    assert!(app.settle_task_chains(&[], &[], &[(pane, Some(0))]));
+    assert!(app.status.contains("first build"), "{}", app.status);
+    assert!(!app.terminals.iter().any(|t| t.label() == "Task: serve"));
+
+    let pane = app.run_project_task(find("serve")).unwrap();
+    assert!(app.settle_task_chains(&[], &[(pane, 0)], &[]));
+    assert!(app.terminals.iter().any(|t| t.label() == "Task: serve"));
+    assert!(app.pending_task_chains.is_empty());
 }

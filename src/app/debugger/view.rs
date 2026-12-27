@@ -346,29 +346,11 @@ impl App {
         self.run_debug.runnable = runnable;
         self.run_debug.run_is_debug = is_debug;
         self.run_debug.set_active_file(path);
-        // The launch.json config row (#250): count + F5 selection. Discovery
-        // re-reads the same two small files once per helper — four reads — and
-        // this only runs on active-file changes.
-        // Compounds count too — the row is the documented route to the picker,
-        // and the picker lists them, so counting only configurations makes the
-        // row vanish for a compounds-only workspace and undercount otherwise.
-        //
-        // A HIDDEN compound is not listed (#318), so it must not be counted
-        // either: the row and the picker have to agree, or a workspace whose
-        // only entry is hidden advertises "1 debug entry" over a picker that
-        // offers nothing. Same filter as `open_debug_config_picker`.
-        let root = self.active_workspace_root();
-        // The same filter the picker applies, so the badge and the picker
-        // cannot disagree: a `presentation.hidden` entry of EITHER kind is
-        // absent from both (#318).
-        self.run_debug.config_count = crate::dap::configs::discover_configs(&root)
-            .iter()
-            .filter(|c| !c.hidden())
-            .count()
-            + crate::dap::configs::discover_compounds(&root)
-                .iter()
-                .filter(|c| !c.hidden())
-                .count();
+        // The launch.json and workspace row (#250, #1425). Count only
+        // entries that survive the picker's presentation.hidden filter.
+        let (configs, compounds) = self.debug_entries();
+        self.run_debug.config_count = configs.iter().filter(|c| !c.hidden()).count()
+            + compounds.iter().filter(|c| !c.hidden()).count();
         self.run_debug.selected_config = self
             .selected_debug_compound
             .clone()
@@ -380,6 +362,7 @@ impl App {
     pub(in crate::app) fn refresh_debug_panel(&mut self) {
         let (active, status, rows) = self.build_debug_view();
         self.run_debug.debug_active = active;
+        self.run_debug.no_debug = self.debug.sessions.focused().is_some_and(|s| s.no_debug);
         self.run_debug.debug_paused = self
             .debug
             .sessions
@@ -898,10 +881,14 @@ impl App {
         );
     }
 
-    /// The Run/Debug panel button action: debug compiled source (build + lldb),
-    /// or run scripts/executables in a terminal — matching the button's verb.
+    /// The Run/Debug panel button action: when a launch.json configuration or
+    /// compound is selected, run it without debugging (#1404); otherwise debug
+    /// compiled source (build + lldb) or run scripts/executables in a terminal —
+    /// matching the button's verb.
     pub(in crate::app) fn run_debug_button_action(&mut self) {
-        if self.run_debug.run_is_debug {
+        if self.selected_debug_compound.is_some() || self.selected_debug_config.is_some() {
+            self.debug_run_without_debugging();
+        } else if self.run_debug.run_is_debug {
             self.debug_start_or_continue();
         } else {
             self.run_active_file();
