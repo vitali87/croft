@@ -148,8 +148,8 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("fetch-depth: 0", publish)
         lookup = publish.index('python3 scripts/release.py commit "$VERSION"')
         checkout = publish.index('git checkout -q --detach "$commit"')
-        dry_run = publish.index("run: cargo publish --locked --dry-run")
-        upload = publish.index("cargo publish --locked --no-verify")
+        dry_run = publish.index("run: cargo publish --workspace --locked --dry-run")
+        upload = publish.index("cargo publish --workspace --locked --no-verify")
         self.assertLess(lookup, checkout)
         self.assertLess(checkout, dry_run)
         self.assertLess(checkout, upload)
@@ -165,11 +165,11 @@ class WorkflowContract(unittest.TestCase):
         # (released=true), without holding a runner idle in a polling loop.
         _, publish = re.split(r"(?m)^  publish:$", self.text)
         order = [
-            "run: cargo publish --locked --dry-run",
+            "run: cargo publish --workspace --locked --dry-run",
             'git push origin "refs/tags/$tag"',
             'gh workflow run release.yml --ref "$tag"',
             "uses: rust-lang/crates-io-auth-action@",
-            "cargo publish --locked --no-verify",
+            "cargo publish --workspace --locked --no-verify",
         ]
         at = [publish.index(marker) for marker in order]
         self.assertEqual(at, sorted(at), order)

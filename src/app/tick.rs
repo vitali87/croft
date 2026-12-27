@@ -154,12 +154,14 @@ fn tick_agents_and_collaborators(app: &mut App) -> bool {
     app.sync_approval_check();
     app.persist_agent_ledger(false);
     let kernel_changed = app.poll_notebook_kernels();
+    let python_changed = app.poll_python_interpreters();
     let ports_changed = app.drain_ports_and_poll();
     let session_presence_changed = app.poll_session_presence();
     let session_typing_changed = app.poll_session_typing();
     let collab_changed = app.poll_collab();
     crate::startup_trace::mark("agents, ports and collaborators polled");
     kernel_changed
+        || python_changed
         || ports_changed
         || session_presence_changed
         || session_typing_changed
@@ -442,9 +444,19 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
                 lsp.probe_installed_servers(lang);
             }
         }
-        app.lsp
-            .last_seen
-            .retain(|path, _| !just_installed_covers_path(&just_installed, path));
+        let covered_open: std::collections::HashSet<PathBuf> = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|g| g.iter_tabs())
+            .filter_map(|tab| {
+                let path = tab.path.as_ref()?;
+                let lang = tab_lsp_language(tab)?;
+                just_installed_covers_lang(&just_installed, lang).then(|| path.clone())
+            })
+            .collect();
+        app.lsp.last_seen.retain(|path, _| {
+            !covered_open.contains(path) && !just_installed_covers_path(&just_installed, path)
+        });
     }
     voice_changed
         || zen_hint_changed

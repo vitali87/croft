@@ -13,32 +13,52 @@ use std::path::{Path, PathBuf};
 /// Every `(file, path)` a file outside the UI may name under
 /// `crate::widgets`, the path cut after its first type.
 const ALLOWED: &[(&str, &str)] = &[
-    ("src/archive.rs", "editor::Editor"),
-    ("src/git/tests.rs", "diff::DiffData"),
-    ("src/highlight.rs", "editor::SELECTABLE_LANGUAGES"),
-    ("src/highlight.rs", "editor::language_scope_id"),
-    ("src/import_vscode.rs", "editor::WhitespaceMode"),
-    ("src/lsp/manager/tests.rs", "editor::Editor"),
-    ("src/pane_host.rs", "terminal::VoidListener"),
-    ("src/pane_host.rs", "terminal::ansi_rows_from"),
-    ("src/pane_host.rs", "terminal::resize_term"),
+    (
+        "crates/croft-software-widgets/src/pane_host.rs",
+        "terminal::VoidListener",
+    ),
+    (
+        "crates/croft-software-widgets/src/pane_host.rs",
+        "terminal::ansi_rows_from",
+    ),
+    (
+        "crates/croft-software-widgets/src/pane_host.rs",
+        "terminal::resize_term",
+    ),
+    (
+        "crates/croft-software-widgets/src/testing/worker.rs",
+        "testing::TestingPanel",
+    ),
     ("src/scrubber.rs", "editor::Editor"),
     ("src/scrubber.rs", "editor::split_into_lines"),
-    ("src/testing/worker.rs", "testing::TestingPanel"),
-    ("src/view_ipc.rs", "editor::Editor"),
 ];
 
 /// The UI: the app, the views and the binary's root, which wires them up.
 fn is_ui(rel: &str) -> bool {
-    rel.starts_with("src/app/") || rel.starts_with("src/widgets/") || rel == "src/main.rs"
+    rel.starts_with("src/app/")
+        || rel.starts_with("src/widgets/")
+        || rel.starts_with("crates/croft-software-widgets/src/widgets/")
+        || rel == "crates/croft-software-widgets/src/lib.rs"
+        || rel == "crates/croft-software-widgets/src/cross_layer_tests.rs"
+        || rel == "src/main.rs"
 }
 
-/// Every `(file, path)` that files under `root/src` outside the UI name
-/// under `crate::widgets`, in code and in docs alike: a doc link into a view
-/// is a dependency on it too.
+/// Every `(file, path)` that files under `root/src` and `root/crates/*/src`
+/// outside the UI name under `crate::widgets`, in code and in docs alike: a
+/// doc link into a view is a dependency on it too.
 fn uses(root: &Path) -> BTreeSet<(String, String)> {
     let mut found = BTreeSet::new();
-    for file in rust_files(&root.join("src")) {
+    let mut files = rust_files(&root.join("src"));
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        for entry in std::fs::read_dir(&crates_dir).unwrap().flatten() {
+            let src = entry.path().join("src");
+            if src.is_dir() {
+                files.extend(rust_files(&src));
+            }
+        }
+    }
+    for file in files {
         let rel = file
             .strip_prefix(root)
             .unwrap()
@@ -179,9 +199,12 @@ fn cut_after_type(path: &str) -> String {
 
 #[test]
 fn outside_the_ui_only_the_listed_parts_come_from_the_views() {
-    let found = uses(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let packaged = manifest_dir.join("Cargo.toml.orig").is_file();
+    let found = uses(manifest_dir);
     let allowed: BTreeSet<(String, String)> = ALLOWED
         .iter()
+        .filter(|(file, _)| !packaged || !file.starts_with("crates/"))
         .map(|(file, path)| (file.to_string(), path.to_string()))
         .collect();
     let new: Vec<_> = found.difference(&allowed).collect();
