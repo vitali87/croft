@@ -591,12 +591,14 @@ impl App {
         let root = self.workspace_root().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         // Back in a workspace just left, its marks may still be on their way
-        // to the file.
-        let written = self.marks_written.take();
+        // to the file. A later read waits for this one, and so for them too.
+        let (over, wait_over) = std::sync::mpsc::channel::<()>();
+        let written = self.marks_written.replace(wait_over);
         crate::startup_gate::spawn_after_first_frame(move || {
             if let Some(written) = written {
                 let _ = written.recv();
             }
+            drop(over);
             let path = crate::session_state::saved_path(&dir, &root);
             if let Ok(mut state) = crate::session_state::SessionState::load(&path)
                 && state.is_of(&root)

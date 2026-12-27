@@ -140,6 +140,10 @@ pub struct SessionState {
     /// these marks, so losing the handoff would not lose them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marks_saved: bool,
+    /// In one too: the relaunch came before the saved marks were read, so
+    /// these are only the ones set since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marks_unread: bool,
 }
 
 impl SessionState {
@@ -289,24 +293,31 @@ pub fn create_executable_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Hold the session file at `path` for a read and a write over it, so two
-/// crofts take turns. Gives up on one that does not let go: a mark of its may
-/// then be lost, but this one's are saved.
-pub fn hold_for_update(path: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(path.parent()?).ok()?;
+/// crofts take turns. Fails on one that does not let go: a write past it could
+/// lose that one's marks. A file system without locks has no turns (`None`).
+pub fn hold_for_update(path: &Path) -> Result<Option<std::fs::File>> {
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path.with_extension("lock"))
-        .ok()?;
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match lock.try_lock() {
-            Ok(()) => return Some(lock),
+            Ok(()) => return Ok(Some(lock)),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(_) => return None,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("another croft is writing {}", path.display())
+            }
+            Err(std::fs::TryLockError::Error(_)) => return Ok(None),
         }
     }
 }
@@ -505,6 +516,7 @@ mod tests {
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
             marks_saved: false,
+            marks_unread: false,
         };
         state.save(&path).expect("save");
         let loaded = SessionState::load(&path).expect("load");
@@ -549,6 +561,7 @@ mod tests {
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
             marks_saved: false,
+            marks_unread: false,
         };
         let json = serde_json::to_string(&state).expect("serialize");
         assert!(

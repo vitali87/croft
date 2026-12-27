@@ -4,7 +4,7 @@
 
 use super::{SavedBreakpoint, SessionState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 impl SessionState {
     /// Put what changed from `base` to `mine` into this session, just read
@@ -83,11 +83,24 @@ impl SessionState {
         self.watch_expressions = other.watch_expressions;
     }
 
-    pub fn has_no_marks(&self) -> bool {
-        self.bookmarks.is_empty()
-            && self.breakpoints.is_empty()
-            && self.function_breakpoints.is_empty()
-            && self.watch_expressions.is_empty()
+    /// Hold `path`'s marks as `known` has them: this croft can't tell now
+    /// where its own are, and must not pass that for a change.
+    pub fn leave_marks_of(&mut self, path: &Path, known: Option<&SessionState>) {
+        fn as_known<T: Clone>(
+            own: &mut HashMap<PathBuf, T>,
+            known: Option<&HashMap<PathBuf, T>>,
+            path: &Path,
+        ) {
+            own.remove(path);
+            own.extend(known.and_then(|k| Some((path.to_path_buf(), k.get(path)?.clone()))));
+        }
+        as_known(&mut self.bookmarks, known.map(|k| &k.bookmarks), path);
+        as_known(
+            &mut self.bookmark_text,
+            known.map(|k| &k.bookmark_text),
+            path,
+        );
+        as_known(&mut self.breakpoints, known.map(|k| &k.breakpoints), path);
     }
 
     /// Forget the files whose last mark is gone.

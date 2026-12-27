@@ -6208,7 +6208,7 @@ pub fn run(
         if let Some((session_path, state)) = handoff {
             let left = app.apply_session_state(&state);
             let held = app.hold_unrestored_tabs(left);
-            app.adopt_handoff_marks(session_path.clone(), state.marks_saved, !held);
+            app.adopt_handoff_marks(session_path.clone(), &state, !held);
             if !held {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(
