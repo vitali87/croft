@@ -104,6 +104,9 @@ impl App {
                         }
                     }
                 }
+                // The latest is the one results open in.
+                let _ = std::fs::File::open(&dest)
+                    .and_then(|folder| folder.set_modified(std::time::SystemTime::now()));
                 dest
             }
         };
