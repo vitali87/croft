@@ -165,6 +165,11 @@ impl PtyTerminal {
         !self.run_pane && !self.input_seen && !self.manual_name_seen
     }
 
+    /// Whether anything was ever typed, pasted or written into the pane.
+    pub fn has_had_input(&self) -> bool {
+        self.input_seen
+    }
+
     /// Whether this pane carries an indeterminate OSC `9;4` progress gauge
     /// (state `3`), whose sweeping segment advances from the wall clock.
     pub fn has_indeterminate_progress(&self) -> bool {

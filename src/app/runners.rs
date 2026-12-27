@@ -1920,6 +1920,8 @@ impl App {
                 list.insert(0, desc);
                 self.cache_python_status_for(&root);
                 self.restart_python_language_servers();
+                // One being prepared may have read the earlier choice.
+                self.refresh_pending_workspace();
                 self.status = format!("Python interpreter: {label}");
             }
             None => {
@@ -1939,6 +1941,7 @@ impl App {
                 if !cfg!(test) {
                     self.kick_python_interpreter_discovery_for(&root);
                 }
+                self.refresh_pending_workspace();
                 self.status = String::from("Python interpreter: auto-detect");
             }
         }

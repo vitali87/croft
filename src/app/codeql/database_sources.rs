@@ -4,6 +4,51 @@
 
 use super::*;
 
+/// A lock on one extracted database source in croft's cache, shared by every
+/// croft that has it open and exclusive to the one deleting it. It is on the
+/// folder itself, so it holds under any name the folder is moved to, and
+/// goes with the process.
+pub(in crate::app) struct SourceHold {
+    _folder: std::fs::File,
+}
+
+impl SourceHold {
+    /// Keep the extraction `root` is, or lies in. `None` for a folder that is
+    /// not in the cache, `Err` for one that is being deleted. Reads the disk.
+    pub(in crate::app) fn keep(root: &Path) -> Result<Option<Self>, String> {
+        let Some(extraction) = Self::extraction_of(root) else {
+            return Ok(None);
+        };
+        let Ok(folder) = std::fs::File::open(&extraction) else {
+            return Ok(None);
+        };
+        match folder.try_lock_shared() {
+            Ok(()) => Ok(Some(Self { _folder: folder })),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "{} is outdated and being deleted",
+                extraction.display()
+            )),
+            // A file system without locks. Nothing is deleted on one either.
+            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+        }
+    }
+
+    /// Take the extraction at `path` for its deletion, unless a croft has it
+    /// open or is deleting it already.
+    pub(in crate::app) fn take(path: &Path) -> Option<Self> {
+        let folder = std::fs::File::open(path).ok()?;
+        folder.try_lock().ok()?;
+        Some(Self { _folder: folder })
+    }
+
+    fn extraction_of(root: &Path) -> Option<PathBuf> {
+        let cache = App::codeql_source_cache_dir().canonicalize().ok()?;
+        let root = root.canonicalize().ok()?;
+        let name = root.strip_prefix(&cache).ok()?.components().next()?;
+        Some(cache.join(name))
+    }
+}
+
 impl App {
     /// The four places a CodeQL database comes from, in a picker whose rows
     /// run the matching side-bar action.

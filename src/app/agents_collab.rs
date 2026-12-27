@@ -3223,7 +3223,7 @@ impl App {
             self.lane_launches.push(LaneLaunch {
                 lane: lane.path.clone(),
                 pane: term.uid(),
-                input: lane_launch_input(cmd),
+                command: cmd.clone(),
             });
         }
         let seated = launch.is_some();
@@ -3263,18 +3263,24 @@ impl App {
         );
     }
 
-    /// Start the agents of new lanes that are workspace roots by now. One
-    /// whose way there was cancelled, replaced or failed is typed into its
-    /// pane but not run: the review queue would miss its writes, so the user
-    /// decides, and can add the folder first.
+    /// Start the agents of new and restored lanes that are workspace roots by
+    /// now, each in a pane nobody has typed into. One whose folder did not
+    /// come, or whose pane went on to something else, is left to the user:
+    /// the review queue would miss its writes, or it would run in the wrong
+    /// place.
     pub(super) fn start_lane_agents(&mut self) {
-        let loading = self.workspace_load.as_ref().map(|load| &load.request);
-        let (waiting, ready) = std::mem::take(&mut self.lane_launches).into_iter().partition(
-            |launch| matches!(loading, Some(workspace_load::Request::Add(p)) if *p == launch.lane),
-        );
-        self.lane_launches = waiting;
-        let ready: Vec<LaneLaunch> = ready;
-        for launch in ready {
+        if self.lane_launches.is_empty() {
+            return;
+        }
+        for launch in std::mem::take(&mut self.lane_launches) {
+            if self
+                .workspace_load
+                .as_ref()
+                .is_some_and(|load| load.may_open(&launch.lane))
+            {
+                self.lane_launches.push(launch);
+                continue;
+            }
             let Some(term) = self.terminals.iter_mut().find(|t| t.uid() == launch.pane) else {
                 continue;
             };
@@ -3283,13 +3289,29 @@ impl App {
                     .iter()
                     .any(|root| root.as_os_str() == lane.path.as_str())
             });
-            if open {
-                term.write_input(launch.input.as_bytes());
+            let why = if !open {
+                "its folder is not in the workspace"
+            } else if term.has_had_input() {
+                "its pane was used meanwhile"
             } else {
-                term.write_input(launch.input.trim_end_matches('\r').as_bytes());
-                self.status
-                    .push_str(" (the lane is not in the workspace: Enter in its pane starts its agent without review)");
-            }
+                term.write_input(lane_launch_input(&launch.command).as_bytes());
+                continue;
+            };
+            let note = format!("the lane's agent was not started: {why}");
+            crate::output::push(
+                "Agents",
+                crate::output::OutputLevel::Warn,
+                &format!(
+                    "{}: {note}. Its launch line: {}",
+                    launch.lane.display(),
+                    launch.command
+                ),
+            );
+            self.status = if open {
+                format!("Lane {}: {note}", launch.lane.display())
+            } else {
+                format!("{} ({note})", self.status)
+            };
         }
     }
 
@@ -4963,12 +4985,12 @@ impl App {
     }
 }
 
-/// A new lane's agent, started once the lane is a workspace root.
+/// A lane's agent, started once the lane is a workspace root.
 pub(super) struct LaneLaunch {
-    lane: PathBuf,
+    pub(super) lane: PathBuf,
     /// The `uid` of the lane's terminal pane.
-    pane: u64,
-    input: String,
+    pub(super) pane: u64,
+    pub(super) command: String,
 }
 
 /// The TurnDone status fragment for a turn's notes: the file is named only
