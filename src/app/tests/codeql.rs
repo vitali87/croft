@@ -1225,6 +1225,23 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.settle_workspace_load();
         std::fs::write(fresh.join("later.txt"), "newer").unwrap();
         assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // An extraction whose load was cancelled is not the one they open in.
+        let v3: &[(&str, &[u8])] = &[("proj/main.go", b"package main // v3\n")];
+        write_zip(&zip_db.join("src.zip"), v3);
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the source to be extracted",
+            || !matches!(app.workspace_loader.poll(), crate::jobs::Poll::Pending),
+        );
+        assert!(app.cancel_workspace_load());
+        let cancelled = App::codeql_source_cache_dir().join(crate::codeql_db::source_cache_name(
+            &zip_db,
+            &zip_db.join("src.zip"),
+        ));
+        assert!(cancelled.is_dir());
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
 
         select_codeql_database(&mut app, 2);
         app.handle_codeql_key(w);
