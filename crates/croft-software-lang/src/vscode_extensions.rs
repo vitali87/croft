@@ -288,12 +288,12 @@ pub const TABLE: &[Mapping] = &[
     builtin_lsp(
         "ms-dotnettools.csharp",
         "lsp-csharp",
-        "C# editing via csharp-ls on PATH.",
+        "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg.",
     ),
     builtin_lsp(
         "ms-dotnettools.csdevkit",
         "lsp-csharp",
-        "C# editing via csharp-ls on PATH. The project manager is separate.",
+        "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg. The project manager is separate.",
     ),
     builtin_lsp("redhat.java", "lsp-java", "Java editing via jdtls on PATH."),
     builtin_lsp(
@@ -823,6 +823,8 @@ mod tests {
             ("ms-vscode-remote.remote-containers", "croft devcontainer"),
             ("naumovs.color-highlight", "colour swatches"),
             ("ms-vsliveshare.vsliveshare", "croft attach"),
+            ("ms-dotnettools.csharp", "lsp-csharp"),
+            ("ms-dotnettools.csdevkit", "lsp-csharp"),
         ] {
             let m = lookup(id).unwrap();
             assert_eq!((m.status, m.croft), (Status::Builtin, croft), "{id}");
