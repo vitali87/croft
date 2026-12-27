@@ -6165,8 +6165,19 @@ pub fn run(
     let mut launch = Some(|app: &mut App| {
         if let Some((session_path, state)) = handoff {
             let left = app.apply_session_state(&state);
+            let folders_saved = app.save_pending_folders();
             if app.hold_unrestored_tabs(left) {
-                let _ = std::fs::remove_file(session_path);
+                match folders_saved {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(session_path);
+                    }
+                    Err(e) => {
+                        app.status = format!(
+                            "Could not save the open folders ({e:#}); the session is kept at {}",
+                            session_path.display()
+                        );
+                    }
+                }
             } else {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(

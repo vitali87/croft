@@ -10,6 +10,7 @@ use crate::widgets::confirm_frame::{ConfirmFrame, Inset, confirm_width, draw_con
 pub(super) enum SavedFolders {
     Waiting(crate::session_state::ExplorerState),
     Reading {
+        saved: crate::session_state::ExplorerState,
         job: crate::jobs::Job<crate::widgets::file_tree::RestoredFolders>,
         excludes: Vec<String>,
     },
@@ -481,7 +482,7 @@ impl App {
             sidebar_width: self.sidebar_width,
             terminal_height: self.terminal_height,
             focus_editor: self.focus == Pane::Editor,
-            explorer: self.tree.capture_folders(),
+            explorer: self.folders_to_save(),
             // A path that is not UTF-8 cannot be a JSON key, and one such
             // mark would fail the whole save.
             bookmarks: self
@@ -680,6 +681,38 @@ impl App {
         self.saved_folders = (!state.is_empty()).then(|| SavedFolders::Waiting(state.clone()));
     }
 
+    /// The Explorer's open folders, or the saved ones it is about to open.
+    fn folders_to_save(&self) -> crate::session_state::ExplorerState {
+        match &self.saved_folders {
+            Some(SavedFolders::Waiting(saved) | SavedFolders::Reading { saved, .. })
+                if self.tree.can_restore_folders() =>
+            {
+                saved.clone()
+            }
+            _ => self.tree.capture_folders(),
+        }
+    }
+
+    /// Put the folders a relaunch handed over in the saved session: until
+    /// they are open, the handoff file holds the only copy.
+    pub(super) fn save_pending_folders(&self) -> Result<()> {
+        let Some(path) = self.saved_session_path() else {
+            return Ok(());
+        };
+        if self.saved_folders.is_none() {
+            return Ok(());
+        }
+        let mut state = crate::session_state::SessionState::load(&path)
+            .ok()
+            .filter(|state| state.is_of(self.workspace_root()))
+            .unwrap_or_else(|| {
+                self.capture_session_state_with(false)
+                    .without_unsaved_text()
+            });
+        state.explorer = self.folders_to_save();
+        state.save(&path)
+    }
+
     fn poll_saved_folders(&mut self) -> bool {
         use crate::jobs::Poll;
         if self.workspace_load.is_some() {
@@ -688,9 +721,10 @@ impl App {
         match self.saved_folders.take() {
             Some(SavedFolders::Waiting(state)) => {
                 if self.tree.can_restore_folders() {
-                    match self.tree.prepare_folders(state) {
+                    match self.tree.prepare_folders(state.clone()) {
                         Ok(job) => {
                             self.saved_folders = Some(SavedFolders::Reading {
+                                saved: state,
                                 job,
                                 excludes: self.files_exclude.clone(),
                             })
@@ -704,10 +738,18 @@ impl App {
                 }
                 false
             }
-            Some(SavedFolders::Reading { job, excludes }) => {
+            Some(SavedFolders::Reading {
+                saved,
+                job,
+                excludes,
+            }) => {
                 match job.poll() {
                     Poll::Pending => {
-                        self.saved_folders = Some(SavedFolders::Reading { job, excludes });
+                        self.saved_folders = Some(SavedFolders::Reading {
+                            saved,
+                            job,
+                            excludes,
+                        });
                     }
                     Poll::Done(ready) if excludes == self.files_exclude => {
                         if let Some(stamps) = self.tree.install_folders(ready) {
