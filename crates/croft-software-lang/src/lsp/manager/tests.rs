@@ -5622,6 +5622,68 @@ fn a_late_installed_server_that_never_initializes_is_left_off() {
     handle.block_on(state.shutdown_all());
 }
 
+/// #1470: a server that starts for a file and never answers `initialize` is
+/// stopped at the deadline and left off, so it neither holds the worker loop
+/// nor is started again by the next request. Restarting tries it again.
+#[cfg(unix)]
+#[test]
+fn a_started_server_that_never_initializes_is_left_off_until_restarted() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    // Logs its pid, then reads requests forever without answering any.
+    let mute = root.join("mute_lsp.py");
+    std::fs::write(
+        &mute,
+        "import os, sys\nopen(sys.argv[1], 'a').write(str(os.getpid()) + '\\n')\nfor _ in sys.stdin.buffer:\n    pass\n",
+    )
+    .expect("write mute server");
+    let java = Language("java");
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        java,
+        ServerConfig {
+            name: "mute-java",
+            command: python.display().to_string(),
+            args: vec![
+                mute.display().to_string(),
+                root.join("java.pids").display().to_string(),
+            ],
+            language: java,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = late_install_worker(&root, registry);
+    let key: ClientKey = (java, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    // Long enough for the process to start and log its pid.
+    let limit = Duration::from_secs(3);
+    let (none_started, none_later) = runtime.handle().block_on(async {
+        // The outer bound only turns a regression into a failure, not a hang.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let first = state.ensure_clients_within(java, &root, limit).await;
+            let first = first.is_empty();
+            // The ordinary limit is a minute, so this returns in time only
+            // when it does not start the server again.
+            (first, state.ensure_clients(java, &root).await.is_empty())
+        })
+        .await
+        .expect("a server that never answers must not hold the worker")
+    });
+    assert!(none_started && none_later);
+    let pids = logged_pids(&root, "java", 1);
+    assert_eq!(pids.len(), 1, "the silent server was started once");
+    assert!(process_exits(pids[0]), "the silent server is stopped");
+    assert!(!state.restarts.unanswered.is_empty());
+
+    runtime.handle().block_on(state.retire_key(&key));
+    assert!(state.restarts.unanswered.is_empty(), "a restart retries it");
+}
+
 /// #1119: an item listed by one server is resolved by that server, even
 /// after a sibling that also completes finished installing and sorted
 /// ahead of it. Resolving through whichever server completes first sent

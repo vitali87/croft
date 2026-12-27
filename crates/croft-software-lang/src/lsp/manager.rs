@@ -1101,6 +1101,10 @@ struct ServerRestarts {
     /// Keys whose servers used up [`MAX_RESTARTS`]: left down until the
     /// workspace re-roots or croft restarts, so a crash loop cannot spin.
     gave_up: std::collections::HashSet<ClientKey>,
+    /// Servers that never answered `initialize` for a root. They are not
+    /// started there again until the root's servers are restarted, since
+    /// each attempt holds the worker loop for the whole time limit.
+    unanswered: std::collections::HashSet<(ClientKey, &'static str)>,
     /// Keys whose restart lost a server that ran before it, with the names
     /// of the servers that ran. The next pass restarts them as a set again: a
     /// non-empty list is never re-probed, and a lone missing server cannot be
