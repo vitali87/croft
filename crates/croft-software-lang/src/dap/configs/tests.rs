@@ -1438,6 +1438,7 @@ fn multi_root_compound_folder_members_resolve_or_error() {
         folders: folders.clone(),
     };
     let rc = resolve(&members[1], &ctx).unwrap();
+    assert_eq!(rc.root.as_deref(), Some(web.as_path()));
     assert_eq!(
         rc.program.as_deref(),
         Some(web.join("main.py").to_string_lossy().as_ref())

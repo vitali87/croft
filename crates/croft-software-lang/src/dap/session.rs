@@ -330,6 +330,19 @@ pub struct DapSession {
     /// The adapter's launch directory, only for a locally launched program
     /// configured to use a terminal. Attach targets cannot run local commands.
     terminal_root: Option<PathBuf>,
+    /// The panes opened for this session's `runInTerminal` requests, by
+    /// [`uid`](PtyTerminal::uid): what is left to end once it is stopped,
+    /// should its adapter not have.
+    pub terminal_panes: Vec<u64>,
+    /// How many js-debug child connections have been opened. A child is
+    /// replaced by the next one, so its number names the connection.
+    child_number: u64,
+    /// The child whose messages [`poll`](Self::poll) is handling. The next
+    /// one can open meanwhile, and `child_number` is then ahead of it.
+    child_polled: u64,
+    /// Whether the open child was started with a launch request, which is
+    /// what lets it ask for a terminal.
+    child_launched: bool,
     /// For adapter-managed terminal I/O, keep the slave open between
     /// allocating the PTY and the program opening its standard streams.
     /// Dropping the debug session releases the lease, including on failure.

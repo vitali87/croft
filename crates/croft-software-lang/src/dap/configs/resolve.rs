@@ -34,6 +34,9 @@ pub struct ResolvedConfig {
     pub args: Vec<String>,
     /// `env` merged over `envFile` (explicit `env` wins per key).
     pub env: BTreeMap<String, String>,
+    /// The workspace folder it was resolved in (#1425). Its interpreter
+    /// choice applies, whichever folder is active when the launch starts.
+    pub root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub pre_launch_task: Option<String>,
     /// The task to run when this configuration's debug run ends (#250),
@@ -221,6 +224,7 @@ pub fn resolve(cfg: &DebugConfig, ctx: &SubstCtx) -> Result<ResolvedConfig, Stri
         module: get_str("module"),
         args,
         env,
+        root: Some(ctx.workspace_folder.clone()),
         // A member from another workspace folder (#1425) runs there when it
         // names no cwd, not in the active folder the launch would default to.
         cwd: get_str("cwd")

@@ -26,6 +26,7 @@ impl DapSession {
         // Drain the child into a buffer first (handling a message borrows `self`
         // mutably, which can't coexist with holding the child's receiver).
         let mut child_msgs = Vec::new();
+        self.child_polled = self.child_number;
         if let Some(child) = self.child.as_ref() {
             while let Ok(msg) = child.incoming.try_recv() {
                 child_msgs.push(msg);
@@ -54,8 +55,13 @@ impl DapSession {
                     true,
                 ));
                 self.open_child_session(&req.config, req.request.as_deref());
+            } else if from_child && self.child_polled != self.child_number {
+                // That child was replaced while its messages were handled:
+                // its connection is closed, and no other gets its answers.
             } else if let Some(root) = self.terminal_root.as_deref()
-                && let Some(req) = run_in_terminal_request(&msg, from_child, root)
+                && (!from_child || self.child_launched)
+                && let Some(req) =
+                    run_in_terminal_request(&msg, from_child.then_some(self.child_polled), root)
             {
                 out.push(DapEvent::RunInTerminal(req));
             } else if let (Some(seq), Some(command)) = (

@@ -383,6 +383,10 @@ impl App {
             .cwd
             .clone()
             .unwrap_or_else(|| self.active_workspace_root());
+        let root = rc
+            .root
+            .clone()
+            .unwrap_or_else(|| self.active_workspace_root());
         let name = rc.name.clone();
         // A note for the status: the debuggee interpreter's (#864) for a
         // Python launch, or a browser run headless (#1410).
@@ -422,12 +426,7 @@ impl App {
                         {
                             let adapter_args =
                                 vec![String::from("-m"), String::from("debugpy.adapter")];
-                            let program_py = config_project_python(
-                                &rc,
-                                &cwd,
-                                &self.active_workspace_root(),
-                                &py,
-                            );
+                            let program_py = config_project_python(&rc, &cwd, &root, &py);
                             let request = configs::debugpy_request(&rc, &program_py);
                             // Whichever interpreter runs the program, the
                             // config's own included (#864).
@@ -609,7 +608,7 @@ impl App {
                     &node,
                     &server,
                     &cwd,
-                    configs::with_workspace_folder(request, &self.active_workspace_root()),
+                    configs::with_workspace_folder(request, &root),
                     breakpoints,
                 )
             }
@@ -646,8 +645,8 @@ impl App {
                 };
                 self.reveal_debug_view();
                 if let Some(term) = pane {
-                    self.set_bottom_panel_tab(BottomPanelTab::Terminal);
-                    self.insert_terminal(term);
+                    // A compound focuses its first member.
+                    self.show_debug_terminal(term, self.debug.sessions.len() == 1);
                 }
                 if launch_note.is_some() {
                     self.debug_console_push(lead);
