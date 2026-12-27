@@ -405,6 +405,8 @@ impl App {
             return;
         }
         self.debug.temp_breakpoint = Some((file.clone(), line));
+        self.debug.temp_text = None;
+        self.follow_temp_breakpoint();
         // Recorded for the caller to append to whatever message it shows:
         // setting `status` here would be overwritten moments later by the
         // launch's own ("Building test binary…"), so the user would never
@@ -430,10 +432,11 @@ impl App {
     /// which case there is nothing to take back.
     pub(in crate::app) fn disarm_failure_breakpoint(&mut self) {
         self.debug.temp_note = None;
+        self.settle_bookmarks();
+        self.debug.temp_text = None;
         let Some((file, line)) = self.debug.temp_breakpoint.take() else {
             return;
         };
-        self.settle_bookmarks();
         self.forget_line_breakpoint(&file, line);
     }
 

@@ -3187,6 +3187,104 @@ fn a_launch_waits_for_the_saved_marks_and_kept_ones_follow_their_text() {
     assert!(app.all_breakpoints().is_empty(), "its line is gone");
 }
 
+/// #1049 review: marks set while the saved ones load join them, a launch
+/// asked for meanwhile runs the file it was asked for in, and a tab closed
+/// while its file is away leaves the saved marks as they were.
+#[test]
+fn early_marks_join_the_saved_ones_and_a_launch_keeps_its_file() {
+    use std::collections::BTreeSet;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("a.py");
+    let other = root.join("b.py");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+    std::fs::write(&other, "other\n").unwrap();
+    let store = tmp.path().join("sessions");
+    let make_app = || {
+        let mut app = App::new(root.clone()).unwrap();
+        app.session_dir = Some(store.clone());
+        app.editor.open_pinned(&file).unwrap();
+        app
+    };
+    let mut app = make_app();
+    app.commit_breakpoint_condition(file.clone(), 1, "x > 0");
+    app.commit_breakpoint_condition(file.clone(), 2, "old");
+    app.toggle_bookmark_at(1);
+    app.save_session_for_next_launch().unwrap();
+
+    let mut app = make_app();
+    app.read_saved_session(true);
+    app.commit_breakpoint_condition(file.clone(), 2, "new");
+    app.commit_breakpoint_condition(file.clone(), 4, "y > 0");
+    app.toggle_bookmark_at(3);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let front = seen.clone();
+    app.launch_with_unsaved_saved(move |app| *front.borrow_mut() = app.editor.path.clone());
+    app.editor.open_in_new_tab(&other).unwrap();
+    assert!(poll_saved_session_until_done(&mut app));
+    let conditions: Vec<_> = app.all_breakpoints()[&file]
+        .iter()
+        .map(|bp| (bp.line, bp.condition.clone().unwrap()))
+        .collect();
+    let expected = [(1, "x > 0"), (2, "new"), (4, "y > 0")];
+    assert_eq!(conditions, expected.map(|(line, c)| (line, c.to_string())));
+    assert_eq!(app.all_bookmarks()[&file], BTreeSet::from([1, 3]));
+    assert_eq!(seen.borrow().as_ref(), Some(&file));
+    assert_eq!(app.editor.path.as_ref(), Some(&other), "back in front");
+    flush_marks(&mut app);
+    let read = || {
+        crate::session_state::SessionState::load(&crate::session_state::saved_path(&store, &root))
+            .unwrap()
+    };
+    let saved = read();
+    assert_eq!(saved.breakpoints[&file].len(), 3);
+
+    let tab = app.editor.find_tab_with_path(&file).unwrap();
+    app.editor.select(tab);
+    app.editor.insert_str("edited ");
+    let aside = tmp.path().join("aside.py");
+    std::fs::rename(&file, &aside).unwrap();
+    app.editor.close_tab(tab);
+    app.settle_bookmarks();
+    app.add_watch_expression("later".into());
+    flush_marks(&mut app);
+    std::fs::rename(&aside, &file).unwrap();
+    app.add_watch_expression("later still".into());
+    flush_marks(&mut app);
+    assert_eq!(read().breakpoints, saved.breakpoints);
+    assert_eq!(read().bookmarks, saved.bookmarks);
+    assert_eq!(read().bookmark_text, saved.bookmark_text);
+}
+
+/// #1049 review: the failure breakpoint is left out of the saved ones where
+/// it is now, and one of the user's that takes its old line is not.
+#[test]
+fn a_failure_breakpoint_is_told_from_the_users_after_an_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.py", "one\ntwo\nthree\n");
+    let file = app.editor.path.clone().unwrap();
+    app.commit_breakpoint_condition(file.clone(), 1, "mine");
+    app.commit_breakpoint_condition(file.clone(), 2, "failure");
+    app.debug.temp_breakpoint = Some((file.clone(), 2));
+    app.settle_bookmarks();
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    app.editor.insert_str("new\n");
+    app.settle_bookmarks();
+    let lines = |app: &App| {
+        let marks = app.capture_marks();
+        let bps = marks.breakpoints[&file].iter();
+        bps.map(|bp| bp.condition.clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(app.all_breakpoints()[&file].len(), 2);
+    assert_eq!(lines(&app), ["mine"]);
+    app.disarm_failure_breakpoint();
+    assert_eq!(app.all_breakpoints()[&file][0].line, 2);
+    assert_eq!(app.all_breakpoints()[&file].len(), 1);
+}
+
 /// #1049: breakpoints (plain, conditional, hit-count, logpoint, and function)
 /// and bookmarks persist per workspace across restart, survive external edits
 /// by re-anchoring on line text, flush on debounced change even without Ctrl+Q,

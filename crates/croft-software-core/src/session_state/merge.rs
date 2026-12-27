@@ -234,6 +234,15 @@ mod tests {
         assert_eq!(both.watch_expressions, ["kept", "other", "mine"]);
         assert!(both.function_breakpoints.is_empty());
 
+        // A bookmark the other one took away stays away, though its line moved.
+        let mut without = theirs.clone();
+        without.bookmarks.clear();
+        without.bookmark_text.clear();
+        let mut shifted = mine.clone();
+        shifted.breakpoints.clear();
+        without.merge_marks(Some(&base), &shifted);
+        assert!(without.bookmarks.is_empty());
+
         // With nothing read yet, there is nothing to take away.
         let mut unread = theirs;
         unread.merge_marks(None, &mine);

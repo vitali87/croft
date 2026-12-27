@@ -434,7 +434,8 @@ impl Editor {
 
     /// This tab's bookmarks on the files as saved: the open file's marks
     /// follow its unsaved edits, so with the tab closing on those edits
-    /// each goes back to its line on disk, decoded as the tab decoded it.
+    /// each goes back to its line on disk, decoded as the tab decoded it. An
+    /// empty set stands for a file that can't be read now.
     pub fn bookmarks_on_disk(
         &self,
     ) -> std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>> {
@@ -442,8 +443,11 @@ impl Editor {
         if self.dirty
             && let Some(path) = self.path.as_deref()
             && let Some(set) = marks.get_mut(path)
-            && let Ok(bytes) = read_regular_text_bytes(path)
         {
+            let Ok(bytes) = read_regular_text_bytes(path) else {
+                set.clear();
+                return marks;
+            };
             let (text, _, _) = self.encoding.decode(&bytes);
             *set = carry_marks(set, &self.lines, &split_into_lines(&text));
         }
@@ -508,7 +512,8 @@ impl Editor {
     }
 
     /// This tab's breakpoints mapped onto the files as saved on disk, mirroring
-    /// [`Self::bookmarks_on_disk`] (#1049).
+    /// [`Self::bookmarks_on_disk`] (#1049). A file whose unsaved text can't be
+    /// compared with the disk now has an empty list: its lines are not known.
     pub fn breakpoints_on_disk(
         &self,
     ) -> std::collections::HashMap<PathBuf, Vec<crate::session_state::SavedBreakpoint>> {
@@ -517,9 +522,11 @@ impl Editor {
             let mut bps = self.breakpoints_for_file(path);
             if self.path.as_deref() == Some(path.as_path()) {
                 let disk;
-                let lines = if self.dirty
-                    && let Ok(bytes) = read_regular_text_bytes(path)
-                {
+                let lines = if self.dirty {
+                    let Ok(bytes) = read_regular_text_bytes(path) else {
+                        out.insert(path.clone(), Vec::new());
+                        continue;
+                    };
                     let (text, _, _) = self.encoding.decode(&bytes);
                     disk = split_into_lines(&text);
                     bps = breakpoints_onto_disk(&bps, &self.lines, &disk);
