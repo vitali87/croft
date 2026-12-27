@@ -2902,6 +2902,9 @@ fn worktree_lane_session_restore_local_and_respawn() {
         ]"#,
     );
     app.restore_terminal_session_with(true);
+    // The agents wait for the lane to be a workspace root.
+    app.add_workspace_folder(lane_dir.clone());
+    app.settle_workspace_load();
     assert_eq!(app.terminals.len(), 4);
     assert_eq!(app.active_terminal, 1);
     assert_eq!(
