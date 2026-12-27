@@ -513,9 +513,15 @@ impl App {
     /// root so a retry picks up a `.venv` created by an earlier attempt (#973).
     pub(super) fn resolve_coverage_install(&mut self) -> Option<(&'static str, String)> {
         let (tool, stored) = self.coverage_install.clone()?;
-        let command =
-            crate::testing::worker::refresh_coverage_install(tool, &self.active_test_root)
-                .unwrap_or(stored);
+        let refreshed =
+            crate::testing::worker::refresh_coverage_install(tool, &self.active_test_root);
+        // The interpreter pytest runs on since the offer may have no
+        // environment to install into. The stored command names another one.
+        if refreshed.is_none() && tool == "pytest-cov" {
+            self.coverage_install = None;
+            return None;
+        }
+        let command = refreshed.unwrap_or(stored);
         self.coverage_install = Some((tool, command.clone()));
         Some((tool, command))
     }
@@ -523,10 +529,22 @@ impl App {
     /// Install the runner's coverage tool in a terminal pane, where its
     /// output and any prompt are visible.
     pub(super) fn install_coverage_tool(&mut self) {
+        use crate::testing::worker::{PytestCovTarget, pytest_cov_target};
+        let offered = self.coverage_install.clone();
         let Some((tool, command)) = self.resolve_coverage_install() else {
             self.status = String::from("No coverage tool is missing");
             return;
         };
+        // Agreeing to one target is not agreeing to another (#1373): only a
+        // retry in the project's own venv may change its command unasked.
+        if tool == "pytest-cov"
+            && let Some((_, offer)) = offered.filter(|(_, offer)| *offer != command)
+            && let target = pytest_cov_target(&command)
+            && (target == PytestCovTarget::External || target != pytest_cov_target(&offer))
+        {
+            self.status = format!("The install target changed. Install again to run: {command}");
+            return;
+        }
         self.install_in_terminal(
             self.active_test_root.clone(),
             "coverage install",
@@ -1245,8 +1263,8 @@ impl App {
                     compound.answers = run.answers;
                     self.launch_compound(&compound);
                 }
-                InputThen::Task(task) => {
-                    self.run_project_task(with_answers(*task, &run.answers));
+                InputThen::Task(task, folder) => {
+                    self.run_project_task_from(with_answers(*task, &run.answers), folder);
                 }
             }
             return;
@@ -1277,7 +1295,7 @@ impl App {
                 self.open_list_picker(picker, "");
             }
             InputKind::Command { command } => {
-                let task = matches!(run.then, InputThen::Task(_));
+                let task = matches!(run.then, InputThen::Task(..));
                 self.input_run = None;
                 let msg = format!(
                     "${{input:{}}} runs the command \"{command}\", which croft cannot run",
@@ -1356,6 +1374,13 @@ impl App {
     /// correlate the task's FinishedCommand (the preLaunchTask gate, #250);
     /// `None` when no pane could be started (already reported in `status`).
     pub fn run_project_task(&mut self, task: crate::tasks::Task) -> Option<u64> {
+        let root = self.active_workspace_root();
+        self.run_project_task_from(task, root)
+    }
+
+    /// [`Self::run_project_task`] in the workspace folder `folder`, whichever
+    /// is active by the time its inputs are answered.
+    fn run_project_task_from(&mut self, task: crate::tasks::Task, folder: PathBuf) -> Option<u64> {
         // Its `${input:…}` values first (#1424); the task runs once they
         // are answered.
         let refs = task.input_refs();
@@ -1370,7 +1395,7 @@ impl App {
                 &refs,
                 &defs,
                 &answers,
-                InputThen::Task(Box::new(task.clone())),
+                InputThen::Task(Box::new(task.clone()), folder.clone()),
             ) {
                 Ok(true) => {}
                 Ok(false) => return None,
@@ -1380,8 +1405,7 @@ impl App {
                 }
             }
         }
-        let root = self.active_workspace_root();
-        self.run_project_task_in(task, root)
+        self.run_project_task_in(task, folder)
     }
 
     /// [`Self::run_project_task`] in the workspace folder `folder`: the pane
@@ -1425,6 +1449,7 @@ impl App {
         };
         let command = format!("{}{line}\r", crate::widgets::terminal::CLEAR_TYPED_LINE);
         self.last_task = Some(task.clone());
+        self.last_task_root = folder.clone();
         // Reuse only a pane whose shell is standing exactly where this
         // task will run: after a re-root the old pane's label still
         // matches, and running the new project's build there builds the
@@ -1517,13 +1542,31 @@ impl App {
     /// Tasks: Rerun Last Task.
     pub fn rerun_last_task(&mut self) {
         match self.last_task.clone() {
-            Some(mut task) => {
+            Some(task) => {
+                let label = task.label.clone();
+                // Where it ran, not where the focus has gone since: the
+                // command is that folder's.
+                let folder = self.last_task_root.clone();
+                if !self.roots.iter().any(|root| root == folder) {
+                    self.status = format!(
+                        "Task \u{201c}{label}\u{201d} not run: its folder is no longer in the workspace"
+                    );
+                    return;
+                }
+                let Some(mut task) = crate::tasks::refreshed(task, &folder) else {
+                    self.status = format!(
+                        "Task \u{201c}{label}\u{201d} not run: pyproject.toml no longer gives it. Pick one with Run Task"
+                    );
+                    return;
+                };
                 // The last run's `${input:…}` answers are asked again rather
                 // than reused, as VS Code does (#1424).
                 if let Some(v) = task.vscode.as_mut() {
                     v.answers.clear();
                 }
-                self.start_project_task(task)
+                self.run_with_unsaved_saved("the task", |app| {
+                    app.run_project_task_from(task, folder);
+                });
             }
             None => self.status = "No task has run yet".to_string(),
         }
@@ -1580,6 +1623,37 @@ impl App {
         }
     }
 
+    /// [`Self::load_saved_python_interpreter_for_root`] and the folder's status
+    /// label, once a launch has drawn its first frame.
+    pub(super) fn restore_python_interpreter_for(&mut self, root: &Path) {
+        if crate::startup_gate::first_frame_pending() {
+            if !self.python_roots_deferred.iter().any(|r| r == root) {
+                self.python_roots_deferred.push(root.to_path_buf());
+            }
+            return;
+        }
+        crate::python_env::add_workspace_folder(root);
+        self.load_saved_python_interpreter_for_root(root);
+        self.cache_python_status_for(root);
+    }
+
+    /// Do what [`Self::restore_python_interpreter_for`] put off.
+    fn restore_deferred_python_interpreters(&mut self) -> bool {
+        if self.python_roots_deferred.is_empty() || crate::startup_gate::first_frame_pending() {
+            return false;
+        }
+        let mut moved = false;
+        for root in std::mem::take(&mut self.python_roots_deferred) {
+            let before = crate::python_env::explicit_interpreter(&root);
+            self.restore_python_interpreter_for(&root);
+            moved |= crate::python_env::explicit_interpreter(&root) != before;
+        }
+        if moved {
+            self.restart_python_language_servers();
+        }
+        true
+    }
+
     /// Apply the user-level `python_interpreter` setting (#1373), restarting
     /// running Python language servers if it changed.
     pub(super) fn apply_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) {
@@ -1604,20 +1678,22 @@ impl App {
         crate::python_env::set_user_default(resolved);
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         for root in &roots {
-            self.cache_python_status_for(root);
+            self.restore_python_interpreter_for(root);
         }
         if !cfg!(test) {
-            let active = self.active_workspace_root();
-            self.kick_python_interpreter_discovery_for(&active);
+            for root in &roots {
+                self.kick_python_interpreter_discovery_for(root);
+            }
         }
         self.restart_python_language_servers();
     }
 
     /// Discover Poetry / Pipenv / Hatch / pyenv / conda / venv interpreters
-    /// for `root` off the UI thread (#1373).
+    /// for `root` off the UI thread (#1373), beside any still under way for
+    /// the other workspace folders.
     pub(super) fn kick_python_interpreter_discovery_for(&mut self, root: &Path) {
-        let root = root.to_path_buf();
-        let saved = crate::python_env::explicit_interpreter(&root);
+        let key = root.to_path_buf();
+        let root = key.clone();
         let user_setting = self
             .python_interpreter_setting
             .as_deref()
@@ -1627,39 +1703,60 @@ impl App {
             "python-env",
             crate::jobs::Start::AfterFirstFrame,
             move || {
-                let list = crate::python_env::discover_interpreters(
+                let saved = crate::python_env::explicit_interpreter(&root);
+                crate::python_env::discover_interpreters(
                     &root,
                     saved.as_deref(),
                     user_setting.as_deref(),
                     &env,
-                );
-                (root, list)
+                )
             },
         ) {
-            self.python_interpreter_job = Some(job);
+            self.python_interpreter_jobs.insert(key, job);
         }
     }
 
     /// Drain finished background Python interpreter discovery (#1373).
     pub(super) fn poll_python_interpreters(&mut self) -> bool {
-        let Some(job) = self.python_interpreter_job.as_ref() else {
-            return false;
-        };
-        let (root, mut list) = match job.poll() {
-            crate::jobs::Poll::Done(result) => result,
-            crate::jobs::Poll::Pending => return false,
-            crate::jobs::Poll::Died => {
-                self.python_interpreter_job = None;
-                return false;
-            }
-        };
-        self.python_interpreter_job = None;
+        let restored = self.restore_deferred_python_interpreters();
+        let mut landed = Vec::new();
+        self.python_interpreter_jobs
+            .retain(|root, job| match job.poll() {
+                crate::jobs::Poll::Done(list) => {
+                    landed.push((root.clone(), list));
+                    false
+                }
+                crate::jobs::Poll::Pending => true,
+                crate::jobs::Poll::Died => false,
+            });
+        let mut changed = restored;
+        for (root, list) in landed {
+            changed |= self.land_python_discovery(root, list);
+        }
+        changed
+    }
+
+    fn land_python_discovery(
+        &mut self,
+        root: PathBuf,
+        mut list: Vec<crate::python_env::PythonInterpreter>,
+    ) -> bool {
         if !self.roots.iter().any(|r| r == root) {
             return false;
         }
-        let prev_lsp_env = crate::python_env::lsp_env_for_root(&root);
+        // A nested project with no venv of its own falls back to what was
+        // discovered even where the folder's own venv hides it.
+        let before = (
+            crate::python_env::lsp_env_for_root(&root),
+            crate::python_env::discovered_interpreter(&root),
+        );
+        // Found through files of the repository, an environment inside it is
+        // only offered in the picker. Its `.venv` is looked up by name.
         let discovered_external = list.iter().find_map(|interp| {
             use crate::python_env::InterpreterSource as Src;
+            if interp.path.starts_with(&root) {
+                return None;
+            }
             matches!(
                 interp.source,
                 Src::Poetry | Src::Pipenv | Src::Hatch | Src::Pyenv | Src::Conda | Src::VirtualEnv
@@ -1682,7 +1779,7 @@ impl App {
         }
         self.python_interpreters_by_root.insert(root.clone(), list);
         self.cache_python_status_for(&root);
-        if self.active_workspace_root_path() == root.as_path()
+        if self.python_picker_root.as_ref() == Some(&root)
             && self.list_picker.as_ref().is_some_and(|p| {
                 p.purpose == crate::widgets::list_picker::ListPurpose::PythonInterpreter
             })
@@ -1716,8 +1813,11 @@ impl App {
                 );
             }
         }
-        let next_lsp_env = crate::python_env::lsp_env_for_root(&root);
-        if next_lsp_env != prev_lsp_env {
+        let after = (
+            crate::python_env::lsp_env_for_root(&root),
+            crate::python_env::discovered_interpreter(&root),
+        );
+        if after != before {
             self.restart_python_language_servers();
         }
         true
@@ -1751,8 +1851,9 @@ impl App {
         use crate::widgets::list_picker::{ListPicker, ListPurpose};
         self.poll_python_interpreters();
         let root = self.active_workspace_root();
+        self.python_picker_root = Some(root.clone());
         // Keep the path entry usable even if an environment tool hangs.
-        if !cfg!(test) && self.python_interpreter_job.is_none() {
+        if !cfg!(test) && !self.python_interpreter_jobs.contains_key(&root) {
             self.kick_python_interpreter_discovery_for(&root);
         }
         let rows = self.python_interpreter_rows_for(&root);
@@ -1797,11 +1898,14 @@ impl App {
         rows
     }
 
-    /// Persist (or clear with `None`) the active workspace folder's Python
-    /// interpreter choice, update its cached status-bar label, and restart
+    /// Persist (or clear with `None`) the Python interpreter choice of the
+    /// folder the picker opened for (else the active one), update its cached status-bar label, and restart
     /// Python language servers (#1373).
     pub(super) fn select_python_interpreter(&mut self, chosen: Option<PathBuf>) {
-        let root = self.active_workspace_root();
+        let root = self
+            .python_picker_root
+            .take()
+            .unwrap_or_else(|| self.active_workspace_root());
         match chosen {
             Some(path) => {
                 if !crate::proc::find::runnable(&path) {
@@ -1869,7 +1973,10 @@ impl App {
             if p.is_absolute() {
                 p
             } else {
-                self.active_workspace_root_path().join(p)
+                self.python_picker_root
+                    .as_deref()
+                    .unwrap_or_else(|| self.active_workspace_root_path())
+                    .join(p)
             }
         };
         if expanded.is_dir() {
@@ -2606,9 +2713,11 @@ impl App {
         let starting = !self.notebook_kernels.contains_key(&path);
         if starting {
             let text = self.editor.lines.join("\n");
-            let session = self.start_kernel_session(&path, &kernel_name(&text));
+            let session = self.start_kernel_session(&path, &kernel_name(&text), None);
             self.notebook_kernels
                 .insert(path.clone(), NotebookRun::new(session));
+            let python = self.notebook_python(&path);
+            self.kernel_pythons.insert(path.clone(), python);
         }
         let Some(run) = self.notebook_kernels.get_mut(&path) else {
             return;
@@ -2751,7 +2860,8 @@ impl App {
     /// picker, but installation requires choosing the separate install row.
     fn offer_notebook_setup(&mut self, path: PathBuf, python: PathBuf) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
-        let root = self.workspace_root();
+        let root = &self.notebook_root(&path).to_path_buf();
+        let uv = crate::lsp::install::uv_program();
         let label = python.strip_prefix(root).unwrap_or(&python);
         let title = format!("Missing ipykernel · {}", label.display());
         let mut rows = vec![ListRow {
@@ -2760,13 +2870,15 @@ impl App {
         }];
         let dir = path.parent().unwrap_or(root);
         self.notebook_install =
-            crate::notebook_kernel::current_install(root, dir, &python).map(|command| {
-                rows.push(ListRow {
-                    id: "install".into(),
-                    label: format!("Install ipykernel  {command}"),
-                });
-                (path, python, command)
-            });
+            crate::notebook_kernel::current_install(root, dir, &python, uv.as_deref()).map(
+                |command| {
+                    rows.push(ListRow {
+                        id: "install".into(),
+                        label: format!("Install ipykernel  {command}"),
+                    });
+                    (path, python, command)
+                },
+            );
         self.open_list_picker(ListPicker::new(ListPurpose::NotebookSetup, title, rows), "");
     }
 
@@ -2779,10 +2891,11 @@ impl App {
         let Some((path, python, command)) = offer.filter(|_| id == "install") else {
             return;
         };
-        let root = self.workspace_root();
+        let root = &self.notebook_root(&path).to_path_buf();
+        let uv = crate::lsp::install::uv_program();
         let dir = path.parent().unwrap_or(root);
         if self.editor.path.as_ref() != Some(&path)
-            || crate::notebook_kernel::current_install(root, dir, &python).as_ref()
+            || crate::notebook_kernel::current_install(root, dir, &python, uv.as_deref()).as_ref()
                 != Some(&command)
         {
             self.status = String::from("Notebook environment changed. Run the cell again.");
@@ -2803,24 +2916,49 @@ impl App {
             self.status = String::from("Select Kernel works on a notebook's rendered view");
             return;
         };
-        let listing = self.start_kernel_session(&path, crate::notebook_kernel::LIST_KERNELS);
+        let listing = self.start_kernel_session(&path, crate::notebook_kernel::LIST_KERNELS, None);
         self.kernel_listing = Some((path, listing));
         self.status = String::from("Looking for installed kernels…");
     }
 
-    /// A kernel bridge for the notebook at `path`, run in its folder.
+    /// The Python the workspace has for the notebook at `path` now.
+    fn notebook_python(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.notebook_root(path);
+        let dir = path.parent().unwrap_or(root);
+        Some(crate::notebook_kernel::project_python(root, dir))
+    }
+
+    /// The workspace folder whose Python runs the notebook at `path` (#1373).
+    pub(super) fn notebook_root(&self, path: &Path) -> &Path {
+        self.roots
+            .owning_root(path)
+            .unwrap_or_else(|| self.workspace_root())
+    }
+
+    /// A kernel bridge for the notebook at `path`, run in its folder on the
+    /// Python of the workspace folder it is in, or on the one a picked kernel
+    /// was found with, once `replaced` has stopped.
     pub(super) fn start_kernel_session(
         &self,
         path: &Path,
         kernel: &str,
+        replaced: Option<crate::notebook_kernel::Stopping>,
     ) -> crate::notebook_kernel::KernelSession {
         #[cfg(test)]
         if let Some(start) = &self.kernel_start_override {
             return start(kernel);
         }
-        let root = self.workspace_root();
+        let root = self.notebook_root(path);
         let dir = path.parent().unwrap_or(root);
-        crate::notebook_kernel::KernelSession::start(root, dir, kernel)
+        let host = self.picked_kernel_host(path, kernel);
+        crate::notebook_kernel::KernelSession::start(root, dir, kernel, host, replaced)
+    }
+
+    /// The Python the user picked `kernel` with for the notebook at `path`: a
+    /// path, or a name found on `PATH`.
+    pub(super) fn picked_kernel_host(&self, path: &Path, kernel: &str) -> Option<&Path> {
+        let (name, host) = self.picked_kernels.get(path)?;
+        (name == kernel).then_some(host.as_path())
     }
 
     /// The installed kernels arriving for Select Kernel.
@@ -2905,16 +3043,22 @@ impl App {
             self.editor
                 .replace_notebook_backing_lines(next.lines().map(str::to_string).collect());
         }
-        if !self.notebook_kernels.contains_key(&path) {
+        if let Some(python) = spec.python {
+            self.picked_kernels
+                .insert(path.clone(), (spec.name.clone(), python));
+        }
+        let Some(mut run) = self.notebook_kernels.remove(&path) else {
             self.status = format!("Kernel: {} (starts on the next run)", spec.display);
             return;
-        }
-        let session = self.start_kernel_session(&path, &spec.name);
-        if let Some(run) = self.notebook_kernels.get_mut(&path) {
-            run.restart_with(session);
-            self.editor.set_notebook_running(run.running_indices());
-            self.status = format!("Starting kernel {}…", spec.display);
-        }
+        };
+        // After the one it replaces, which may itself be waiting for another
+        // to stop: that one then never starts.
+        run.restart_with(|old| self.start_kernel_session(&path, &spec.name, Some(old)));
+        let python = self.notebook_python(&path);
+        self.kernel_pythons.insert(path.clone(), python);
+        self.editor.set_notebook_running(run.running_indices());
+        self.notebook_kernels.insert(path, run);
+        self.status = format!("Starting kernel {}…", spec.display);
     }
 
     /// The kernel picker closed without a choice. Cells waiting on a
@@ -2936,7 +3080,7 @@ impl App {
     /// bridge is gone takes neither (#878): its cells stop waiting, and a
     /// restart starts a new kernel.
     pub(super) fn notebook_kernel_request(&mut self, request: crate::notebook_kernel::Request) {
-        use crate::notebook_kernel::{NotebookRun, Request, kernel_name};
+        use crate::notebook_kernel::{Request, kernel_name};
         let Some(path) = self
             .editor
             .path
@@ -2947,24 +3091,41 @@ impl App {
             return;
         };
         let restart = matches!(request, Request::Restart);
-        // A Python restart must resolve the workspace choice again. Restarting
-        // the child of the old bridge would reuse its original interpreter.
-        if self
-            .notebook_kernels
-            .get(&path)
-            .is_some_and(|run| !(restart && run.interpreter.is_some()) && run.send(request))
+        // The bridge would restart the kernel on the interpreter it began
+        // with, so one picked since needs a session of its own.
+        let python = self.notebook_python(&path);
+        let stale = restart
+            && self
+                .kernel_pythons
+                .get(&path)
+                .is_some_and(|began| *began != python);
+        if !stale
+            && self
+                .notebook_kernels
+                .get(&path)
+                .is_some_and(|run| run.send(request))
         {
             return;
         }
-        self.notebook_kernels.remove(&path);
-        self.editor.set_notebook_running(Vec::new());
+        let Some(mut run) = self.notebook_kernels.remove(&path) else {
+            return;
+        };
         if restart {
             let text = self.editor.lines.join("\n");
-            let session = self.start_kernel_session(&path, &kernel_name(&text));
-            self.notebook_kernels
-                .insert(path, NotebookRun::new(session));
-            self.status = String::from("Starting kernel…");
+            run.replace_with(|old| {
+                self.start_kernel_session(&path, &kernel_name(&text), Some(old))
+            });
+            self.kernel_pythons.insert(path.clone(), python);
+            // Those the old kernel is still settling.
+            self.editor.set_notebook_running(run.running_indices());
+            self.notebook_kernels.insert(path, run);
+            self.status = String::from(if stale {
+                "Stopping the old kernel, then starting the new one…"
+            } else {
+                "Starting kernel…"
+            });
         } else {
+            self.editor.set_notebook_running(Vec::new());
             self.status = String::from("The kernel had stopped: the next run starts it again");
         }
     }
@@ -4071,7 +4232,9 @@ impl App {
         let lines = tab.lines.clone();
         let root = self.roots.primary().to_path_buf();
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let python = project_python_for(&dir, &root);
+        // The folder the file belongs to picks its Python, as it does for F5.
+        let owner = self.roots.owning_root(&path).unwrap_or(&root);
+        let python = project_python_for(&dir, owner);
         // Nothing is sent to a runner that stopped, so nothing reads as
         // sent: turning Live Run on starts it again and sends the file.
         let Some(runner) = self.live_run_runner.as_ref().filter(|r| !r.is_stopped()) else {

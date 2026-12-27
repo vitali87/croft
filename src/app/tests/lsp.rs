@@ -2872,6 +2872,546 @@ fn workspace_edits_shift_caret_for_same_file_and_leave_other_tabs_alone() {
     );
 }
 
+#[test]
+fn workspace_undo_follows_splits_local_typing_cancel_and_one_file_choice() {
+    use crate::widgets::editor::TextSpanEdit;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    for file in [&a, &b] {
+        std::fs::write(file, "old\r\n").unwrap();
+    }
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    app.editor.open_pinned(&a).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+    let replace = |file: &Path| {
+        (
+            file.to_owned(),
+            vec![TextSpanEdit {
+                start: (0, 0),
+                end: (0, 3),
+                new_text: "new".into(),
+                utf16: true,
+            }],
+        )
+    };
+    app.apply_rename_edits(&[replace(&a), replace(&b)]).unwrap();
+    app.focus_editor_group(true);
+    assert_eq!(app.editor.lines[0], "new");
+    app.editor.insert_char('x');
+    app.undo_active_editor();
+    assert!(app.list_picker.is_none());
+    assert_eq!(app.editor.lines[0], "new");
+    app.undo_active_editor();
+    assert!(app.list_picker.is_some());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "new");
+    assert_eq!(std::fs::read(&b).unwrap(), b"new\r\n");
+
+    app.undo_active_editor();
+    app.list_picker.as_mut().unwrap().select_next();
+    app.confirm_list_picker();
+    assert!(app.status.contains("1 other file"), "{}", app.status);
+    assert_eq!(app.editor.lines[0], "old");
+    assert_eq!(std::fs::read(&b).unwrap(), b"new\r\n");
+    app.focus_editor_group(false);
+    assert_eq!(app.editor.lines[0], "old");
+    app.redo_active_editor();
+    assert_eq!(app.editor.lines[0], "new");
+}
+
+#[test]
+fn workspace_undo_checks_all_targets_and_never_writes_through_a_changed_buffer() {
+    use crate::widgets::editor::TextSpanEdit;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    let c = tmp.path().join("c.txt");
+    let targets = [&a, &b, &c].map(|path| {
+        (
+            path.clone(),
+            vec![TextSpanEdit {
+                start: (0, 0),
+                end: (0, 3),
+                new_text: "new".into(),
+                utf16: true,
+            }],
+        )
+    });
+    std::fs::write(&a, "old\n").unwrap();
+    std::fs::write(&b, "old\n").unwrap();
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    app.editor.open_pinned(&a).unwrap();
+    assert!(app.apply_rename_edits(&targets).is_err());
+    assert_eq!(app.editor.lines[0], "old");
+    assert_eq!(std::fs::read(&b).unwrap(), b"old\n");
+    std::fs::write(&c, "old\n").unwrap();
+    app.apply_rename_edits(&targets).unwrap();
+    app.editor.open_pinned(&c).unwrap();
+    app.editor.insert_char('!');
+    app.run_command(crate::widgets::command_palette::Command::UndoLastRefactoring);
+    app.confirm_list_picker();
+    assert!(app.status.contains("c.txt"), "{}", app.status);
+    assert_eq!(std::fs::read(&b).unwrap(), b"new\n");
+    assert!(app.editor.lines[0].contains('!'));
+    app.undo_active_editor();
+    app.undo_last_refactoring();
+    app.confirm_list_picker();
+    assert_eq!(std::fs::read(&b).unwrap(), b"old\n");
+    assert_eq!(std::fs::read(&c).unwrap(), b"old\n");
+}
+
+/// #990: Undo after a multi-file Rename Symbol prompts to revert all affected
+/// files (open tabs AND closed files written on disk), supports Redo across
+/// all files, works when triggered from a formerly-closed file opened later,
+/// supports single-file undo, refuses to partially undo after a conflicting save,
+/// and does not prompt on single-file renames.
+#[test]
+fn undo_after_multifile_rename_reverts_open_and_closed_files_and_supports_redo() {
+    use crate::widgets::editor::TextSpanEdit;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cart = tmp.path().join("cart.py");
+    let pricing = tmp.path().join("pricing.py");
+    let init = tmp.path().join("__init__.py");
+    let test_file = tmp.path().join("test_pricing.py");
+    std::fs::write(&cart, "class LineItem:\n    pass\n").unwrap();
+    std::fs::write(&pricing, "from cart import LineItem\n").unwrap();
+    std::fs::write(&init, "from cart import LineItem\n").unwrap();
+    std::fs::write(&test_file, "assert LineItem is not None\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&cart).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    let span = |row, s, e| TextSpanEdit {
+        start: (row, s),
+        end: (row, e),
+        new_text: String::from("OrderLine"),
+        utf16: false,
+    };
+    let edits = vec![
+        (cart.clone(), vec![span(0, 6, 14)]),
+        (pricing.clone(), vec![span(0, 17, 25)]),
+        (init.clone(), vec![span(0, 17, 25)]),
+        (test_file.clone(), vec![span(0, 7, 15)]),
+    ];
+    let (files, occ) = app.apply_rename_edits(&edits).unwrap();
+    assert_eq!((files, occ), (4, 4));
+    assert_eq!(app.editor.lines[0], "class OrderLine:");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import OrderLine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&init).unwrap(),
+        "from cart import OrderLine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&test_file).unwrap(),
+        "assert OrderLine is not None\n"
+    );
+
+    // Pressing Ctrl+Z in the open tab opens the workspace-undo prompt.
+    app.undo_active_editor();
+    {
+        let picker = app
+            .list_picker
+            .as_ref()
+            .expect("multi-file rename undo must ask to revert all files");
+        assert!(matches!(picker.purpose, ListPurpose::WorkspaceUndo(_)));
+        assert!(picker.title.contains("4 files"), "{}", picker.title);
+        assert_eq!(picker.rows[0].id, "all");
+        assert_eq!(picker.rows[1].id, "one");
+    }
+    // Accepting default row ("Undo in all 4 files") reverts open tab + all 3 closed files.
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "class LineItem:");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import LineItem\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&init).unwrap(),
+        "from cart import LineItem\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&test_file).unwrap(),
+        "assert LineItem is not None\n"
+    );
+
+    // Redo re-applies across all 4 files.
+    app.redo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceRedo(_))
+    ));
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "class OrderLine:");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import OrderLine\n"
+    );
+
+    // Opening a formerly-closed file (`pricing.py`) and pressing Undo there
+    // also offers workspace undo. A conflicting save blocks the entire operation.
+    std::fs::write(&test_file, "# edited externally\nassert OrderLine\n").unwrap();
+    app.editor.open_pinned(&pricing).unwrap();
+    app.undo_active_editor();
+    assert!(
+        matches!(
+            app.list_picker.as_ref().map(|p| p.purpose),
+            Some(ListPurpose::WorkspaceUndo(_))
+        ),
+        "opening a closed file edited by rename must still offer workspace undo"
+    );
+    app.confirm_list_picker();
+    assert!(app.status.contains("test_pricing.py"), "{}", app.status);
+    assert_eq!(app.editor.lines[0], "from cart import OrderLine");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import OrderLine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&init).unwrap(),
+        "from cart import OrderLine\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&test_file).unwrap(),
+        "# edited externally\nassert OrderLine\n"
+    );
+    std::fs::write(&test_file, "assert OrderLine is not None\n").unwrap();
+    app.undo_active_editor();
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "from cart import LineItem");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import LineItem\n"
+    );
+    app.redo_active_editor();
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "from cart import OrderLine");
+    assert_eq!(
+        std::fs::read_to_string(&pricing).unwrap(),
+        "from cart import OrderLine\n"
+    );
+
+    // Single-file rename never opens a confirmation picker on Undo.
+    let solo = tmp.path().join("solo.py");
+    std::fs::write(&solo, "x = old_name\n").unwrap();
+    app.editor.open_pinned(&solo).unwrap();
+    app.apply_rename_edits(&[(
+        solo.clone(),
+        vec![TextSpanEdit {
+            start: (0, 4),
+            end: (0, 12),
+            new_text: String::from("new_name"),
+            utf16: false,
+        }],
+    )])
+    .unwrap();
+    app.undo_active_editor();
+    assert!(
+        app.list_picker.is_none(),
+        "single-file rename must undo directly without prompting"
+    );
+    assert_eq!(app.editor.lines[0], "x = old_name");
+}
+
+/// Code actions mixing open and closed files record every file in the workspace
+/// undo batch; reloading a formerly closed disk-backed target during workspace
+/// undo does not add a fresh native undo step; atomic CAS preserves concurrent
+/// edits; touched write failures recover the failing file or name unrecovered
+/// targets; and Vim Normal mode clears selections after deferred confirmation.
+#[test]
+fn workspace_undo_handles_code_action_disk_reloads_cas_touched_and_vim_cleanup() {
+    use crate::lsp::manager::WorkspaceEditOp;
+    use crate::widgets::editor::TextSpanEdit;
+    use crate::widgets::list_picker::ListPurpose;
+
+    // 1. Code action touching 1 open + 1 closed file records both files.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let open_f = root.join("open.py");
+    let closed_f = root.join("closed.py");
+    std::fs::write(&open_f, "old_sym = 1\n").unwrap();
+    std::fs::write(&closed_f, "val = old_sym\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&open_f).unwrap();
+    // Hold a selection when the refactoring runs so the native undo snapshot
+    // stores a selection (reproducing Visual -> F2 -> Normal -> u).
+    app.editor.select_all();
+    app.code_action_baseline = app.edit_seqs_in_every_group();
+    app.submit_server_edit(
+        String::from("basedpyright"),
+        Some(String::from("Extract")),
+        Ok(vec![
+            WorkspaceEditOp::TextEdits {
+                path: open_f.clone(),
+                version: None,
+                edits: vec![TextSpanEdit {
+                    start: (0, 0),
+                    end: (0, 7),
+                    new_text: String::from("new_sym"),
+                    utf16: false,
+                }],
+            },
+            WorkspaceEditOp::TextEdits {
+                path: closed_f.clone(),
+                version: None,
+                edits: vec![TextSpanEdit {
+                    start: (0, 6),
+                    end: (0, 13),
+                    new_text: String::from("new_sym"),
+                    utf16: false,
+                }],
+            },
+        ]),
+        crate::app::language_servers::EditOrigin::Action {
+            path: Some(open_f.clone()),
+            command: None,
+        },
+    );
+    assert_eq!(app.editor.lines[0], "new_sym = 1");
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = new_sym\n"
+    );
+
+    // 2. Open the formerly closed file before workspace undo, undo all 2 files,
+    //    and confirm pressing Undo again in that tab does NOT restore `new_sym`.
+    //    Steps it holds from before the undo, here an edit typed, taken back
+    //    and saved, contain `new_sym` too and must not bring it back either.
+    app.editor.open_pinned(&closed_f).unwrap();
+    app.editor.insert_char('x');
+    app.editor.backspace();
+    app.editor.save_to_disk().unwrap();
+    app.undo_last_refactoring();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceUndo(_))
+    ));
+    assert_eq!(
+        app.list_picker.as_ref().unwrap().rows[0].label,
+        "Undo in all 2 files"
+    );
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "val = old_sym");
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = old_sym\n"
+    );
+    let open_idx = app.editor.find_buffer_tab(&open_f).unwrap();
+    assert_eq!(app.editor.editors[open_idx].lines[0], "old_sym = 1");
+
+    // Pressing Undo again in the reloaded disk-backed tab must not resurrect `new_sym`.
+    app.undo_active_editor();
+    assert!(app.list_picker.is_none());
+    assert_eq!(app.editor.lines[0], "val = old_sym");
+    assert_eq!(app.status, "Nothing to undo");
+
+    // Redo still triggers workspace redo across both files.
+    app.redo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceRedo(_))
+    ));
+    app.confirm_list_picker();
+    assert_eq!(app.editor.lines[0], "val = new_sym");
+
+    // 3. A save landing in closed.py after undo's last check is left on disk
+    //    and undo is cancelled; once the refactored text is back, it can retry.
+    let hist = tempfile::tempdir().unwrap();
+    app.history_root = hist.path().to_path_buf();
+    app.editor.close_active(); // close closed_f so undo writes it on disk
+    app.undo_active_editor();
+    let mut saved = false;
+    crate::guarded_replace::test_hooks::with_before_swap(
+        move |target| {
+            if !std::mem::replace(&mut saved, true) {
+                std::fs::write(target, "someone else's save\n")?;
+            }
+            Ok(())
+        },
+        || app.confirm_list_picker(),
+    );
+    assert!(app.status.starts_with("Undo cancelled,"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "someone else's save\n"
+    );
+    std::fs::write(&closed_f, "val = new_sym\n").unwrap();
+
+    // 4. A failed swap changes nothing either.
+    app.undo_active_editor();
+    crate::guarded_replace::test_hooks::with_before_swap(
+        |_| Err(std::io::Error::other("disk trouble")),
+        || app.confirm_list_picker(),
+    );
+    assert!(app.status.starts_with("Undo cancelled,"), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&closed_f).unwrap(),
+        "val = new_sym\n"
+    );
+
+    // 5. Vim Normal mode clears snapshot-restored selection after deferred confirmation.
+    app.editor.open_pinned(&open_f).unwrap();
+    app.vim.enabled = true;
+    app.editor.clear_selection();
+    app.undo_active_editor();
+    assert!(matches!(
+        app.list_picker.as_ref().map(|p| p.purpose),
+        Some(ListPurpose::WorkspaceUndo(_))
+    ));
+    app.confirm_list_picker();
+    assert!(
+        app.editor.selection.is_none(),
+        "Vim Normal mode must clear selection after confirmed workspace undo"
+    );
+}
+
+/// #990: the references that follow an Explorer move are not a refactoring to
+/// undo on their own, and one reaching into a folder leaves with that folder.
+#[test]
+fn workspace_undo_leaves_explorer_moves_and_removed_folders_alone() {
+    use crate::widgets::editor::TextSpanEdit;
+
+    let (tmp, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = tmp.path().canonicalize().unwrap();
+    let other = other.path().canonicalize().unwrap();
+    let files = [root.join("a.py"), root.join("b.py"), other.join("c.py")];
+    for file in &files {
+        std::fs::write(file, "import util\n").unwrap();
+    }
+    std::fs::write(root.join("util.py"), "").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.add_workspace_folder(other.clone());
+    let edit = |path: &Path, name: &str| {
+        let edits = vec![TextSpanEdit {
+            start: (0, 7),
+            end: (0, 11),
+            new_text: String::from(name),
+            utf16: false,
+        }];
+        (path.to_path_buf(), edits)
+    };
+    let moved = PendingFileMove {
+        request_id: 1,
+        op: FileMove::Rename {
+            parent: root.clone(),
+            old: root.join("util.py"),
+            new_name: String::from("tool.py"),
+        },
+        renames: vec![crate::lsp::manager::FileRenameOp {
+            old: root.join("util.py"),
+            new: root.join("tool.py"),
+            is_dir: false,
+        }],
+        deadline: std::time::Instant::now(),
+        baseline: Vec::new(),
+        sources: Default::default(),
+    };
+    app.finish_file_move(
+        moved,
+        vec![edit(&files[0], "tool"), edit(&files[1], "tool")],
+    );
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(&files[0]), "import tool\n", "{}", app.status);
+    app.undo_last_refactoring();
+    assert_eq!(app.status, "No workspace edit to undo");
+
+    for (last, name) in [(1, "pipe"), (2, "wire")] {
+        app.apply_rename_edits(&[edit(&files[0], name), edit(&files[last], name)])
+            .unwrap();
+    }
+    assert_eq!(app.workspace_undo_stack.len(), 2);
+    app.remove_workspace_folder(other);
+    assert_eq!(app.workspace_undo_stack.len(), 1, "{}", app.status);
+    app.undo_last_refactoring();
+    app.confirm_list_picker();
+    assert!(app.status.contains("a.py"), "{}", app.status);
+    assert_eq!(
+        read(&files[2]),
+        "import wire
+"
+    );
+}
+
+/// #990: a file with another hard link can't be swapped safely, so neither a
+/// rename nor its undo writes it, or leaves the other files half done. One
+/// saved by another program while being put back keeps that save and is named.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn workspace_undo_refuses_a_hard_linked_file_and_puts_the_others_back() {
+    use crate::widgets::editor::TextSpanEdit;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (plain, linked, alias) = (root.join("a.py"), root.join("b.py"), root.join("alias"));
+    std::fs::write(&plain, "old\n").unwrap();
+    std::fs::write(&linked, "old\n").unwrap();
+    std::fs::hard_link(&linked, &alias).unwrap();
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+    let edit = |path: &Path| {
+        let edits = vec![TextSpanEdit {
+            start: (0, 0),
+            end: (0, 3),
+            new_text: String::from("new"),
+            utf16: false,
+        }];
+        (path.to_path_buf(), edits)
+    };
+    let edits = [edit(&plain), edit(&linked)];
+    let refusal = app.apply_rename_edits(&edits).unwrap_err().to_string();
+    assert!(refusal.contains("Open it in a tab"), "{refusal}");
+    assert_eq!(
+        [read(&plain), read(&linked), read(&alias)],
+        ["old\n", "old\n", "old\n"]
+    );
+
+    std::fs::remove_file(&alias).unwrap();
+    app.apply_rename_edits(&edits).unwrap();
+    std::fs::hard_link(&linked, &alias).unwrap();
+    app.undo_last_refactoring();
+    app.confirm_list_picker();
+    assert!(
+        app.status.starts_with("Undo cancelled,") && app.status.contains("hard links"),
+        "{}",
+        app.status
+    );
+    assert_eq!(
+        [read(&plain), read(&linked), read(&alias)],
+        ["new\n", "new\n", "new\n"]
+    );
+
+    // The second swap of a.py is the one putting it back.
+    app.undo_last_refactoring();
+    let mut swaps = 0;
+    crate::guarded_replace::test_hooks::with_before_swap(
+        move |target| {
+            swaps += 1;
+            if swaps == 2 {
+                std::fs::write(target, "theirs\n")?;
+            }
+            Ok(())
+        },
+        || app.confirm_list_picker(),
+    );
+    assert!(
+        app.status.contains("Undo failed, could not restore a.py"),
+        "{}",
+        app.status
+    );
+    assert_eq!(read(&plain), "theirs\n");
+    assert_eq!(read(&linked), "new\n");
+}
+
 /// Rename replies are refused when a target buffer was edited since the
 /// baseline, still apply after a caret move, still rewrite untouched closed
 /// files when another buffer changed, and apply when no baseline was recorded.
@@ -2956,6 +3496,7 @@ fn file_move_validation_and_lsp_import_edit_relocation() {
 
     // Folder into its own child: refused, and main.rs must not change.
     let pending = PendingFileMove {
+        sources: Default::default(),
         request_id: 1,
         op: FileMove::Paste {
             dest_dir: root.join("pkg/sub"),
@@ -2980,6 +3521,7 @@ fn file_move_validation_and_lsp_import_edit_relocation() {
     std::fs::write(root.join("pkg/lib.rs"), "use pkg;\n").unwrap();
     std::fs::create_dir_all(root.join("dest")).unwrap();
     let pending = PendingFileMove {
+        sources: Default::default(),
         request_id: 2,
         op: FileMove::Paste {
             dest_dir: root.join("dest"),
@@ -3741,6 +4283,13 @@ fn source_actions_keep_language_policy_and_drop_late_or_stale_replies() {
     assert!(app.drain_lsp_format_at(deadline));
     assert!(app.source_save.is_none() && app.code_action_request_id.is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcimports\n");
+    // Nor does an answer land after a switch away from its server (#1066).
+    app.editor.insert_char('d');
+    app.save();
+    assert!(app.source_save.is_some());
+    app.set_editor_language("plaintext");
+    await_source_actions(&mut app);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcdimports\n");
 }
 
 #[test]
@@ -5361,6 +5910,8 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         settings,
         last_seen,
         last_seen_tab,
+        routes,
+        retired_routes,
         synced,
         semantic_generation_seen,
         diagnostics,
@@ -5377,6 +5928,8 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     );
     assert!(last_seen.is_empty());
     assert!(last_seen_tab.is_empty());
+    assert!(routes.is_empty());
+    assert!(retired_routes.is_empty());
     assert!(synced.is_none(), "the new servers have been sent nothing");
     assert!(semantic_generation_seen.is_empty());
     assert!(
@@ -6612,4 +7165,493 @@ sed -e "s/\"/'/g" -e 's/;$//'
         "export const c = 'queued'\n",
         "b.ts must remain unwritten until its own formatter answers"
     );
+}
+
+#[test]
+fn the_outline_and_save_formatter_follow_language_mode_without_an_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(
+        root.path(),
+        "run",
+        "#!/usr/bin/env python3\ndef deploy():\n    pass\n",
+    );
+    let path = app.editor.path.clone().unwrap();
+    app.language_formatters
+        .insert("python".into(), "example.format".into());
+    for choice in ["auto", "plaintext", "python"] {
+        app.set_editor_language(choice);
+        app.sync_lsp();
+        app.sync_outline();
+        let python = choice != "plaintext";
+        assert_eq!(
+            app.outline.symbols().iter().any(|s| s.name == "deploy"),
+            python,
+            "outline for {choice}"
+        );
+        assert_eq!(
+            app.foreign_formatter_for_path(&path, false).is_some(),
+            python
+        );
+    }
+}
+
+/// #1066: typing over the `#!` line of an open script moves its grammar with
+/// its server, and a mode picked by hand stays.
+#[test]
+fn editing_the_shebang_switches_grammar_and_server_together() {
+    use crate::highlight::LangKind;
+    use crate::lsp::Language;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "run", "#!/bin/bash\necho hi\n");
+    let path = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    let sent = |app: &App| {
+        let lsp = app.lsp.manager.as_ref().unwrap();
+        lsp.synced_language_for_test(&path)
+    };
+    let retype = |app: &mut App, from: usize, text: &str| {
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = app.editor.lines[0].chars().count();
+        while app.editor.lines[0].chars().count() > from {
+            app.editor.backspace();
+        }
+        for c in text.chars() {
+            app.editor.insert_char(c);
+        }
+        app.sync_lsp();
+    };
+    retype(&mut app, 2, "/usr/bin/python3");
+    assert_eq!(app.editor.lines[0], "#!/usr/bin/python3");
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(sent(&app), Some(Some(Language::PYTHON)));
+    assert!(!app.editor.language_picked_by_hand());
+
+    // With no interpreter left, neither a grammar nor a server is.
+    retype(&mut app, 0, "echo");
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(sent(&app), None);
+    assert!(!app.lsp.last_seen.contains_key(&path));
+
+    app.set_editor_language("shellscript");
+    retype(&mut app, 0, "#!/usr/bin/python3");
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(sent(&app), Some(Some(Language::BASH)));
+}
+
+/// #1066: every reply is matched to a buffer by the `edit_seq` it was asked
+/// at, so a mode switch moves it on: colours, linked tags and on-type edits
+/// the old server already sent must not land in the Plain Text buffer.
+#[test]
+fn a_mode_switch_turns_away_replies_already_on_their_way() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "page.html", "<div></div>\n");
+    let path = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    let asked_at = app.editor.edit_seq;
+    let reply = crate::lsp::manager::FormatResult {
+        request_id: 7,
+        path: path.clone(),
+        edits: None,
+        unsupported: false,
+        server: None,
+    };
+    app.on_type_request = Some(FileRequest {
+        id: 7,
+        path: path.clone(),
+        seq: asked_at,
+    });
+    app.linked_request = Some(FileRequest {
+        id: 8,
+        path: path.clone(),
+        seq: asked_at,
+    });
+    assert!(matches!(
+        app.on_type_reply_disposition(&reply),
+        OnTypeReply::Apply
+    ));
+
+    app.set_editor_language("plaintext");
+    assert_ne!(app.editor.edit_seq, asked_at);
+    assert!(!app.editor.dirty, "a mode is not an edit");
+    assert!(!app.editor.has_linked_ranges());
+    assert!(app.linked_request.is_none());
+    assert!(matches!(
+        app.on_type_reply_disposition(&reply),
+        OnTypeReply::NotOurs
+    ));
+}
+
+/// #1066: a file is open on one server at a time, so its mode is the same in
+/// every split; Plain Text in one no longer reopens it from the other.
+#[test]
+fn a_mode_applies_to_every_split_of_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.split_editor();
+    app.sync_lsp();
+    app.set_editor_language("plaintext");
+    app.sync_lsp();
+    assert!(
+        app.editor_layout
+            .all_groups(&app.editor)
+            .all(|g| g.language().is_none())
+    );
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: a file opened again in another group takes the mode picked for it,
+/// so its text is not sent under the language its name suggests.
+#[test]
+fn a_file_opened_again_in_another_group_keeps_its_picked_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    let other = root.path().join("other.py");
+    std::fs::write(&other, "y = 2\n").unwrap();
+    app.sync_lsp();
+    app.set_editor_language("plaintext");
+    app.sync_lsp();
+    app.split_editor();
+    app.editor.open_pinned(&other).unwrap();
+    app.sync_lsp();
+    let idx = app.editor.find_buffer_tab(&path).unwrap();
+    app.editor.close_tab(idx);
+    app.editor.open_pinned(&path).unwrap();
+    assert!(!app.editor.language_picked_by_hand());
+    app.sync_lsp();
+    assert!(app.editor.language().is_none());
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: a formatter's answer asked for before a mode switch changes nothing
+/// after it: the save it held writes the text as typed, and a Plain Text save
+/// asks no server for source actions.
+#[test]
+fn a_mode_switch_during_a_save_writes_the_text_as_typed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x=1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.format_on_save = true;
+    app.editor.insert_char('a');
+    app.arm_deferred_save();
+    assert!(app.start_format_document_for(path.clone(), Some(app.editor.tab_id)));
+    app.set_editor_language("plaintext");
+    app.land_format(
+        Some(vec![crate::text_edit::TextSpanEdit {
+            start: (0, 0),
+            end: (0, 1),
+            new_text: String::from("late"),
+            utf16: true,
+        }]),
+        false,
+        Some(path.clone()),
+        None,
+    );
+    assert!(app.save_after_format.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "ax=1\n");
+
+    // Saved as Plain Text, no action is asked for in the first place.
+    app.code_actions_on_save =
+        serde_json::from_value(serde_json::json!({"source.fixAll": "always"})).unwrap();
+    app.editor.insert_char('b');
+    app.save();
+    assert!(app.source_save.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "abx=1\n");
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+}
+
+/// #1066: Prettier goes by a file's name, so it leaves a tab alone whose picked
+/// mode says otherwise: it never starts for one, a run a switch overtook
+/// changes nothing, and the save that held for it writes the text as typed.
+#[cfg(unix)]
+#[test]
+fn prettier_leaves_a_plain_text_tab_alone() {
+    let tmp = prettier_project(true, PRETTIER_STUB);
+    let file = tmp.path().join("app.ts");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    let typed = app.editor.lines.clone();
+    app.start_format_document();
+    assert!(app.prettier_job.is_some());
+    app.set_editor_language("plaintext");
+    wait_for_prettier(&mut app);
+    assert_eq!(app.editor.lines, typed, "status {:?}", app.status);
+
+    std::fs::remove_file(tmp.path().join("args.txt")).unwrap();
+    app.start_format_document();
+    assert!(app.prettier_job.is_none());
+    app.format_on_save = true;
+    app.editor.insert_char('x');
+    app.save();
+    assert!(app.save_after_format.is_none() && app.prettier_job.is_none());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.starts_with("ximport { a } from \"./a\";"), "{saved}");
+    assert!(!tmp.path().join("args.txt").exists(), "Prettier never ran");
+
+    // Picking the language the name gives anyway changes nothing for it.
+    app.set_editor_language("typescript");
+    app.start_format_document();
+    assert!(app.prettier_job.is_some());
+}
+
+/// #1066: a report an old server had already sent when its file moved to
+/// another mode is not shown, nor taken for one about a proposal; the servers
+/// of the mode it is in now, and of files no tab holds, still report.
+#[test]
+fn a_report_from_the_server_a_file_has_left_is_dropped() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.lsp
+        .manager
+        .as_mut()
+        .unwrap()
+        .set_registered_servers_for_test(crate::lsp::Language::PYTHON, &["ty"]);
+    app.sync_lsp();
+    let report = |app: &mut App| {
+        app.lsp.diagnostics.clear();
+        app.apply_diagnostics_updates(vec![crate::lsp::manager::DiagnosticsUpdate {
+            path: path.clone(),
+            server: String::from("ty"),
+            diagnostics: vec![diag_on_line(0, "late")],
+            pulled: false,
+        }]);
+        app.lsp.diagnostics.contains_key(&path)
+    };
+    assert!(report(&mut app));
+    app.set_editor_language("plaintext");
+    assert!(!report(&mut app));
+
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: std::time::Instant::now(),
+        started: std::time::Instant::now(),
+        path: path.clone(),
+        opened: false,
+        by_server: std::collections::HashMap::new(),
+    });
+    report(&mut app);
+    assert!(app.approval_check.take().unwrap().by_server.is_empty());
+
+    app.set_editor_language("auto");
+    assert!(report(&mut app));
+    app.set_editor_language("plaintext");
+    let idx = app.editor.find_buffer_tab(&path).unwrap();
+    app.editor.close_tab(idx);
+    assert!(report(&mut app), "a file no tab holds is the project's");
+}
+
+/// #1066: formatting never opens a Plain Text buffer on the server its name
+/// suggests, and a mode waits while an approval check has the file.
+#[test]
+fn plain_text_is_not_sent_for_formatting_and_a_check_holds_the_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(root.path(), "main.py", "x = 1\n");
+    let path = app.editor.path.clone().unwrap();
+    app.set_editor_language("plaintext");
+    let id = app.editor.tab_id;
+    assert!(!app.start_format_document_for(path.clone(), Some(id)));
+    assert!(app.format_request_id.is_none());
+    app.editor.select_all();
+    app.format_selection();
+    assert!(app.format_request_id.is_none());
+    assert_eq!(app.status, "No formatter available for this file");
+    let lsp = app.lsp.manager.as_ref().unwrap();
+    assert_eq!(lsp.synced_language_for_test(&path), None);
+
+    app.set_editor_language("python");
+    app.approval_check = Some(crate::agent_approval::ProposalCheck {
+        arrived: std::time::Instant::now(),
+        started: std::time::Instant::now(),
+        path,
+        opened: false,
+        by_server: std::collections::HashMap::new(),
+    });
+    app.set_editor_language("plaintext");
+    assert_eq!(
+        app.editor.language(),
+        Some(crate::highlight::LangKind::Python)
+    );
+    assert!(app.status.contains("approval check"), "{}", app.status);
+}
+
+/// #1066: extensionless shebang scripts and shell dotfiles highlight and sync
+/// to the matching language server automatically; picking a language via the
+/// filterable Change Language Mode picker re-routes the LSP layer as well.
+#[test]
+fn shebang_dotfiles_manual_override_and_filterable_language_picker() {
+    use crate::highlight::LangKind;
+    use crate::lsp::Language;
+    use crate::widgets::command_palette::Command;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let py_script = tmp.path().join("run");
+    let sh_script = tmp.path().join("deploy");
+    let bashrc = tmp.path().join(".bashrc");
+    let plain_script = tmp.path().join("no_shebang");
+    std::fs::write(&py_script, "#!/usr/bin/env python3\nimport sys\n").unwrap();
+    std::fs::write(&sh_script, "#!/bin/bash\nset -euo pipefail\necho \"$1\"\n").unwrap();
+    std::fs::write(&bashrc, "export PATH=$HOME/bin:$PATH\n").unwrap();
+    std::fs::write(&plain_script, "echo hello\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // 1. Shebang Python script -> Python highlighting + Python LSP open.
+    assert!(app.open_file_at_launch(&py_script));
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(app.editor_language(), Some(Language::PYTHON));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&py_script),
+        Some(Some(Language::PYTHON))
+    );
+
+    // 2. Shebang Bash script -> Shell Script highlighting + Bash LSP open.
+    assert!(app.open_file_at_launch(&sh_script));
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&sh_script),
+        Some(Some(Language::BASH))
+    );
+
+    // 3. Shell dotfile `.bashrc` -> Shell Script highlighting + Bash LSP open.
+    assert!(app.open_file_at_launch(&bashrc));
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&bashrc),
+        Some(Some(Language::BASH))
+    );
+
+    // 4. Extensionless plain script without shebang -> Plain Text, no LSP;
+    //    then Change Language Mode palette command opens a filterable picker,
+    //    filtering by "shell" and confirming switches BOTH highlighting AND LSP.
+    assert!(app.open_file_at_launch(&plain_script));
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(app.editor_language(), None);
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        None
+    );
+
+    app.run_command(Command::ChangeLanguageMode);
+    let picker = app
+        .list_picker
+        .as_mut()
+        .expect("Change Language Mode opens a filterable list picker");
+    assert_eq!(picker.purpose, ListPurpose::LanguageMode);
+    for ch in "shell".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(picker.visible_count(), 1);
+    assert!(
+        picker
+            .selected_row()
+            .unwrap()
+            .label
+            .contains("Shell Script")
+    );
+    app.confirm_list_picker();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::BASH)),
+        "picking Shell Script must open the document on bash-language-server"
+    );
+
+    assert!(
+        app.editor.clean_cache_text().is_none(),
+        "keep override tokens out of the disk cache"
+    );
+    app.set_editor_language("python");
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::PYTHON))
+    );
+    assert!(!app.lsp_sync_has_work());
+
+    // 5. Switching back to Plain Text closes it on the language server.
+    app.set_editor_language("plaintext");
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(app.editor_language(), None);
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        None,
+        "picking Plain Text must close the document on its language server"
+    );
+
+    // A forced Plain Text choice outlives a content restore. Auto Detect
+    // reads the modified opening line, without saving or reopening the tab.
+    app.editor
+        .restore_unsaved_text("#!/usr/bin/env python3\nprint('recovered')\n");
+    app.sync_lsp();
+    assert_eq!(app.editor_language(), None);
+    app.open_language_mode_picker();
+    let picker = app.list_picker.as_mut().unwrap();
+    for ch in "auto".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(picker.selected_row().unwrap().id, "auto");
+    app.confirm_list_picker();
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(app.editor_language(), Some(Language::PYTHON));
+    assert!(!app.editor.language_picked_by_hand());
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::PYTHON))
+    );
+    app.editor.restore_unsaved_text("#!/bin/bash\necho hello\n");
+    app.sync_lsp();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::BASH))
+    );
+    assert!(!app.lsp_sync_has_work());
 }
