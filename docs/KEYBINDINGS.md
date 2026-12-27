@@ -159,12 +159,14 @@ Per platform:
 | `Cmd+K` `Shift+Enter` | Debug the test at the caret (palette: "Testing: Debug Test at Cursor"); Alt+click a gutter ▷ does the same. A launch.json debugpy configuration with `purpose` `"debug-test"` supplies pytest's settings |
 | (palette) | Unbound by default: "Testing: Run All Tests" (`testing_run_all`), "Testing: Run Tests in Current File" (`testing_run_file`), "Testing: Rerun Failed Tests" (`testing_rerun_failed`), "Testing: Rerun Last Run" (`testing_rerun_last`) |
 | `Cmd+K` `P` | Pin / unpin the active editor tab (palette: "View: Pin Editor" / "View: Unpin Editor") |
+| `Cmd+K` `Cmd+Shift+P` | Python: Select Interpreter for this workspace. The Python status item opens the same picker. |
 | `Cmd+K` `Shift+P` | Keep the active preview tab open as a real tab (palette: "View: Keep Editor") |
 | `Cmd+K` `H` | Show incoming calls: a picker of the callers of the symbol at the caret; pick one and invoke again to walk up |
 | `Cmd+K` `Shift+H` | Show outgoing calls: everything the function at the caret calls; each entry jumps to its definition |
 | `Cmd+K` `Shift+U` | Show supertypes: the classes, traits or interfaces the type at the caret extends or implements |
 | `Cmd+K` `Shift+D` | Show subtypes: the types that extend or implement the one at the caret |
 | `Cmd+K` `Cmd+S` | Keyboard Shortcuts editor. Choose a command, press a shortcut, then press Enter to save or Esc to cancel. Also in Settings |
+| `Cmd+K` `Cmd+U` / `Ctrl+K` `Ctrl+U` | **Undo Last Refactoring** from any tab. An intervening edit blocks the whole operation and names the affected file |
 | `Cmd+K` `Shift+F` | Open the Search sidebar's query and results as a Search Editor tab; `Enter` or `F12` on a result line opens the match |
 | `Cmd+K` `Shift+R` | Search Editor: Rerun: search again with the tab's `# Query:` header |
 | `Cmd+K` `Cmd+Z` / `Ctrl+K` `Ctrl+Z` | Undo the last Search Replace All. Restores unchanged files from local history, skipping later edits and unsaved tabs |
@@ -307,6 +309,7 @@ Every choice except the side-bar / panel visibility persists across launches in 
 | Command | Chord | Action |
 |---------|-------|--------|
 | Debug: Select and Start Debugging | palette only | Pick a `launch.json` configuration (or "Debug active file") and start it; `F5` and restart then launch that pick. A compound launches every configuration it names |
+| Debug: Run Without Debugging | `Alt`+`F5` (also the Run button for a selected launch configuration) | Run the selected `launch.json` configuration or compound with `noDebug: true` (same program, args, env, `envFile`, `cwd`, `preLaunchTask` and `postDebugTask`, without breakpoints), or run the active file when none is selected |
 | Debug: Add Configuration… | palette only (also the last row of the picker above) | Build a configuration from prompts: debugger (Python, Rust / C / C++, Go, JavaScript / TypeScript), launch or attach, then each field. Added to `.croft/launch.json` and selected for `F5` |
 | Debug: Restart | `Shift`+`Cmd`+`F5` | Restart the active debug session |
 | Debug: Add Conditional Breakpoint | `Shift`+`F9` | Add or edit a conditional breakpoint at the cursor |
@@ -442,7 +445,8 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Ctrl`+`C` / `Cmd`+`C` | Copy selected paths to the explorer clipboard |
 | `Ctrl`+`X` / `Cmd`+`X` | Cut selected paths |
 | `Ctrl`+`V` / `Cmd`+`V` | Paste into the focused folder (move on Cut, copy on Copy) |
-| `Ctrl`+`Z` / `Cmd`+`Z` | Zoxide jump: pick a directory from a fuzzy popup; croft re-roots the workspace and `cd`s the terminal. If zoxide or its shell hook is missing, the popup offers setup |
+| `Ctrl`+`Z` / `Cmd`+`Z` | Undo the last Explorer file operation (rename, move, copy, create, or delete), or open the zoxide jump popup when there is nothing to undo |
+| `Ctrl`+`Shift`+`Z` / `Cmd`+`Shift`+`Z` | Redo the last undone Explorer file operation |
 | Drag a row onto a folder | Move the selection into it (`Alt`-drag to copy instead) |
 | `Delete` / `Backspace` / `Cmd`+`Backspace` | Move every selected path to the OS Trash after a confirmation popup (`Enter` to trash, `Esc` to keep) |
 | `Cmd`+`Opt`+`R` (macOS) / `Ctrl`+`Alt`+`R` (Linux) | Reveal in Finder or open the containing folder locally |
@@ -588,7 +592,9 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 * View Changes vs `<default>` leaves out the default branch's own later commits.
 
-* Push Tags and Delete Remote Tag use the remote Publish Branch would; Delete Remote Tag picks from that remote's tags. Click a submenu row to fly it out.
+* Set `push_follow_tags` to `true` in user settings to include reachable annotated tags on Push, Sync and Commit & Push. Use Push Tags to send lightweight tags too.
+
+* Push Tags and Delete Remote Tag ask which remote to use when there are several. The initial selection follows Publish Branch when it has a default. Delete Remote Tag then lists that remote's tags for confirmation. Click a submenu row to fly it out.
 
 * COMMITS menu: Revert uses `--no-edit` (git's own message).
 
@@ -672,7 +678,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Cmd`+`Opt`+`Shift`+`C` / `Ctrl`+`Opt`+`Shift`+`C` | Copy Relative Path: copy the active file's path relative to the workspace root |
 | `Ctrl`+`X` / `Cmd`+`X` | Cut the selection |
 | `Ctrl`+`V` / `Cmd`+`V` | Paste at the cursor (replaces any selection) |
-| `Ctrl`+`Z` / `Cmd`+`Z` | Undo (typing bursts coalesce; backspace, paste, cut, replace are each one step) |
+| `Ctrl`+`Z` / `Cmd`+`Z` | Undo. For a multi-file rename or code action, choose all affected files or just this file. Redo offers the same choice |
 | `Shift`+`Ctrl`+`Z` / `Shift`+`Cmd`+`Z` | Redo the most recently undone step; a new edit after an undo discards the redo branch (palette: "Redo") |
 | `Cmd`+`A` / `Ctrl`+`A` | Select the entire buffer. Also in the palette and editor context menu alongside Cut, Copy and Paste |
 | `Ctrl`+`f` / `Cmd`+`f` | Inline Find bar, pre-filled from the selection or word under the cursor: `Enter`/`F3` forward, `Shift+Enter`/`Shift+F3` back, `Esc` closes |
@@ -815,6 +821,13 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 * Complete Merge moves the file from MERGE CONFLICTS into the staged changes.
 
+* With GPG signing enabled, a private Croft terminal can show a passphrase
+  prompt for commits and tags. Set `export GPG_TTY=$(tty)` in the shell
+  before starting Croft. Ctrl+C cancels the prompt and the commit, and
+  keeps your message. Background Git commands and shared sessions do not
+  receive the terminal address. Use a GUI pinentry or cache the passphrase
+  with `gpg-agent` in those sessions.
+
 * Commit is refused during a merge because Commit, Commit All, Commit & Push and Commit & Sync can stage on your behalf, which would record the `<<<<<<<` markers.
 
 * Kill to End of Line on Linux: bind `ctrl+k` to `kill_to_end_of_line` in `keybindings.json`.
@@ -847,37 +860,47 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 The toggle works from any pane and stays on as you switch files. It is saved as `vim_mode` in `config.json`; Settings has the same switch as **Editor: Vim Mode**, and `croft import-vscode` turns it on when VSCodeVim is installed.
 
-A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL` purple) and the active `:`/`/` line show in the status bar. `Cmd`/`Ctrl` shortcuts keep working in Normal mode.
+A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL`, `V-LINE` or `V-BLOCK` purple) and the active `:`/`/` line show in the status bar. `Cmd` shortcuts keep working in Normal mode. In Normal or Visual mode, Vim handles `Ctrl` with `O`, `I`, `D`, `U`, `F`, `B`, `E`, `Y`, `R` or `V`.
 
 | Keys | Action |
 |------|--------|
 | `i` `a` `I` `A` `o` `O` | Enter Insert mode (at cursor, after, first non-blank, end of line, open below, open above) |
-| `Esc` | Leave Insert/Visual; clear a pending operator or count |
+| `Esc` | Leave Insert or Visual mode, or cancel a pending command |
 | `h` `j` `k` `l`, arrows | Move by one cell |
 | `w` `b` `e` | Word forward / back / end |
 | `0` `^` `$` | Line start / first non-blank / line end |
-| `gg` `G` `{n}G` | File start / file end / absolute line |
+| `gg` `G` `{n}G`, `%` | Jump to the start of the file, its end, a line number or the matching bracket |
 | `f`/`t`/`F`/`T` `{char}`, `;` `,` | Find char on the line, repeat / repeat-reversed |
 | `{n}` prefix | Count for the next motion or operator (`3j`, `2dw`, `5G`) |
-| `x` | Delete `{count}` chars under the cursor |
-| `d` `y` `c` + motion / text object | Delete / yank / change over a motion (`dw`, `d$`, `dfx`) or text object (`diw`, `ciw`, `daw`). `cw` on a word keeps the space after it |
+| `x`, `r{c}`, `J`, `D`, `C`, `s`, `S`, `Y`, `~` | Delete char, replace char(s), join lines, delete/change to EOL, substitute char/line, yank line, toggle char case |
+| `d` `y` `c` + motion / text object | Delete / yank / change over a motion (`dw`, `d$`, `dfx`, `d%`, `d'a`) or text object. `cw` on a word keeps the space after it |
+| `>` `<` (`>>` `<<` or + motion / object) | Indent / dedent lines |
+| `gU` `gu` `g~` (`gUU` `guu` `g~~` or + motion / object) | Uppercase / lowercase / toggle case |
+| Text objects (`i`/`a` + char, in operator-pending or Visual) | `w` `W` (word/WORD), `"` `'` `` ` `` (quotes), `(` `)` `b` `{` `}` `B` `[` `]` `<` `>` (brackets), `p` (paragraph), `s` (sentence), `t` (HTML/XML tag). The status bar reports unsupported objects |
 | `dd` `yy` `cc` | Linewise delete / yank / change |
-| `p` `P` | Paste after / before |
-| `u` | Undo. A change and everything typed before its `Esc` undo as one step |
-| `Ctrl`+`r` | Redo |
-| `v` `V` | Charwise / linewise Visual; a motion extends, `d` `y` `c` operate |
-| `/` `?` then `Enter`, `n` `N` | Search forward / back, jump to next / previous match |
-| `:w` `:q` `:wq` `:x` `:q!` `:qa`, `:{n}` | Write, close tab, write-and-close, quit-all, or jump to line n. `:q` and `:qa` ask about unsaved changes; `:q!` and `:qa!` discard them without asking |
+| `"{reg}` (`a`–`z`, `A`–`Z`, `+`, `*`, `"`, `_`, `0`), `p` `P` | Choose a register for yank, delete, change or paste. Use `p` to paste after the cursor and `P` to paste before it |
+| `m{a-zA-Z}`, `'{m}` `` `{m} `` `''` | Set a mark or jump to its line, its exact column or the previous jump position |
+| `u`, `Ctrl`+`r` | Undo or redo a change, including text typed through `Esc`, in one step |
+| `.`, `{n}.` | Repeat the last Normal-mode edit. A count overrides the operator count |
+| `Ctrl`+`v`, then a motion | Select a rectangle in screen columns. Use `I` or `A` to type at its edges, `d` or `c` to delete or change, `y` to copy rows, `r{c}` to replace or `Esc` to cancel |
+| `v` `V`, `o`, `gv` | Start character or line selection and extend with a motion or text object. `o` swaps ends and `gv` restores the selection. Apply `d` `y` `c` `r{c}` `J` `>` `<` `U` `u` or `~` |
+| `/` `?` then `Enter`, `*` `#`, `n` `N` | Search forward / back, whole-word under cursor forward / back, next / previous match |
+| `Ctrl`+`o` / `Ctrl`+`i` | Jump back / forward in navigation history |
+| `Ctrl`+`d` / `Ctrl`+`u`, `Ctrl`+`f` / `Ctrl`+`b`, `Ctrl`+`e` / `Ctrl`+`y` | Scroll half page / full page / single line down or up |
+| `:w` `:w {file}` `:wa` `:e` `:e {file}` `:q` `:wq` `:x` `:q!` `:qa` `:qa!` | Write, save as, save all, Quick Open or open file, close tab, write-and-close, quit-all. `:q` and `:qa` ask about unsaved changes. `:q!` and `:qa!` discard them without asking |
+| `:sp` `:vs`, `:bn` `:bp`, `:{n}` `:$` | Split horizontal / vertical, next / previous tab, jump to line n or end of file |
+| `:[range]s/pat/rep/[g][i][n]`, `:[range]g/pat/d`, `:[range]d`, `:noh` | Regex substitute (`%`, `.`, `$`, `'m`, `3,5`), global delete, range delete, clear search highlight |
+| `:set` | Show the active options. Set one or more with `:set wrap number expandtab ts=4` |
 
-* The toggle works with no file open, and the next launch starts in the mode you left.
-
-* `u`: `cw`…, `ciw`…, `cc`…, `o`…, `i`… each undo as one step.
+* For example, type `ci"WINTER` inside a quoted string and press `Esc`. The quotes remain. Press `u` to restore the original text or move to another string and press `.` to repeat the edit.
 
 * `:wq` whose write did not land asks about unsaved changes, as `Cmd+W` and `Ctrl+q` do.
 
-Not supported: `.` (repeat the last change) and `>>` / `<<` (indent). Pressing them says so in the status bar.
+* `.` remembers a Normal-mode edit and simple Insert typing through `Esc`. Motions, shortcuts and more than 16,384 keys during Insert cancel recording. Visual edits clear repeat. Terminal, palette and Ex commands are excluded.
+* `:set` changes the running session. `number`, `nonumber` and `relativenumber` affect all views. `wrap`, `nowrap`, `expandtab`, `noexpandtab` and `tabstop=1` through `tabstop=16` apply to the active editor. `shiftwidth` and `tabstop` share Croft's indentation width. Short forms include `nu`, `rnu`, `et`, `ts` and `sw`.
+* `:s` and `:g` use the same Vim regex syntax as `/`. Use `:s//new/` to reuse the last search pattern.
 
-When vim mode is on it supersedes the always-on `Cmd`+`d` `d` / `Cmd`+`g` `g` chords; turn it off to get those back.
+Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords again.
 
 ## Editor: previews
 
@@ -987,7 +1010,9 @@ Select a cell, then press `Enter` or double-click to edit its source with syntax
 
 In command mode, `Up`/`Down` or `k`/`j` select cells. Press `a` or `b` to insert code above or below. Use `Shift+A` or `Shift+B` for Markdown. Press `d d` to delete the selected cell, `m` or `y` to change it to Markdown or code, and `Shift+Up` or `Shift+Down` to move it. `Alt+Up` and `Alt+Down` also move a cell. Press `c` to clear its outputs or `Shift+C` to clear all outputs. Change the notebook structure once the run queue is empty. Move embedded attachments out of a Markdown cell before converting it to code.
 
-Click a code cell's `▷` to run it in the notebook's kernel. The first run starts the kernel with a Python that has `jupyter_client` and `ipykernel`: the workspace's `.venv` or `venv`, then `$VIRTUAL_ENV`, then `python3`.
+Click a code cell's `▷` to run it in the notebook's kernel. The default `python3` kernel uses your workspace choice from `Python: Select Interpreter`, otherwise the nearest project environment, an activated or configured Python, or system `python3`. The status bar shows the running Python path. Use `Notebook: Restart Kernel` to apply a change to a running session.
+
+If that interpreter lacks `ipykernel`, Croft keeps the saved outputs and offers to switch interpreters. For a virtual environment, you can also choose **Install ipykernel**. The command runs in a terminal so you can see when it finishes. Run the cell again to start the kernel. `Esc` dismisses the offer.
 
 The notebook's `metadata.kernelspec.name` picks the kernel. If this machine does not have that kernel, a picker of the installed kernels opens, and the choice is written to `metadata.kernelspec`.
 
@@ -1011,7 +1036,7 @@ Opens as a rendered preview. `File: Reopen as Text` switches the tab to the edit
 
 Breakpoint debugging. Adapters by language:
 
-* **Python** — debugpy, set up on first use in a private `~/.croft/debug-venv` (CPython 3.14+). The program runs under the project's own interpreter (the nearest `.venv` / `venv` / `.env` in the workspace, else `python3`); a launch.json `python` overrides it.
+* **Python** — debugpy, set up on first use in a private `~/.croft/debug-venv` (CPython 3.14+). Run and F5 on the active file start in its workspace folder even when the script or its virtual environment is in a subfolder. Both use the selected interpreter, a nearby virtual environment or the configured Python fallback. A `launch.json` configuration can specify its own `python` and `cwd`.
 
 * **JavaScript / TypeScript** — under Node via **vscode-js-debug**, whose pinned `js-debug` server is downloaded to `~/.croft/js-debug` on first use. `node` must be on `PATH`, and TypeScript binds through source maps.
 
@@ -1063,7 +1088,7 @@ Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-
 
 "Debug: Add Configuration…" writes a new entry to `.croft/launch.json`. A `.croft/launch.json` with comments or trailing commas is left alone and the entry is shown for you to paste in; a `.vscode/launch.json` is never touched.
 
-Pick a configuration with "Debug: Select and Start Debugging" or the config row under the Run and Debug panel's button. `F5` and restart launch that pick, and an edited launch.json is re-read on the next `F5`.
+Pick a configuration with "Debug: Select and Start Debugging" or the config row under the Run and Debug panel's button. `F5` and restart launch that pick, and an edited launch.json is re-read on the next `F5`. Use "Debug: Run Without Debugging" (`Alt`+`F5`) or the Run button to launch that selection without breakpoints. Restart keeps the current mode. Attach configurations require `F5`.
 
 Every launch (`F5`, restart, a picked configuration or compound, Debug Test, the Run button) first saves the unsaved editors (VS Code's `debug.saveBeforeStart`), without format on save. A file changed on disk since it was opened is not overwritten; the status line names it.
 

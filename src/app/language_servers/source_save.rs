@@ -47,6 +47,13 @@ impl App {
         if self.lsp.manager.is_none() || tab.scratch || tab.has_non_text_view() {
             return VecDeque::new();
         }
+        // Asking would open a Plain Text buffer on the server its name
+        // suggests (#1066).
+        if let Some(path) = tab.path.as_deref()
+            && self.format_target_refusal(path, Some(tab.tab_id)).is_some()
+        {
+            return VecDeque::new();
+        }
         let local = self
             .language_prefs_for(editor_scope_id(tab))
             .map(|l| &l.code_actions_on_save);
@@ -128,6 +135,11 @@ impl App {
             self.complete_pending_save();
             return;
         };
+        // The last action can have rewritten the line that names the language.
+        if self.format_target_refusal(&save.path, target).is_some() {
+            self.finish_save_actions(save);
+            return;
+        }
         let end = document_end(tab);
         let diagnostics = tab.diagnostics_in_line_range(0, end.0);
         let text = tab.document_text();

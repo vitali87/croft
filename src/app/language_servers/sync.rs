@@ -5,6 +5,7 @@
 //! File.
 
 use super::*;
+use crate::highlight::LangKind;
 
 impl App {
     pub(in crate::app) fn scoped_lsp_settings(&self) -> crate::lsp::settings::Settings {
@@ -130,24 +131,29 @@ impl App {
         if !self.lsp_sync_has_work() {
             return;
         }
+        self.share_picked_modes();
+        for path in self.switched_language_routes() {
+            self.retire_language_route(&path);
+        }
         let mut current: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         enum DocPayload {
             Open(String),
             ChangeFull(String),
             ChangeLine { row: usize, line: String },
         }
-        // `(payload, path, tab_id, seq, viewport_sem, hint_range)`.
+        // `(payload, path, tab_id, (language, manual), seq, viewport_sem, hint_range)`.
         type DocSync = (
             DocPayload,
             PathBuf,
             u64,
+            (crate::lsp::Language, bool),
             u64,
             Option<(u32, lsp_types::Position)>,
             (u32, lsp_types::Position, bool),
         );
         let mut to_send: Vec<DocSync> = Vec::new();
         let mut docs = Vec::new();
-        for tab in self.lsp_doc_tabs() {
+        for (tab, lang) in self.lsp_doc_tabs() {
             let Some(path) = tab.path.as_ref() else {
                 continue;
             };
@@ -161,7 +167,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|c| &c.path == path)
                 || self.format_request_held_path.as_deref() == Some(path.as_path());
-            docs.push((path.clone(), tab.edit_seq, first && !held));
+            docs.push((path.clone(), tab.edit_seq, lang, first && !held));
             if !first || held {
                 continue;
             }
@@ -173,7 +179,7 @@ impl App {
                     // A small look-ahead past the visible rows keeps colour
                     // stable through the first nudge of the scroll wheel
                     // before the full-document reply lands. Cached semantic
-                    // tokens are loaded off the UI thread by `open_doc_seq`
+                    // tokens are loaded off the UI thread by `open_doc_with_language`
                     // on Tokio's blocking pool (see `crate::lsp::semantic_cache`).
                     let start = tab.scroll as u32;
                     let end = tab.lsp_rows_end((tab.scroll + tab.page_size() + 16) as u32);
@@ -181,6 +187,7 @@ impl App {
                         DocPayload::Open(tab.document_text()),
                         path.clone(),
                         tab.tab_id,
+                        (lang, tab.language_picked_by_hand()),
                         seq,
                         Some((start, end)),
                         hint_range,
@@ -194,7 +201,15 @@ impl App {
                     } else {
                         DocPayload::ChangeFull(tab.document_text())
                     };
-                    to_send.push((payload, path.clone(), tab.tab_id, seq, None, hint_range));
+                    to_send.push((
+                        payload,
+                        path.clone(),
+                        tab.tab_id,
+                        (lang, tab.language_picked_by_hand()),
+                        seq,
+                        None,
+                        hint_range,
+                    ));
                 }
                 _ => {}
             }
@@ -205,14 +220,28 @@ impl App {
         };
         // Only when bash-language-server is registered: a disabled
         // `lsp-bash` lints nothing, with or without shellcheck.
-        let opened_shell = to_send.iter().any(|(payload, path, ..)| {
-            matches!(payload, DocPayload::Open(_)) && is_shell_script(path)
+        let opened_shell = to_send.iter().any(|(payload, _, _, (lang, _), ..)| {
+            matches!(payload, DocPayload::Open(_)) && *lang == crate::lsp::Language::BASH
         }) && lsp.server_registered(crate::lsp::Language::BASH, BASH_SERVER);
-        for (payload, path, tab_id, seq, viewport, (hint_start, hint_end, hint_partial)) in to_send
+        for (
+            payload,
+            path,
+            tab_id,
+            (lang, manual),
+            seq,
+            viewport,
+            (hint_start, hint_end, hint_partial),
+        ) in to_send
         {
             match payload {
                 DocPayload::Open(text) => {
-                    lsp.open_doc_seq(path.clone(), text, seq);
+                    self.lsp.routes.insert(path.clone(), lang);
+                    lsp.open_doc_with_language(
+                        path.clone(),
+                        text,
+                        manual.then_some(lang),
+                        Some(seq),
+                    );
                     // Paint the visible lines first: ty answers a viewport range
                     // query in tens of ms even on a cold workspace, so on-screen
                     // code colours immediately while the full request fills in the
@@ -323,6 +352,7 @@ impl App {
             lsp.close_doc(p.clone());
             self.lsp.last_seen.remove(&p);
             self.lsp.last_seen_tab.remove(&p);
+            self.lsp.routes.remove(&p);
             #[cfg(not(test))]
             {
                 self.lsp.pending_decorations.remove(&p);
@@ -373,6 +403,143 @@ impl App {
         });
     }
 
+    /// Give a file's hand-picked mode to its tabs that have none (#1066). A
+    /// tab opened later in another group starts on Auto Detect, and would
+    /// open a Plain Text file on the server its name suggests.
+    fn share_picked_modes(&mut self) {
+        let picked: std::collections::HashMap<PathBuf, Option<LangKind>> = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .filter(|tab| tab.language_picked_by_hand() && !tab.has_non_text_view())
+            .filter_map(|tab| Some((tab.path.clone()?, tab.language())))
+            .collect();
+        if picked.is_empty() {
+            return;
+        }
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|group| group.editors.iter_mut())
+            .filter(|tab| !tab.language_picked_by_hand() && !tab.has_non_text_view())
+        {
+            if let Some(mode) = tab.path.as_ref().and_then(|path| picked.get(path)) {
+                tab.pick_language(*mode);
+            }
+        }
+    }
+
+    /// The open files whose tab now asks for another language than the one
+    /// their server was sent (#1066): the opening line was edited, a mode was
+    /// picked, or another split speaks for the file. A file a proposal check
+    /// or a format request holds waits until that ends.
+    fn switched_language_routes(&self) -> Vec<PathBuf> {
+        let mut now: std::collections::HashMap<&Path, (crate::lsp::Language, bool)> =
+            std::collections::HashMap::new();
+        for (tab, lang) in self.lsp_doc_tabs() {
+            if let Some(path) = tab.path.as_deref() {
+                now.entry(path)
+                    .or_insert((lang, tab.language_picked_by_hand()));
+            }
+        }
+        let checked = self.approval_check.as_ref().map(|c| c.path.as_path());
+        let formatting = self.format_request_held_path.as_deref();
+        self.lsp
+            .last_seen
+            .keys()
+            .filter(|path| ![checked, formatting].contains(&Some(path.as_path())))
+            .filter(
+                |path| match (self.lsp.routes.get(*path), now.get(path.as_path())) {
+                    (Some(sent), Some((lang, _))) => sent != lang,
+                    // A check opened it by its name alone.
+                    (None, Some((_, by_hand))) => *by_hand,
+                    // No server serves it now; a closed tab is not a switch.
+                    (_, None) => self.buffer_paths().any(|open| open == path.as_path()),
+                },
+            )
+            .cloned()
+            .collect()
+    }
+
+    /// Close `path` on the language server it was opened on, and drop
+    /// everything that server said about it or was still asked (#1066), in
+    /// every tab that shows it. The next sync opens it on its new server.
+    pub(in crate::app) fn retire_language_route(&mut self, path: &Path) {
+        if let Some(lsp) = self.lsp.manager.as_ref() {
+            lsp.close_doc(path.to_path_buf());
+        }
+        self.lsp.last_seen.remove(path);
+        self.lsp.last_seen_tab.remove(path);
+        if let Some(lang) = self.lsp.routes.remove(path) {
+            let retired = self.lsp.retired_routes.entry(path.to_path_buf());
+            let retired = retired.or_default();
+            if !retired.contains(&lang) {
+                retired.push(lang);
+            }
+        }
+        #[cfg(not(test))]
+        {
+            self.lsp.pending_decorations.remove(path);
+            self.lsp.inlay_viewport.remove(path);
+        }
+        if self.lsp.diagnostics.remove(path).is_some() {
+            self.rebuild_problems();
+            self.refresh_problems_badge();
+        }
+        self.code_lens_requested.remove(path);
+        self.on_type_request.take_if(|request| request.path == path);
+        if self.linked_request.take_if(|r| r.path == path).is_some() {
+            self.linked_observed = None;
+            self.linked_asked = false;
+        }
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|group| group.editors.iter_mut())
+            .filter(|tab| tab.path.as_deref() == Some(path))
+        {
+            tab.leave_language_server();
+        }
+    }
+
+    /// Whether `u` is what a server the open file at its path has left had to
+    /// say (#1066): it was pushed about text sent under a Language Mode no tab
+    /// of the file is in any more. A server of the current mode, a file no tab
+    /// holds, a pull (withdrawn with the document) and a withdrawal all pass.
+    pub(in crate::app) fn reported_by_retired_route(
+        &mut self,
+        u: &crate::lsp::manager::DiagnosticsUpdate,
+    ) -> bool {
+        if u.pulled || u.diagnostics.is_empty() {
+            return false;
+        }
+        let Some(retired) = self.lsp.retired_routes.get(&u.path) else {
+            return false;
+        };
+        let Some(lsp) = self.lsp.manager.as_ref() else {
+            return false;
+        };
+        let mut open = false;
+        for tab in self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.iter_tabs())
+            .filter(|tab| tab.path.as_ref() == Some(&u.path) && !tab.has_non_text_view())
+        {
+            open = true;
+            if tab_lsp_language(tab).is_some_and(|lang| lsp.server_registered(lang, &u.server)) {
+                return false;
+            }
+        }
+        if !open {
+            self.lsp.retired_routes.remove(&u.path);
+            return false;
+        }
+        retired
+            .iter()
+            .any(|&lang| lsp.server_registered(lang, &u.server))
+    }
+
     /// The tabs whose text the language servers are sent, each file once
     /// by the first that holds it: text tabs with a file a server serves.
     /// `files_associations` count (#1574): a `.tpl` associated with HTML
@@ -388,7 +555,7 @@ impl App {
     /// for it fits the buffer it lands in, not the disk (#915).
     pub(super) fn lsp_doc_tabs(
         &self,
-    ) -> impl Iterator<Item = &crate::widgets::editor::Editor> + '_ {
+    ) -> impl Iterator<Item = (&crate::widgets::editor::Editor, crate::lsp::Language)> + '_ {
         self.editor_layout
             .all_groups(&self.editor)
             .flat_map(|group| {
@@ -400,21 +567,20 @@ impl App {
                     .filter(move |&(i, tab)| i == active || tab.path.as_ref() != active_path)
                     .map(|(_, tab)| tab)
             })
-            .filter(|tab| {
-                !tab.has_non_text_view()
-                    && tab
-                        .path
-                        .as_deref()
-                        .is_some_and(|p| crate::lsp::manager::path_to_language(p).is_some())
+            .filter_map(|tab| {
+                if tab.has_non_text_view() || tab.path.is_none() {
+                    return None;
+                }
+                tab_lsp_language(tab).map(|lang| (tab, lang))
             })
     }
 
     /// Whether [`Self::sync_lsp`] has anything to do (#2062): whether any of
-    /// what the last full sync worked from has moved since — a tab's file or
-    /// edit seq, the file a proposal check holds back, an entry of
-    /// `last_seen` (a server restart clears it, a check ending drops one),
-    /// or which files are open for PROBLEMS. Each is compared in place, once
-    /// per tab, so the usual pass, with nothing moved, allocates nothing;
+    /// what the last full sync worked from has moved since — a tab's file,
+    /// language mode or edit seq, the file a proposal check holds back, an
+    /// entry of `last_seen` (a server restart clears it, a check ending drops
+    /// one), or which files are open for PROBLEMS. Each is compared in place,
+    /// once per tab, so the usual pass, with nothing moved, allocates nothing;
     /// anything else runs the full sync, which works it all out as before.
     pub(in crate::app) fn lsp_sync_has_work(&self) -> bool {
         let Some(synced) = self.lsp.synced.as_ref() else {
@@ -438,11 +604,11 @@ impl App {
         };
         let docs_same = self
             .lsp_doc_tabs()
-            .map(|tab| (tab.path.as_deref(), tab.edit_seq))
+            .map(|(tab, lang)| (tab.path.as_deref(), tab.edit_seq, lang))
             .eq(synced
                 .docs
                 .iter()
-                .map(|(path, seq, _)| (Some(path.as_path()), *seq)));
+                .map(|(path, seq, lang, _)| (Some(path.as_path()), *seq, *lang)));
         // The entries it left were exactly the spoken-for files at their
         // seqs, and the held-back file's: the same count, each still there
         // with its value, is the same map.
@@ -450,8 +616,8 @@ impl App {
             && synced
                 .docs
                 .iter()
-                .filter(|(_, _, spoke)| *spoke)
-                .all(|(path, seq, _)| self.lsp.last_seen.get(path) == Some(seq));
+                .filter(|(_, _, _, spoke)| *spoke)
+                .all(|(path, seq, _, _)| self.lsp.last_seen.get(path) == Some(seq));
         let buffers_same = self
             .buffer_paths()
             .eq(synced.buffers.iter().map(PathBuf::as_path));
@@ -551,7 +717,7 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let has_language = crate::lsp::Language::from_path(&path).is_some();
+        let has_language = self.editor_language().is_some();
         if !has_language {
             self.status = format!("No language server serves {name}");
             return;
@@ -593,9 +759,40 @@ pub(super) fn inlay_hint_range_for_editor(
     (0u32, tab.lsp_document_end(), false)
 }
 
+/// Effective LSP language for an editor tab (#1066):
+/// - if the user picked a Language Mode by hand, honour that choice (`None` /
+///   Plain Text means no language server; a language resolves via its VS Code
+///   language id);
+/// - otherwise resolve from `files_associations`, filename, extension and the
+///   buffer's first line (shebang).
+pub(in crate::app) fn tab_lsp_language(
+    tab: &crate::widgets::editor::Editor,
+) -> Option<crate::lsp::Language> {
+    if tab.language_picked_by_hand() {
+        let kind = tab.language()?;
+        let id = crate::widgets::editor::language_scope_id(Some(kind));
+        return crate::lsp::languages::resolve(id);
+    }
+    let path = tab.path.as_deref()?;
+    crate::lsp::manager::path_and_first_line_to_language(
+        path,
+        tab.lines.first().map(String::as_str),
+    )
+}
+
 /// Whether `path` is a shell script, the files bash-language-server serves.
 pub(in crate::app) fn is_shell_script(path: &Path) -> bool {
     crate::lsp::Language::from_path(path) == Some(crate::lsp::Language::BASH)
+}
+
+/// True when `lang` is served by one of the just-installed servers (#1066).
+pub(in crate::app) fn just_installed_covers_lang(
+    installed: &[crate::lsp::Language],
+    lang: crate::lsp::Language,
+) -> bool {
+    installed
+        .iter()
+        .any(|&i| lsp_server_family(i) == lsp_server_family(lang))
 }
 
 /// Whether a program named `tool` is in one of `path_var`'s directories,
@@ -618,12 +815,8 @@ pub(in crate::app) fn just_installed_covers_path(
     installed: &[crate::lsp::Language],
     path: &Path,
 ) -> bool {
-    let Some(lang) = crate::lsp::Language::from_path(path) else {
-        return false;
-    };
-    installed
-        .iter()
-        .any(|&i| lsp_server_family(i) == lsp_server_family(lang))
+    crate::lsp::Language::from_path(path)
+        .is_some_and(|lang| just_installed_covers_lang(installed, lang))
 }
 
 /// File one server's diagnostics batch in the store. An empty batch is the

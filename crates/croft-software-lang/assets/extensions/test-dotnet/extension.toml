@@ -1,0 +1,15 @@
+# Bundled croft extension: .NET test runner (#2021).
+# Points the Testing view's `dotnet test` mechanism (src/testing/dotnet.rs) at
+# .NET solutions and projects (xUnit, NUnit, MSTest). Disabling this extension
+# stops the Testing view from detecting .NET test projects.
+id = "test-dotnet"
+name = ".NET Test Runner"
+description = "Discover and run .NET tests (xUnit, NUnit, MSTest) with dotnet test in the Testing view."
+builtin = true
+api_version = 1
+
+[[test_runners]]
+id = "test-dotnet"
+label = "dotnet test"
+kind = "dotnet"
+markers = ["*.sln", "*.slnx", "*.csproj", "*.fsproj"]

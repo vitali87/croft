@@ -257,6 +257,10 @@ impl App {
             self.roots.add(path.clone());
             self.tree.add_root_listing(listing);
             crate::file_encoding::set_workspace_default(&path, self.files_encoding);
+            self.restore_python_interpreter_for(&path);
+            if !cfg!(test) {
+                self.kick_python_interpreter_discovery_for(&path);
+            }
             self.git_extra.push((path.clone(), GitWorker::spawn(path)));
         }
         self.snippets = ready.snippets;

@@ -98,6 +98,7 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
         Popup::UnsavedConfirm => app.pending_unsaved = Some(UnsavedExit::Quit),
         Popup::LossySaveConfirm => {
             app.pending_lossy_save = Some(LossySave {
+                tab_id: app.editor.tab_id,
                 path: None,
                 encoding: "windows-1252",
                 chars: vec!['\u{1F600}'],
