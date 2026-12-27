@@ -1531,3 +1531,50 @@ fn a_relative_parent_step_shows_under_the_open_files_scope() {
     assert_eq!(groups.len(), 1, "{groups:?}");
     assert_eq!(groups[0].path, ws.join("main.c"));
 }
+
+/// #1373: Rerun Last Task runs the task in the folder it ran in, on that
+/// folder's interpreter, also with a file of another folder focused.
+#[cfg(unix)]
+#[test]
+fn a_rerun_stays_in_the_folder_the_task_ran_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (a, b) = (base.join("a"), base.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"x\"\n\n[project.scripts]\nserve = \"x:main\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.py"), "").unwrap();
+    }
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    for dir in [&a, &b] {
+        let python = dir.join("env/bin/python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &python).unwrap();
+        crate::python_env::set_workspace_explicit(dir, Some(python));
+    }
+    app.editor.open_pinned(&a.join("main.py")).unwrap();
+    let task = crate::tasks::discover_tasks(&a).remove(0);
+    app.run_project_task(task);
+    app.editor.open_pinned(&b.join("main.py")).unwrap();
+    assert_eq!(app.active_workspace_root(), b);
+    app.rerun_last_task();
+    assert_eq!(app.last_task_root, a);
+    let ran = app.last_task.clone().unwrap().command;
+    assert!(ran.starts_with(a.to_str().unwrap()), "{ran}");
+
+    app.last_task_root = base.join("gone");
+    app.rerun_last_task();
+    assert!(
+        app.status.contains("no longer in the workspace"),
+        "{}",
+        app.status
+    );
+    for dir in [&a, &b] {
+        crate::python_env::clear_workspace(dir);
+    }
+}

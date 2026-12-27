@@ -395,6 +395,11 @@ impl App {
         };
         let purpose = prompt.purpose.clone();
         match purpose {
+            InputPurpose::PythonInterpreterPath => {
+                self.close_input_prompt();
+                let path = self.resolve_entered_python_path(&value);
+                self.select_python_interpreter(Some(path));
+            }
             InputPurpose::GoToLine => {
                 self.close_input_prompt();
                 match parse_line_and_column(&value) {
@@ -776,15 +781,25 @@ impl App {
                 );
             }
             InputPurpose::CreateTagMessage { name } => {
+                // Keep what was typed until the tag can be made.
+                if self.git_net_busy() {
+                    return;
+                }
                 self.close_input_prompt();
-                let message = (!value.is_empty()).then_some(value.as_str());
-                let r = crate::git::create_tag(&self.scm_root(), &name, message);
-                self.run_scm_op("tag", r, "Created tag", "Create tag");
+                self.spawn_scm_op("tag", "Created tag", "Create tag", move |root| {
+                    let message = (!value.is_empty()).then_some(value.as_str());
+                    crate::git::create_tag(root, &name, message)
+                });
             }
             InputPurpose::CreateTagAt { target } => {
+                // Keep what was typed until the tag can be made.
+                if self.git_net_busy() {
+                    return;
+                }
                 self.close_input_prompt();
-                let r = crate::git::create_tag_at(&self.scm_root(), &value, &target);
-                self.run_scm_op("tag (at)", r, "Created tag", "Create tag");
+                self.spawn_scm_op("tag (at)", "Created tag", "Create tag", move |root| {
+                    crate::git::create_tag_at(root, &value, &target)
+                });
             }
             InputPurpose::DeleteRemoteTag { root, remote, name } => {
                 self.close_input_prompt();
@@ -870,6 +885,10 @@ impl App {
             InputPurpose::TreeDelete { paths } => {
                 self.close_input_prompt();
                 self.perform_delete_paths(paths);
+            }
+            InputPurpose::ExplorerUndoConfirm { revision } => {
+                self.close_input_prompt();
+                self.confirm_explorer_undo(revision);
             }
             InputPurpose::ReloadConflict { paths } => {
                 self.close_input_prompt();
@@ -1301,6 +1320,12 @@ impl App {
                     self.run_participant_action(verb, id);
                 }
             }
+            ListPurpose::WorkspaceUndo(id) => {
+                self.run_workspace_history(false, id, row.id == "all");
+            }
+            ListPurpose::WorkspaceRedo(id) => {
+                self.run_workspace_history(true, id, row.id == "all");
+            }
             ListPurpose::ExportComments => {
                 if row.id == "post" {
                     self.post_exported_comments();
@@ -1405,6 +1430,22 @@ impl App {
                     self.set_panel_alignment(*al);
                 }
             }
+            ListPurpose::PythonInterpreter => match row.id.as_str() {
+                "enter_path" => {
+                    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+                    self.open_input_prompt(InputPrompt::new(
+                        InputPurpose::PythonInterpreterPath,
+                        "Python: Enter Interpreter Path",
+                        "/path/to/venv/bin/python or /path/to/venv",
+                    ));
+                }
+                "auto" => self.select_python_interpreter(None),
+                _ => {
+                    if let Some(path) = self.pending_python_interpreters.get(index).cloned() {
+                        self.select_python_interpreter(Some(path));
+                    }
+                }
+            },
             ListPurpose::NotebookKernel => self.choose_notebook_kernel(&row.id),
             ListPurpose::NavigatorModel => self.set_navigator_model(&row.id),
             ListPurpose::OpenTab => {
@@ -1877,6 +1918,12 @@ impl App {
                 match result {
                     Ok(path) => {
                         self.prompt = None;
+                        let label = match create_kind {
+                            CreateKind::Folder => "New Folder",
+                            CreateKind::File => "New File",
+                        };
+                        self.explorer_undo
+                            .record_created(label, std::slice::from_ref(&path));
                         self.status = match create_kind {
                             CreateKind::File => format!("Created file {}", self.status_path(&path)),
                             CreateKind::Folder => {

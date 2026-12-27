@@ -850,7 +850,7 @@ class OtherTargets(unittest.TestCase):
         import tomllib
 
         cargo = tomllib.loads((Path(__file__).resolve().parents[2] / "Cargo.toml").read_text())
-        tables = [cargo, *cargo.get("target", {}).values()]
+        tables = [cargo, cargo.get("workspace", {}), *cargo.get("target", {}).values()]
         crates = {name.replace("-", "_") for t in tables
                   for kind in ("dependencies", "dev-dependencies", "build-dependencies")
                   for name in t.get(kind, {})}
