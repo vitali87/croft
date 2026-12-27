@@ -3263,8 +3263,10 @@ impl App {
         );
     }
 
-    /// Start the agents of new lanes that are workspace roots by now, or
-    /// whose way there was cancelled, replaced or failed.
+    /// Start the agents of new lanes that are workspace roots by now. One
+    /// whose way there was cancelled, replaced or failed is typed into its
+    /// pane but not run: the review queue would miss its writes, so the user
+    /// decides, and can add the folder first.
     pub(super) fn start_lane_agents(&mut self) {
         let loading = self.workspace_load.as_ref().map(|load| &load.request);
         let (waiting, ready) = std::mem::take(&mut self.lane_launches).into_iter().partition(
@@ -3273,8 +3275,20 @@ impl App {
         self.lane_launches = waiting;
         let ready: Vec<LaneLaunch> = ready;
         for launch in ready {
-            if let Some(term) = self.terminals.iter_mut().find(|t| t.uid() == launch.pane) {
+            let Some(term) = self.terminals.iter_mut().find(|t| t.uid() == launch.pane) else {
+                continue;
+            };
+            let open = self.lane_panes.get(&launch.pane).is_some_and(|lane| {
+                self.roots
+                    .iter()
+                    .any(|root| root.as_os_str() == lane.path.as_str())
+            });
+            if open {
                 term.write_input(launch.input.as_bytes());
+            } else {
+                term.write_input(launch.input.trim_end_matches('\r').as_bytes());
+                self.status
+                    .push_str(" (the lane is not in the workspace: Enter in its pane starts its agent without review)");
             }
         }
     }
