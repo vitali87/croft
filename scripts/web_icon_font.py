@@ -19,22 +19,26 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / "src" / "web" / "page" / "icons.woff2"
+OUT = ROOT / "crates" / "croft-software-lang" / "src" / "web" / "page" / "icons.woff2"
 
 
 def is_pua(cp: int) -> bool:
     return 0xE000 <= cp <= 0xF8FF or cp >= 0xF0000
 
 
-def used_codepoints(src: Path = ROOT / "src") -> set[int]:
+def used_codepoints(src: Path | None = None) -> set[int]:
     cps: set[int] = set()
-    for path in src.rglob("*.rs"):
-        text = path.read_text(errors="ignore")
-        for m in re.finditer(r"\\u\{([0-9A-Fa-f]{4,6})\}", text):
-            cp = int(m.group(1), 16)
-            if is_pua(cp):
-                cps.add(cp)
-        cps.update(ord(ch) for ch in text if is_pua(ord(ch)))
+    roots = [src] if src is not None else [ROOT / "src", ROOT / "crates"]
+    for base in roots:
+        if not base.exists():
+            continue
+        for path in base.rglob("*.rs"):
+            text = path.read_text(errors="ignore")
+            for m in re.finditer(r"\\u\{([0-9A-Fa-f]{4,6})\}", text):
+                cp = int(m.group(1), 16)
+                if is_pua(cp):
+                    cps.add(cp)
+            cps.update(ord(ch) for ch in text if is_pua(ord(ch)))
     return cps
 
 

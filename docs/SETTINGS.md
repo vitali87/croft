@@ -149,11 +149,22 @@ which croft runs only when it has it), `tab_size`, `insert_spaces`, `detect_inde
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
 per-language editor keys; see below), `files_encoding`, `json_schemas` and `yaml_schemas`.
 
-Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
+Everything else — `disabled_extensions`, `push_follow_tags`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
 `mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
-`disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
+`python_interpreter`, `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
+
+## Following tags on push
+
+Set `"push_follow_tags": true` in your user settings to add `--follow-tags` to
+Push, Push to, Publish Branch, Sync, Commit & Push and Commit & Sync. Git sends
+missing annotated tags reachable from the commits you push, even when the
+branch is already up to date. Lightweight tags stay local until you use
+**Push Tags**, which sends all tags. Force pushes keep their usual behavior.
+
+The default (`false`) leaves Git's own `push.followTags` configuration in effect.
+A workspace cannot opt you in.
 
 ## Fleet Run
 
@@ -486,6 +497,22 @@ IncludeCategories:
 `ColumnLimit: 0` turns line wrapping off, and `SortIncludes: Never` leaves
 `#include` lines alone. `clang-format --dump-config` (if installed) prints the
 style a project ends up with.
+
+## Python interpreters
+
+Use **Python: Select Interpreter** or click the interpreter in the status bar of a Python file.
+Choose a discovered environment or enter a path to an executable or environment folder.
+Croft keeps the choice for this workspace in `python_interpreters.json` in your user config
+directory. **Use auto-detected interpreter** clears it. Python language servers restart
+when the choice changes. Use **Notebook: Restart Kernel** on a running notebook to move its kernel to the new
+environment.
+
+A workspace choice overrides local virtual environments, including nested ones.
+Discovery never runs code from the folder you open. It looks for `.venv`, `venv` and `.env`, then Poetry, Pipenv, Hatch,
+pyenv and named conda environments, and finally an activated shell environment.
+Set `"python_interpreter": "~/envs/shared/bin/python"` in your **user** config
+to supply a fallback before the system `python3`. Workspace settings cannot choose
+an arbitrary executable for you.
 
 ## Project exclusions
 

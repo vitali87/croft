@@ -2174,8 +2174,23 @@ fn a_rename_keeps_the_unsaved_edits_of_a_file_open_in_the_other_split_group() {
     app.focus_editor_group(false);
     app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
         .unwrap();
+    let picker = app
+        .list_picker
+        .as_ref()
+        .expect("offer both files before undoing");
+    assert_eq!(picker.selected_row().unwrap().label, "Undo in all 2 files");
+    assert_eq!(
+        app.editor.document_text(),
+        unsaved.replace("load_items", "read_items")
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(app.editor.document_text(), unsaved);
+    assert!(app.editor.dirty);
     assert_eq!(std::fs::read_to_string(&store).unwrap(), SAVED);
+    app.focus_editor_group(true);
+    assert_eq!(app.editor.lines[0], "from store import load_items");
+    assert_eq!(app.editor.lines[2], "load_items(\"a\")");
 }
 
 /// Rename edits the file's real buffer tab (never its HEAD diff tab), both

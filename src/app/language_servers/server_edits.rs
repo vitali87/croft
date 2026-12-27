@@ -1093,8 +1093,32 @@ impl Plan {
                 drain.changed_files.insert(path.clone());
             }
         }
-        if !self.buffers.is_empty() {
-            app.apply_rename_edits(&self.buffers)?;
+        let all_text_replacements = self.moved.is_empty()
+            && self
+                .disk
+                .values()
+                .all(|(before, after)| before.is_some() && after.is_some());
+        let disk_changes: Vec<_> = if all_text_replacements {
+            self.disk
+                .iter()
+                .filter_map(|(path, (before, after))| {
+                    let (Some(before), Some(after)) = (before, after) else {
+                        return None;
+                    };
+                    (before.bytes != after.bytes).then(|| {
+                        workspace_edits::disk_change(
+                            path.clone(),
+                            before.bytes.to_vec(),
+                            after.bytes.to_vec(),
+                        )
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !self.buffers.is_empty() || !disk_changes.is_empty() {
+            app.apply_plan_edits(&self.buffers, disk_changes, all_text_replacements)?;
         }
         for (old, new) in &self.moved {
             crate::history::move_path(&app.history_root, old, new);

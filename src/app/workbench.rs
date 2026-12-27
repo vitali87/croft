@@ -275,60 +275,7 @@ pub(super) const LAYOUT_ICON_CELLS_H: u16 = 1;
 /// icons, a one-column gap after the first two and a one-column right pad.
 pub(super) const LAYOUT_ICONS_W: u16 = (LAYOUT_ICON_CELLS_W + 1) * 3;
 
-/// Which edge the primary side bar (and the activity bar that flanks it) dock
-/// to. VS Code's "Primary Side Bar Position". Persisted via `crate::prefs`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum SideBarPosition {
-    #[default]
-    Left,
-    Right,
-}
-
-/// Horizontal span of the bottom panel (the terminal stack). Mirrors VS
-/// Code's "Panel Alignment" (#1429): `Center` (default) spans the editor
-/// column; `Left` and `Right` extend the panel under the side bar (and
-/// activity bar) on that side; `Justify` stretches the panel across the full
-/// content width. Persisted.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum PanelAlignment {
-    Left,
-    #[default]
-    Center,
-    Right,
-    Justify,
-}
-
-impl PanelAlignment {
-    /// Every alignment with its picker id and label, in the Customize
-    /// Layout popup's order (View: Set Panel Alignment…, #852).
-    pub(super) const OPTIONS: [(PanelAlignment, &'static str, &'static str); 4] = [
-        (PanelAlignment::Left, "left", "Left"),
-        (PanelAlignment::Center, "center", "Center"),
-        (PanelAlignment::Right, "right", "Right"),
-        (PanelAlignment::Justify, "justify", "Justify"),
-    ];
-}
-
-/// Where the quick input (command palette / Go to File) anchors vertically.
-/// VS Code's "Quick Input Position". Persisted.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum QuickInputPosition {
-    #[default]
-    Top,
-    Center,
-}
-
-impl QuickInputPosition {
-    /// Both positions with their picker id and label, in the Customize
-    /// Layout popup's order (View: Set Quick Input Position…, #852).
-    pub(super) const OPTIONS: [(QuickInputPosition, &'static str, &'static str); 2] = [
-        (QuickInputPosition::Top, "top", "Top"),
-        (QuickInputPosition::Center, "center", "Center"),
-    ];
-}
+pub(crate) use crate::layout_prefs::{PanelAlignment, QuickInputPosition, SideBarPosition};
 
 /// The editor rect for Centered Layout (#1585): `width` columns in the
 /// middle of `area`, or all of `area` when it is no wider than that.
