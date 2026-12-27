@@ -5,7 +5,7 @@
 use super::*;
 
 /// The extension of the note beside an extracted source that says when it was
-/// last added.
+/// last added to a workspace, or that it was not yet.
 const SOURCE_ADDED: &str = "added";
 
 impl App {
@@ -100,7 +100,13 @@ impl App {
                         &partial,
                         Some(crate::codeql_db::SOURCE_ZIP_LIMIT),
                     )
-                    .and_then(|_| std::fs::rename(&partial, &dest).map_err(|e| e.to_string()));
+                    .and_then(|_| {
+                        // Before it can be seen: nothing opens in it until
+                        // the workspace takes it.
+                        let note = dest.with_added_extension(SOURCE_ADDED);
+                        std::fs::write(note, "prepared").map_err(|e| e.to_string())?;
+                        std::fs::rename(&partial, &dest).map_err(|e| e.to_string())
+                    });
                     if let Err(e) = done {
                         let _ = std::fs::remove_dir_all(&partial);
                         if !dest.is_dir() {
@@ -115,23 +121,75 @@ impl App {
     }
 
     /// Note that `source` was added just now, if it is an extracted one. Of a
-    /// database's extractions, results open in the latest.
-    pub(in crate::app) fn note_codeql_source_added(source: &Path) {
-        let cache = Self::codeql_source_cache_dir().canonicalize().ok();
-        if cache.is_some()
-            && source.parent() == cache.as_deref()
-            && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        {
-            let note = source.with_added_extension(SOURCE_ADDED);
-            let _ = std::fs::write(note, now.as_nanos().to_string());
-        }
+    /// database's extractions, results open in the one added last. The order
+    /// is that of the calls, whichever thread gets to its note first.
+    pub(in crate::app) fn note_codeql_source_added(&mut self, source: PathBuf) {
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return;
+        };
+        self.codeql_jobs.source_note =
+            crate::jobs::Job::spawn("codeql-source-note", crate::jobs::Start::Now, move || {
+                let cache = Self::codeql_source_cache_dir().canonicalize().ok();
+                if cache.is_some() && source.parent() == cache.as_deref() {
+                    let note = source.with_added_extension(SOURCE_ADDED);
+                    let _ = std::fs::write(note, now.as_nanos().to_string());
+                }
+            })
+            .ok();
     }
 
-    /// When the extraction at `dir` was last added, as noted beside it: the
-    /// folder's own time changes with the files in it.
-    pub(super) fn codeql_source_added(dir: &Path) -> Option<u128> {
-        let note = std::fs::read_to_string(dir.with_added_extension(SOURCE_ADDED)).ok()?;
-        note.parse().ok()
+    /// The extracted source of the database at `db` that was added last. One
+    /// whose load was cancelled was never added. One without a note is from
+    /// before there were any.
+    pub(super) fn codeql_extracted_source(db: &Path) -> Option<PathBuf> {
+        let prefix = crate::codeql_db::source_cache_prefix(db);
+        std::fs::read_dir(Self::codeql_source_cache_dir())
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .filter(|dir| dir.is_dir())
+            .filter_map(|dir| {
+                let added = match std::fs::read_to_string(dir.with_added_extension(SOURCE_ADDED)) {
+                    Ok(note) => note.parse::<u128>().ok()?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                    Err(_) => return None,
+                };
+                Some((added, dir))
+            })
+            .max()
+            .map(|(_, dir)| dir)
+    }
+
+    /// Fails when `file` is in an extraction of `db`'s source from another
+    /// archive than the one it has now: its lines are not the database's.
+    /// Reads the whole archive, so not on the UI thread.
+    pub(in crate::app) fn check_codeql_source_is_current(
+        db: &crate::codeql_db::DbEntry,
+        file: &Path,
+    ) -> Result<(), String> {
+        let Some(crate::codeql_db::DbSource::Zip(zip)) =
+            crate::codeql_db::database_source(&db.path)
+        else {
+            return Ok(());
+        };
+        let prefix = crate::codeql_db::source_cache_prefix(&db.path);
+        let cache = Self::codeql_source_cache_dir();
+        let caches = [cache.canonicalize().ok(), Some(cache)];
+        let open_from = file.ancestors().find_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            (name.starts_with(&prefix) && caches.iter().flatten().any(|c| dir.parent() == Some(c)))
+                .then_some(name)
+        });
+        if open_from.is_some_and(|name| name != crate::codeql_db::source_cache_name(&db.path, &zip))
+        {
+            return Err(format!(
+                "{} is from an earlier source archive of {}; add its source again",
+                file.display(),
+                db.name
+            ));
+        }
+        Ok(())
     }
 }
 
