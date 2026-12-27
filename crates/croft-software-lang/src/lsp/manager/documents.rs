@@ -571,8 +571,7 @@ impl WorkerState {
                 }
             });
         }
-        let project_root =
-            project_root_for_roots(&path, lang, &self.workspace_root, &self.extra_roots);
+        let project_root = self.project_root_for(&path, lang);
         // A configured linter can execute project code. Ask only for an
         // opened file, never as a side effect of prewarming this root.
         self.offer_eslint(lang, &project_root, &path);
@@ -585,8 +584,11 @@ impl WorkerState {
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         };
-        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>)> = clients
-            .iter()
+        let key: ClientKey = self.client_key(lang, &project_root);
+        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>)> = self
+            .clients_for(&path, &key)
+            .into_iter()
+            .flatten()
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
         let version = self
@@ -605,12 +607,10 @@ impl WorkerState {
         }
         // Pull-mode servers report only when asked (#866); ask at once, since
         // nothing is typed yet to debounce.
-        let key: ClientKey = self.client_key(lang, &project_root);
         let server_language = key.0;
         let pulls = self
-            .clients
-            .get(&key)
-            .map(|cs| document_pull_targets(cs.iter(), &path, &uri, &self.capability_support))
+            .clients_for(&path, &key)
+            .map(|cs| document_pull_targets(cs.into_iter(), &path, &uri, &self.capability_support))
             .unwrap_or_default();
         spawn_document_pulls(
             pulls,
@@ -620,16 +620,14 @@ impl WorkerState {
         // Who reports on it (#851): every server open on it, less any retired
         // from document pulls, since those report nothing.
         let reporting: Vec<String> = self
-            .clients
-            .get(&key)
+            .clients_for(&path, &key)
             .into_iter()
             .flatten()
             .filter(|c| !c.document_pull_stalled.load(Ordering::Relaxed))
             .map(|c| c.name.clone())
             .collect();
         let open_on: Vec<String> = self
-            .clients
-            .get(&key)
+            .clients_for(&path, &key)
             .into_iter()
             .flatten()
             .map(|c| c.name.clone())
@@ -701,7 +699,7 @@ impl WorkerState {
         let Some(lang) = picked.or_else(detected) else {
             return false;
         };
-        let root = project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
+        let root = self.project_root_for(path, lang);
         let key = self.client_key(lang, &root);
         match self.clients.get(&key) {
             Some(clients) if !clients.is_empty() => true,
@@ -756,32 +754,33 @@ impl WorkerState {
             );
             return;
         };
-        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>, bool)> = match self.clients.get(&key) {
-            Some(cs) if !cs.is_empty() => cs
-                .iter()
-                .map(|c| {
-                    (
-                        c.name.clone(),
-                        c.client.clone(),
-                        c.supports_incremental_sync,
-                    )
-                })
-                .collect(),
-            _ => {
-                if let Some(doc) = self.docs.get_mut(&path) {
-                    doc.version = version;
-                    doc.last_seq = edit_seq;
-                    doc.last_text = text;
-                    doc.force_full_sync = true;
+        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>, bool)> =
+            match self.clients_for(&path, &key) {
+                Some(cs) if !cs.is_empty() => cs
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.name.clone(),
+                            c.client.clone(),
+                            c.supports_incremental_sync,
+                        )
+                    })
+                    .collect(),
+                _ => {
+                    if let Some(doc) = self.docs.get_mut(&path) {
+                        doc.version = version;
+                        doc.last_seq = edit_seq;
+                        doc.last_text = text;
+                        doc.force_full_sync = true;
+                    }
+                    Self::invalidate_doc_sync(
+                        &self.capability_support,
+                        &path,
+                        edit_seq.is_none().then_some(epoch),
+                    );
+                    return;
                 }
-                Self::invalidate_doc_sync(
-                    &self.capability_support,
-                    &path,
-                    edit_seq.is_none().then_some(epoch),
-                );
-                return;
-            }
-        };
+            };
         let mut all_ok = true;
         let mut any_ok = false;
         for (name, client_arc, supports_inc) in arcs {
@@ -832,9 +831,8 @@ impl WorkerState {
             );
         }
         let pulls = self
-            .clients
-            .get(&key)
-            .map(|cs| document_pull_targets(cs.iter(), &path, &uri, &self.capability_support))
+            .clients_for(&path, &key)
+            .map(|cs| document_pull_targets(cs.into_iter(), &path, &uri, &self.capability_support))
             .unwrap_or_default();
         spawn_document_pulls(pulls, self.diagnostics_tx.clone(), DOCUMENT_PULL_DEBOUNCE);
     }
@@ -889,32 +887,33 @@ impl WorkerState {
             );
             return;
         };
-        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>, bool)> = match self.clients.get(&key) {
-            Some(cs) if !cs.is_empty() => cs
-                .iter()
-                .map(|c| {
-                    (
-                        c.name.clone(),
-                        c.client.clone(),
-                        c.supports_incremental_sync,
-                    )
-                })
-                .collect(),
-            _ => {
-                if let Some(doc) = self.docs.get_mut(&path) {
-                    doc.version = version;
-                    doc.last_seq = edit_seq;
-                    doc.last_text.replace_range(start..end, &line);
-                    doc.force_full_sync = true;
+        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>, bool)> =
+            match self.clients_for(&path, &key) {
+                Some(cs) if !cs.is_empty() => cs
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.name.clone(),
+                            c.client.clone(),
+                            c.supports_incremental_sync,
+                        )
+                    })
+                    .collect(),
+                _ => {
+                    if let Some(doc) = self.docs.get_mut(&path) {
+                        doc.version = version;
+                        doc.last_seq = edit_seq;
+                        doc.last_text.replace_range(start..end, &line);
+                        doc.force_full_sync = true;
+                    }
+                    Self::invalidate_doc_sync(
+                        &self.capability_support,
+                        &path,
+                        edit_seq.is_none().then_some(epoch),
+                    );
+                    return;
                 }
-                Self::invalidate_doc_sync(
-                    &self.capability_support,
-                    &path,
-                    edit_seq.is_none().then_some(epoch),
-                );
-                return;
-            }
-        };
+            };
         // Update `doc.last_text` in place once, and only clone full text if a
         // server does not support incremental sync or needs a full resync.
         let need_full = force_full || arcs.iter().any(|(_, _, inc)| !inc);
@@ -973,9 +972,8 @@ impl WorkerState {
             );
         }
         let pulls = self
-            .clients
-            .get(&key)
-            .map(|cs| document_pull_targets(cs.iter(), &path, &uri, &self.capability_support))
+            .clients_for(&path, &key)
+            .map(|cs| document_pull_targets(cs.into_iter(), &path, &uri, &self.capability_support))
             .unwrap_or_default();
         spawn_document_pulls(pulls, self.diagnostics_tx.clone(), DOCUMENT_PULL_DEBOUNCE);
     }
@@ -1013,7 +1011,7 @@ impl WorkerState {
         // Only the servers that asked for saves (#854): ruff advertises no
         // `save` and warns "no handler" on every notification it is sent.
         let arcs: Vec<(String, Arc<TokioMutex<LspClient>>, SaveNotify)> =
-            match self.clients.get(&key) {
+            match self.clients_for(&path, &key) {
                 Some(cs) => cs
                     .iter()
                     .filter(|c| c.save_notify != SaveNotify::Never)
@@ -1072,7 +1070,7 @@ impl WorkerState {
             return;
         };
         let key: ClientKey = doc.client_key();
-        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>)> = match self.clients.get(&key) {
+        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>)> = match self.clients_for(&path, &key) {
             Some(cs) => cs
                 .iter()
                 .map(|c| (c.name.clone(), c.client.clone()))
@@ -1085,14 +1083,14 @@ impl WorkerState {
                 log_file::log(&format!("lsp[{name}] did_close failed: {e}"));
             }
         }
-        for managed in self.clients.get(&key).into_iter().flatten() {
+        for managed in self.clients_for(&path, &key).into_iter().flatten() {
             managed.semantic_prev.lock().await.remove(&path);
         }
         // A pulled set describes an open buffer (#866): withdraw it, and
         // drop the generation so a pull still in flight stands down. A
         // server that also reports per workspace keeps covering the closed
         // file through that pull, so its rows stay.
-        for managed in self.clients.get(&key).into_iter().flatten() {
+        for managed in self.clients_for(&path, &key).into_iter().flatten() {
             if !managed.supports_document_diagnostics {
                 continue;
             }

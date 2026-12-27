@@ -51,7 +51,10 @@ fn discover_with_claimed(
     };
     match runner {
         Runner::Pytest => {
-            let cmd = pytest_cmd(root, &["--collect-only", PYTEST_COLLECT_VERBOSITY, "--color=no"]);
+            let cmd = pytest_cmd(
+                root,
+                &["--collect-only", PYTEST_COLLECT_VERBOSITY, "--color=no"],
+            );
             let show = |line: &str| Some(line.to_string());
             run_streaming_exit(tx, cmd, show, |line| {
                 parse_pytest_collect_line(line)
@@ -143,6 +146,19 @@ fn discover_with_claimed(
                     .map(not_run)
                     .into_iter()
                     .collect()
+            })
+        }
+        // `dotnet test --list-tests` builds and enumerates xUnit/NUnit/MSTest
+        // cases without executing them (#2021).
+        Runner::Dotnet => {
+            let in_list = std::cell::Cell::new(false);
+            let args = crate::testing::dotnet::discover_args();
+            let cmd = dotnet_cmd(root, &args);
+            run_streaming(tx, cmd, |line| {
+                let mut inside = in_list.get();
+                let found = crate::testing::dotnet::parse_list_line(&mut inside, line);
+                in_list.set(inside);
+                found.map(not_run).into_iter().collect()
             })
         }
         // Tests are files; listing them needs no CLI, and cannot fail.

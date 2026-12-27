@@ -130,6 +130,56 @@ You can still install distro packages; a PATH copy takes precedence:
 sudo apt install rust-analyzer gopls nodejs npm   # adjust per distro; rust-analyzer optional
 ```
 
+### Angular and Tailwind CSS
+
+Open an Angular template or component under `angular.json`, `.angular-cli.json`
+or a package declaring `@angular/core`. Croft starts `ngserver` with the
+project, workspace and server installation paths for TypeScript and Angular.
+
+Tailwind class completions, hover and colour previews activate under
+`tailwind.config.{js,cjs,mjs,ts,cts,mts}` or a package declaring `tailwindcss`,
+`@tailwindcss/vite`, `@tailwindcss/postcss` or `@tailwindcss/cli`. This includes
+Tailwind 4 projects without a configuration file. Configure your stylesheets
+and content paths as usual.
+
+Both extensions use npm for the server and keep the usual HTML, CSS and
+TypeScript tools available. Disable either extension in Extensions.
+
+## .NET projects
+
+Install an SDK that can build your project. With a C# source file active,
+Run Active File runs `dotnet run --project` on the nearest `.csproj` inside
+the workspace. For editing, Croft also checks `~/.dotnet/tools` for
+`csharp-ls` installed as a global tool.
+
+Open Testing in a project or solution folder to discover VSTest cases.
+Discovery calls `dotnet test --list-tests`, which can restore packages and
+build the project. A run on a parameterized test selects all rows of its
+method. Disable **.NET Test Runner** to turn off discovery.
+
+Put [netcoredbg](https://github.com/Samsung/netcoredbg/releases) on PATH
+to debug. F5 builds the nearest C# project in Debug mode in the background
+and launches its DLL. For multiple target frameworks or a custom build,
+point `program` at the built assembly in `.croft/launch.json`.
+
+```json
+{
+  "configurations": [
+    {
+      "name": "Storefront",
+      "type": "coreclr",
+      "request": "launch",
+      "program": "${workspaceFolder}/bin/Debug/net10.0/Storefront.dll",
+      "cwd": "${workspaceFolder}",
+      "stopAtEntry": true
+    }
+  ]
+}
+```
+
+For a running process, use `"request": "attach"` and a numeric `processId`
+or `"${command:pickProcess}"` in place of `program`.
+
 ## Remote: `croft remote <host>`
 
 `croft remote <host>` launches croft over SSH on a Linux server. It installs itself on first connect, with no manual prep. `<host>` comes from your `~/.ssh/config`. The install takes the first of these that works:
