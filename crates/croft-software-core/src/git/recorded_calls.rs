@@ -486,7 +486,7 @@ fn child_records_every_git_call() {
     s.step("fetch_all");
     write(&repo.join("a.txt"), "one\nmore\npushed\n");
     fixture(&repo, &["commit", "-q", "-am", "to push"]);
-    let _ = push_current_branch(&repo);
+    let _ = push_current_branch(&repo, false);
     s.step("push_current_branch");
     let _ = pull_current_branch(&repo);
     s.step("pull_current_branch");
@@ -494,15 +494,15 @@ fn child_records_every_git_call() {
     s.step("pull_rebase");
     let _ = push_force(&repo);
     s.step("push_force");
-    let _ = push_to_remote(&repo, "origin");
+    let _ = push_to_remote(&repo, "origin", false);
     s.step("push_to_remote");
     fixture(&repo, &["checkout", "-q", "-b", "unpushed"]);
     let _ = unpublished_branch(&repo);
     s.step("unpublished_branch on a new branch");
-    let _ = push_or_publish(&repo);
+    let _ = push_or_publish(&repo, false);
     s.step("push_or_publish");
     fixture(&repo, &["checkout", "-q", "-b", "to-publish"]);
-    let _ = publish_branch(&repo, "to-publish");
+    let _ = publish_branch(&repo, "to-publish", false);
     s.step("publish_branch");
     fixture(&repo, &["checkout", "-q", "main"]);
     let _ = clone_into(&tmp, &origin.display().to_string());

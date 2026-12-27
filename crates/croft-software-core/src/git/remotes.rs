@@ -3,17 +3,28 @@
 
 use super::*;
 
+/// Leave Git's own push.followTags policy intact unless the user opts
+/// in. Force pushes and explicit tag operations keep their own refspecs.
+fn push_args<'a>(follow_tags: bool, target: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["push"];
+    if follow_tags {
+        args.push("--follow-tags");
+    }
+    args.extend_from_slice(target);
+    args
+}
+
 /// Push the current branch to its upstream. Used by Commit & Push
 /// (Cmd+Enter in the SC message box). Returns the trimmed stdout/stderr
 /// summary verbatim so the panel can surface the host's full message —
 /// `git push` typically reports the ref update on stderr even on success.
-pub fn push_current_branch(root: &Path) -> Result<String, String> {
+pub fn push_current_branch(root: &Path, follow_tags: bool) -> Result<String, String> {
     let path_str = root
         .to_str()
         .ok_or_else(|| "non-utf8 workspace path".to_string())?;
     let output = Git::new()
         .at(path_str)
-        .arg("push")
+        .args(push_args(follow_tags, &[]))
         .never_prompting()
         .into_command()
         .output()
@@ -89,16 +100,16 @@ pub fn push_force(root: &Path) -> Result<String, String> {
 }
 
 /// Push the current branch to a specific remote (`git push <remote>`).
-pub fn push_to_remote(root: &Path, remote: &str) -> Result<String, String> {
-    run_mutation(root, &["push", remote])
+pub fn push_to_remote(root: &Path, remote: &str, follow_tags: bool) -> Result<String, String> {
+    run_mutation(root, &push_args(follow_tags, &[remote]))
 }
 
 /// Publish the current branch: push it and set upstream tracking
 /// (`git push -u <remote> <branch>`, the remote chosen by
 /// [`publish_remote`]). Used when a local branch has no upstream yet.
-pub fn publish_branch(root: &Path, branch: &str) -> Result<String, String> {
+pub fn publish_branch(root: &Path, branch: &str, follow_tags: bool) -> Result<String, String> {
     let remote = publish_remote(root)?;
-    run_mutation(root, &["push", "-u", &remote, branch])?;
+    run_mutation(root, &push_args(follow_tags, &["-u", &remote, branch]))?;
     Ok(format!("{branch} to {remote}"))
 }
 
@@ -152,11 +163,11 @@ pub(super) fn default_push_remote(root: &Path) -> Result<Option<String>, String>
 /// Push the current branch, publishing it first if it has no upstream
 /// (`git push -u <remote> <branch>`), as VS Code's Push and Sync do. A
 /// plain `git push` would refuse with "has no upstream branch".
-pub fn push_or_publish(root: &Path) -> Result<String, String> {
+pub fn push_or_publish(root: &Path, follow_tags: bool) -> Result<String, String> {
     let Some(branch) = unpublished_branch(root) else {
-        return push_current_branch(root);
+        return push_current_branch(root, follow_tags);
     };
-    publish_branch(root, &branch).map(|summary| format!("published {summary}"))
+    publish_branch(root, &branch, follow_tags).map(|summary| format!("published {summary}"))
 }
 
 // --- Remotes -------------------------------------------------------------
