@@ -2227,6 +2227,9 @@ pub struct App {
     workspace_loader: workspace_load::Loader,
     workspace_load: Option<workspace_load::WorkspaceLoad>,
     lane_launches: Vec<agents_collab::LaneLaunch>,
+    /// Keeps the extracted CodeQL sources open here from being deleted by
+    /// any croft, by the root that is one or lies in one.
+    source_holds: Vec<(PathBuf, codeql::SourceHold)>,
     /// Opened explicitly, never inferred by scanning a folder (#1425).
     workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
@@ -4418,6 +4421,7 @@ impl App {
             test_root_pending: None,
             workspace_loader: workspace_load::loader(),
             lane_launches: Vec::new(),
+            source_holds: Vec::new(),
             workspace_load: None,
             workspace_file: None,
             git_head_oids: std::collections::BTreeMap::new(),
@@ -4983,6 +4987,9 @@ impl App {
         app.restore_python_interpreter_for(&root);
         if !cfg!(test) {
             app.kick_python_interpreter_discovery_for(&root);
+        }
+        if let Ok(Some(hold)) = codeql::SourceHold::keep(&root) {
+            app.source_holds.push((root.clone(), hold));
         }
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();

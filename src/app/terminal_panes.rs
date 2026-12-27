@@ -229,6 +229,7 @@ impl App {
         };
         let mut terms = Vec::new();
         let mut lanes = std::collections::BTreeMap::new();
+        let mut launches = Vec::new();
         let mut active = 0;
         for (i, p) in rec.panes.iter().enumerate() {
             // A lane pane belongs in its worktree, whatever cwd its shell
@@ -280,14 +281,19 @@ impl App {
             if let Ok(mut t) = PtyTerminal::new_with_transcript(&dir, &p.transcript) {
                 t.set_manual_name(p.name.clone());
                 // The agent is seated again, from the row's CURRENT launch
-                // line, so an edited row applies.
+                // line, so an edited row applies. It starts once the lane's
+                // folder is back too (`start_lane_agents`).
                 if let Some(lane) = lane {
                     if let Some(cmd) = lane
                         .agent
                         .as_deref()
                         .and_then(|a| self.agents.launch_line(a))
                     {
-                        t.write_input(lane_launch_input(cmd).as_bytes());
+                        launches.push(agents_collab::LaneLaunch {
+                            lane: PathBuf::from(&lane.path),
+                            pane: t.uid(),
+                            command: cmd.to_string(),
+                        });
                     }
                     lanes.insert(t.uid(), lane.clone());
                 }
@@ -304,6 +310,7 @@ impl App {
             return;
         }
         self.lane_panes = lanes;
+        self.lane_launches = launches;
         // The restored panes are brand-new PtyTerminals, but everything
         // bound to a pane of the OUTGOING panel is keyed by pane index —
         // copy mode, find, quick-select — which an identical index in the

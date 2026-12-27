@@ -2399,7 +2399,7 @@ fn a_ledger_saved_while_its_workspace_opens_is_the_one_shown() {
 }
 
 /// #3121 review: a new lane's agent waits for its folder, so none of its
-/// writes is missed. After a cancelled load it is typed but not run.
+/// writes is missed. After a cancelled load it is left to the user.
 #[test]
 fn a_lane_agent_is_not_run_when_its_folder_is_not_added() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2426,18 +2426,93 @@ fn a_lane_agent_is_not_run_when_its_folder_is_not_added() {
     app.poll_workspace_load();
     assert!(app.lane_launches.is_empty());
     let pane = app.active_terminal;
-    let budget = crate::test_budget::tests::TERMINAL_PROBE_BASE;
-    crate::test_budget::await_spawned(budget, "the agent's launch line", || {
-        app.terminals[pane]
-            .visible_text()
-            .contains("'lane-' 'agent'")
-    });
-    assert!(app.status.contains("Enter in its pane"), "{}", app.status);
-    assert!(
-        !app.terminals[pane].visible_text().contains("lane-agent"),
-        "typed, not run"
-    );
+    assert!(app.status.contains("not started"), "{}", app.status);
+    assert!(!app.terminals[pane].has_had_input());
     mount.go.send(()).unwrap();
+}
+
+/// #3121 review: restored lanes start their agents once the saved folders are
+/// back, but not in a pane that was used meanwhile.
+#[test]
+fn restored_lane_agents_wait_for_the_saved_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [work, one, two] = ["work", "one", "two"].map(|name| root.join(name));
+    for dir in [&work, &one, &two] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let pane = |lane: &Path| crate::terminal_session::PaneRecord {
+        host: None,
+        cwd: lane.display().to_string(),
+        name: None,
+        transcript: Vec::new(),
+        lane: Some(crate::terminal_session::LaneRecord {
+            path: lane.display().to_string(),
+            branch: String::from("agent/lane"),
+            agent: Some(String::from("probe")),
+            base: None,
+        }),
+    };
+    let sessions = root.join("sessions.json");
+    let record = crate::terminal_session::SessionRecord {
+        panes: vec![pane(&one), pane(&two)],
+        active: 0,
+    };
+    let key = work.display().to_string();
+    crate::terminal_session::save_for_root(&sessions, &key, record).unwrap();
+    let mut app = App::new(work).unwrap();
+    app.terminal_session_path = sessions;
+    app.workspace_folders_path = root.join("folders.json");
+    app.agents = crate::agents::AgentTable::from_json(
+        r#"[{ "name": "probe", "launch": "printf '%s%s\\n' 'lane-' 'agent'" }]"#,
+    );
+    let store = app.workspace_folders_path.clone();
+    crate::workspace::save_folders_for_root(&store, &key, vec![one, two]).unwrap();
+    app.restore_terminal_session_with(true);
+    app.restore_workspace_folders();
+    assert_eq!(app.lane_launches.len(), 2);
+    assert!(app.terminals.iter().all(|term| !term.has_had_input()));
+    app.terminals[1].write_input(b"cd /\r");
+    app.settle_workspace_load();
+    assert!(app.lane_launches.is_empty());
+    let budget = crate::test_budget::tests::TERMINAL_PROBE_BASE;
+    crate::test_budget::await_spawned(budget, "the first lane's agent", || {
+        app.terminals[0].visible_text().contains("lane-agent")
+    });
+    assert!(!app.terminals[1].visible_text().contains("lane-"));
+    assert!(app.status.contains("used meanwhile"), "{}", app.status);
+}
+
+/// #3121 review: a saved folder that cannot be read stays saved and keeps none
+/// of the others closed.
+#[test]
+fn an_unreadable_saved_folder_does_not_hold_the_others_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [work, locked, fine] = ["work", "locked", "fine"].map(|name| root.join(name));
+    for dir in [&work, &locked, &fine] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let mode = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+    mode(0o000).unwrap();
+    // Root reads any folder.
+    let unreadable = std::fs::read_dir(&locked).is_err();
+    let mut app = App::new(work.clone()).unwrap();
+    app.workspace_folders_path = root.join("folders.json");
+    let store = app.workspace_folders_path.clone();
+    let key = work.display().to_string();
+    let saved = vec![locked.clone(), fine.clone()];
+    crate::workspace::save_folders_for_root(&store, &key, saved.clone()).unwrap();
+    app.restore_workspace_folders();
+    app.settle_workspace_load();
+    mode(0o755).unwrap();
+    assert!(app.roots.iter().any(|root| root == fine), "{}", app.status);
+    assert_eq!(crate::workspace::load_folders(&store)[&key], saved);
+    if unreadable {
+        assert!(app.status.contains("Could not open"), "{}", app.status);
+        assert!(!app.roots.iter().any(|root| root == locked));
+    }
 }
 
 /// #1373, #3121 review: a folder opens with its saved interpreter, looked up

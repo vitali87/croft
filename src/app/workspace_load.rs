@@ -7,6 +7,7 @@ use super::*;
 use crate::jobs::{Latest, Poll};
 use crate::python_env::FolderPython;
 use crate::widgets::file_tree::RootListing;
+use codeql::SourceHold;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
@@ -35,6 +36,18 @@ pub(super) struct WorkspaceLoad {
     resume: Option<Request>,
 }
 
+impl WorkspaceLoad {
+    /// Whether `folder` may be a workspace root once this is done.
+    pub(super) fn may_open(&self, folder: &Path) -> bool {
+        self.resume.is_some()
+            || match &self.request {
+                Request::Add(path) => path == folder,
+                Request::Restore(_) | Request::Launch(_) => true,
+                _ => false,
+            }
+    }
+}
+
 /// What an installed workspace changes in the saved folder set.
 enum Save {
     /// The set is the live one: a workspace file named it.
@@ -61,6 +74,9 @@ pub(super) struct OutdatedSources {
 pub(super) struct Prepared {
     primary: Option<Primary>,
     extra: Vec<(RootListing, FolderPython)>,
+    source_holds: Vec<(PathBuf, SourceHold)>,
+    /// Folders that are there but could not be read.
+    unreadable: Vec<String>,
     save: Save,
     outdated_sources: OutdatedSources,
     snippets: crate::snippets::SnippetSet,
@@ -188,8 +204,12 @@ impl Current {
         // then shows as newer than what was read.
         let mut watch =
             crate::config_sync::ConfigWatch::new(config_watch_paths(&self.settings_chain));
+        let mut source_holds = Vec::new();
         let primary = if let Some(path) = new_root {
             check()?;
+            if let Some(hold) = SourceHold::keep(&path)? {
+                source_holds.push((path.clone(), hold));
+            }
             if !path.is_dir() {
                 if workspace_file.is_some() {
                     return Err(format!("Workspace file: missing folder {}", path.display()).into());
@@ -233,8 +253,17 @@ impl Current {
         let read = folders.clone();
         let mut extra = Vec::new();
         let (mut add, mut remove) = (Vec::new(), Vec::new());
+        let mut unreadable = Vec::new();
         for path in folders {
             check()?;
+            let hold = match SourceHold::keep(&path) {
+                Ok(hold) => hold,
+                Err(why) if adding => return Err(why.into()),
+                Err(why) => {
+                    unreadable.push(why);
+                    continue;
+                }
+            };
             let listing =
                 match RootListing::read(path.clone(), Some(self.roots.primary()), &self.exclude) {
                     Ok(folder) => folder,
@@ -252,15 +281,24 @@ impl Current {
                         remove.push(path);
                         continue;
                     }
-                    Err(e) => return Err(format!("Could not open {}: {e}", path.display()).into()),
+                    // The others open all the same, and it stays saved.
+                    Err(e) => {
+                        let why = format!("Could not open {}: {e}", path.display());
+                        if adding {
+                            return Err(why.into());
+                        }
+                        unreadable.push(why);
+                        continue;
+                    }
                 };
             // Saved under the name the live root gets.
-            if adding || listing.path != path {
+            if adding || exact || listing.path != path {
                 add.push(listing.path.clone());
                 remove.extend((listing.path != path).then_some(path));
             }
             if self.roots.add(listing.path.clone()) {
                 let python = python(&listing.path);
+                source_holds.extend(hold.map(|hold| (listing.path.clone(), hold)));
                 extra.push((listing, python));
             } else if adding {
                 return Err(String::from("Folder is already in the workspace").into());
@@ -275,11 +313,14 @@ impl Current {
         Ok(Prepared {
             primary,
             extra,
-            save: if exact {
+            source_holds,
+            // The live set is not the whole one while a folder is missing.
+            save: if exact && unreadable.is_empty() {
                 Save::Exact
             } else {
                 Save::Change { add, remove, read }
             },
+            unreadable,
             outdated_sources,
             snippets,
             watch,
@@ -427,6 +468,7 @@ impl App {
         let settings = ready.primary.map(|primary| {
             self.fs_watch.seed_folder(&primary.tree, true);
             self.workspace_file = primary.workspace_file;
+            self.source_holds.clear();
             shell_synced = self.apply_workspace_root(
                 primary.tree,
                 primary.ledger,
@@ -440,6 +482,7 @@ impl App {
             self.tree.exclude = crate::search::PathFilter::excluding(&self.files_exclude);
             primary.settings
         });
+        self.source_holds.extend(ready.source_holds);
         let count = ready.extra.len();
         for (listing, python) in ready.extra {
             self.fs_watch.seed_folder(&listing, false);
@@ -483,6 +526,9 @@ impl App {
         } else {
             self.status = format!("Restored {count} workspace folder(s)");
         }
+        for why in ready.unreadable {
+            self.status = format!("{}; {why}", self.status);
+        }
         match ready.save {
             Save::Exact => self.save_workspace_folders(),
             Save::Change { add, remove, read } => {
@@ -495,7 +541,8 @@ impl App {
     /// Drop older extractions of a CodeQL database's source, unless a root is
     /// one of them or lies within one. All of them stay while a root is open
     /// that is not known to be a real folder: a link can be pointed at an
-    /// extraction at any time. Each moves away first, here where roots are
+    /// extraction at any time. One that another croft has open stays too
+    /// ([`SourceHold`]). Each moves away first, here where roots are
     /// opened and closed, so no workspace can open one that is being deleted.
     /// [`delete_moved`] then looks at the roots again.
     pub(super) fn drop_outdated_sources(&mut self, outdated: OutdatedSources) {
@@ -508,11 +555,13 @@ impl App {
             .into_iter()
             .filter(|path| !open.iter().any(|root| root.starts_with(path)))
             .filter_map(|path| {
+                let hold = SourceHold::take(&path)?;
                 // Moved already by a croft that ended before it was deleted.
                 if path.extension().is_some_and(|ext| ext == "outdated") {
                     return Some(Moved {
                         away: path,
                         from: None,
+                        _hold: hold,
                     });
                 }
                 // Its own name each time: one moved before may still be there.
@@ -525,6 +574,7 @@ impl App {
                 Some(Moved {
                     away,
                     from: Some(path),
+                    _hold: hold,
                 })
             })
             .collect();
@@ -544,6 +594,8 @@ struct Moved {
     away: PathBuf,
     /// The name it had, unless an earlier run moved it.
     from: Option<PathBuf>,
+    /// No croft can open it meanwhile, by this name or the old one.
+    _hold: SourceHold,
 }
 
 /// Delete extractions that were moved away, unless one of the `open` roots,
@@ -554,7 +606,7 @@ struct Moved {
 fn delete_moved(moved: Vec<Moved>, open: &[PathBuf]) {
     let real = |root: &PathBuf| root.canonicalize().is_ok_and(|path| path == *root);
     let unchanged = open.iter().all(real);
-    for Moved { away, from } in moved {
+    for Moved { away, from, _hold } in moved {
         if unchanged {
             let _ = std::fs::remove_dir_all(away);
         } else if let Some(from) = from {

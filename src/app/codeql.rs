@@ -21,6 +21,8 @@ mod test_runs;
 mod variant_repos;
 mod variant_runs;
 
+pub(super) use database_sources::SourceHold;
+
 /// CodeQL's own state outside its view: the CLI it runs and where that came
 /// from, the jobs it has running, the queue behind them, and what the last
 /// ones reported. The view, `App::codeql`, draws from it.
