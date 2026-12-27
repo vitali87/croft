@@ -4,7 +4,7 @@
 use super::*;
 
 /// The editor state `${...}` variables resolve against.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SubstCtx {
     pub workspace_folder: PathBuf,
     /// Active editor file; `None` makes `${file}`-family variables error.
@@ -14,6 +14,10 @@ pub struct SubstCtx {
     /// The workspace's folders as `(name, root)`, for
     /// `${workspaceFolder:name}` (#1425).
     pub folders: Vec<(String, PathBuf)>,
+    /// 1-based cursor line in the active editor, for `${lineNumber}` (#967).
+    pub line_number: Option<usize>,
+    /// Currently selected text in the active editor, for `${selectedText}` (#967).
+    pub selected_text: Option<String>,
 }
 
 /// Expand the supported `${...}` variables in `input`. An unknown or
@@ -39,6 +43,18 @@ pub fn substitute(input: &str, ctx: &SubstCtx) -> Result<String, String> {
     Ok(out)
 }
 
+/// The workspace folder that owns `file`, for `${fileWorkspaceFolder}`,
+/// `${relativeFile}` and `${relativeFileDirname}` (#967). Picks the deepest
+/// matching folder in `ctx.folders`, falling back to `ctx.workspace_folder`.
+fn file_workspace_root<'a>(file: &Path, ctx: &'a SubstCtx) -> &'a Path {
+    ctx.folders
+        .iter()
+        .map(|(_, root)| root.as_path())
+        .filter(|root| !root.as_os_str().is_empty() && file.starts_with(root))
+        .max_by_key(|root| root.as_os_str().len())
+        .unwrap_or(ctx.workspace_folder.as_path())
+}
+
 pub(super) fn expand_variable(var: &str, ctx: &SubstCtx) -> Result<String, String> {
     let file = || {
         ctx.file
@@ -49,12 +65,33 @@ pub(super) fn expand_variable(var: &str, ctx: &SubstCtx) -> Result<String, Strin
         "workspaceFolder" | "workspaceRoot" => {
             Ok(ctx.workspace_folder.to_string_lossy().into_owned())
         }
-        "workspaceFolderBasename" => Ok(ctx
+        "workspaceFolderBasename" | "workspaceRootFolderName" => Ok(ctx
             .workspace_folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()),
         "file" => Ok(file()?.to_string_lossy().into_owned()),
+        "fileWorkspaceFolder" => {
+            let f = file()?;
+            Ok(file_workspace_root(f, ctx).to_string_lossy().into_owned())
+        }
+        "relativeFile" => {
+            let f = file()?;
+            let root = file_workspace_root(f, ctx);
+            let rel = f.strip_prefix(root).unwrap_or(f);
+            Ok(rel.to_string_lossy().into_owned())
+        }
+        "relativeFileDirname" => {
+            let f = file()?;
+            let root = file_workspace_root(f, ctx);
+            let rel = f.strip_prefix(root).unwrap_or(f);
+            let dir = rel
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| String::from("."));
+            Ok(dir)
+        }
         "fileBasename" => Ok(file()?
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -67,12 +104,35 @@ pub(super) fn expand_variable(var: &str, ctx: &SubstCtx) -> Result<String, Strin
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default()),
+        "fileDirnameBasename" => Ok(file()?
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()),
         "fileExtname" => Ok(file()?
             .extension()
             .map(|e| format!(".{}", e.to_string_lossy()))
             .unwrap_or_default()),
         "cwd" => Ok(ctx.workspace_folder.to_string_lossy().into_owned()),
-        "pathSeparator" => Ok(String::from(std::path::MAIN_SEPARATOR_STR)),
+        "pathSeparator" | "/" => Ok(String::from(std::path::MAIN_SEPARATOR_STR)),
+        "userHome" => std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.is_empty()))
+            .ok_or_else(|| String::from("${userHome}: home directory is not set")),
+        "lineNumber" => ctx
+            .line_number
+            .map(|n| n.to_string())
+            .ok_or_else(|| format!("${{{var}}}: no active file")),
+        "selectedText" => {
+            if let Some(s) = &ctx.selected_text {
+                Ok(s.clone())
+            } else if ctx.file.is_some() {
+                Ok(String::new())
+            } else {
+                Err(format!("${{{var}}}: no active file"))
+            }
+        }
         _ => {
             if let Some(id) = var.strip_prefix("input:") {
                 return ctx
