@@ -2723,6 +2723,7 @@ impl App {
         &mut self,
         listing: crate::widgets::file_tree::RootListing,
         ledger: crate::agent_lane::AgentLedger,
+        python: &crate::python_env::FolderPython,
         sync_terminals: bool,
     ) -> bool {
         let new_root = listing.path.clone();
@@ -2743,6 +2744,14 @@ impl App {
         self.pre_agent_dirs = None;
         self.lane_change_counts.clear();
         self.lane_count_job = None;
+        // The incoming queue may still wait here for a save that failed. It
+        // is newer than what the worker read, also when the save below, which
+        // tries again, lets go of it.
+        let ledger = self
+            .pending_ledgers
+            .get(&incoming)
+            .cloned()
+            .unwrap_or(ledger);
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
         // A jump or Add Folder popup open over the workspace being left
@@ -2800,7 +2809,7 @@ impl App {
         // The old repository's snippets go, the new one's apply (#1484).
         // install_workspace has the complete set, including the extra
         // folders, ready to swap in once it has installed their listings.
-        self.restore_python_interpreter_for(&new_root);
+        self.install_folder_python(python);
         if !cfg!(test) {
             self.kick_python_interpreter_discovery_for(&new_root);
         }
@@ -2891,7 +2900,6 @@ impl App {
         // in front, re-discover right away; otherwise the now-empty panel
         // discovers on its next open.
         self.reset_testing_to(new_root.clone());
-        self.forget_workspace_launches();
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }

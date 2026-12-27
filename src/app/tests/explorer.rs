@@ -2180,7 +2180,7 @@ fn workspace_load_is_cancellable_and_ignores_superseded_work() {
     let (mount, loader) = StuckMount::under_some(
         "workspace-load",
         |path| path.ends_with("slow"),
-        |path| Err(format!("rejected {path}")),
+        |path| Err(format!("rejected {path}").into()),
     );
     app.workspace_loader = loader;
     let slow = tmp.path().join("slow");
@@ -2304,26 +2304,32 @@ fn a_folder_added_during_startup_keeps_the_saved_ones() {
 fn an_outdated_codeql_source_stays_while_it_is_open() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let [linked, open, closed] = ["db-0", "db-1", "db-2"].map(|name| root.join(name));
+    let [work, open, closed] = ["work", "db-1", "db-2"].map(|name| root.join(name));
     let inside = open.join("sub");
-    for dir in [&linked, &inside, &closed] {
+    for dir in [&work, &inside, &closed] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    // The primary root keeps the name it was opened by, here a link.
-    let work = root.join("work");
-    std::os::unix::fs::symlink(&linked, &work).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&work, &link).unwrap();
+    let outdated = |real_roots: &[&PathBuf]| workspace_load::OutdatedSources {
+        folders: vec![open.clone(), closed.clone()],
+        real_roots: real_roots.iter().map(|root| (*root).clone()).collect(),
+    };
+    // The primary root keeps the name it was opened by. As a link it can come
+    // to lead into an extraction after anyone looked, so nothing is dropped.
+    let mut linked = App::new(link.clone()).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&closed, &link).unwrap();
+    linked.drop_outdated_sources(outdated(&[&work]));
+    assert!(open.is_dir() && closed.is_dir());
+
     let mut app = App::new(work.clone()).unwrap();
     app.add_workspace_folder(inside.clone());
     app.settle_workspace_load();
-    let roots = vec![(work, linked.clone()), (inside.clone(), inside.clone())];
-    let outdated = |roots: &[_]| workspace_load::OutdatedSources {
-        folders: vec![linked.clone(), open.clone(), closed.clone()],
-        roots: roots.to_vec(),
-    };
-    app.drop_outdated_sources(outdated(&roots[..1]));
+    app.drop_outdated_sources(outdated(&[&work]));
     assert!(closed.is_dir(), "a root opened since is unknown: keep all");
-    app.drop_outdated_sources(outdated(&roots));
-    assert!(linked.is_dir() && inside.is_dir() && !closed.exists());
+    app.drop_outdated_sources(outdated(&[&work, &inside]));
+    assert!(inside.is_dir() && !closed.exists());
     crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the deletion", || {
         !root.join("db-2.outdated").exists()
     });
@@ -2336,7 +2342,7 @@ fn a_ledger_settled_during_a_workspace_load_is_read_again() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.agent_ledger_store = Some(tmp.path().join("ledgers.json"));
-    let (mount, loader) = StuckMount::under("workspace-load", |path| Err(path.to_string()));
+    let (mount, loader) = StuckMount::under("workspace-load", |path| Err(path.to_string().into()));
     app.workspace_loader = loader;
     let next = tmp.path().join("next");
     app.change_workspace_root(next.clone());
@@ -2349,6 +2355,95 @@ fn a_ledger_settled_during_a_workspace_load_is_read_again() {
     assert_eq!(mount.next_asked().0, owner);
     assert_eq!(mount.answer(), (owner, true));
     mount.go.send(()).unwrap();
+}
+
+/// #3121 review: a ledger whose save failed while its workspace was closed is
+/// newer than what the worker read, also when leaving the open workspace
+/// saves it at last.
+#[test]
+fn a_ledger_saved_while_its_workspace_opens_is_the_one_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [old, next] = ["old", "next"].map(|name| root.join(name));
+    for dir in [&old, &next] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let mut app = App::new(old).unwrap();
+    app.agent_ledger_store = Some(root.join("ledgers.json"));
+    let mut newer = crate::agent_lane::AgentLedger::default();
+    assert!(newer.record_write(&next.join("a.rs"), 1, &[String::from("claude")]));
+    app.pending_ledgers
+        .insert(next.display().to_string(), newer.clone());
+    app.change_workspace_root(next.clone());
+    app.settle_workspace_load();
+    assert_eq!(app.workspace_root(), next);
+    assert_eq!(app.agent_ledger.generation(), newer.generation());
+    assert!(!app.agent_ledger.is_empty());
+}
+
+/// #3121 review: a new lane's agent waits for its folder, so none of its
+/// writes is missed, but not for a load that was cancelled.
+#[test]
+fn a_lane_agent_waits_for_its_folder_until_the_load_is_cancelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.terminal_session_path = tmp.path().join("sessions.json");
+    app.agents = crate::agents::AgentTable::from_json(
+        r#"[{ "name": "probe", "launch": "printf '%s%s\\n' 'lane-' 'agent'" }]"#,
+    );
+    app.lane_agent = Some(String::from("probe"));
+    let (mount, loader) = StuckMount::under("workspace-load", |path| Err(path.to_string().into()));
+    app.workspace_loader = loader;
+    let lane = tmp.path().join("lane");
+    std::fs::create_dir(&lane).unwrap();
+    app.open_lane_pane(&crate::git::WorktreeLane {
+        path: lane.clone(),
+        branch: String::from("agent/lane"),
+        base: None,
+    });
+    app.add_workspace_folder(lane);
+    mount.next_asked();
+    app.poll_workspace_load();
+    assert_eq!(app.lane_launches.len(), 1, "still loading");
+    app.cancel_workspace_load();
+    app.poll_workspace_load();
+    assert!(app.lane_launches.is_empty());
+    let pane = app.active_terminal;
+    let budget = crate::test_budget::tests::TERMINAL_PROBE_BASE;
+    crate::test_budget::await_spawned(budget, "the agent's launch line", || {
+        app.terminals[pane].visible_text().contains("lane-agent")
+    });
+    mount.go.send(()).unwrap();
+}
+
+/// #1373, #3121 review: a folder opens with its saved interpreter, looked up
+/// before it is installed.
+#[test]
+fn an_added_folder_has_its_saved_python_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [work, added, env] = ["work", "added", "oenv"].map(|name| root.join(name));
+    for dir in [&work, &added, &env.join("bin")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let python = env.join("bin/python");
+    std::fs::write(&python, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(env.join("pyvenv.cfg"), "version = 3.11.4\n").unwrap();
+    let mut app = App::new(work).unwrap();
+    app.config_dir = root.join("cfg");
+    let store = app.python_interpreters_store_path();
+    crate::python_env::save_workspace_interpreter(&store, &added, Some(&python)).unwrap();
+    app.add_workspace_folder(added.clone());
+    app.settle_workspace_load();
+    assert_eq!(
+        crate::python_env::explicit_interpreter(&added),
+        Some(python)
+    );
+    let status = &app.python_interpreter_statuses[&added];
+    assert!(status.contains("oenv"), "{status}");
+    crate::python_env::clear_workspace(&added);
 }
 
 #[test]

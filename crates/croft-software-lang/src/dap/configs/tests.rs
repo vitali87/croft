@@ -6,8 +6,7 @@ fn ctx() -> SubstCtx {
     SubstCtx {
         workspace_folder: PathBuf::from("/work/proj"),
         file: Some(PathBuf::from("/work/proj/src/main.py")),
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -214,18 +213,18 @@ fn substitutes_workspace_file_env_and_named_folder_variables() {
 
     let no_file = SubstCtx {
         workspace_folder: PathBuf::from("/w"),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     assert!(substitute("${fileBasename}", &no_file).is_err());
+    for name in ["${relativeFile}", "${lineNumber}", "${selectedText}"] {
+        assert!(substitute(name, &no_file).is_err());
+    }
 
     let roots = [PathBuf::from("/multi/api"), PathBuf::from("/multi/web")];
     let named = SubstCtx {
         workspace_folder: roots[0].clone(),
-        file: None,
-        inputs: Default::default(),
         folders: workspace_folders(roots.iter().map(PathBuf::as_path)),
+        ..Default::default()
     };
     assert_eq!(
         substitute("${workspaceFolder:web}/main.py", &named).unwrap(),
@@ -239,6 +238,60 @@ fn substitutes_workspace_file_env_and_named_folder_variables() {
         substitute("${workspaceFolder:docs}/x", &named).unwrap_err(),
         "${workspaceFolder:docs}: no workspace folder is named \"docs\""
     );
+}
+
+/// #967: predefined variables `${relativeFile}`, `${relativeFileDirname}`,
+/// `${fileWorkspaceFolder}`, `${fileDirnameBasename}`, `${lineNumber}`,
+/// `${selectedText}`, `${userHome}`, and `${/}` all resolve from `SubstCtx`.
+#[test]
+fn predefined_variables_expand_relative_file_line_selection_home_and_slash() {
+    let c = SubstCtx {
+        workspace_folder: PathBuf::from("/work/proj"),
+        file: Some(PathBuf::from("/work/proj/src/pkg/main.py")),
+        folders: vec![
+            (String::from("proj"), PathBuf::from("/work/proj")),
+            (String::from("pkg"), PathBuf::from("/work/proj/src/pkg")),
+        ],
+        line_number: Some(17),
+        selected_text: Some(String::from("foo_bar")),
+        ..Default::default()
+    };
+    assert_eq!(
+        substitute("${fileWorkspaceFolder}", &c).unwrap(),
+        "/work/proj/src/pkg"
+    );
+    assert_eq!(substitute("${relativeFile}", &c).unwrap(), "main.py");
+    assert_eq!(substitute("${relativeFileDirname}", &c).unwrap(), ".");
+    assert_eq!(substitute("${fileDirnameBasename}", &c).unwrap(), "pkg");
+    assert_eq!(substitute("${lineNumber}", &c).unwrap(), "17");
+    assert_eq!(substitute("${selectedText}", &c).unwrap(), "foo_bar");
+    assert_eq!(
+        substitute("${/}", &c).unwrap(),
+        std::path::MAIN_SEPARATOR_STR
+    );
+    let single = SubstCtx {
+        workspace_folder: PathBuf::from("/work/proj"),
+        file: Some(PathBuf::from("/work/proj/src/pkg/main.py")),
+        ..Default::default()
+    };
+    assert_eq!(
+        substitute("${relativeFile}", &single).unwrap(),
+        format!(
+            "src{}pkg{}main.py",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        )
+    );
+    assert_eq!(
+        substitute("${relativeFileDirname}", &single).unwrap(),
+        format!("src{}pkg", std::path::MAIN_SEPARATOR)
+    );
+    assert_eq!(substitute("${selectedText}", &single).unwrap(), "");
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        && !home.is_empty()
+    {
+        assert_eq!(substitute("${userHome}", &single).unwrap(), home);
+    }
 }
 
 /// Parses `.env` files (comments, `export`, quotes, escapes, multiline values,
@@ -309,9 +362,7 @@ fn env_file_parsing_expansion_and_config_merge() {
     );
     let c = SubstCtx {
         workspace_folder: tmp.path().to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let rc = resolve(&cfg, &c).unwrap();
     assert_eq!(rc.env["FROM_FILE"], "1");
@@ -492,11 +543,12 @@ fn debugpy_launch_request_options_and_interpreter_selection() {
         Path::new("/venv/bin/python"),
     );
     assert_eq!(default_req["arguments"]["justMyCode"], true);
+    assert_eq!(default_req["arguments"]["subProcess"], false);
 
     let lib_req = debugpy_request(
         &resolve(
             &config(
-                r#"[{ "name": "API", "type": "python", "program": "/p/api.py", "justMyCode": false }]"#,
+                r#"[{ "name": "API", "type": "python", "program": "/p/api.py", "justMyCode": false, "subProcess": true }]"#,
             ),
             &ctx(),
         )
@@ -504,6 +556,7 @@ fn debugpy_launch_request_options_and_interpreter_selection() {
         Path::new("/venv/bin/python"),
     );
     assert_eq!(lib_req["arguments"]["justMyCode"], false);
+    assert_eq!(lib_req["arguments"]["subProcess"], true);
 
     let full = debugpy_request(
         &resolve(
@@ -579,6 +632,7 @@ fn debugpy_attach_connect_address_and_negative_cases() {
         Path::new("/venv/bin/python"),
     );
     assert_eq!(attach_req["command"], "attach");
+    assert!(attach_req["arguments"].get("subProcess").is_none());
     assert_eq!(attach_req["arguments"]["connect"]["port"], 5678);
     assert_eq!(attach_req["arguments"]["connect"]["host"], "127.0.0.1");
 
@@ -681,6 +735,7 @@ fn debug_test_config_discovery_and_pytest_overlay() {
     )
     .unwrap();
     assert_eq!(with_debug_test_config(base.clone(), &empty), base);
+    assert_eq!(base["arguments"]["subProcess"], false);
 }
 
 /// Builds LLDB launch/attach requests (KV env, string pid, program/`waitFor`,
@@ -1344,6 +1399,72 @@ fn multi_root() -> (tempfile::TempDir, Vec<(String, PathBuf)>) {
     (tmp, folders)
 }
 
+/// #1425: folder precedence is local. A workspace config wins a bare
+/// reference in that same file, and duplicate bare names are ambiguous.
+#[test]
+fn workspace_launch_entries_scope_overrides_and_compound_members() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = tmp.path().join("api");
+    let web = tmp.path().join("web");
+    for root in [&api, &web] {
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/launch.json"),
+            r#"{"configurations":[
+            {"name":"Local","type":"debugpy","program":"main.py"},
+            {"name":"Common","type":"node","program":"app.js"}
+        ]}"#,
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(api.join(".croft")).unwrap();
+    std::fs::write(
+        api.join(".croft/launch.json"),
+        r#"[{"name":"Local","type":"lldb","program":"bin"}]"#,
+    )
+    .unwrap();
+    let launch = json!({
+        "configurations":[{"name":"Common","type":"debugpy","program":"${workspaceFolder:Frontend}/worker.py"}],
+        "compounds":[
+            {"name":"Pair","configurations":["Common",{"folder":"Frontend","name":"Local"}]},
+            {"name":"Ambiguous","configurations":["Local"]}
+        ]
+    });
+    let (configs, compounds) = launch_entries(
+        [api.as_path(), web.as_path()].into_iter(),
+        Some((&api, &launch)),
+    );
+    assert_eq!(configs.len(), 5);
+    assert_eq!(configs[0].type_name, "lldb");
+    let mut folders = vec![
+        ("API".into(), api.clone()),
+        ("Frontend".into(), web.clone()),
+    ];
+    let members = resolve_compound(&compounds[0], &configs, &folders).unwrap();
+    assert_eq!(members[0].source, WORKSPACE_LAUNCH);
+    assert_eq!(members[0].root.as_ref(), Some(&api));
+    assert_eq!(members[1].root.as_ref(), Some(&web));
+    assert_eq!(members[1].type_name, "debugpy");
+    assert!(
+        resolve_compound(&compounds[1], &configs, &folders)
+            .unwrap_err()
+            .contains("several folders")
+    );
+    folders.push(("Frontend".into(), api.clone()));
+    assert!(
+        resolve_compound(&compounds[0], &configs, &folders)
+            .unwrap_err()
+            .contains("Frontend")
+    );
+    let mut ambiguous = ctx();
+    ambiguous.folders = folders;
+    assert!(
+        substitute("${workspaceFolder:Frontend}", &ambiguous)
+            .unwrap_err()
+            .contains("several workspace folders")
+    );
+}
+
 /// Resolves multi-root compound folder members in their own workspace folder
 /// and refuses missing folders, missing configs, or non-string folders (#1425).
 #[test]
@@ -1363,11 +1484,11 @@ fn multi_root_compound_folder_members_resolve_or_error() {
 
     let ctx = SubstCtx {
         workspace_folder: members[1].root.clone().unwrap(),
-        file: None,
-        inputs: Default::default(),
         folders: folders.clone(),
+        ..Default::default()
     };
     let rc = resolve(&members[1], &ctx).unwrap();
+    assert_eq!(rc.root.as_deref(), Some(web.as_path()));
     assert_eq!(
         rc.program.as_deref(),
         Some(web.join("main.py").to_string_lossy().as_ref())

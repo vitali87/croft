@@ -68,10 +68,11 @@ impl App {
     /// mount as the incoming folder. Both run on the workspace worker.
     /// Also names the older extractions of this source, which are out of
     /// date: their archive changed. They are only named, since the roots a
-    /// worker was handed may no longer be the open ones.
+    /// worker was handed may no longer be the open ones. Each run names
+    /// them, as an earlier one may have been cancelled before they went, or
+    /// have found one of them still open.
     pub(in crate::app) fn prepare_codeql_source(
         db: &crate::codeql_db::DbEntry,
-        roots: &crate::workspace::WorkspaceRoots,
     ) -> Result<(PathBuf, Vec<PathBuf>), String> {
         use crate::codeql_db::DbSource;
         let mut outdated = Vec::new();
@@ -87,18 +88,6 @@ impl App {
                 let cache = Self::codeql_source_cache_dir();
                 let dest = cache.join(crate::codeql_db::source_cache_name(&db.path, &zip));
                 if !dest.is_dir() {
-                    let prefix = crate::codeql_db::source_cache_prefix(&db.path);
-                    outdated = std::fs::read_dir(&cache)
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .filter(|old| old.file_name().to_string_lossy().starts_with(&prefix))
-                        .map(|old| old.path())
-                        .filter(|path| {
-                            *path != dest && path.extension().is_none_or(|ext| ext != "partial")
-                        })
-                        .filter_map(|path| path.canonicalize().ok())
-                        .collect();
                     // Extract beside it and rename, so an interrupted
                     // extraction never passes for a finished one.
                     static NEXT: std::sync::atomic::AtomicU64 =
@@ -119,17 +108,27 @@ impl App {
                         }
                     }
                 }
+                let prefix = crate::codeql_db::source_cache_prefix(&db.path);
+                // Only folders of the cache itself: what a link in it leads
+                // to is not croft's to remove.
+                outdated = cache
+                    .canonicalize()
+                    .and_then(std::fs::read_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|old| {
+                        old.file_name().to_string_lossy().starts_with(&prefix)
+                            && dest.file_name() != Some(&old.file_name())
+                            && old.file_type().is_ok_and(|kind| kind.is_dir())
+                    })
+                    .map(|old| old.path())
+                    .filter(|path| path.extension().is_none_or(|ext| ext != "partial"))
+                    .collect();
                 dest
             }
         };
-        let folder = folder.canonicalize().unwrap_or(folder);
-        if roots.iter().any(|r| r == folder) {
-            return Err(format!(
-                "The source of CodeQL database {} is already in the workspace",
-                db.name
-            ));
-        }
-        Ok((folder, outdated))
+        Ok((folder.canonicalize().unwrap_or(folder), outdated))
     }
 }
 
