@@ -589,13 +589,17 @@ fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
         super::debuggee_python(&pkg, &root, Some(&empty_path)),
         Some(root_venv.clone())
     );
-    let req =
-        crate::dap::session::launch_request(&file, &super::project_python_for(&pkg, &root), false);
-    assert_eq!(req["arguments"]["python"][0], &*root_venv.to_string_lossy());
-    assert_eq!(
-        App::run_spec_for(&file, &root).unwrap().program,
-        root_venv.to_string_lossy()
+    let req = crate::dap::session::launch_request(
+        &file,
+        &super::project_python_for(&pkg, &root),
+        &root,
+        false,
     );
+    assert_eq!(req["arguments"]["python"][0], &*root_venv.to_string_lossy());
+    let spec = App::run_spec_for(&file, &root).unwrap();
+    assert_eq!(spec.program, root_venv.to_string_lossy());
+    assert_eq!(spec.cwd, root);
+    assert_eq!(req["arguments"]["cwd"], &*spec.cwd.to_string_lossy());
     assert_eq!(
         request_of(program_cfg)["arguments"]["python"][0],
         &*root_venv.to_string_lossy()
@@ -615,11 +619,12 @@ fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
         super::debuggee_python(&root, &root, None),
         Some(root_venv.clone())
     );
+    let module = request_of(r#"[{"name":"M","type":"python","module":"svc.main","cwd":"svc"}]"#);
     assert_eq!(
-        request_of(r#"[{"name":"M","type":"python","module":"svc.main","cwd":"svc"}]"#)["arguments"]
-            ["python"][0],
+        module["arguments"]["python"][0],
         &*svc_venv.to_string_lossy()
     );
+    assert_eq!(module["arguments"]["cwd"], &*svc.to_string_lossy());
     let tools = root.join("tools");
     std::fs::create_dir_all(&tools).unwrap();
     let tools_venv = make_venv(&tools, ".venv");
