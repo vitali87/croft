@@ -487,10 +487,14 @@ mod tests {
         let mut projects = Projects::default();
         let names = |p: &Projects, target: &Path, extra: &[PathBuf], ext: &str| {
             registry
-                .for_extension(ext)
-                .iter()
-                .filter(|s| p.allowed(s.name, target, root, extra))
-                .map(|s| s.name)
+                .configs_for_root_within(
+                    Language::from_extension(ext).unwrap(),
+                    target,
+                    owning_workspace_root(target, root, extra),
+                )
+                .into_iter()
+                .filter(|(s, _)| p.allowed(s.name, target, root, extra))
+                .map(|(s, _)| s.name)
                 .collect::<Vec<_>>()
         };
         for ext in ["ts", "js", "tsx", "jsx"] {

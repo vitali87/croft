@@ -59,7 +59,7 @@ impl DapSession {
                 // That child was replaced while its messages were handled:
                 // its connection is closed, and no other gets its answers.
             } else if let Some(root) = self.terminal_root.as_deref()
-                && (!from_child || self.child_launched)
+                && (!from_child || self.child_gets_terminal)
                 && let Some(req) =
                     run_in_terminal_request(&msg, from_child.then_some(self.child_polled), root)
             {

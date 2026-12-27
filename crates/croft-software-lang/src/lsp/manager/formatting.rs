@@ -133,7 +133,7 @@ impl WorkerState {
         // Re-probe so a formatter installed since the file opened is picked up
         // without reopening (mirrors `request_rename`).
         self.ensure_clients(key.0, &key.1).await;
-        let Some(clients) = self.clients.get(&key) else {
+        let Some(clients) = self.clients_for(&path, &key) else {
             answer_unsupported(tx, request_id, path);
             return;
         };
@@ -212,7 +212,7 @@ impl WorkerState {
         };
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        let Some(clients) = self.clients.get(&key) else {
+        let Some(clients) = self.clients_for(&path, &key) else {
             return;
         };
         let picked = clients

@@ -32,11 +32,11 @@ pub(super) type PendingTestDebug = (
     PathBuf,
 );
 
-/// A CodeLLDB `cargo` launch building its program on a background thread
+/// A CodeLLDB or .NET launch building its program on a background thread
 /// (#1392): the receiver for the executable (or the build error), the
 /// config to launch with it, the slot it launches into, and the workspace
 /// root it builds for (so a re-root mid-build discards the binary).
-pub(super) type PendingCargoLaunch = (
+pub(super) type PendingProgramLaunch = (
     std::sync::mpsc::Receiver<Result<PathBuf, String>>,
     Box<crate::dap::configs::ResolvedConfig>,
     LaunchSlot,
@@ -4398,7 +4398,8 @@ pub(super) fn stage_block(dir: &Path, interpreter: &str, code: &str) -> std::io:
 /// module prefix to filter on), a binary under `src/bin` or an integration
 /// test (each its own test binary, which the name filter cannot pick), any
 /// jest or vitest file
-/// (their suites are describe titles, not files), and a file outside `root`.
+/// (their suites are describe titles, not files), any C# or F# file (its name
+/// says nothing about the classes in it), and a file outside `root`.
 pub(super) fn file_test_suite(
     runner: crate::testing::worker::Runner,
     root: &Path,
@@ -4432,9 +4433,12 @@ pub(super) fn file_test_suite(
                 _ => Some(module.replace('/', "::")),
             }
         }
-        Runner::Vitest | Runner::Jest | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
-            None
-        }
+        Runner::Vitest
+        | Runner::Jest
+        | Runner::NodeTest
+        | Runner::Mocha
+        | Runner::NpmScript
+        | Runner::Dotnet => None,
     }
 }
 

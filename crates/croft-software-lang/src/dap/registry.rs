@@ -26,6 +26,7 @@ fn kind_of(decl: AdapterKindDecl) -> AdapterKind {
         AdapterKindDecl::Lldb => AdapterKind::LldbDap,
         AdapterKindDecl::JsDebug => AdapterKind::JsDebug,
         AdapterKindDecl::Delve => AdapterKind::Delve,
+        AdapterKindDecl::Netcoredbg => AdapterKind::Netcoredbg,
     }
 }
 
@@ -190,5 +191,18 @@ extensions = ["bzl"]
         );
         let none = BTreeSet::new();
         assert_eq!(resolve(&s, &none, "bzl"), Some(AdapterKind::Debugpy));
+    }
+
+    /// #2021: `.cs` and `.csx` route to `netcoredbg`, and disabling `dap-dotnet`
+    /// stops F5 from offering it without affecting other debuggers.
+    #[test]
+    fn bundled_manifest_routes_cs_files_to_netcoredbg() {
+        let s = bundled();
+        let none = BTreeSet::new();
+        assert_eq!(resolve(&s, &none, "cs"), Some(AdapterKind::Netcoredbg));
+        assert_eq!(resolve(&s, &none, "csx"), Some(AdapterKind::Netcoredbg));
+        let disabled: BTreeSet<String> = ["dap-dotnet".to_string()].into();
+        assert_eq!(resolve(&s, &disabled, "cs"), None);
+        assert_eq!(resolve(&s, &disabled, "py"), Some(AdapterKind::Debugpy));
     }
 }

@@ -108,7 +108,7 @@ impl WorkerState {
         };
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        let Some(clients) = self.clients.get(&key) else {
+        let Some(clients) = self.clients_for(&path, &key) else {
             return;
         };
         // Prefer a range-capable semantic-token provider (ty answers in tens
@@ -130,9 +130,10 @@ impl WorkerState {
         };
         let picked = clients
             .iter()
+            .copied()
             .filter(|c| c.semantic_supports_range)
             .find_map(&pick)
-            .or_else(|| clients.iter().find_map(&pick));
+            .or_else(|| clients.iter().copied().find_map(&pick));
         let Some((server_name, client_arc, legend, supports_delta, semantic_prev)) = picked else {
             return;
         };
@@ -327,7 +328,7 @@ impl WorkerState {
         };
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        let Some(clients) = self.clients.get(&key) else {
+        let Some(clients) = self.clients_for(&path, &key) else {
             return;
         };
         // A range request only makes sense to a server that actually advertises

@@ -340,9 +340,9 @@ pub struct DapSession {
     /// The child whose messages [`poll`](Self::poll) is handling. The next
     /// one can open meanwhile, and `child_number` is then ahead of it.
     child_polled: u64,
-    /// Whether the open child was started with a launch request, which is
-    /// what lets it ask for a terminal.
-    child_launched: bool,
+    /// Whether the open child may ask for a terminal: it was started with a
+    /// launch request, on a connection proven to reach croft's own server.
+    child_gets_terminal: bool,
     /// For adapter-managed terminal I/O, keep the slave open between
     /// allocating the PTY and the program opening its standard streams.
     /// Dropping the debug session releases the lease, including on failure.
