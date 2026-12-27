@@ -6074,7 +6074,7 @@ pub fn run(
         app.restore_workspace_folders();
     } else {
         app.load_workspace(
-            workspace_load::Request::Restore(workspace_folders),
+            workspace_load::Request::Launch(workspace_folders),
             true,
             None,
         );

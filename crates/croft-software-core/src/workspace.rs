@@ -194,6 +194,32 @@ pub fn save_folders_for_root(
     })
 }
 
+/// Add `add` to one primary root's secondary-folder list and take `remove`
+/// out, keeping every other entry another window or an earlier run saved.
+/// Nothing to change writes nothing.
+pub fn change_folders_for_root(
+    path: &Path,
+    primary: &str,
+    add: &[PathBuf],
+    remove: &[PathBuf],
+) -> Result<(), String> {
+    if add.is_empty() && remove.is_empty() {
+        return Ok(());
+    }
+    update_json_store::<Vec<PathBuf>, _>(path, |map| {
+        let folders = map.entry(primary.to_string()).or_default();
+        folders.retain(|folder| !remove.contains(folder));
+        for folder in add {
+            if !folders.contains(folder) {
+                folders.push(folder.clone());
+            }
+        }
+        if folders.is_empty() {
+            map.remove(primary);
+        }
+    })
+}
+
 /// The shared read-modify-write for croft's per-workspace JSON stores
 /// (`workspace_folders.json`, `terminal_sessions.json`): the whole
 /// load→mutate→rename transaction holds an exclusive lock on a sibling
@@ -878,6 +904,19 @@ mod tests {
             load_folders(&fresh).is_empty(),
             "saving an empty folder list prunes the key"
         );
+        let change = |add: &[&str], remove: &[&str]| {
+            let paths = |of: &[&str]| of.iter().map(PathBuf::from).collect::<Vec<_>>();
+            change_folders_for_root(&fresh, "/w/a", &paths(add), &paths(remove)).unwrap();
+            load_folders(&fresh).remove("/w/a").unwrap_or_default()
+        };
+        assert_eq!(change(&["/w/b"], &[]), [PathBuf::from("/w/b")]);
+        assert_eq!(
+            change(&["/w/c", "/w/b"], &["/w/gone"]),
+            [PathBuf::from("/w/b"), PathBuf::from("/w/c")]
+        );
+        assert_eq!(change(&[], &["/w/b"]), [PathBuf::from("/w/c")]);
+        assert!(change(&[], &["/w/c"]).is_empty());
+        assert!(change_folders_for_root(&corrupt, "/w/a", &[PathBuf::from("/w/b")], &[]).is_err());
 
         #[cfg(unix)]
         {

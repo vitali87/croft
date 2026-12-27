@@ -2089,7 +2089,7 @@ impl Named for (workspace_load::Current, workspace_load::Request) {
         match &self.1 {
             Request::Root(p) | Request::File(p) | Request::Add(p) => p.display().to_string(),
             Request::Codeql(db) => db.name.clone(),
-            Request::Restore(paths) => paths[0].display().to_string(),
+            Request::Restore(paths) | Request::Launch(paths) => paths[0].display().to_string(),
         }
     }
 }
@@ -2212,6 +2212,130 @@ fn workspace_load_is_cancellable_and_ignores_superseded_work() {
     assert_eq!(app.tree.root, original);
     assert!(!app.roots.is_multi());
     assert_eq!(app.editor.lines[0], "atext");
+}
+
+/// #3121 review: a setting croft saves while the next folder is being read is
+/// not undone by the settings that were read before it.
+#[test]
+fn a_setting_saved_during_a_workspace_load_survives_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().join("team.json");
+    std::fs::write(&shared, r#"{ "render_whitespace": "none" }"#).unwrap();
+    let folder = |name: &str| {
+        let root = tmp.path().join(name);
+        std::fs::create_dir_all(root.join(".croft")).unwrap();
+        let config = serde_json::json!({ "extends": &shared });
+        std::fs::write(root.join(".croft/config.json"), config.to_string()).unwrap();
+        root
+    };
+    let (old, new) = (folder("old"), folder("new"));
+    let mut app = App::new(old).unwrap();
+    app.remerge_settings();
+    assert!(app.config_watch.watches(&shared), "precondition");
+    app.change_workspace_root(new.clone());
+    let mut read = None;
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the folder", || {
+        if let crate::jobs::Poll::Done(outcome) = app.workspace_loader.poll() {
+            read = Some(outcome);
+        }
+        read.is_some()
+    });
+    crate::config_sync::write_own(&shared, r#"{ "render_whitespace": "all" }"#).unwrap();
+    assert!(app.finish_workspace_load(read.unwrap()));
+    assert_ne!(app.workspace_root(), new, "read again first");
+    app.settle_workspace_load();
+    assert_eq!(app.workspace_root(), new);
+    assert_eq!(app.applied_settings.render_whitespace, "all");
+}
+
+/// #3121 review: adding a folder while the saved ones are still being read
+/// opens all of them, and one added after that read was cancelled leaves the
+/// saved ones in the store.
+#[test]
+fn a_folder_added_during_startup_keeps_the_saved_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| root.join(name));
+    for dir in [&a, &b, &c, &d] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let store = root.join("folders.json");
+    let key = a.display().to_string();
+    crate::workspace::save_folders_for_root(&store, &key, vec![b.clone()]).unwrap();
+    let saved = || crate::workspace::load_folders(&store).remove(&key).unwrap();
+    let start = || {
+        let mut app = App::new(a.clone()).unwrap();
+        app.workspace_folders_path = store.clone();
+        app.restore_workspace_folders();
+        app
+    };
+
+    let mut app = start();
+    app.add_workspace_folder(c.clone());
+    app.settle_workspace_load();
+    assert_eq!(app.roots.as_slice(), [a.clone(), c.clone(), b.clone()]);
+    assert!(app.status.starts_with("Restored") || app.status.starts_with("Added"));
+    assert_eq!(saved(), [b.clone(), c.clone()]);
+
+    let mut app = start();
+    app.cancel_workspace_load();
+    app.add_workspace_folder(d.clone());
+    app.settle_workspace_load();
+    assert_eq!(app.roots.as_slice(), [a.clone(), d.clone()]);
+    assert_eq!(saved(), [b, c, d.clone()]);
+    app.remove_workspace_folder(d);
+    assert_eq!(saved().len(), 2);
+
+    // A store that cannot be read is no reason to write one.
+    std::fs::write(&store, "{ not json").unwrap();
+    let mut app = App::new(tmp.path().join("b")).unwrap();
+    app.workspace_folders_path = store.clone();
+    app.change_workspace_root(a.clone());
+    app.settle_workspace_load();
+    assert_eq!(app.workspace_root(), a);
+    assert!(!app.status.contains("not saved"), "{}", app.status);
+}
+
+/// #3121 review: an outdated source extraction is deleted only while no
+/// workspace has it open.
+#[test]
+fn an_outdated_codeql_source_stays_while_it_is_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let [work, open, closed] = ["work", "db-1", "db-2"].map(|name| root.join(name));
+    for dir in [&work, &open, &closed] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let mut app = App::new(work).unwrap();
+    app.add_workspace_folder(open.clone());
+    app.settle_workspace_load();
+    app.drop_outdated_sources(vec![open.clone(), closed.clone()]);
+    assert!(open.is_dir() && !closed.exists());
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the deletion", || {
+        !root.join("db-2.outdated").exists()
+    });
+}
+
+/// #3121 review: a ledger that settles while its workspace is being prepared
+/// makes the workspace read it again.
+#[test]
+fn a_ledger_settled_during_a_workspace_load_is_read_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.agent_ledger_store = Some(tmp.path().join("ledgers.json"));
+    let (mount, loader) = StuckMount::under("workspace-load", |path| Err(path.to_string()));
+    app.workspace_loader = loader;
+    let next = tmp.path().join("next");
+    app.change_workspace_root(next.clone());
+    mount.next_asked();
+    let owner = next.display().to_string();
+    app.pending_ledgers
+        .insert(owner.clone(), crate::agent_lane::AgentLedger::default());
+    app.finish_baselines(&owner, Vec::new());
+    assert!(app.pending_ledgers.is_empty(), "precondition: saved");
+    assert_eq!(mount.next_asked().0, owner);
+    assert_eq!(mount.answer(), (owner, true));
+    mount.go.send(()).unwrap();
 }
 
 #[test]

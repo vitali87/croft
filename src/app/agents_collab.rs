@@ -3168,10 +3168,16 @@ impl App {
         }
         match crate::git::add_worktree_lane(&repo, &mut lane) {
             Ok(()) => {
+                // The pane needs only the folder git just made. Were it to
+                // wait for the Explorer's section, a cancelled or replaced
+                // load would leave a lane that never opens and whose name
+                // is taken.
+                self.open_lane_pane(&lane);
+                let opened = self.status.clone();
                 self.load_workspace(
                     workspace_load::Request::Add(lane.path.clone()),
                     true,
-                    Some(Box::new(move |app| app.open_lane_pane(&lane))),
+                    Some(Box::new(move |app| app.status = opened)),
                 );
             }
             Err(why) => self.status = format!("Could not create the lane: {why}"),
@@ -3963,7 +3969,7 @@ impl App {
         changed
     }
 
-    fn finish_baselines(
+    pub(super) fn finish_baselines(
         &mut self,
         owner: &str,
         results: Vec<(PathBuf, u64, crate::agent_lane::PreAgentBaseline)>,
@@ -3986,6 +3992,9 @@ impl App {
             && Self::store_agent_ledger(store, owner.to_owned(), ledger)
         {
             self.pending_ledgers.remove(owner);
+            // A workspace being prepared may have read the ledger as it was
+            // before this, with nothing parked left to correct it.
+            self.refresh_pending_workspace();
         }
         changed && active
     }

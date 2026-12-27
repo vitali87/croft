@@ -2560,7 +2560,7 @@ impl App {
         self.rebind_workspace_watchers();
         self.sync_workspace_fanout();
         self.refresh_workspace_title();
-        self.save_workspace_folders();
+        self.change_saved_folders(&[], std::slice::from_ref(&path));
         self.status = format!("Removed folder: {}", path.display());
     }
 
@@ -2623,6 +2623,20 @@ impl App {
             // A corrupt store is refused, never replaced (#156 review):
             // the arrangement still works this session, it just won't
             // persist until the store is repaired or removed.
+            self.status = format!("Workspace folders not saved: {e}");
+        }
+    }
+
+    /// Add and remove single entries of the saved folder set, leaving the
+    /// others as they are on disk.
+    pub(super) fn change_saved_folders(&mut self, add: &[PathBuf], remove: &[PathBuf]) {
+        let primary = self.roots.primary().display().to_string();
+        if let Err(e) = crate::workspace::change_folders_for_root(
+            &self.workspace_folders_path,
+            &primary,
+            add,
+            remove,
+        ) {
             self.status = format!("Workspace folders not saved: {e}");
         }
     }
