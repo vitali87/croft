@@ -231,6 +231,7 @@ impl App {
     /// Debug: Remove All Function Breakpoints (#611).
     pub fn debug_clear_function_breakpoints(&mut self) {
         self.function_breakpoints.clear();
+        self.early_clears.functions = self.saved_session.is_some();
         self.push_function_breakpoints();
         self.schedule_marks_save();
         self.status = String::from("Function breakpoints removed");

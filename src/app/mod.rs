@@ -2599,6 +2599,13 @@ pub struct App {
     /// Coalesce rapid edits into one private workspace state write (#1049).
     marks_save_due: Option<std::time::Instant>,
     marks_writer: Option<crate::jobs::Job<anyhow::Result<()>>>,
+    /// Hangs up when the last write started is over: a read of the same file
+    /// waits for it.
+    marks_written: Option<std::sync::mpsc::Receiver<()>>,
+    marks_base: saved_marks::MarksBase,
+    early_clears: saved_marks::EarlyClears,
+    /// A debug launch asked for while the saved session was being read.
+    launch_after_marks: Option<saved_marks::ParkedLaunch>,
     /// The tasks backing the open Run Task picker; the picker row `id`
     /// indexes into this list.
     run_tasks: Vec<crate::tasks::Task>,
@@ -4555,6 +4562,10 @@ impl App {
             closed_breakpoints: std::collections::HashMap::new(),
             marks_save_due: None,
             marks_writer: None,
+            marks_written: None,
+            marks_base: Default::default(),
+            early_clears: Default::default(),
+            launch_after_marks: None,
             run_tasks: Vec::new(),
             last_task: None,
             last_task_root: PathBuf::new(),
@@ -6183,9 +6194,9 @@ pub fn run(
     let mut launch = Some(|app: &mut App| {
         if let Some((session_path, state)) = handoff {
             let left = app.apply_session_state(&state);
-            if app.hold_unrestored_tabs(left) {
-                let _ = std::fs::remove_file(session_path);
-            } else {
+            let held = app.hold_unrestored_tabs(left);
+            app.adopt_handoff_marks(session_path.clone(), state.marks_saved, !held);
+            if !held {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(
                     "Some unsaved xlsx cells could not be restored; the session is kept at {}",
@@ -6429,7 +6440,7 @@ pub fn run(
     // there is no reconnect - the user sees a redraw, not a dropped
     // session. No shell is involved; args are passed as an argv vector.
     if app.pending_reexec {
-        let state = app.capture_session_state();
+        let state = app.capture_handoff();
         let session_path = crate::session_state::handoff_path();
         // Saved once already when the relaunch was armed; this refresh is
         // best-effort, and a failure leaves that copy in place.

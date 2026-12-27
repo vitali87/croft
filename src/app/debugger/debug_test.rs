@@ -39,7 +39,7 @@ impl App {
             self.status = String::from("A debug session is already running (Shift+F5 stops it)");
             return;
         }
-        self.launch_with_unsaved_saved(|app| app.debug_named_test_now(name));
+        self.launch_with_unsaved_saved(move |app| app.debug_named_test_now(name));
     }
 
     pub(in crate::app) fn debug_named_test_now(&mut self, name: String) {

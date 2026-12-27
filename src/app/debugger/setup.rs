@@ -220,6 +220,7 @@ impl App {
     /// replace the newer one.
     pub(in crate::app) fn supersede_waiting_launches(&mut self) {
         self.pending_debug_launch = None;
+        self.launch_after_marks = None;
         self.pending_task_chains.retain(|c| c.launch.is_none());
         self.debug.build = None;
         self.pending_program_launches.clear();

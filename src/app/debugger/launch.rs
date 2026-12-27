@@ -43,8 +43,11 @@ impl App {
     /// unresolved merge); whatever is still unsaved after it, or everything
     /// with `disable_save_before_debug`, is named in front of the launch's
     /// own status.
-    pub(in crate::app) fn launch_with_unsaved_saved(&mut self, launch: impl FnOnce(&mut Self)) {
-        self.run_with_unsaved_saved("the launch", launch);
+    pub(in crate::app) fn launch_with_unsaved_saved(
+        &mut self,
+        launch: impl FnOnce(&mut Self) + 'static,
+    ) {
+        self.with_saved_marks(|app| app.run_with_unsaved_saved("the launch", launch));
     }
 
     /// [`Self::launch_with_unsaved_saved`] for anything that runs the

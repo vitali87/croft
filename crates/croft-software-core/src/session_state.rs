@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+mod merge;
+
 /// One pending cell edit in an xlsx workbook: `(sheet_name, row, col, value)`.
 pub type SheetCellEdit = (String, usize, usize, String);
 
@@ -134,6 +136,10 @@ pub struct SessionState {
     /// User-entered expressions only. Values and change highlights belong to a stop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_expressions: Vec<String>,
+    /// In a relaunch handoff: the workspace's own session file already has
+    /// these marks, so losing the handoff would not lose them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marks_saved: bool,
 }
 
 impl SessionState {
@@ -247,7 +253,7 @@ fn relocate_marks(
 /// Move saved breakpoints onto `lines` by their anchor `line_text`, carrying
 /// each breakpoint's condition, hit count, and log message along (#1049).
 /// Drops entries past the file's new end and deduplicates collisions by line.
-fn relocate_breakpoints(bps: &[SavedBreakpoint], lines: &[&str]) -> Vec<SavedBreakpoint> {
+pub fn relocate_breakpoints(bps: &[SavedBreakpoint], lines: &[&str]) -> Vec<SavedBreakpoint> {
     let mut out = std::collections::BTreeMap::new();
     for bp in bps {
         let Some(line) = relocate_line(bp.line, bp.line_text.as_deref(), lines) else {
@@ -280,6 +286,29 @@ pub fn create_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 /// replacing an existing file or following a destination symlink.
 pub fn create_executable_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     publish_private(path, bytes, false, 0o700)
+}
+
+/// Hold the session file at `path` for a read and a write over it, so two
+/// crofts take turns. Gives up on one that does not let go: a mark of its may
+/// then be lost, but this one's are saved.
+pub fn hold_for_update(path: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .ok()?;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn publish_private(path: &Path, bytes: &[u8], replace: bool, mode: u32) -> Result<()> {
@@ -475,6 +504,7 @@ mod tests {
             breakpoints: Default::default(),
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
+            marks_saved: false,
         };
         state.save(&path).expect("save");
         let loaded = SessionState::load(&path).expect("load");
@@ -518,6 +548,7 @@ mod tests {
             breakpoints: Default::default(),
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
+            marks_saved: false,
         };
         let json = serde_json::to_string(&state).expect("serialize");
         assert!(

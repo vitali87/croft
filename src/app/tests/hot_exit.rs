@@ -2918,6 +2918,17 @@ fn a_root_switch_keeps_marks_with_their_own_debugger_and_edited_lines() {
     assert_eq!(app.watch_exprs, ["next_only"]);
     assert_eq!(app.function_breakpoints, ["next_function"]);
     app.add_watch_expression("next_too".into());
+    // Nor does its late reply answer the same expression here.
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(crate::dap::session::DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("next_only"),
+        result: String::from("old value"),
+        success: true,
+        variables_ref: 7,
+    });
+    app.poll_dap();
+    assert!(app.watch_vals.is_empty() && app.watch_refs.is_empty());
 
     app.change_workspace_root(old);
     app.settle_workspace_load();
@@ -2932,6 +2943,212 @@ fn a_root_switch_keeps_marks_with_their_own_debugger_and_edited_lines() {
     let sent = std::fs::read_to_string(&log).unwrap();
     assert!(sent.contains("old_only"));
     assert!(!sent.contains("next_"), "{sent}");
+}
+
+/// #1049 review: what happens before the saved marks are read, or in another
+/// croft on the same workspace, adds to them and takes none away.
+#[test]
+fn saved_marks_survive_an_early_quit_a_quick_return_and_a_second_croft() {
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path().canonicalize().unwrap();
+    let [root, away] = ["root", "away"].map(|name| base.join(name));
+    for dir in [&root, &away] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let file = root.join("a.py");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+    let store = base.join("sessions");
+    let make_app = || {
+        let mut app = App::new(root.clone()).unwrap();
+        app.session_dir = Some(store.clone());
+        app
+    };
+    let read = || {
+        crate::session_state::SessionState::load(&crate::session_state::saved_path(&store, &root))
+            .unwrap()
+    };
+    let lines = |state: &crate::session_state::SessionState| {
+        let mut lines: Vec<_> = state.breakpoints[&file].iter().map(|b| b.line).collect();
+        lines.sort();
+        lines
+    };
+    let mut first = make_app();
+    first.editor.open_pinned(&file).unwrap();
+    first.commit_breakpoint_condition(file.clone(), 1, "x > 0");
+    first.commit_function_breakpoint("work".into());
+    first.add_watch_expression("saved".into());
+    first.save_session_for_next_launch().unwrap();
+
+    // Quit with the read still pending: tabs, marks and all are kept.
+    let mut hasty = make_app();
+    hasty.read_saved_session(true);
+    hasty.restore_editors = true;
+    hasty.saved_session.as_mut().unwrap().1 = true;
+    hasty.add_watch_expression("early".into());
+    hasty.save_session_for_next_launch().unwrap();
+    assert_eq!(read().watch_expressions, ["saved", "early"]);
+    assert_eq!(read().function_breakpoints, ["work"]);
+    assert_eq!(read().tabs.len(), 1);
+    assert_eq!(lines(&read()), [1]);
+
+    // Cleared before they showed, they are gone, here and in the file.
+    let mut clearing = make_app();
+    clearing.read_saved_session(false);
+    clearing.run_command(crate::widgets::command_palette::Command::DebugClearWatch);
+    clearing.debug_clear_function_breakpoints();
+    assert!(poll_saved_session_until_done(&mut clearing));
+    assert!(clearing.watch_exprs.is_empty() && clearing.function_breakpoints.is_empty());
+    flush_marks(&mut clearing);
+    assert!(read().watch_expressions.is_empty());
+    assert!(read().function_breakpoints.is_empty());
+    clearing.add_watch_expression("saved".into());
+    flush_marks(&mut clearing);
+
+    // Two crofts at once: each writes its own changes only.
+    let mut second = make_app();
+    second.read_saved_session(false);
+    assert!(poll_saved_session_until_done(&mut second));
+    clearing.add_watch_expression("theirs".into());
+    clearing.editor.open_pinned(&file).unwrap();
+    clearing.commit_breakpoint_condition(file.clone(), 3, "y > 0");
+    flush_marks(&mut clearing);
+    second.remove_watch_expression(0);
+    second.editor.open_pinned(&file).unwrap();
+    second.settle_bookmarks();
+    second.commit_breakpoint_condition(file.clone(), 4, "z > 0");
+    flush_marks(&mut second);
+    assert_eq!(read().watch_expressions, ["theirs"]);
+    assert_eq!(lines(&read()), [1, 3, 4]);
+
+    // Left and come back to at once: the write on its way is waited for.
+    second.add_watch_expression("last".into());
+    second.change_workspace_root(away);
+    second.settle_workspace_load();
+    second.change_workspace_root(root.clone());
+    second.settle_workspace_load();
+    assert!(poll_saved_session_until_done(&mut second));
+    assert_eq!(second.watch_exprs, ["theirs", "last"]);
+}
+
+/// #1049 review: a relaunch's marks sit on the text its tab carries, also when
+/// another split holds them, and the handoff goes only once they are saved.
+#[test]
+fn a_handoff_keeps_marks_on_their_text_and_goes_once_they_are_saved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("a.py");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    let store = tmp.path().join("sessions");
+    let make_app = || {
+        let mut app = App::new(root.clone()).unwrap();
+        app.session_dir = Some(store.clone());
+        app
+    };
+    let mut app = make_app();
+    app.editor.open_pinned(&file).unwrap();
+    app.commit_breakpoint_condition(file.clone(), 2, "x > 0");
+    app.toggle_bookmark_at(3);
+    app.split_editor();
+    let split = app
+        .editor_layout
+        .inactive_groups_mut()
+        .next()
+        .expect("a second group");
+    split.insert_str("unsaved\n");
+    assert!(!app.editor.dirty);
+    let state = app.capture_handoff();
+    assert!(state.marks_saved && app.marks_save_due.is_none());
+    assert_eq!(state.breakpoints[&file][0].line, 3, "on the split's text");
+    assert_eq!(
+        state.bookmarks[&file],
+        std::collections::BTreeSet::from([4])
+    );
+    let read = || {
+        crate::session_state::SessionState::load(&crate::session_state::saved_path(&store, &root))
+            .unwrap()
+    };
+    assert_eq!(read().breakpoints[&file][0].line, 2, "on the file's");
+
+    // One an older croft wrote, or that could not be saved, is saved first.
+    let handoff = tmp.path().join("handoff.json");
+    let mut newer = state.clone();
+    newer.watch_expressions = vec!["newer".into()];
+    std::fs::write(&handoff, "{}").unwrap();
+    let mut updated = make_app();
+    let _ = updated.apply_session_state(&newer);
+    updated.adopt_handoff_marks(handoff.clone(), false, false);
+    updated
+        .marks_writer
+        .take()
+        .unwrap()
+        .wait()
+        .unwrap()
+        .unwrap();
+    assert!(!handoff.exists());
+    assert_eq!(read().watch_expressions, ["newer"]);
+    assert_eq!(read().breakpoints[&file][0].line, 2);
+
+    // Relaunched before the saved marks were read: the next one reads them.
+    let mut early = make_app();
+    early.read_saved_session(false);
+    let state = early.capture_handoff();
+    assert!(state.marks_saved && state.has_no_marks());
+    std::fs::write(&handoff, "{}").unwrap();
+    let mut updated = make_app();
+    let _ = updated.apply_session_state(&state);
+    updated.adopt_handoff_marks(handoff.clone(), true, false);
+    assert!(!handoff.exists());
+    assert!(poll_saved_session_until_done(&mut updated));
+    assert_eq!(updated.watch_exprs, ["newer"]);
+}
+
+/// #1049 review: a launch waits for the saved breakpoints, a stop takes it
+/// back, and a kept breakpoint finds its line in a file changed meanwhile.
+#[test]
+fn a_launch_waits_for_the_saved_marks_and_kept_ones_follow_their_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("a.py");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let store = tmp.path().join("sessions");
+    let mut app = App::new(root.clone()).unwrap();
+    app.session_dir = Some(store.clone());
+    app.editor.open_pinned(&file).unwrap();
+    app.commit_breakpoint_condition(file.clone(), 2, "x > 0");
+    app.save_session_for_next_launch().unwrap();
+
+    let mut app = App::new(root).unwrap();
+    app.session_dir = Some(store);
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+    let launch = |app: &mut App| {
+        let seen = seen.clone();
+        app.launch_with_unsaved_saved(move |app| {
+            seen.set(seen.get() + 1 + app.collect_editor_breakpoints().len());
+        });
+    };
+    app.read_saved_session(false);
+    launch(&mut app);
+    assert_eq!(seen.get(), 0);
+    assert!(app.status.contains("saved breakpoints"), "{}", app.status);
+    app.debug_stop_by_user();
+    launch(&mut app);
+    assert!(poll_saved_session_until_done(&mut app));
+    assert_eq!(seen.get(), 2, "once, with the breakpoint");
+    launch(&mut app);
+    assert_eq!(seen.get(), 4, "at once from here on");
+
+    std::fs::write(&file, "zero\none\ntwo\n").unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.settle_bookmarks();
+    assert_eq!(app.all_breakpoints()[&file][0].line, 3);
+    app.editor.close_tab(0);
+    app.settle_bookmarks();
+    std::fs::write(&file, "zero\none\nother\n").unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.settle_bookmarks();
+    assert!(app.all_breakpoints().is_empty(), "its line is gone");
 }
 
 /// #1049: breakpoints (plain, conditional, hit-count, logpoint, and function)

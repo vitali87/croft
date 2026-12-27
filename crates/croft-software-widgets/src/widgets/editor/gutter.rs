@@ -522,7 +522,7 @@ impl Editor {
                 {
                     let (text, _, _) = self.encoding.decode(&bytes);
                     disk = split_into_lines(&text);
-                    bps = carry_breakpoints(&bps, &self.lines, &disk);
+                    bps = breakpoints_onto_disk(&bps, &self.lines, &disk);
                     &disk
                 } else {
                     &self.lines
@@ -1431,6 +1431,41 @@ pub fn carry_breakpoints(
     }
     out.sort_by_key(|b| b.line);
     out
+}
+
+/// [`carry_breakpoints`] from a buffer onto the file it would replace. An
+/// edited line keeps its breakpoint while a line beside it still reads the
+/// same: without one the file has other code there, for which a condition or
+/// log message was not written.
+pub fn breakpoints_onto_disk(
+    bps: &[crate::session_state::SavedBreakpoint],
+    buffer: &[String],
+    disk: &[String],
+) -> Vec<crate::session_state::SavedBreakpoint> {
+    let map = line_mapper(buffer, disk);
+    let same = |old: Option<usize>, new: Option<usize>| {
+        let line = |lines: &[String], row: Option<usize>| row.and_then(|i| lines.get(i)).cloned();
+        line(buffer, old) == line(disk, new)
+    };
+    let known: Vec<_> = bps
+        .iter()
+        .filter(|bp| {
+            let (Some(old), Some(new)) = (
+                bp.line.checked_sub(1),
+                map(bp.line).and_then(|line| line.checked_sub(1)),
+            ) else {
+                return false;
+            };
+            let before = same(old.checked_sub(1), new.checked_sub(1));
+            let after = same(Some(old + 1), Some(new + 1));
+            // An end of the file is beside every first and last line.
+            same(Some(old), Some(new))
+                || (before && (old > 0 || buffer.len() == 1))
+                || (after && (old + 1 < buffer.len() || buffer.len() == 1))
+        })
+        .cloned()
+        .collect();
+    carry_breakpoints(&known, buffer, disk)
 }
 
 /// The line mapping behind [`shift_bookmark_lines`].

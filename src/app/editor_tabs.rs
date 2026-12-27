@@ -1647,29 +1647,41 @@ impl App {
                     continue;
                 };
                 if let Some(set) = self.closed_breakpoints.get(path) {
-                    claimed.insert(path.clone(), set.clone());
+                    claimed.insert(path.clone(), (set.clone(), None));
                 } else if let Some(source) = self.breakpoint_source(path) {
-                    claimed.insert(path.clone(), source.breakpoints_for_file(path));
+                    let lines = (source.path.as_ref() == Some(path)).then(|| source.lines.clone());
+                    claimed.insert(path.clone(), (source.breakpoints_for_file(path), lines));
                 }
             }
         }
         let mut adopted = false;
         if !claimed.is_empty() {
-            for path in claimed.keys() {
-                self.closed_breakpoints.remove(path);
-            }
+            let kept: std::collections::HashSet<_> = claimed
+                .keys()
+                .filter(|path| self.closed_breakpoints.remove(*path).is_some())
+                .cloned()
+                .collect();
             for ed in self
                 .editor_layout
                 .all_groups_mut(&mut self.editor)
                 .flat_map(|g| &mut g.editors)
             {
                 if !ed.has_non_text_view()
-                    && let Some(path) = ed.path.as_ref()
-                    && !ed.breakpoints.contains_key(path)
-                    && let Some(set) = claimed.get(path)
+                    && let Some(path) = ed.path.clone()
+                    && !ed.breakpoints.contains_key(&path)
+                    && let Some((set, from)) = claimed.get(&path)
                 {
-                    let path = path.clone();
-                    ed.adopt_breakpoints(&path, set);
+                    let set = if let Some(from) = from {
+                        // The other tab's unsaved text may differ.
+                        crate::widgets::editor::carry_breakpoints(set, from, &ed.lines)
+                    } else if kept.contains(&path) {
+                        // The file may have changed since they were kept.
+                        let lines: Vec<_> = ed.lines.iter().map(String::as_str).collect();
+                        crate::session_state::relocate_breakpoints(set, &lines)
+                    } else {
+                        set.clone()
+                    };
+                    ed.adopt_breakpoints(&path, &set);
                     adopted |= ed.breakpoints.contains_key(&path);
                 }
             }
