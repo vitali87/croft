@@ -138,7 +138,10 @@ impl App {
             };
             // The rules behind an extension's language may have changed too.
             let stale = matches!(now, Some(crate::highlight::LangKind::Custom(_)));
-            if now == tab.language() && !stale {
+            if now == tab.language() {
+                if stale {
+                    tab.restart_highlighting();
+                }
                 continue;
             }
             match tab.language_picked_by_hand() {

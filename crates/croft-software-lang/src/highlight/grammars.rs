@@ -864,26 +864,34 @@ struct CustomGrammarEntry {
 
 struct QuerySpec {
     parser: LangKind,
-    text: String,
+    /// The extension's folder and the query's path within it.
+    dir: PathBuf,
+    file: String,
     config: OnceLock<Option<Arc<HighlightConfiguration>>>,
 }
 
 impl QuerySpec {
-    /// Read a regular file within this extension only, even via symlinks.
-    fn read(dir: &Path, decl: &GrammarDecl) -> Option<Self> {
+    /// The query `decl` names. Its file is read by the first highlight pass
+    /// that needs it, on the highlight worker: the table is built while croft
+    /// starts, before anyone has opened such a file.
+    fn declared(dir: &Path, decl: &GrammarDecl) -> Option<Self> {
         let id = super::normalised_language_id(decl.parser.as_deref()?);
-        let parser = super::bundled_language_id(&id)?;
-        let dir = dir.canonicalize().ok()?;
-        let path = dir.join(decl.highlights.as_deref()?).canonicalize().ok()?;
+        Some(Self {
+            parser: super::bundled_language_id(&id)?,
+            dir: dir.to_path_buf(),
+            file: decl.highlights.clone()?,
+            config: OnceLock::new(),
+        })
+    }
+
+    /// Read a regular file within this extension only, even via symlinks.
+    fn read(&self) -> Option<String> {
+        let dir = self.dir.canonicalize().ok()?;
+        let path = dir.join(&self.file).canonicalize().ok()?;
         if !path.starts_with(&dir) || !path.is_file() {
             return None;
         }
-        let text = std::fs::read_to_string(path).ok()?;
-        Some(Self {
-            parser,
-            text,
-            config: OnceLock::new(),
-        })
+        std::fs::read_to_string(path).ok()
     }
 
     fn config(&self) -> Option<Arc<HighlightConfiguration>> {
@@ -892,7 +900,7 @@ impl QuerySpec {
                 let mut cfg = HighlightConfiguration::new(
                     super::language_for(self.parser)?,
                     super::language_label(Some(self.parser)),
-                    &super::standard_captures(&self.text),
+                    &super::standard_captures(&self.read()?),
                     "",
                     "",
                 )
@@ -932,9 +940,27 @@ fn custom_table() -> Arc<CustomGrammarTable> {
         return t.clone();
     }
     // Until startup supplies the enabled set, never load disabled extensions.
-    let built = Arc::new(CustomGrammarTable::default());
-    let mut guard = CUSTOM_TABLE.write().unwrap_or_else(PoisonError::into_inner);
-    guard.get_or_insert(built).clone()
+    Arc::default()
+}
+
+/// [`reload_enabled_grammars`] for a launch: a table that is already there
+/// stays. Which extensions are enabled is the app's to say from then on, and
+/// it recolors the open files with each change, so a language-server restart
+/// must not publish a table of its own.
+pub fn load_enabled_grammars_once(
+    sources: &[(PathBuf, String)],
+    disabled: &std::collections::BTreeSet<String>,
+) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    let loaded = TEST_CUSTOM_TABLE.with(|cell| cell.borrow().is_some());
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let loaded = CUSTOM_TABLE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    if !loaded {
+        reload_enabled_grammars(sources, disabled);
+    }
 }
 
 /// Rebuild the custom-grammar table from extension `(dir, toml_source)` pairs
@@ -971,6 +997,19 @@ fn build_custom_table(
         }
         for g in &m.grammars {
             let id = manifest::intern(&g.id.trim().to_ascii_lowercase());
+            // One owner per language: were a second one to replace it, the
+            // first one's files would be colored and commented by its rules.
+            if table.by_id.contains_key(id) {
+                crate::output::push(
+                    "Extensions",
+                    crate::output::OutputLevel::Warn,
+                    &format!(
+                        "{}: grammar {id:?} is left out: another enabled extension has it",
+                        m.id
+                    ),
+                );
+                continue;
+            }
             let label_src = if g.name.trim().is_empty() {
                 g.id.as_str()
             } else {
@@ -987,7 +1026,7 @@ fn build_custom_table(
                 .first()
                 .filter(|[a, b]| !a.is_empty() && !b.is_empty())
                 .map(|[a, b]| (manifest::intern(a), manifest::intern(b)));
-            let query = QuerySpec::read(ext_dir, g);
+            let query = QuerySpec::declared(ext_dir, g);
             let rules = DeclarativeGrammar::from_decl(g);
             let declarative =
                 (rules.has_rules() || !g.string_delimiters.is_empty()).then(|| Arc::new(rules));

@@ -223,6 +223,17 @@ impl Editor {
         self.recompute_highlights();
     }
 
+    /// The rules behind this tab's language changed: drop what the old ones
+    /// produced, a pass still running included, whose strings and comments
+    /// would otherwise count as current until the next pass lands. The parser
+    /// may be another one too, so its tree goes as well.
+    pub fn restart_highlighting(&mut self) {
+        self.highlight_job = None;
+        self.syntax_tree = None;
+        self.highlight_window = None;
+        self.recompute_highlights();
+    }
+
     /// [`Self::set_language`] for a language the user picked (#1574): the
     /// tab keeps it when `files_associations` change, even when it is the
     /// language the file's name would give it anyway.

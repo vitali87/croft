@@ -701,7 +701,7 @@ impl LspManager {
         // removal or toggle reaches a running manager through
         // `reload_extensions`.
         crate::lsp::languages::reload_with_user_sources(&user_refs);
-        crate::highlight::reload_enabled_grammars(&user_with_dirs, disabled);
+        crate::highlight::load_enabled_grammars_once(&user_with_dirs, disabled);
         let registry = ServerRegistry::with_user_extensions_filtered(&user_refs, disabled);
         let registered_servers = registered_servers_of(&registry);
         let server_languages = registry.server_languages();

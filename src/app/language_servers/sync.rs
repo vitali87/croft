@@ -664,7 +664,11 @@ impl App {
         if self.abandon_format_request() {
             self.complete_pending_save();
         }
-        self.lsp.manager = match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
+        self.lsp.manager = match crate::lsp::LspManager::new_with_disabled(
+            self.workspace_root().to_path_buf(),
+            &self.disabled_extensions,
+            false,
+        ) {
             Ok(m) => {
                 m.configure(&self.scoped_lsp_settings());
                 m.set_extra_roots(self.roots.iter().skip(1).map(Path::to_path_buf).collect());

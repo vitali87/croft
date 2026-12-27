@@ -7,10 +7,10 @@ use crate::theme::SyntaxPalette;
 use crate::ts_pack::*;
 
 mod grammars;
-pub use grammars::reload_enabled_grammars;
 #[cfg(test)]
 use grammars::reload_user_grammars;
 pub use grammars::{custom_block_comment, custom_line_comment};
+pub use grammars::{load_enabled_grammars_once, reload_enabled_grammars};
 
 /// Order matters: the index assigned by `HighlightConfiguration::configure`
 /// is the same as the index into this slice and into `HIGHLIGHT_STYLES`.
@@ -5096,7 +5096,36 @@ highlights = "colors.scm"
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, &path).unwrap();
         reload_user_grammars(&sources);
-        assert_eq!(lang_for_extension("invoice"), None);
+        let kind = lang_for_extension("invoice").unwrap();
+        let (lines, _) =
+            highlight_text_with_palette(&mut LangRegistry::new(), kind, src, &[0], &palette);
+        assert!(
+            lines[0].is_empty(),
+            "a query outside the folder is not used"
+        );
+        reload_user_grammars(&[]);
+    }
+
+    /// Two extensions cannot share a language: the first one keeps it, with
+    /// its own comment marks, and a language-server restart changes neither.
+    #[test]
+    fn a_language_has_one_owner_and_a_later_launch_table_is_ignored() {
+        let source = |id: &str, ext: &str, mark: &str| {
+            let toml = format!(
+                "id = \"{id}\"\nname = \"X\"\napi_version = 1\n[[grammars]]\nid = \"invoice\"\n\
+                 extensions = [\"{ext}\"]\nkeywords = [\"due\"]\nline_comments = [\"{mark}\"]\n"
+            );
+            (std::path::PathBuf::from(id), toml)
+        };
+        let both = [source("one", "inv", "#"), source("two", "invc", ";")];
+        reload_user_grammars(&both);
+        assert_eq!(lang_for_extension("inv"), Some(LangKind::Custom("invoice")));
+        assert_eq!(lang_for_extension("invc"), None);
+        assert_eq!(custom_line_comment("invoice"), Some("#"));
+        load_enabled_grammars_once(&both[1..], &Default::default());
+        assert_eq!(custom_line_comment("invoice"), Some("#"));
+        reload_enabled_grammars(&both, &["one".to_owned()].into());
+        assert_eq!(custom_line_comment("invoice"), Some(";"));
         reload_user_grammars(&[]);
     }
 
