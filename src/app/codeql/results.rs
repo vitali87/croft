@@ -248,17 +248,22 @@ impl App {
 
     /// A source file a CodeQL result names, on this machine: the path
     /// itself, else its copy in an extracted source archive or in a
-    /// database's `src` folder, which both mirror the original paths.
+    /// database's `src` folder, which both mirror the original paths. Of the
+    /// extractions, the one added last goes first: an earlier one of the same
+    /// database is of an archive replaced since.
     pub(in crate::app) fn codeql_source_file(&self, path: &Path) -> Option<PathBuf> {
         if path.is_file() {
             return Some(path.to_path_buf());
         }
         let rel = path.strip_prefix("/").unwrap_or(path);
-        let extracted = std::fs::read_dir(Self::codeql_source_cache_dir())
+        let mut extracted: Vec<_> = std::fs::read_dir(Self::codeql_source_cache_dir())
             .into_iter()
             .flatten()
             .flatten()
-            .map(|e| e.path());
+            .map(|e| (e.metadata().and_then(|meta| meta.modified()).ok(), e.path()))
+            .collect();
+        extracted.sort_by(|a, b| b.cmp(a));
+        let extracted = extracted.into_iter().map(|(_, path)| path);
         let src = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path())
             .databases
             .into_iter()
