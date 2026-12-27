@@ -6194,6 +6194,10 @@ pub fn run(
             let spent = held && folders_saved.is_ok();
             app.adopt_handoff_marks(session_path.clone(), &state, !spent);
             if let Err(e) = folders_saved {
+                if held {
+                    // The tabs are back, so only the layout is still owed.
+                    let _ = state.without_unsaved_text().save(session_path);
+                }
                 app.status = format!(
                     "Could not save the open folders ({e:#}); the session is kept at {}",
                     session_path.display()
