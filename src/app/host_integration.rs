@@ -709,6 +709,7 @@ impl App {
         #[cfg(not(test))]
         match crate::update_watch::SelfInstall::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
+            env!("CARGO_PKG_NAME"),
             self_install_log_path(),
         ) {
             Ok(install) => self.self_install = Some(install),
@@ -1517,9 +1518,11 @@ pub(super) fn yield_to_pinentry(
         LeaveAlternateScreen,
     )?;
     terminal.show_cursor()?;
+    let interrupts = crate::git::signing::Interrupts::catch();
     disable_raw_mode()?;
-    request.grant_and_wait();
+    request.grant_and_wait(&interrupts);
     enable_raw_mode()?;
+    drop(interrupts);
     let out = terminal.backend_mut();
     out.write_all(&takeover_mode_seq())?;
     if app.kitty_keys {

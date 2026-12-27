@@ -298,11 +298,13 @@ fn installed_kernels() -> Vec<crate::notebook_kernel::KernelSpec> {
             name: "ir".into(),
             display: "R".into(),
             language: "R".into(),
+            python: None,
         },
         crate::notebook_kernel::KernelSpec {
             name: "python3".into(),
             display: "Python 3 (ipykernel)".into(),
             language: "python".into(),
+            python: None,
         },
     ]
 }
@@ -523,7 +525,6 @@ fn notebook_kernel_recovers_from_start_error_exit_and_restart() {
     drop(requests);
     app.run_command(Command::NotebookRestart);
     assert_eq!(started.borrow().len(), 2, "a new kernel starts");
-    assert!(app.editor.notebook_running.is_empty());
     assert_eq!(app.status, "Starting kernel…");
 
     // 3) Unexpected bridge exit after Ready forgets the kernel and frees cells.
@@ -535,6 +536,7 @@ fn notebook_kernel_recovers_from_start_error_exit_and_restart() {
         })
         .unwrap();
     app.poll_notebook_kernels();
+    assert!(app.editor.notebook_running.is_empty());
     app.run_command(Command::NotebookRunAll);
     assert_eq!(app.editor.notebook_running, [0]);
     started.borrow()[1].1.send(Event::Exited).unwrap();
@@ -1407,10 +1409,17 @@ fn notebook_pending_undo_guard_finished_display_remap_and_kernel_dirty() {
             name: String::from("py312"),
             display: String::from("Python 3.12"),
             language: String::from("python"),
+            python: Some(PathBuf::from("python3")),
         }],
         None,
     ));
     app.choose_notebook_kernel("py312");
+    // #1373: later starts stay on the Python it was found with, too.
+    assert_eq!(
+        app.picked_kernel_host(&path, "py312"),
+        Some(Path::new("python3"))
+    );
+    assert_eq!(app.picked_kernel_host(&path, "ir"), None);
     // Revert inline draft back to original source: kernelspec change must
     // keep the tab dirty!
     app.notebook_history(false);
@@ -1719,4 +1728,18 @@ fn notebook_split_committed_dirty_edit_is_preserved_and_retires_positional_targe
         app.editor.dirty,
         "clean inline editor synced with an unsaved split edit must remain dirty"
     );
+}
+
+/// #1373: a notebook runs on the Python of the workspace folder it is in, not
+/// the primary one's.
+#[test]
+fn a_notebook_belongs_to_its_own_workspace_folder() {
+    let primary = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let folder = second.path().canonicalize().unwrap();
+    let mut app = App::new(primary.path().to_path_buf()).unwrap();
+    app.add_workspace_folder(folder.clone());
+    assert_eq!(app.notebook_root(&folder.join("sub/a.ipynb")), folder);
+    let elsewhere = Path::new("/elsewhere/a.ipynb");
+    assert_eq!(app.notebook_root(elsewhere), app.workspace_root());
 }

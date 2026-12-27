@@ -613,25 +613,30 @@ def _declares_a_module(toks):
     )
 
 
-def _cargo_roots(commit, cwd):
-    """The crate roots `Cargo.toml` names with a `path` or `build` key,
-    and None when it cannot be read."""
-    text = git("show", f"{commit}:Cargo.toml", cwd=cwd, allow_missing_path=True)
-    if not text:
-        return []
-    try:
-        manifest = tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
-        return [None]
+def _cargo_roots(commit, cwd, manifests=("Cargo.toml",)):
+    """The crate roots Cargo.toml manifests name with a `path` or `build` key,
+    and None when one cannot be read."""
     found = []
-    for key in CARGO_TARGETS:
-        targets = manifest.get(key, [])
-        for target in targets if isinstance(targets, list) else [targets]:
-            if isinstance(target, dict) and "path" in target:
-                found.append(_resolved("", target["path"]) if isinstance(target["path"], str) else None)
-    build = manifest.get("package", {}).get("build")
-    if isinstance(build, str):
-        found.append(_resolved("", build))
+    for manifest_path in manifests:
+        text = git("show", f"{commit}:{manifest_path}", cwd=cwd, allow_missing_path=True)
+        if not text:
+            continue
+        try:
+            manifest = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            found.append(None)
+            continue
+        base_dir = posixpath.dirname(manifest_path)
+        for key in CARGO_TARGETS:
+            targets = manifest.get(key, [])
+            for target in targets if isinstance(targets, list) else [targets]:
+                if isinstance(target, dict) and "path" in target:
+                    found.append(
+                        _resolved(base_dir, target["path"]) if isinstance(target["path"], str) else None
+                    )
+        build = manifest.get("package", {}).get("build")
+        if isinstance(build, str):
+            found.append(_resolved(base_dir, build))
     return found
 
 
@@ -643,8 +648,9 @@ def module_loaders(rev, cwd=None):
     not be pinned down, whether some file embedding could not)`.
 
     Roots are the files that find their children beside them: `src/main.rs`,
-    `src/lib.rs`, `build.rs`, `src/bin/*.rs`, `src/bin/*/main.rs`, any target
-    `Cargo.toml` names, and every file a top-level `#[path] mod x;` loads.
+    `src/lib.rs`, `build.rs`, `src/bin/*.rs`, `src/bin/*/main.rs`, the same
+    conventional roots under each `crates/<pkg>/` workspace member, any target
+    their `Cargo.toml` names, and every file a top-level `#[path] mod x;` loads.
     Every Rust file in the tree is read for these, and so is every file a
     `#[path]` loads, whatever its name; a non-Rust file can otherwise take
     part only through an `include!`, which counts as unknown.
@@ -666,8 +672,18 @@ def _module_loaders(commit, cwd):
         if meta.split(" ", 1)[0] == "120000":
             links.add(name)
     roots = [p for p in ("src/main.rs", "src/lib.rs", "build.rs") if p in tree]
-    roots += [p for p in tree if re.fullmatch(r"src/bin/[^/]+\.rs|src/bin/[^/]+/main\.rs", p)]
-    roots += _cargo_roots(commit, cwd)
+    roots += [
+        p
+        for p in tree
+        if re.fullmatch(
+            r"(?:crates/[^/]+/)?(?:src/(?:lib|main)\.rs|build\.rs|src/bin/[^/]+\.rs|src/bin/[^/]+/main\.rs)",
+            p,
+        )
+    ]
+    manifests = tuple(
+        sorted(p for p in tree if p == "Cargo.toml" or re.fullmatch(r"crates/[^/]+/Cargo\.toml", p))
+    )
+    roots += _cargo_roots(commit, cwd, manifests or ("Cargo.toml",))
     folders, names = [], []
     # Every Rust file, read whole: a text search that picks candidates first
     # misses a comment between tokens (`path /* x */ = "helper.rs"`), which
@@ -768,15 +784,18 @@ def declared_for_tests_only(rev, path, cwd=None):
     hide one, and a string or comment cannot fake one.
     """
     parts = Path(path).parts
-    if len(parts) < 2 or parts[0] != "src" or not path.endswith(".rs"):
+    in_root_src = len(parts) >= 2 and parts[0] == "src"
+    in_member_src = len(parts) >= 4 and parts[0] == "crates" and parts[2] == "src"
+    if (not in_root_src and not in_member_src) or not path.endswith(".rs"):
         return False
+    min_mod_parts = 3 if in_root_src else 5
     roots, folders, names, unknown_load, unknown_embed = module_loaders(rev, cwd=cwd)
     if unknown_load or unknown_embed or path in roots or Path(path).name in names:
         return False
     if any(_under(path, folder) for folder in folders):
         return False
     if parts[-1] == "mod.rs":
-        if len(parts) < 3:
+        if len(parts) < min_mod_parts:
             return False
         name, home = parts[-2], "/".join(parts[:-2])
     else:

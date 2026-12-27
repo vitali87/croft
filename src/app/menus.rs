@@ -24,6 +24,8 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::Cut(_) => Some("⌘X"),
         MenuAction::Copy(_) => Some("⌘C"),
         MenuAction::Paste(_) => Some("⌘V"),
+        MenuAction::ExplorerUndo => Some("⌘Z"),
+        MenuAction::ExplorerRedo => Some("⌘⇧Z"),
         MenuAction::Rename(_) => Some("⌘R"),
         MenuAction::MakeRoot(_) => Some("⌘/"),
         MenuAction::AddWorkspaceFolder => None,
@@ -154,9 +156,9 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         | MenuAction::CommitAction { .. }
         | MenuAction::ToggleExplorerView(_)
         | MenuAction::SetMinimapSide(_)
-        | MenuAction::SetLanguage(_)
         | MenuAction::SetLineEnding(_)
         | MenuAction::SetEncoding(_)
+        | MenuAction::SaveWithEncoding(_)
         | MenuAction::SetIndentStyle(_) => None,
         // Copy Permalink and Open on Remote (#1610): their palette commands
         // carry no chord either.
@@ -183,6 +185,8 @@ pub(super) fn menu_action_command(
     use crate::widgets::command_palette::Command as Cmd;
     Some(match action {
         MenuAction::ClearTerminal(_) => Cmd::TerminalClear,
+        MenuAction::ExplorerUndo => Cmd::ExplorerUndo,
+        MenuAction::ExplorerRedo => Cmd::ExplorerRedo,
         MenuAction::RenameTerminal(_) => Cmd::TerminalRename,
         MenuAction::TerminalQuickSelect => Cmd::TerminalQuickSelect,
         MenuAction::TerminalCopyMode => Cmd::TerminalCopyMode,
@@ -1303,6 +1307,8 @@ impl App {
                 };
             }
             MenuAction::Paste(dest) => self.paste_into(dest),
+            MenuAction::ExplorerUndo => self.undo_explorer_op(),
+            MenuAction::ExplorerRedo => self.redo_explorer_op(),
             MenuAction::SelectForCompare(path) => {
                 let label = path
                     .file_name()
@@ -1650,10 +1656,6 @@ impl App {
             }
             MenuAction::ToggleMinimap => self.toggle_minimap(),
             MenuAction::SetMinimapSide(side) => self.set_minimap_side(side),
-            MenuAction::SetLanguage(lang) => {
-                self.editor.pick_language(lang);
-                self.status = format!("Language Mode: {}", self.editor.language_label());
-            }
             MenuAction::SetLineEnding(eol) => {
                 self.editor.set_line_ending(eol);
                 self.status = format!("End of Line: {}", eol.label());
@@ -1669,10 +1671,10 @@ impl App {
                     // Deliberately NOT "save first": the buffer may be showing
                     // mojibake precisely because it was decoded wrongly, and
                     // saving writes those replacement characters over the
-                    // original bytes. Undoing is the one route that loses
-                    // nothing on either side.
+                    // original bytes. Save with Encoding or Undo are the safe
+                    // routes.
                     self.status = String::from(
-                        "Reopen with Encoding replaces the buffer from disk. Undo your unsaved changes first (Cmd+Z), or copy them elsewhere.",
+                        "Reopen with Encoding replaces the buffer from disk. Use Save with Encoding to keep your edits, or undo them first (Cmd+Z).",
                     );
                 } else {
                     match self.editor.reopen_with_encoding(enc) {
@@ -1680,6 +1682,9 @@ impl App {
                         Err(e) => self.status = format!("Reopen failed: {e}"),
                     }
                 }
+            }
+            MenuAction::SaveWithEncoding(enc) => {
+                self.save_with_encoding(enc);
             }
             MenuAction::SetIndentStyle(style) => {
                 self.editor.set_indent_style(style);
@@ -1768,27 +1773,121 @@ impl App {
         });
     }
 
-    /// Status-bar "Change Language Mode" picker. Editor-level only: it re-runs
-    /// tree-sitter highlighting / indentation / comment rules under the chosen
-    /// grammar. The LSP stays routed by file extension.
-    pub(super) fn open_status_language_menu(&mut self, col: u16, row: u16) {
+    /// Apply a manual Language Mode override (#1066): re-highlight under the
+    /// chosen grammar, clear stale LSP decorations, and re-sync the document
+    /// on the new language's server (or close it on the old one for Plain Text).
+    /// The mode is the file's, as in VS Code: every split showing it follows,
+    /// since the file is open on one server at a time.
+    pub(super) fn set_editor_language(&mut self, id: &str) {
+        // The server holds a proposal's text for this file while an approval
+        // check reads it (#347). Closing it there would end the check's hold
+        // with the proposal still on the server.
+        if let Some(check) = self.approval_check.as_ref()
+            && self.editor.path.as_ref() == Some(&check.path)
+        {
+            self.status =
+                String::from("Language Mode waits: an approval check is reading this file");
+            return;
+        }
+        let old_mode = self.editor.language();
+        let was_manual = self.editor.language_picked_by_hand();
+        let prev_lsp = tab_lsp_language(&self.editor);
+        match id {
+            "auto" => {
+                let lang = self.editor.path.as_deref().and_then(|path| {
+                    crate::highlight::lang_for_path_and_first_line(
+                        path,
+                        self.editor.lines.first().map(String::as_str),
+                    )
+                });
+                self.editor.set_language(lang);
+            }
+            "plaintext" => self.editor.pick_language(None),
+            _ => {
+                let Some(lang) = crate::highlight::lang_for_language_id(id) else {
+                    return;
+                };
+                self.editor.pick_language(Some(lang));
+            }
+        }
+        let (mode, by_hand) = (
+            self.editor.language(),
+            self.editor.language_picked_by_hand(),
+        );
+        if let Some(path) = self.editor.path.clone() {
+            for tab in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|group| group.editors.iter_mut())
+                .filter(|tab| tab.path.as_ref() == Some(&path) && !tab.has_non_text_view())
+                .filter(|tab| (tab.language(), tab.language_picked_by_hand()) != (mode, by_hand))
+            {
+                if by_hand {
+                    tab.pick_language(mode);
+                } else {
+                    tab.set_language(mode);
+                }
+            }
+        }
+        self.status = format!("Language Mode: {}", self.editor.language_label());
+        let next_lsp = tab_lsp_language(&self.editor);
+        if old_mode != self.editor.language() || prev_lsp != next_lsp {
+            // The outline key normally changes on an edit. A switch of
+            // language can leave both the path and edit sequence unchanged.
+            self.outline_synced = None;
+            self.outline_parsed_for = None;
+            self.outline_parse = None;
+            self.outline.clear();
+        }
+        if prev_lsp == next_lsp {
+            // Pinning the detected language (or releasing it) still affects
+            // the next extension reload. Re-send the mode without a close.
+            if was_manual != self.editor.language_picked_by_hand()
+                && let Some(path) = self.editor.path.as_ref()
+            {
+                self.lsp.last_seen.remove(path);
+                self.sync_lsp();
+            }
+        } else if let Some(path) = self.editor.path.clone() {
+            self.retire_language_route(&path);
+            self.sync_lsp();
+        }
+    }
+
+    /// Filterable "Change Language Mode" picker (#1066), opened from either
+    /// the status-bar language segment or the `Change Language Mode` palette
+    /// command.
+    pub(super) fn open_language_mode_picker(&mut self) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
         let check = |on: bool| if on { "\u{2713} " } else { "  " };
         let current = self.editor.language();
-        let mut items = vec![MenuEntry::Item {
+        let mut rows = vec![ListRow {
+            id: String::from("plaintext"),
             label: format!("{}Plain Text", check(current.is_none())),
-            action: MenuAction::SetLanguage(None),
         }];
+        let mut selected = 0usize;
         for &lang in crate::widgets::editor::SELECTABLE_LANGUAGES {
-            items.push(MenuEntry::Item {
+            if current == Some(lang) {
+                selected = rows.len();
+            }
+            rows.push(ListRow {
+                id: crate::widgets::editor::language_scope_id(Some(lang)).to_string(),
                 label: format!(
                     "{}{}",
                     check(current == Some(lang)),
                     crate::highlight::language_label(Some(lang))
                 ),
-                action: MenuAction::SetLanguage(Some(lang)),
             });
         }
-        self.open_status_menu(col, row, items);
+        if self.editor.language_picked_by_hand() {
+            rows.push(ListRow {
+                id: String::from("auto"),
+                label: String::from("  Auto Detect"),
+            });
+        }
+        let mut picker = ListPicker::new(ListPurpose::LanguageMode, "Change Language Mode", rows);
+        picker.selected = selected;
+        self.open_list_picker(picker, "No languages available");
     }
 
     /// Status-bar EOL picker (LF / CRLF). Converts on the next save.
@@ -1809,9 +1908,9 @@ impl App {
         self.open_status_menu(col, row, items);
     }
 
-    /// Status-bar "Reopen with Encoding" picker over a common set; selecting one
-    /// re-decodes the file (and re-encodes it on the next save).
-    pub(super) fn open_status_encoding_menu(&mut self, col: u16, row: u16) {
+    /// Encoding entries for either "Reopen with Encoding" or "Save with
+    /// Encoding" over the common encoding set (#1088).
+    fn encoding_menu_entries(&self, save: bool) -> Vec<MenuEntry> {
         use encoding_rs::{
             BIG5, EUC_JP, EUC_KR, GBK, KOI8_R, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1251,
             WINDOWS_1252,
@@ -1831,14 +1930,46 @@ impl App {
             EUC_KR,
             KOI8_R,
         ];
-        let items = encs
-            .iter()
+        encs.iter()
             .map(|&enc| MenuEntry::Item {
                 label: format!("{}{}", check(std::ptr::eq(enc, cur)), enc.name()),
-                action: MenuAction::SetEncoding(enc),
+                action: if save {
+                    MenuAction::SaveWithEncoding(enc)
+                } else {
+                    MenuAction::SetEncoding(enc)
+                },
             })
-            .collect();
+            .collect()
+    }
+
+    /// Status-bar "Change File Encoding" picker (VS Code's two-step action
+    /// menu): offers both "Reopen with Encoding" and "Save with Encoding"
+    /// (#1088).
+    pub(super) fn open_status_encoding_menu(&mut self, col: u16, row: u16) {
+        let items = vec![
+            MenuEntry::Submenu {
+                label: String::from("Reopen with Encoding"),
+                items: self.encoding_menu_entries(false),
+            },
+            MenuEntry::Submenu {
+                label: String::from("Save with Encoding"),
+                items: self.encoding_menu_entries(true),
+            },
+        ];
         self.open_status_menu(col, row, items);
+    }
+
+    /// Open either "Reopen with Encoding" (`save == false`) or "Save with
+    /// Encoding" (`save == true`) from the Command Palette over the editor
+    /// (#1088).
+    pub(super) fn open_palette_encoding_menu(&mut self, save: bool) {
+        if self.editor.has_non_text_view() {
+            self.status = String::from("Change File Encoding works on text tabs");
+            return;
+        }
+        let items = self.encoding_menu_entries(save);
+        let body = self.editor.last_body;
+        self.open_status_menu(body.x.saturating_add(4), body.y.saturating_add(2), items);
     }
 
     /// Go to Line, opened by clicking the status bar's `Ln X, Col Y` readout.
