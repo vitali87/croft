@@ -2526,7 +2526,6 @@ impl App {
         }
         self.reset_explorer_history();
         self.tree.remove_root(&path);
-        self.source_holds.retain(|(root, _)| *root != path);
         // A pending listing was prepared with the old folder set.
         self.cancel_workspace_load();
         self.forget_refactorings_under(&path);

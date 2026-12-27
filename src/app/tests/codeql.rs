@@ -1113,7 +1113,7 @@ fn codeql_database_upgrade_and_cache_cleanup_jobs() {
 
 /// #578: "CodeQL: Add Database Source to Workspace" adds a `src` folder
 /// directly, extracts `src.zip` once into croft's cache (again when `src.zip`
-/// changes, dropping stale ones long unused), and reports bare databases.
+/// changes), and reports bare databases.
 #[test]
 fn a_codeql_databases_source_is_added_to_the_workspace() {
     use crate::widgets::command_palette::Command;
@@ -1187,20 +1187,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         assert!(has_root(&app, &extracted));
         assert!(extracted.join("mine.txt").exists());
 
-        // Replacing `src.zip` extracts afresh.
-        let prefix = crate::codeql_db::source_cache_prefix(&zip_db.canonicalize().unwrap());
-        assert!(
-            extracted
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(&prefix),
-            "precondition"
-        );
-        let linked = tmp.join("not-in-the-cache");
-        std::fs::create_dir(&linked).unwrap();
-        let link = App::codeql_source_cache_dir().join(format!("{prefix}link"));
-        std::os::unix::fs::symlink(&linked, link).unwrap();
+        // Replacing `src.zip` extracts afresh and leaves the earlier one.
         app.remove_workspace_folder(extracted.canonicalize().unwrap());
         write_zip(
             &zip_db.join("src.zip"),
@@ -1221,47 +1208,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
             "package main // v2\n"
         );
         assert!(has_root(&app, &fresh));
-        assert!(extracted.is_dir(), "it was open a moment ago");
-
-        // Long unused, it goes the next time, also when nothing is added, but
-        // not while a croft has it open, nor what a link in the cache leads to.
-        let age = |path: &Path| {
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86_400);
-            std::fs::File::open(path)
-                .and_then(|folder| folder.set_modified(old))
-                .unwrap();
-        };
-        let again = |app: &mut App| {
-            age(&extracted);
-            app.set_sidebar_view(SidebarView::CodeQL);
-            app.focus = Pane::Tree;
-            select_codeql_database(app, 1);
-            app.handle_codeql_key(w);
-            app.settle_workspace_load();
-            assert_eq!(
-                app.status,
-                "The source of CodeQL database zipped is already in the workspace"
-            );
-        };
-        age(&linked);
-        let mut launched = App::new(extracted.join("proj")).unwrap();
-        let budget = std::time::Duration::from_secs(5);
-        crate::test_budget::await_spawned(budget, "the launch's lock", || {
-            launched.poll_workspace_load();
-            launched.launch_hold.is_none()
-        });
-        assert_eq!(launched.source_holds.len(), 1);
-        again(&mut app);
-        assert!(extracted.is_dir(), "open in another croft");
-        drop(launched);
-        // A program another test starts holds a copy of the lock until it runs.
-        crate::test_budget::await_spawned(budget, "the old extraction's deletion", || {
-            if extracted.exists() {
-                again(&mut app);
-            }
-            !extracted.exists()
-        });
-        assert!(linked.is_dir());
+        assert!(extracted.is_dir(), "it may be open in another window");
 
         select_codeql_database(&mut app, 2);
         app.handle_codeql_key(w);

@@ -2227,11 +2227,6 @@ pub struct App {
     workspace_loader: workspace_load::Loader,
     workspace_load: Option<workspace_load::WorkspaceLoad>,
     lane_launches: Vec<agents_collab::LaneLaunch>,
-    /// Keeps the extracted CodeQL sources open here from being deleted by
-    /// any croft, by the root that is one or lies in one.
-    source_holds: Vec<(PathBuf, codeql::SourceHold)>,
-    /// The same for the root croft was launched in, on its way.
-    launch_hold: Option<crate::jobs::Job<(PathBuf, Option<codeql::SourceHold>)>>,
     /// Opened explicitly, never inferred by scanning a folder (#1425).
     workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
@@ -4414,8 +4409,6 @@ impl App {
             test_root_pending: None,
             workspace_loader: workspace_load::loader(),
             lane_launches: Vec::new(),
-            source_holds: Vec::new(),
-            launch_hold: None,
             workspace_load: None,
             workspace_file: None,
             git_head_oids: std::collections::BTreeMap::new(),
@@ -4977,14 +4970,6 @@ impl App {
         if !cfg!(test) {
             app.kick_python_interpreter_discovery_for(&root);
         }
-        // Looked up on a thread of its own: the folder may be on a slow mount.
-        let held = root.clone();
-        app.launch_hold =
-            crate::jobs::Job::spawn("source-hold", crate::jobs::Start::Now, move || {
-                let hold = codeql::SourceHold::keep(&held);
-                (held, hold)
-            })
-            .ok();
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
         Ok(app)
