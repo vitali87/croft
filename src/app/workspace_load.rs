@@ -489,41 +489,68 @@ impl App {
     /// that is not known to be a real folder: a link can be pointed at an
     /// extraction at any time. Each moves away first, here where roots are
     /// opened and closed, so no workspace can open one that is being deleted.
+    /// [`delete_moved`] then looks at the roots again.
     pub(super) fn drop_outdated_sources(&mut self, outdated: OutdatedSources) {
         let open = self.roots.as_slice();
         if !open.iter().all(|root| outdated.real_roots.contains(root)) {
             return;
         }
-        let moved: Vec<PathBuf> = outdated
+        let moved: Vec<Moved> = outdated
             .folders
             .into_iter()
             .filter(|path| !open.iter().any(|root| root.starts_with(path)))
             .filter_map(|path| {
                 // Moved already by a croft that ended before it was deleted.
                 if path.extension().is_some_and(|ext| ext == "outdated") {
-                    return Some(path);
+                    return Some(Moved {
+                        away: path,
+                        from: None,
+                    });
                 }
+                // Its own name each time: one moved before may still be there.
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
                 let mut name = path.file_name()?.to_os_string();
-                name.push(".outdated");
+                name.push(format!(".{}-{id}.outdated", std::process::id()));
                 let away = path.with_file_name(name);
-                std::fs::rename(&path, &away).ok().map(|()| away)
+                std::fs::rename(&path, &away).ok()?;
+                Some(Moved {
+                    away,
+                    from: Some(path),
+                })
             })
             .collect();
-        remove_in_background(moved);
+        if moved.is_empty() {
+            return;
+        }
+        // What croft's exit cuts short is swept the next time.
+        let open = open.to_vec();
+        let _ = std::thread::Builder::new()
+            .name(String::from("remove-folders"))
+            .spawn(move || delete_moved(moved, &open));
     }
 }
 
-/// Delete `folders` on a thread of their own. What croft's exit cuts short is
-/// swept the next time their owner looks for leftovers.
-fn remove_in_background(folders: Vec<PathBuf>) {
-    if folders.is_empty() {
-        return;
+/// An outdated extraction under the name it waits for its deletion with.
+struct Moved {
+    away: PathBuf,
+    /// The name it had, unless an earlier run moved it.
+    from: Option<PathBuf>,
+}
+
+/// Delete extractions that were moved away, unless one of the `open` roots,
+/// all real folders when they were opened, no longer is one. Another program
+/// may have put a link into an extraction in its place. That link leads
+/// nowhere since the move, and none made later can lead there, so this look
+/// cannot come too early: everything moves back and stays.
+fn delete_moved(moved: Vec<Moved>, open: &[PathBuf]) {
+    let real = |root: &PathBuf| root.canonicalize().is_ok_and(|path| path == *root);
+    let unchanged = open.iter().all(real);
+    for Moved { away, from } in moved {
+        if unchanged {
+            let _ = std::fs::remove_dir_all(away);
+        } else if let Some(from) = from {
+            let _ = std::fs::rename(away, from);
+        }
     }
-    let _ = std::thread::Builder::new()
-        .name(String::from("remove-folders"))
-        .spawn(move || {
-            for folder in folders {
-                let _ = std::fs::remove_dir_all(folder);
-            }
-        });
 }
