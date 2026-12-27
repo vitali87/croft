@@ -239,7 +239,7 @@ pr	file	kind	impl	name
 26	editor_tabs	fn	-	bulk_close_status
 0		struct	-	ClosedTerminal
 7	runners	type	-	PendingTestDebug
-7	runners	type	-	PendingCargoLaunch
+7	runners	type	-	PendingProgramLaunch
 7	runners	enum	-	LastTestRun
 0		struct	-	RunningStatus
 24	terminal_panes	fn	impl RunningStatus	new
@@ -911,7 +911,7 @@ pr	file	kind	impl	name
 5	debugger	fn	impl App	debug_named_test_now
 5	debugger	fn	impl App	start_test_binary_build
 5	debugger	fn	impl App	start_cargo_program_build
-5	debugger	fn	impl App	drain_pending_cargo_launch
+5	debugger	fn	impl App	drain_pending_program_launch
 5	debugger	fn	impl App	drain_pending_test_debug
 5	debugger	fn	impl App	launch_lldb_test_debug
 7	runners	fn	impl App	discover_tests

@@ -58,6 +58,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.sync_approval_check",
     "app.persist_agent_ledger",
     "app.poll_notebook_kernels",
+    "app.poll_python_interpreters",
     "app.drain_ports_and_poll",
     "app.poll_session_presence",
     "app.poll_session_typing",
@@ -170,7 +171,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_debug_setups",
     "app.test_worker.drain",
     "app.drain_pending_test_debug",
-    "app.drain_pending_cargo_launch",
+    "app.drain_pending_program_launch",
     "app.say_why_test_runs_ended",
     "app.sync_coverage",
     "app.tick_test_watch",
@@ -198,6 +199,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "crate::lsp::install::take_status",
     "crate::lsp::install::take_just_installed",
     "app.lsp.manager.as_ref",
+    "app.editor_layout.all_groups",
     "app.lsp.last_seen.retain",
 ];
 

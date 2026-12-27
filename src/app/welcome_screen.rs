@@ -10,7 +10,11 @@ struct PendingTour(Option<PathBuf>);
 impl Drop for PendingTour {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = crate::tour::remove_scratch(&path);
+            // Dropped where a load is cancelled or replaced, on the UI thread.
+            // A folder this cannot delete is swept before the next tour.
+            let _ = std::thread::Builder::new()
+                .name(String::from("tour-scratch"))
+                .spawn(move || crate::tour::remove_scratch(&path));
         }
     }
 }

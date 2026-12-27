@@ -1669,7 +1669,11 @@ impl App {
             let path = e.path.as_ref()?;
             (!e.has_non_text_view()
                 && !e.language_picked_by_hand()
-                && e.language() == crate::highlight::lang_for_path(path))
+                && e.language()
+                    == crate::highlight::lang_for_path_and_first_line(
+                        path,
+                        e.lines.first().map(String::as_str),
+                    ))
             .then(|| path.clone())
         };
         let following: Vec<PathBuf> = self
@@ -1682,7 +1686,7 @@ impl App {
             .lsp
             .last_seen
             .keys()
-            .map(|p| (p.clone(), crate::lsp::manager::path_to_language(p)))
+            .map(|p| (p.clone(), self.lsp_language_for_path(p)))
             .collect();
         let empty = std::collections::BTreeMap::new();
         for gone in self
@@ -1699,7 +1703,7 @@ impl App {
         self.files_associations_roots = roots;
         let mut dropped_any = false;
         for (path, before) in servers_before {
-            if crate::lsp::manager::path_to_language(&path) == before {
+            if self.lsp_language_for_path(&path) == before {
                 continue;
             }
             if let Some(lsp) = self.lsp.manager.as_ref() {
@@ -1722,7 +1726,10 @@ impl App {
             let Some(path) = e.path.clone().filter(|p| following.contains(p)) else {
                 continue;
             };
-            let lang = crate::highlight::lang_for_path(&path);
+            let lang = crate::highlight::lang_for_path_and_first_line(
+                &path,
+                e.lines.first().map(String::as_str),
+            );
             if lang != e.language() {
                 e.set_language(lang);
             }
@@ -1850,6 +1857,7 @@ impl App {
             self.codeql_jobs.cli_setting = p.codeql_cli_path.clone();
             self.resolve_codeql_cli();
         }
+        self.apply_python_interpreter_setting(p);
         // Live like every other pref here (#363): editing a group in
         // config.json takes effect on the next fleet run without a restart.
         self.fleet_groups = p.fleet_groups.clone();

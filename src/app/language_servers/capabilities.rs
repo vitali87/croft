@@ -11,13 +11,30 @@ impl App {
         self.editor_language_supports(crate::lsp::LspManager::language_supports_call_hierarchy)
     }
 
-    /// The language the current editor file's name or extension maps to, if
-    /// any.
+    /// The effective LSP language for the active editor tab (manual Language
+    /// Mode override, `files_associations`, filename, extension or shebang,
+    /// #1066).
     pub(in crate::app) fn editor_language(&self) -> Option<crate::lsp::Language> {
-        self.editor
-            .path
-            .as_deref()
-            .and_then(crate::lsp::Language::from_path)
+        tab_lsp_language(&self.editor)
+    }
+
+    /// Use the editor's choice for an open file, including a deliberate
+    /// Plain Text choice. Only a file without a tab falls back to its path.
+    pub(in crate::app) fn lsp_language_for_path(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<crate::lsp::Language> {
+        if self.editor.path.as_deref() == Some(path) {
+            return self.editor_language();
+        }
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.iter_tabs())
+            .find(|tab| tab.path.as_deref() == Some(path))
+            .map_or_else(
+                || crate::lsp::manager::path_to_language(path),
+                tab_lsp_language,
+            )
     }
 
     /// Whether the current editor file's language server reports support

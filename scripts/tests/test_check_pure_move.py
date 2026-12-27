@@ -747,8 +747,13 @@ class Parser(unittest.TestCase):
         """The parser fails closed on anything it cannot balance, so the
         proof it keeps up with the real tree is that every file under src/
         parses and its items and glue cover each line exactly once."""
-        src = Path(__file__).resolve().parents[2] / "src"
-        files = sorted(src.rglob("*.rs"))
+        root = Path(__file__).resolve().parents[2]
+        files = sorted(
+            f
+            for base in (root / "src", root / "crates")
+            if base.is_dir()
+            for f in base.rglob("*.rs")
+        )
         self.assertGreater(len(files), 50, "the control corpus is missing")
         bad = []
         for f in files:
@@ -756,12 +761,12 @@ class Parser(unittest.TestCase):
             try:
                 items, glue = pm.parse(text)
             except pm.ParseError as e:
-                bad.append((str(f.relative_to(src)), str(e)))
+                bad.append((str(f.relative_to(root)), str(e)))
                 continue
             spans = sorted([(i.start, i.end) for i in items] + [(g.start, g.end) for g in glue])
             covered = [n for s, e in spans for n in range(s, e + 1)]
             if covered != list(range(len(text.split("\n")))):
-                bad.append((str(f.relative_to(src)), "lines not covered exactly once"))
+                bad.append((str(f.relative_to(root)), "lines not covered exactly once"))
         self.assertEqual(bad, [])
 
 
