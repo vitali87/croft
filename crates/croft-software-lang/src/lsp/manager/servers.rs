@@ -359,6 +359,9 @@ impl WorkerState {
             let Some(clients) = self.clients.remove(&key) else {
                 continue;
             };
+            let Some(clients) = self.recover_framework_servers(&key, clients).await else {
+                continue;
+            };
             let names: Vec<&str> = clients.iter().map(|c| c.name.as_str()).collect();
             // A server that never came up is not one the restart lost; a set
             // still short from the last restart keeps what it is missing.
@@ -446,6 +449,77 @@ impl WorkerState {
             self.ensure_clients(key.0, &key.1).await;
             self.restarts.restarted.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// A framework server only adds to the others, so one that exited is
+    /// started again by itself while they keep running (#2276). Puts the
+    /// servers of `key` back and returns `None` when that is all there was to
+    /// do; gives `clients` back when the set has to be restarted.
+    async fn recover_framework_servers(
+        &mut self,
+        key: &ClientKey,
+        clients: Vec<ManagedClient>,
+    ) -> Option<Vec<ManagedClient>> {
+        let exited =
+            |c: &ManagedClient| c.client.try_lock().is_ok_and(|client| client.has_exited());
+        let (gone, alive): (Vec<_>, Vec<_>) = clients.into_iter().partition(exited);
+        if gone.is_empty()
+            || alive.is_empty()
+            || gone.iter().any(|c| !c.additive)
+            || self.restarts.incomplete.contains_key(key)
+        {
+            return Some(alive.into_iter().chain(gone).collect());
+        }
+        self.clients.insert(key.clone(), alive);
+        let now = std::time::Instant::now();
+        let mut again = false;
+        for managed in &gone {
+            managed.withdraw_workspace_diagnostics(&self.diagnostics_tx, &self.workspace_report_tx);
+            for (path, _) in self.docs.iter().filter(|(_, d)| d.client_key() == *key) {
+                for pulled in [false, true] {
+                    let _ = self.diagnostics_tx.send_to_ui(DiagnosticsUpdate {
+                        path: path.clone(),
+                        server: managed.name.clone(),
+                        diagnostics: Vec::new(),
+                        pulled,
+                    });
+                }
+                if let Ok(mut support) = self.capability_support.lock() {
+                    let support = &mut *support;
+                    for lists in [&mut support.document_servers, &mut support.document_clients] {
+                        if let Some(names) = lists.get_mut(path) {
+                            names.retain(|n| n != &managed.name);
+                        }
+                    }
+                }
+            }
+            let attempts = self
+                .restarts
+                .framework_attempts
+                .entry((key.clone(), managed.name.clone()))
+                .or_default();
+            attempts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+            if attempts.len() < MAX_RESTARTS {
+                attempts.push(now);
+                again = true;
+                log_file::log(&format!(
+                    "lsp restart: {} stopped; restarting for {}",
+                    managed.name,
+                    key.1.display()
+                ));
+            } else {
+                self.report_gave_up(&format!(
+                    "{} stopped {MAX_RESTARTS} times in 10 minutes; leaving it off until the language servers restart",
+                    managed.name
+                ));
+            }
+        }
+        self.publish_capabilities_for_key(key);
+        self.publish_running_servers();
+        if again {
+            self.probe_installed_servers(key.0).await;
+        }
+        None
     }
 
     /// Restart the servers serving `path` at the user's request (#1621): the
@@ -776,7 +850,8 @@ impl WorkerState {
             // The server `request_completion` picks: the first that
             // completes.
             let mut triggers = String::new();
-            for client in select_clients(key_clients, |c| c.supports_completion) {
+            let all: Vec<&ManagedClient> = key_clients.iter().collect();
+            for client in select_clients(&all, |c| c.supports_completion) {
                 for ch in client.completion_triggers.chars() {
                     if !triggers.contains(ch) {
                         triggers.push(ch);
@@ -914,7 +989,11 @@ impl WorkerState {
                 let Ok(uri) = Url::from_file_path(path) else {
                     continue;
                 };
-                for c in &spawned {
+                let admitted: Vec<&ManagedClient> = spawned
+                    .iter()
+                    .filter(|c| self.admits(c, path, &key))
+                    .collect();
+                for c in &admitted {
                     let mut client = c.client.lock().await;
                     if let Err(e) =
                         client.did_open(uri.clone(), language.lsp_id(), *version, text.clone())
@@ -922,8 +1001,12 @@ impl WorkerState {
                         log_file::log(&format!("lsp[{}] did_open failed: {e}", c.name));
                     }
                 }
-                let pulls =
-                    document_pull_targets(spawned.iter(), path, &uri, &self.capability_support);
+                let pulls = document_pull_targets(
+                    admitted.into_iter(),
+                    path,
+                    &uri,
+                    &self.capability_support,
+                );
                 spawn_document_pulls(
                     pulls,
                     self.diagnostics_tx.clone(),
@@ -948,24 +1031,17 @@ impl WorkerState {
                 self.restarts.incomplete.remove(&key);
             }
             self.publish_capabilities_for_key(&key);
-            if !open_docs.is_empty()
-                && let Some(clients) = self.clients.get(&key)
-            {
-                let reporting: Vec<String> = clients
-                    .iter()
-                    .filter(|c| !c.document_pull_stalled.load(Ordering::Relaxed))
-                    .map(|c| c.name.clone())
-                    .collect();
-                let open_on: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
-                if let Ok(mut support) = self.capability_support.lock() {
-                    for (path, _, _, _) in &open_docs {
-                        support
-                            .document_servers
-                            .insert(path.clone(), reporting.clone());
-                        support
-                            .document_clients
-                            .insert(path.clone(), open_on.clone());
-                    }
+            if let Ok(mut support) = self.capability_support.lock() {
+                for (path, _, _, _) in &open_docs {
+                    let clients = self.clients_for(path, &key).unwrap_or_default();
+                    let reporting = clients
+                        .iter()
+                        .filter(|c| !c.document_pull_stalled.load(Ordering::Relaxed))
+                        .map(|c| c.name.clone())
+                        .collect();
+                    let open_on = clients.iter().map(|c| c.name.clone()).collect();
+                    support.document_servers.insert(path.clone(), reporting);
+                    support.document_clients.insert(path.clone(), open_on);
                 }
             }
             if was_empty {
@@ -978,6 +1054,25 @@ impl WorkerState {
             self.diagnostic_refresh.store(true, Ordering::Relaxed);
             self.publish_running_servers();
         }
+    }
+
+    /// The servers of `key` that may be sent the document `path`.
+    pub(super) fn clients_for(&self, path: &Path, key: &ClientKey) -> Option<Vec<&ManagedClient>> {
+        let clients = self.clients.get(key)?;
+        Some(
+            clients
+                .iter()
+                .filter(|c| self.admits(c, path, key))
+                .collect(),
+        )
+    }
+
+    /// Whether `managed`, a server of `key`, may be sent the document `path`.
+    /// A file outside every workspace folder uses the servers of the primary
+    /// one, but a framework server was started for what that folder holds,
+    /// which says nothing about such a file (#2276).
+    fn admits(&self, managed: &ManagedClient, path: &Path, key: &ClientKey) -> bool {
+        path.starts_with(&key.1) || !self.registry.is_conditional(key.0, &managed.name)
     }
 
     pub(super) fn client_key(&self, lang: Language, root: &Path) -> ClientKey {
@@ -1088,11 +1183,14 @@ impl WorkerState {
             }
             // A restart that lost a server which ran before it is retried as
             // a set by the next `restart_dead_servers` pass. One that never
-            // came up, never answered, or was intentionally excluded by ESLint
-            // approval/config gating, is not a reason to restart the others.
+            // came up, never answered, is intentionally excluded by ESLint
+            // approval/config gating, or only adds to the others (Angular,
+            // Tailwind CSS), is not a reason to restart the others.
             let respawn = respawn.map(|mut expected| {
                 expected.retain(|name| {
-                    self.eslint_allowed(name, root)
+                    active_specs
+                        .iter()
+                        .any(|(c, additive)| c.name == name && !additive)
                         && !self
                             .restarts
                             .unanswered
@@ -1148,8 +1246,7 @@ impl WorkerState {
         let doc = self.docs.get(path).ok_or(NoServer::Unknown)?;
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        self.clients
-            .get(&key)
+        self.clients_for(path, &key)
             .ok_or(NoServer::Unknown)?
             .iter()
             .find(|c| supports(c))
@@ -1166,14 +1263,14 @@ impl WorkerState {
         &mut self,
         path: &Path,
         supports: fn(&ManagedClient) -> bool,
-    ) -> Result<Vec<(String, Arc<TokioMutex<LspClient>>)>, NoServer> {
+    ) -> Result<Vec<AskedServer>, NoServer> {
         let doc = self.docs.get(path).ok_or(NoServer::Unknown)?;
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        let clients = self.clients.get(&key).ok_or(NoServer::Unknown)?;
-        let picked: Vec<(String, Arc<TokioMutex<LspClient>>)> = select_clients(clients, supports)
+        let clients = self.clients_for(path, &key).ok_or(NoServer::Unknown)?;
+        let picked: Vec<AskedServer> = select_clients(&clients, supports)
             .into_iter()
-            .map(|c| (c.name.clone(), c.client.clone()))
+            .map(AskedServer::of)
             .collect();
         if picked.is_empty() {
             Err(NoServer::Unsupported)
@@ -1234,16 +1331,81 @@ async fn resolve_active(
     .collect()
 }
 
+/// A server picked to answer a request, and whether it only adds to the
+/// answer of the primary one (#2276).
+pub(super) struct AskedServer {
+    pub(super) name: String,
+    client: Arc<TokioMutex<LspClient>>,
+    additive: bool,
+}
+
+impl AskedServer {
+    pub(super) fn of(managed: &ManagedClient) -> Self {
+        Self {
+            name: managed.name.clone(),
+            client: managed.client.clone(),
+            additive: managed.additive,
+        }
+    }
+}
+
+/// How long a framework server may hold up an answer the primary server has
+/// already given. Nothing else bounds a request, so one that hangs would
+/// otherwise keep that answer from ever being shown.
+pub(super) const FRAMEWORK_ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ask every one of `servers` at once and return their answers in the same
+/// order, without those of framework servers still silent
+/// [`FRAMEWORK_ANSWER_GRACE`] after the primary answered. With no primary
+/// among them, the first answer starts that wait. An answer that `settles`
+/// the request ends it as soon as no server before it is still to answer.
+pub(super) async fn ask_all<T, F: Future<Output = T>>(
+    servers: Vec<AskedServer>,
+    ask: impl Fn(String, Arc<TokioMutex<LspClient>>) -> F,
+    settles: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    use futures::StreamExt;
+    let primary = servers.iter().position(|s| !s.additive);
+    let mut answers: Vec<Option<T>> = servers.iter().map(|_| None).collect();
+    let mut asked: futures::stream::FuturesUnordered<_> = servers
+        .into_iter()
+        .enumerate()
+        .map(|(i, server)| {
+            let answer = ask(server.name, server.client);
+            async move { (i, answer.await) }
+        })
+        .collect();
+    let mut deadline = None;
+    loop {
+        let next = match deadline {
+            None => asked.next().await,
+            Some(at) => tokio::time::timeout_at(at, asked.next())
+                .await
+                .unwrap_or_default(),
+        };
+        let Some((i, answer)) = next else { break };
+        answers[i] = Some(answer);
+        if deadline.is_none() && primary.is_none_or(|p| p == i) {
+            deadline = Some(tokio::time::Instant::now() + FRAMEWORK_ANSWER_GRACE);
+        }
+        let first = answers.iter().map_while(Option::as_ref);
+        if first.into_iter().any(&settles) {
+            break;
+        }
+    }
+    answers.into_iter().flatten().collect()
+}
+
 /// Pick the first non-additive (primary) client matching `supports`, plus
 /// every `additive` client matching `supports`, preserving registration order
 /// (#2276).
-pub(super) fn select_clients(
-    clients: &[ManagedClient],
+pub(super) fn select_clients<'a>(
+    clients: &[&'a ManagedClient],
     supports: fn(&ManagedClient) -> bool,
-) -> Vec<&ManagedClient> {
+) -> Vec<&'a ManagedClient> {
     let mut picked = Vec::new();
     let mut saw_primary = false;
-    for c in clients {
+    for &c in clients {
         if !supports(c) {
             continue;
         }

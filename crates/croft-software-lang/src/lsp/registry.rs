@@ -184,6 +184,16 @@ impl ServerRegistry {
         self.activations.get(&lang) != previous.activations.get(&lang)
     }
 
+    /// Whether the server `name` of `language` runs only in projects that ask
+    /// for it, by a workspace marker or a package dependency.
+    pub(super) fn is_conditional(&self, language: Language, name: &str) -> bool {
+        let servers = self.for_language(language).iter();
+        let activations = self.activations.get(&language).into_iter().flatten();
+        servers
+            .zip(activations)
+            .any(|(server, activation)| server.name == name && activation.is_conditional())
+    }
+
     /// Nearest ancestor between `path.parent()` and `bound` (inclusive) that
     /// satisfies any conditional server registered for `language` (#2276).
     /// Used when `language` has no `root_markers` of its own (e.g. HTML/CSS in

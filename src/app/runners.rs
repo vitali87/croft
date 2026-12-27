@@ -4317,7 +4317,8 @@ pub(super) fn stage_block(dir: &Path, interpreter: &str, code: &str) -> std::io:
 /// module prefix to filter on), a binary under `src/bin` or an integration
 /// test (each its own test binary, which the name filter cannot pick), any
 /// jest or vitest file
-/// (their suites are describe titles, not files), and a file outside `root`.
+/// (their suites are describe titles, not files), any C# or F# file (its name
+/// says nothing about the classes in it), and a file outside `root`.
 pub(super) fn file_test_suite(
     runner: crate::testing::worker::Runner,
     root: &Path,
@@ -4336,11 +4337,6 @@ pub(super) fn file_test_suite(
                 format!("./{}", dir.replace('\\', "/"))
             })
         }
-        Runner::Dotnet => path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from),
         Runner::Cargo => {
             // Relative to the package the file belongs to: in a workspace,
             // `crates/foo/src/parse.rs` is module `parse`.
@@ -4356,9 +4352,12 @@ pub(super) fn file_test_suite(
                 _ => Some(module.replace('/', "::")),
             }
         }
-        Runner::Vitest | Runner::Jest | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
-            None
-        }
+        Runner::Vitest
+        | Runner::Jest
+        | Runner::NodeTest
+        | Runner::Mocha
+        | Runner::NpmScript
+        | Runner::Dotnet => None,
     }
 }
 

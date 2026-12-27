@@ -154,14 +154,15 @@ impl WorkerState {
             return none();
         };
         let tx = tx.clone();
-        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
+        let names: Vec<String> = servers.iter().map(|s| s.name.clone()).collect();
         log_file::log(&format!(
             "hover request id={request_id} servers={names:?} path={} line={line} char={character}",
             path.display()
         ));
         tokio::spawn(async move {
-            let parts: Vec<lsp_types::MarkupContent> =
-                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+            let parts: Vec<lsp_types::MarkupContent> = ask_all(
+                servers,
+                |server_name, client_arc| {
                     let uri = uri.clone();
                     async move {
                         let mut client = client_arc.lock().await.requests();
@@ -176,11 +177,13 @@ impl WorkerState {
                             }
                         }
                     }
-                }))
-                .await
-                .into_iter()
-                .flatten()
-                .collect();
+                },
+                |_| false,
+            )
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
             let text = combine_hover(parts);
             log_file::log(&format!(
                 "hover response id={request_id} servers={names:?} has_text={}",

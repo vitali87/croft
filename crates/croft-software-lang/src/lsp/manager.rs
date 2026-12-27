@@ -1111,6 +1111,8 @@ struct ServerRestarts {
     /// Keys whose servers used up [`MAX_RESTARTS`]: left down until the
     /// workspace re-roots or croft restarts, so a crash loop cannot spin.
     gave_up: std::collections::HashSet<ClientKey>,
+    /// When each framework server, which restarts by itself, last did so.
+    framework_attempts: HashMap<(ClientKey, String), Vec<std::time::Instant>>,
     /// Servers that never answered `initialize` for a root. They are not
     /// started there again until the root's servers are restarted, since
     /// each attempt holds the worker loop for the whole time limit.
