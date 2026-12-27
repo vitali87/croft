@@ -102,6 +102,7 @@ impl App {
             let read = || -> Result<PathBuf, String> {
                 let io = |e: std::io::Error| format!("{}: {e}", dir.display());
                 std::fs::create_dir_all(&dir).map_err(io)?;
+                Self::check_codeql_source_is_current(&db, &file)?;
                 let query = Self::codeql_contextual_query(&program, &dir, &lang, "print-cfg")?;
                 let (f, l, c) = (
                     dir.join("file.csv"),
@@ -179,10 +180,12 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let (db_path, csv) = (db.path.clone(), ast::selected_file_csv(&archive));
         let shown = archive.clone();
+        let (read_db, read_file) = (db.clone(), file.clone());
         std::thread::spawn(move || {
             let read = || -> Result<ast::AstTree, String> {
                 let io = |e: std::io::Error| format!("{}: {e}", dir.display());
                 std::fs::create_dir_all(&dir).map_err(io)?;
+                Self::check_codeql_source_is_current(&read_db, &read_file)?;
                 let query = Self::codeql_contextual_query(&program, &dir, &lang, "print-ast")?;
                 let selected = dir.join("selected-file.csv");
                 std::fs::write(&selected, csv).map_err(io)?;

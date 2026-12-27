@@ -39,6 +39,11 @@ pub(super) struct WorkspaceLoad {
 }
 
 impl WorkspaceLoad {
+    /// Whether the startup folders are still to come, or some of them.
+    pub(super) fn opens_startup_folders(&self) -> bool {
+        self.resume.is_some() || matches!(self.request, Request::Restore(_) | Request::Launch(_))
+    }
+
     /// Whether `folder` may be a workspace root once this is done.
     pub(super) fn may_open(&self, folder: &Path) -> bool {
         self.resume.is_some()
@@ -116,11 +121,12 @@ impl Current {
             }
         };
         check()?;
-        let python = |root: &Path| {
+        let mut default = self.python_default.take();
+        let python = |root: &Path, default: Option<&Path>| {
             FolderPython::look_up(
                 root,
                 self.python_store.as_deref(),
-                self.python_default.as_deref(),
+                default,
                 std::env::var_os("PATH").as_deref(),
             )
         };
@@ -188,6 +194,8 @@ impl Current {
             }
             watch.set_paths(config_watch_paths(&settings.chain));
             self.exclude = crate::search::PathFilter::excluding(&settings.prefs.files_exclude);
+            default =
+                crate::python_env::user_default_of(settings.prefs.python_interpreter.as_deref());
             check()?;
             let tree = RootListing::read(path.clone(), None, &self.exclude)
                 .map_err(|err| format!("Could not open {}: {err}", path.display()))?;
@@ -196,7 +204,7 @@ impl Current {
                 self.ledger_store.as_deref(),
                 &tree.canonical.display().to_string(),
             );
-            let python = python(&path);
+            let python = python(&path, default.as_deref());
             self.roots.replace_primary(path);
             Some(Primary {
                 workspace_file,
@@ -247,7 +255,7 @@ impl Current {
                 remove.extend((listing.path != path).then_some(path));
             }
             if self.roots.add(listing.path.clone()) {
-                let python = python(&listing.path);
+                let python = python(&listing.path, default.as_deref());
                 extra.push((listing, python));
             } else if adding {
                 return Err(String::from("Folder is already in the workspace"));
@@ -333,10 +341,27 @@ impl App {
         }
     }
 
+    /// Cancels the request under way. Startup folders it was made ahead of
+    /// are asked for again: they are not what was cancelled.
     pub(super) fn cancel_workspace_load(&mut self) -> bool {
-        let pending = self.workspace_load.take().is_some();
+        let pending = self.workspace_load.take();
         self.workspace_loader.forget();
-        pending
+        let cancelled = pending.is_some();
+        self.resume_startup_folders(pending.and_then(|load| load.resume));
+        cancelled
+    }
+
+    fn resume_startup_folders(&mut self, resume: Option<Request>) {
+        if let Some(request) = resume
+            && self.workspace_load.is_none()
+        {
+            self.ask_quietly(WorkspaceLoad {
+                request,
+                sync_terminals: true,
+                then: None,
+                resume: None,
+            });
+        }
     }
 
     /// The old request may have captured settings, snippets or an agent
@@ -403,19 +428,10 @@ impl App {
         }
         // Only now: a load that was cancelled or replaced changes nothing.
         if let Some(source) = source.filter(|source| self.roots.iter().any(|root| root == source)) {
-            Self::note_codeql_source_added(&source);
+            self.note_codeql_source_added(source);
         }
         // What followed may have asked for another workspace already.
-        if let Some(request) = resume
-            && self.workspace_load.is_none()
-        {
-            self.ask_quietly(WorkspaceLoad {
-                request,
-                sync_terminals: true,
-                then: None,
-                resume: None,
-            });
-        }
+        self.resume_startup_folders(resume);
         true
     }
 
@@ -472,6 +488,8 @@ impl App {
             self.install_file_associations(self.files_associations.clone());
         }
         if let Some(settings) = settings {
+            // The worker has looked its folders' Python up with it already.
+            self.adopt_python_interpreter_setting(&settings.prefs);
             self.install_merged_settings(settings);
             self.status = format!("Workspace root: {}", self.workspace_root().display());
             if count > 0 {

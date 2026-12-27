@@ -79,6 +79,8 @@ pub(super) struct CodeqlJobs {
     /// A database being downloaded or extracted (#1155): what is being
     /// added, for the status line, and where its folder arrives.
     pub(super) db_job: Option<(String, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
+    /// The note of the source added last, on its way to disk.
+    pub(super) source_note: Option<crate::jobs::Job<()>>,
     /// A CodeQL document being made (#578: View CFG, the alert and result
     /// views): the file it writes or why not, and the status lines for
     /// each.
@@ -158,6 +160,7 @@ impl CodeqlJobs {
             query_help: None,
             pack_job: None,
             db_job: None,
+            source_note: None,
             ast_job: None,
             doc_job: None,
             results_walk: None,

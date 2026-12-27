@@ -67,6 +67,11 @@ fn a_saved_folder_that_cannot_be_read_stays_closed() {
     assert!(branch[0].expanded);
     let closed = branch.iter().find(|n| n.path == inner).unwrap();
     assert!(!closed.expanded && !closed.loaded);
+    // A listing that breaks off is no listing.
+    let broken = fs::read_dir(&src)
+        .unwrap()
+        .chain([Err(std::io::Error::other("not now"))]);
+    assert!(listing::whole_listing(broken, tmp.path(), &tree.exclude).is_err());
 
     fs::remove_dir(&gone).unwrap();
     let saved = crate::session_state::ExplorerState {
