@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, draw_confirm, yes_no_keys};
+use crate::widgets::list_picker::TagAction;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 use crate::widgets::source_control::{CardButton, KeyStop};
 
@@ -106,6 +107,9 @@ pub(super) enum CommitAction {
 /// What a network git operation's worker hands back: the UI-thread half
 /// of the operation, applied to the app when it arrives.
 pub(super) type GitNetDone = Box<dyn FnOnce(&mut App) + Send>;
+
+/// What runs once a commit has landed, with the name the user knows it by.
+pub(super) type FollowUp = (&'static str, GitNetDone);
 
 /// A Source Control write that records the files on disk (#1438): a commit
 /// variant or a stash. Held while the unsaved-changes prompt is open, and
@@ -2083,8 +2087,9 @@ impl App {
     /// having to type a no-op commit message first.
     pub fn push_source_control(&mut self) {
         let root = self.scm_root();
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_git_net("push", move || {
-            let r = crate::git::push_or_publish(&root);
+            let r = crate::git::push_or_publish(&root, follow_tags);
             Box::new(move |app: &mut App| app.finish_push(r))
         });
     }
@@ -2170,13 +2175,16 @@ impl App {
     /// branch with no upstream has nothing to pull, so it is published.
     pub fn sync_source_control(&mut self) {
         let root = self.scm_root();
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_git_net("sync", move || {
             let pull = match crate::git::unpublished_branch(&root) {
                 Some(_) => Ok(String::from("nothing, branch not published yet")),
                 None => crate::git::pull_current_branch(&root),
             };
             // Never push on top of a failed pull.
-            let push = pull.is_ok().then(|| crate::git::push_or_publish(&root));
+            let push = pull
+                .is_ok()
+                .then(|| crate::git::push_or_publish(&root, follow_tags));
             Box::new(move |app: &mut App| app.finish_sync(pull, push))
         });
     }
@@ -2456,8 +2464,8 @@ impl App {
         let Some(op) = self.git_operation_or_say() else {
             return;
         };
-        let r = crate::git::continue_operation(&self.scm_root(), op);
-        self.report_git_operation_step(op, r, "Continued");
+        let root = self.scm_root();
+        self.spawn_git_step(root, op, crate::git::continue_operation, "Continued", None);
     }
 
     /// Skip the commit the rebase, cherry-pick or revert stopped on
@@ -2469,8 +2477,14 @@ impl App {
         let Some(op) = self.git_operation_or_say() else {
             return;
         };
-        let r = crate::git::skip_operation(&self.scm_root(), op);
-        self.report_git_operation_step(op, r, "Skipped a commit of");
+        let root = self.scm_root();
+        self.spawn_git_step(
+            root,
+            op,
+            crate::git::skip_operation,
+            "Skipped a commit of",
+            None,
+        );
     }
 
     /// Mark the commit a bisect is on good or bad (#1356).
@@ -2487,15 +2501,17 @@ impl App {
         );
     }
 
-    /// Report a Continue or Skip, saying where the operation stands now:
+    /// Report a Continue or Skip in the repository at `root`, which the
+    /// panel may have left meanwhile, saying where the operation stands now:
     /// finished, or stopped again (the next conflict, with its step).
     pub(super) fn report_git_operation_step(
         &mut self,
+        root: &Path,
         op: crate::git::RepoOp,
         r: Result<String, String>,
         verb: &str,
     ) {
-        let now = crate::git::repo_operation(&self.scm_root());
+        let now = crate::git::repo_operation(root);
         let done = match now {
             None => format!("{verb} the {}, which is done", op.command()),
             Some(next) => format!("{verb} the {}, now {}", op.command(), next.label()),
@@ -2503,18 +2519,82 @@ impl App {
         self.run_scm_op(op.command(), r, &done, &format!("Git {}", op.command()));
     }
 
+    /// Continuing or skipping can sign the next commit. Keep the same
+    /// worker and terminal rules as a new commit.
+    fn spawn_git_step(
+        &mut self,
+        root: PathBuf,
+        op: crate::git::RepoOp,
+        step: fn(&std::path::Path, crate::git::RepoOp) -> Result<String, String>,
+        verb: &'static str,
+        follow_up: Option<FollowUp>,
+    ) {
+        self.spawn_git_net(op.command(), move || {
+            let result = step(&root, op);
+            Box::new(move |app| {
+                let success = result.is_ok();
+                app.report_git_operation_step(&root, op, result, verb);
+                if success {
+                    app.run_follow_up(&root, follow_up);
+                }
+            })
+        });
+    }
+
+    /// Run what was asked for after a commit in the repository at `root`.
+    /// Never push or sync a repository selected in the meantime: say that
+    /// it did not run, so the user can go back and do it there.
+    fn run_follow_up(&mut self, root: &Path, follow_up: Option<FollowUp>) {
+        let Some((what, then)) = follow_up else {
+            return;
+        };
+        if self.scm_root() == root {
+            then(self);
+        } else {
+            self.say_left_undone(root, &format!("{what} did not run"));
+        }
+    }
+
+    fn say_left_undone(&mut self, root: &Path, undone: &str) {
+        let line = format!(
+            "Committed in {}, but {undone}: Source Control moved to another repository",
+            self.status_path(root)
+        );
+        self.git_output_log.push(line.clone());
+        self.status = line;
+    }
+
     /// After a commit made from Source Control mid-rebase (#1356, the #989
     /// path): carry on with the rebase, as VS Code's Commit button does
     /// there, instead of leaving HEAD detached with the rest unapplied.
-    pub(super) fn continue_rebase_after_commit(&mut self) -> bool {
-        let root = self.scm_root();
+    /// `root` is the repository that committed. When the panel has moved to
+    /// another one since, nothing more runs in either.
+    pub(super) fn continue_rebase_after_commit(
+        &mut self,
+        root: PathBuf,
+        follow_up: Option<FollowUp>,
+    ) {
         let Some(op @ crate::git::RepoOp::Rebase { .. }) = crate::git::repo_operation(&root) else {
-            return true;
+            self.run_follow_up(&root, follow_up);
+            return;
         };
-        let r = crate::git::continue_operation(&root, op);
-        let continued = r.is_ok();
-        self.report_git_operation_step(op, r, "Committed and continued");
-        continued
+        if self.scm_root() != root {
+            let undone = match follow_up {
+                Some((what, _)) => {
+                    format!("the rebase was not continued and {what} did not run")
+                }
+                None => String::from("the rebase was not continued"),
+            };
+            self.say_left_undone(&root, &undone);
+            return;
+        }
+        self.spawn_git_step(
+            root,
+            op,
+            crate::git::continue_operation,
+            "Committed and continued",
+            follow_up,
+        );
     }
 
     /// Run an immediate git operation: log it, surface its summary or error
@@ -2577,7 +2657,11 @@ impl App {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let signing = self.git_signing.clone();
         std::thread::spawn(move || {
+            if let Some(terminal) = signing {
+                terminal.install_for_worker();
+            }
             let _ = tx.send(job());
         });
         self.git_net_job = Some((what.to_string(), self.active_scm_root.clone(), rx));
@@ -2953,14 +3037,15 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || crate::git::commit_staged(&root, &committed),
-            |app, r| {
+            move |app, r| {
                 let committed = r.is_ok();
                 app.run_scm_op("commit -m", r, "Committed staged", "Commit staged");
                 if committed {
-                    app.continue_rebase_after_commit();
+                    app.continue_rebase_after_commit(committed_in, None);
                 }
             },
         );
@@ -2982,17 +3067,18 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || {
                 crate::git::stage_all(&root).map_err(|err| format!("stage all failed: {err}"))?;
                 crate::git::commit_staged(&root, &committed)
             },
-            |app, r| {
+            move |app, r| {
                 let committed = r.is_ok();
                 app.run_scm_op("commit (all)", r, "Committed all", "Commit all");
                 if committed {
-                    app.continue_rebase_after_commit();
+                    app.continue_rebase_after_commit(committed_in, None);
                 }
             },
         );
@@ -3069,20 +3155,21 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || crate::git::commit(&root, &committed),
-            |app, commit| {
+            move |app, commit| {
                 app.log_git("commit", &commit);
                 if let Err(err) = commit {
                     app.report_commit_failure(&err);
                     return;
                 }
                 // Mid-rebase, sync only once the rebase is back on its branch.
-                if !app.continue_rebase_after_commit() {
-                    return;
-                }
-                app.sync_source_control();
+                app.continue_rebase_after_commit(
+                    committed_in,
+                    Some(("Sync", Box::new(App::sync_source_control))),
+                );
             },
         );
     }
@@ -3094,8 +3181,9 @@ impl App {
             self.source_control.commit_feedback_is_error = true;
             return;
         };
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_scm_op("push -u", "Published", "Publish branch", move |root| {
-            crate::git::publish_branch(root, &branch)
+            crate::git::publish_branch(root, &branch, follow_tags)
         });
     }
 
@@ -3228,41 +3316,74 @@ impl App {
                 "Tag name (e.g. v1.0.0)",
             )),
             ScmAction::DeleteTag => self.open_tag_picker(),
-            ScmAction::PushTags => self.push_tags_source_control(),
-            ScmAction::DeleteRemoteTag => self.open_remote_tag_picker(),
+            ScmAction::PushTags => self.choose_tag_remote(TagAction::Push),
+            ScmAction::DeleteRemoteTag => self.choose_tag_remote(TagAction::Delete),
         }
     }
 
-    /// Source Control > Tags > Push Tags (#1582): every local tag to the
-    /// remote a new branch would be published to.
-    pub(super) fn push_tags_source_control(&mut self) {
-        let remote = match crate::git::tag_remote(&self.scm_root()) {
-            Ok(remote) => remote,
+    /// Source Control > Tags > Push Tags (#1582) and Delete Remote Tag.
+    /// A single remote needs no extra step. With several, preselect the one
+    /// a new branch would be published to, and let the user choose.
+    fn choose_tag_remote(&mut self, action: TagAction) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let root = self.scm_root();
+        let remotes = match crate::git::list_remotes(&root) {
+            Ok(remotes) => remotes,
             Err(err) => {
-                self.status = format!("Push tags: {err}");
+                self.status = format!("Remotes: {err}");
                 return;
             }
         };
-        self.spawn_scm_op("push --tags", "Pushed tags", "Push tags", move |root| {
-            crate::git::push_tags(root, &remote)
-        });
+        match remotes.as_slice() {
+            [] => {
+                let name = match action {
+                    TagAction::Push => "Push tags",
+                    TagAction::Delete => "Delete remote tag",
+                };
+                self.status = format!("{name}: no remote to push tags to");
+                return;
+            }
+            [only] => return self.run_remote_tag_action(action, only.name.clone()),
+            _ => {}
+        }
+        let preferred = crate::git::tag_remote(&root);
+        let title = match action {
+            TagAction::Push => "Push Tags to Remote",
+            TagAction::Delete => "Delete Tag from Remote",
+        };
+        let selected = remotes
+            .iter()
+            .position(|r| preferred.as_ref().ok() == Some(&r.name));
+        let rows = remotes
+            .into_iter()
+            .map(|r| ListRow {
+                id: r.name.clone(),
+                label: r.name,
+            })
+            .collect();
+        let mut picker = ListPicker::new(ListPurpose::TagRemote(action), title, rows);
+        picker.selected = selected.unwrap_or(0);
+        self.remote_tag_root = Some(root);
+        self.open_list_picker(picker, "No remotes configured");
     }
 
-    /// Source Control > Tags > Delete Remote Tag (#1582): list the push
-    /// remote's tags off the UI thread, then pick one to delete there.
-    pub(super) fn open_remote_tag_picker(&mut self) {
-        let root = self.scm_root();
-        let remote = match crate::git::tag_remote(&root) {
-            Ok(remote) => remote,
-            Err(err) => {
-                self.status = format!("Delete remote tag: {err}");
-                return;
+    /// Push every local tag or list the chosen remote's tags off the UI
+    /// thread, then pick one to delete there.
+    pub(super) fn run_remote_tag_action(&mut self, action: TagAction, remote: String) {
+        match action {
+            TagAction::Push => {
+                self.spawn_scm_op("push --tags", "Pushed tags", "Push tags", move |root| {
+                    crate::git::push_tags(root, &remote)
+                });
             }
-        };
-        self.spawn_git_net("ls-remote --tags", move || {
-            let tags = crate::git::list_remote_tags(&root, &remote);
-            Box::new(move |app: &mut App| app.show_remote_tags(&root, &remote, tags))
-        });
+            TagAction::Delete => {
+                let root = self.scm_root();
+                self.spawn_git_net("ls-remote --tags", move || {
+                    let tags = crate::git::list_remote_tags(&root, &remote);
+                    Box::new(move |app: &mut App| app.show_remote_tags(&root, &remote, tags))
+                });
+            }
+        }
     }
 
     /// Whether Source Control now points at a repository other than
@@ -3410,6 +3531,14 @@ impl App {
         if self.repo_git_busy() {
             return;
         }
+        // These two wait for a running clone too. Keep the picked branch.
+        if matches!(
+            self.branch_purpose,
+            BranchPurpose::Merge | BranchPurpose::Rebase
+        ) && self.git_net_busy()
+        {
+            return;
+        }
         let Some(picker) = self.branch_picker.as_ref() else {
             return;
         };
@@ -3465,16 +3594,18 @@ impl App {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::merge_branch(&self.scm_root(), &branch_ref);
-                self.run_scm_op("merge", r, "Merged", "Merge");
+                self.spawn_scm_op("merge", "Merged", "Merge", move |root| {
+                    crate::git::merge_branch(root, &branch_ref)
+                });
             }
             BranchPurpose::Rebase => {
                 let Some(branch_ref) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::rebase_branch(&self.scm_root(), &branch_ref);
-                self.run_scm_op("rebase", r, "Rebased", "Rebase");
+                self.spawn_scm_op("rebase", "Rebased", "Rebase", move |root| {
+                    crate::git::rebase_branch(root, &branch_ref)
+                });
             }
         }
     }
@@ -3617,10 +3748,11 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || crate::git::commit(&root, &committed),
-            |app, r| {
+            move |app, r| {
                 app.log_git("commit", &r);
                 let commit_summary = match r {
                     Ok(s) => crate::git::headline(&s).to_string(),
@@ -3631,17 +3763,18 @@ impl App {
                 };
                 // Mid-rebase, push only once the rebase is back on its
                 // branch, never from the detached HEAD it works on.
-                if !app.continue_rebase_after_commit() {
-                    return;
-                }
-                let root = app.scm_root();
-                app.spawn_git_net("push", move || {
-                    let r = crate::git::push_or_publish(&root);
-                    Box::new(move |app: &mut App| app.finish_commit_and_push(commit_summary, r))
-                });
-                app.active_git_bypass_debounce();
-                app.refresh_git_status_debounced();
-                app.refresh_source_control();
+                let push = move |app: &mut App| {
+                    let root = app.scm_root();
+                    let follow_tags = app.applied_settings.push_follow_tags;
+                    app.spawn_git_net("push", move || {
+                        let r = crate::git::push_or_publish(&root, follow_tags);
+                        Box::new(move |app: &mut App| app.finish_commit_and_push(commit_summary, r))
+                    });
+                    app.active_git_bypass_debounce();
+                    app.refresh_git_status_debounced();
+                    app.refresh_source_control();
+                };
+                app.continue_rebase_after_commit(committed_in, Some(("Push", Box::new(push))));
             },
         );
     }
@@ -4214,10 +4347,11 @@ impl App {
         }
         let root = self.scm_root();
         let committed = message.clone();
+        let committed_in = root.clone();
         self.spawn_commit(
             message,
             move || crate::git::commit(&root, &committed),
-            |app, r| {
+            move |app, r| {
                 app.log_git("commit", &r);
                 match r {
                     Ok(summary) => {
@@ -4228,7 +4362,7 @@ impl App {
                         app.active_git_bypass_debounce();
                         app.refresh_git_status_debounced();
                         app.refresh_source_control();
-                        app.continue_rebase_after_commit();
+                        app.continue_rebase_after_commit(committed_in, None);
                     }
                     Err(err) => app.report_commit_failure(&err),
                 }

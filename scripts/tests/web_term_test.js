@@ -3,7 +3,7 @@
 'use strict';
 const assert = require('assert');
 const path = require('path');
-const T = require(path.join(__dirname, '..', '..', 'src', 'web', 'page', 'term.js'));
+const T = require(path.join(__dirname, '..', '..', 'crates', 'croft-software-lang', 'src', 'web', 'page', 'term.js'));
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
@@ -294,7 +294,7 @@ test('unknown sequences and DCS strings are swallowed', () => {
 const fs = require('fs');
 const vm = require('vm');
 const appJs = fs.readFileSync(
-  path.join(__dirname, '..', '..', 'src', 'web', 'page', 'app.js'),
+  path.join(__dirname, '..', '..', 'crates', 'croft-software-lang', 'src', 'web', 'page', 'app.js'),
   'utf8'
 );
 function runPage(platform) {

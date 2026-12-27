@@ -593,7 +593,7 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
     let dst = tmp.path().join("staged");
     for dir in [
         "src",
-        "assets",
+        "crates/croft-software-core/src",
         "vendor/async-lsp/src",
         "target.noindex/debug",
         "target/debug",
@@ -603,7 +603,7 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
         std::fs::create_dir_all(src.join(dir)).unwrap();
     }
     std::fs::write(src.join("src/main.rs"), "fn main() {}").unwrap();
-    std::fs::write(src.join("assets/logo.png"), "png").unwrap();
+    std::fs::write(src.join("crates/croft-software-core/src/lib.rs"), "//").unwrap();
     std::fs::write(src.join("Cargo.toml"), "[package]").unwrap();
     std::fs::write(src.join("Cargo.lock"), "lock").unwrap();
     std::fs::write(src.join("rust-toolchain.toml"), "[toolchain]").unwrap();
@@ -611,12 +611,13 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
     std::fs::write(src.join("target.noindex/debug/croft"), "HUGE").unwrap();
     std::fs::write(src.join("target/debug/croft"), "HUGE").unwrap();
     std::fs::write(src.join(".git/config"), "gitdir").unwrap();
-    std::fs::write(src.join("assets/.DS_Store"), "finder").unwrap();
+    std::fs::write(src.join("crates/.DS_Store"), "finder").unwrap();
     std::fs::write(src.join("src/vendor/target/blob"), "HUGE").unwrap();
 
     // Check tar members before creating build.rs so absent inputs are omitted.
     let members = source_sync_tar_members(&src);
     assert!(members.contains(&"src"), "src is a build input");
+    assert!(members.contains(&"crates"), "crates is a build input");
     assert!(
         members.contains(&"Cargo.toml"),
         "Cargo.toml is a build input"
@@ -643,7 +644,7 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
 
     for shipped in [
         "src/main.rs",
-        "assets/logo.png",
+        "crates/croft-software-core/src/lib.rs",
         "Cargo.toml",
         "Cargo.lock",
         "build.rs",
@@ -656,7 +657,7 @@ fn source_sync_rsync_and_tar_ship_only_build_inputs() {
         "target.noindex",
         "target",
         ".git",
-        "assets/.DS_Store",
+        "crates/.DS_Store",
         "src/vendor/target",
     ] {
         assert!(
@@ -901,22 +902,59 @@ fn cargo_lock_croft_version_matches_cargo_toml_so_locked_cross_build_never_falls
         .expect("Cargo.toml has a package version");
 
     let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
-    let lock_version = lock
-        .split("name = \"croft-software\"")
-        .nth(1)
-        .and_then(|after| {
-            after.lines().find_map(|l| {
-                l.trim()
-                    .strip_prefix("version = \"")
-                    .and_then(|r| r.strip_suffix('"'))
-            })
-        })
-        .expect("Cargo.lock has a croft entry");
+    let mut packages = vec!["croft-software".to_string()];
+    let crates_dir = root.join("crates");
+    if crates_dir.is_dir() {
+        for entry in std::fs::read_dir(&crates_dir).unwrap().flatten() {
+            let manifest = entry.path().join("Cargo.toml");
+            if !manifest.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            let name = text
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("name = \"")
+                        .and_then(|r| r.strip_suffix('"'))
+                })
+                .expect("workspace member has a package name")
+                .to_string();
+            let version = text
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("version = \"")
+                        .and_then(|r| r.strip_suffix('"'))
+                })
+                .expect("workspace member has a package version");
+            assert_eq!(
+                version,
+                toml_version,
+                "{} version {version} drifted from root Cargo.toml {toml_version}",
+                manifest.display()
+            );
+            packages.push(name);
+        }
+    }
 
-    assert_eq!(
-        lock_version, toml_version,
-        "Cargo.lock croft version {lock_version} drifted from Cargo.toml {toml_version}; run `cargo update -p croft-software`"
-    );
+    for pkg in packages {
+        let needle = format!("name = \"{pkg}\"");
+        let lock_version = lock
+            .split(&needle)
+            .nth(1)
+            .and_then(|after| {
+                after.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix("version = \"")
+                        .and_then(|r| r.strip_suffix('"'))
+                })
+            })
+            .unwrap_or_else(|| panic!("Cargo.lock has a {pkg} entry"));
+
+        assert_eq!(
+            lock_version, toml_version,
+            "Cargo.lock {pkg} version {lock_version} drifted from Cargo.toml {toml_version}; run `cargo update --workspace --offline`"
+        );
+    }
 }
 
 /// `classify_remote_status` and `is_transport_failure` map exit codes cleanly
