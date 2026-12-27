@@ -80,6 +80,28 @@ pub(super) fn transcript_bytes(lines: &[String]) -> Vec<u8> {
     bytes
 }
 
+/// The environment of every pane: what terminal it is, which croft it is in
+/// and its number there.
+fn apply_pane_identity(cmd: &mut CommandBuilder, uid: u64) {
+    let view_sock = crate::view_ipc::SOCK_PATH.get().map(|p| p.as_path());
+    apply_pane_env(cmd, view_sock);
+    match view_sock {
+        Some(_) => cmd.env(crate::view_ipc::PANE_UID_ENV, uid.to_string()),
+        None => cmd.env_remove(crate::view_ipc::PANE_UID_ENV),
+    }
+    // Not under test: the running binary there is the test harness, and
+    // its link would land in the developer's real cache dir.
+    if !crate::in_test_harness() {
+        apply_pane_bin(cmd, pane_bin_dir().as_deref());
+    }
+}
+
+/// Whether `var` tells a pane's programs which croft and pane they are in.
+/// The environment an adapter copies from its own may name another.
+fn names_the_pane(var: &str) -> bool {
+    [crate::view_ipc::SOCK_ENV, crate::view_ipc::PANE_UID_ENV].contains(&var)
+}
+
 impl PtyTerminal {
     pub fn new(cwd: &std::path::Path) -> Result<Self> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
@@ -257,7 +279,11 @@ impl PtyTerminal {
             cmd.arg(a);
         }
         cmd.cwd(cwd);
-        for (k, v) in env {
+        let uid = Self::next_pane_uid();
+        apply_pane_identity(&mut cmd, uid);
+        // After croft's defaults for a pane, which an adapter's own values
+        // and removals win over.
+        for (k, v) in env.iter().filter(|(k, _)| !names_the_pane(k)) {
             match v {
                 Some(val) => cmd.env(k, val),
                 None => cmd.env_remove(k),
@@ -273,7 +299,8 @@ impl PtyTerminal {
                 format!("{program} {}", args.join(" "))
             }
         });
-        Self::spawn_with(cmd, Some(label))
+        let source = PaneSource::Spawn { cmd, hosted: false };
+        Self::spawn_from(source, Some(label), &[], uid, None)
     }
 
     /// Spawn a command in a pane with a known OSC 133 authentication token so
@@ -300,6 +327,7 @@ impl PtyTerminal {
         Self::spawn_with_token(cmd, Some(label), Some(token.to_string()))
     }
 
+    #[cfg(test)]
     pub(super) fn spawn_with(cmd: CommandBuilder, run_label: Option<String>) -> Result<Self> {
         Self::spawn_with_preamble(cmd, run_label, &[], None)
     }
@@ -327,17 +355,7 @@ impl PtyTerminal {
         osc_token: Option<String>,
     ) -> Result<Self> {
         let uid = Self::next_pane_uid();
-        let view_sock = crate::view_ipc::SOCK_PATH.get().map(|p| p.as_path());
-        apply_pane_env(&mut cmd, view_sock);
-        match view_sock {
-            Some(_) => cmd.env(crate::view_ipc::PANE_UID_ENV, uid.to_string()),
-            None => cmd.env_remove(crate::view_ipc::PANE_UID_ENV),
-        }
-        // Not under test: the running binary there is the test harness, and
-        // its link would land in the developer's real cache dir.
-        if !crate::in_test_harness() {
-            apply_pane_bin(&mut cmd, pane_bin_dir().as_deref());
-        }
+        apply_pane_identity(&mut cmd, uid);
         // An interactive shell may live in a pane host (#694); a task or
         // run pane is croft's own.
         let hosted = run_label.is_none() && persistent_panes_enabled();

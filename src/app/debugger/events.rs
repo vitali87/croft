@@ -125,6 +125,7 @@ impl App {
                     self.debug.console_dropped,
                 );
                 gone.session.disconnect();
+                self.end_terminals_later(&mut gone.session);
                 ended_names.push(gone.name);
             }
         }
@@ -491,6 +492,7 @@ impl App {
                         self.debug.console_dropped,
                     );
                     gone.session.disconnect();
+                    self.end_terminals_later(&mut gone.session);
                 }
                 // `stopAll: true` (#567): the siblings go too, those still
                 // waiting for their debugger among them (#2803), and the
@@ -640,6 +642,19 @@ impl App {
         }
     }
 
+    /// `session` is over: what still runs in its terminals has
+    /// [`TERMINAL_END_GRACE`] left. Also for one its adapter ended, which
+    /// does not say that the program it had croft start has exited.
+    pub(in crate::app) fn end_terminals_later(
+        &mut self,
+        session: &mut crate::dap::session::DapSession,
+    ) {
+        let end_at = std::time::Instant::now() + TERMINAL_END_GRACE;
+        let panes = std::mem::take(&mut session.terminal_panes);
+        let due = panes.into_iter().map(|pane| (pane, end_at));
+        self.debug.ending_terminals.extend(due);
+    }
+
     /// End the programs still running in the terminals of stopped sessions
     /// whose time is up at `now`.
     pub(in crate::app) fn end_leftover_terminals(&mut self, now: std::time::Instant) {
@@ -650,7 +665,9 @@ impl App {
         let (due, later) = ending.iter().partition(|(_, at)| *at <= now);
         *ending = later;
         let due: Vec<(u64, std::time::Instant)> = due;
-        for term in &mut self.terminals {
+        // A closed pane keeps running while Undo Close can bring it back.
+        let closed = self.closed_terminals.iter_mut().map(|c| &mut c.term);
+        for term in self.terminals.iter_mut().chain(closed) {
             if due.iter().any(|(pane, _)| *pane == term.uid()) {
                 term.end_program();
             }

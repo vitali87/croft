@@ -7489,6 +7489,38 @@ fn stopping_ends_a_terminal_program_its_adapter_left_running() {
         || exited(&mut app, debugged),
     );
     assert!(!exited(&mut app, other), "no other pane is touched");
+
+    // The same when the adapter ends the session itself, for a member in the
+    // background too, and in a pane closed meanwhile (Undo Close holds it).
+    for background in [false, true] {
+        let mut ended = stub_emitting(&[r#"{"seq":1,"type":"event","event":"terminated"}"#]);
+        let left = app.terminals.pop().unwrap();
+        ended.terminal_panes.push(left.uid());
+        app.closed_terminals.push(crate::app::ClosedTerminal {
+            term: left,
+            idx: 0,
+            closed_at: std::time::Instant::now(),
+        });
+        app.debug.sessions.push("Ends", ended);
+        if background {
+            app.debug.sessions.push("Runs", stub_member(false));
+            app.debug.sessions.focus(1);
+        }
+        let members = app.debug.sessions.len();
+        poll_until(&mut app, |a| a.debug.sessions.len() < members);
+        app.end_leftover_terminals(
+            std::time::Instant::now() + crate::app::debugger::TERMINAL_END_GRACE,
+        );
+        let term = &mut app.closed_terminals.last_mut().unwrap().term;
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_millis(750),
+            "the program in the closed pane to be ended",
+            || {
+                term.poll_exit();
+                term.has_exited()
+            },
+        );
+    }
 }
 
 /// #1032: a compound's later members add their terminals without taking the
