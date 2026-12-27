@@ -211,7 +211,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   ├── messages.rs       one-line summaries of git's output: results, conflicts, errors and refusals
 │       │   ├── operations.rs     a merge, rebase, cherry-pick, revert or bisect in progress; continuing, skipping or aborting it
 │       │   ├── patches.rs        applying a hunk or line patch to the index or working tree, CRLF endings kept
-│       │   ├── remotes.rs        pull, push, publish, fetch and clone; add and remove remotes; a file's web link
+│       │   ├── remotes.rs        pull, push with optional annotated tags, publish, fetch and clone; add and remove remotes; a file's web link
 │       │   ├── signing.rs        let a signing worker use GPG_TTY while the private terminal yields to pinentry
 │       │   ├── staging.rs        stage, unstage, remove and discard paths, one or all
 │       │   ├── stash.rs          stash, list, show, apply, pop and drop stashes
@@ -428,7 +428,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │           ├── config.rs             per-language LSP config (basedpyright, ruff, ty, vtsls, rust-analyzer, gopls); the ServerConfig factories are the executable spec the bundled manifests reproduce, and Language is an open newtype so extensions can add one
 │           ├── rust_analyzer.rs      rust-analyzer's non-LSP requests (expandMacro, parentModule, openCargoToml, rebuildProcMacros, reloadWorkspace) sent as raw JSON, their params and how their answers read
 │           ├── install.rs            croft-managed server provisioning: lazy background installs into `~/.croft/servers` via four backends — npm, uv (rerouted to Termux `pkg` on Android), Binary (per-platform release download, PATH-first), and Go (`go install` with the user's toolchain, PATH-first); owns the detached, marker-based shell probe for `node` that the JavaScript debugger shares
-│           ├── languages.rs     language table: filenames, extensions, first-line patterns, root markers and server family, all built from extension manifests' [[languages]] blocks (replaces the old hardcoded Language enum match arms), rebuilt when an extension is added or removed
+│           ├── languages.rs     language table: filenames, extensions, first-line patterns, literal and suffix root markers and server family, all built from extension manifests' [[languages]] blocks (replaces the old hardcoded Language enum match arms), rebuilt when an extension is added or removed
 │           ├── settings.rs      per-server settings from the merged preferences, initial and live LSP configuration, default JSON associations and bounded offline schema cache (#1026)
 │           ├── log_file.rs      LSP stderr / debug log sink at ~/.croft/lsp.log
 │           ├── manager.rs            the language-server manager: the `LspManager` type, its constructor and the command enum, the worker's and each server's state, and the helpers several features share; each feature lives in a file in `manager/` below

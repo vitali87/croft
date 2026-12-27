@@ -448,9 +448,20 @@ mod unix {
         Not,
     }
 
+    /// How many times [`writers`] asks, 5 ms apart: far longer than a process
+    /// takes to start its program, and too short to notice when a file really
+    /// is open elsewhere.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const STARTING_PROCESS_WAITS: u32 = 20;
+
     /// Whether any program has `file` open for writing, or `None` where that
     /// can't be told. Linux grants a read lease only when none has, and then
     /// makes one that opens it wait until `file` is closed.
+    ///
+    /// A process that is just starting briefly holds copies of every file its
+    /// parent had open, until it runs its own program. croft starts git and
+    /// language servers all the time, so a file it saved a moment ago can look
+    /// open for writing. Ask again for a short while before believing it.
     fn writers(file: &std::fs::File) -> Option<bool> {
         #[cfg(any(test, feature = "test-hooks"))]
         if super::test_hooks::WRITERS_UNKNOWN.get() {
@@ -465,10 +476,18 @@ mod unix {
             if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } != 0 {
                 return None;
             }
-            if unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
-                return Some(false);
+            for wait in (0..STARTING_PROCESS_WAITS).rev() {
+                if unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } == 0 {
+                    return Some(false);
+                }
+                if Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
+                    return None;
+                }
+                if wait > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
             }
-            (Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)).then_some(true)
+            Some(true)
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
@@ -1425,6 +1444,25 @@ mod tests {
         assert_eq!(outcome, CHANGED);
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
         assert_eq!(names(&dir), ["f.txt"]);
+    }
+
+    /// A process that is only starting holds croft's own handles for a moment.
+    /// That is no other program's save, so the swap waits for it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_handle_held_for_a_moment_by_a_starting_process_does_not_refuse_the_swap() {
+        let (_dir, file) = setup();
+        let held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(held);
+        });
+        let outcome = race(&file, &[], true).0;
+        released.join().unwrap();
+        assert!(matches!(outcome, Outcome::Replaced { .. }), "{outcome:?}");
     }
 
     /// A program holding the file open may still save through that handle after

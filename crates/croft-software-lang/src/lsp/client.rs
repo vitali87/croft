@@ -681,6 +681,29 @@ fn python_server_env(
     crate::python_env::lsp_env_for_root(workspace_root)
 }
 
+/// jdtls keeps its project index in a data directory that one process at a
+/// time may use, and by default names it after the project folder alone. Two
+/// projects both called `api` would share it and the second server would not
+/// start, so name it after the whole path, unless the user chose one.
+fn data_dir_args(config: &ServerConfig, workspace_root: &Path) -> Vec<std::ffi::OsString> {
+    use sha2::Digest;
+    use std::os::unix::ffi::OsStrExt;
+    let program = Path::new(&config.command).file_name();
+    if program != Some("jdtls".as_ref())
+        || config
+            .args
+            .iter()
+            .any(|a| a == "-data" || a.starts_with("-data="))
+    {
+        return Vec::new();
+    }
+    let key = sha2::Sha256::digest(workspace_root.as_os_str().as_bytes());
+    let dir = crate::paths::croft_cache_dir()
+        .join("jdtls")
+        .join(format!("{key:x}"));
+    vec!["-data".into(), dir.into()]
+}
+
 /// Environment for a spawned language server:
 /// - `extra_path` (e.g. version-manager node dirs for JS/TS servers'
 ///   shebangs) goes ahead of `PATH`.
@@ -791,7 +814,10 @@ impl LspClient {
         })?;
         let python = python_server_env(config, workspace_root);
         let mut command = Command::new(&program);
-        command.args(&config.args).current_dir(workspace_root);
+        command
+            .args(&config.args)
+            .args(data_dir_args(config, workspace_root))
+            .current_dir(workspace_root);
         let venv = python.as_ref().and_then(|p| p.virtual_env.as_deref());
         configure_server_env(&mut command, venv, extra_path);
         if python.is_some() {
@@ -2060,6 +2086,28 @@ mod tests {
     use crate::lsp::runtime::LspRuntime;
     use async_lsp::{AnyNotification, LspService};
     use serde_json::json;
+
+    /// #1470: two Java projects whose folders share a name get their own
+    /// jdtls data directory; a chosen one is kept, and other servers get none.
+    #[test]
+    fn each_java_project_has_its_own_data_directory() {
+        let java = crate::lsp::registry::ServerRegistry::with_defaults()
+            .for_language(crate::lsp::config::Language("java"))[0]
+            .clone();
+        let first = data_dir_args(&java, Path::new("/work/services/api"));
+        let second = data_dir_args(&java, Path::new("/work/examples/api"));
+        assert_eq!(first[0], "-data");
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[1], second[1]);
+        assert_eq!(first, data_dir_args(&java, Path::new("/work/services/api")));
+
+        let mut chosen = java.clone();
+        chosen.args = vec!["-data".into(), "/tmp/mine".into()];
+        assert!(data_dir_args(&chosen, Path::new("/work/services/api")).is_empty());
+        let mut other = java;
+        other.command = "csharp-ls".into();
+        assert!(data_dir_args(&other, Path::new("/work/services/api")).is_empty());
+    }
 
     /// A router for `name` and the receiving end of its update channel.
     fn router_with_updates(name: &str) -> (Router<ClientState>, std_mpsc::Receiver<ServerUpdate>) {
