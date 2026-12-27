@@ -118,8 +118,11 @@ pub(super) async fn worker_loop(
             Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,
             Cmd::PrewarmWorkspace => state.prewarm_workspace().await,
             Cmd::SetExtraRoots { roots } => {
+                // Known before it is prewarmed: which servers a folder gets
+                // depends on where its workspace root is (#2276).
+                let before = std::mem::replace(&mut state.extra_roots, roots.clone());
                 for root in &roots {
-                    if !state.extra_roots.contains(root) {
+                    if !before.contains(root) {
                         state.prewarm_root(root.clone()).await;
                     }
                 }
@@ -130,11 +133,9 @@ pub(super) async fn worker_loop(
                 // querying folders the user closed. A client still serving
                 // an open doc survives — the file became out-of-workspace,
                 // not closed.
-                let removed: Vec<PathBuf> = state
-                    .extra_roots
-                    .iter()
+                let removed: Vec<PathBuf> = before
+                    .into_iter()
                     .filter(|old_root| !roots.contains(old_root))
-                    .cloned()
                     .collect();
                 if !removed.is_empty() {
                     let doomed: Vec<ClientKey> = state
@@ -169,7 +170,6 @@ pub(super) async fn worker_loop(
                     }
                     state.publish_running_servers();
                 }
-                state.extra_roots = roots;
                 state.reconcile_eslint().await;
             }
             Cmd::RequestWorkspaceDiagnostics => state.request_workspace_diagnostics(),
