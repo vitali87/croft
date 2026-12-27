@@ -1198,11 +1198,12 @@ impl App {
     /// `refs`, and its file's `inputs` to `defs` (#1424).
     pub(super) fn task_inputs(
         &self,
+        root: &Path,
         label: &str,
         refs: &mut Vec<String>,
         defs: &mut Vec<crate::dap::configs::LaunchInput>,
     ) {
-        let tasks = crate::tasks::discover_tasks(&self.active_workspace_root());
+        let tasks = crate::tasks::discover_tasks(root);
         let Some(task) = tasks.into_iter().find(|t| t.label == label) else {
             return;
         };
@@ -1347,11 +1348,12 @@ impl App {
     /// The line `run_project_task` types for `task`: tasks.json variables
     /// expanded against the active workspace and file. The preLaunchTask
     /// gate matches the pane's finished command against this same line.
+    #[cfg(test)]
     pub(super) fn task_command_line(&self, task: &crate::tasks::Task) -> Result<String, String> {
         self.task_command_line_in(task, self.active_workspace_root())
     }
 
-    /// [`Self::task_command_line`] against the workspace folder `root`: a
+    /// The task command against the workspace folder `root`: a
     /// compound member's preLaunchTask from another folder (#1425) expands
     /// `${workspaceFolder}` to that folder, not the active one.
     pub(super) fn task_command_line_in(
@@ -1380,7 +1382,11 @@ impl App {
 
     /// [`Self::run_project_task`] in the workspace folder `folder`, whichever
     /// is active by the time its inputs are answered.
-    fn run_project_task_from(&mut self, task: crate::tasks::Task, folder: PathBuf) -> Option<u64> {
+    pub(super) fn run_project_task_from(
+        &mut self,
+        task: crate::tasks::Task,
+        folder: PathBuf,
+    ) -> Option<u64> {
         // Its `${input:…}` values first (#1424); the task runs once they
         // are answered.
         let refs = task.input_refs();

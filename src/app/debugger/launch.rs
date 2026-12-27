@@ -166,14 +166,19 @@ impl App {
     /// Re-read the same target for F5 and Run, carrying the mode with the
     /// launch through input prompts, setup and pre-launch tasks.
     fn start_selected_target(&mut self, no_debug: bool) {
+        let origin = self.debug.selected_origin.clone();
+        let selected = |root: Option<&Path>, source: &str| {
+            origin
+                .as_ref()
+                .is_none_or(|(path, declared)| root == Some(path.as_path()) && *declared == source)
+        };
         let missing = if let Some(name) = self.selected_debug_compound.clone() {
-            let root = self.active_workspace_root();
-            self.debug.compounds = crate::dap::configs::discover_compounds(&root);
+            self.debug.compounds = self.debug_entries().1;
             if let Some(mut compound) = self
                 .debug
                 .compounds
                 .iter()
-                .find(|c| c.name == name)
+                .find(|c| c.name == name && selected(c.root.as_deref(), c.source))
                 .cloned()
             {
                 compound.no_debug = no_debug;
@@ -183,9 +188,14 @@ impl App {
             self.selected_debug_compound = None;
             Some(format!("Debug compound \"{name}\" no longer exists"))
         } else if let Some(name) = self.selected_debug_config.clone() {
-            let root = self.active_workspace_root();
-            self.debug.configs = crate::dap::configs::discover_configs(&root);
-            if let Some(mut cfg) = self.debug.configs.iter().find(|c| c.name == name).cloned() {
+            self.debug.configs = self.debug_entries().0;
+            if let Some(mut cfg) = self
+                .debug
+                .configs
+                .iter()
+                .find(|c| c.name == name && selected(c.root.as_deref(), c.source))
+                .cloned()
+            {
                 if no_debug && cfg.request == crate::dap::configs::RequestKind::Attach {
                     self.debug_error(format!(
                         "Cannot run \"{name}\" without debugging. Use F5 to attach."
@@ -202,6 +212,7 @@ impl App {
             None
         };
         if let Some(message) = missing {
+            self.debug.selected_origin = None;
             self.run_debug.selected_config = None;
             if no_debug {
                 // The Run button named a particular target. Do not execute
@@ -223,10 +234,14 @@ impl App {
         use crate::dap::configs;
         // Asked before anything running is stopped, so Esc on a question
         // leaves the current session alone (#1424).
+        let root = cfg
+            .root
+            .clone()
+            .unwrap_or_else(|| self.active_workspace_root());
         let mut refs = cfg.input_refs();
         let mut defs = cfg.inputs.clone();
         if let Some(label) = cfg.pre_launch_task() {
-            self.task_inputs(label, &mut refs, &mut defs);
+            self.task_inputs(&root, label, &mut refs, &mut defs);
         }
         let then = InputThen::Launch(Box::new(cfg.clone()));
         match self.ask_inputs(&refs, &defs, &cfg.answers, then) {
@@ -245,10 +260,6 @@ impl App {
         self.debug.post_tasks.clear();
         // A compound member from another workspace folder resolves, and
         // finds its preLaunchTask, there (#1425).
-        let root = cfg
-            .root
-            .clone()
-            .unwrap_or_else(|| self.active_workspace_root());
         let ctx = configs::SubstCtx {
             workspace_folder: root.clone(),
             file: self.editor.path.clone(),
@@ -271,7 +282,7 @@ impl App {
                 .entry("__workspaceFolder")
                 .or_insert_with(|| serde_json::json!(root.to_string_lossy()));
         }
-        self.record_post_debug_task(&rc);
+        self.record_post_debug_task(&rc, &root);
         if let Some(task_label) = rc.pre_launch_task.clone() {
             let tasks = crate::tasks::discover_tasks(&root);
             let task = match crate::tasks::find_task(tasks, &task_label) {
@@ -370,6 +381,10 @@ impl App {
             .cwd
             .clone()
             .unwrap_or_else(|| self.active_workspace_root());
+        let root = rc
+            .root
+            .clone()
+            .unwrap_or_else(|| self.active_workspace_root());
         let name = rc.name.clone();
         // A note for the status: the debuggee interpreter's (#864) for a
         // Python launch, or a browser run headless (#1410).
@@ -409,12 +424,7 @@ impl App {
                         {
                             let adapter_args =
                                 vec![String::from("-m"), String::from("debugpy.adapter")];
-                            let program_py = config_project_python(
-                                &rc,
-                                &cwd,
-                                &self.active_workspace_root(),
-                                &py,
-                            );
+                            let program_py = config_project_python(&rc, &cwd, &root, &py);
                             let request = configs::debugpy_request(&rc, &program_py);
                             // Whichever interpreter runs the program, the
                             // config's own included (#864).
@@ -623,7 +633,7 @@ impl App {
                     &node,
                     &server,
                     &cwd,
-                    configs::with_workspace_folder(request, &self.active_workspace_root()),
+                    configs::with_workspace_folder(request, &root),
                     breakpoints,
                 )
             }
