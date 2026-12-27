@@ -368,6 +368,101 @@ fn path_to_language_resolves_css_preprocessors_and_jsonc() {
     );
 }
 
+/// #1470: every syntax-only file family has a usable server mapping even
+/// when the computer running this test has none of those tools installed.
+#[test]
+fn path_language_servers_match_the_syntax_names_and_report_missing_tools() {
+    let registry = ServerRegistry::with_defaults();
+    for (files, id, command, args) in [
+        (&["Main.java"][..], "java", "jdtls", &[][..]),
+        (
+            &[
+                "task.rb",
+                "lib.gemspec",
+                "Gemfile",
+                "Rakefile",
+                "Vagrantfile",
+            ],
+            "ruby",
+            "ruby-lsp",
+            &[],
+        ),
+        (&["Demo.cs", "script.csx"], "csharp", "csharp-ls", &[]),
+        (&["orders.sql"], "sql", "sqls", &[]),
+        (
+            &[
+                "Dockerfile",
+                "Containerfile",
+                "Dockerfile.dev",
+                "build.dockerfile",
+            ],
+            "dockerfile",
+            "docker-langserver",
+            &["--stdio"],
+        ),
+        (
+            &[
+                "Makefile",
+                "makefile",
+                "GNUmakefile",
+                "rules.mk",
+                "more.mak",
+            ],
+            "makefile",
+            "make-ls",
+            &[],
+        ),
+    ] {
+        let lang = Language(id);
+        for file in files {
+            assert_eq!(path_to_language(Path::new(file)), Some(lang), "{file}");
+        }
+        let servers = registry.for_language(lang);
+        assert_eq!(servers.len(), 1, "{id}");
+        assert_eq!(servers[0].command, command);
+        assert_eq!(servers[0].args, args);
+        assert!(servers[0].provision.is_none());
+        let note = missing_servers_note(lang, servers, |_| None).unwrap();
+        assert!(note.contains(command) && note.contains("PATH"), "{note}");
+    }
+    let disabled = std::collections::BTreeSet::from([String::from("lsp-ruby")]);
+    let filtered = ServerRegistry::with_user_extensions_filtered(&[], &disabled);
+    assert!(filtered.for_language(Language("ruby")).is_empty());
+    assert_eq!(filtered.for_language(Language("java"))[0].command, "jdtls");
+}
+
+/// #1470: prewarming and per-file rooting agree on named project files.
+#[test]
+fn project_root_suffix_markers_respect_the_owning_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let service = root.join("web");
+    let src = service.join("src");
+    std::fs::create_dir_all(src.join("fake.csproj")).unwrap();
+    let lang = Language("csharp");
+    let file = src.join("Page.cs");
+    std::fs::write(root.join("App.sln"), "").unwrap();
+    assert!(crate::lsp::languages::languages_evident_in(root).contains(&lang));
+    assert!(!crate::lsp::languages::languages_evident_in(&src).contains(&lang));
+    assert_eq!(project_root_within(&file, lang, root), root);
+    assert_eq!(project_root_within(&file, lang, &service), service);
+    for marker in ["Web.csproj", "Web.slnx"] {
+        let manifest = service.join(marker);
+        std::fs::write(&manifest, "").unwrap();
+        assert!(crate::lsp::languages::languages_evident_in(&service).contains(&lang));
+        assert_eq!(project_root_within(&file, lang, root), service);
+        std::fs::remove_file(manifest).unwrap();
+    }
+    for (id, marker) in [
+        ("java", "build.gradle.kts"),
+        ("ruby", "Gemfile"),
+        ("makefile", "GNUmakefile"),
+    ] {
+        std::fs::write(service.join(marker), "").unwrap();
+        assert_eq!(project_root_within(&file, Language(id), root), service);
+    }
+}
+
 /// `project_root_within` picks the nearest matching language manifest, falls
 /// back to workspace root when none exists, and ignores manifests of other
 /// languages.
@@ -5525,6 +5620,68 @@ fn a_late_installed_server_that_never_initializes_is_left_off() {
     });
 
     handle.block_on(state.shutdown_all());
+}
+
+/// #1470: a server that starts for a file and never answers `initialize` is
+/// stopped at the deadline and left off, so it neither holds the worker loop
+/// nor is started again by the next request. Restarting tries it again.
+#[cfg(unix)]
+#[test]
+fn a_started_server_that_never_initializes_is_left_off_until_restarted() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    // Logs its pid, then reads requests forever without answering any.
+    let mute = root.join("mute_lsp.py");
+    std::fs::write(
+        &mute,
+        "import os, sys\nopen(sys.argv[1], 'a').write(str(os.getpid()) + '\\n')\nfor _ in sys.stdin.buffer:\n    pass\n",
+    )
+    .expect("write mute server");
+    let java = Language("java");
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        java,
+        ServerConfig {
+            name: "mute-java",
+            command: python.display().to_string(),
+            args: vec![
+                mute.display().to_string(),
+                root.join("java.pids").display().to_string(),
+            ],
+            language: java,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut state = late_install_worker(&root, registry);
+    let key: ClientKey = (java, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    // Long enough for the process to start and log its pid.
+    let limit = Duration::from_secs(3);
+    let (none_started, none_later) = runtime.handle().block_on(async {
+        // The outer bound only turns a regression into a failure, not a hang.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let first = state.ensure_clients_within(java, &root, limit).await;
+            let first = first.is_empty();
+            // The ordinary limit is a minute, so this returns in time only
+            // when it does not start the server again.
+            (first, state.ensure_clients(java, &root).await.is_empty())
+        })
+        .await
+        .expect("a server that never answers must not hold the worker")
+    });
+    assert!(none_started && none_later);
+    let pids = logged_pids(&root, "java", 1);
+    assert_eq!(pids.len(), 1, "the silent server was started once");
+    assert!(process_exits(pids[0]), "the silent server is stopped");
+    assert!(!state.restarts.unanswered.is_empty());
+
+    runtime.handle().block_on(state.retire_key(&key));
+    assert!(state.restarts.unanswered.is_empty(), "a restart retries it");
 }
 
 /// #1119: an item listed by one server is resolved by that server, even
