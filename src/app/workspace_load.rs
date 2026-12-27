@@ -40,15 +40,25 @@ enum Save {
     Change {
         add: Vec<PathBuf>,
         remove: Vec<PathBuf>,
+        /// The saved list `remove` was worked out from. It holds for no
+        /// other list: a folder that was gone may be back and saved again.
+        read: Vec<PathBuf>,
     },
+}
+
+/// Older extractions of a CodeQL database's source, and the real folder of
+/// each root that was open when they were looked up.
+#[derive(Default)]
+pub(super) struct OutdatedSources {
+    pub(super) folders: Vec<PathBuf>,
+    pub(super) roots: Vec<(PathBuf, PathBuf)>,
 }
 
 pub(super) struct Prepared {
     primary: Option<Primary>,
     extra: Vec<RootListing>,
     save: Save,
-    /// Outdated extractions of the added CodeQL database's source.
-    outdated_sources: Vec<PathBuf>,
+    outdated_sources: OutdatedSources,
     snippets: crate::snippets::SnippetSet,
     watch: crate::config_sync::ConfigWatch,
     adding: bool,
@@ -92,7 +102,7 @@ impl Current {
         let workspace_file = matches!(request, Request::File(_));
         let adding = matches!(request, Request::Add(_) | Request::Codeql(_));
         let exact = matches!(request, Request::File(_) | Request::Launch(_));
-        let mut outdated_sources = Vec::new();
+        let mut outdated_sources = OutdatedSources::default();
         let (new_root, folders) = match request {
             Request::Root(path) => {
                 let mut saved = crate::workspace::load_folders(&self.folders_path);
@@ -110,7 +120,19 @@ impl Current {
             Request::Add(path) => (None, vec![path]),
             Request::Codeql(db) => {
                 let (folder, outdated) = App::prepare_codeql_source(&db, &self.roots)?;
-                outdated_sources = outdated;
+                // Asked of the file system here, off the UI thread. A root
+                // that cannot be resolved stays out, and its absence keeps
+                // every extraction.
+                let real = |root: &Path| Some((root.to_path_buf(), root.canonicalize().ok()?));
+                outdated_sources = OutdatedSources {
+                    folders: outdated,
+                    roots: self
+                        .roots
+                        .iter()
+                        .chain([folder.as_path()])
+                        .filter_map(real)
+                        .collect(),
+                };
                 (None, vec![folder])
             }
             Request::Restore(folders) | Request::Launch(folders) => (None, folders),
@@ -127,12 +149,19 @@ impl Current {
                 }
                 return Err(format!("Not a folder: {}", path.display()));
             }
-            let settings = crate::config_layers::load_merged(Some(&path));
-            // Keep the stamp from the settings read. A config edit made
-            // while listing a slow directory should trigger a live reload.
-            watch.install_prepared(crate::config_sync::ConfigWatch::new(config_watch_paths(
-                &settings.chain,
-            )));
+            // The first read says which files the settings come from. They
+            // are stamped, then read for good, so that an edit made during
+            // the read shows as newer here too.
+            let mut settings = crate::config_layers::load_merged(Some(&path));
+            for _ in 0..3 {
+                let chain = std::mem::take(&mut settings.chain);
+                watch.set_paths(config_watch_paths(&chain));
+                settings = crate::config_layers::load_merged(Some(&path));
+                if settings.chain == chain {
+                    break;
+                }
+            }
+            watch.set_paths(config_watch_paths(&settings.chain));
             self.exclude = crate::search::PathFilter::excluding(&settings.prefs.files_exclude);
             check()?;
             let tree = RootListing::read(path.clone(), None, &self.exclude)
@@ -151,6 +180,7 @@ impl Current {
         } else {
             None
         };
+        let read = folders.clone();
         let mut extra = Vec::new();
         let (mut add, mut remove) = (Vec::new(), Vec::new());
         for path in folders {
@@ -197,7 +227,7 @@ impl Current {
             save: if exact {
                 Save::Exact
             } else {
-                Save::Change { add, remove }
+                Save::Change { add, remove, read }
             },
             outdated_sources,
             snippets,
@@ -381,18 +411,29 @@ impl App {
         }
         match ready.save {
             Save::Exact => self.save_workspace_folders(),
-            Save::Change { add, remove } => self.change_saved_folders(&add, &remove),
+            Save::Change { add, remove, read } => {
+                self.change_saved_folders(&add, &remove, Some(&read));
+            }
         }
         self.drop_outdated_sources(ready.outdated_sources);
     }
 
-    /// Drop older extractions of a CodeQL database's source, unless one is
-    /// open. Each moves away first, here where roots are opened and closed, so
-    /// no workspace can open one that is being deleted.
-    pub(super) fn drop_outdated_sources(&mut self, outdated: Vec<PathBuf>) {
-        let moved: Vec<PathBuf> = outdated
+    /// Drop older extractions of a CodeQL database's source, unless a root is
+    /// one of them or lies within one, by whatever name it was opened. Each
+    /// moves away first, here where roots are opened and closed, so no
+    /// workspace can open one that is being deleted.
+    pub(super) fn drop_outdated_sources(&mut self, outdated: OutdatedSources) {
+        let OutdatedSources { folders, roots } = outdated;
+        if !self
+            .roots
+            .iter()
+            .all(|open| roots.iter().any(|(root, _)| root == open))
+        {
+            return;
+        }
+        let moved: Vec<PathBuf> = folders
             .into_iter()
-            .filter(|path| !self.roots.iter().any(|root| root == path))
+            .filter(|path| !roots.iter().any(|(_, real)| real.starts_with(path)))
             .filter_map(|path| {
                 let mut name = path.file_name()?.to_os_string();
                 name.push(".outdated");
