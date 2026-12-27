@@ -1388,6 +1388,119 @@ fn vim_dot_repeats_a_completed_change_with_one_undo_step() {
     assert_eq!(app.vim.mode(), crate::vim::VimMode::Normal);
 }
 
+/// The review's three cases and their neighbours: a mark stays on its line
+/// through edits above it, goes with its line and comes back with an undo.
+#[test]
+fn vim_marks_follow_their_line_through_edits_and_undo() {
+    let (mut app, _tmp) = vim_app("header\nkeep\ntarget\ntail");
+    type_keys(&mut app, "jjmaggdd'add");
+    assert_eq!(app.editor.lines, ["keep", "tail"]);
+
+    let (mut app, _tmp) = vim_app("same\nsame\nsame\nend");
+    // Identical lines: the second one is marked, the first one goes.
+    type_keys(&mut app, "jmaggdd'a");
+    assert_eq!(app.editor.cursor_row, 0);
+    type_keys(&mut app, "u'a");
+    assert_eq!(app.editor.cursor_row, 1);
+    // Upper-case marks move too, and `gv` finds its lines again.
+    type_keys(&mut app, "GmBVyggOnew");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "'B");
+    assert_eq!(app.editor.cursor_row, 4);
+    type_keys(&mut app, "gggvd");
+    assert_eq!(app.editor.lines, ["new", "same", "same", "same"]);
+    // The marked line itself went, and an undo brings the mark back.
+    type_keys(&mut app, "gg'B");
+    assert_eq!(app.status, "Mark 'B' not set");
+    type_keys(&mut app, "ugg'B");
+    assert_eq!(app.editor.cursor_row, 4);
+}
+
+/// `Untitled-1` is a name the next new tab can get; its marks are not.
+#[test]
+fn vim_marks_of_an_untitled_tab_follow_its_file_not_its_number() {
+    let (mut app, tmp) = vim_app("a");
+    app.new_untitled_file();
+    app.editor.lines = vec!["one".into(), "two".into()];
+    type_keys(&mut app, "jmagg");
+    app.save_as(&tmp.path().join("named.txt")).unwrap();
+    type_keys(&mut app, "'a");
+    assert_eq!(app.editor.cursor_row, 1, "{}", app.status);
+    app.new_untitled_file();
+    app.editor.lines = vec!["one".into(), "two".into()];
+    type_keys(&mut app, "'a");
+    assert_eq!(app.status, "Mark 'a' not set");
+}
+
+#[test]
+fn vim_block_registers_are_put_as_a_rectangle() {
+    let block = |app: &mut App, keys: &str| {
+        app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+            .unwrap();
+        type_keys(app, keys);
+    };
+    let (mut app, _tmp) = vim_app("abc\ndef\nghi");
+    block(&mut app, "j\"ay");
+    type_keys(&mut app, "\"ap");
+    assert_eq!(app.editor.lines, ["aabc", "ddef", "ghi"]);
+    type_char(&mut app, 'u');
+    assert_eq!(app.editor.lines, ["abc", "def", "ghi"]);
+    // Short lines are padded, a missing row is added, a count repeats it.
+    type_keys(&mut app, "G$2\"ap");
+    assert_eq!(app.editor.lines, ["abc", "def", "ghiaa", "   dd"]);
+    // Ordinary text in the same register is ordinary text again.
+    type_keys(&mut app, "gg\"ayiw\"aP");
+    assert_eq!(app.editor.lines[0], "abcabc");
+
+    // A new untitled tab has no line to select at all.
+    app.new_untitled_file();
+    block(&mut app, "d");
+    assert!(app.editor.lines.iter().all(String::is_empty));
+}
+
+#[test]
+fn vim_dot_repeats_a_change_filled_by_a_paste() {
+    let (mut app, _tmp) = vim_app("one\ntwo");
+    type_keys(&mut app, "cc");
+    app.handle_paste("replacement");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "j.");
+    assert_eq!(app.editor.lines, ["replacement", "replacement"]);
+}
+
+/// `:w` with a path keeps the checks a plain save has: a newer version on
+/// disk is not overwritten by naming the tab's own file, and text never
+/// lands on a file that is open in another tab.
+#[test]
+fn vim_write_to_a_path_keeps_the_save_checks() {
+    let (mut app, tmp) = vim_app("mine\n");
+    let own = app.editor.path.clone().unwrap();
+    let name = own.file_name().unwrap().to_str().unwrap().to_string();
+    type_keys(&mut app, "ix");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    std::fs::write(&own, "theirs, and longer\n").unwrap();
+    app.vim_run_ex(&format!("w {name}"));
+    assert_eq!(
+        std::fs::read_to_string(&own).unwrap(),
+        "theirs, and longer\n",
+        "{}",
+        app.status
+    );
+    app.vim_run_ex(&format!("w! {name}"));
+    assert!(std::fs::read_to_string(&own).unwrap().starts_with("xmine"));
+
+    let other = tmp.path().join("other.txt");
+    std::fs::write(&other, "other\n").unwrap();
+    app.open_at(&other, 0, 0).unwrap();
+    app.vim_run_ex(&format!("w! {name}"));
+    assert!(app.status.contains("open in another tab"), "{}", app.status);
+    assert_eq!(app.editor.path.as_deref(), Some(other.as_path()));
+    assert!(std::fs::read_to_string(&own).unwrap().starts_with("xmine"));
+}
+
 #[test]
 fn vim_dot_after_open_line_repeats_the_whole_line_count_times() {
     let (mut app, _tmp) = vim_app("top");

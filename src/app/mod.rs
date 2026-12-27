@@ -69,6 +69,7 @@ mod terminal_panes;
 mod terminal_tools;
 mod tick;
 mod viewers;
+mod vim_marks;
 mod vim_ops;
 mod vim_repeat;
 mod welcome;

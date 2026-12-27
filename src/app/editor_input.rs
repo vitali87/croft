@@ -352,8 +352,9 @@ impl App {
         let before = self.vim_insert_snapshot();
         self.run_editor_key(key);
         if let Some(before) = before {
-            self.vim_record_unseen_edit(key, before);
+            self.vim_record_unseen_edit(Some(key), before);
         }
+        self.vim_follow_edits();
     }
 
     fn run_editor_key(&mut self, key: KeyEvent) {
@@ -1455,6 +1456,8 @@ impl App {
     pub(super) fn apply_vim_action(&mut self, action: crate::vim::VimAction) {
         use super::vim_ops::BlockEdit;
         use crate::vim::{Motion, Op, Target, VimAction};
+        // Something other than a key here may have changed the text.
+        self.vim_follow_edits();
         // A change runs from the command that enters Insert to the next vim
         // command, the `Esc` that leaves it: the operator's delete, the line
         // `o` opens and the typed text undo as one step, as in Vim (#934).
@@ -2252,6 +2255,7 @@ impl App {
 
     pub(super) fn vim_paste(&mut self, at: crate::vim::PasteAt, count: usize) {
         use crate::vim::PasteAt;
+        let register = self.vim_extra.active_register;
         let text = match self.vim_read_register() {
             Ok(Some(t)) => t,
             Ok(None) => return,
@@ -2265,7 +2269,9 @@ impl App {
             self.status = String::from("Vim paste count is too large");
             return;
         }
-        if text.ends_with('\n') {
+        if self.vim_register_is_block(register, &text) {
+            self.editor.vim_put_block(&text, at == PasteAt::After, n);
+        } else if text.ends_with('\n') {
             // Linewise paste: the yank ended on a newline, so it lands on
             // fresh lines rather than inside the current one.
             let mut block = text.repeat(n);
@@ -2421,6 +2427,10 @@ impl App {
 
     pub(super) fn vim_sync_visual_selection(&mut self) {
         if self.vim.mode() == crate::vim::VimMode::VisualBlock {
+            // A new untitled tab has no row at all to select.
+            if self.editor.lines.is_empty() {
+                self.editor.lines.push(String::new());
+            }
             if let Some(anchor) = self.vim.visual_anchor() {
                 let anchor = self.vim_endpoint(anchor);
                 self.vim_extra.block_anchor = Some(anchor);
@@ -2928,7 +2938,14 @@ impl App {
         }
         let capture =
             self.macro_recording.is_some() && !self.macro_replaying && self.focus == Pane::Editor;
+        let before = self.vim_insert_snapshot();
         let into_editor = self.handle_paste_inner(s);
+        if let Some(before) = before
+            && into_editor
+        {
+            self.vim_record_unseen_edit(None, before);
+        }
+        self.vim_follow_edits();
         #[cfg(test)]
         self.assert_one_view_per_tab();
         if self.macro_recording.is_none() || self.macro_replaying {

@@ -94,10 +94,11 @@ impl App {
     }
 
     /// The completion list, an inline suggestion and editor shortcuts take
-    /// their keys before Vim sees them. Record what such a key changed when
+    /// their keys before Vim sees them, and a terminal paste is no key at
+    /// all. Record what such input changed when
     /// it only replaced text just before the cursor; anything else cannot be
     /// replayed elsewhere, so the change is no longer repeatable.
-    pub(super) fn vim_record_unseen_edit(&mut self, key: KeyEvent, before: InsertSnapshot) {
+    pub(super) fn vim_record_unseen_edit(&mut self, key: Option<KeyEvent>, before: InsertSnapshot) {
         let Some(change) = &mut self.vim_extra.repeat.inserting else {
             return;
         };
@@ -105,8 +106,10 @@ impl App {
             return;
         }
         // Typing on while the completion list is open is still typing.
-        let typing = matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace);
-        if typing && !self.editor.has_multi_cursor() {
+        if let Some(key) = key
+            && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
+            && !self.editor.has_multi_cursor()
+        {
             return self.vim_extra.repeat.typed(key);
         }
         let ed = &self.editor;

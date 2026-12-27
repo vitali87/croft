@@ -3271,14 +3271,71 @@ impl App {
         });
     }
 
+    /// Whether the active tab's buffer may be written to `path`; the error
+    /// says why not. A file shared in this session
+    /// has one writer, its owner, and a file that is open elsewhere has its
+    /// own live text, which this buffer's must not be taken for.
+    fn may_save_as(&self, path: &Path) -> Result<(), String> {
+        // The file the name leads to, wherever a link or `..` puts it.
+        let real = |p: &Path| {
+            p.canonicalize()
+                .ok()
+                .or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))
+                .unwrap_or_else(|| p.to_path_buf())
+        };
+        let target = real(path);
+        let shared = collab_file_key(&real(&self.tree.root), &target);
+        if let Some(file) = &shared
+            && self.is_collab_guest()
+            && self
+                .collab
+                .session
+                .as_ref()
+                .is_none_or(|s| !s.is_local_only(file) && !s.owner_gone())
+        {
+            return Err(String::from(
+                "Shared folder: only the session owner can save a file here",
+            ));
+        }
+        if self.editor.path.as_deref() == Some(path) {
+            return Ok(());
+        }
+        let open = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .filter(|e| e.tab_id != self.editor.tab_id)
+            .filter_map(|e| e.path.as_deref())
+            .any(|p| p == path || real(p) == target);
+        if open {
+            return Err(format!("{} is open in another tab", path.display()));
+        }
+        let live = shared.is_some_and(|file| {
+            self.collab
+                .session
+                .as_ref()
+                .is_some_and(|s| s.doc_text(&file).is_some())
+        });
+        if live {
+            return Err(format!(
+                "{} is being edited in this session",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// Write the active tab's buffer to `path` and move the tab there; the
     /// error says why not, with the tab left as it was.
     pub(super) fn save_as(&mut self, path: &Path) -> Result<(), String> {
         use crate::widgets::editor::SaveOutcome;
+        self.may_save_as(path)?;
+        let from = self.vim_buffer();
         let scope = path_scope_id(path);
         self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         match self.editor.save_as(path) {
             Ok(SaveOutcome::Saved) => {
+                self.vim_rename_buffer(&from);
                 self.status = self.editor.status.clone();
                 let seats = self.editor.provenance_to_record();
                 let described = self.editor.bytes_for_disk();

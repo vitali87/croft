@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use super::vim_marks::{MarkText, VimBuffer};
 use super::*;
 use crate::vim::ex::{
     ExAddr, ExCommand, ExRange, parse_ex_command, run_global_delete_on_lines,
@@ -17,14 +18,10 @@ use crate::vim::{Op, ScrollKind, SearchDir, TextObject, VimMode};
 
 const MAX_UNTITLED_JUMPS: usize = 64;
 
-/// Identity shared by saved positions in one text buffer.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct VimBuffer(Option<PathBuf>, Option<usize>);
-
 /// Saved endpoints of the most recent Visual selection for `gv`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VimLastVisual {
-    buffer: VimBuffer,
+    pub(super) buffer: VimBuffer,
     pub(super) anchor: (usize, usize),
     pub(super) head: (usize, usize),
     pub(super) linewise: bool,
@@ -42,10 +39,15 @@ pub(super) struct VimAppState {
     pub(super) active_register: Option<char>,
     /// Named registers (`'a'..='z'`) and the yank register (`'0'`).
     pub(super) registers: HashMap<char, String>,
+    /// The registers last filled from a block selection, with that text: such
+    /// a register is put as a rectangle for as long as it holds the text.
+    block_registers: HashMap<char, String>,
     /// Per-buffer marks (`'a'..='z'` plus `'\''` for the previous jump pos).
-    local_marks: HashMap<(VimBuffer, char), (usize, usize)>,
+    pub(super) local_marks: HashMap<(VimBuffer, char), (usize, usize)>,
     /// Cross-file uppercase marks (`'A'..='Z'`).
-    global_marks: HashMap<char, (VimBuffer, usize, usize)>,
+    pub(super) global_marks: HashMap<char, (VimBuffer, usize, usize)>,
+    /// The text the saved positions of each buffer were last matched to.
+    pub(super) mark_texts: HashMap<VimBuffer, MarkText>,
     /// Last visual selection for `gv`.
     pub(super) last_visual: Option<VimLastVisual>,
     /// Fallback jump history when the active buffer has no file path yet.
@@ -87,11 +89,15 @@ fn is_vim_bracket(c: char) -> bool {
     matches!(c, '(' | ')' | '[' | ']' | '{' | '}')
 }
 
-impl App {
-    fn vim_buffer(&self) -> VimBuffer {
-        VimBuffer(self.editor.path.clone(), self.editor.untitled)
-    }
+/// Whether two paths name one file, through links and `..` too.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a == b
+        || matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b))
+            if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
 
+impl App {
     /// Saved marks and endpoints can outlive a reload or a shorter edit.
     /// Keep them inside the active symbol and on a whole grapheme.
     pub(super) fn vim_endpoint(&self, (row, col): (usize, usize)) -> (usize, usize) {
@@ -119,6 +125,9 @@ impl App {
             return;
         };
         let head = self.vim_endpoint((self.editor.cursor_row, self.editor.cursor_col));
+        if self.editor.lines.is_empty() {
+            self.editor.lines.push(String::new());
+        }
         let spans = self.editor.vim_block_rows(self.vim_endpoint(anchor), head);
         self.vim_save_last_visual();
         self.vim_clear_block();
@@ -166,10 +175,25 @@ impl App {
             }
         }
         if !pieces.is_empty() {
-            self.vim_write_register(
-                &pieces.join("\n"),
-                matches!(edit, BlockEdit::Operate(Op::Yank)),
-            );
+            let yank = matches!(edit, BlockEdit::Operate(Op::Yank));
+            let register = self.vim_extra.active_register;
+            let text = pieces.join("\n");
+            self.vim_write_register(&text, yank);
+            let mut hold = |register: char| {
+                self.vim_extra
+                    .block_registers
+                    .insert(register, text.clone());
+            };
+            match register {
+                Some('_') | Some('A'..='Z') => {}
+                Some('+' | '*' | '"') | None => {
+                    hold('"');
+                    if yank {
+                        hold('0');
+                    }
+                }
+                Some(named) => hold(named),
+            }
         }
         self.editor.apply_span_edits(&edits);
         self.editor.cursor_row = first;
@@ -204,6 +228,16 @@ impl App {
     /// into the system clipboard + fallback register when unnamed / `+` / `*`.
     pub(super) fn vim_write_register(&mut self, text: &str, is_yank: bool) -> CopyLanding {
         let reg = self.vim_extra.active_register.take();
+        if reg != Some('_') {
+            let key = match reg {
+                Some(r) if r.is_ascii_alphabetic() || r == '0' => r.to_ascii_lowercase(),
+                _ => '"',
+            };
+            self.vim_extra.block_registers.remove(&key);
+            if key == '"' && is_yank {
+                self.vim_extra.block_registers.remove(&'0');
+            }
+        }
         match reg {
             Some('_') => CopyLanding::Local,
             Some(r) if r.is_ascii_lowercase() => {
@@ -257,11 +291,21 @@ impl App {
         }
     }
 
+    /// Whether `register` still holds `text` as a block selection left it.
+    pub(super) fn vim_register_is_block(&self, register: Option<char>, text: &str) -> bool {
+        let key = match register {
+            Some(r) if r.is_ascii_alphabetic() || r == '0' => r.to_ascii_lowercase(),
+            _ => '"',
+        };
+        self.vim_extra.block_registers.get(&key).map(String::as_str) == Some(text)
+    }
+
     /// Remember the current position before a Vim jump (`G`, `gg`, `{n}G`,
     /// `%`, `/`, `?`, `*`, `#`, marks, `:N`, `:$`) so `Ctrl+O` and `''` can
     /// return here.
     pub(super) fn vim_record_jump(&mut self) {
         let pos = (self.editor.cursor_row, self.editor.cursor_col);
+        self.vim_watch_buffer();
         self.vim_extra
             .local_marks
             .insert((self.vim_buffer(), '\''), pos);
@@ -330,6 +374,7 @@ impl App {
 
     /// Record mark `m{a-zA-Z}` at the active cursor position.
     pub(super) fn vim_set_mark(&mut self, mark: char) {
+        self.vim_watch_buffer();
         let pos = (self.editor.cursor_row, self.editor.cursor_col);
         if mark.is_ascii_uppercase() {
             self.vim_extra
@@ -347,8 +392,8 @@ impl App {
     pub(super) fn vim_lookup_local_mark(&self, mark: char) -> Option<(usize, usize)> {
         let key = if mark == '`' { '\'' } else { mark };
         if key.is_ascii_uppercase() {
-            let (path, row, col) = self.vim_extra.global_marks.get(&key)?;
-            if *path == self.vim_buffer() {
+            let (buffer, row, col) = self.vim_extra.global_marks.get(&key)?;
+            if *buffer == self.vim_buffer() {
                 let r = (*row).min(self.editor.lines.len().saturating_sub(1));
                 let c = (*col).min(self.vim_line_len(r));
                 return Some((r, c));
@@ -366,16 +411,16 @@ impl App {
     pub(super) fn vim_goto_mark(&mut self, mark: char, linewise: bool) -> bool {
         let key = if mark == '`' { '\'' } else { mark };
         if key.is_ascii_uppercase() {
-            let Some((path, row, col)) = self.vim_extra.global_marks.get(&key).cloned() else {
+            let Some((buffer, row, col)) = self.vim_extra.global_marks.get(&key).cloned() else {
                 self.status = format!("Mark '{mark}' not set");
                 return false;
             };
-            if path.0.is_none() && path != self.vim_buffer() {
+            if matches!(buffer, VimBuffer::Tab(_)) && buffer != self.vim_buffer() {
                 self.status = format!("Mark '{mark}' belongs to another untitled buffer");
                 return false;
             }
             self.vim_record_jump();
-            if let Some(p) = path.0
+            if let VimBuffer::File(p) = buffer
                 && self.editor.path.as_deref() != Some(p.as_path())
             {
                 let target_col = if linewise { 0 } else { col };
@@ -772,6 +817,7 @@ impl App {
 
     /// Save the current Visual selection so `gv` can reselect it later.
     pub(super) fn vim_save_last_visual(&mut self) {
+        self.vim_watch_buffer();
         if let Some(anchor) = self.vim.visual_anchor().or(self.vim_extra.block_anchor) {
             self.vim_extra.last_visual = Some(VimLastVisual {
                 buffer: self.vim_buffer(),
@@ -1035,10 +1081,19 @@ impl App {
                 force,
             } => {
                 let target = self.resolve_ex_path(&raw, true);
-                if !force
-                    && self.editor.path.as_deref() != Some(target.as_path())
-                    && target.exists()
+                // The tab's own file, by any name: an ordinary save, which
+                // stops when someone else changed it on disk.
+                if self
+                    .editor
+                    .path
+                    .as_deref()
+                    .is_some_and(|own| is_same_file(own, &target))
                 {
+                    self.force_save_armed |= force && !self.owner_saves_active_file();
+                    self.save();
+                    return;
+                }
+                if !force && target.exists() {
                     self.status = format!("{raw} exists (add ! to override)");
                     return;
                 }
