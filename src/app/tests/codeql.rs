@@ -1209,6 +1209,20 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         );
         assert!(has_root(&app, &fresh));
         assert!(extracted.is_dir(), "it may be open in another window");
+        // A result opens in the source of the archive that is there now, also
+        // when that is the first one again.
+        let opened = |app: &App| app.codeql_source_file(Path::new("/proj/main.go")).unwrap();
+        assert_eq!(opened(&app), fresh.join("proj/main.go"));
+        write_zip(
+            &zip_db.join("src.zip"),
+            &[("proj/main.go", b"package main\n")],
+        );
+        app.set_sidebar_view(SidebarView::CodeQL);
+        app.focus = Pane::Tree;
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        app.settle_workspace_load();
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
 
         select_codeql_database(&mut app, 2);
         app.handle_codeql_key(w);
