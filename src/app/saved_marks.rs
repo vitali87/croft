@@ -97,6 +97,7 @@ impl App {
             watch_expressions: self.watch_exprs.clone(),
             exception_prefs: self.debug.exception_prefs.clone(),
             marks_saved: false,
+            marks_unread: false,
         }
     }
 
@@ -172,10 +173,11 @@ impl App {
             }
         });
         let mut state = self.capture_session_state();
+        state.marks_unread = self.saved_session.is_some();
         if saved {
             self.marks_save_due = None;
             state.marks_saved = true;
-            if self.saved_session.is_some() {
+            if state.marks_unread {
                 // Only the file has them all: the next croft reads it.
                 state = state.without_marks();
             }
@@ -213,24 +215,28 @@ impl App {
 
     /// Settle the marks a relaunch handed over in `handoff`, which goes once
     /// the session file has them. `keep` leaves it, for what else it holds.
-    pub(super) fn adopt_handoff_marks(&mut self, handoff: PathBuf, saved: bool, keep: bool) {
+    pub(super) fn adopt_handoff_marks(
+        &mut self,
+        handoff: PathBuf,
+        state: &SessionState,
+        keep: bool,
+    ) {
         let handoff = (!keep).then_some(handoff);
         if self.session_dir.is_none() {
             if let Some(path) = handoff {
                 let _ = std::fs::remove_file(path);
             }
-        } else if saved && self.capture_marks().has_no_marks() {
-            self.read_saved_session(false);
-            if let Some(path) = handoff {
-                let _ = std::fs::remove_file(path);
-            }
         } else {
-            let how = if saved {
-                MarkWrite::Known
-            } else {
-                MarkWrite::Replace
+            let how = match (state.marks_unread, state.marks_saved) {
+                // What was set on top of the unread ones, if anything.
+                (true, _) => MarkWrite::Marks,
+                (false, true) => MarkWrite::Known,
+                (false, false) => MarkWrite::Replace,
             };
             self.write_marks(how, handoff);
+            if state.marks_unread {
+                self.read_saved_session(false);
+            }
         }
     }
 
@@ -267,7 +273,13 @@ impl App {
                     return;
                 }
                 Poll::Done(Ok(())) => {}
-                Poll::Done(Err(e)) => report_error(&format!("{e:#}")),
+                Poll::Done(Err(e)) => {
+                    report_error(&format!("{e:#}"));
+                    // Whatever held it up may be over by then.
+                    self.marks_save_due.get_or_insert_with(|| {
+                        std::time::Instant::now() + std::time::Duration::from_secs(30)
+                    });
+                }
                 Poll::Died => report_error("writer stopped"),
             }
         }
@@ -425,10 +437,13 @@ impl MarkSnapshot {
             let (text, _, _) = encoding.decode(&bytes);
             Some(crate::widgets::editor::split_into_lines(&text))
         };
+        let mut unreadable = BTreeSet::new();
         for (path, (lines, encoding)) in self.bookmarked {
-            if let Some(disk) = on_disk(&path, encoding)
-                && let Some(set) = state.bookmarks.get_mut(&path)
-            {
+            let Some(disk) = on_disk(&path, encoding) else {
+                unreadable.insert(path);
+                continue;
+            };
+            if let Some(set) = state.bookmarks.get_mut(&path) {
                 *set = crate::widgets::editor::carry_marks(set, &lines, &disk);
                 state
                     .bookmark_text
@@ -436,15 +451,13 @@ impl MarkSnapshot {
             }
         }
         for (path, (lines, encoding)) in self.breakpointed {
-            if let Some(disk) = on_disk(&path, encoding)
-                && let Some(bps) = state.breakpoints.get_mut(&path)
-            {
+            let Some(disk) = on_disk(&path, encoding) else {
+                unreadable.insert(path);
+                continue;
+            };
+            if let Some(bps) = state.breakpoints.get_mut(&path) {
                 *bps = crate::widgets::editor::breakpoints_onto_disk(bps, &lines, &disk);
                 anchor_breakpoints(bps, &disk);
-            } else {
-                // Never attach a condition at buffer coordinates to a
-                // different file that later appears under the same name.
-                state.breakpoints.remove(&path);
             }
         }
         // Closed tabs leave disk line numbers. Keep anchors for these
@@ -460,7 +473,7 @@ impl MarkSnapshot {
             .collect();
         for path in missing {
             let Some(text) = crate::widgets::editor::read_text_for_listing(&path) else {
-                state.breakpoints.remove(&path);
+                unreadable.insert(path);
                 continue;
             };
             let lines = crate::widgets::editor::split_into_lines(&text);
@@ -473,9 +486,15 @@ impl MarkSnapshot {
                 anchor_breakpoints(bps, &lines);
             }
         }
+        // Never attach a condition at buffer coordinates to a different file
+        // that later appears under the same name. What the session file has
+        // of these carries its own text, and stays.
+        for path in &unreadable {
+            state.leave_marks_of(path, lock_base(&self.base).as_ref());
+        }
         state.drop_empty_marks();
         if how != MarkWrite::Known {
-            let _turn = crate::session_state::hold_for_update(file);
+            let _turn = crate::session_state::hold_for_update(file)?;
             let previous = match SessionState::load(file) {
                 Ok(previous) if previous.is_of(&state.workspace_root) => Some(previous),
                 // A clean exit has a whole session to put in its place.

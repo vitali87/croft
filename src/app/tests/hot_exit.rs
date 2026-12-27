@@ -3022,12 +3022,16 @@ fn saved_marks_survive_an_early_quit_a_quick_return_and_a_second_croft() {
     assert_eq!(read().watch_expressions, ["theirs"]);
     assert_eq!(lines(&read()), [1, 3, 4]);
 
-    // Left and come back to at once: the write on its way is waited for.
+    // Left and come back to at once: the write on its way, held up until
+    // both switches are over, is waited for.
     second.add_watch_expression("last".into());
+    let turn = crate::session_state::hold_for_update(&second.saved_session_path().unwrap());
     second.change_workspace_root(away);
     second.settle_workspace_load();
     second.change_workspace_root(root.clone());
     second.settle_workspace_load();
+    assert!(!second.poll_saved_session());
+    drop(turn);
     assert!(poll_saved_session_until_done(&mut second));
     assert_eq!(second.watch_exprs, ["theirs", "last"]);
 }
@@ -3079,7 +3083,8 @@ fn a_handoff_keeps_marks_on_their_text_and_goes_once_they_are_saved() {
     std::fs::write(&handoff, "{}").unwrap();
     let mut updated = make_app();
     let _ = updated.apply_session_state(&newer);
-    updated.adopt_handoff_marks(handoff.clone(), false, false);
+    newer.marks_saved = false;
+    updated.adopt_handoff_marks(handoff.clone(), &newer, false);
     updated
         .marks_writer
         .take()
@@ -3095,14 +3100,43 @@ fn a_handoff_keeps_marks_on_their_text_and_goes_once_they_are_saved() {
     let mut early = make_app();
     early.read_saved_session(false);
     let state = early.capture_handoff();
-    assert!(state.marks_saved && state.has_no_marks());
+    assert!(state.marks_saved && state.marks_unread && state.watch_expressions.is_empty());
     std::fs::write(&handoff, "{}").unwrap();
     let mut updated = make_app();
     let _ = updated.apply_session_state(&state);
-    updated.adopt_handoff_marks(handoff.clone(), true, false);
-    assert!(!handoff.exists());
+    updated.adopt_handoff_marks(handoff.clone(), &state, false);
     assert!(poll_saved_session_until_done(&mut updated));
+    assert!(!handoff.exists());
     assert_eq!(updated.watch_exprs, ["newer"]);
+
+    // The same while the session file can't be written: the handoff has the
+    // new marks alone, and the next croft adds them to the unread ones.
+    let turn = crate::session_state::hold_for_update(&early.saved_session_path().unwrap());
+    let mut early = make_app();
+    early.read_saved_session(false);
+    early.add_watch_expression("early".into());
+    let state = early.capture_handoff();
+    assert!(!state.marks_saved && state.marks_unread);
+    assert_eq!(read().watch_expressions, ["newer"], "not past the lock");
+    drop(turn);
+    std::fs::write(&handoff, "{}").unwrap();
+    let mut updated = make_app();
+    let _ = updated.apply_session_state(&state);
+    updated.adopt_handoff_marks(handoff.clone(), &state, false);
+    assert!(poll_saved_session_until_done(&mut updated));
+    assert!(!handoff.exists());
+    assert_eq!(read().watch_expressions, ["newer", "early"]);
+    assert_eq!(updated.watch_exprs, ["early", "newer"]);
+    assert_eq!(read().breakpoints[&file][0].line, 2);
+
+    // A file that can't be read for a while keeps its saved marks.
+    let aside = tmp.path().join("aside.py");
+    std::fs::rename(&file, &aside).unwrap();
+    updated.add_watch_expression("third".into());
+    flush_marks(&mut updated);
+    std::fs::rename(&aside, &file).unwrap();
+    assert_eq!(read().watch_expressions.len(), 3);
+    assert_eq!(read().breakpoints[&file][0].line, 2);
 }
 
 /// #1049 review: a launch waits for the saved breakpoints, a stop takes it
