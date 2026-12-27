@@ -110,6 +110,8 @@ pub struct Saver {
     store: PathBuf,
     /// The number of the newest entry.
     newest: u64,
+    /// Something was recorded that the writer has not been asked to write.
+    held: bool,
     /// The newest entry an answer is still to come for.
     waiting: Option<u64>,
 }
@@ -129,35 +131,43 @@ impl Saver {
         // More than the store keeps would only be dropped again.
         let extra = self.unsaved.len().saturating_sub(2 * MAX_RECENT);
         self.unsaved.drain(..extra);
-        self.send()
+        self.held = true;
+        self.release(crate::startup_gate::first_frame_pending())
+    }
+
+    /// Send what was recorded, but never while the first frame is pending,
+    /// however long that takes: the next [`Self::poll`] tries again. The
+    /// gate's own wait gives up after a while, so it cannot promise this.
+    fn release(&mut self, first_frame_pending: bool) -> Result<(), String> {
+        if self.held && !first_frame_pending {
+            return self.send();
+        }
+        Ok(())
     }
 
     fn send(&mut self) -> Result<(), String> {
+        self.held = false;
         let started = match self.worker.as_mut() {
             Some(worker) => worker.restart_if_down().map(drop),
-            None => Worker::spawn(
-                "open-recent",
-                Start::AfterFirstFrame,
-                |requests, answers| {
-                    while let Ok(mut save) = requests.recv() {
-                        // The newest request carries every entry still unsaved.
-                        while let Ok(newer) = requests.try_recv() {
-                            save = newer;
-                        }
-                        let Save {
-                            store,
-                            entries,
-                            newest,
-                        } = save;
-                        if answers
-                            .send_to_ui((newest, remember(&store, &entries)))
-                            .is_err()
-                        {
-                            break;
-                        }
+            None => Worker::spawn("open-recent", Start::Now, |requests, answers| {
+                while let Ok(mut save) = requests.recv() {
+                    // The newest request carries every entry still unsaved.
+                    while let Ok(newer) = requests.try_recv() {
+                        save = newer;
                     }
-                },
-            )
+                    let Save {
+                        store,
+                        entries,
+                        newest,
+                    } = save;
+                    if answers
+                        .send_to_ui((newest, remember(&store, &entries)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
             .map(|worker| self.worker = Some(worker)),
         };
         if let Err(error) = started {
@@ -178,7 +188,7 @@ impl Saver {
     /// Take in the writer's answers. `Err` says why the newest write failed;
     /// its entries wait for the next one.
     pub fn poll(&mut self) -> Result<(), String> {
-        let mut outcome = Ok(());
+        let mut outcome = self.release(crate::startup_gate::first_frame_pending());
         while let Some(worker) = self.worker.as_mut() {
             match worker.poll() {
                 WorkerPoll::Answer((newest, result)) => {
@@ -206,6 +216,7 @@ impl Saver {
     /// to exit. A stalled disk does not hold the exit up for longer.
     pub fn finish(&mut self, limit: Duration) -> Result<(), String> {
         let deadline = Instant::now() + limit;
+        self.release(false)?;
         loop {
             let outcome = self.poll();
             if self.waiting.is_none() {
@@ -316,6 +327,30 @@ mod tests {
         saver.finish(LONG).unwrap();
         assert_eq!(RecentList::load(&store).folders, both);
         assert!(saver.unsaved.is_empty());
+    }
+
+    /// Nothing is written before the first frame, also when that takes longer
+    /// than background jobs wait for it.
+    #[test]
+    fn a_late_first_frame_still_comes_before_the_first_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("recent.json");
+        let mut saver = Saver::default();
+        let entry = Entry {
+            path: PathBuf::from("/tmp/one"),
+            folder: true,
+        };
+        saver.store.clone_from(&store);
+        saver.newest = 1;
+        saver.unsaved.push((1, entry));
+        saver.held = true;
+        saver.release(true).unwrap();
+        std::thread::sleep(Duration::from_millis(1_200));
+        saver.release(true).unwrap();
+        assert!(saver.worker.is_none() && !store.exists());
+        saver.release(false).unwrap();
+        saver.finish(LONG).unwrap();
+        assert_eq!(RecentList::load(&store).folders.len(), 1);
     }
 
     /// Opening the same item again writes it again, whether the first write
