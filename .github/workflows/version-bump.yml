@@ -114,6 +114,9 @@ jobs:
               exit 0
             fi
             git add -A src/release_notes Cargo.toml Cargo.lock
+            if [ -d crates ]; then
+              git add -A crates/*/Cargo.toml
+            fi
             git commit -q -m "chore: release $new"
             if git push -q origin HEAD:main; then
               echo "Released $new."
