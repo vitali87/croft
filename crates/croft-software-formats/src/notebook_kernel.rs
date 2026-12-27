@@ -55,6 +55,16 @@ pub enum Event {
         kernel: String,
         display: String,
     },
+    /// The default Python kernel is bound to this actual executable.
+    Interpreter {
+        path: PathBuf,
+    },
+    /// Only the launcher may supply a path for an installation offer.
+    /// Never accept a command or a Python path from bridge output.
+    NeedsIpykernel {
+        #[serde(skip)]
+        python: PathBuf,
+    },
     Output {
         id: String,
         output: Value,
@@ -238,21 +248,90 @@ impl Drop for KernelSession {
     }
 }
 
-/// Pythons worth trying, most specific first: the workspace's own venv
-/// (where a project's kernel and its dependencies live), the active venv,
-/// then whatever `python3` is on PATH. The default `kernel` runs on the
-/// `explicit` choice or not at all (#1373); listing the kernels, or running a
-/// named one, only needs a Python that can host the bridge.
+/// The default Python kernel runs with the project's interpreter. Use the
+/// closest venv under the workspace for notebooks in a nested project.
+pub fn notebook_python(workspace: &Path, cwd: &Path, activated: Option<&Path>) -> PathBuf {
+    use crate::python_env as py;
+    let start = if cwd.starts_with(workspace) {
+        cwd
+    } else {
+        workspace
+    };
+    py::explicit_interpreter(workspace)
+        .or_else(|| py::nearest_venv(start, workspace).map(|(python, _)| python))
+        .or_else(|| py::discovered_interpreter(workspace))
+        .or_else(|| {
+            activated.and_then(|dir| {
+                ["python", "python3"]
+                    .into_iter()
+                    .map(|exe| dir.join("bin").join(exe))
+                    .find(|py| crate::proc::find::runnable(py))
+            })
+        })
+        .or_else(py::user_default_interpreter)
+        .unwrap_or_else(|| PathBuf::from("python3"))
+}
+
+fn activated_env() -> Option<PathBuf> {
+    std::env::var_os("VIRTUAL_ENV")
+        .or_else(|| std::env::var_os("CONDA_PREFIX"))
+        .map(PathBuf::from)
+}
+
+/// The Python of the notebook in `cwd` as things stand now.
+pub fn project_python(workspace: &Path, cwd: &Path) -> PathBuf {
+    notebook_python(workspace, cwd, activated_env().as_deref())
+}
+
+/// Only offer to install in a virtual environment. Quote executable paths
+/// before sending them to the terminal, including an off-PATH uv.
+pub fn ipykernel_install(python: &Path, uv: Option<&Path>) -> Option<String> {
+    let env = crate::python_env::env_root_for_python(python)?;
+    if !python.is_absolute()
+        || !crate::proc::find::runnable(python)
+        || !(env.join("pyvenv.cfg").is_file() || env.join("conda-meta").is_dir())
+    {
+        return None;
+    }
+    let py = crate::python_env::quote_path(python)?;
+    if let Some(uv) = uv.and_then(crate::python_env::quote_path) {
+        return Some(format!("{uv} pip install --python {py} ipykernel"));
+    }
+    let pip = format!("{py} -m pip install ipykernel");
+    if env.join("pyvenv.cfg").is_file()
+        && !["bin/pip", "bin/pip3"]
+            .iter()
+            .any(|name| env.join(name).is_file())
+    {
+        return Some(format!("{py} -m ensurepip && {pip}"));
+    }
+    Some(pip)
+}
+
+/// Re-check the offer on confirmation. A new workspace choice or a change
+/// to a venv while the picker was open must never redirect an installation.
+pub fn current_install(
+    workspace: &Path,
+    cwd: &Path,
+    python: &Path,
+    uv: Option<&Path>,
+) -> Option<String> {
+    if project_python(workspace, cwd) != python {
+        return None;
+    }
+    ipykernel_install(python, uv)
+}
+
+/// Pythons worth trying for a named kernel or the list of kernels, which only
+/// need one that can host the bridge, most specific first: the `explicit`
+/// choice (#1373), the workspace's own venv, the active venv, then whatever
+/// `python3` is on PATH. The default kernel runs on [`notebook_python`] only.
 pub fn python_candidates(
     workspace: &Path,
     virtual_env: Option<&Path>,
     explicit: Option<&Path>,
-    kernel: &str,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = explicit.map(Path::to_path_buf).into_iter().collect();
-    if explicit.is_some() && kernel.eq_ignore_ascii_case("python3") {
-        return out;
-    }
     if let Some(selected) = crate::python_env::active_project_python(workspace)
         && crate::proc::find::runnable(&selected)
         && !out.contains(&selected)
@@ -407,9 +486,6 @@ fn events_of(stdout: std::process::ChildStdout, python: &Path) -> impl Iterator<
 /// that has the named `kernel`, if one does.
 fn bridge_python(candidates: Vec<PathBuf>, kernel: &str, retired: &AtomicBool) -> Option<PathBuf> {
     let mut hosts = jupyter_hosts(candidates, retired);
-    if kernel.eq_ignore_ascii_case("python3") {
-        return hosts.next();
-    }
     let first = hosts.next()?;
     if has_kernel(&first, kernel, retired) {
         return Some(first);
@@ -428,32 +504,28 @@ fn run_bridge(
     events: Sender<Event>,
 ) {
     use std::io::Write;
-    let venv = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
-    // Read once: the interpreter tried and the one the kernel is pinned to
-    // stay the same choice if another is made meanwhile.
     let explicit = crate::python_env::explicit_interpreter(workspace);
-    let own = explicit
-        .clone()
-        .or_else(|| crate::python_env::active_project_python(workspace));
-    let everywhere =
-        |kernel: &str| python_candidates(workspace, venv.as_deref(), explicit.as_deref(), kernel);
+    let everywhere = python_candidates(workspace, activated_env().as_deref(), explicit.as_deref());
     let no_host = || {
         Event::Error {
         message: "no Python with jupyter_client and ipykernel found (install ipykernel in the project's .venv)".into(),
     }
     };
     if kernel == LIST_KERNELS {
-        let listed = list_kernels(everywhere(kernel), cwd, retired);
+        let listed = list_kernels(everywhere, cwd, retired);
         let _ = events.send(listed.map_or_else(no_host, |specs| Event::Specs { specs }));
         return;
     }
-    // The default kernel follows the workspace's interpreter; a named one is
-    // what the picked host has under that name, or is reported missing.
-    let candidates = match host {
-        Some(host) if !kernel.eq_ignore_ascii_case("python3") => vec![host],
-        _ => everywhere(kernel),
+    // The default kernel runs on the notebook's own interpreter or not at all:
+    // Python cells must never silently run in another environment. A named one
+    // is what the picked host has under that name, or is reported missing.
+    let native = kernel.is_empty() || kernel.eq_ignore_ascii_case("python3");
+    let python = if native {
+        Some(project_python(workspace, cwd))
+    } else {
+        let candidates = host.map_or_else(|| everywhere.clone(), |host| vec![host]);
+        bridge_python(candidates, kernel, retired)
     };
-    let python = bridge_python(candidates, kernel, retired);
     if retired.load(Ordering::Relaxed) {
         return;
     }
@@ -462,7 +534,7 @@ fn run_bridge(
         return;
     };
     let child = bridge_command(&python, kernel, cwd)
-        .args((own.as_ref() == Some(&python)).then_some("--own-python"))
+        .args(native.then_some("--own-python"))
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -477,9 +549,15 @@ fn run_bridge(
         return;
     };
     let reader_events = events.clone();
-    let (others, dir, gone) = (everywhere(LIST_KERNELS), cwd.to_path_buf(), retired.clone());
+    let (others, dir, gone) = (everywhere, cwd.to_path_buf(), retired.clone());
     let reader = std::thread::spawn(move || {
         for mut ev in events_of(stdout, &python) {
+            if let Event::NeedsIpykernel { python: selected } = &mut ev {
+                if !native {
+                    continue;
+                }
+                *selected = python.clone();
+            }
             // This Python doesn't have it; the user picks from all there is.
             if let Event::Missing { specs, .. } = &mut ev
                 && let Some(all) = list_kernels(others.clone(), &dir, &gone)
@@ -559,6 +637,10 @@ pub struct NotebookRun {
     last_stream: Option<std::time::Instant>,
     /// The kernel's display name, once it is up.
     pub kernel: Option<String>,
+    /// Actual interpreter reported after the Python kernel started.
+    pub interpreter: Option<PathBuf>,
+    /// Failed setup. No cells have executed and old outputs stay intact.
+    pub needs_ipykernel: Option<PathBuf>,
     /// Set when the notebook's kernel is not installed: the cells sent so
     /// far wait for the user to pick another (#1377).
     pub choice: Option<KernelChoice>,
@@ -582,6 +664,8 @@ impl NotebookRun {
             parsed: None,
             last_stream: None,
             kernel: None,
+            interpreter: None,
+            needs_ipykernel: None,
             choice: None,
             input_request: None,
             ended: false,
@@ -814,6 +898,17 @@ impl NotebookRun {
         let mut notes = Vec::new();
         for event in std::mem::take(&mut self.backlog) {
             let (id, edit) = match event {
+                Event::Interpreter { path } => {
+                    self.interpreter = Some(path);
+                    continue;
+                }
+                Event::NeedsIpykernel { python } => {
+                    self.pending.clear();
+                    self.ended = true;
+                    notes.push(format!("Missing ipykernel for {}", python.display()));
+                    self.needs_ipykernel = Some(python);
+                    continue;
+                }
                 Event::Ready { display, .. } => {
                     // A second Ready is a restart: the old kernel will never
                     // finish what it had, so nothing still pending can
@@ -1474,7 +1569,7 @@ mod tests {
         std::fs::write(&py, "").unwrap();
         std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            python_candidates(dir.path(), None, None, "python3"),
+            python_candidates(dir.path(), None, None),
             [py, PathBuf::from("python3")]
         );
 
@@ -1488,21 +1583,16 @@ mod tests {
         std::fs::write(&env_py, "").unwrap();
         std::fs::set_permissions(&env_py, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            python_candidates(dir2.path(), None, None, "python3"),
+            python_candidates(dir2.path(), None, None),
             [env_py.clone(), PathBuf::from("python3")]
         );
 
-        // #1373: the default kernel runs on the chosen interpreter alone;
-        // the kernel list and a named kernel can use any that has Jupyter.
+        // #1373: the chosen interpreter comes first.
         let chosen = Path::new("/envs/chosen/bin/python");
-        let candidates = |kernel: &str| python_candidates(dir2.path(), None, Some(chosen), kernel);
-        assert_eq!(candidates("Python3"), [chosen]);
-        for kernel in [LIST_KERNELS, "ir"] {
-            assert_eq!(
-                candidates(kernel),
-                [chosen, env_py.as_path(), Path::new("python3")]
-            );
-        }
+        assert_eq!(
+            python_candidates(dir2.path(), None, Some(chosen)),
+            [chosen, env_py.as_path(), Path::new("python3")]
+        );
     }
 
     /// #1373: a named kernel is looked for in every Python that can host the
@@ -1528,12 +1618,10 @@ mod tests {
         let hosts = || vec![missing.clone(), chosen.clone(), venv.clone()];
         let wanted = AtomicBool::new(false);
         assert_eq!(bridge_python(hosts(), "ir", &wanted), Some(venv.clone()));
-        for kernel in ["python3", "julia"] {
-            assert_eq!(
-                bridge_python(hosts(), kernel, &wanted),
-                Some(chosen.clone())
-            );
-        }
+        assert_eq!(
+            bridge_python(hosts(), "julia", &wanted),
+            Some(chosen.clone())
+        );
         assert_eq!(bridge_python(vec![missing.clone()], "ir", &wanted), None);
         wanted.store(true, Ordering::Relaxed);
         assert_eq!(bridge_python(hosts(), "ir", &wanted), None, "retired");
@@ -1686,6 +1774,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn notebook_python_selects_one_environment_even_without_jupyter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let child = root.join("science");
+        let make = |dir: &Path| {
+            let py = dir.join("bin/python");
+            std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+            std::fs::write(&py, "").unwrap();
+            std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+            py
+        };
+        assert_eq!(notebook_python(root, root, None), Path::new("python3"));
+        let active = root.join("shared ' env");
+        let external = make(&active);
+        assert_eq!(notebook_python(root, root, Some(&active)), external);
+        let local = make(&root.join(".env"));
+        let stray = make(&root.join(".venv"));
+        std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(notebook_python(root, root, Some(&active)), local);
+        let nested = make(&child.join("venv"));
+        assert_eq!(notebook_python(root, &child, Some(&active)), nested);
+        crate::python_env::set_workspace_explicit(root, Some(external.clone()));
+        assert_eq!(notebook_python(root, &child, None), external);
+        crate::python_env::clear_workspace(root);
+        assert!(ipykernel_install(&external, None).is_none());
+        std::fs::write(active.join("pyvenv.cfg"), "version = 3.12\n").unwrap();
+        let uv = Path::new("/managed uv/bin/uv");
+        let command = ipykernel_install(&external, Some(uv)).unwrap();
+        let words = shlex::split(&command).unwrap();
+        assert_eq!(words[0], uv.to_str().unwrap());
+        assert_eq!(words[4], external.to_str().unwrap());
+        assert_eq!(words[5], "ipykernel");
+        assert!(
+            ipykernel_install(&external, None)
+                .unwrap()
+                .ends_with(" -m pip install ipykernel")
+        );
+    }
+
+    #[test]
+    fn missing_ipykernel_stops_at_the_project_python_and_ignores_a_forged_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let python = root.join(".venv/bin/python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(
+            &python,
+            "#!/bin/sh\nprintf '%s\\n' '{\"ev\":\"needsipykernel\",\"python\":\"/wrong\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fallback = root.join("venv/bin/python");
+        std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        std::fs::write(&fallback, "#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let session = KernelSession::start(root, root, "python3", None, None);
+        let first = session
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(first, Event::NeedsIpykernel { python });
+        assert!(!fallback.with_extension("ran").exists());
+    }
+
     /// Runs a real kernel. Set `CROFT_TEST_JUPYTER_PYTHON` to the `python`
     /// of a venv with ipykernel; the test links that whole venv in as the
     /// workspace's `.venv` (a venv's python moved out of its venv is the
@@ -1720,6 +1873,7 @@ mod tests {
         });
         let seen = wait(&|e| matches!(e, Event::Done { .. }));
         assert!(matches!(seen[0], Event::Ready { .. }), "{seen:?}");
+        assert!(seen.iter().any(|e| matches!(e, Event::Interpreter { path } if path == &dir.path().join(".venv/bin/python"))), "{seen:?}");
         assert!(
             seen.iter()
                 .any(|e| matches!(e, Event::Output { output, .. } if output["text"] == "2\n"))

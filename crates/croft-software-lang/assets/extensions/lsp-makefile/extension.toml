@@ -1,0 +1,18 @@
+id = "lsp-makefile"
+name = "Makefile (make-ls)"
+description = "Makefile language support via make-ls on PATH."
+builtin = true
+api_version = 1
+
+[[languages]]
+id = "makefile"
+extensions = ["mk", "mak"]
+filenames = ["Makefile", "makefile", "GNUmakefile"]
+root_markers = ["Makefile", "makefile", "GNUmakefile"]
+
+[[language_servers]]
+name = "make-ls"
+command = "make-ls"
+args = []
+language = "makefile"
+priority = 0

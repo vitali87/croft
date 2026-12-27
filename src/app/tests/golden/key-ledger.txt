@@ -4,23 +4,25 @@
 # not pressed | F1 Editor: vim chords | Cmd+N Cmd+g g | N stands for a count
 # not pressed | F1 Editor: vim chords | Cmd+g N g | N stands for a count
 # not pressed | F1 Editor: vim chords | Super+N Super+y y | N stands for a count
-# not pressed | F1 Editor: vim mode (Cmd+E) | / or ? then Enter, n / N | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | "{reg} + y/d/c/p/P, p / P | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | / or ? then Enter, * / #, n / N | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | 0 / ^ / $ | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | :w / :q / :wq / :x / :q! / :qa / :N | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | :w / :wa / :e / :q / :wq / :sp / :vs / :bn / :bp / :s / :g / :d / :noh / :set | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | Ctrl+o / i, Ctrl+d / u / f / b / e / y | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | Esc | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | N (digits) | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | d / y / c + motion or object | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | dd / yy / cc | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | d / y / c / > / < / gU / gu / g~ + motion or object | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | dd / yy / cc / >> / << / gUU / guu / g~~ | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | f / t / F / T then char, ; / , | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | gg / G / N G | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | gg / G / N G / % | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | h / j / k / l / arrows | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | i / a / I / A | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | m{a-zA-Z}, '{m} / `{m} / '' | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | o / O | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | p / P | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | u | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | v / V | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | u / Ctrl+r / . | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | v / V / Ctrl+v, o, gv | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | w / b / e | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | x | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | x / r{c} / J / D / C / s / S / Y / ~ | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Explorer | Alt-click / Ctrl-click | a mouse gesture
 # not pressed | F1 Explorer | Drag onto folder | a mouse gesture
 # not pressed | F1 Extensions sidebar | Type | typing, not a chord
@@ -52,6 +54,7 @@ editor | alt+delete | tabs=*● main.rs text=15L#bb0bf786
 editor | alt+down | tabs=*● main.rs text=15L#1cf61342 caret=5:8
 editor | alt+f | status="Align Cursors (Pad Front) needs more than one caret"
 editor | alt+f12 | status="No language server for this file"
+editor | alt+f5 | +input("Program" "" @0)
 editor | alt+f8 | status="No matching problems in this file"
 editor | alt+f9 | status="Start debugging first to set exception breakpoints"
 editor | alt+l | -
@@ -278,7 +281,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 449 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 450 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -371,6 +374,7 @@ selection | alt+delete | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=-
 selection | alt+down | tabs=*● main.rs text=15L#1cf61342 caret=5:13 sel=5:8-5:13
 selection | alt+f | status="Align Cursors (Pad Front) needs more than one caret"
 selection | alt+f12 | status="No language server for this file"
+selection | alt+f5 | +input("Program" "" @0)
 selection | alt+f8 | status="No matching problems in this file"
 selection | alt+f9 | status="Start debugging first to set exception breakpoints"
 selection | alt+l | -
@@ -597,7 +601,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 449 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 450 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -690,6 +694,7 @@ explorer | alt+delete | +input("Move 'main.rs' to Trash?" "" @0)
 explorer | alt+down | -
 explorer | alt+f | -
 explorer | alt+f12 | -
+explorer | alt+f5 | +input("Program" "" @0)
 explorer | alt+f8 | status="No matching problems in this file"
 explorer | alt+f9 | status="Start debugging first to set exception breakpoints"
 explorer | alt+l | -
@@ -915,7 +920,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 449 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 450 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -1007,6 +1012,7 @@ terminal | alt+delete | typed=0:"\u{1b}[3;3~"
 terminal | alt+down | typed=0:"\u{1b}[1;3B"
 terminal | alt+f | typed=0:"\u{1b}f"
 terminal | alt+f12 | typed=0:"\u{1b}[24;3~"
+terminal | alt+f5 | +input("Program" "" @0)
 terminal | alt+f8 | status="No matching problems in this file"
 terminal | alt+f9 | status="Start debugging first to set exception breakpoints"
 terminal | alt+l | typed=0:"\u{1b}l"
@@ -1147,7 +1153,7 @@ terminal | ctrl+k ctrl+q | typed=0:"\u{b}\u{11}"
 terminal | ctrl+k ctrl+s | status="Saved <root>/main.rs" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+\ | typed=0:"\u{b}\u{1c}"
 terminal | ctrl+k ctrl+shift+c | status="Nothing selected: drag to select first" typed=0:"\u{b}"
-terminal | ctrl+k ctrl+shift+p | status="Command Palette: 449 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
+terminal | ctrl+k ctrl+shift+p | status="Command Palette: 450 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
 terminal | ctrl+k ctrl+t | typed=0:"\u{b}\u{14}"
 terminal | ctrl+k ctrl+u | typed=0:"\u{b}\u{15}"
 terminal | ctrl+k ctrl+z | typed=0:"\u{b}\u{1a}"
@@ -1233,7 +1239,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 449 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 450 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1326,6 +1332,7 @@ search | alt+delete | -
 search | alt+down | search="total" @Query:5 hits=4@1
 search | alt+f | -
 search | alt+f12 | -
+search | alt+f5 | +input("Program" "" @0)
 search | alt+f8 | status="No matching problems in this file"
 search | alt+f9 | status="Start debugging first to set exception breakpoints"
 search | alt+l | -
@@ -1552,7 +1559,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 449 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 450 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1645,6 +1652,7 @@ scm | alt+delete | -
 scm | alt+down | scm="Ship it"@7 +focus +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
 scm | alt+f | -
 scm | alt+f12 | -
+scm | alt+f5 | +input("Program" "" @0)
 scm | alt+f8 | status="No matching problems in this file"
 scm | alt+f9 | status="Start debugging first to set exception breakpoints"
 scm | alt+l | -
@@ -1871,7 +1879,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 449 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 450 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1964,6 +1972,7 @@ palette | alt+delete | -
 palette | alt+down | ~palette("" @0 > "Move Line Down")
 palette | alt+f | ~palette("f" @1 > "Quick Fix")
 palette | alt+f12 | -
+palette | alt+f5 | -
 palette | alt+f8 | -
 palette | alt+f9 | -
 palette | alt+l | ~palette("l" @1 > "View: Toggle Primary Side Bar")
@@ -2286,6 +2295,7 @@ confirm | alt+delete | -
 confirm | alt+down | -
 confirm | alt+f | -
 confirm | alt+f12 | -
+confirm | alt+f5 | -
 confirm | alt+f8 | -
 confirm | alt+f9 | -
 confirm | alt+l | -

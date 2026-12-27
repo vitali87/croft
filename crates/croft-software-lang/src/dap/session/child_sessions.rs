@@ -85,7 +85,12 @@ impl DapSession {
         match DapTransport::connect_tcp(&host, port) {
             Ok(child) => {
                 let _ = child.send(initialize_request(true));
-                let _ = child.send(js_child_launch_request(config, outer_request));
+                let mut start = js_child_launch_request(config, outer_request);
+                if self.no_debug && start["command"] == "launch" && start["arguments"].is_object() {
+                    start["arguments"]["noDebug"] = json!(true);
+                    start["arguments"]["stopOnEntry"] = json!(false);
+                }
+                let _ = child.send(start);
                 self.child = Some(child);
             }
             Err(e) => {

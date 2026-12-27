@@ -351,6 +351,9 @@ impl App {
     pub(super) fn dismiss_list_picker(&mut self) {
         let purpose = self.list_picker.as_ref().map(|p| p.purpose);
         self.close_list_picker();
+        if purpose == Some(crate::widgets::list_picker::ListPurpose::NotebookSetup) {
+            self.notebook_install = None;
+        }
         if purpose == Some(crate::widgets::list_picker::ListPurpose::NotebookKernel) {
             self.kernel_choice_dismissed();
         }
@@ -1069,6 +1072,15 @@ impl App {
                 let r = crate::git::delete_tag(&self.scm_root(), &row.id);
                 self.run_scm_op("tag -d", r, "Deleted tag", "Delete tag");
             }
+            ListPurpose::TagRemote(action) => {
+                if self.remote_tag_root.take().as_ref() != Some(&self.scm_root()) {
+                    self.status = String::from(
+                        "Tag operation cancelled: Source Control moved to another repository",
+                    );
+                    return;
+                }
+                self.run_remote_tag_action(action, row.id);
+            }
             ListPurpose::DeleteRemoteTag => {
                 // Deleting from a remote reaches everyone who fetches it,
                 // so it is confirmed first (#1582).
@@ -1093,8 +1105,9 @@ impl App {
             }
             ListPurpose::PushToRemote => {
                 let remote = row.id.clone();
+                let follow_tags = self.applied_settings.push_follow_tags;
                 self.spawn_scm_op("push", "Pushed", "Push", move |root| {
-                    crate::git::push_to_remote(root, &remote)
+                    crate::git::push_to_remote(root, &remote, follow_tags)
                 });
             }
             ListPurpose::MergeConflict => {
@@ -1436,6 +1449,7 @@ impl App {
                     }
                 }
             },
+            ListPurpose::NotebookSetup => self.choose_notebook_setup(&row.id),
             ListPurpose::NotebookKernel => self.choose_notebook_kernel(&row.id),
             ListPurpose::NavigatorModel => self.set_navigator_model(&row.id),
             ListPurpose::OpenTab => {

@@ -10,6 +10,8 @@
 #        {"op": "forget", "ids": ["<cell>", ...]}
 #        {"op": "interrupt"} | {"op": "restart"} | {"op": "shutdown"}
 #   out: {"ev": "ready", "kernel": "python3", "display": "Python 3 (ipykernel)"}
+#        {"ev": "interpreter", "path": "/project/.venv/bin/python"}
+#        {"ev": "needsipykernel"}
 #        {"ev": "output", "id": "<cell>", "output": {...nbformat output...}}
 #        {"ev": "clear", "id": "<cell>"}
 #        {"ev": "update", "id": "<cell>", "index": 0, "output": {...}}
@@ -39,18 +41,24 @@ def emit(obj):
         sys.stdout.flush()
 
 
-try:
-    from jupyter_client.manager import KernelManager
-except Exception as e:  # noqa: BLE001 - report any import failure
-    emit({"ev": "error", "message": f"jupyter_client is not importable: {e}"})
-    sys.exit(1)
-
 name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else "python3"
 cwd = sys.argv[2] if len(sys.argv) > 2 else None
-# This Python is the workspace's, so the default kernel runs on it even when
+# This Python is the notebook's, so the default kernel runs on it even when
 # the installed `python3` kernelspec names another one. A spec that starts it
 # through some other program is left alone.
-own_python = "--own-python" in sys.argv[3:]
+own_python = "--own-python" in sys.argv[3:] and name.lower() == "python3"
+
+try:
+    from jupyter_client.manager import KernelManager
+
+    if own_python:
+        import ipykernel  # noqa: F401 - only whether this Python has it
+except Exception as e:  # noqa: BLE001 - report any import failure
+    if own_python and isinstance(e, ModuleNotFoundError) and e.name in ("ipykernel", "jupyter_client"):
+        emit({"ev": "needsipykernel"})
+    else:
+        emit({"ev": "error", "message": f"Jupyter could not start on {sys.executable}: {e}"})
+    sys.exit(1)
 
 
 def installed_specs():
@@ -86,9 +94,11 @@ if specs and name.lower() not in {s["name"].lower() for s in specs}:
 
 try:
     km = KernelManager(kernel_name=name)
-    if own_python and name.lower() == "python3":
+    if own_python:
+        # Pins this session only; the installed spec is not edited.
         argv = km.kernel_spec.argv
-        if "python" in os.path.basename(argv[0]):
+        own_python = "python" in os.path.basename(argv[0])
+        if own_python:
             argv[0] = sys.executable
     km.start_kernel(cwd=cwd)
     kc = km.client()
@@ -105,6 +115,8 @@ def ready():
     except Exception:  # noqa: BLE001
         display = name
     emit({"ev": "ready", "kernel": name, "display": display})
+    if own_python:
+        emit({"ev": "interpreter", "path": sys.executable})
 
 
 # msg_id of an execute request -> [cell id, execution_count, status]. Only
