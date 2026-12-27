@@ -49,7 +49,7 @@ pub fn command(name: &str) -> Command {
 
 /// A [`Command`] for an already-resolved executable path, still honoring any
 /// test stand-in registered under `name`.
-pub(crate) fn command_at(name: &str, path: impl AsRef<std::ffi::OsStr>) -> Command {
+pub fn command_at(name: &str, path: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(test)]
     if let Some(stand_in) = STAND_INS.with(|s| s.borrow().get(name).cloned()) {
         return Command::new(stand_in);
