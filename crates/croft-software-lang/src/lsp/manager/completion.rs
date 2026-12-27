@@ -314,12 +314,12 @@ impl WorkerState {
         // managed vtsls finishing its lazy background install) is picked up
         // without reopening the file. Cheap once the list is non-empty.
         self.ensure_clients(key.0, &key.1).await;
-        let Some(clients) = self.clients.get(&key) else {
+        let Some(clients) = self.clients_for(&path, &key) else {
             return;
         };
-        let servers = select_clients(clients, |c| c.supports_completion)
+        let servers = select_clients(&clients, |c| c.supports_completion)
             .into_iter()
-            .map(|c| (c.name.clone(), c.client.clone()))
+            .map(AskedServer::of)
             .collect::<Vec<_>>();
         if servers.is_empty() {
             log_file::log(&format!(
@@ -344,7 +344,7 @@ impl WorkerState {
         tokio::spawn(async move {
             // Each ListedItem keeps its own server for completionItem/resolve.
             // Keep registry order even when the additional server replies first.
-            let batches = futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+            let batches = ask_all(servers, |server_name, client_arc| {
                 let uri = uri.clone();
                 async move {
             let (mut client, resolves) = {
@@ -393,7 +393,8 @@ impl WorkerState {
             }
                     (is_incomplete == Some(true), items)
                 }
-            })).await;
+            }, |_| false)
+.await;
             let mut items = Vec::new();
             let mut is_incomplete = false;
             for (incomplete, batch) in batches {
@@ -472,7 +473,7 @@ impl WorkerState {
         };
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        let Some(clients) = self.clients.get(&key) else {
+        let Some(clients) = self.clients_for(&path, &key) else {
             return;
         };
         // Every server that advertises the capability, in registration order.

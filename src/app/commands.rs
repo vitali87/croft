@@ -83,7 +83,7 @@ impl App {
     pub(super) fn reload_lsp_extensions(&mut self) {
         let user_with_dirs =
             crate::lsp::manifest::read_extension_sources_with_dirs(&self.extensions_dir());
-        crate::highlight::reload_enabled_grammars(&user_with_dirs, &self.disabled_extensions);
+        self.reload_grammars(&user_with_dirs);
         if self.lsp.manager.is_none() {
             return;
         }
@@ -106,6 +106,52 @@ impl App {
             .diagnostics
             .retain(|_, by_source| !by_source.is_empty());
         self.rebuild_problems();
+    }
+
+    /// Take the syntax grammars of the enabled extensions as they are now
+    /// (#1632). An open file follows one that appeared, changed or went away,
+    /// unless its language was picked by hand.
+    fn reload_grammars(&mut self, sources: &[(PathBuf, String)]) {
+        use crate::widgets::editor::Editor;
+        let detected = |tab: &Editor| {
+            let first_line = tab.lines.first().map(String::as_str);
+            crate::highlight::lang_for_path_and_first_line(tab.path.as_ref()?, first_line)
+        };
+        let following: std::collections::HashSet<u64> = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|group| group.editors.iter())
+            .filter(|tab| tab.path.is_some() && !tab.has_non_text_view())
+            .filter(|tab| !tab.language_picked_by_hand() && tab.language() == detected(tab))
+            .map(|tab| tab.tab_id)
+            .collect();
+        crate::highlight::reload_enabled_grammars(sources, &self.disabled_extensions);
+        let shown = self.editor.language();
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|group| group.editors.iter_mut())
+        {
+            let now = match following.contains(&tab.tab_id) {
+                true => detected(tab),
+                false => tab.language(),
+            };
+            // The rules behind an extension's language may have changed too.
+            let stale = matches!(now, Some(crate::highlight::LangKind::Custom(_)));
+            if now == tab.language() && !stale {
+                continue;
+            }
+            match tab.language_picked_by_hand() {
+                true => tab.pick_language(now),
+                false => tab.set_language(now),
+            }
+        }
+        if self.editor.language() != shown {
+            self.outline_synced = None;
+            self.outline_parsed_for = None;
+            self.outline_parse = None;
+            self.outline.clear();
+        }
     }
 
     /// Extensions: Compare with VS Code (#352). Lists what VS Code has

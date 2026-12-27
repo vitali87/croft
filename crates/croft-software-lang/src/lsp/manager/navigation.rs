@@ -286,14 +286,15 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
+        let names: Vec<String> = servers.iter().map(|s| s.name.clone()).collect();
         log_file::log(&format!(
             "definition request id={request_id} servers={names:?} path={} line={line} char={character}",
             path.display()
         ));
         tokio::spawn(async move {
-            let results =
-                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+            let results = ask_all(
+                servers,
+                |server_name, client_arc| {
                     let uri = uri.clone();
                     async move {
                         let mut client = client_arc.lock().await.requests();
@@ -310,8 +311,10 @@ impl WorkerState {
                             }
                         }
                     }
-                }))
-                .await;
+                },
+                |target| target.is_some(),
+            )
+            .await;
             let target = results.into_iter().flatten().next();
             log_file::log(&format!(
                 "definition response id={request_id} servers={names:?} has_target={}",
@@ -403,14 +406,15 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
+        let names: Vec<String> = servers.iter().map(|s| s.name.clone()).collect();
         log_file::log(&format!(
             "type_definition request id={request_id} servers={names:?} path={} line={line} char={character}",
             path.display()
         ));
         tokio::spawn(async move {
-            let results =
-                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+            let results = ask_all(
+                servers,
+                |server_name, client_arc| {
                     let uri = uri.clone();
                     async move {
                         let mut client = client_arc.lock().await.requests();
@@ -429,8 +433,10 @@ impl WorkerState {
                             }
                         }
                     }
-                }))
-                .await;
+                },
+                |target| target.is_some(),
+            )
+            .await;
             let target = results.into_iter().flatten().next();
             log_file::log(&format!(
                 "type_definition response id={request_id} servers={names:?} has_target={}",
@@ -523,14 +529,15 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
+        let names: Vec<String> = servers.iter().map(|s| s.name.clone()).collect();
         log_file::log(&format!(
             "references request id={request_id} servers={names:?} path={} line={line} char={character}",
             path.display()
         ));
         tokio::spawn(async move {
-            let batches =
-                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+            let batches = ask_all(
+                servers,
+                |server_name, client_arc| {
                     let uri = uri.clone();
                     async move {
                         let mut client = client_arc.lock().await.requests();
@@ -549,16 +556,13 @@ impl WorkerState {
                             }
                         }
                     }
-                }))
-                .await;
-            let mut targets = Vec::new();
-            for batch in batches {
-                for loc in batch {
-                    if !targets.contains(&loc) {
-                        targets.push(loc);
-                    }
-                }
-            }
+                },
+                |_| false,
+            )
+            .await;
+            let mut seen = std::collections::HashSet::new();
+            let mut targets: Vec<_> = batches.into_iter().flatten().collect();
+            targets.retain(|loc| seen.insert(loc.clone()));
             log_file::log(&format!(
                 "references response id={request_id} servers={names:?} count={}",
                 targets.len()
@@ -679,7 +683,7 @@ impl WorkerState {
         };
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        let Some(clients) = self.clients.get(&key) else {
+        let Some(clients) = self.clients_for(&path, &key) else {
             return;
         };
         let picked = clients

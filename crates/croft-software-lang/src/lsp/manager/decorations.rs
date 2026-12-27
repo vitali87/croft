@@ -364,7 +364,7 @@ impl WorkerState {
         };
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        let Some(clients) = self.clients.get(&key) else {
+        let Some(clients) = self.clients_for(&path, &key) else {
             return;
         };
         let picked = clients.iter().find(|c| c.supports_code_lens).map(|c| {
@@ -517,8 +517,9 @@ impl WorkerState {
         let tx = tx.clone();
         let path_key = path.clone();
         self.spawn_latest_decoration(path_key, "document_colors", async move {
-            let batches =
-                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+            let batches = ask_all(
+                servers,
+                |server_name, client_arc| {
                     let uri = uri.clone();
                     async move {
                         let mut client = client_arc.lock().await.requests();
@@ -534,8 +535,10 @@ impl WorkerState {
                             }
                         }
                     }
-                }))
-                .await;
+                },
+                |_| false,
+            )
+            .await;
             let colors: Vec<ColorItem> = batches.into_iter().flatten().collect();
             let _ = tx.send_to_ui(DocumentColorsUpdate { path, seq, colors });
         });
@@ -576,8 +579,9 @@ impl WorkerState {
         };
         let tx = tx.clone();
         tokio::spawn(async move {
-            let batches =
-                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+            let batches = ask_all(
+                servers,
+                |server_name, client_arc| {
                     let uri = uri.clone();
                     async move {
                         let mut client = client_arc.lock().await.requests();
@@ -613,8 +617,10 @@ impl WorkerState {
                             }
                         }
                     }
-                }))
-                .await;
+                },
+                |_| false,
+            )
+            .await;
             let presentations = batches.into_iter().flatten().collect();
             let _ = tx.send_to_ui(ColorPresentationsResult {
                 request_id,

@@ -6703,7 +6703,7 @@ fn expand_server_args_substitutes_node_modules_for_root_workspace_and_server() {
 /// Parameterised fake LSP server for additive multi-server fan-out tests (#2276).
 /// Pass `role` on argv[1]: `primary`, `fallback`, or `additive`.
 const FAKE_LSP_ADDITIVE: &str = r#"
-import json, sys
+import json, os, sys
 
 role = sys.argv[1]
 
@@ -6751,6 +6751,8 @@ while True:
             item["detail"] = f"resolved-by-{role}"
             send({"jsonrpc": "2.0", "id": msg["id"], "result": item})
         elif method == "textDocument/hover":
+            if role == "additive" and os.path.exists(sys.argv[0] + ".silent"):
+                continue
             if role == "fallback":
                 send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": "fallback-hover"}})
             else:
@@ -6930,6 +6932,65 @@ fn additive_server_merges_completion_resolve_hover_definition_colors_and_trigger
     let colors = col_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let lines: Vec<u32> = colors.colors.iter().map(|c| c.line).collect();
     assert_eq!(lines, vec![0, 2]);
+
+    let hover_of = |state: &mut WorkerState, path: &Path| {
+        let asked = state.request_hover(5, path.to_path_buf(), 0, 12, &hover_tx);
+        runtime.handle().clone().block_on(asked);
+        let hover = hover_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        hover.text.map(|part| part.value).unwrap_or_default()
+    };
+
+    // 3. A file outside the workspace borrows its servers, but not the one
+    // the workspace's own files called for.
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let outside = elsewhere.path().join("page.html");
+    std::fs::write(&outside, "<div class=\"flex\"></div>\n").unwrap();
+    let handle = runtime.handle().clone();
+    handle.block_on(state.open_doc(outside.clone(), "<div class=\"flex\"></div>\n".into()));
+    let open_on = |state: &WorkerState, path: &Path| {
+        state.capability_support.lock().unwrap().document_clients[path].clone()
+    };
+    assert_eq!(open_on(&state, &outside), ["fake-primary", "fake-fallback"]);
+    assert_eq!(hover_of(&mut state, &outside), "primary-hover");
+
+    // 4. When it exits it comes back by itself, and the others keep running.
+    let key = (Language::HTML, root.clone());
+    let pid_of = |state: &WorkerState, name: &str| {
+        let clients = &state.clients[&key];
+        clients.iter().find(|c| c.name == name).and_then(|c| c.pid)
+    };
+    let before = (
+        pid_of(&state, "fake-primary"),
+        pid_of(&state, "fake-additive"),
+    );
+    std::process::Command::new("kill")
+        .args(["-9", &before.1.unwrap().to_string()])
+        .status()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pid_of(&state, "fake-additive") == before.1 {
+        assert!(Instant::now() < deadline, "the server never came back");
+        std::thread::sleep(Duration::from_millis(20));
+        handle.block_on(state.restart_dead_servers());
+    }
+    assert_eq!(pid_of(&state, "fake-primary"), before.0);
+    assert!(pid_of(&state, "fake-additive").is_some());
+    assert_eq!(open_on(&state, &file).len(), 3);
+    assert_eq!(open_on(&state, &outside).len(), 2);
+    assert_eq!(
+        hover_of(&mut state, &file),
+        "primary-hover\n\n---\n\nadditive-hover"
+    );
+
+    // 5. While it does not answer, the primary's answer is shown without it.
+    std::fs::write(root.join("fake_additive_lsp.py.silent"), "").unwrap();
+    assert_eq!(hover_of(&mut state, &file), "primary-hover");
+
+    // 6. A restart after the project stopped asking for it is a whole one.
+    std::fs::remove_file(root.join("tailwind.config.ts")).unwrap();
+    handle.block_on(state.restart_key(key.clone()));
+    assert_eq!(state.clients[&key].len(), 2);
+    assert!(state.restarts.incomplete.is_empty());
 
     runtime.handle().clone().block_on(state.shutdown_all());
 }

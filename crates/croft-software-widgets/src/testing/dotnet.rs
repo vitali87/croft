@@ -8,7 +8,9 @@
 //!   `Passed <name> [<dur>]`, `Failed <name> [<dur>]`, and
 //!   `Skipped <name> [<dur>]` lines as tests finish.
 //! - Selection: `--filter FullyQualifiedName=<exact>` or
-//!   `--filter FullyQualifiedName~<substring>`.
+//!   `--filter FullyQualifiedName~<substring>`. NUnit and MSTest print a
+//!   method's bare display name, and so does xUnit for a test given one; those
+//!   are selected by [`display_name_filter`].
 //!
 //! Test names are normalised to `<Namespace.Class>::<Method>` so the Testing
 //! panel's `::`-based suite grouping groups cases by test class while keeping
@@ -67,16 +69,53 @@ pub fn all_args() -> Vec<String> {
     ]
 }
 
-/// Run a method by its fully qualified name. VSTest selects all rows of
-/// a parameterized method, even if a single row was picked in the tree.
+/// Run a listed test. One listed by its fully qualified name is a method,
+/// and VSTest selects all rows of a parameterized method, even if a single
+/// row was picked in the tree. Any other name is a display name.
 pub fn one_args(name: &str) -> Vec<String> {
-    let fqn = escape_filter(&vstest_fqn(name));
+    let method = vstest_fqn(name);
+    let filter = if is_method_path(&method) {
+        format!("FullyQualifiedName={}", escape_filter(&method))
+    } else {
+        display_name_filter(name)
+    };
     let mut args = all_args();
-    args.extend([
-        String::from("--filter"),
-        format!("FullyQualifiedName={fqn}"),
-    ]);
+    args.extend([String::from("--filter"), filter]);
     args
+}
+
+/// Whether `name` is `Class.Method`, with any namespace before it, rather
+/// than a title someone wrote.
+fn is_method_path(name: &str) -> bool {
+    name.contains('.')
+        && name.split('.').all(|part| {
+            part.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '+' | '`'))
+        })
+}
+
+/// The filter for a test known by its display name only. NUnit and MSTest
+/// call that property `Name` and xUnit calls it `DisplayName`; each passes
+/// over the other. NUnit's adapter re-parses the filter and rejects a value
+/// with a space, a quote or a bracket in it, so a name that has any is
+/// selected by the words in it: every test whose name has them all.
+fn display_name_filter(name: &str) -> String {
+    let shown = name.replace("::", ".");
+    let words: Vec<&str> = shown
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let on = |property: &str| match words[..] {
+        [] => format!("{property}={}", escape_filter(&shown)),
+        [word] if word == shown => format!("{property}={word}"),
+        _ => {
+            let each: Vec<String> = words.iter().map(|w| format!("{property}~{w}")).collect();
+            format!("({})", each.join("&"))
+        }
+    };
+    format!("{}|{}", on("Name"), on("DisplayName"))
 }
 
 /// Arguments for `dotnet test` to run a suite (`suite = true`) or a substring
@@ -255,6 +294,19 @@ The following Tests are available:
                 "--filter",
                 "FullyQualifiedName=MyApp.Tests.CalcTests.Adds",
             ]
+        );
+        // As listed by NUnit and MSTest, and by xUnit for a given title.
+        let selects = |name| one_args(name).pop().unwrap();
+        assert_eq!(selects("Adds"), "Name=Adds|DisplayName=Adds");
+        assert_eq!(
+            selects("Pairs(1,\"a b\")"),
+            "(Name~Pairs&Name~1&Name~a&Name~b)\
+             |(DisplayName~Pairs&DisplayName~1&DisplayName~a&DisplayName~b)"
+        );
+        assert_eq!(
+            selects(&canonicalize_name("reads v1.2 files")),
+            "(Name~reads&Name~v1.2&Name~files)\
+             |(DisplayName~reads&DisplayName~v1.2&DisplayName~files)"
         );
         assert_eq!(
             filter_args("MyApp.Tests.CalcTests", true),

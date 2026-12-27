@@ -194,6 +194,10 @@ impl Editor {
         {
             return false;
         }
+        if self.lang == Some(LangKind::Astro) && in_astro_frontmatter(&self.lines, self.cursor_row)
+        {
+            return false;
+        }
         let name = match self.lines.get(self.cursor_row) {
             Some(line) => tag_auto_close_name(line, byte, self.lang).map(str::to_owned),
             None => None,
@@ -967,6 +971,13 @@ pub(super) fn lang_auto_closes_tags(lang: Option<LangKind>) -> bool {
                 | LangKind::Astro
         )
     )
+}
+
+/// Whether `row` of an Astro component is in the TypeScript between the `---`
+/// fences at its top. A block whose closing fence is not typed yet runs on.
+fn in_astro_frontmatter(lines: &[String], row: usize) -> bool {
+    let fence = |line: &String| line.trim() == "---";
+    row > 0 && lines.first().is_some_and(fence) && !lines.iter().take(row + 1).skip(1).any(fence)
 }
 
 /// Whether the caret at (`row`, `byte`) of a Vue or Svelte component sits

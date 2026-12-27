@@ -913,14 +913,14 @@ struct CustomGrammarTable {
 
 static CUSTOM_TABLE: RwLock<Option<Arc<CustomGrammarTable>>> = RwLock::new(None);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_CUSTOM_TABLE: std::cell::RefCell<Option<Arc<CustomGrammarTable>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 fn custom_table() -> Arc<CustomGrammarTable> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if let Some(t) = TEST_CUSTOM_TABLE.with(|cell| cell.borrow().clone()) {
         return t;
     }
@@ -944,9 +944,9 @@ pub fn reload_enabled_grammars(
     disabled: &std::collections::BTreeSet<String>,
 ) {
     let table = Arc::new(build_custom_table(sources, disabled));
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     TEST_CUSTOM_TABLE.with(|cell| *cell.borrow_mut() = Some(table));
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     {
         *CUSTOM_TABLE.write().unwrap_or_else(PoisonError::into_inner) = Some(table);
     }
