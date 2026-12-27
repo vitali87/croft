@@ -3193,3 +3193,35 @@ fn single_doctest_run_selects_item_and_crate_level_without_unrelated_failures() 
         .collect();
     assert_eq!(names, vec![name.to_string()]);
 }
+
+/// #2021: a filter that also takes in another, failing test does not fail
+/// the one that was picked.
+#[test]
+fn one_dotnet_test_is_judged_by_its_own_result() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let control = RunControl::default();
+    let etx = EpochTx {
+        tx: &tx,
+        epoch: 0,
+        codeql: Path::new("codeql"),
+        extensions: Path::new(NO_EXTENSIONS),
+        control: &control,
+        request: 1,
+        owners: None,
+        tag: None,
+    };
+    let run = |name: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo '  Passed reads files [1 ms]'; echo '  Failed reads files twice [1 ms]'; exit 1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        run_dotnet_case_cmd(&etx, cmd, name)
+    };
+    assert_eq!(run("reads files"), Some(true));
+    assert_eq!(run("reads files twice"), Some(false));
+    assert_eq!(run("never reported"), Some(false));
+}

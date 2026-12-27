@@ -69,6 +69,9 @@ mod terminal_panes;
 mod terminal_tools;
 mod tick;
 mod viewers;
+mod vim_marks;
+mod vim_ops;
+mod vim_repeat;
 mod welcome;
 mod welcome_screen;
 mod workbench;
@@ -2465,6 +2468,9 @@ pub struct App {
     /// One Jupyter kernel per notebook that has run a cell (#355), by path.
     /// Dropping one (the map entry going) shuts its kernel down.
     notebook_kernels: std::collections::HashMap<PathBuf, crate::notebook_kernel::NotebookRun>,
+    /// The notebook, interpreter and exact command offered when its project
+    /// environment needs ipykernel. Rechecked before opening a terminal.
+    notebook_install: Option<(PathBuf, PathBuf, String)>,
     /// Notebook: Select Kernel asking for the installed kernels (#1377):
     /// the notebook it is for and the bridge listing them.
     kernel_listing: Option<(PathBuf, crate::notebook_kernel::KernelSession)>,
@@ -3156,6 +3162,8 @@ pub struct App {
     /// Whether the active visual selection is linewise (`V`), so the pending
     /// visual operator deletes/yanks whole lines.
     vim_visual_line: bool,
+    /// Extended Vim state (registers, marks, `gv` selection, untitled jumps).
+    vim_extra: vim_ops::VimAppState,
     shortcuts_modal: Option<crate::widgets::shortcuts::ShortcutsModal>,
     /// The Settings editor (#612).
     settings_editor: Option<crate::widgets::settings_editor::SettingsEditor>,
@@ -4478,6 +4486,7 @@ impl App {
             approval_edit: None,
             approval_merge_into: None,
             notebook_kernels: std::collections::HashMap::new(),
+            notebook_install: None,
             kernel_listing: None,
             kernel_choice: None,
             coverage_at: None,
@@ -4627,6 +4636,7 @@ impl App {
             vim: crate::vim::VimState::new(),
             vim_last_find: None,
             vim_visual_line: false,
+            vim_extra: vim_ops::VimAppState::default(),
             shortcuts_modal: None,
             settings_editor: None,
             status_hits: StatusHitAreas::default(),

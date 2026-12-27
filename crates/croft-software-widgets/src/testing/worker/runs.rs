@@ -308,7 +308,7 @@ pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str
             }
         }
         Runner::Go => run_go(tx, root, &crate::testing::gotest::one_args(name)),
-        Runner::Dotnet => run_dotnet(tx, root, &crate::testing::dotnet::one_args(name)),
+        Runner::Dotnet => run_dotnet_case(tx, root, name),
         Runner::Codeql => run_codeql(tx, root, &crate::testing::codeqltest::select_args(name)),
     }
     .unwrap_or(false)

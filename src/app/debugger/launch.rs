@@ -205,8 +205,6 @@ impl App {
             self.debug_stop();
         }
         self.supersede_waiting_launches();
-        self.debug.build = None;
-        self.pending_program_launches.clear();
         // A new run: the previous run's cleanup is not this one's.
         self.debug.post_tasks.clear();
         // A compound member from another workspace folder resolves, and

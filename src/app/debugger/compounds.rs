@@ -397,7 +397,6 @@ impl App {
         // this set (#567). The task-gated path reaches here via `take()`, so
         // this only ever drops a STALE parking.
         self.supersede_waiting_launches();
-        self.debug.build = None;
         let total = members.len();
         let mut started = 0usize;
         let mut building: Vec<String> = Vec::new();
@@ -588,7 +587,6 @@ impl App {
             self.debug_stop();
         }
         self.supersede_waiting_launches();
-        self.debug.build = None;
         let root = self.active_workspace_root();
         let tasks = crate::tasks::discover_tasks(&root);
         let task = match crate::tasks::find_task(tasks, task_label) {

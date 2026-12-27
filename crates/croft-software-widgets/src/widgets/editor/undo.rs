@@ -155,13 +155,17 @@ impl Editor {
         self.save_seq = entry.save_seq;
     }
 
-    pub(super) fn snapshot(&self) -> Snapshot {
-        // Reuse the highlighter's packed snapshot via Arc when it matches
-        // `self.lines`, avoiding a multi-MB copy on the first edit of a step.
-        let lines = self
-            .highlight_base
+    /// The buffer's text as it is now. Reuses the highlighter's packed copy
+    /// via `Arc` when it matches `self.lines`, avoiding a multi-MB copy on the
+    /// first edit of a step.
+    pub fn packed_text(&self) -> std::sync::Arc<PackedLines> {
+        self.highlight_base
             .shared_if_matching(&self.lines)
-            .unwrap_or_else(|| std::sync::Arc::new(PackedLines::from(&self.lines[..])));
+            .unwrap_or_else(|| std::sync::Arc::new(PackedLines::from(&self.lines[..])))
+    }
+
+    pub(super) fn snapshot(&self) -> Snapshot {
+        let lines = self.packed_text();
         let bytes = lines.heap_bytes();
         Snapshot {
             lines,

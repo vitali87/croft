@@ -93,7 +93,7 @@ class Notebook(unittest.TestCase):
                 for kind in ("python3", "other")
             }
             modules = {"jupyter_client": MagicMock(), "jupyter_client.manager": manager,
-                       "jupyter_client.kernelspec": specs}
+                       "jupyter_client.kernelspec": specs, "ipykernel": MagicMock()}
             argv = ["bridge.py", name, "/work", "--own-python"]
             with patch.dict(sys.modules, modules), patch.object(sys, "argv", argv), \
                     patch.object(sys, "stdin", io.StringIO('{"op":"shutdown"}\n')), \
@@ -101,6 +101,20 @@ class Notebook(unittest.TestCase):
                 runpy.run_path(str(ASSETS / "jupyter/bridge.py"))
             kernel.start_kernel.assert_called_once_with(cwd="/work")
             self.assertEqual(kernel.kernel_spec.argv, [ran, "-m", "kernel"])
+
+    def test_a_missing_package_is_offered_only_for_the_default_kernel(self):
+        # A `None` entry makes the import raise ModuleNotFoundError.
+        missing = {"jupyter_client": MagicMock(), "jupyter_client.manager": MagicMock(),
+                   "ipykernel": None}
+        broken = {"jupyter_client": None, "jupyter_client.manager": None}
+        for modules, flags, event in ((missing, ["--own-python"], "needsipykernel"),
+                                      (broken, [], "error")):
+            out = io.StringIO()
+            with patch.dict(sys.modules, modules), contextlib.redirect_stdout(out), \
+                    patch.object(sys, "argv", ["bridge.py", "python3", "/work", *flags]), \
+                    self.assertRaises(SystemExit):
+                runpy.run_path(str(ASSETS / "jupyter/bridge.py"))
+            self.assertEqual(json.loads(out.getvalue())["ev"], event)
 
     def test_kernel_protocol(self):
         manager = MagicMock()
