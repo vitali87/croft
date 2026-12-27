@@ -790,7 +790,7 @@ impl App {
             let tasks = crate::tasks::discover_tasks(&root);
             match crate::tasks::find_task(tasks, &label) {
                 Ok(task) => {
-                    self.run_project_task_for_folder(task, root);
+                    self.run_project_task_from(task, root);
                 }
                 Err(near) => {
                     self.status = format!(

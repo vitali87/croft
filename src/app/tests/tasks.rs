@@ -294,17 +294,24 @@ fn run_spec_for_interpreters_executables_and_python_venvs() {
         );
     }
 
-    // `.venv` in file dir and in ancestor dir set cwd to the venv-owning dir.
+    // A nested venv selects the executable. Run still starts in the workspace (#1407).
     let project = tmp.path().join("project");
     let nested = project.join("src").join("pkg");
     std::fs::create_dir_all(&nested).unwrap();
+    let script = nested.join("load.py");
+    std::fs::write(&script, "print(open('data/x.csv').read())").unwrap();
+    let plain_python = App::run_spec_for(&script, tmp.path()).unwrap();
+    assert_eq!(plain_python.cwd, tmp.path());
+    assert_eq!(plain_python.program, "python3");
+    let js = App::run_spec_for(&nested.join("load.js"), tmp.path()).unwrap();
+    assert_eq!(js.cwd, nested);
     let venv_python = make_venv(&project, ".venv");
     for f in [project.join("main.py"), nested.join("main.py")] {
         std::fs::write(&f, b"").unwrap();
         let spec = App::run_spec_for(&f, tmp.path()).unwrap();
         assert_eq!(spec.program, venv_python.to_string_lossy().into_owned());
         assert_eq!(spec.args, vec![f.to_string_lossy().into_owned()]);
-        assert_eq!(spec.cwd, project);
+        assert_eq!(spec.cwd, tmp.path());
     }
 
     // Plain `venv` directory is also discovered.
@@ -1530,4 +1537,51 @@ fn a_relative_parent_step_shows_under_the_open_files_scope() {
     let groups = app.problems.groups().to_vec();
     assert_eq!(groups.len(), 1, "{groups:?}");
     assert_eq!(groups[0].path, ws.join("main.c"));
+}
+
+/// #1373: Rerun Last Task runs the task in the folder it ran in, on that
+/// folder's interpreter, also with a file of another folder focused.
+#[cfg(unix)]
+#[test]
+fn a_rerun_stays_in_the_folder_the_task_ran_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let (a, b) = (base.join("a"), base.join("b"));
+    for dir in [&a, &b] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"x\"\n\n[project.scripts]\nserve = \"x:main\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.py"), "").unwrap();
+    }
+    let mut app = App::new(a.clone()).unwrap();
+    app.add_workspace_folder(b.clone());
+    for dir in [&a, &b] {
+        let python = dir.join("env/bin/python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &python).unwrap();
+        crate::python_env::set_workspace_explicit(dir, Some(python));
+    }
+    app.editor.open_pinned(&a.join("main.py")).unwrap();
+    let task = crate::tasks::discover_tasks(&a).remove(0);
+    app.run_project_task(task);
+    app.editor.open_pinned(&b.join("main.py")).unwrap();
+    assert_eq!(app.active_workspace_root(), b);
+    app.rerun_last_task();
+    assert_eq!(app.last_task_root, a);
+    let ran = app.last_task.clone().unwrap().command;
+    assert!(ran.starts_with(a.to_str().unwrap()), "{ran}");
+
+    app.last_task_root = base.join("gone");
+    app.rerun_last_task();
+    assert!(
+        app.status.contains("no longer in the workspace"),
+        "{}",
+        app.status
+    );
+    for dir in [&a, &b] {
+        crate::python_env::clear_workspace(dir);
+    }
 }

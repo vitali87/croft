@@ -1035,7 +1035,7 @@ fn file_association_updates_relanguage_tabs_respect_hand_picks_and_reroute_lsp()
 
     std::fs::write(tmp.path().join("c.tpl"), "<u>z</u>\n").unwrap();
     app.editor.open_pinned(&tmp.path().join("c.tpl")).unwrap();
-    app.dispatch_menu_action(MenuAction::SetLanguage(None), tmp.path().to_path_buf());
+    app.set_editor_language("plaintext");
 
     let rs = tmp.path().join("d.rs");
     std::fs::write(&rs, "fn main() {}\n").unwrap();
@@ -1485,6 +1485,97 @@ fn settings_hub_toggle_refuses_workspace_local_symlink_and_fifo() {
 }
 
 // --- Live settings reload, remerge & startup invariant (#466, #2062, #2907)
+
+#[test]
+fn python_interpreter_setting_is_user_only_and_yields_to_local_envs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let layer = crate::config_layers::workspace_config_path(&root);
+    std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+    let py = make_venv(tmp.path(), "tools");
+    std::fs::write(
+        &layer,
+        serde_json::json!({"python_interpreter": py}).to_string(),
+    )
+    .unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    assert!(app.python_interpreter_setting.is_none());
+    assert!(crate::python_env::active_project_python(&root).is_none());
+    let prefs = crate::prefs::Prefs {
+        python_interpreter: Some(py.display().to_string()),
+        ..Default::default()
+    };
+    // A kernel from before the setting runs on another Python: Restart Kernel
+    // moves it, and what the old kernel still had to say is not lost.
+    use crate::notebook_kernel::{CellRef, Event, KernelSession, Request};
+    let nb = root.join("n.ipynb");
+    let cells = r#"{"cells":[{"cell_type":"code","source":"1","metadata":{},"outputs":[]}],
+        "nbformat":4,"nbformat_minor":4,"metadata":{}}"#;
+    std::fs::write(&nb, cells).unwrap();
+    app.editor.open(&nb).unwrap();
+    let started = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = started.clone();
+    app.kernel_start_override = Some(Box::new(move |_| {
+        let (session, events, requests) = KernelSession::for_test();
+        record.borrow_mut().push((events, requests));
+        session
+    }));
+    let cell = CellRef {
+        cell_id: None,
+        index: 0,
+        source: "1".into(),
+    };
+    app.run_notebook_cells(vec![cell]);
+    app.notebook_kernel_request(Request::Restart);
+    assert_eq!(
+        started.borrow().len(),
+        1,
+        "the same Python: restarted in place"
+    );
+    app.apply_python_interpreter_setting(&prefs);
+    assert_eq!(crate::python_env::active_project_python(&root), Some(py));
+    let old = started.borrow()[0].0.clone();
+    old.send(Event::Ready {
+        kernel: "python3".into(),
+        display: "old".into(),
+    })
+    .unwrap();
+    for n in 0..5000 {
+        let output = serde_json::json!({"output_type": "stream", "name": "stdout",
+            "text": format!("line {n}\n")});
+        old.send(Event::Output {
+            id: "0-1".into(),
+            output,
+        })
+        .unwrap();
+    }
+    app.notebook_kernel_request(Request::Restart);
+    assert_eq!(started.borrow().len(), 2);
+    old.send(Event::Done {
+        id: "0-1".into(),
+        execution_count: Some(7),
+        status: "ok".into(),
+    })
+    .unwrap();
+    let new = started.borrow()[1].0.clone();
+    new.send(Event::Ready {
+        kernel: "python3".into(),
+        display: "new".into(),
+    })
+    .unwrap();
+    for _ in 0..10 {
+        app.poll_notebook_kernels();
+    }
+    let text = app.editor.lines.join("\n");
+    assert!(text.contains("line 0\\n") && text.contains("line 4999\\n"));
+    assert!(text.contains("\"execution_count\": 7"));
+    assert!(app.editor.notebook_running.is_empty());
+    assert_eq!(app.status, "Kernel ready: new");
+    let local = make_venv(&root, ".venv");
+    assert_eq!(crate::python_env::active_project_python(&root), Some(local));
+    app.apply_python_interpreter_setting(&crate::prefs::Prefs::default());
+    assert_eq!(crate::python_env::user_default_interpreter(), None);
+}
 
 /// #2062: a workspace `.croft/config.json` applies at startup through the same
 /// merge/apply step (recording provenance and `applied_settings`), reloads live

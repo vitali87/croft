@@ -170,6 +170,7 @@ impl App {
         self.search.hits.clear();
         self.search.selected = 0;
         self.search.scroll = 0;
+        self.search.last_replace_all = None;
     }
 
     /// A workspace switch's part for Quick Open's file index: a walk still
@@ -530,45 +531,87 @@ impl App {
             .collect()
     }
 
-    /// The confirmed Replace All: writes every hit file EXCEPT ones open
-    /// with unsaved edits — a disk write under a dirty buffer forces that
+    /// Reload clean open tabs whose paths were rewritten in-app (Replace All
+    /// or Undo Replace All), rebaseline the file watcher so the delayed FS
+    /// event does not overwrite the summary, and refresh TIMELINE when the
+    /// active file was touched (#1052, #983).
+    fn reload_paths_after_replace_all(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let rewritten_set: std::collections::HashSet<&Path> =
+            paths.iter().map(PathBuf::as_path).collect();
+        let guest = self.is_collab_guest();
+        let root = self.tree.root.clone();
+        let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
+        let mut reloaded = self
+            .editor
+            .reload_paths_after_internal_write(&rewritten_set, &skip);
+        for group in self.editor_layout.inactive_groups_mut() {
+            reloaded.extend(group.reload_paths_after_internal_write(&rewritten_set, &skip));
+        }
+        if !reloaded.is_empty() {
+            if let Some(active) = self.editor.path.as_ref()
+                && reloaded.contains(active)
+                && let Some(lens) = self.editor.coverage.as_mut()
+            {
+                lens.stale = true;
+            }
+            self.refresh_git_status_debounced();
+            // Rebaseline only the files Replace All actually reloaded so an
+            // unrelated open tab's pending external change is never hidden
+            // on polling fallback (#1052).
+            self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
+        }
+        if self.timeline_fetched.as_deref().is_some_and(|p| {
+            rewritten_set.contains(p)
+                || p.canonicalize()
+                    .is_ok_and(|c| rewritten_set.contains(c.as_path()))
+        }) {
+            self.timeline_fetched = None;
+            self.timeline_target = None;
+        }
+    }
+
+    /// The confirmed Replace All: snapshots every matched file's pre-replace
+    /// bytes into local history (#983), then writes every hit file EXCEPT ones
+    /// open with unsaved edits — a disk write under a dirty buffer forces that
     /// tab into conflict divergence, so those are skipped and named.
     pub(super) fn confirm_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
         self.pending_replace_all_skipped.clear();
         self.pending_replace_all_outside.clear();
-        let dirty = self.dirty_open_paths();
-        let report = self.search.replace_all_skipping(&dirty);
-        // Reload open clean tabs that Replace All just rewrote as an in-app
-        // change and refresh the watcher baseline so the delayed FS event does
-        // not overwrite the Replace All summary with "Reloaded ... (external
-        // change)" (#1052).
-        if !report.rewritten.is_empty() {
-            let rewritten_set: std::collections::HashSet<&Path> =
-                report.rewritten.iter().map(PathBuf::as_path).collect();
-            let guest = self.is_collab_guest();
-            let root = self.tree.root.clone();
-            let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
-            let mut reloaded = self
-                .editor
-                .reload_paths_after_internal_write(&rewritten_set, &skip);
-            for group in self.editor_layout.inactive_groups_mut() {
-                reloaded.extend(group.reload_paths_after_internal_write(&rewritten_set, &skip));
-            }
-            if !reloaded.is_empty() {
-                if let Some(active) = self.editor.path.as_ref()
-                    && reloaded.contains(active)
-                    && let Some(lens) = self.editor.coverage.as_mut()
-                {
-                    lens.stale = true;
-                }
-                self.refresh_git_status_debounced();
-                // Rebaseline only the files Replace All actually reloaded so an
-                // unrelated open tab's pending external change is never hidden
-                // on polling fallback (#1052).
-                self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
-            }
+        if self.is_collab_guest() {
+            self.status = "Replace All is owner-only in a shared session".into();
+            return;
         }
+        let dirty = self.dirty_open_paths();
+        let history_root = self.history_root.clone();
+        let millis = now_millis();
+        let report = self
+            .search
+            .replace_all_skipping_with_snapshot(&dirty, |path, before| {
+                // Without the texts typed: they may be in no file, and would
+                // stay behind in the history folder.
+                crate::history::record_kept_labeled_in(
+                    &history_root,
+                    path,
+                    before,
+                    millis,
+                    "Before Replace All",
+                )
+                .ok()
+            });
+        if !report.undo_files.is_empty() {
+            self.search.last_replace_all = Some(crate::widgets::search::LastReplaceAll {
+                files: report.undo_files,
+            });
+        }
+        // Reload open clean tabs that Replace All just rewrote as an in-app
+        // change (keeping the pre-replace buffer on the tab's undo stack) and
+        // refresh the watcher baseline so the delayed FS event does not
+        // overwrite the Replace All summary (#1052, #983).
+        self.reload_paths_after_replace_all(&report.rewritten);
         let mut status = format!("Replace All: replaced {} occurrence(s)", report.replaced);
         if !report.skipped.is_empty() {
             status.push_str(&format!(
@@ -582,10 +625,151 @@ impl App {
                 self.format_replace_all_paths(&report.outside)
             ));
         }
+        if !report.no_snapshot.is_empty() {
+            status.push_str(&format!(
+                ", skipped {} (could not save local history)",
+                self.format_replace_all_paths(&report.no_snapshot)
+            ));
+        }
         if !report.failed.is_empty() {
             status.push_str(&format!(
-                "; could not rewrite {} (not UTF-8, or unwritable)",
+                "; could not rewrite {} (changed, unreadable or unwritable)",
                 self.format_replace_all_paths(&report.failed)
+            ));
+        }
+        for (path, why) in report.refused {
+            status.push_str(&format!(
+                "; left {} ({why}), open it to replace there",
+                self.format_replace_all_paths(&[path])
+            ));
+        }
+        if !report.stranded.is_empty() {
+            status.push_str(&format!(
+                "; another version is in {}",
+                self.format_replace_all_paths(&report.stranded)
+            ));
+        }
+        self.status = status;
+        self.submit_search_query();
+    }
+
+    /// One-shot Undo Replace All (#983): restore the pre-replace snapshot of
+    /// every file rewritten by the most recent Search Replace All that still
+    /// holds the replaced bytes on disk and has no unsaved edits open.
+    pub(super) fn undo_last_replace_all(&mut self) {
+        if self.is_collab_guest() {
+            self.status = "Undo Replace All is owner-only in a shared session".into();
+            return;
+        }
+        let Some(last) = self.search.last_replace_all.take() else {
+            self.status = String::from("Undo Replace All: nothing to undo");
+            return;
+        };
+        let dirty_raw = self.dirty_open_paths();
+        let dirty: std::collections::HashSet<_> = dirty_raw
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        #[cfg(unix)]
+        let dirty_inodes: std::collections::HashSet<_> = dirty_raw
+            .iter()
+            .filter_map(|p| crate::widgets::search::file_inode(p))
+            .collect();
+        let roots: Vec<_> = self
+            .search
+            .roots
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .collect();
+        let mut restored: Vec<PathBuf> = Vec::new();
+        let mut skipped_dirty: Vec<PathBuf> = Vec::new();
+        let mut skipped_changed: Vec<PathBuf> = Vec::new();
+        let mut skipped_busy: Vec<PathBuf> = Vec::new();
+        let mut refused: Vec<(PathBuf, &str)> = Vec::new();
+        let mut stranded: Vec<PathBuf> = Vec::new();
+        let mut retry = Vec::new();
+        let mut failed: Vec<PathBuf> = Vec::new();
+        for entry in last.files {
+            #[cfg(unix)]
+            let inode_dirty = crate::widgets::search::file_inode(&entry.path)
+                .is_some_and(|id| dirty_inodes.contains(&id));
+            #[cfg(not(unix))]
+            let inode_dirty = false;
+            if dirty.contains(&entry.path) || inode_dirty {
+                skipped_dirty.push(entry.path);
+                continue;
+            }
+            if !roots.iter().any(|r| entry.path.starts_with(r)) {
+                skipped_changed.push(entry.path);
+                continue;
+            }
+            let Some(before_bytes) = entry.original_bytes(&self.history_root) else {
+                failed.push(entry.path);
+                continue;
+            };
+            use crate::widgets::search::Restore;
+            match entry.restore_if_unchanged(&before_bytes, &self.history_root) {
+                Ok(Restore::Restored { stranded: left }) => {
+                    restored.push(entry.path);
+                    stranded.extend(left);
+                }
+                Ok(Restore::Changed) => skipped_changed.push(entry.path),
+                Ok(Restore::Stranded(left)) => {
+                    skipped_changed.push(entry.path);
+                    stranded.push(left);
+                }
+                Ok(Restore::Refused(why)) => refused.push((entry.path, why)),
+                Ok(Restore::Busy) => {
+                    skipped_busy.push(entry.path.clone());
+                    retry.push(entry);
+                }
+                // The file is as it was, so the same undo can be tried again.
+                Err(_) => {
+                    failed.push(entry.path.clone());
+                    retry.push(entry);
+                }
+            }
+        }
+        if !retry.is_empty() {
+            self.search.last_replace_all =
+                Some(crate::widgets::search::LastReplaceAll { files: retry });
+        }
+        self.reload_paths_after_replace_all(&restored);
+        let mut status = format!("Undo Replace All: restored {} file(s)", restored.len());
+        if !skipped_dirty.is_empty() {
+            status.push_str(&format!(
+                "; skipped {} (unsaved changes)",
+                self.format_replace_all_paths(&skipped_dirty)
+            ));
+        }
+        if !skipped_changed.is_empty() {
+            status.push_str(&format!(
+                "; skipped {} (modified or moved since Replace All)",
+                self.format_replace_all_paths(&skipped_changed)
+            ));
+        }
+        if !skipped_busy.is_empty() {
+            status.push_str(&format!(
+                "; skipped {} (busy/locked by another process)",
+                self.format_replace_all_paths(&skipped_busy)
+            ));
+        }
+        for (path, why) in refused {
+            status.push_str(&format!(
+                "; left {} ({why}), its old text is in its Timeline",
+                self.format_replace_all_paths(&[path])
+            ));
+        }
+        if !stranded.is_empty() {
+            status.push_str(&format!(
+                "; another version is in {}",
+                self.format_replace_all_paths(&stranded)
+            ));
+        }
+        if !failed.is_empty() {
+            status.push_str(&format!(
+                "; could not restore {}",
+                self.format_replace_all_paths(&failed)
             ));
         }
         self.status = status;

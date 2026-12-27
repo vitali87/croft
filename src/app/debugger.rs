@@ -252,6 +252,7 @@ pub(super) enum LaunchSlot {
 pub(super) enum InputThen {
     Launch(Box<crate::dap::configs::DebugConfig>),
     Compound(Box<crate::dap::configs::Compound>),
+    /// In this workspace folder.
     Task(Box<crate::tasks::Task>, PathBuf),
 }
 

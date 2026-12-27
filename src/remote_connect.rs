@@ -10,14 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::remote::{AdoptedMaster, ssh_control_dir};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PromptKind {
-    Password,
-    Passphrase,
-    VerificationCode,
-    HostKeyConfirmation,
-    Generic,
-}
+pub use crate::ssh_hosts::PromptKind;
 
 #[derive(Clone, Debug)]
 pub enum SshAuthEvent {
