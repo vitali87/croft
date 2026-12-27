@@ -75,7 +75,7 @@ fn debug_stop_clears_panel_skips_post_tasks_and_ended_session_retains_console() 
     // Internal stop before relaunch runs no post-debug cleanup task.
     let (_tmp, mut app) = app_with_cleanup_task();
     app.debug.sessions.push("A", stub_member(false));
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     app.debug_stop();
     assert_eq!(last_task_label(&app), None);
 }
@@ -364,7 +364,7 @@ fn toggle_inline_values_clears_trailers_on_disable() {
 
 /// A stand-in adapter that writes every request croft sends it to `log`
 /// and never answers, so a test reads exactly what a click asked for.
-fn recording_member(log: &std::path::Path) -> crate::dap::session::DapSession {
+pub(super) fn recording_member(log: &std::path::Path) -> crate::dap::session::DapSession {
     crate::dap::session::DapSession::launch_with(
         "sh",
         &[String::from("-c"), format!("cat > '{}'", log.display())],
@@ -552,9 +552,7 @@ fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
 
     let ctx = SubstCtx {
         workspace_folder: root.clone(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let request_of = |json: &str| {
         let cfg = parse_launch_json(json, ".vscode/launch.json").remove(0);
@@ -1015,9 +1013,7 @@ fn launch_and_debug_test_python_interpreter_extraction() {
 
     let ctx = SubstCtx {
         workspace_folder: root.to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let base = |py: &str| {
         crate::dap::session::pytest_debug_launch_request(Path::new(py), root, "test_mode")
@@ -2350,6 +2346,117 @@ fn add_debug_configuration_wizard_writes_launch_and_attach_entries() {
     );
 }
 
+/// #1425: read the opened file, respect display names, and repeat a
+/// selection from its own file even when another folder has that name.
+#[test]
+fn workspace_launch_picker_repeat_and_folder_tasks_follow_the_declaring_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let api = base.join("api");
+    let web = base.join("web");
+    let file = base.join("team.code-workspace");
+    for root in [&api, &web] {
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/tasks.json"),
+            r#"{"tasks":[{"label":"prepare","type":"shell","command":"true"}]}"#,
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        api.join(".vscode/launch.json"),
+        r#"[{"name":"Serve","type":"primary-adapter"}]"#,
+    )
+    .unwrap();
+    let web_launch = web.join(".vscode/launch.json");
+    let web_configs = r#"{"configurations":[
+        {"name":"Serve","type":"secondary-adapter"},
+        {"name":"Worker","type":"debugpy","program":"${workspaceFolder}/worker.py","preLaunchTask":"prepare","postDebugTask":"cleanup"}
+    ]}"#;
+    std::fs::write(&web_launch, web_configs).unwrap();
+    std::fs::write(
+        &file,
+        r#"{
+        // The alias need not be the directory's basename.
+        "folders":[{"path":"api"},{"path":"web","name":"Frontend"}],
+        "launch":{
+            "configurations":[
+                {"name":"Workspace app","type":"debugpy","program":"${workspaceFolder:Frontend}/main.py","preLaunchTask":"prepare"},
+                {"name":"Hidden","type":"debugpy","presentation":{"hidden":true}},
+            ],
+            "compounds":[{"name":"Web only","configurations":[{"folder":"Frontend","name":"Worker"}]}],
+        }
+    }"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(base.clone()).unwrap();
+    app.open_workspace_file(&file);
+    app.settle_workspace_load();
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 5);
+    app.open_debug_config_picker();
+    let rows = &app.list_picker.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 7);
+    assert!(
+        rows.iter().any(
+            |r| r.label.starts_with("Workspace app") && r.label.contains("team.code-workspace")
+        )
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.label.starts_with("Web only") && r.label.contains("team.code-workspace"))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.label.contains("Frontend/.vscode/launch.json"))
+    );
+    assert!(!rows.iter().any(|r| r.label.contains("Hidden")));
+    let index = rows
+        .iter()
+        .position(|r| r.label.contains("secondary-adapter"))
+        .unwrap();
+    app.list_picker.as_mut().unwrap().selected = index;
+    app.confirm_list_picker();
+    assert!(app.status.contains("secondary-adapter"), "{}", app.status);
+
+    std::fs::write(
+        &web_launch,
+        web_configs.replace("secondary-adapter", "edited-adapter"),
+    )
+    .unwrap();
+    app.start_selected_debug();
+    assert!(app.status.contains("edited-adapter"), "{}", app.status);
+    pick_debug_row(&mut app, "Workspace app");
+    let PendingLaunchStep::Resolved(rc) = &app.pending_debug_launch.as_ref().unwrap().step else {
+        panic!("workspace app")
+    };
+    assert_eq!(rc.program.as_deref(), web.join("main.py").to_str());
+    assert_eq!(rc.cwd.as_deref(), Some(api.as_path()));
+
+    pick_debug_row(&mut app, "Web only");
+    let PendingLaunchStep::Resolved(rc) = &app.pending_debug_launch.as_ref().unwrap().step else {
+        panic!("web worker")
+    };
+    assert_eq!(rc.program.as_deref(), web.join("worker.py").to_str());
+    assert_eq!(rc.cwd.as_deref(), Some(web.as_path()));
+    assert_eq!(
+        app.debug.post_tasks,
+        [(web.clone(), String::from("cleanup"))]
+    );
+
+    // Re-reading the workspace drops a removed definition. A normal
+    // directory switch also forgets all workspace-file metadata.
+    std::fs::write(&file, r#"{"folders":[{"path":"api"},{"path":"web"}]}"#).unwrap();
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 3);
+    app.change_workspace_root(web.clone());
+    app.settle_workspace_load();
+    assert!(app.workspace_file.is_none());
+    assert!(app.selected_debug_compound.is_none());
+    assert!(app.debug.selected_origin.is_none());
+}
+
 /// #1425, #1414: in a multi-root workspace, a compound member naming another
 /// folder resolves its program and `preLaunchTask` in that folder, and a
 /// parked JS launch keeps the workspace folder it was resolved against even if
@@ -2453,6 +2560,70 @@ fn multi_root_parked_launches_keep_their_folder_for_compounds_and_js() {
         serde_json::json!(root.to_string_lossy()),
         "the launch carries the root the config was resolved against"
     );
+}
+
+/// A launch waits for the transitive input, then the prerequisite and
+/// finally the root command. Editor changes while it waits must not change
+/// what it runs, and a stopped launch cannot be revived by a late mark.
+#[test]
+fn chained_launch_freezes_editor_state_and_prompts_for_dependency_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let vscode = root.join(".vscode");
+    std::fs::create_dir(&vscode).unwrap();
+    let source = root.join("app.py");
+    std::fs::write(&source, "one\ntwo\n").unwrap();
+    std::fs::write(
+        vscode.join("tasks.json"),
+        r#"{
+        "inputs":[{"id":"mode","type":"promptString","description":"Build mode"}],
+        "tasks":[
+            {"label":"prepare","command":"echo ${input:mode}"},
+            {"label":"before","dependsOn":"prepare","command":"echo ${relativeFile} ${lineNumber}"}
+        ]
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        vscode.join("launch.json"),
+        r#"[{
+        "name":"Run after build","type":"debugpy","program":"${file}","preLaunchTask":"before"
+    }]"#,
+    )
+    .unwrap();
+    let mut app = App::new(root).unwrap();
+    assert!(app.open_file_at_launch(&source));
+    app.editor.cursor_row = 1;
+    launch_named_1424(&mut app, "Run after build");
+    assert_eq!(app.input_prompt.as_ref().unwrap().title, "Build mode");
+    assert!(app.pending_task_chains.is_empty());
+    app.input_prompt.as_mut().unwrap().value = String::from("fast");
+    app.submit_input_prompt();
+    assert!(app.input_prompt.is_none());
+    assert!(app.pending_debug_launch.is_none());
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.editor.cursor_row = 0;
+    let pane = app
+        .terminals
+        .iter()
+        .find(|t| t.label() == "Task: prepare")
+        .unwrap()
+        .uid();
+    assert!(app.settle_task_chains(&[(pane, String::from("echo fast"), Some(0))], &[], &[]));
+    let wait = app
+        .pending_debug_launch
+        .as_ref()
+        .expect("root starts after prepare");
+    assert_eq!(wait.command, "echo app.py 2");
+    assert!(app.pending_task_chains.is_empty());
+
+    launch_named_1424(&mut app, "Run after build");
+    app.input_prompt.as_mut().unwrap().value = String::from("other");
+    app.submit_input_prompt();
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.debug_stop_by_user();
+    assert!(app.pending_task_chains.is_empty());
+    assert!(app.pending_debug_launch.is_none());
 }
 
 /// #1424: a launch.json `inputs` workspace. "Run with args" uses
@@ -4611,9 +4782,7 @@ fn resolved_attach(json: &str) -> crate::dap::configs::ResolvedConfig {
         .expect("one config");
     let ctx = crate::dap::configs::SubstCtx {
         workspace_folder: tmp.path().to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     crate::dap::configs::resolve(&cfg, &ctx).expect("resolves")
 }

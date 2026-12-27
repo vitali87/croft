@@ -185,6 +185,7 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
     let labels_changed =
         app.refresh_terminal_labels() | app.drain_agent_events() | app.drain_fleet_results();
     app.flush_terminal_session();
+    app.poll_recent_saver();
     let auto_save_changed = app.tick_auto_save();
     let hot_exit_changed = app.tick_hot_exit(std::time::Instant::now());
     // OUTPUT follows its channel while on screen (#2861).

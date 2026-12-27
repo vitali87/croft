@@ -70,6 +70,33 @@ fn restore_waits_for_pending_folder_links_without_following_files() {
     assert!(tree.nodes.iter().any(|n| n.path == file && !n.expanded));
 }
 
+/// A link folder deep in a restored branch stays open when its parent is
+/// listed again, as after a file appears beside it (#1115).
+#[cfg(unix)]
+#[test]
+fn a_restored_nested_link_stays_open_when_its_parent_is_listed_again() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("root/src");
+    let target = tmp.path().join("target");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("file"), "text").unwrap();
+    let link = src.join("linked");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut tree = FileTree::new_deferred_symlinks(tmp.path().join("root"));
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([src.clone(), link.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    tree.install_folders(ready).unwrap();
+    fs::write(src.join("beside"), "").unwrap();
+    tree.refresh_dirs(std::slice::from_ref(&src));
+    for path in [src.join("beside"), link.join("file")] {
+        assert!(tree.nodes.iter().any(|n| n.path == path), "{path:?}");
+    }
+}
+
 #[test]
 fn prepared_root_sections_are_sorted_filtered_and_installed_without_reading_again() {
     let (_, mut tree) = fixture();

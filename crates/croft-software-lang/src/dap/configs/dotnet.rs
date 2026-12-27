@@ -57,6 +57,7 @@ pub fn dotnet_project_launch(csproj: &Path) -> ResolvedConfig {
         pick_process: false,
         extra: Map::new(),
         ignored_keys: Vec::new(),
+        root: None,
     }
 }
 
@@ -216,6 +217,7 @@ Build succeeded.
             pick_process: false,
             extra: Map::new(),
             ignored_keys: Vec::new(),
+            root: None,
         };
         let req = netcoredbg_request(&rc);
         assert_eq!(req["command"], "launch");

@@ -1820,6 +1820,11 @@ impl App {
         // the buffer are handed to running sessions now that the file on disk
         // has the same lines, or they stay bound to the old line numbers.
         self.resend_breakpoints(path);
+        // The saved marks find their lines again by text, which the save may
+        // have changed (#1049).
+        if self.all_breakpoints().contains_key(path) || self.all_bookmarks().contains_key(path) {
+            self.schedule_marks_save();
+        }
     }
 
     /// Record each dirty tab of `paths` (any group) in Local History as a

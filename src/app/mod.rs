@@ -66,6 +66,7 @@ mod search;
 mod settings;
 mod shortcut_capture;
 pub(crate) mod sidebar_dwell;
+mod task_chains;
 mod terminal_panes;
 mod terminal_tools;
 mod tick;
@@ -117,6 +118,7 @@ use screencast::Screencast;
 use search::*;
 use settings::*;
 use sidebar_dwell::{AUTO_HIDE_DWELL, SidebarDwell};
+use task_chains::{PendingChainLaunch, PendingTaskChain};
 use terminal_panes::*;
 #[cfg(test)]
 use terminal_tools::*;
@@ -2225,6 +2227,9 @@ pub struct App {
     /// and its completion without waiting on a blocked filesystem call.
     workspace_loader: workspace_load::Loader,
     workspace_load: Option<workspace_load::WorkspaceLoad>,
+    lane_launches: Vec<agents_collab::LaneLaunch>,
+    /// Opened explicitly, never inferred by scanning a folder (#1425).
+    workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
     /// commit-graph invalidation per repository (#149).
     git_head_oids: std::collections::BTreeMap<PathBuf, Option<String>>,
@@ -3415,6 +3420,8 @@ pub struct App {
     path_loader: crate::widgets::file_finder::PathLoader,
     /// Most-recently-used workspace folders and files (`recent.json`, #1498).
     pub(super) recent: crate::recent::RecentList,
+    /// Writes `recent.json` off the UI thread.
+    pub(super) recent_saver: crate::recent::Saver,
     /// Targets backing the currently open **File: Open Recent…** picker
     /// (`(is_folder, path)`), indexed by row `id`.
     pending_recent: Vec<(bool, PathBuf)>,
@@ -3462,6 +3469,9 @@ pub struct App {
     /// (non-zero) when the matching command completes. Replaced by a newer
     /// F5, so only one launch can be pending.
     pending_debug_launch: Option<PendingDebugLaunch>,
+    /// Active tasks.json `dependsOn` chains waiting for dependency tasks to
+    /// finish before starting dependent tasks (#967).
+    pending_task_chains: Vec<PendingTaskChain>,
     /// The `${input:…}` values a launch or task is asking for (#1424).
     input_run: Option<InputRun>,
     /// An attach launch waiting for the user to pick its process (#250):
@@ -4418,7 +4428,9 @@ impl App {
             test_root_follow: None,
             test_root_pending: None,
             workspace_loader: workspace_load::loader(),
+            lane_launches: Vec::new(),
             workspace_load: None,
+            workspace_file: None,
             git_head_oids: std::collections::BTreeMap::new(),
             git,
             cursor_blink: CursorBlink::new(),
@@ -4775,6 +4787,7 @@ impl App {
             file_finder: None,
             path_loader: crate::widgets::file_finder::path_loader(),
             recent: crate::recent::RecentList::default(),
+            recent_saver: crate::recent::Saver::default(),
             pending_recent: Vec::new(),
             quick_open_range: None,
             command_palette: None,
@@ -4789,6 +4802,7 @@ impl App {
             selected_debug_config: None,
             selected_debug_compound: None,
             pending_debug_launch: None,
+            pending_task_chains: Vec::new(),
             input_run: None,
             pending_attach: None,
             pending_test_debug: None,
@@ -5125,7 +5139,6 @@ impl App {
         if !self.editor.scratch
             && self.tour.is_none()
             && let Some(path) = self.editor.path.clone()
-            && self.recent.files.first() != Some(&path)
         {
             self.record_recent_file(&path);
         }
@@ -5177,10 +5190,27 @@ impl App {
             .unwrap_or_else(|| self.roots.primary())
     }
 
+    /// Reload the launch block and folder names when a command needs
+    /// them. A changed file cannot silently switch the running workspace.
+    fn workspace_definition(&self) -> Option<crate::workspace::WorkspaceFile> {
+        let file = self.workspace_file.as_deref()?;
+        crate::workspace::read_workspace_file(file)
+            .ok()
+            .filter(|w| w.folders[0] == self.workspace_root())
+    }
+
     /// Every workspace folder as `(name, root)`, for a compound member's
     /// `"folder"` and `${workspaceFolder:name}` (#1425).
     fn workspace_folders(&self) -> Vec<(String, PathBuf)> {
-        crate::dap::configs::workspace_folders(self.roots.iter())
+        let mut folders = crate::dap::configs::workspace_folders(self.roots.iter());
+        if let Some(workspace) = self.workspace_definition() {
+            for (name, root) in &mut folders {
+                if let Some(alias) = workspace.names.get(root) {
+                    name.clone_from(alias);
+                }
+            }
+        }
+        folders
     }
 
     /// The lines of every text buffer open in the active group, by path
@@ -6030,7 +6060,7 @@ pub fn run(
     open_file: Option<PathBuf>,
     open_at: Option<(usize, usize)>,
     zen: bool,
-    workspace_folders: Vec<PathBuf>,
+    workspace_file: Option<crate::workspace::WorkspaceFile>,
 ) -> Result<()> {
     // What building the editor reads that takes real work to make: the
     // built-in secret and agent-prompt regexes (bundled extension manifests
@@ -6086,14 +6116,15 @@ pub fn run(
     }
     // A launch from a .code-workspace file (#163) defines the folder set
     // exactly; otherwise the automatic per-primary store restores.
-    if workspace_folders.is_empty() {
-        app.restore_workspace_folders();
-    } else {
-        app.load_workspace(
-            workspace_load::Request::Launch(workspace_folders),
-            true,
-            None,
-        );
+    match workspace_file {
+        None => app.restore_workspace_folders(),
+        Some(file) => {
+            app.workspace_file = Some(file.path);
+            let folders: Vec<PathBuf> = file.folders.into_iter().skip(1).collect();
+            if !folders.is_empty() {
+                app.load_workspace(workspace_load::Request::Launch(folders), true, None);
+            }
+        }
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.
@@ -6367,6 +6398,11 @@ pub fn run(
     crate::pair_host::join_teardowns();
     crate::dap::transport::join_teardowns();
 
+    if let Err(error) = app.recent_saver.finish(Duration::from_secs(2)) {
+        app.exit_notes
+            .push(format!("could not save Open Recent: {error}"));
+    }
+
     // What croft could not do on the way out, said once the shell is the
     // user's again (#862).
     for note in app.exit_notes.drain(..) {
@@ -6432,7 +6468,7 @@ pub fn run(
         restore_host_terminal_state();
         match launch_result? {
             crate::remote::RemoteOutcome::ReturnToLocal => {
-                return run(root, None, None, None, false, Vec::new());
+                return run(root, None, None, None, false, None);
             }
             crate::remote::RemoteOutcome::Exited => return Ok(()),
         }

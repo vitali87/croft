@@ -239,7 +239,9 @@ impl App {
     pub(in crate::app) fn push_function_breakpoints(&mut self) {
         let names = self.function_breakpoints.clone();
         let mut refused = false;
-        for session in self.debug.sessions.iter_mut() {
+        let root = self.roots.primary();
+        let own = |session: &&mut crate::dap::session::DapSession| session.belongs_to(root);
+        for session in self.debug.sessions.iter_mut().filter(own) {
             if session.supports("supportsFunctionBreakpoints") {
                 session.set_function_breakpoints(names.clone());
             } else {
@@ -389,7 +391,8 @@ impl App {
         });
     }
 
-    /// Send `path`'s current breakpoints to every debug session.
+    /// Send `path`'s current breakpoints to every debug session of this
+    /// workspace.
     pub(in crate::app) fn resend_breakpoints(&mut self, path: &Path) {
         if self.debug.sessions.is_empty() {
             return;
@@ -398,7 +401,9 @@ impl App {
             .collect_editor_breakpoints()
             .remove(path)
             .unwrap_or_default();
-        for session in self.debug.sessions.iter_mut() {
+        let root = self.roots.primary();
+        let own = |session: &&mut crate::dap::session::DapSession| session.belongs_to(root);
+        for session in self.debug.sessions.iter_mut().filter(own) {
             session.update_breakpoints(path, &specs);
         }
     }

@@ -132,6 +132,13 @@ impl FileTree {
                         || (row.symlink == Some(LinkState::Pending)
                             && branch[0].symlink == Some(LinkState::Linked)))
                 {
+                    // A later listing of a link's parent asks this cache
+                    // what the link is, and closes one it does not know.
+                    self.symlink_cache.extend(
+                        branch
+                            .iter()
+                            .filter_map(|n| Some((n.path.clone(), (n.is_dir, n.symlink?)))),
+                    );
                     rows.extend(branch);
                     changed = true;
                 } else {

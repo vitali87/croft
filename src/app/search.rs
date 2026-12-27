@@ -1122,22 +1122,29 @@ impl App {
     }
 
     pub(super) fn record_recent_folder(&mut self, path: &Path) {
-        if self.recent.record_folder(path) {
-            self.persist_recent(path, true);
-        }
+        self.recent.record_folder(path);
+        self.persist_recent(path, true);
     }
 
     pub(super) fn record_recent_file(&mut self, path: &Path) {
-        if self.recent.record_file(path) {
-            self.persist_recent(path, false);
+        self.recent.record_file(path);
+        self.persist_recent(path, false);
+    }
+
+    /// The store decides whether anything changes, not this window's list:
+    /// another window may have moved on, or an earlier write failed.
+    fn persist_recent(&mut self, path: &Path, folder: bool) {
+        if self.recent_disk_enabled()
+            && let Err(error) =
+                self.recent_saver
+                    .record(self.config_dir.join("recent.json"), path, folder)
+        {
+            crate::output::push("Open Recent", crate::output::OutputLevel::Warn, &error);
         }
     }
 
-    fn persist_recent(&self, path: &Path, folder: bool) {
-        if self.recent_disk_enabled()
-            && let Err(error) =
-                crate::recent::remember(&self.config_dir.join("recent.json"), path, folder)
-        {
+    pub(super) fn poll_recent_saver(&mut self) {
+        if let Err(error) = self.recent_saver.poll() {
             crate::output::push("Open Recent", crate::output::OutputLevel::Warn, &error);
         }
     }
@@ -1151,6 +1158,7 @@ impl App {
         } else {
             crate::recent::RecentList::default()
         };
+        self.recent_saver.add_unsaved(&mut list);
         list.merge_older(self.recent.clone());
         // Listing history must not probe every remembered mount.
         let mut rows = Vec::new();
@@ -1298,7 +1306,7 @@ impl App {
         if let Some(path) = path {
             if mode == FileFinderMode::OpenFolder {
                 self.close_file_finder();
-                self.change_workspace_root(path);
+                self.load_workspace(super::workspace_load::Request::Folder(path), true, None);
                 return;
             }
             if finder.selected_directory() {

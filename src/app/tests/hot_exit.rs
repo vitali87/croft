@@ -2875,6 +2875,65 @@ fn saved_marks_do_not_evaluate_another_workspaces_watch_after_a_root_switch() {
     assert!(original.bookmarks.contains_key(&file));
 }
 
+/// #1049 review: a debugger paused in the workspace being left hears nothing
+/// of the next workspace's marks, and a breakpoint whose line was edited and
+/// saved after the last checkpoint is there again on the way back.
+#[test]
+fn a_root_switch_keeps_marks_with_their_own_debugger_and_edited_lines() {
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path().canonicalize().unwrap();
+    let [old, next] = ["old", "next"].map(|name| base.join(name));
+    for dir in [&old, &next] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let saved = base.join("sessions");
+    let mut next_app = App::new(next.clone()).unwrap();
+    next_app.session_dir = Some(saved.clone());
+    next_app.add_watch_expression("next_only".into());
+    next_app.commit_function_breakpoint(String::from("next_function"));
+    next_app.save_session_for_next_launch().unwrap();
+
+    let file = old.join("a.py");
+    std::fs::write(&file, "print(1)\n").unwrap();
+    let mut app = App::new(old.clone()).unwrap();
+    app.session_dir = Some(saved);
+    app.editor.open_pinned(&file).unwrap();
+    app.debug_toggle_breakpoint();
+    flush_marks(&mut app);
+    let log = base.join("requests.log");
+    let mut session = super::debug::recording_member(&log);
+    session.stopped_thread = Some(1);
+    session.phase = crate::dap::session::SessionPhase::Stopped;
+    session.capabilities = serde_json::json!({"supportsFunctionBreakpoints": true});
+    app.adopt_debug_session("old", session, crate::app::debugger::LaunchSlot::Replace);
+    app.add_watch_expression("old_only".into());
+    flush_marks(&mut app);
+    app.editor.insert_str("edited ");
+    app.write_current_to_disk();
+    assert!(app.marks_save_due.is_some(), "a saved line is an anchor");
+
+    app.change_workspace_root(next);
+    app.settle_workspace_load();
+    assert!(poll_saved_session_until_done(&mut app));
+    assert_eq!(app.watch_exprs, ["next_only"]);
+    assert_eq!(app.function_breakpoints, ["next_function"]);
+    app.add_watch_expression("next_too".into());
+
+    app.change_workspace_root(old);
+    app.settle_workspace_load();
+    assert!(poll_saved_session_until_done(&mut app));
+    assert_eq!(app.all_breakpoints()[&file][0].line, 1);
+    app.add_watch_expression("the_last".into());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the adapter's log",
+        || std::fs::read_to_string(&log).is_ok_and(|sent| sent.contains("the_last")),
+    );
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(sent.contains("old_only"));
+    assert!(!sent.contains("next_"), "{sent}");
+}
+
 /// #1049: breakpoints (plain, conditional, hit-count, logpoint, and function)
 /// and bookmarks persist per workspace across restart, survive external edits
 /// by re-anchoring on line text, flush on debounced change even without Ctrl+Q,
