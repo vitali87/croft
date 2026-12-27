@@ -264,6 +264,14 @@ fn write_remote_into(dir: &Path, entry: &IndexEntry, body: &[u8]) -> Result<Path
     if parsed.id != entry.id {
         bail!("manifest id '{}' != index id '{}'", parsed.id, entry.id);
     }
+    // The index delivers and vouches for the manifest alone.
+    if let Some(g) = parsed.grammars.iter().find(|g| g.highlights.is_some()) {
+        bail!(
+            "'{}' needs a query file for its {} grammar, which the extension index does not deliver; copy the extension's folder into the extensions folder instead",
+            entry.id,
+            g.id
+        );
+    }
     let ext_dir = dir.join(&entry.id);
     std::fs::create_dir_all(&ext_dir).with_context(|| format!("creating {ext_dir:?}"))?;
     let path = ext_dir.join("extension.toml");

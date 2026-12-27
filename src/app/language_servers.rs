@@ -189,7 +189,11 @@ impl LspState {
     /// whether a croft build has the servers stopped (#694); while it does,
     /// no manager starts, and the end of the build starts one at the new
     /// root. Returns why the new manager could not start, if it could not.
-    pub(super) fn rebind(&mut self, root: &Path) -> Option<String> {
+    pub(super) fn rebind(
+        &mut self,
+        root: &Path,
+        disabled: &std::collections::BTreeSet<String>,
+    ) -> Option<String> {
         if let Some(old) = self.manager.take() {
             fs_watch::offload_drop(old);
         }
@@ -197,7 +201,7 @@ impl LspState {
         let (manager, error) = if paused_for_build {
             (None, None)
         } else {
-            match crate::lsp::LspManager::new(root.to_path_buf()) {
+            match crate::lsp::LspManager::new_with_disabled(root.to_path_buf(), disabled, false) {
                 Ok(m) => (Some(m), None),
                 Err(e) => (
                     None,
