@@ -4,6 +4,10 @@
 
 use super::*;
 
+/// The extension of the note beside an extracted source that says when it was
+/// last added.
+const SOURCE_ADDED: &str = "added";
+
 impl App {
     /// The four places a CodeQL database comes from, in a picker whose rows
     /// run the matching side-bar action.
@@ -105,12 +109,22 @@ impl App {
                     }
                 }
                 // The latest is the one results open in.
-                let _ = std::fs::File::open(&dest)
-                    .and_then(|folder| folder.set_modified(std::time::SystemTime::now()));
+                if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                {
+                    let note = dest.with_added_extension(SOURCE_ADDED);
+                    let _ = std::fs::write(note, now.as_nanos().to_string());
+                }
                 dest
             }
         };
         Ok(folder.canonicalize().unwrap_or(folder))
+    }
+
+    /// When the extraction at `dir` was last added, as noted beside it: the
+    /// folder's own time changes with the files in it.
+    pub(super) fn codeql_source_added(dir: &Path) -> Option<u128> {
+        let note = std::fs::read_to_string(dir.with_added_extension(SOURCE_ADDED)).ok()?;
+        note.parse().ok()
     }
 }
 
