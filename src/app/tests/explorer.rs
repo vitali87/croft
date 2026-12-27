@@ -2330,9 +2330,26 @@ fn an_outdated_codeql_source_stays_while_it_is_open() {
     assert!(closed.is_dir(), "a root opened since is unknown: keep all");
     app.drop_outdated_sources(outdated(&[&work, &inside]));
     assert!(inside.is_dir() && !closed.exists());
-    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the deletion", || {
-        !root.join("db-2.outdated").exists()
+    let left = || {
+        let names = std::fs::read_dir(&root).unwrap().flatten();
+        names
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".outdated"))
+            .count()
+    };
+    let budget = std::time::Duration::from_secs(5);
+    crate::test_budget::await_spawned(budget, "the deletion", || left() == 0);
+
+    // Another program puts a link into an extraction in an open root's place
+    // after the worker looked: the extraction comes back.
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::write(closed.join("kept"), "").unwrap();
+    std::fs::remove_dir(&work).unwrap();
+    std::os::unix::fs::symlink(&closed, &work).unwrap();
+    app.drop_outdated_sources(outdated(&[&work, &inside]));
+    crate::test_budget::await_spawned(budget, "the extraction back", || {
+        closed.join("kept").exists() && left() == 0
     });
+    assert!(work.join("kept").exists());
 }
 
 /// #3121 review: a ledger that settles while its workspace is being prepared
@@ -2382,9 +2399,9 @@ fn a_ledger_saved_while_its_workspace_opens_is_the_one_shown() {
 }
 
 /// #3121 review: a new lane's agent waits for its folder, so none of its
-/// writes is missed, but not for a load that was cancelled.
+/// writes is missed. After a cancelled load it is typed but not run.
 #[test]
-fn a_lane_agent_waits_for_its_folder_until_the_load_is_cancelled() {
+fn a_lane_agent_is_not_run_when_its_folder_is_not_added() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.terminal_session_path = tmp.path().join("sessions.json");
@@ -2411,8 +2428,15 @@ fn a_lane_agent_waits_for_its_folder_until_the_load_is_cancelled() {
     let pane = app.active_terminal;
     let budget = crate::test_budget::tests::TERMINAL_PROBE_BASE;
     crate::test_budget::await_spawned(budget, "the agent's launch line", || {
-        app.terminals[pane].visible_text().contains("lane-agent")
+        app.terminals[pane]
+            .visible_text()
+            .contains("'lane-' 'agent'")
     });
+    assert!(app.status.contains("Enter in its pane"), "{}", app.status);
+    assert!(
+        !app.terminals[pane].visible_text().contains("lane-agent"),
+        "typed, not run"
+    );
     mount.go.send(()).unwrap();
 }
 
