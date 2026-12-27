@@ -2,6 +2,7 @@
 //! jump and the last Visual selection move when lines are added or removed
 //! around them, go when their line does, and come back when that is undone.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -74,7 +75,7 @@ impl MovedRows {
         }
         let (old_end, new_end) = (old.len() - tail, new.len() - tail);
         let (rows, now) = (old_end - start, new_end - start);
-        let inside = if rows == now {
+        let inside = if rows == now && (rows <= 1 || rows > MAX_COMPARED_LINES) {
             (start..new_end).map(Some).collect()
         } else if rows.max(now) > MAX_COMPARED_LINES {
             vec![None; rows]
@@ -82,12 +83,27 @@ impl MovedRows {
             let was: Vec<&str> = (start..old_end).filter_map(|i| old.get(i)).collect();
             let is: Vec<&str> = (start..new_end).filter_map(|i| new.get(i)).collect();
             let mut inside = vec![None; rows];
+            // Lines that appeared, by their text: a line that went from one
+            // place and appeared at another was moved.
+            let mut added: HashMap<&str, Vec<usize>> = HashMap::new();
             for op in similar::capture_diff_slices(similar::Algorithm::Myers, &was, &is) {
                 let (from, to) = (op.old_range(), op.new_range());
+                if op.tag() == similar::DiffTag::Insert {
+                    for new_row in to.clone() {
+                        added.entry(is[new_row]).or_default().push(start + new_row);
+                    }
+                }
                 if op.tag() != similar::DiffTag::Delete {
                     for (row, new_row) in from.zip(to) {
                         inside[row] = Some(start + new_row);
                     }
+                }
+            }
+            for (row, new_row) in inside.iter_mut().enumerate() {
+                if new_row.is_none()
+                    && let Some([at]) = added.get(was[row]).map(Vec::as_slice)
+                {
+                    *new_row = Some(*at);
                 }
             }
             inside
@@ -150,10 +166,6 @@ impl App {
         }
         (text.tab, text.edit_seq) = (tab, edit_seq);
         let old = std::mem::replace(&mut text.lines, self.editor.packed_text());
-        // Marks name lines, so an edit within lines moves none of them.
-        if old.len() == text.lines.len() {
-            return;
-        }
         let new = text.lines.clone();
         let mut removed = std::mem::take(&mut text.removed);
         let moved = MovedRows::between(&old, &new, self.editor.cursor_row);

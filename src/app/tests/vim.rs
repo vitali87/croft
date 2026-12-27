@@ -1417,6 +1417,27 @@ fn vim_marks_follow_their_line_through_edits_and_undo() {
     assert_eq!(app.editor.cursor_row, 4);
 }
 
+/// A formatter can change the text with the number of lines left as it was.
+#[test]
+fn vim_marks_follow_their_line_when_the_line_count_stays() {
+    let (mut app, _tmp) = vim_app("header\nkeep\ntarget\ntail");
+    type_keys(&mut app, "jjma");
+    let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
+    app.editor
+        .replace_all_lines(lines("keep\ntarget\ntail\nfooter"));
+    type_keys(&mut app, "'a");
+    assert_eq!(app.editor.cursor_row, 1);
+    // A moved line takes its mark along, and a rewritten one keeps it.
+    app.editor
+        .replace_all_lines(lines("target\nkeep\ntail\nfooter"));
+    type_keys(&mut app, "G'a");
+    assert_eq!(app.editor.cursor_row, 0);
+    app.editor
+        .replace_all_lines(lines("TARGET\nKEEP\nTAIL\nfooter"));
+    type_keys(&mut app, "G'a");
+    assert_eq!(app.editor.cursor_row, 0);
+}
+
 /// `Untitled-1` is a name the next new tab can get; its marks are not.
 #[test]
 fn vim_marks_of_an_untitled_tab_follow_its_file_not_its_number() {
@@ -1449,6 +1470,16 @@ fn vim_block_registers_are_put_as_a_rectangle() {
     // Short lines are padded, a missing row is added, a count repeats it.
     type_keys(&mut app, "G$2\"ap");
     assert_eq!(app.editor.lines, ["abc", "def", "ghiaa", "   dd"]);
+    // Appending keeps the block: rows are added to it, and into an empty
+    // register it is a plain write.
+    let (mut other, _tmp) = vim_app("abc\ndef\nghi");
+    block(&mut other, "j\"Ay");
+    type_keys(&mut other, "\"ap");
+    assert_eq!(other.editor.lines, ["aabc", "ddef", "ghi"]);
+    type_keys(&mut other, "uG0");
+    block(&mut other, "\"Ay");
+    type_keys(&mut other, "gg\"ap");
+    assert_eq!(other.editor.lines, ["aabc", "ddef", "gghi"]);
     // Ordinary text in the same register is ordinary text again.
     type_keys(&mut app, "gg\"ayiw\"aP");
     assert_eq!(app.editor.lines[0], "abcabc");

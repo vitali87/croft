@@ -178,6 +178,16 @@ impl App {
             let yank = matches!(edit, BlockEdit::Operate(Op::Yank));
             let register = self.vim_extra.active_register;
             let text = pieces.join("\n");
+            // Appending to an empty register is an ordinary write to it.
+            let register = register.map(|r| {
+                let held = self.vim_extra.registers.get(&r.to_ascii_lowercase());
+                if r.is_ascii_uppercase() && held.is_none_or(String::is_empty) {
+                    r.to_ascii_lowercase()
+                } else {
+                    r
+                }
+            });
+            self.vim_extra.active_register = register;
             self.vim_write_register(&text, yank);
             let mut hold = |register: char| {
                 self.vim_extra
@@ -185,6 +195,7 @@ impl App {
                     .insert(register, text.clone());
             };
             match register {
+                // An append keeps the shape the register had.
                 Some('_') | Some('A'..='Z') => {}
                 Some('+' | '*' | '"') | None => {
                     hold('"');
@@ -228,7 +239,7 @@ impl App {
     /// into the system clipboard + fallback register when unnamed / `+` / `*`.
     pub(super) fn vim_write_register(&mut self, text: &str, is_yank: bool) -> CopyLanding {
         let reg = self.vim_extra.active_register.take();
-        if reg != Some('_') {
+        if reg != Some('_') && !reg.is_some_and(|r| r.is_ascii_uppercase()) {
             let key = match reg {
                 Some(r) if r.is_ascii_alphabetic() || r == '0' => r.to_ascii_lowercase(),
                 _ => '"',
@@ -245,11 +256,17 @@ impl App {
                 CopyLanding::Local
             }
             Some(r) if r.is_ascii_uppercase() => {
-                self.vim_extra
-                    .registers
-                    .entry(r.to_ascii_lowercase())
-                    .or_default()
-                    .push_str(text);
+                let key = r.to_ascii_lowercase();
+                let held = self.vim_extra.registers.entry(key).or_default();
+                match self.vim_extra.block_registers.get_mut(&key) {
+                    // A block grows by rows and stays a block.
+                    Some(block) if block == held => {
+                        held.push('\n');
+                        held.push_str(text.strip_suffix('\n').unwrap_or(text));
+                        block.clone_from(held);
+                    }
+                    _ => held.push_str(text),
+                }
                 CopyLanding::Local
             }
             Some('0') => {
