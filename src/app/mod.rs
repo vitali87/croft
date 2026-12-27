@@ -2230,6 +2230,8 @@ pub struct App {
     /// Keeps the extracted CodeQL sources open here from being deleted by
     /// any croft, by the root that is one or lies in one.
     source_holds: Vec<(PathBuf, codeql::SourceHold)>,
+    /// The same for the root croft was launched in, on its way.
+    launch_hold: Option<crate::jobs::Job<codeql::LaunchHold>>,
     /// Opened explicitly, never inferred by scanning a folder (#1425).
     workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
@@ -3968,6 +3970,11 @@ static DEFER_STARTUP_TERMINAL: std::sync::atomic::AtomicBool =
 
 impl App {
     pub fn new(root: PathBuf) -> Result<Self> {
+        anyhow::ensure!(
+            !codeql::SourceHold::is_retired(&root),
+            "{} is outdated and being deleted",
+            root.display()
+        );
         #[cfg(not(test))]
         let zen = DEFER_STARTUP_TERMINAL.swap(false, std::sync::atomic::Ordering::AcqRel);
         #[cfg(test)]
@@ -4413,6 +4420,7 @@ impl App {
             workspace_loader: workspace_load::loader(),
             lane_launches: Vec::new(),
             source_holds: Vec::new(),
+            launch_hold: None,
             workspace_load: None,
             workspace_file: None,
             git_head_oids: std::collections::BTreeMap::new(),
@@ -4974,9 +4982,14 @@ impl App {
         if !cfg!(test) {
             app.kick_python_interpreter_discovery_for(&root);
         }
-        if let Ok(Some(hold)) = codeql::SourceHold::keep(&root) {
-            app.source_holds.push((root.clone(), hold));
-        }
+        // Looked up on a thread of its own: the folder may be on a slow mount.
+        let held = root.clone();
+        app.launch_hold =
+            crate::jobs::Job::spawn("source-hold", crate::jobs::Start::Now, move || {
+                let hold = codeql::SourceHold::keep(&held);
+                (held, hold)
+            })
+            .ok();
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
         Ok(app)

@@ -408,12 +408,42 @@ impl App {
         if crate::startup_gate::first_frame_pending() {
             return false;
         }
+        let held = self.poll_launch_hold();
         let result = match self.workspace_loader.poll() {
-            Poll::Pending => return false,
+            Poll::Pending => return held,
             Poll::Died => Err(String::from("Workspace loader stopped").into()),
             Poll::Done(outcome) => outcome,
         };
         self.finish_workspace_load(result)
+    }
+
+    /// Take the hold on the root croft was launched in, if it is an extracted
+    /// source and still the root.
+    fn poll_launch_hold(&mut self) -> bool {
+        let Some(job) = self.launch_hold.take() else {
+            return false;
+        };
+        let (root, hold) = match job.poll() {
+            Poll::Pending => {
+                self.launch_hold = Some(job);
+                return false;
+            }
+            Poll::Died => return false,
+            Poll::Done(done) => done,
+        };
+        if self.workspace_root() != root {
+            return false;
+        }
+        match hold {
+            Ok(hold) => {
+                self.source_holds.extend(hold.map(|hold| (root, hold)));
+                false
+            }
+            Err(why) => {
+                self.status = format!("{why}: open another folder");
+                true
+            }
+        }
     }
 
     pub(super) fn finish_workspace_load(&mut self, result: Result<Prepared, Refused>) -> bool {

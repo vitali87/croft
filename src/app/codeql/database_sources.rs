@@ -12,6 +12,9 @@ pub(in crate::app) struct SourceHold {
     _folder: std::fs::File,
 }
 
+/// A root and what [`SourceHold::keep`] says of it.
+pub(in crate::app) type LaunchHold = (PathBuf, Result<Option<SourceHold>, String>);
+
 impl SourceHold {
     /// Keep the extraction `root` is, or lies in. `None` for a folder that is
     /// not in the cache, `Err` for one that is being deleted. Reads the disk.
@@ -39,6 +42,18 @@ impl SourceHold {
         let folder = std::fs::File::open(path).ok()?;
         folder.try_lock().ok()?;
         Some(Self { _folder: folder })
+    }
+
+    /// Whether `root` lies in an extraction moved away for its deletion, by
+    /// its name alone: a launch asks this before it opens a folder, and must
+    /// not wait for a disk.
+    pub(in crate::app) fn is_retired(root: &Path) -> bool {
+        root.ancestors().any(|dir| {
+            dir.extension().is_some_and(|ext| ext == "outdated")
+                && dir
+                    .parent()
+                    .is_some_and(|cache| cache.ends_with("codeql/sources"))
+        })
     }
 
     fn extraction_of(root: &Path) -> Option<PathBuf> {

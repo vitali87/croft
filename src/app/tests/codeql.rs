@@ -1111,6 +1111,18 @@ fn codeql_database_upgrade_and_cache_cleanup_jobs() {
     });
 }
 
+/// The lock for a deletion of `extraction`. A program another test starts
+/// holds a copy of a released one until it runs.
+fn taken_when_free(extraction: &std::path::Path) -> crate::app::codeql::SourceHold {
+    let mut taken = None;
+    let budget = std::time::Duration::from_secs(5);
+    crate::test_budget::await_spawned(budget, "the released lock", || {
+        taken = crate::app::codeql::SourceHold::take(extraction);
+        taken.is_some()
+    });
+    taken.unwrap()
+}
+
 /// #578: "CodeQL: Add Database Source to Workspace" adds a `src` folder
 /// directly, extracts `src.zip` once into croft's cache (re-extracting and
 /// dropping stale caches when `src.zip` changes), and reports bare databases.
@@ -1203,6 +1215,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         let link = App::codeql_source_cache_dir().join(format!("{prefix}link"));
         std::os::unix::fs::symlink(&linked, link).unwrap();
         app.remove_workspace_folder(extracted.canonicalize().unwrap());
+        drop(taken_when_free(&extracted));
         write_zip(
             &zip_db.join("src.zip"),
             &[("proj/main.go", b"package main // v2\n")],
@@ -1238,14 +1251,41 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         assert!(extracted.is_dir(), "open elsewhere");
         drop(other);
         // Nor can one be opened, by any name, while it is being deleted.
-        let taken = crate::app::codeql::SourceHold::take(&extracted).unwrap();
+        let taken = taken_when_free(&extracted);
         let moved = extracted.with_extension("outdated");
         std::fs::rename(&extracted, &moved).unwrap();
         app.add_workspace_folder(moved.clone());
         app.settle_workspace_load();
         assert!(app.status.contains("being deleted"), "{}", app.status);
+        // A launch in it is refused by its name, and one that came before the
+        // move is told.
+        assert!(App::new(moved.clone()).is_err());
+        let plain = extracted.with_extension("plain");
+        std::fs::rename(&moved, &plain).unwrap();
+        let mut launched = App::new(plain.clone()).unwrap();
+        let landed = |app: &mut App| {
+            let budget = std::time::Duration::from_secs(5);
+            crate::test_budget::await_spawned(budget, "the launch's lock", || {
+                app.poll_workspace_load();
+                app.launch_hold.is_none()
+            });
+        };
+        landed(&mut launched);
+        assert!(
+            launched.status.contains("being deleted"),
+            "{}",
+            launched.status
+        );
+        std::fs::rename(&plain, &moved).unwrap();
         drop(taken);
         std::fs::rename(&moved, &extracted).unwrap();
+        drop(taken_when_free(&extracted));
+        // One launched in keeps it.
+        let mut launched = App::new(extracted.clone()).unwrap();
+        landed(&mut launched);
+        assert!(crate::app::codeql::SourceHold::take(&extracted).is_none());
+        drop(launched);
+        drop(taken_when_free(&extracted));
         app.set_sidebar_view(SidebarView::CodeQL);
         app.focus = Pane::Tree;
         select_codeql_database(&mut app, 1);
