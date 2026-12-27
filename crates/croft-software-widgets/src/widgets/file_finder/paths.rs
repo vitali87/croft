@@ -108,7 +108,12 @@ impl FileFinder {
         let Some(entry) = self.selected_entry() else {
             return false;
         };
-        let text = entry.rel.clone();
+        let mut text = entry.rel.clone();
+        // A file keeps the line the query asked for; a folder has none.
+        if self.path_hint.is_some() && !text.ends_with('/') {
+            let query = self.query.trim();
+            text.push_str(&query[split_line_hint(query).0.len()..]);
+        }
         self.set_query(&text);
         true
     }
@@ -330,6 +335,31 @@ mod tests {
             !picker.path_pending()
         });
         assert_eq!(picker.selected_entry().unwrap().rel, "final-result");
+    }
+
+    /// Tab completes a file's name and keeps the line it was asked to open at.
+    #[test]
+    fn completing_a_file_keeps_its_line_suffix() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("main.rs"), "").unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        let mut loader = path_loader();
+        let mut complete = |text: &str| {
+            let mut picker =
+                FileFinder::for_path_mode(FileFinderMode::OpenFile, root.path().to_path_buf());
+            picker.set_query(text);
+            assert!(picker.complete_selected());
+            crate::test_budget::await_spawned(Duration::from_secs(5), "completion", || {
+                picker.poll_paths(&mut loader);
+                !picker.path_pending()
+            });
+            (picker.query.clone(), picker.line_hint())
+        };
+        let (query, hint) = complete("./mai:42:5");
+        assert!(query.ends_with("/main.rs:42:5"), "{query}");
+        assert_eq!(hint.unwrap().col, Some(5));
+        assert!(complete("./mai").0.ends_with("/main.rs"));
+        assert!(complete("./doc:42").0.ends_with("/docs/"));
     }
 
     #[test]

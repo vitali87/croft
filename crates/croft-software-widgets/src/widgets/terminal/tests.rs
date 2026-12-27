@@ -145,7 +145,8 @@ fn startup_owned_pane(tmp: &tempfile::TempDir) -> PtyTerminal {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let term = PtyTerminal::new_running(script.to_str().unwrap(), &[], tmp.path()).unwrap();
+    let mut term = PtyTerminal::new_running(script.to_str().unwrap(), &[], tmp.path()).unwrap();
+    term.act_as_shell_for_test();
     let mut waited = 0u32;
     while waited < 4000 && term.foreground_is_shell() {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1851,6 +1852,42 @@ fn new_pane_uses_local_layer_then_published_app_settings() {
 // Foreground tracking, CWD seed safety & OSC 7 locality security
 // =========================================================================
 
+/// #1032: what an adapter asks for wins over a pane's defaults.
+#[test]
+fn a_debugged_programs_own_environment_wins_over_the_panes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = [
+        (String::from("TERM"), None),
+        (String::from("COLORTERM"), Some(String::from("mine"))),
+        (
+            crate::view_ipc::PANE_UID_ENV.to_string(),
+            Some(String::from("9")),
+        ),
+    ];
+    let script = format!(
+        "echo \"[${{TERM-unset}} $COLORTERM $TERM_PROGRAM ${{{}-none}}]\"; cat",
+        crate::view_ipc::PANE_UID_ENV
+    );
+    let args = [String::from("-c"), script];
+    let term = PtyTerminal::new_running_with_env(
+        "/usr/bin/env",
+        &[&[String::from("sh")], &args[..]].concat(),
+        tmp.path(),
+        &env,
+        None,
+    )
+    .unwrap();
+    let want = format!(
+        "[unset mine {} none]",
+        crate::iterm2_inline::CROFT_TERM_PROGRAM
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(750),
+        "the program's environment",
+        || term.visible_text().contains(&want),
+    );
+}
+
 /// `foreground_is_shell` flips false while a foreground command owns the tty,
 /// and `cwd_seed_is_safe` keeps the startup carve-out (#94) only until a
 /// prompt mark arrives or input is written.
@@ -1889,6 +1926,10 @@ fn foreground_tracking_and_cwd_seed_safety() {
         !mark_pane.cwd_seed_is_safe(),
         "after the first prompt mark, a non-shell foreground group suppresses the seed"
     );
+
+    // A program's pane has no shell to `cd`: its program would read it.
+    let program = PtyTerminal::new_running("cat", &[], tmp.path()).unwrap();
+    assert!(!program.cwd_seed_is_safe());
 
     // Startup carve-out also ends on first written input byte.
     let mut input_pane = startup_owned_pane(&tmp);

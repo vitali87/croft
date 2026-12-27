@@ -243,6 +243,7 @@ impl App {
         // several; disconnecting only the one the user happens to be looking
         // at would leave its siblings running with nothing on screen owning
         // them, which is the orphaning the issue names.
+        let end_at = std::time::Instant::now() + TERMINAL_END_GRACE;
         for (_, named) in self.debug.sessions.iter_named_mut_indexed() {
             mirror_open_console_lines(
                 &mut named.console,
@@ -250,6 +251,9 @@ impl App {
                 self.debug.console_dropped,
             );
             named.session.disconnect();
+            let panes = std::mem::take(&mut named.session.terminal_panes);
+            let due = panes.into_iter().map(|pane| (pane, end_at));
+            self.debug.ending_terminals.extend(due);
         }
         self.debug.sessions.clear();
         // A `cargo` build still running for a launch (#1392) must not start

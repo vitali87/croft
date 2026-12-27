@@ -360,7 +360,10 @@ pub fn discover_js_tests_excluding(
             Some("tsx") => LangKind::Tsx,
             _ => LangKind::JavaScript,
         };
-        if parser.set_language(&language_for(lang)).is_err() {
+        let Some(language) = language_for(lang) else {
+            continue;
+        };
+        if parser.set_language(&language).is_err() {
             continue;
         }
         let Some(tree) = parser.parse(&src, None) else {
