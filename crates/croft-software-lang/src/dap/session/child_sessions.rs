@@ -77,7 +77,9 @@ pub(super) fn terminal_launch_root(request: &Value, cwd: &Path) -> Option<PathBu
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunInTerminalRequest {
     pub request_seq: i64,
-    pub from_child: bool,
+    /// The js-debug child connection that asked, by its number, or `None`
+    /// for the adapter itself.
+    pub child: Option<u64>,
     pub title: Option<String>,
     pub cwd: PathBuf,
     pub args: Vec<String>,
@@ -89,7 +91,7 @@ pub struct RunInTerminalRequest {
 /// even if another workspace or compound member has since gained focus.
 pub(super) fn run_in_terminal_request(
     msg: &Value,
-    from_child: bool,
+    child: Option<u64>,
     root: &Path,
 ) -> Option<RunInTerminalRequest> {
     if msg["type"] != "request" || msg["command"] != "runInTerminal" {
@@ -122,7 +124,7 @@ pub(super) fn run_in_terminal_request(
     }
     Some(RunInTerminalRequest {
         request_seq: msg["seq"].as_i64()?,
-        from_child,
+        child,
         title: a
             .title
             .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control)),
@@ -185,14 +187,19 @@ impl DapSession {
         };
         match DapTransport::connect_tcp(&host, port) {
             Ok(child) => {
-                let _ = child.send(initialize_request(true, self.terminal_root.is_some()));
                 let mut start = js_child_launch_request(config, outer_request);
+                self.child_launched = start["command"] == "launch";
+                let _ = child.send(initialize_request(
+                    true,
+                    self.child_launched && self.terminal_root.is_some(),
+                ));
                 if self.no_debug && start["command"] == "launch" && start["arguments"].is_object() {
                     start["arguments"]["noDebug"] = json!(true);
                     start["arguments"]["stopOnEntry"] = json!(false);
                 }
                 let _ = child.send(start);
                 self.child = Some(child);
+                self.child_number += 1;
             }
             Err(e) => {
                 crate::dap::log::log(&format!("js-debug child connect failed: {e}"));
@@ -200,20 +207,31 @@ impl DapSession {
         }
     }
 
-    /// Answer an adapter's `runInTerminal` reverse request on the socket that
-    /// sent it (#1032).
+    /// The connection that sent `req`, while it is still open: `None` once a
+    /// js-debug child was replaced by the next one, which must not get the
+    /// answer to a request it never made.
+    fn terminal_origin(&self, req: &RunInTerminalRequest) -> Option<&DapTransport> {
+        match req.child {
+            None => Some(&self.transport),
+            Some(n) if n == self.child_number => self.child.as_ref(),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether the connection that sent `req` still waits for its program.
+    pub fn awaits_terminal(&self, req: &RunInTerminalRequest) -> bool {
+        self.terminal_origin(req).is_some()
+    }
+
+    /// Answer an adapter's `runInTerminal` reverse request on the connection
+    /// that sent it (#1032). False when it could not be told.
     pub fn respond_run_in_terminal(
         &self,
         req: &RunInTerminalRequest,
         result: Result<Option<u32>, &str>,
-    ) {
+    ) -> bool {
         let resp = run_in_terminal_response(req.request_seq, result);
-        if req.from_child {
-            if let Some(c) = self.child.as_ref() {
-                let _ = c.send(resp);
-            }
-        } else {
-            let _ = self.transport.send(resp);
-        }
+        self.terminal_origin(req)
+            .is_some_and(|connection| connection.send(resp).is_ok())
     }
 }

@@ -635,8 +635,8 @@ impl App {
                 };
                 self.reveal_debug_view();
                 if let Some(term) = pane {
-                    self.set_bottom_panel_tab(BottomPanelTab::Terminal);
-                    self.insert_terminal(term);
+                    // A compound focuses its first member.
+                    self.show_debug_terminal(term, self.debug.sessions.len() == 1);
                 }
                 if launch_note.is_some() {
                     self.debug_console_push(lead);
