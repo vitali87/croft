@@ -62,7 +62,7 @@ pub fn with_headless_browser(mut request: Value) -> Value {
 }
 
 /// A `node-terminal` launch's `command` (#1391), as the runtime js-debug
-/// starts: croft runs debuggees in its own console, not a terminal, so
+/// starts. For both Debug Console and terminal launches,
 /// `"command": "npm run dev"` becomes `runtimeExecutable: "npm"` and
 /// `runtimeArgs: ["run", "dev"]`, and a command with shell syntax (`&&`,
 /// `|`, `$VAR`) or a leading `NAME=value` assignment runs under `sh -c`.
@@ -141,7 +141,9 @@ pub fn js_request(rc: &ResolvedConfig) -> Value {
         RequestKind::Launch => {
             args.insert("request".into(), json!("launch"));
             // A browser's console is its own; only Node has a choice.
-            if browser.is_none() {
+            // Honour explicit `integratedTerminal` / `externalTerminal` (#1032)
+            // and default to `internalConsole` when omitted.
+            if browser.is_none() && !args.contains_key("console") {
                 args.insert("console".into(), json!("internalConsole"));
             }
             if !args.contains_key("sourceMaps") {

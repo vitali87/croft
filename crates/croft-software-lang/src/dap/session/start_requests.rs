@@ -14,7 +14,10 @@ use super::*;
 /// it when offered, once per subprocess of the debuggee, and falls back to
 /// its own `debugpyAttach` event when not; croft has no child path for
 /// debugpy (or any other adapter), so those sessions must not claim one.
-pub fn initialize_request(child_sessions: bool) -> Value {
+///
+/// `terminal` is enabled only for a locally launched program that asked
+/// for a terminal. In particular, never let an attach server start a process.
+pub fn initialize_request(child_sessions: bool, terminal: bool) -> Value {
     json!({
         "type": "request",
         "command": "initialize",
@@ -23,7 +26,7 @@ pub fn initialize_request(child_sessions: bool) -> Value {
             "linesStartAt1": true,
             "columnsStartAt1": true,
             "pathFormat": "path",
-            "supportsRunInTerminalRequest": true,
+            "supportsRunInTerminalRequest": terminal,
             "supportsStartDebuggingRequest": child_sessions
         }
     })

@@ -677,6 +677,7 @@ dependencies = [
  "memchr",
  "notify",
  "plist",
+ "portable-pty",
  "pretty_assertions",
  "pulldown-cmark",
  "ratatui",

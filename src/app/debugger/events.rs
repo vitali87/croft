@@ -1,4 +1,4 @@
-//! The debug sessions' events, drained every frame: stops and the paused line, output, a
+//! The debug sessions' events, drained every frame: stops, output, terminal requests, a
 //! session ending (and which one, in a compound) and the message it leaves.
 
 use super::*;
@@ -29,6 +29,7 @@ impl App {
     /// the session down when the debuggee exits.
     pub fn poll_dap(&mut self) -> bool {
         use crate::dap::session::{DapEvent, SessionPhase};
+        self.end_leftover_terminals(std::time::Instant::now());
         if self.debug.sessions.is_empty() {
             return false;
         }
@@ -55,6 +56,13 @@ impl App {
         let mut background_ended: Vec<usize> = Vec::new();
         // (session index, category, text) of each background output event.
         let mut background_output: Vec<(usize, String, String)> = Vec::new();
+        // `runInTerminal` reverse requests from background compound members
+        // must be answered immediately so the adapter does not stall waiting
+        // for the user to focus that member (#1032).
+        let mut background_run_in_terminal: Vec<(
+            usize,
+            crate::dap::session::RunInTerminalRequest,
+        )> = Vec::new();
         // By index, not name: a compound can list one configuration twice,
         // so two members can share a name.
         let mut background_stopped: Option<usize> = None;
@@ -81,6 +89,9 @@ impl App {
                         background_output.push((index, category, text));
                     }
                     DapEvent::Output { .. } => {}
+                    DapEvent::RunInTerminal(req) => {
+                        background_run_in_terminal.push((index, req));
+                    }
                     other => {
                         if matches!(other, DapEvent::Stopped { .. }) {
                             background_stopped.get_or_insert(index);
@@ -97,6 +108,9 @@ impl App {
         for (index, category, text) in background_output {
             self.debug_console_push_output(index, &category, &text, true);
         }
+        for (index, req) in background_run_in_terminal {
+            self.handle_dap_run_in_terminal(index, req, false);
+        }
         // Highest index first, so removing one does not move the next.
         let mut ended_names = Vec::new();
         // Where the stopped member sits once the ended ones are gone: gone
@@ -111,6 +125,7 @@ impl App {
                     self.debug.console_dropped,
                 );
                 gone.session.disconnect();
+                self.end_terminals_later(&mut gone.session);
                 ended_names.push(gone.name);
             }
         }
@@ -354,6 +369,10 @@ impl App {
                     self.run_debug.feedback = Some(format!("Paused (exception): {summary}"));
                     self.status = format!("Paused on exception: {summary}");
                 }
+                DapEvent::RunInTerminal(req) => {
+                    let focused = self.debug.sessions.focused_index();
+                    self.handle_dap_run_in_terminal(focused, req, true);
+                }
                 DapEvent::BreakpointsUpdated => {
                     // Mirror the adapter's unverified set into the editor so the
                     // gutter can hollow out inert breakpoints, and warn once if
@@ -473,6 +492,7 @@ impl App {
                         self.debug.console_dropped,
                     );
                     gone.session.disconnect();
+                    self.end_terminals_later(&mut gone.session);
                 }
                 // `stopAll: true` (#567): the siblings go too, those still
                 // waiting for their debugger among them (#2803), and the
@@ -555,5 +575,115 @@ impl App {
         // Rebuild the Call Stack / Variables panel from the (now-updated) session.
         self.refresh_debug_panel();
         changed
+    }
+
+    /// Fulfill an adapter's `runInTerminal` reverse request (#1032): spawn the
+    /// requested command + argv + env + cwd inside a new croft terminal pane so
+    /// interactive programs (`input()`, `sys.stdin`, `getpass`, TUI apps) have
+    /// a real TTY, reply with the child PID, and focus the terminal pane when
+    /// `focus_terminal` is true.
+    pub(super) fn handle_dap_run_in_terminal(
+        &mut self,
+        session_index: usize,
+        req: crate::dap::session::RunInTerminalRequest,
+        focus_terminal: bool,
+    ) {
+        let Some(session) = self.debug.sessions.get(session_index) else {
+            return;
+        };
+        if session.phase == crate::dap::session::SessionPhase::Terminated {
+            session.respond_run_in_terminal(&req, Err("Debug session ended"));
+            return;
+        }
+        if !session.awaits_terminal(&req) {
+            return;
+        }
+        let Some((program, args)) = req.args.split_first() else {
+            session.respond_run_in_terminal(&req, Err("Missing terminal program"));
+            return;
+        };
+        // Terminal tab labels must not reveal launcher arguments or environment data.
+        let label = req.title.as_deref().unwrap_or("Debug terminal");
+        match PtyTerminal::new_running_with_env(
+            program,
+            args,
+            &req.cwd,
+            &req.env,
+            Some(label.to_string()),
+        ) {
+            Ok(term) => {
+                let pid = term.shell_pid().and_then(|p| u32::try_from(p).ok());
+                let verb = if session.no_debug {
+                    "Running"
+                } else {
+                    "Debugging"
+                };
+                if !session.respond_run_in_terminal(&req, Ok(pid)) {
+                    // Nothing is left to debug the program or to stop it.
+                    // Dropping the pane ends it.
+                    drop(term);
+                    self.status = String::from("The debugger went away before its terminal opened");
+                    return;
+                }
+                if let Some(session) = self.debug.sessions.get_mut(session_index) {
+                    session.terminal_panes.push(term.uid());
+                }
+                self.show_debug_terminal(term, focus_terminal);
+                if focus_terminal {
+                    self.terminal_status(format!("{verb} in terminal: {label}"));
+                }
+            }
+            Err(e) => {
+                let msg = format!("Failed to spawn debug terminal: {e}");
+                session.respond_run_in_terminal(&req, Err(&msg));
+                self.debug_console_push(msg.clone());
+                self.status = msg;
+            }
+        }
+    }
+
+    /// `session` is over: what still runs in its terminals has
+    /// [`TERMINAL_END_GRACE`] left. Also for one its adapter ended, which
+    /// does not say that the program it had croft start has exited.
+    pub(in crate::app) fn end_terminals_later(
+        &mut self,
+        session: &mut crate::dap::session::DapSession,
+    ) {
+        let end_at = std::time::Instant::now() + TERMINAL_END_GRACE;
+        let panes = std::mem::take(&mut session.terminal_panes);
+        let due = panes.into_iter().map(|pane| (pane, end_at));
+        self.debug.ending_terminals.extend(due);
+    }
+
+    /// End the programs still running in the terminals of stopped sessions
+    /// whose time is up at `now`.
+    pub(in crate::app) fn end_leftover_terminals(&mut self, now: std::time::Instant) {
+        let ending = &mut self.debug.ending_terminals;
+        if ending.is_empty() {
+            return;
+        }
+        let (due, later) = ending.iter().partition(|(_, at)| *at <= now);
+        *ending = later;
+        let due: Vec<(u64, std::time::Instant)> = due;
+        // A closed pane keeps running while Undo Close can bring it back.
+        let closed = self.closed_terminals.iter_mut().map(|c| &mut c.term);
+        for term in self.terminals.iter_mut().chain(closed) {
+            if due.iter().any(|(pane, _)| *pane == term.uid()) {
+                term.end_program();
+            }
+        }
+    }
+
+    /// Add a debuggee's terminal to the panel. Only the focused member of a
+    /// compound takes the keyboard to its pane: typing must reach the program
+    /// the debugger shows. Another member's pane goes last and leaves the
+    /// focus and the pane order alone.
+    pub(in crate::app) fn show_debug_terminal(&mut self, term: PtyTerminal, focus: bool) {
+        if focus {
+            self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+            self.insert_terminal(term);
+        } else {
+            self.terminals.push(term);
+        }
     }
 }

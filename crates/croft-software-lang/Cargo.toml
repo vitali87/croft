@@ -36,6 +36,7 @@ lzma-rs = { workspace = true }
 memchr = { workspace = true }
 notify = { workspace = true }
 plist = { workspace = true }
+portable-pty = { workspace = true }
 pulldown-cmark = { workspace = true }
 ratatui = { workspace = true }
 regex = { workspace = true }
