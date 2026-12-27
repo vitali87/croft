@@ -7346,6 +7346,26 @@ fn dap_run_in_terminal_spawns_interactive_terminal_and_replies_with_pid() {
     }
 }
 
+/// #1032: a compound's later members add their terminals without taking the
+/// keyboard from the member the debugger shows.
+#[test]
+fn a_background_members_terminal_leaves_the_focused_one_active() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let term = |label: &str| {
+        PtyTerminal::new_running_with_env("cat", &[], tmp.path(), &[], Some(label.to_string()))
+            .unwrap()
+    };
+    let before = app.terminals.len();
+    app.show_debug_terminal(term("first"), true);
+    let shown = app.active_terminal;
+    assert!(app.focus == Pane::Terminal);
+    app.show_debug_terminal(term("second"), false);
+    assert_eq!(app.terminals.len(), before + 2);
+    assert_eq!(app.active_terminal, shown);
+    assert!(app.focus == Pane::Terminal);
+}
+
 /// The macOS system adapter can launch a target but fail to attach to
 /// its own terminal launcher. Its dedicated PTY must outlive setup, get
 /// keyboard focus and close when the target exits (#1032).

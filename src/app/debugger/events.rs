@@ -613,13 +613,9 @@ impl App {
                     "Debugging"
                 };
                 session.respond_run_in_terminal(&req, Ok(pid));
+                self.show_debug_terminal(term, focus_terminal);
                 if focus_terminal {
-                    self.set_bottom_panel_tab(BottomPanelTab::Terminal);
-                    self.insert_terminal(term);
                     self.terminal_status(format!("{verb} in terminal: {label}"));
-                } else {
-                    // Keep the current member's focus and pane order.
-                    self.terminals.push(term);
                 }
             }
             Err(e) => {
@@ -628,6 +624,19 @@ impl App {
                 self.debug_console_push(msg.clone());
                 self.status = msg;
             }
+        }
+    }
+
+    /// Add a debuggee's terminal to the panel. Only the focused member of a
+    /// compound takes the keyboard to its pane: typing must reach the program
+    /// the debugger shows. Another member's pane goes last and leaves the
+    /// focus and the pane order alone.
+    pub(in crate::app) fn show_debug_terminal(&mut self, term: PtyTerminal, focus: bool) {
+        if focus {
+            self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+            self.insert_terminal(term);
+        } else {
+            self.terminals.push(term);
         }
     }
 }
