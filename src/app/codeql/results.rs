@@ -283,7 +283,7 @@ impl App {
             }
         };
         dbs.iter()
-            .flat_map(|db| [Self::codeql_extracted_source(db), Some(db.join("src"))])
+            .flat_map(|db| [self.codeql_extracted_source(db), Some(db.join("src"))])
             .flatten()
             .map(|root| root.join(rel))
             .find(|p| p.is_file())
