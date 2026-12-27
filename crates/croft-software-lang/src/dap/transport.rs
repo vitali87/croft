@@ -116,6 +116,9 @@ pub struct DapTransport {
     pub incoming: Receiver<Value>,
     /// What the teardown on drop needs from the wire, shared with the reader.
     teardown: Arc<(Mutex<Teardown>, Condvar)>,
+    /// Whether the server this connects to is proven to be the process croft
+    /// spawned. Always false without `prove_listener`.
+    pub listener_proven: bool,
 }
 
 /// What the reader and `send` have seen that decides how a dropped
@@ -231,14 +234,20 @@ impl DapTransport {
             seq: AtomicI64::new(0),
             incoming: rx,
             teardown,
+            listener_proven: false,
         })
     }
 
     /// Spawn a DAP debug *server* (`node dapDebugServer.js <port> <host>`) and
     /// connect to it over TCP. Used by vscode-js-debug, whose adapter is a
-    /// socket server rather than a stdio child. The server's own stdout/stderr
-    /// are discarded (DAP rides the socket); croft retries the connect for a
+    /// socket server rather than a stdio child. The server's own stderr is
+    /// discarded (DAP rides the socket); croft retries the connect for a
     /// short window while the server binds its port.
+    ///
+    /// With `prove_listener`, the connect waits for the server to say on its
+    /// stdout that it listens on `port`, and
+    /// [`listener_proven`](Self::listener_proven) tells whether it did: any
+    /// other local process could have taken the port first.
     pub fn connect_tcp_server(
         program: &str,
         args: &[String],
@@ -246,13 +255,18 @@ impl DapTransport {
         host: &str,
         port: u16,
         path_prepend: Option<&std::path::Path>,
+        prove_listener: bool,
     ) -> Result<DapTransport> {
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if prove_listener {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::null());
         // js-debug spawns the debuggee with a bare `node`, so when croft resolved
         // node outside PATH (nvm/fnm/etc.) its directory must be on the server's
@@ -276,11 +290,17 @@ impl DapTransport {
                 Ok(())
             });
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning debug server `{program}`"))?;
+        let listener_proven = child
+            .stdout
+            .take()
+            .is_some_and(|stdout| says_it_listens(stdout, port));
         let stream = connect_with_retry(host, port)?;
-        Self::from_stream(stream, Some(child))
+        let mut transport = Self::from_stream(stream, Some(child))?;
+        transport.listener_proven = listener_proven;
+        Ok(transport)
     }
 
     /// Connect to an already-running DAP debug server over TCP, owning no child
@@ -319,6 +339,7 @@ impl DapTransport {
             seq: AtomicI64::new(0),
             incoming: rx,
             teardown,
+            listener_proven: false,
         })
     }
 
@@ -470,6 +491,31 @@ fn connect_with_retry(host: &str, port: u16) -> Result<std::net::TcpStream> {
     ))
 }
 
+/// Whether a debug server announces on its `stdout`, within a few seconds,
+/// that it listens on `port`: "Debug server listening at 127.0.0.1:4711" from
+/// js-debug, "DAP server listening at: 127.0.0.1:4711" from delve. Only the
+/// process that bound the port says so. The rest of the output is read and
+/// dropped, so the server never blocks on it or gets a broken pipe.
+fn says_it_listens(stdout: impl Read + Send + 'static, port: u16) -> bool {
+    use std::io::BufRead;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let end = format!(":{port}");
+        let mut tx = Some(tx);
+        for line in std::io::BufReader::new(stdout).split(b'\n') {
+            let Ok(line) = line else { return };
+            let line = String::from_utf8_lossy(&line);
+            if line.contains("listening at") && line.trim_end().ends_with(&end) {
+                // Dropped once used, and with the output's end.
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+}
+
 /// One connect attempt per resolved address of `host:port`, each bounded by
 /// a short timeout; the first that answers wins, else the last error.
 fn connect_once(host: &str, port: u16) -> Result<std::net::TcpStream> {
@@ -601,6 +647,19 @@ mod tests {
     /// #1417: direct attach tries every resolved address (`localhost` reaches an
     /// IPv4-only listener even where `::1` resolves first) and fails fast when
     /// nothing listens instead of sitting out the spawn-retry window.
+    /// #1032: only the server that bound the port says it listens on it.
+    #[test]
+    fn a_debug_server_proves_its_listener_by_announcing_the_port() {
+        let says = |text: &'static str| says_it_listens(text.as_bytes(), 4711);
+        assert!(says("Debug server listening at 127.0.0.1:4711\nmore\n"));
+        assert!(says("note\nDAP server listening at: 127.0.0.1:4711\r\n"));
+        assert!(!says("DAP server listening at: 127.0.0.1:47110\n"));
+        assert!(!says(
+            "couldn't start listener: listen tcp 127.0.0.1:4711: bind: address already in use\n"
+        ));
+        assert!(!says(""));
+    }
+
     #[test]
     fn connect_once_reaches_ipv4_localhost_and_fails_fast_when_unserved() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
