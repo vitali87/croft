@@ -531,25 +531,6 @@ impl App {
             .collect()
     }
 
-    /// Build a bounded single-line TIMELINE label for a pre-Replace-All local
-    /// history snapshot (#983).
-    fn replace_all_snapshot_label(query: &str, replace: &str) -> String {
-        fn snippet(s: &str) -> String {
-            let mut chars = s.chars().map(|c| if c.is_control() { ' ' } else { c });
-            let taken: String = chars.by_ref().take(40).collect();
-            if chars.next().is_some() {
-                format!("{taken}…")
-            } else {
-                taken
-            }
-        }
-        format!(
-            "Before Replace All: {} \u{2192} {}",
-            snippet(query),
-            snippet(replace)
-        )
-    }
-
     /// Reload clean open tabs whose paths were rewritten in-app (Replace All
     /// or Undo Replace All), rebaseline the file watcher so the delayed FS
     /// event does not overwrite the summary, and refresh TIMELINE when the
@@ -605,17 +586,21 @@ impl App {
             return;
         }
         let dirty = self.dirty_open_paths();
-        let label = Self::replace_all_snapshot_label(
-            crate::search::as_typed(&self.search.query),
-            &self.search.replace,
-        );
         let history_root = self.history_root.clone();
         let millis = now_millis();
         let report = self
             .search
             .replace_all_skipping_with_snapshot(&dirty, |path, before| {
-                crate::history::record_kept_labeled_in(&history_root, path, before, millis, &label)
-                    .ok()
+                // Without the texts typed: they may be in no file, and would
+                // stay behind in the history folder.
+                crate::history::record_kept_labeled_in(
+                    &history_root,
+                    path,
+                    before,
+                    millis,
+                    "Before Replace All",
+                )
+                .ok()
             });
         if !report.undo_files.is_empty() {
             self.search.last_replace_all = Some(crate::widgets::search::LastReplaceAll {
@@ -650,6 +635,18 @@ impl App {
             status.push_str(&format!(
                 "; could not rewrite {} (changed, unreadable or unwritable)",
                 self.format_replace_all_paths(&report.failed)
+            ));
+        }
+        for (path, why) in report.refused {
+            status.push_str(&format!(
+                "; left {} ({why}), open it to replace there",
+                self.format_replace_all_paths(&[path])
+            ));
+        }
+        if !report.stranded.is_empty() {
+            status.push_str(&format!(
+                "; another version is in {}",
+                self.format_replace_all_paths(&report.stranded)
             ));
         }
         self.status = status;
@@ -688,7 +685,9 @@ impl App {
         let mut skipped_dirty: Vec<PathBuf> = Vec::new();
         let mut skipped_changed: Vec<PathBuf> = Vec::new();
         let mut skipped_busy: Vec<PathBuf> = Vec::new();
-        let mut retry_busy = Vec::new();
+        let mut refused: Vec<(PathBuf, &str)> = Vec::new();
+        let mut stranded: Vec<PathBuf> = Vec::new();
+        let mut retry = Vec::new();
         let mut failed: Vec<PathBuf> = Vec::new();
         for entry in last.files {
             #[cfg(unix)]
@@ -708,19 +707,32 @@ impl App {
                 failed.push(entry.path);
                 continue;
             };
-            match entry.restore_if_unchanged(&before_bytes) {
-                Ok(crate::prefs::GuardedRestore::Restored) => restored.push(entry.path),
-                Ok(crate::prefs::GuardedRestore::Changed) => skipped_changed.push(entry.path),
-                Ok(crate::prefs::GuardedRestore::Busy) => {
-                    skipped_busy.push(entry.path.clone());
-                    retry_busy.push(entry);
+            use crate::widgets::search::Restore;
+            match entry.restore_if_unchanged(&before_bytes, &self.history_root) {
+                Ok(Restore::Restored { stranded: left }) => {
+                    restored.push(entry.path);
+                    stranded.extend(left);
                 }
-                Err(_) => failed.push(entry.path),
+                Ok(Restore::Changed) => skipped_changed.push(entry.path),
+                Ok(Restore::Stranded(left)) => {
+                    skipped_changed.push(entry.path);
+                    stranded.push(left);
+                }
+                Ok(Restore::Refused(why)) => refused.push((entry.path, why)),
+                Ok(Restore::Busy) => {
+                    skipped_busy.push(entry.path.clone());
+                    retry.push(entry);
+                }
+                // The file is as it was, so the same undo can be tried again.
+                Err(_) => {
+                    failed.push(entry.path.clone());
+                    retry.push(entry);
+                }
             }
         }
-        if !retry_busy.is_empty() {
+        if !retry.is_empty() {
             self.search.last_replace_all =
-                Some(crate::widgets::search::LastReplaceAll { files: retry_busy });
+                Some(crate::widgets::search::LastReplaceAll { files: retry });
         }
         self.reload_paths_after_replace_all(&restored);
         let mut status = format!("Undo Replace All: restored {} file(s)", restored.len());
@@ -740,6 +752,18 @@ impl App {
             status.push_str(&format!(
                 "; skipped {} (busy/locked by another process)",
                 self.format_replace_all_paths(&skipped_busy)
+            ));
+        }
+        for (path, why) in refused {
+            status.push_str(&format!(
+                "; left {} ({why}), its old text is in its Timeline",
+                self.format_replace_all_paths(&[path])
+            ));
+        }
+        if !stranded.is_empty() {
+            status.push_str(&format!(
+                "; another version is in {}",
+                self.format_replace_all_paths(&stranded)
             ));
         }
         if !failed.is_empty() {

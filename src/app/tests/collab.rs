@@ -53,6 +53,61 @@ fn collab_pair_on(name: &str, content: &str) -> (tempfile::TempDir, PathBuf, App
     (tmp, file, owner, guest)
 }
 
+/// A shared file keeps its one writer whatever link leads to it: a guest's
+/// `:w!` from a link outside the workspace, or a write to the real name of a
+/// file that is edited under a link's name.
+#[test]
+fn links_to_a_shared_file_do_not_get_around_its_owner() {
+    let (tmp, file, mut owner, mut guest) = collab_pair_on("f.txt", "shared");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = elsewhere.path().join("link.txt");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    guest.close_tab_now(guest.editor.active_index());
+    guest.open_at(&link, 0, 0).unwrap();
+    assert_eq!(guest.editor.path.as_deref(), Some(link.as_path()));
+    guest.editor.lines = vec!["guest".into()];
+    guest.editor.dirty = true;
+    guest.vim_run_ex(&format!("w! {}", file.display()));
+    assert!(
+        guest.status.contains("only the session owner"),
+        "{}",
+        guest.status
+    );
+    guest.save();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "shared");
+
+    // `alias.txt` is live, under that name; the owner has no tab for it.
+    let real = tmp.path().join("real.txt");
+    std::fs::write(&real, "real").unwrap();
+    let alias = tmp.path().join("alias.txt");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    owner.open_at(&alias, 0, 0).unwrap();
+    guest.open_at(&alias, 0, 0).unwrap();
+    pump_apps_until(&mut [&mut owner, &mut guest], "the alias", |apps| {
+        apps[1]
+            .collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_live("alias.txt"))
+    });
+    owner.close_tab_now(owner.editor.active_index());
+    assert_ne!(owner.editor.path.as_deref(), Some(alias.as_path()));
+    for app in [&mut owner, &mut guest] {
+        app.vim_run_ex(&format!("w! {}", real.display()));
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "real",
+            "{}",
+            app.status
+        );
+    }
+    assert!(
+        owner.status.contains("being edited in this session"),
+        "{}",
+        owner.status
+    );
+}
+
 /// #862 negative: edits the user already chose to leave behind at the
 /// connect prompt (D records them; the answer itself would start a real
 /// ssh here) go with the handoff without a second question. One more edit

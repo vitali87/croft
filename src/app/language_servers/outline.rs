@@ -136,19 +136,19 @@ impl App {
         if self.editor.path.as_ref() != Some(&key.0) || outline_parses_inline(&self.editor.lines) {
             return;
         }
-        let key_clone = key.clone();
+        let mode = self.editor.language();
         let cached_tree = self
             .editor
             .cached_syntax_tree()
-            .filter(|(kind, _, _)| crate::highlight::lang_for_path(&key_clone.0) == Some(*kind));
+            .filter(|(kind, _, _)| mode == Some(*kind));
         let job = if let Some((kind, tree, packed)) = cached_tree {
             crate::jobs::Job::spawn("outline-parse", crate::jobs::Start::Now, move || {
                 crate::outline_syntax::symbols_for_tree(kind, &tree, packed.as_str().as_bytes())
             })
         } else {
-            let (path, lines) = (key.0.clone(), self.editor.lines.clone());
+            let lines = self.editor.lines.clone();
             crate::jobs::Job::spawn("outline-parse", crate::jobs::Start::Now, move || {
-                syntax_outline_for(&path, &lines)
+                syntax_outline_for(mode, &lines)
             })
         };
         self.outline_parsed_for = Some(key.clone());
@@ -210,6 +210,9 @@ impl App {
         if self.editor.path.as_ref() != Some(&path) {
             return false;
         }
+        if self.editor.language_picked_by_hand() && self.editor_language().is_none() {
+            return false;
+        }
         // Drop a reply answering an older buffer than the newest request: its
         // ranges are shifted by the edits made since, the caret falls outside
         // them, and the breadcrumb's symbol crumb flickers off and on with
@@ -245,8 +248,13 @@ impl App {
         &self,
         path: &std::path::Path,
     ) -> Vec<crate::lsp::manager::OutlineSymbol> {
+        let mode = if self.editor.path.as_deref() == Some(path) {
+            self.editor.language()
+        } else {
+            crate::highlight::lang_for_path(path)
+        };
         if let Some((kind, tree, packed)) = self.editor.cached_syntax_tree()
-            && crate::highlight::lang_for_path(path) == Some(kind)
+            && mode == Some(kind)
         {
             return crate::outline_syntax::symbols_for_tree(
                 kind,
@@ -254,7 +262,7 @@ impl App {
                 packed.as_str().as_bytes(),
             );
         }
-        syntax_outline_for(path, &self.editor.lines)
+        syntax_outline_for(mode, &self.editor.lines)
     }
 
     /// Drain pending `documentSymbol` replies and offer every one to
@@ -362,13 +370,15 @@ impl App {
     }
 }
 
-/// The outline of `lines` as the file at `path` from its own syntax tree,
-/// empty for a language croft has no grammar for.
+/// Parse with the tab's active grammar, even when the name alone cannot
+/// identify a language. An explicit Plain Text choice yields no symbols.
 pub(in crate::app) fn syntax_outline_for(
-    path: &std::path::Path,
+    mode: Option<crate::highlight::LangKind>,
     lines: &[String],
 ) -> Vec<crate::lsp::manager::OutlineSymbol> {
-    crate::outline_syntax::symbols_for_lines(path, lines)
+    mode.map_or_else(Vec::new, |kind| {
+        crate::outline_syntax::symbols_for(kind, lines.join("\n").as_bytes())
+    })
 }
 
 /// Whether `lines` is small enough to parse for the outline inline.

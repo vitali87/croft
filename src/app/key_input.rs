@@ -435,6 +435,11 @@ impl App {
                 self.close_all_tabs();
                 true
             }
+            // Cmd+K Cmd+U: the last refactoring, even from an unrelated file.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'u') => {
+                self.undo_last_refactoring();
+                true
+            }
             // Cmd+K U: close all saved (non-dirty) editor tabs.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'u') => {
                 self.close_saved_tabs();
@@ -476,6 +481,12 @@ impl App {
             // precede Live Run's case-insensitive Cmd+K V arm.
             KeyCode::Char(c) if shifted && plain && c.eq_ignore_ascii_case(&'v') => {
                 self.open_symbol_tab();
+                true
+            }
+            // Cmd+K Cmd+Shift+P selects a Python interpreter. Keep the
+            // unmodified leader's Shift+P available for Keep Editor.
+            KeyCode::Char(c) if plain && shifted && cmd_held && c.eq_ignore_ascii_case(&'p') => {
+                self.open_python_interpreter_picker();
                 true
             }
             // Cmd+K P: pin / unpin the active tab. This chord was Cmd+K
@@ -1072,6 +1083,7 @@ impl App {
             let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
             match key.code {
                 KeyCode::Char('s' | 'S') if plain => self.confirm_lossy_save(),
+                KeyCode::Char('u' | 'U') if plain => self.confirm_save_as_utf8(),
                 KeyCode::Char('n' | 'N') if plain => self.cancel_lossy_save(),
                 KeyCode::Enter | KeyCode::Esc => self.cancel_lossy_save(),
                 _ => {}
@@ -1367,7 +1379,8 @@ impl App {
             }
         }
         // Debugger chords (VS Code defaults). F5 start/continue, Shift+F5 stop,
-        // Shift+Cmd+F5 restart, Ctrl+F5 attach to a Python process, F9 toggle
+        // Shift+Cmd+F5 restart, Alt+F5 run without debugging,
+        // Ctrl+F5 attach to a Python process, F9 toggle
         // breakpoint, F10 step over, F11/Shift+F11 step in/out. Cmd is SUPER on
         // macOS, Ctrl on Linux/Termux.
         //
@@ -1385,7 +1398,9 @@ impl App {
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             let cmd = key.modifiers.contains(KeyModifiers::SUPER)
                 || key.modifiers.contains(KeyModifiers::CONTROL);
-            if shift && cmd {
+            if key.modifiers == KeyModifiers::ALT {
+                self.debug_run_without_debugging();
+            } else if shift && cmd {
                 self.debug_restart();
             } else if key.modifiers.contains(KeyModifiers::CONTROL)
                 && !shift
@@ -1722,7 +1737,7 @@ impl App {
         let terminal_owns_ctrl = self.focus == Pane::Terminal
             && matches!(self.bottom_panel_tab, BottomPanelTab::Terminal)
             && key.modifiers == KeyModifiers::CONTROL;
-        if is_sidebar_toggle_key(key) && !terminal_owns_ctrl {
+        if is_sidebar_toggle_key(key) && !terminal_owns_ctrl && !self.vim_owns_ctrl_key(key) {
             self.toggle_side_bar();
             return Ok(());
         }
@@ -2394,6 +2409,21 @@ pub(super) fn is_tree_zoxide_jump_key(key: KeyEvent) -> bool {
         return false;
     }
     if key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)
+}
+
+/// Explorer-pane shortcut: `Cmd+Shift+Z` / `Ctrl+Shift+Z` — redo the last
+/// undone Explorer file operation (#984).
+pub(super) fn is_tree_redo_key(key: KeyEvent) -> bool {
+    let KeyCode::Char(c) = key.code else {
+        return false;
+    };
+    if !c.eq_ignore_ascii_case(&'z') {
+        return false;
+    }
+    if !key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT) {
         return false;
     }
     key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::SUPER)

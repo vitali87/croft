@@ -55,7 +55,7 @@ class CiRunners(unittest.TestCase):
         self.assertNotIn("id-token:", clippy)
         self.assertNotIn("secrets.", workflow)
         self.assertNotIn("|| true", clippy)
-        self.assertIn("cargo clippy --locked --all-targets", clippy)
+        self.assertIn("cargo clippy --workspace --locked --all-targets", clippy)
         self.assertIn("path: clippy-report.json", clippy)
         self.assertIn("if-no-files-found: error", clippy)
         self.assertIn("name: sonar-clippy", clippy)

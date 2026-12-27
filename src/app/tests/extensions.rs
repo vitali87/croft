@@ -163,7 +163,11 @@ fn sidecar_consent_gate_and_settings_reload_sync() {
 /// sibling extensions' records intact (#2920 review).
 #[test]
 fn uninstalling_an_extension_forgets_consents_disabled_state_and_fingerprints() {
-    const TIME: &str = include_str!("../../../assets/catalog/mcp-time/extension.toml");
+    let time = crate::lsp::manifest::CATALOG_MANIFESTS
+        .iter()
+        .copied()
+        .find(|m| m.contains("id = \"mcp-time\""))
+        .expect("mcp-time catalog manifest");
     const OTH: &str = r#"
 id = "oth"
 name = "oth"
@@ -180,7 +184,7 @@ tool = "go"
 
     // 1) Top-level config.json + config.local.json (preserving comments/keys)
     // + disabled state + tool fingerprints.
-    let (_scratch, croft) = scratch_config(&[("mcp-time", TIME), ("oth", OTH)]);
+    let (_scratch, croft) = scratch_config(&[("mcp-time", time), ("oth", OTH)]);
     std::fs::write(
         croft.join("config.local.json"),
         "{\n  // this box only\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"mcp-time\", \"other\"]\n}\n",

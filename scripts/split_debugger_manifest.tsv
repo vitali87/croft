@@ -36,7 +36,7 @@ pr	file	kind	impl	name
 3	debug_test	fn	impl App	debug_named_test_now
 3	debug_test	fn	impl App	start_test_binary_build
 4	builds	fn	impl App	start_cargo_program_build
-4	builds	fn	impl App	drain_pending_cargo_launch
+4	builds	fn	impl App	drain_pending_program_launch
 3	debug_test	fn	impl App	drain_pending_test_debug
 3	debug_test	fn	impl App	launch_lldb_test_debug
 7	view	fn	impl App	refresh_run_debug
