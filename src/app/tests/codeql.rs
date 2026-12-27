@@ -1225,8 +1225,27 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         assert!(!extracted.exists(), "the stale extraction is removed");
         assert!(linked.is_dir());
 
-        // One left behind goes the next time, also when nothing is added.
+        // One left behind goes the next time, also when nothing is added, but
+        // not while another croft has it open.
         std::fs::create_dir(&extracted).unwrap();
+        let other = crate::app::codeql::SourceHold::keep(&extracted).unwrap();
+        assert!(other.is_some());
+        app.set_sidebar_view(SidebarView::CodeQL);
+        app.focus = Pane::Tree;
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        app.settle_workspace_load();
+        assert!(extracted.is_dir(), "open elsewhere");
+        drop(other);
+        // Nor can one be opened, by any name, while it is being deleted.
+        let taken = crate::app::codeql::SourceHold::take(&extracted).unwrap();
+        let moved = extracted.with_extension("outdated");
+        std::fs::rename(&extracted, &moved).unwrap();
+        app.add_workspace_folder(moved.clone());
+        app.settle_workspace_load();
+        assert!(app.status.contains("being deleted"), "{}", app.status);
+        drop(taken);
+        std::fs::rename(&moved, &extracted).unwrap();
         app.set_sidebar_view(SidebarView::CodeQL);
         app.focus = Pane::Tree;
         select_codeql_database(&mut app, 1);
