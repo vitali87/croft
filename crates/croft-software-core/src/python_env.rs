@@ -236,6 +236,16 @@ pub fn configured_user_default() -> Option<PathBuf> {
     configured
 }
 
+/// The default interpreter the `python_interpreter` setting names, `~/`
+/// expanded.
+pub fn user_default_of(setting: Option<&str>) -> Option<PathBuf> {
+    let setting = setting.map(str::trim).filter(|s| !s.is_empty())?;
+    match (setting.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Some(PathBuf::from(home).join(rest)),
+        _ => Some(PathBuf::from(setting)),
+    }
+}
+
 /// What opening a folder as a workspace root needs to know about its Python.
 /// Looking it up reads the folder, which may be on a mount that does not
 /// answer, so a worker does that; [`Self::install`] touches no disk (#3121).
