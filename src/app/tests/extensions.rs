@@ -516,3 +516,33 @@ fn an_edit_between_refusal_and_consent_forces_a_fresh_prompt() {
         "consent given after the prompt that named both characters writes"
     );
 }
+
+/// #1632: an open file follows a grammar that an extension brings, changes
+/// the state of or takes away, unless its language was picked by hand.
+#[test]
+fn open_files_follow_the_grammars_of_extensions() {
+    let label = |app: &App| app.editor.language_label().to_string();
+    let (_scratch, croft) = scratch_config(&[]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.gleam", "pub fn main() {}\n");
+    app.config_dir = croft.clone();
+    app.refresh_extensions();
+    let plain = label(&app);
+    let dir = croft.join("extensions/lang-gleam");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = "id = \"lang-gleam\"\nname = \"Gleam\"\napi_version = 1\n\
+                    [[grammars]]\nid = \"gleam\"\nname = \"Gleam\"\n\
+                    extensions = [\"gleam\"]\nkeywords = [\"pub\", \"fn\"]\n";
+    std::fs::write(dir.join("extension.toml"), manifest).unwrap();
+    app.refresh_extensions();
+    assert_eq!(label(&app), "Gleam");
+    app.set_extension_enabled("lang-gleam", false);
+    assert_eq!(label(&app), plain);
+    app.set_extension_enabled("lang-gleam", true);
+    assert_eq!(label(&app), "Gleam");
+
+    app.set_editor_language("rust");
+    app.set_extension_enabled("lang-gleam", false);
+    app.set_extension_enabled("lang-gleam", true);
+    assert_eq!(label(&app), "Rust");
+}

@@ -109,7 +109,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     │   ├── console.rs          the debug console, its REPL and OUTPUT mirror, and hover-to-evaluate
     │   ├── controls.rs         continue, pause, stepping, Step Into Target, Run to Cursor, restart and stop
     │   ├── debug_test.rs       Debug Test: the test at the caret or by name, its build, launch and failure breakpoint
-    │   ├── events.rs           the sessions' events, drained each frame: stops, output and endings
+    │   ├── events.rs           the sessions' events, including stops, output, terminal requests from any compound member and endings
     │   ├── inline_values.rs    inline values beside the paused lines
     │   ├── launch.rs           F5 and Run Without Debugging share saving, resolving configurations, spawning and installing
     │   ├── python.rs           which Python a debugged program runs under, and the note on an old one
@@ -235,7 +235,8 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── paths.rs              where croft keeps its files: the config directory (`$XDG_CONFIG_HOME/croft`, else `~/.config/croft`), the state directory for user data that must outlive a cache clean (`$XDG_STATE_HOME/croft`, else `~/.local/state/croft`) and the cache directory (`~/.cache/croft`); leaf helpers any module can call without reaching into `prefs` or `app`
 │       ├── proc.rs               where croft starts outside programs: every git, gh, ssh, rsync and scp call (and fleet's per-host command) names its program through `proc::program`, so a test can put a stand-in in its place for its own thread; a release build starts exactly the name given; a key press, click, paste, command or frame is a `UiTurn`, and in a test a wait on a program during one fails
 │       ├── proc/                 the process module's parts, beside proc.rs
-│       │   └── info.rs           what the operating system says about a running process, by pid: its name, command line, working folder and, for a terminal's session leader, the foreground group; the pane label, a split's starting folder, session recording and the ssh offer read it
+│       │   ├── info.rs           what the operating system says about a running process, by pid: its name, command line, working folder and, for a terminal's session leader, the foreground group; the pane label, a split's starting folder, session recording and the ssh offer read it
+│       │   └── peer.rs           which process holds the other end of a local TCP connection; a debug server gets terminal permission only when it is the one croft spawned
 │       ├── python_env.rs         workspace Python selection, private saved paths, nearest venv lookup and background interpreter discovery for Run, Debug, Testing, tasks, language servers and notebook kernels (#2810, #1373)
 │       ├── recent.rs             bounded lists of recently opened workspace folders and files for Open Recent, updated under the shared JSON store lock (#1498)
 │       ├── ssh_hosts.rs         the hosts in ~/.ssh/config, and the host a running ssh's argv names
@@ -325,6 +326,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── http_file.rs          `.http`/`.rest` request files: REST-Client format parsed with `{{variables}}`, sent through `ureq` on a worker thread, response opened as an ordinary tab; an unresolved variable refuses to send rather than leak the hole
 │       ├── log_view.rs           windowed backing store for the rendered ANSI log view: a `memchr` line-offset index plus a 256 KiB parsed window around the viewport, head indexed sync and the tail in a background thread
 │       ├── highlight.rs          tree-sitter highlight registry per language; every span, captured or not, styles from the active theme's `SyntaxPalette`, snapshotted once per pass rather than a hardcoded Base16 literal; Markdown alone resolves injections (the inline grammar, fenced code by its language, front matter), each with its children included since the block grammar leaves delimiter hints inside the ranges it hands off
+│       ├── highlight/grammars.rs portable token rules, protected byte ranges, extension grammar lookup and Tree-sitter queries for bundled parsers
 │       ├── icons.rs             Codicon and file-type Nerd Font glyphs and per-language colors
 │       ├── inline_complete.rs    inline suggestions (#607): ghost text from a model after a pause in typing, or from the file's language server when it offers LSP 3.18 inline completions; a server's replace-range answer that only types ahead becomes plain ghost text, any other is applied whole by Tab; the model request uses shared TLS and proxy settings with redirects disabled
 │       ├── node.rs               where Node.js is: one lookup (PATH, nvm, Volta, Homebrew, `/usr/local/bin`, then the login shell, asked once) shared by the language servers, the JavaScript debugger, Prettier, vitest and jest, the TypeScript check and the ▷ on a JavaScript fence; a Node program croft starts gets that node's folder first on its PATH (#2809)
@@ -383,7 +385,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   ├── session.rs            one debug launch session: the initialize → setBreakpoints → configurationDone → stopped state machine, event classifier, the stackTrace → scopes → variables chain, evaluate, breakpoints and logpoints, over one adapter-agnostic launch_with: what its parts share (`DapSession` and the types its fields hold: its phase, a source breakpoint, a stack frame, a scope, a variable and delve's build folder; and the `DapEvent`s `poll` returns); each part is in a file in `session/` below
 │       │   ├── session/         the debug session's feature files, beside session.rs; each file's `//!` doc says what it holds
 │       │   │   ├── breakpoints.rs       line, function and data breakpoints, what the adapter reports back, and Run to Cursor
-│       │   │   ├── child_sessions.rs    vscode-js-debug's `startDebugging` reverse request, the answer every reverse request needs, and opening the child
+│       │   │   ├── child_sessions.rs    reverse requests, opening the vscode-js-debug child and validating `runInTerminal` for local launches
 │       │   │   ├── completions.rs       selected-frame console suggestions, adapter insertion text, and UTF-16 replacement ranges
 │       │   │   ├── events.rs            a raw DAP message classified into a `DapEvent`, the output worth showing, and why an adapter refused to start
 │       │   │   ├── exceptions.rs        the exception filters an adapter offers, breaking on raised exceptions, and what was thrown
@@ -406,7 +408,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   │   ├── go.rs                delve's requests, `auto` mode, and Connect to server
 │       │   │   ├── inputs.rs            the `inputs` array, the `${input:id}` ids a configuration uses, and which are still to ask
 │       │   │   ├── js.rs                vscode-js-debug's requests: browsers, `node-terminal`, and what a Node launch must name
-│       │   │   ├── lldb.rs              lldb-dap's requests, the processes to attach to, and building a `cargo` block
+│       │   │   ├── lldb.rs              lldb-dap's requests, redirecting standard streams to a PTY on macOS, process selection and `cargo` builds
 │       │   │   ├── presentation.rs      `presentation` blocks: hidden entries, groups and order, and the picker's sort
 │       │   │   ├── python.rs            debugpy's `launch` and `attach` requests
 │       │   │   ├── resolve.rs           resolving a configuration: substitution, `envFile`, the mapped fields and the adapter a `type` maps to
@@ -604,7 +606,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             ├── terminal.rs           the embedded terminal pane (`portable-pty` + `alacritty_terminal` drawn through ratatui): the `PtyTerminal` type, the scrollback size, and the structs its parts share (selection anchors, marks, images, notes, captured rows, the scroll clock); each feature lives in a file in `terminal/` below
             ├── terminal/             the terminal pane's feature files, beside terminal.rs; each file's `//!` doc says what it holds
             │   ├── annotations.rs   notes pinned to output, and the text under a masked secret for click-to-reveal
-            │   ├── backend.rs       the process behind a pane: the local pty or the session host, waiting on its output, resizing it, noticing it exit, and shutting it down
+            │   ├── backend.rs       the local PTY, adapter-owned debug terminal or session host behind a pane, waiting on its output, resizing it, noticing it exit, and shutting it down
             │   ├── captures.rs      what a clear wipes away: spotting a program clearing the screen, keeping the rows it cleared, finding a captured line again, and the rewind buffer
             │   ├── clock.rs         the scroll clock and row times: how far output has scrolled, which keeps selections and notes on their text, and the time each row was printed
             │   ├── commands.rs      shell integration: the prompt and command marks the shell reports, finished commands and their decorations, a command's input and output text, jumping between prompts, and the prompt line as typed
@@ -617,7 +619,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             │   ├── scroll.rs        scrolling and resizing: the scrollback offset, scrolling to a line, clearing the screen and scrollback, and reflowing the grid on resize
             │   ├── selection.rs     selecting text: making, extending and clearing a selection, words and blocks, keeping it on its text as output scrolls, alt-screen selections, the copy cursor, and the text a selection holds
             │   ├── shell_env.rs     the environment a pane's shell starts in: shell integration for each shell, the terminal and locale variables, and croft's helpers on PATH
-            │   ├── spawn.rs         starting a pane: spawning the shell or a program, attaching to a hosted pane, the reader thread that parses its output, and replaying a saved transcript
+            │   ├── spawn.rs         starting a pane: spawning the shell or a program with its own environment, attaching to a hosted pane, the reader thread that parses its output, and replaying a saved transcript
             │   ├── status.rs        the pane's state the app reads each frame: its label and name, the agent in it, its reported status and progress, bells, notifications and ports, and whether it is quiet or untouched
             │   ├── tests.rs         the terminal pane's own tests
             │   ├── text.rs          reading the grid as text: visible and wrapped lines, logical rows across soft wraps, find lines, and the screen as ANSI with its colours

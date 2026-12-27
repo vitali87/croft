@@ -362,7 +362,7 @@ impl Editor {
         if !matches!(self.lang, Some(LangKind::JavaScript) | Some(LangKind::Tsx)) {
             return none;
         }
-        let Some(lang) = self.lang.map(crate::highlight::language_for) else {
+        let Some(lang) = self.lang.and_then(crate::highlight::language_for) else {
             return none;
         };
         let mut parser = tree_sitter::Parser::new();
@@ -461,8 +461,21 @@ pub(super) fn line_comment_token(lang: Option<LangKind>) -> Option<&'static str>
         | Some(LangKind::Ruby)
         | Some(LangKind::Make)
         | Some(LangKind::Dockerfile) => Some("#"),
-        Some(LangKind::Java) | Some(LangKind::CSharp) => Some("//"),
-        Some(LangKind::Lua) | Some(LangKind::Sql) => Some("--"),
+        Some(LangKind::Java)
+        | Some(LangKind::CSharp)
+        | Some(LangKind::Php)
+        | Some(LangKind::Kotlin)
+        | Some(LangKind::Swift)
+        | Some(LangKind::Dart)
+        | Some(LangKind::Protobuf)
+        | Some(LangKind::Zig) => Some("//"),
+        Some(LangKind::Elixir)
+        | Some(LangKind::Hcl)
+        | Some(LangKind::GraphQl)
+        | Some(LangKind::R) => Some("#"),
+        Some(LangKind::Lua) | Some(LangKind::Sql) | Some(LangKind::Haskell) => Some("--"),
+        Some(LangKind::Ini) => Some(";"),
+        Some(LangKind::Custom(id)) => crate::highlight::custom_line_comment(id),
         // JSONC, which croft's and VS Code's own settings files are: VS
         // Code's JSON language comments with `//` too.
         Some(LangKind::Json) => Some("//"),
@@ -547,12 +560,23 @@ pub(super) fn block_comment_tokens(lang: Option<LangKind>) -> Option<(&'static s
         | Some(LangKind::Markdown)
         | Some(LangKind::Xml)
         | Some(LangKind::Vue)
-        | Some(LangKind::Svelte) => Some(("<!--", "-->")),
+        | Some(LangKind::Svelte)
+        | Some(LangKind::Astro) => Some(("<!--", "-->")),
         Some(LangKind::Lua) => Some(("--[[", "]]")),
-        Some(LangKind::Java) | Some(LangKind::CSharp) | Some(LangKind::Sql) => Some(("/*", "*/")),
+        Some(LangKind::Haskell) => Some(("{-", "-}")),
+        Some(LangKind::Java)
+        | Some(LangKind::CSharp)
+        | Some(LangKind::Sql)
+        | Some(LangKind::Php)
+        | Some(LangKind::Kotlin)
+        | Some(LangKind::Swift)
+        | Some(LangKind::Dart)
+        | Some(LangKind::Hcl)
+        | Some(LangKind::Protobuf) => Some(("/*", "*/")),
         // Python has no true block comment; VS Code's language config maps
         // Toggle Block Comment onto a triple-quoted string (`""" """`).
         Some(LangKind::Python) => Some(("\"\"\"", "\"\"\"")),
+        Some(LangKind::Custom(id)) => crate::highlight::custom_block_comment(id),
         _ => None,
     }
 }

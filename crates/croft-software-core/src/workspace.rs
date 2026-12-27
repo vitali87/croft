@@ -196,19 +196,24 @@ pub fn save_folders_for_root(
 
 /// Add `add` to one primary root's secondary-folder list and take `remove`
 /// out, keeping every other entry another window or an earlier run saved.
-/// Nothing to change writes nothing.
+/// Nothing to change writes nothing. `remove` worked out from an earlier
+/// read of the list, given as `read`, is skipped when the list has changed
+/// since.
 pub fn change_folders_for_root(
     path: &Path,
     primary: &str,
     add: &[PathBuf],
     remove: &[PathBuf],
+    read: Option<&[PathBuf]>,
 ) -> Result<(), String> {
     if add.is_empty() && remove.is_empty() {
         return Ok(());
     }
     update_json_store::<Vec<PathBuf>, _>(path, |map| {
         let folders = map.entry(primary.to_string()).or_default();
-        folders.retain(|folder| !remove.contains(folder));
+        if read.is_none_or(|read| read == folders.as_slice()) {
+            folders.retain(|folder| !remove.contains(folder));
+        }
         for folder in add {
             if !folders.contains(folder) {
                 folders.push(folder.clone());
@@ -906,7 +911,7 @@ mod tests {
         );
         let change = |add: &[&str], remove: &[&str]| {
             let paths = |of: &[&str]| of.iter().map(PathBuf::from).collect::<Vec<_>>();
-            change_folders_for_root(&fresh, "/w/a", &paths(add), &paths(remove)).unwrap();
+            change_folders_for_root(&fresh, "/w/a", &paths(add), &paths(remove), None).unwrap();
             load_folders(&fresh).remove("/w/a").unwrap_or_default()
         };
         assert_eq!(change(&["/w/b"], &[]), [PathBuf::from("/w/b")]);
@@ -915,8 +920,15 @@ mod tests {
             [PathBuf::from("/w/b"), PathBuf::from("/w/c")]
         );
         assert_eq!(change(&[], &["/w/b"]), [PathBuf::from("/w/c")]);
-        assert!(change(&[], &["/w/c"]).is_empty());
-        assert!(change_folders_for_root(&corrupt, "/w/a", &[PathBuf::from("/w/b")], &[]).is_err());
+        // What an older list said is gone is not taken out of a newer one.
+        let old = [PathBuf::from("/w/b"), PathBuf::from("/w/c")];
+        change_folders_for_root(&fresh, "/w/a", &[], &old[1..], Some(&old)).unwrap();
+        assert_eq!(load_folders(&fresh)["/w/a"], old[1..]);
+        change_folders_for_root(&fresh, "/w/a", &[], &old[1..], Some(&old[1..])).unwrap();
+        assert!(load_folders(&fresh).is_empty());
+        assert!(
+            change_folders_for_root(&corrupt, "/w/a", &[PathBuf::from("/w/b")], &[], None).is_err()
+        );
 
         #[cfg(unix)]
         {

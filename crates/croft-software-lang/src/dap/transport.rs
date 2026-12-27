@@ -116,6 +116,10 @@ pub struct DapTransport {
     pub incoming: Receiver<Value>,
     /// What the teardown on drop needs from the wire, shared with the reader.
     teardown: Arc<(Mutex<Teardown>, Condvar)>,
+    /// The process group of the server croft spawned, once it is proven to
+    /// hold the other end of this connection. Always `None` for a stdio
+    /// adapter and when no proof was asked for.
+    pub proven_server: Option<u32>,
 }
 
 /// What the reader and `send` have seen that decides how a dropped
@@ -231,14 +235,19 @@ impl DapTransport {
             seq: AtomicI64::new(0),
             incoming: rx,
             teardown,
+            proven_server: None,
         })
     }
 
     /// Spawn a DAP debug *server* (`node dapDebugServer.js <port> <host>`) and
     /// connect to it over TCP. Used by vscode-js-debug, whose adapter is a
-    /// socket server rather than a stdio child. The server's own stdout/stderr
-    /// are discarded (DAP rides the socket); croft retries the connect for a
+    /// socket server rather than a stdio child. The server's own stderr is
+    /// discarded (DAP rides the socket); croft retries the connect for a
     /// short window while the server binds its port.
+    ///
+    /// With `prove_listener`, [`proven_server`](Self::proven_server) tells
+    /// whether the spawned server holds the other end of the connection: any
+    /// other local process could have taken the port.
     pub fn connect_tcp_server(
         program: &str,
         args: &[String],
@@ -246,6 +255,7 @@ impl DapTransport {
         host: &str,
         port: u16,
         path_prepend: Option<&std::path::Path>,
+        prove_listener: bool,
     ) -> Result<DapTransport> {
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(program);
@@ -279,16 +289,32 @@ impl DapTransport {
         let child = cmd
             .spawn()
             .with_context(|| format!("spawning debug server `{program}`"))?;
-        let stream = connect_with_retry(host, port)?;
-        Self::from_stream(stream, Some(child))
+        // The server leads the process group `setsid` gave it.
+        let group = prove_listener.then(|| child.id());
+        Self::connect_proven(host, port, group, Some(child))
     }
 
     /// Connect to an already-running DAP debug server over TCP, owning no child
     /// process. vscode-js-debug's child sessions reuse the parent's server, so
     /// the child transport just opens a second socket to the same `host:port`.
-    pub fn connect_tcp(host: &str, port: u16) -> Result<DapTransport> {
+    /// With `server`, [`proven_server`](Self::proven_server) tells whether
+    /// that process group is behind this connection too.
+    pub fn connect_tcp(host: &str, port: u16, server: Option<u32>) -> Result<DapTransport> {
+        Self::connect_proven(host, port, server, None)
+    }
+
+    fn connect_proven(
+        host: &str,
+        port: u16,
+        server: Option<u32>,
+        child: Option<Child>,
+    ) -> Result<DapTransport> {
         let stream = connect_with_retry(host, port)?;
-        Self::from_stream(stream, None)
+        let proven =
+            server.filter(|group| crate::proc::peer::group_holds_other_end(*group, &stream));
+        let mut transport = Self::from_stream(stream, child)?;
+        transport.proven_server = proven;
+        Ok(transport)
     }
 
     /// Connect to a DAP server something else already started (#1417), once
@@ -319,6 +345,7 @@ impl DapTransport {
             seq: AtomicI64::new(0),
             incoming: rx,
             teardown,
+            proven_server: None,
         })
     }
 
@@ -597,6 +624,30 @@ fn reader_loop<R: Read>(source: R, tx: Sender<Value>, teardown: &(Mutex<Teardown
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// #1032: another local process can take the debug server's port before
+    /// the server binds it, or once the server let it go. The connection then
+    /// works, but it proves nothing.
+    #[test]
+    fn a_connection_another_process_accepted_does_not_prove_the_debug_server() {
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = squatter.local_addr().unwrap().port();
+        let accepted = std::thread::spawn(move || squatter.accept().unwrap());
+        // The server says it listens, then gives the port up.
+        let says = format!("echo Debug server listening at 127.0.0.1:{port}; exec sleep 60");
+        let transport = DapTransport::connect_tcp_server(
+            "/bin/sh",
+            &[String::from("-c"), says],
+            std::path::Path::new("/"),
+            "127.0.0.1",
+            port,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(transport.proven_server, None);
+        drop(accepted.join().unwrap());
+    }
 
     /// #1417: direct attach tries every resolved address (`localhost` reaches an
     /// IPv4-only listener even where `::1` resolves first) and fails fast when

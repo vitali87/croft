@@ -2302,15 +2302,26 @@ fn a_folder_added_during_startup_keeps_the_saved_ones() {
 fn an_outdated_codeql_source_stays_while_it_is_open() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let [work, open, closed] = ["work", "db-1", "db-2"].map(|name| root.join(name));
-    for dir in [&work, &open, &closed] {
-        std::fs::create_dir(dir).unwrap();
+    let [linked, open, closed] = ["db-0", "db-1", "db-2"].map(|name| root.join(name));
+    let inside = open.join("sub");
+    for dir in [&linked, &inside, &closed] {
+        std::fs::create_dir_all(dir).unwrap();
     }
-    let mut app = App::new(work).unwrap();
-    app.add_workspace_folder(open.clone());
+    // The primary root keeps the name it was opened by, here a link.
+    let work = root.join("work");
+    std::os::unix::fs::symlink(&linked, &work).unwrap();
+    let mut app = App::new(work.clone()).unwrap();
+    app.add_workspace_folder(inside.clone());
     app.settle_workspace_load();
-    app.drop_outdated_sources(vec![open.clone(), closed.clone()]);
-    assert!(open.is_dir() && !closed.exists());
+    let roots = vec![(work, linked.clone()), (inside.clone(), inside.clone())];
+    let outdated = |roots: &[_]| workspace_load::OutdatedSources {
+        folders: vec![linked.clone(), open.clone(), closed.clone()],
+        roots: roots.to_vec(),
+    };
+    app.drop_outdated_sources(outdated(&roots[..1]));
+    assert!(closed.is_dir(), "a root opened since is unknown: keep all");
+    app.drop_outdated_sources(outdated(&roots));
+    assert!(linked.is_dir() && inside.is_dir() && !closed.exists());
     crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the deletion", || {
         !root.join("db-2.outdated").exists()
     });
