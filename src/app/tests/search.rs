@@ -3180,6 +3180,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     };
     app.search.hits.push(stale_hit.clone());
     app.change_workspace_root(sub1.clone());
+    app.settle_workspace_load();
     assert_eq!(app.search.root, sub1);
     assert!(app.search.hits.is_empty());
 
@@ -3191,6 +3192,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     let (tx, rx) = std::sync::mpsc::channel();
     app.search_results_rx = rx;
     app.change_workspace_root(sub2);
+    app.settle_workspace_load();
     tx.send(SearchEvent::Hits(run1, vec![stale_hit.clone()]))
         .unwrap();
     tx.send(SearchEvent::Cancelled(run1)).unwrap();
@@ -3205,6 +3207,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     app.search_results_rx = rx;
     app.set_sidebar_view(SidebarView::Explorer);
     app.change_workspace_root(sub3);
+    app.settle_workspace_load();
     tx.send(SearchEvent::Hits(run2, vec![stale_hit])).unwrap();
     tx.send(SearchEvent::Done(run2)).unwrap();
     app.drain_search_results();
@@ -3249,6 +3252,7 @@ fn a_finished_search_is_not_replaced_after_the_folders_change() {
 
     app.set_sidebar_view(SidebarView::Explorer);
     app.add_workspace_folder(added.path().to_path_buf());
+    app.settle_workspace_load();
     app.run_search_replace_all();
     assert!(app.pending_replace_all.is_none(), "nothing is replaced");
     assert!(

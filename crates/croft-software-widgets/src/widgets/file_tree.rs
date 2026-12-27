@@ -52,6 +52,7 @@ pub use new_and_rename::rename_in;
 pub use new_and_rename::rename_target;
 #[cfg(test)]
 use new_and_rename::*;
+pub use roots::RootListing;
 use sticky::*;
 
 /// Link state captured while listing a folder, so redraw has no disk I/O.

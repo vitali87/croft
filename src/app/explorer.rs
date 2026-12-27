@@ -2,6 +2,7 @@
 //! fixes, delete, drag targets), Explorer sections, workspace folders and
 //! .code-workspace files, re-rooting, file watching and outside changes, zoxide jump.
 
+use super::workspace_load::Request as WorkspaceRequest;
 use super::*;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
@@ -2095,6 +2096,13 @@ impl App {
         if self.zoxide_jump.is_some() {
             return;
         }
+        // A second jump must not disappear when the previous root finishes.
+        if matches!(
+            self.workspace_load.as_ref().map(|load| &load.request),
+            Some(WorkspaceRequest::Root(_) | WorkspaceRequest::File(_))
+        ) {
+            self.cancel_workspace_load();
+        }
         let mut jump = crate::widgets::zoxide_jump::ZoxideJump::new();
         jump.termux = crate::iterm2_inline::detect_termux();
         jump.rc_hint = crate::zoxide::shell_rc_hint();
@@ -2502,30 +2510,7 @@ impl App {
     /// changes). Session/collab identity deliberately stays keyed on the
     /// PRIMARY root: adding a folder never changes what the window IS.
     pub fn add_workspace_folder(&mut self, path: PathBuf) {
-        let path = path.canonicalize().unwrap_or(path);
-        if !path.is_dir() {
-            self.status = format!("Not a folder: {}", path.display());
-            return;
-        }
-        if !self.roots.add(path.clone()) {
-            self.status = String::from("Folder is already in the workspace");
-            return;
-        }
-        self.tree.add_root(path.clone());
-        crate::file_encoding::set_workspace_default(&path, self.files_encoding);
-        self.restore_python_interpreter_for(&path);
-        if !cfg!(test) {
-            self.kick_python_interpreter_discovery_for(&path);
-        }
-        self.reload_project_snippets();
-        self.git_extra
-            .push((path.clone(), GitWorker::spawn(path.clone())));
-        self.rebind_workspace_watchers();
-        self.sync_workspace_fanout();
-        self.refresh_workspace_title();
-        self.save_workspace_folders();
-        self.install_file_associations(self.files_associations.clone());
-        self.status = format!("Added folder: {}", path.display());
+        self.load_workspace(WorkspaceRequest::Add(path), true, None);
     }
 
     /// Remove a SECONDARY workspace root (#147). The primary is refused —
@@ -2541,6 +2526,8 @@ impl App {
         }
         self.reset_explorer_history();
         self.tree.remove_root(&path);
+        // A pending listing was prepared with the old folder set.
+        self.cancel_workspace_load();
         self.forget_refactorings_under(&path);
         self.install_file_associations(self.files_associations.clone());
         crate::file_encoding::set_workspace_default(&path, None);
@@ -2573,7 +2560,7 @@ impl App {
         self.rebind_workspace_watchers();
         self.sync_workspace_fanout();
         self.refresh_workspace_title();
-        self.save_workspace_folders();
+        self.change_saved_folders(&[], std::slice::from_ref(&path), None);
         self.status = format!("Removed folder: {}", path.display());
     }
 
@@ -2640,73 +2627,56 @@ impl App {
         }
     }
 
+    /// Add and remove single entries of the saved folder set, leaving the
+    /// others as they are on disk.
+    /// With `read`, `remove` counts only while that is still the saved list.
+    pub(super) fn change_saved_folders(
+        &mut self,
+        add: &[PathBuf],
+        remove: &[PathBuf],
+        read: Option<&[PathBuf]>,
+    ) {
+        let primary = self.roots.primary().display().to_string();
+        if let Err(e) = crate::workspace::change_folders_for_root(
+            &self.workspace_folders_path,
+            &primary,
+            add,
+            remove,
+            read,
+        ) {
+            self.status = format!("Workspace folders not saved: {e}");
+        }
+    }
+
     /// Restore the saved folder set for the current primary root (#153):
     /// each surviving folder re-joins through the normal add fan-out; a
     /// folder that no longer exists on disk is dropped from the record
     /// rather than restored.
-    pub fn restore_workspace_folders(&mut self) -> usize {
-        let map = crate::workspace::load_folders(&self.workspace_folders_path);
-        let primary = self.roots.primary().display().to_string();
-        let Some(saved) = map.get(&primary).cloned() else {
-            return 0;
-        };
-        let before = self.roots.iter().count();
-        for folder in saved {
-            if folder.is_dir() {
-                self.add_workspace_folder(folder);
-            }
+    pub fn restore_workspace_folders(&mut self) {
+        let mut map = crate::workspace::load_folders(&self.workspace_folders_path);
+        if let Some(saved) = map.remove(&self.roots.primary().display().to_string()) {
+            self.load_workspace(WorkspaceRequest::Restore(saved), true, None);
         }
-        // Rewrites the record from what actually restored, dropping
-        // vanished folders (and pruning the key if none survived).
-        self.save_workspace_folders();
-        // The caller composes the user-facing message: setting status
-        // here was immediately overwritten on the re-root path (#156
-        // review).
-        self.roots.iter().count() - before
-    }
-
-    /// Install the exact roots of an explicitly opened workspace, or
-    /// clear its identity and restore the normal per-directory folder set.
-    pub(super) fn install_workspace_folders(
-        &mut self,
-        file: Option<crate::workspace::WorkspaceFile>,
-    ) -> usize {
-        let Some(file) = file else {
-            self.workspace_file = None;
-            return self.restore_workspace_folders();
-        };
-        self.workspace_file = Some(file.path);
-        let before = self.roots.iter().count();
-        for folder in file.folders.into_iter().skip(1) {
-            self.add_workspace_folder(folder);
-        }
-        self.roots.iter().count() - before
     }
 
     /// Apply a `.code-workspace` file (#163): re-root to its first folder
-    /// and install its folder set exactly (the pending set suppresses the
-    /// automatic store restore for this re-root).
+    /// and use its exact folder set in place of the automatic restore.
     pub(super) fn open_workspace_file(&mut self, path: &Path) {
-        match crate::workspace::read_workspace_file(path) {
-            Ok(file) => {
-                let primary = file.folders[0].clone();
-                if !primary.is_dir() {
-                    // Refuse before touching the workspace: re-rooting
-                    // into a vanished folder would strand the window
-                    // (#164 review).
-                    self.status = format!("Workspace file: missing folder {}", primary.display());
-                    return;
-                }
-                self.pending_workspace_file = Some(file);
-                self.change_workspace_root(primary);
-            }
-            Err(e) => self.status = format!("Workspace file: {e}"),
-        }
+        self.load_workspace(WorkspaceRequest::File(path.to_path_buf()), true, None);
     }
 
     /// Save the folder set to the `.code-workspace` at `dest`: a new file,
     /// or the `folders` of an existing one (#1012), and say where.
     pub(super) fn save_workspace_file(&mut self, dest: &Path) {
+        if self
+            .workspace_load
+            .as_ref()
+            .is_some_and(|load| load.opens_startup_folders())
+        {
+            self.status =
+                String::from("Workspace not saved: its folders are still opening; try again");
+            return;
+        }
         let new_folder = dest.parent().filter(|p| !p.exists()).map(Path::to_path_buf);
         let folders: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         match crate::workspace::write_workspace_file(dest, &folders) {
@@ -2751,18 +2721,20 @@ impl App {
     /// Compare anchor / clipboard / marks are reset because they point
     /// into the old workspace.
     pub fn change_workspace_root(&mut self, new_root: PathBuf) {
-        self.change_workspace_root_inner(new_root, true);
+        self.load_workspace(WorkspaceRequest::Root(new_root), true, None);
     }
 
-    /// Re-root the workspace without seeding `cd` into the user's terminals,
-    /// saving or restoring terminal layouts. Used by the guided tour so it
-    /// never touches existing user shells or writes scratch paths into the
-    /// terminal session store.
-    pub(super) fn change_workspace_root_without_terminal_sync(&mut self, new_root: PathBuf) {
-        self.change_workspace_root_inner(new_root, false);
-    }
-
-    fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
+    /// Commit a validated primary. The guided tour skips terminal sync so
+    /// its scratch paths never enter the user's terminal session store.
+    pub(super) fn apply_workspace_root(
+        &mut self,
+        listing: crate::widgets::file_tree::RootListing,
+        ledger: crate::agent_lane::AgentLedger,
+        python: &crate::python_env::FolderPython,
+        sync_terminals: bool,
+    ) -> bool {
+        let new_root = listing.path.clone();
+        let incoming = listing.canonical.display().to_string();
         if self.tree.root != new_root {
             self.run_debug.clear_repl();
         }
@@ -2773,12 +2745,20 @@ impl App {
             .any(|(owner, _, _)| *owner == leaving)
         {
             self.pending_ledgers
-                .insert(leaving, self.agent_ledger.clone());
+                .insert(leaving.clone(), self.agent_ledger.clone());
         }
         self.pre_agent_buffers.clear();
         self.pre_agent_dirs = None;
         self.lane_change_counts.clear();
         self.lane_count_job = None;
+        // The incoming queue may still wait here for a save that failed. It
+        // is newer than what the worker read, also when the save below, which
+        // tries again, lets go of it.
+        let ledger = self
+            .pending_ledgers
+            .get(&incoming)
+            .cloned()
+            .unwrap_or(ledger);
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
         // A jump or Add Folder popup open over the workspace being left
@@ -2787,7 +2767,6 @@ impl App {
         // relative path read against its root), and must not fill the
         // popup or add a folder in the new one (#949).
         self.close_zoxide_jump();
-        let display = new_root.display().to_string();
         // The remembered task belongs to the old workspace; Rerun Last Task
         // must rediscover, not rerun the old project's command here.
         self.last_task = None;
@@ -2835,8 +2814,9 @@ impl App {
         self.roots.replace_primary(new_root.clone());
         self.reset_explorer_history();
         // The old repository's snippets go, the new one's apply (#1484).
-        self.reload_project_snippets();
-        self.restore_python_interpreter_for(&new_root);
+        // install_workspace has the complete set, including the extra
+        // folders, ready to swap in once it has installed their listings.
+        self.install_folder_python(python);
         if !cfg!(test) {
             self.kick_python_interpreter_discovery_for(&new_root);
         }
@@ -2885,7 +2865,9 @@ impl App {
             let _ = out.write_all(&set_title_seq(&build_title(&new_root)));
             let _ = out.flush();
         }
-        self.tree.set_root(new_root.clone());
+        // Results from a pending link probe belong to the old workspace.
+        self.tree_symlink_rx = None;
+        self.tree.set_root(listing);
         self.arm_startup_project_check();
         self.tree_clipboard = None;
         self.compare_anchor = None;
@@ -2894,9 +2876,14 @@ impl App {
         // clears the ledger it is drawn from, so the two cannot come back
         // apart the moment an agent writes under the new root. The new
         // root's own saved queue comes back in its place.
-        let parked = self.pending_ledgers.remove(&agent_ledger_key(&new_root));
+        let parked = self.pending_ledgers.remove(&incoming);
         let retry = parked.is_some();
-        self.agent_ledger = parked.unwrap_or_else(|| self.load_agent_ledger(&new_root));
+        if incoming == leaving {
+            // A reload of the same root must keep changes made while loading.
+            self.agent_ledger = parked.unwrap_or_else(|| self.agent_ledger.clone());
+        } else {
+            self.agent_ledger = parked.unwrap_or(ledger);
+        }
         let generation = self.agent_ledger.generation();
         self.agent_ledger_saved = (
             if retry {
@@ -2906,7 +2893,6 @@ impl App {
             },
             std::time::Instant::now(),
         );
-        self.fs_watch.rebind(&new_root, &self.tree);
         // A re-root collapses the workspace to one folder: the secondary
         // watchers go with their roots (#147).
         self.fs_watch_extra.clear();
@@ -2955,32 +2941,7 @@ impl App {
             }
         }
         drop(host_lock);
-        // The new primary's saved folder set comes back with it (#153),
-        // the same way its terminal layout does: re-rooting into a
-        // workspace restores that workspace's arrangement.
-        let file = self.pending_workspace_file.take();
-        let restored = self.install_workspace_folders(file);
-        self.forget_workspace_launches();
-        let folders_note = if restored > 0 {
-            format!(
-                " (+{restored} workspace folder{})",
-                if restored == 1 { "" } else { "s" }
-            )
-        } else {
-            String::new()
-        };
-        // The workspace settings layers follow the primary root (#251): the
-        // old repo's .croft/config.json must stop applying and the new one
-        // start, without a relaunch. Runs after the root swap above so the
-        // merge reads the new primary. The status write below is deliberate:
-        // remerge_settings sets its own status, and the re-root message is
-        // the one that should win here.
-        self.remerge_settings();
-        self.status = if shell_synced {
-            format!("Workspace root: {display}{folders_note}")
-        } else {
-            format!("Workspace root: {display}{folders_note} (terminal busy; shell not moved)")
-        };
+        shell_synced
     }
 
     pub(super) fn is_explorer_focused(&self) -> bool {

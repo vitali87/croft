@@ -1112,8 +1112,8 @@ fn codeql_database_upgrade_and_cache_cleanup_jobs() {
 }
 
 /// #578: "CodeQL: Add Database Source to Workspace" adds a `src` folder
-/// directly, extracts `src.zip` once into croft's cache (re-extracting and
-/// dropping stale caches when `src.zip` changes), and reports bare databases.
+/// directly, extracts `src.zip` once into croft's cache (again when `src.zip`
+/// changes), and reports bare databases.
 #[test]
 fn a_codeql_databases_source_is_added_to_the_workspace() {
     use crate::widgets::command_palette::Command;
@@ -1142,12 +1142,14 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
             |app: &App, p: &Path| app.roots.iter().any(|r| r == p.canonicalize().unwrap());
 
         app.run_command(Command::CodeqlAddDatabaseSource);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "Added the source of CodeQL database folder to the workspace"
         );
         assert!(has_root(&app, &folder_db.join("src")));
         app.run_command(Command::CodeqlAddDatabaseSource);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "The source of CodeQL database folder is already in the workspace"
@@ -1158,6 +1160,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         select_codeql_database(&mut app, 1);
         let w = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "Added the source of CodeQL database zipped to the workspace"
@@ -1180,10 +1183,11 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.focus = Pane::Tree;
         select_codeql_database(&mut app, 1);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert!(has_root(&app, &extracted));
         assert!(extracted.join("mine.txt").exists());
 
-        // Replacing `src.zip` extracts afresh and removes the stale extraction.
+        // Replacing `src.zip` extracts afresh and leaves the earlier one.
         app.remove_workspace_folder(extracted.canonicalize().unwrap());
         write_zip(
             &zip_db.join("src.zip"),
@@ -1193,6 +1197,7 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.focus = Pane::Tree;
         select_codeql_database(&mut app, 1);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         let fresh = App::codeql_source_cache_dir().join(crate::codeql_db::source_cache_name(
             &zip_db,
             &zip_db.join("src.zip"),
@@ -1203,10 +1208,95 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
             "package main // v2\n"
         );
         assert!(has_root(&app, &fresh));
-        assert!(!extracted.exists(), "the stale extraction is removed");
+        assert!(extracted.is_dir(), "it may be open in another window");
+        // A result opens in the source of the archive that is there now, also
+        // when that is the first one again.
+        let opened = |app: &App| {
+            app.codeql_source_file(Path::new("/proj/main.go"), Some(&zip_db))
+                .unwrap()
+        };
+        std::fs::write(extracted.join("later.txt"), "newer").unwrap();
+        // The next croft reads it from the notes on disk.
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the note of the added source",
+            || {
+                let known = std::mem::take(&mut app.codeql_jobs.sources_added);
+                let noted = opened(&app) == fresh.join("proj/main.go");
+                app.codeql_jobs.sources_added = known;
+                noted
+            },
+        );
+        // From here on no note gets to disk, and results open right all the
+        // same.
+        let (stuck, _requests) = std::sync::mpsc::channel();
+        let (_answers, none) = std::sync::mpsc::channel();
+        app.codeql_jobs.source_notes = Some(crate::jobs::Worker::from_channels(stuck, none));
+        assert_eq!(opened(&app), fresh.join("proj/main.go"));
+        write_zip(
+            &zip_db.join("src.zip"),
+            &[("proj/main.go", b"package main\n")],
+        );
+        app.set_sidebar_view(SidebarView::CodeQL);
+        app.focus = Pane::Tree;
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        app.settle_workspace_load();
+        std::fs::write(fresh.join("later.txt"), "newer").unwrap();
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // A source already in the workspace is not added again.
+        write_zip(
+            &zip_db.join("src.zip"),
+            &[("proj/main.go", b"package main // v2\n")],
+        );
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        app.settle_workspace_load();
+        assert!(app.status.contains("already in"), "{}", app.status);
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // An extraction whose load was cancelled is not the one they open in.
+        let v3: &[(&str, &[u8])] = &[("proj/main.go", b"package main // v3\n")];
+        write_zip(&zip_db.join("src.zip"), v3);
+        select_codeql_database(&mut app, 1);
+        app.handle_codeql_key(w);
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the source to be extracted",
+            || !matches!(app.workspace_loader.poll(), crate::jobs::Poll::Pending),
+        );
+        assert!(app.cancel_workspace_load());
+        let cancelled = App::codeql_source_cache_dir().join(crate::codeql_db::source_cache_name(
+            &zip_db,
+            &zip_db.join("src.zip"),
+        ));
+        assert!(cancelled.is_dir());
+        let note = cancelled.with_added_extension("added");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "");
+        assert_eq!(opened(&app), extracted.join("proj/main.go"));
+        // Nor is a file missing from it looked for in the others.
+        std::fs::write(cancelled.join("proj/new.go"), "").unwrap();
+        std::fs::write(fresh.join("proj/new.go"), "").unwrap();
+        let new = Path::new("/proj/new.go");
+        assert_eq!(app.codeql_source_file(new, Some(&zip_db)), None);
+        assert_eq!(app.codeql_source_file(new, None), None);
+        // AST and CFG views refuse a file from another archive's source.
+        let db = store.databases[1].clone();
+        let current = |dir: &Path| {
+            App::check_codeql_source_is_current(&db, &dir.join("proj/main.go")).is_ok()
+        };
+        assert!(current(&cancelled) && !current(&extracted));
+        // Preparing an archive another croft has just added leaves its note.
+        std::fs::remove_dir_all(&cancelled).unwrap();
+        std::fs::write(&note, "7").unwrap();
+        App::prepare_codeql_source(&db).unwrap();
+        assert!(cancelled.is_dir());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "7");
+        assert!(!current(&fresh.canonicalize().unwrap()));
+        assert!(current(tmp));
 
         select_codeql_database(&mut app, 2);
         app.handle_codeql_key(w);
+        app.settle_workspace_load();
         assert_eq!(
             app.status,
             "CodeQL database bare has no src folder or src.zip"
@@ -3973,6 +4063,7 @@ fn codeql_async_query_walk_lifecycle_and_workspace_switch() {
             "fixture: a's walk in flight"
         );
         app.change_workspace_root(b.path().to_path_buf());
+        app.settle_workspace_load();
         wait_for_codeql_queries(&mut app);
         let names: Vec<&str> = app.codeql.queries.iter().map(|p| p.name.as_str()).collect();
         assert!(
@@ -3987,6 +4078,7 @@ fn codeql_async_query_walk_lifecycle_and_workspace_switch() {
         let mut app2 = codeql_app(a.path().to_path_buf());
         app2.open_codeql_view();
         app2.change_workspace_root(b.path().to_path_buf());
+        app2.settle_workspace_load();
         // Undrained, a's walk is still in flight; reopening walks b instead of waiting on a.
         app2.open_codeql_view();
         wait_for_codeql_queries(&mut app2);

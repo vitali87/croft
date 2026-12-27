@@ -3168,8 +3168,18 @@ impl App {
         }
         match crate::git::add_worktree_lane(&repo, &mut lane) {
             Ok(()) => {
-                self.add_workspace_folder(lane.path.clone());
+                // The pane needs only the folder git just made. Were it to
+                // wait for the Explorer's section, a cancelled or replaced
+                // load would leave a lane that never opens and whose name
+                // is taken. Only its agent waits, so that the review queue
+                // sees the first file it writes.
                 self.open_lane_pane(&lane);
+                let opened = self.status.clone();
+                self.load_workspace(
+                    workspace_load::Request::Add(lane.path.clone()),
+                    true,
+                    Some(Box::new(move |app| app.status = opened)),
+                );
             }
             Err(why) => self.status = format!("Could not create the lane: {why}"),
         }
@@ -3210,7 +3220,11 @@ impl App {
         };
         term.set_manual_name(Some(format!("Lane: {slug}")));
         if let Some(cmd) = &launch {
-            term.write_input(lane_launch_input(cmd).as_bytes());
+            self.lane_launches.push(LaneLaunch {
+                lane: lane.path.clone(),
+                pane: term.uid(),
+                command: cmd.clone(),
+            });
         }
         let seated = launch.is_some();
         // Recorded BEFORE the insert: `insert_terminal` saves the terminal
@@ -3230,6 +3244,7 @@ impl App {
                 branch: lane.branch.clone(),
                 agent: if seated { agent.clone() } else { None },
                 base: lane.base.clone(),
+                launch_owed: false,
             },
         );
         self.insert_terminal(term);
@@ -3247,6 +3262,62 @@ impl App {
             lane.path.display(),
             lane.branch
         );
+    }
+
+    /// Start the agents of new and restored lanes that are workspace roots by
+    /// now, each in a pane nobody has typed into. One whose folder did not
+    /// come, or whose pane went on to something else, is left to the user:
+    /// the review queue would miss its writes, or it would run in the wrong
+    /// place.
+    pub(super) fn start_lane_agents(&mut self) {
+        if self.lane_launches.is_empty() {
+            return;
+        }
+        let waiting = self.lane_launches.len();
+        for launch in std::mem::take(&mut self.lane_launches) {
+            if self
+                .workspace_load
+                .as_ref()
+                .is_some_and(|load| load.may_open(&launch.lane))
+            {
+                self.lane_launches.push(launch);
+                continue;
+            }
+            let Some(term) = self.terminals.iter_mut().find(|t| t.uid() == launch.pane) else {
+                continue;
+            };
+            let open = self.lane_panes.get(&launch.pane).is_some_and(|lane| {
+                self.roots
+                    .iter()
+                    .any(|root| root.as_os_str() == lane.path.as_str())
+            });
+            let why = if !open {
+                "its folder is not in the workspace"
+            } else if term.has_had_input() {
+                "its pane was used meanwhile"
+            } else {
+                term.write_input(lane_launch_input(&launch.command).as_bytes());
+                continue;
+            };
+            let note = format!("the lane's agent was not started: {why}");
+            crate::output::push(
+                "Agents",
+                crate::output::OutputLevel::Warn,
+                &format!(
+                    "{}: {note}. Its launch line: {}",
+                    launch.lane.display(),
+                    launch.command
+                ),
+            );
+            self.status = if open {
+                format!("Lane {}: {note}", launch.lane.display())
+            } else {
+                format!("{} ({note})", self.status)
+            };
+        }
+        if self.lane_launches.len() < waiting {
+            self.save_terminal_session_if_hosted();
+        }
     }
 
     /// The review-queue summary, one row per agent, grouped by the workspace
@@ -3960,7 +4031,7 @@ impl App {
         changed
     }
 
-    fn finish_baselines(
+    pub(super) fn finish_baselines(
         &mut self,
         owner: &str,
         results: Vec<(PathBuf, u64, crate::agent_lane::PreAgentBaseline)>,
@@ -3983,6 +4054,9 @@ impl App {
             && Self::store_agent_ledger(store, owner.to_owned(), ledger)
         {
             self.pending_ledgers.remove(owner);
+            // A workspace being prepared may have read the ledger as it was
+            // before this, with nothing parked left to correct it.
+            self.refresh_pending_workspace();
         }
         changed && active
     }
@@ -4829,7 +4903,14 @@ impl App {
     /// croft was closed; an empty one when nothing is saved or there is no
     /// store.
     pub(super) fn load_agent_ledger(&self, root: &Path) -> crate::agent_lane::AgentLedger {
-        let Some(store) = self.agent_ledger_store.as_ref() else {
+        Self::read_agent_ledger(self.agent_ledger_store.as_deref(), &agent_ledger_key(root))
+    }
+
+    pub(super) fn read_agent_ledger(
+        store: Option<&Path>,
+        key: &str,
+    ) -> crate::agent_lane::AgentLedger {
+        let Some(store) = store else {
             return crate::agent_lane::AgentLedger::new();
         };
         let map: std::collections::HashMap<String, crate::agent_lane::AgentLedger> =
@@ -4837,7 +4918,7 @@ impl App {
                 .ok()
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
-        map.get(&agent_ledger_key(root))
+        map.get(key)
             .cloned()
             .map(|l| l.restored(Path::exists))
             .unwrap_or_default()
@@ -4857,10 +4938,16 @@ impl App {
             return;
         }
         // Retry failed inactive saves on the normal persistence cadence.
+        let waiting = self.pending_ledgers.len();
         self.pending_ledgers.retain(|key, ledger| {
             self.pre_agent_jobs.iter().any(|(owner, _, _)| owner == key)
                 || !Self::store_agent_ledger(&store, key.clone(), ledger)
         });
+        if self.pending_ledgers.len() < waiting {
+            // As in `finish_baselines`: a workspace being prepared may have
+            // read the store before this.
+            self.refresh_pending_workspace();
+        }
         self.agent_ledger_saved.1 = std::time::Instant::now();
         if generation == saved {
             return;
@@ -4901,6 +4988,14 @@ impl App {
         }
         true
     }
+}
+
+/// A lane's agent, started once the lane is a workspace root.
+pub(super) struct LaneLaunch {
+    pub(super) lane: PathBuf,
+    /// The `uid` of the lane's terminal pane.
+    pub(super) pane: u64,
+    pub(super) command: String,
 }
 
 /// The TurnDone status fragment for a turn's notes: the file is named only

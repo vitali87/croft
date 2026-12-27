@@ -303,23 +303,37 @@ impl FsWatch {
             poll_editorconfigs: BTreeMap::new(),
             poll_manifests: BTreeMap::new(),
             watch_root: root.to_path_buf(),
-            canon_watch_root: canon_of(root),
+            // Secondary roots are canonicalized by the workspace loader.
+            canon_watch_root: root.to_path_buf(),
         }
     }
 
-    pub fn rebind(&mut self, root: &Path, tree: &FileTree) {
-        self.rebind_sharing(root, tree, 1)
+    /// Install the stamp taken *before* the directory listing. A change
+    /// during the read must be visible to the next fallback poll (#3121).
+    pub(super) fn seed_folder(
+        &mut self,
+        listing: &crate::widgets::file_tree::RootListing,
+        primary: bool,
+    ) {
+        if primary {
+            self.canon_watch_root = listing.canonical.clone();
+            self.poll_dir_mtimes.clear();
+        }
+        self.poll_dir_mtimes
+            .insert(listing.path.clone(), listing.modified);
     }
 
-    /// [`rebind`] with the shared-budget divisor, like [`spawn_sharing`].
+    /// Restart native watches without re-statting the newly opened folder.
+    /// Retain the baseline for expanded directories that stayed open.
     pub fn rebind_sharing(&mut self, root: &Path, tree: &FileTree, shares: usize) {
         offload_drop(self._watcher.take());
         self.bg_poll = None;
         self.rx = None;
         self.init_rx = Some(Self::start_watcher_thread(root, shares));
-        self.poll_dir_mtimes = Self::snapshot_expanded_dir_mtimes(tree);
+        let current: BTreeSet<_> = Self::expanded_dirs(tree).collect();
+        self.poll_dir_mtimes
+            .retain(|path, _| current.contains(path.as_path()));
         self.watch_root = root.to_path_buf();
-        self.canon_watch_root = canon_of(root);
     }
 
     pub fn disable(&mut self) {

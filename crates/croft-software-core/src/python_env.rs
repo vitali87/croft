@@ -133,9 +133,17 @@ fn canonical_key(path: &Path) -> PathBuf {
 }
 
 fn set_in_map(map: &RwLock<Vec<(PathBuf, PathBuf)>>, root: &Path, interpreter: Option<PathBuf>) {
-    let key = canonical_key(root);
+    set_key_in_map(map, canonical_key(root), root, interpreter);
+}
+
+fn set_key_in_map(
+    map: &RwLock<Vec<(PathBuf, PathBuf)>>,
+    key: PathBuf,
+    root: &Path,
+    interpreter: Option<PathBuf>,
+) {
     let mut all = map.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|(r, _)| r != &key && r != root);
+    all.retain(|(r, _)| *r != key && r != root);
     if let Some(py) = interpreter {
         all.push((key, py));
     }
@@ -174,7 +182,10 @@ pub fn set_workspace_discovered(root: &Path, interpreter: Option<PathBuf>) {
 /// Register `root` as a workspace folder of its own, until
 /// [`clear_workspace`].
 pub fn add_workspace_folder(root: &Path) {
-    let key = canonical_key(root);
+    add_workspace_key(canonical_key(root));
+}
+
+fn add_workspace_key(key: PathBuf) {
     let mut folders = WORKSPACE_FOLDERS.write().unwrap_or_else(|e| e.into_inner());
     if !folders.contains(&key) {
         folders.push(key);
@@ -205,6 +216,16 @@ pub fn set_user_default(interpreter: Option<PathBuf>) {
 
 /// The user-level `python_interpreter` fallback, when configured and runnable.
 pub fn user_default_interpreter() -> Option<PathBuf> {
+    configured_user_default().filter(|p| usable_default(p))
+}
+
+fn usable_default(python: &Path) -> bool {
+    python.is_absolute() && crate::proc::find::runnable(python)
+}
+
+/// The user-level `python_interpreter` fallback as configured, without
+/// looking at the disk.
+pub fn configured_user_default() -> Option<PathBuf> {
     #[cfg(not(any(test, feature = "test-hooks")))]
     let configured = USER_DEFAULT
         .read()
@@ -212,7 +233,78 @@ pub fn user_default_interpreter() -> Option<PathBuf> {
         .clone();
     #[cfg(any(test, feature = "test-hooks"))]
     let configured = USER_DEFAULT.with(|slot| slot.borrow().clone());
-    configured.filter(|p| p.is_absolute() && crate::proc::find::runnable(p))
+    configured
+}
+
+/// The default interpreter the `python_interpreter` setting names, `~/`
+/// expanded.
+pub fn user_default_of(setting: Option<&str>) -> Option<PathBuf> {
+    let setting = setting.map(str::trim).filter(|s| !s.is_empty())?;
+    match (setting.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Some(PathBuf::from(home).join(rest)),
+        _ => Some(PathBuf::from(setting)),
+    }
+}
+
+/// What opening a folder as a workspace root needs to know about its Python.
+/// Looking it up reads the folder, which may be on a mount that does not
+/// answer, so a worker does that; [`Self::install`] touches no disk (#3121).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderPython {
+    pub root: PathBuf,
+    key: PathBuf,
+    /// The interpreter saved for the folder.
+    saved: Option<PathBuf>,
+    /// The status-bar label of the interpreter it runs under.
+    pub label: String,
+}
+
+impl FolderPython {
+    /// For a folder about to open: like [`resolve_workspace_python`] for one
+    /// with nothing chosen or discovered yet, with its saved choice in force.
+    /// `user_default` is [`configured_user_default`], `path_var` is `PATH`.
+    pub fn look_up(
+        root: &Path,
+        saved_store: Option<&Path>,
+        user_default: Option<&Path>,
+        path_var: Option<&OsStr>,
+    ) -> Self {
+        let saved = saved_store
+            .and_then(|store| saved_interpreter_for(store, root))
+            .filter(|python| crate::proc::find::runnable(python));
+        let label = saved
+            .clone()
+            .or_else(|| venv_python_in(root))
+            .or_else(|| {
+                user_default
+                    .filter(|p| usable_default(p))
+                    .map(Path::to_path_buf)
+            })
+            .or_else(|| crate::proc::find::on_path_in("python3", path_var))
+            .map_or_else(
+                || String::from("python3"),
+                |python| describe_interpreter(python, InterpreterSource::SystemPath).status_label(),
+            );
+        Self {
+            root: root.to_path_buf(),
+            key: canonical_key(root),
+            saved,
+            label,
+        }
+    }
+
+    /// Register the folder and its saved interpreter.
+    pub fn install(&self) {
+        add_workspace_key(self.key.clone());
+        if self.saved.is_some() {
+            set_key_in_map(
+                &WORKSPACE_EXPLICIT,
+                self.key.clone(),
+                &self.root,
+                self.saved.clone(),
+            );
+        }
+    }
 }
 
 /// Explicitly selected Python interpreter for `root` (or an ancestor workspace

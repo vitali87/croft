@@ -76,6 +76,7 @@ mod vim_repeat;
 mod welcome;
 mod welcome_screen;
 mod workbench;
+mod workspace_load;
 use agents_collab::*;
 use bottom_panel::*;
 use click::{ClickTracker, ModifiedClickTracker};
@@ -2221,10 +2222,11 @@ pub struct App {
     /// deep, seconds in a home folder (#1973), so it never runs on the UI
     /// thread.
     test_root_pending: Option<PendingTestRoot>,
-    /// Folder set from an explicitly opened `.code-workspace` (#163):
-    /// consumed by `change_workspace_root` INSTEAD of the automatic
-    /// per-primary restore, so the file defines the arrangement exactly.
-    pending_workspace_file: Option<crate::workspace::WorkspaceFile>,
+    /// Incoming root or additional folders (#3121). Esc forgets the job
+    /// and its completion without waiting on a blocked filesystem call.
+    workspace_loader: workspace_load::Loader,
+    workspace_load: Option<workspace_load::WorkspaceLoad>,
+    lane_launches: Vec<agents_collab::LaneLaunch>,
     /// Opened explicitly, never inferred by scanning a folder (#1425).
     workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
@@ -4405,7 +4407,9 @@ impl App {
             active_test_root: root.clone(),
             test_root_follow: None,
             test_root_pending: None,
-            pending_workspace_file: None,
+            workspace_loader: workspace_load::loader(),
+            lane_launches: Vec::new(),
+            workspace_load: None,
             workspace_file: None,
             git_head_oids: std::collections::BTreeMap::new(),
             git,
@@ -6076,10 +6080,15 @@ pub fn run(
     }
     // A launch from a .code-workspace file (#163) defines the folder set
     // exactly; otherwise the automatic per-primary store restores.
-    let restore = workspace_file.is_none();
-    let restored_folders = app.install_workspace_folders(workspace_file);
-    if restore && restored_folders > 0 {
-        app.status = format!("Restored {restored_folders} workspace folder(s)");
+    match workspace_file {
+        None => app.restore_workspace_folders(),
+        Some(file) => {
+            app.workspace_file = Some(file.path);
+            let folders: Vec<PathBuf> = file.folders.into_iter().skip(1).collect();
+            if !folders.is_empty() {
+                app.load_workspace(workspace_load::Request::Launch(folders), true, None);
+            }
+        }
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.
