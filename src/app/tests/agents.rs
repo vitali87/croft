@@ -2696,6 +2696,9 @@ fn worktree_lane_creation_agent_launch_fallback_and_chord() {
     app.lane_agent = Some(String::from("Probe"));
     let before = app.terminals.len();
     app.create_worktree_lane("fix login");
+    // Its pane does not wait for the folder, whose load can be cancelled.
+    assert!(app.workspace_load.is_some());
+    assert_eq!(app.terminals.len(), before + 1);
     app.settle_workspace_load();
     let lane = tmp.path().join("repo-fix-login");
     assert!(lane.is_dir(), "worktree exists: {}", app.status);

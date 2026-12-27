@@ -1064,7 +1064,11 @@ fn demo_tour_lifecycle_reentry_guard_dead_sweep_and_edited_tab_cleanup() {
         };
         assert!(pending.is_dir());
         assert!(app.cancel_workspace_load());
-        assert!(!pending.exists());
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the abandoned scratch folder to go",
+            || !pending.exists(),
+        );
         assert_eq!(app.workspace_root(), tmp.path());
         app.start_demo();
         app.settle_workspace_load();
