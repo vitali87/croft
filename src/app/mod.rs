@@ -3970,11 +3970,9 @@ static DEFER_STARTUP_TERMINAL: std::sync::atomic::AtomicBool =
 
 impl App {
     pub fn new(root: PathBuf) -> Result<Self> {
-        anyhow::ensure!(
-            !codeql::SourceHold::is_retired(&root),
-            "{} is outdated and being deleted",
-            root.display()
-        );
+        let source_hold = codeql::SourceHold::at_launch(&root)
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
         #[cfg(not(test))]
         let zen = DEFER_STARTUP_TERMINAL.swap(false, std::sync::atomic::Ordering::AcqRel);
         #[cfg(test)]
@@ -4982,14 +4980,16 @@ impl App {
         if !cfg!(test) {
             app.kick_python_interpreter_discovery_for(&root);
         }
-        // Looked up on a thread of its own: the folder may be on a slow mount.
-        let held = root.clone();
-        app.launch_hold =
-            crate::jobs::Job::spawn("source-hold", crate::jobs::Start::Now, move || {
-                let hold = codeql::SourceHold::keep(&held);
-                (held, hold)
-            })
-            .ok();
+        if let Some(hold) = source_hold {
+            app.source_holds.push((root.clone(), hold));
+        } else {
+            let root = root.clone();
+            app.launch_hold =
+                crate::jobs::Job::spawn("source-hold", crate::jobs::Start::Now, move || {
+                    codeql::SourceHold::behind_link(root)
+                })
+                .ok();
+        }
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
         Ok(app)

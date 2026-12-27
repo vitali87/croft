@@ -44,16 +44,31 @@ impl SourceHold {
         Some(Self { _folder: folder })
     }
 
-    /// Whether `root` lies in an extraction moved away for its deletion, by
-    /// its name alone: a launch asks this before it opens a folder, and must
-    /// not wait for a disk.
-    pub(in crate::app) fn is_retired(root: &Path) -> bool {
-        root.ancestors().any(|dir| {
-            dir.extension().is_some_and(|ext| ext == "outdated")
-                && dir
-                    .parent()
-                    .is_some_and(|cache| cache.ends_with("codeql/sources"))
-        })
+    /// The hold for a launch in `root`, before anything reads it: another
+    /// croft may be about to delete the extraction. Only a root named inside
+    /// the cache, which is on the disk croft itself starts from, is looked at,
+    /// so no slow folder delays the first frame. `None` leaves a link into the
+    /// cache to [`Self::behind_link`].
+    pub(in crate::app) fn at_launch(root: &Path) -> Option<Result<Self, String>> {
+        let cache = App::codeql_source_cache_dir();
+        let named = std::path::absolute(root).ok()?;
+        if !named.starts_with(&cache) && !named.starts_with(cache.canonicalize().ok()?) {
+            return None;
+        }
+        Self::of_existing(root).transpose()
+    }
+
+    /// The hold for a launch in a root that may be a link, off the UI thread.
+    pub(in crate::app) fn behind_link(root: PathBuf) -> LaunchHold {
+        let hold = Self::of_existing(&root);
+        (root, hold)
+    }
+
+    fn of_existing(root: &Path) -> Result<Option<Self>, String> {
+        match Self::keep(root) {
+            Ok(None) if !root.is_dir() => Err(format!("{} is gone", root.display())),
+            hold => hold,
+        }
     }
 
     fn extraction_of(root: &Path) -> Option<PathBuf> {

@@ -1257,12 +1257,12 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         app.add_workspace_folder(moved.clone());
         app.settle_workspace_load();
         assert!(app.status.contains("being deleted"), "{}", app.status);
-        // A launch in it is refused by its name, and one that came before the
-        // move is told.
+        // Nor can a croft be launched in it, by any name, and one launched
+        // through a link is told once the lock is looked up.
         assert!(App::new(moved.clone()).is_err());
-        let plain = extracted.with_extension("plain");
-        std::fs::rename(&moved, &plain).unwrap();
-        let mut launched = App::new(plain.clone()).unwrap();
+        assert!(App::new(extracted.clone()).is_err(), "gone");
+        let alias = tmp.join("alias");
+        std::os::unix::fs::symlink(&moved, &alias).unwrap();
         let landed = |app: &mut App| {
             let budget = std::time::Duration::from_secs(5);
             crate::test_budget::await_spawned(budget, "the launch's lock", || {
@@ -1270,19 +1270,15 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
                 app.launch_hold.is_none()
             });
         };
+        let mut launched = App::new(alias.clone()).unwrap();
         landed(&mut launched);
-        assert!(
-            launched.status.contains("being deleted"),
-            "{}",
-            launched.status
-        );
-        std::fs::rename(&plain, &moved).unwrap();
+        let told = |app: &App| app.status.contains("being deleted");
+        assert!(told(&launched), "{}", launched.status);
         drop(taken);
         std::fs::rename(&moved, &extracted).unwrap();
         drop(taken_when_free(&extracted));
-        // One launched in keeps it.
-        let mut launched = App::new(extracted.clone()).unwrap();
-        landed(&mut launched);
+        // One launched in it has it before anything else can happen.
+        let launched = App::new(extracted.clone()).unwrap();
         assert!(crate::app::codeql::SourceHold::take(&extracted).is_none());
         drop(launched);
         drop(taken_when_free(&extracted));
