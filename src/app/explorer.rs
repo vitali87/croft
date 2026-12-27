@@ -2895,7 +2895,6 @@ impl App {
         // in front, re-discover right away; otherwise the now-empty panel
         // discovers on its next open.
         self.reset_testing_to(new_root.clone());
-        self.forget_workspace_launches();
         if self.sidebar_view == SidebarView::Testing {
             self.discover_tests();
         }

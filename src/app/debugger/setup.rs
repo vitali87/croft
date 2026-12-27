@@ -190,8 +190,12 @@ impl App {
     /// workspace's now, or the row keeps the old count until the view is
     /// opened again.
     pub(in crate::app) fn forget_workspace_launches(&mut self) {
-        self.forget_parked_setup_launches();
+        // A task from the old workspace must not start its remaining
+        // commands (or its debugger) after a root switch.
+        self.pending_task_chains.clear();
+        self.supersede_waiting_launches();
         self.selected_debug_config = None;
+        self.debug.selected_origin = None;
         self.selected_debug_compound = None;
         self.run_debug.selected_config = None;
         if self.sidebar_view == SidebarView::RunDebug {
@@ -216,6 +220,7 @@ impl App {
     /// replace the newer one.
     pub(in crate::app) fn supersede_waiting_launches(&mut self) {
         self.pending_debug_launch = None;
+        self.pending_task_chains.retain(|c| c.launch.is_none());
         self.debug.build = None;
         self.pending_program_launches.clear();
         self.forget_parked_setup_launches();

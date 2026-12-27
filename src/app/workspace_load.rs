@@ -66,6 +66,8 @@ pub(super) struct Prepared {
 }
 
 struct Primary {
+    /// The `.code-workspace` it was opened through.
+    workspace_file: Option<PathBuf>,
     tree: RootListing,
     python: FolderPython,
     settings: crate::config_layers::MergedConfig,
@@ -127,7 +129,10 @@ impl Current {
                 std::env::var_os("PATH").as_deref(),
             )
         };
-        let workspace_file = matches!(request, Request::File(_));
+        let workspace_file = match &request {
+            Request::File(path) => Some(path.clone()),
+            _ => None,
+        };
         let adding = matches!(request, Request::Add(_) | Request::Codeql(_));
         let exact = matches!(request, Request::File(_) | Request::Launch(_));
         let mut outdated_sources = OutdatedSources::default();
@@ -140,9 +145,9 @@ impl Current {
                 (Some(path), folders)
             }
             Request::File(path) => {
-                let folders = crate::workspace::parse_workspace_file(&path)
+                let file = crate::workspace::read_workspace_file(&path)
                     .map_err(|e| format!("Workspace file: {e}"))?;
-                let mut folders = folders.into_iter();
+                let mut folders = file.folders.into_iter();
                 (folders.next(), folders.collect())
             }
             Request::Add(path) => (None, vec![path]),
@@ -179,7 +184,7 @@ impl Current {
         let primary = if let Some(path) = new_root {
             check()?;
             if !path.is_dir() {
-                if workspace_file {
+                if workspace_file.is_some() {
                     return Err(format!("Workspace file: missing folder {}", path.display()).into());
                 }
                 return Err(format!("Not a folder: {}", path.display()).into());
@@ -209,6 +214,7 @@ impl Current {
             let python = python(&path);
             self.roots.replace_primary(path);
             Some(Primary {
+                workspace_file,
                 python,
                 tree,
                 settings,
@@ -412,6 +418,7 @@ impl App {
         let mut shell_synced = true;
         let settings = ready.primary.map(|primary| {
             self.fs_watch.seed_folder(&primary.tree, true);
+            self.workspace_file = primary.workspace_file;
             shell_synced = self.apply_workspace_root(
                 primary.tree,
                 primary.ledger,
@@ -437,6 +444,9 @@ impl App {
                 self.kick_python_interpreter_discovery_for(&path);
             }
             self.git_extra.push((path.clone(), GitWorker::spawn(path)));
+        }
+        if settings.is_some() {
+            self.forget_workspace_launches();
         }
         self.snippets = ready.snippets;
         self.config_watch.install_prepared(ready.watch);
