@@ -3,6 +3,7 @@
 //! registering it, and adding a database's source to the workspace.
 
 use super::*;
+use std::io::Write as _;
 
 /// The extension of the note beside an extracted source that says when it was
 /// last added to a workspace, or that it was not yet.
@@ -104,7 +105,14 @@ impl App {
                         // Before it can be seen: nothing opens in it until
                         // the workspace takes it.
                         let note = dest.with_added_extension(SOURCE_ADDED);
-                        std::fs::write(note, "prepared").map_err(|e| e.to_string())?;
+                        // Another croft may be at the same archive, and its
+                        // workspace may have taken it by now.
+                        match std::fs::File::create_new(note) {
+                            Ok(mut note) => note.write_all(b"prepared"),
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                        .map_err(|e| e.to_string())?;
                         std::fs::rename(&partial, &dest).map_err(|e| e.to_string())
                     });
                     if let Err(e) = done {
@@ -120,42 +128,58 @@ impl App {
         Ok(folder.canonicalize().unwrap_or(folder))
     }
 
-    /// Note that `source` was added just now, if it is an extracted one. Of a
-    /// database's extractions, results open in the one added last. The order
-    /// is that of the calls, whichever thread gets to its note first.
+    /// Note that `source` was added just now, if it is an extracted one: of a
+    /// database's extractions, results open in the one added last. This croft
+    /// knows it at once; one worker writes the notes for later ones, in order.
     pub(in crate::app) fn note_codeql_source_added(&mut self, source: PathBuf) {
-        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        let (Some(name), Ok(now)) = (
+            source.file_name().map(std::ffi::OsStr::to_os_string),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),
+        ) else {
             return;
         };
-        self.codeql_jobs.source_note =
-            crate::jobs::Job::spawn("codeql-source-note", crate::jobs::Start::Now, move || {
-                let cache = Self::codeql_source_cache_dir().canonicalize().ok();
-                if cache.is_some() && source.parent() == cache.as_deref() {
-                    let note = source.with_added_extension(SOURCE_ADDED);
-                    let _ = std::fs::write(note, now.as_nanos().to_string());
-                }
-            })
+        let jobs = &mut self.codeql_jobs;
+        jobs.sources_added.insert(name, now.as_nanos());
+        if jobs.source_notes.is_none() {
+            jobs.source_notes = crate::jobs::Worker::spawn(
+                "codeql-source-notes",
+                crate::jobs::Start::Now,
+                |rx: std::sync::mpsc::Receiver<(PathBuf, u128)>, tx| {
+                    for (source, added) in rx {
+                        let cache = Self::codeql_source_cache_dir().canonicalize().ok();
+                        if cache.is_some() && source.parent() == cache.as_deref() {
+                            let note = source.with_added_extension(SOURCE_ADDED);
+                            let _ = std::fs::write(note, added.to_string());
+                        }
+                        let _ = tx.send(());
+                    }
+                },
+            )
             .ok();
+        }
+        if let Some(notes) = &jobs.source_notes {
+            notes.send((source, now.as_nanos()));
+        }
     }
 
     /// The extracted source of the database at `db` that was added last. One
     /// whose load was cancelled was never added. One without a note is from
     /// before there were any.
-    pub(super) fn codeql_extracted_source(db: &Path) -> Option<PathBuf> {
+    pub(super) fn codeql_extracted_source(&self, db: &Path) -> Option<PathBuf> {
         let prefix = crate::codeql_db::source_cache_prefix(db);
         std::fs::read_dir(Self::codeql_source_cache_dir())
             .ok()?
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-            .map(|e| e.path())
-            .filter(|dir| dir.is_dir())
-            .filter_map(|dir| {
-                let added = match std::fs::read_to_string(dir.with_added_extension(SOURCE_ADDED)) {
-                    Ok(note) => note.parse::<u128>().ok()?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-                    Err(_) => return None,
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| {
+                let dir = e.path();
+                let noted = match std::fs::read_to_string(dir.with_added_extension(SOURCE_ADDED)) {
+                    Ok(note) => note.parse::<u128>().ok(),
+                    Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some(0),
                 };
-                Some((added, dir))
+                let here = self.codeql_jobs.sources_added.get(&e.file_name()).copied();
+                Some((noted.max(here)?, dir))
             })
             .max()
             .map(|(_, dir)| dir)
