@@ -1,0 +1,1 @@
+feature: edit quotes, brackets, tags, sentences and paragraphs in Vim mode. Use `.` to repeat a change, `Ctrl+V` for blocks, named registers, marks, navigation, case and indent operators, and Ex commands such as `:%s/old/new/g`. The status bar reports unsupported text objects and prefixes.

@@ -118,6 +118,9 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── diff_edit.rs     maps the editable right column of a working-tree or file comparison to a shared text tab for typing, undo, save and conflict detection
     ├── diff_merge.rs    diff editor upkeep and navigation, merge conflicts and the three-way merge editor, the history scrubber, local history and the who-wrote-this lens
     ├── editor_input.rs  editor keys, vim mode, macros, multi-cursor movement, word edits and line commands, typing toggles, copy, cut and paste routing and the clipboard, and reading dropped file paths out of a paste
+    ├── vim_ops.rs       applying Vim objects, marks, registers, block selections, jumps, scrolling and Ex commands
+    ├── vim_repeat.rs    repeat the last completed Vim change with bounded Insert text and one undo step
+    ├── vim_marks.rs     keep Vim marks and the last Visual selection on the lines they name through edits, undo and Save As
     ├── editor_layout.rs the tree of editor groups: splitting, moving focus between and collapsing them, and each group's rectangle; the focused group's tabs live in `App::editor`
     ├── editor_tabs.rs   tabs and editor groups, tab menus and pickers, Go Back/Forward, bookmarks, shared split buffers, symbol tabs, and moving or copying an editor into a new window
     ├── explorer.rs      the file tree (keys, type-to-jump, preview and pin gestures, context actions for paths, search, terminals and side editors, cut, copy and paste, rename and move with server fixes, delete, drag targets), Explorer sections, workspace folders and .code-workspace files, re-rooting, file watching and outside changes, zoxide jump
@@ -306,7 +309,10 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── agents.rs             agent lanes: which panes are running a coding agent (claude, codex, aider, gemini, crush built in, extended by `~/.config/croft/agents.json`) and whether it is working, waiting or idle, taken from the agent's own OSC 7501 report when it gives one, else judged from output stamps and prompt patterns rather than OSC 133 marks
 │       ├── undo_rebase.rs        carries a collab peer's edit into this user's undo and redo states (#919), so Ctrl+Z reverts only your own steps: text a step left alone maps by offset, and an edit ending inside text the step wrote ends at its edge
 │       ├── update_watch.rs      remote self-update: watch for a newer binary installed under a running remote croft
-│       └── vim.rs               native modal (vim-style) editing: a pure key state machine (modes, counts, operators, text objects, f/t, search, ex-commands) that emits editing intents the app applies; toggled with Cmd+E
+│       ├── vim.rs               Vim key parser for modes, pending operations, counts, motions and searches
+│       └── vim/
+│           ├── objects.rs        character and line ranges for Vim word, quote, bracket, tag, paragraph and sentence objects
+│           └── ex.rs             Ex command and range parser, substitution and global deletion with Vim search patterns
 ├── croft-software-lang/     LSP, DAP, SARIF, CodeQL, tree-sitter highlighting, Markdown, search, prefs, themes, and web server (Layer 1)
 │   └── src/
 │       ├── find.rs              Find and Replace inside one buffer's lines: each line's matches, the count, the next and previous match, Replace All and a replacement's case and escapes, each optionally limited to a range (Find in Selection); the editor's Find bar (`widgets/editor_find.rs`) and the log view search with it
