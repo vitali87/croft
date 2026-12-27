@@ -2287,6 +2287,49 @@ fn saved_folders_follow_restored_roots_and_split_compact_rows_without_any_tabs()
     assert!(next.editor.is_blank_initial());
 }
 
+/// Saved folders not open yet are still the layout: quitting, relaunching or
+/// stopping before they open does not lose them.
+#[test]
+fn saved_folders_outlive_an_app_that_ends_before_opening_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("project");
+    let dir = ws.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("child"), "").unwrap();
+    let new_app = |sessions: &str| {
+        let mut app = App::new(ws.clone()).unwrap();
+        app.session_dir = Some(tmp.path().join(sessions));
+        app
+    };
+    let mut initial = new_app("quit");
+    expand_for_session(&mut initial, &dir);
+    let open = initial.capture_session_state();
+    assert!(open.explorer.expanded.contains(&dir));
+
+    let mut waiting = new_app("quit");
+    waiting.apply_session_state(&open);
+    assert_eq!(waiting.capture_session_state().explorer, open.explorer);
+    assert!(!waiting.poll_saved_session(), "started the folder job");
+    assert_eq!(waiting.capture_session_state().explorer, open.explorer);
+    waiting.save_session_for_next_launch().unwrap();
+
+    let mut relaunched = new_app("relaunch");
+    relaunched.apply_session_state(&open);
+    relaunched.save_pending_folders().unwrap();
+    for sessions in ["quit", "relaunch"] {
+        let mut next = new_app(sessions);
+        next.read_saved_session(true);
+        assert!(poll_saved_session_until_done(&mut next));
+        settle_session_folders(&mut next);
+        let child = dir.join("child");
+        assert!(next.tree.nodes.iter().any(|n| n.path == child));
+    }
+
+    // What the user did in the Explorer meanwhile is the newer layout.
+    waiting.tree.selected = 1;
+    assert!(waiting.capture_session_state().explorer.is_empty());
+}
+
 #[test]
 fn saved_folders_preserve_the_active_file_and_yield_to_navigation_or_an_opt_out() {
     let tmp = tempfile::tempdir().unwrap();

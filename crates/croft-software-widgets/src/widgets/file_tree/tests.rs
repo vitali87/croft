@@ -44,6 +44,41 @@ fn saved_folders_stamp_the_entire_compact_chain_before_installing_without_reread
     assert_eq!(tree.nodes[2].path, file);
 }
 
+/// A folder that cannot be listed stays closed, so opening it later reads it
+/// (#1115).
+#[test]
+fn a_saved_folder_that_cannot_be_read_stays_closed() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let inner = src.join("inner");
+    let gone = tmp.path().join("gone");
+    for dir in [&inner, &gone] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(src.join("file"), "").unwrap();
+    let mut tree = FileTree::new(tmp.path().to_path_buf());
+    let row = |path: &Path| tree.nodes.iter().find(|n| n.path == path).unwrap().clone();
+    let open = BTreeSet::from([src.clone(), inner.clone()]);
+    let mut list = |dir: &Path| match dir == inner {
+        true => Err(std::io::Error::other("not now")),
+        false => Ok(tree.read_entries(dir)),
+    };
+    let branch = tree.restored_branch(row(&src), &open, &mut list).unwrap();
+    assert!(branch[0].expanded);
+    let closed = branch.iter().find(|n| n.path == inner).unwrap();
+    assert!(!closed.expanded && !closed.loaded);
+
+    fs::remove_dir(&gone).unwrap();
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([gone.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    tree.install_folders(ready);
+    let closed = tree.nodes.iter().find(|n| n.path == gone).unwrap();
+    assert!(!closed.expanded && !closed.loaded);
+}
+
 #[cfg(unix)]
 #[test]
 fn restore_waits_for_pending_folder_links_without_following_files() {

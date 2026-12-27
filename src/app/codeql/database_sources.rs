@@ -60,7 +60,7 @@ impl App {
         };
         let name = db.name.clone();
         self.load_workspace(
-            crate::app::workspace_load::Request::Codeql(db.clone()),
+            crate::app::workspace_load::Request::Codeql(db.clone(), Default::default()),
             true,
             Some(Box::new(move |app| {
                 app.status = format!("Added the source of CodeQL database {name} to the workspace");
@@ -108,16 +108,23 @@ impl App {
                         }
                     }
                 }
-                // The latest is the one results open in.
-                if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                {
-                    let note = dest.with_added_extension(SOURCE_ADDED);
-                    let _ = std::fs::write(note, now.as_nanos().to_string());
-                }
                 dest
             }
         };
         Ok(folder.canonicalize().unwrap_or(folder))
+    }
+
+    /// Note that `source` was added just now, if it is an extracted one. Of a
+    /// database's extractions, results open in the latest.
+    pub(in crate::app) fn note_codeql_source_added(source: &Path) {
+        let cache = Self::codeql_source_cache_dir().canonicalize().ok();
+        if cache.is_some()
+            && source.parent() == cache.as_deref()
+            && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        {
+            let note = source.with_added_extension(SOURCE_ADDED);
+            let _ = std::fs::write(note, now.as_nanos().to_string());
+        }
     }
 
     /// When the extraction at `dir` was last added, as noted beside it: the
