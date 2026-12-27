@@ -2180,7 +2180,7 @@ fn workspace_load_is_cancellable_and_ignores_superseded_work() {
     let (mount, loader) = StuckMount::under_some(
         "workspace-load",
         |path| path.ends_with("slow"),
-        |path| Err(format!("rejected {path}").into()),
+        |path| Err(format!("rejected {path}")),
     );
     app.workspace_loader = loader;
     let slow = tmp.path().join("slow");
@@ -2298,60 +2298,6 @@ fn a_folder_added_during_startup_keeps_the_saved_ones() {
     assert!(!app.status.contains("not saved"), "{}", app.status);
 }
 
-/// #3121 review: an outdated source extraction is deleted only while no
-/// workspace has it open.
-#[test]
-fn an_outdated_codeql_source_stays_while_it_is_open() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let [work, open, closed] = ["work", "db-1", "db-2"].map(|name| root.join(name));
-    let inside = open.join("sub");
-    for dir in [&work, &inside, &closed] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let link = root.join("link");
-    std::os::unix::fs::symlink(&work, &link).unwrap();
-    let outdated = |real_roots: &[&PathBuf]| workspace_load::OutdatedSources {
-        folders: vec![open.clone(), closed.clone()],
-        real_roots: real_roots.iter().map(|root| (*root).clone()).collect(),
-    };
-    // The primary root keeps the name it was opened by. As a link it can come
-    // to lead into an extraction after anyone looked, so nothing is dropped.
-    let mut linked = App::new(link.clone()).unwrap();
-    std::fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink(&closed, &link).unwrap();
-    linked.drop_outdated_sources(outdated(&[&work]));
-    assert!(open.is_dir() && closed.is_dir());
-
-    let mut app = App::new(work.clone()).unwrap();
-    app.add_workspace_folder(inside.clone());
-    app.settle_workspace_load();
-    app.drop_outdated_sources(outdated(&[&work]));
-    assert!(closed.is_dir(), "a root opened since is unknown: keep all");
-    app.drop_outdated_sources(outdated(&[&work, &inside]));
-    assert!(inside.is_dir() && !closed.exists());
-    let left = || {
-        let names = std::fs::read_dir(&root).unwrap().flatten();
-        names
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".outdated"))
-            .count()
-    };
-    let budget = std::time::Duration::from_secs(5);
-    crate::test_budget::await_spawned(budget, "the deletion", || left() == 0);
-
-    // Another program puts a link into an extraction in an open root's place
-    // after the worker looked: the extraction comes back.
-    std::fs::create_dir(&closed).unwrap();
-    std::fs::write(closed.join("kept"), "").unwrap();
-    std::fs::remove_dir(&work).unwrap();
-    std::os::unix::fs::symlink(&closed, &work).unwrap();
-    app.drop_outdated_sources(outdated(&[&work, &inside]));
-    crate::test_budget::await_spawned(budget, "the extraction back", || {
-        closed.join("kept").exists() && left() == 0
-    });
-    assert!(work.join("kept").exists());
-}
-
 /// #3121 review: a ledger that settles while its workspace is being prepared
 /// makes the workspace read it again.
 #[test]
@@ -2359,7 +2305,7 @@ fn a_ledger_settled_during_a_workspace_load_is_read_again() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.agent_ledger_store = Some(tmp.path().join("ledgers.json"));
-    let (mount, loader) = StuckMount::under("workspace-load", |path| Err(path.to_string().into()));
+    let (mount, loader) = StuckMount::under("workspace-load", |path| Err(path.to_string()));
     app.workspace_loader = loader;
     let next = tmp.path().join("next");
     app.change_workspace_root(next.clone());
@@ -2409,7 +2355,7 @@ fn a_lane_agent_is_not_run_when_its_folder_is_not_added() {
         r#"[{ "name": "probe", "launch": "printf '%s%s\\n' 'lane-' 'agent'" }]"#,
     );
     app.lane_agent = Some(String::from("probe"));
-    let (mount, loader) = StuckMount::under("workspace-load", |path| Err(path.to_string().into()));
+    let (mount, loader) = StuckMount::under("workspace-load", |path| Err(path.to_string()));
     app.workspace_loader = loader;
     let lane = tmp.path().join("lane");
     std::fs::create_dir(&lane).unwrap();

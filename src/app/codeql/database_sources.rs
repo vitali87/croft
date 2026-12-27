@@ -4,71 +4,34 @@
 
 use super::*;
 
+/// How long an extraction whose archive has changed stays after a croft last
+/// opened it. Long enough that no window, tab or link still counts on it.
+const OLD_SOURCE_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
 /// A lock on one extracted database source in croft's cache, shared by every
-/// croft that has it open and exclusive to the one deleting it. It is on the
-/// folder itself, so it holds under any name the folder is moved to, and
-/// goes with the process.
+/// croft that has it open: however long that lasts, it is not deleted. It is
+/// on the folder itself and goes with the process.
 pub(in crate::app) struct SourceHold {
     _folder: std::fs::File,
 }
 
-/// A root and what [`SourceHold::keep`] says of it.
-pub(in crate::app) type LaunchHold = (PathBuf, Result<Option<SourceHold>, String>);
-
 impl SourceHold {
-    /// Keep the extraction `root` is, or lies in. `None` for a folder that is
-    /// not in the cache, `Err` for one that is being deleted. Reads the disk.
-    pub(in crate::app) fn keep(root: &Path) -> Result<Option<Self>, String> {
-        let Some(extraction) = Self::extraction_of(root) else {
-            return Ok(None);
-        };
-        let Ok(folder) = std::fs::File::open(&extraction) else {
-            return Ok(None);
-        };
-        match folder.try_lock_shared() {
-            Ok(()) => Ok(Some(Self { _folder: folder })),
-            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-                "{} is outdated and being deleted",
-                extraction.display()
-            )),
-            // A file system without locks. Nothing is deleted on one either.
-            Err(std::fs::TryLockError::Error(_)) => Ok(None),
-        }
-    }
-
-    /// Take the extraction at `path` for its deletion, unless a croft has it
-    /// open or is deleting it already.
-    pub(in crate::app) fn take(path: &Path) -> Option<Self> {
-        let folder = std::fs::File::open(path).ok()?;
-        folder.try_lock().ok()?;
+    /// Keep the extraction `root` is, or lies in, and note that it was opened
+    /// now. `None` for a folder that is not in the cache. Reads the disk.
+    pub(in crate::app) fn keep(root: &Path) -> Option<Self> {
+        let folder = std::fs::File::open(Self::extraction_of(root)?).ok()?;
+        let _ = folder.set_modified(std::time::SystemTime::now());
+        folder.try_lock_shared().ok()?;
         Some(Self { _folder: folder })
     }
 
-    /// The hold for a launch in `root`, before anything reads it: another
-    /// croft may be about to delete the extraction. Only a root named inside
-    /// the cache, which is on the disk croft itself starts from, is looked at,
-    /// so no slow folder delays the first frame. `None` leaves a link into the
-    /// cache to [`Self::behind_link`].
-    pub(in crate::app) fn at_launch(root: &Path) -> Option<Result<Self, String>> {
-        let cache = App::codeql_source_cache_dir();
-        let named = std::path::absolute(root).ok()?;
-        if !named.starts_with(&cache) && !named.starts_with(cache.canonicalize().ok()?) {
-            return None;
-        }
-        Self::of_existing(root).transpose()
-    }
-
-    /// The hold for a launch in a root that may be a link, off the UI thread.
-    pub(in crate::app) fn behind_link(root: PathBuf) -> LaunchHold {
-        let hold = Self::of_existing(&root);
-        (root, hold)
-    }
-
-    fn of_existing(root: &Path) -> Result<Option<Self>, String> {
-        match Self::keep(root) {
-            Ok(None) if !root.is_dir() => Err(format!("{} is gone", root.display())),
-            hold => hold,
-        }
+    /// Take the extraction at `path` for its deletion, unless a croft has it
+    /// open or opened it lately.
+    fn take_unused(path: &Path) -> Option<Self> {
+        let folder = std::fs::File::open(path).ok()?;
+        folder.try_lock().ok()?;
+        let opened = folder.metadata().ok()?.modified().ok()?;
+        (opened.elapsed().ok()? > OLD_SOURCE_KEPT_FOR).then_some(Self { _folder: folder })
     }
 
     fn extraction_of(root: &Path) -> Option<PathBuf> {
@@ -141,16 +104,10 @@ impl App {
 
     /// Source discovery and archive extraction may touch the same slow
     /// mount as the incoming folder. Both run on the workspace worker.
-    /// Also names the older extractions of this source, which are out of
-    /// date: their archive changed. They are only named, since the roots a
-    /// worker was handed may no longer be the open ones. Each run names
-    /// them, as an earlier one may have been cancelled before they went, or
-    /// have found one of them still open.
     pub(in crate::app) fn prepare_codeql_source(
         db: &crate::codeql_db::DbEntry,
-    ) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    ) -> Result<PathBuf, String> {
         use crate::codeql_db::DbSource;
-        let mut outdated = Vec::new();
         let folder = match crate::codeql_db::database_source(&db.path) {
             None => {
                 return Err(format!(
@@ -184,26 +141,48 @@ impl App {
                     }
                 }
                 let prefix = crate::codeql_db::source_cache_prefix(&db.path);
-                // Only folders of the cache itself: what a link in it leads
-                // to is not croft's to remove.
-                outdated = cache
-                    .canonicalize()
-                    .and_then(std::fs::read_dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|old| {
-                        old.file_name().to_string_lossy().starts_with(&prefix)
-                            && dest.file_name() != Some(&old.file_name())
-                            && old.file_type().is_ok_and(|kind| kind.is_dir())
-                    })
-                    .map(|old| old.path())
-                    .filter(|path| path.extension().is_none_or(|ext| ext != "partial"))
-                    .collect();
+                Self::drop_old_sources(&cache, &prefix, &dest);
                 dest
             }
         };
-        Ok((folder.canonicalize().unwrap_or(folder), outdated))
+        Ok(folder.canonicalize().unwrap_or(folder))
+    }
+
+    /// Delete the extractions of a database other than `current`, once
+    /// unused for [`OLD_SOURCE_KEPT_FOR`]: their archive has changed since.
+    fn drop_old_sources(cache: &Path, prefix: &str, current: &Path) {
+        // Only folders of the cache itself: what a link in it leads to is
+        // not croft's to remove.
+        let unused: Vec<_> = cache
+            .canonicalize()
+            .and_then(std::fs::read_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|old| {
+                old.file_name().to_string_lossy().starts_with(prefix)
+                    && current.file_name() != Some(&old.file_name())
+                    && old.file_type().is_ok_and(|kind| kind.is_dir())
+            })
+            .filter_map(|old| Some((SourceHold::take_unused(&old.path())?, old.path())))
+            .collect();
+        if unused.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name(String::from("remove-folders"))
+            .spawn(move || {
+                for (_hold, path) in unused {
+                    // Under another name first: cut short, what is left must
+                    // not pass for the whole source. A later run removes it.
+                    let mut away = path.clone().into_os_string();
+                    away.push(".outdated");
+                    let away = PathBuf::from(away);
+                    if std::fs::rename(&path, &away).is_ok() {
+                        let _ = std::fs::remove_dir_all(away);
+                    }
+                }
+            });
     }
 }
 
