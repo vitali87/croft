@@ -1270,6 +1270,8 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
             &zip_db.join("src.zip"),
         ));
         assert!(cancelled.is_dir());
+        let note = cancelled.with_added_extension("added");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "");
         assert_eq!(opened(&app), extracted.join("proj/main.go"));
         // Nor is a file missing from it looked for in the others.
         std::fs::write(cancelled.join("proj/new.go"), "").unwrap();
@@ -1285,7 +1287,6 @@ fn a_codeql_databases_source_is_added_to_the_workspace() {
         assert!(current(&cancelled) && !current(&extracted));
         // Preparing an archive another croft has just added leaves its note.
         std::fs::remove_dir_all(&cancelled).unwrap();
-        let note = cancelled.with_added_extension("added");
         std::fs::write(&note, "7").unwrap();
         App::prepare_codeql_source(&db).unwrap();
         assert!(cancelled.is_dir());
