@@ -1,0 +1,17 @@
+id = "lsp-java"
+name = "Java (jdtls)"
+description = "Java language support via jdtls on PATH."
+builtin = true
+api_version = 1
+
+[[languages]]
+id = "java"
+extensions = ["java"]
+root_markers = ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+
+[[language_servers]]
+name = "jdtls"
+command = "jdtls"
+args = []
+language = "java"
+priority = 0

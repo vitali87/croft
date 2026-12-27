@@ -1,0 +1,17 @@
+id = "lsp-docker"
+name = "Dockerfile (docker-langserver)"
+description = "Dockerfile language support via docker-langserver on PATH."
+builtin = true
+api_version = 1
+
+[[languages]]
+id = "dockerfile"
+extensions = ["dockerfile", "containerfile"]
+filenames = ["Dockerfile", "Containerfile", "dockerfile", "containerfile", "Dockerfile.*", "Containerfile.*"]
+
+[[language_servers]]
+name = "docker-langserver"
+command = "docker-langserver"
+args = ["--stdio"]
+language = "dockerfile"
+priority = 0

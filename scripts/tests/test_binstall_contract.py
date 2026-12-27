@@ -258,7 +258,7 @@ class TarLayoutDrift(unittest.TestCase):
         step crates.io stayed on 0.2.3, which has no release, so every
         install failed while every archive the workflow built was there."""
         tree = self.build_tree(
-            workflow_sub=("          cargo publish --locked --no-verify\n", "")
+            workflow_sub=("          cargo publish --workspace --locked --no-verify\n", "")
         )
         r = self.run_checker(tree)
         self.assertEqual(r.returncode, 1)

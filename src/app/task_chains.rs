@@ -187,6 +187,7 @@ impl App {
                 && (launch.is_none() || c.launch.is_none())
         });
         self.last_task = Some(task);
+        self.last_task_root = folder.clone();
         self.advance_task_chain(PendingTaskChain {
             folder,
             nodes,

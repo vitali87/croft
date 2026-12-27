@@ -336,8 +336,13 @@ class ItemKinds(unittest.TestCase):
         file is that it ends where it started: depth zero, no open block.
         Run over every Rust file in the repo, so a new literal shape that
         desyncs it fails here before it mis-keys anything."""
-        src = Path(__file__).resolve().parents[2] / "src"
-        files = sorted(src.rglob("*.rs"))
+        root = Path(__file__).resolve().parents[2]
+        files = sorted(
+            f
+            for base in (root / "src", root / "crates")
+            if base.is_dir()
+            for f in base.rglob("*.rs")
+        )
         self.assertGreater(len(files), 50, "the control corpus is missing")
         unbalanced = []
         for f in files:
@@ -348,7 +353,7 @@ class ItemKinds(unittest.TestCase):
                 if kind == gate.CODE:
                     t.feed(line)
             if t.depth != 0 or t.blocks or t.open_string is not None:
-                unbalanced.append((str(f.relative_to(src)), t.depth, t.blocks, t.open_string))
+                unbalanced.append((str(f.relative_to(root)), t.depth, t.blocks, t.open_string))
         self.assertEqual(unbalanced, [], "the tracker lost count in these files")
 
     def test_same_named_items_in_the_same_scope_are_still_merged(self):
