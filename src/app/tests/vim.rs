@@ -169,7 +169,10 @@ fn vim_normal_mode_eol_clamp_and_sticky_dollar() {
         type_keys(&mut app, "khj");
         assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (4, 3));
     }
+}
 
+#[test]
+fn vim_inclusive_operators_at_end_of_line() {
     // `d$`, `c$`, `dl` on the last char, and `v$d` stay inclusive/complete.
     {
         let (mut app, _t) = vim_app("hello world");
@@ -220,7 +223,10 @@ fn vim_normal_mode_eol_clamp_and_sticky_dollar() {
         assert_eq!(app.editor.lines, vec![""]);
         assert_eq!(app.editor.cursor_col, 0);
     }
+}
 
+#[test]
+fn vim_eol_preserves_grapheme_clusters() {
     // Multi-code-point trailing grapheme clusters (`cafe\u{0301}`, emoji with
     // skin tone) are never split by Normal-mode EOL clamping, `$`, `i`/`a`,
     // `x`, `d$`, `dl`, or `v$d` (#1041).

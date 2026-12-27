@@ -748,6 +748,26 @@ fn select_python_interpreter_overrides_venv_persists_and_shows_status_chip() {
     );
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
+    // A notebook in no workspace folder runs on the primary one's Python, so
+    // its restart starts a new session on the choice too, once the old one is
+    // told to stop.
+    let outside = tmp.path().join("outside.ipynb");
+    let cells = r#"{"cells":[{"cell_type":"code","source":"1"}],"nbformat":4,"metadata":{}}"#;
+    std::fs::write(&outside, cells).unwrap();
+    let (run, _kernel, requests) = crate::notebook_kernel::NotebookRun::for_test();
+    app.notebook_kernels.insert(outside.clone(), run);
+    app.kernel_pythons.insert(outside.clone(), None);
+    app.select_python_interpreter(Some(external_py.clone()));
+    let before = app.editor.path.clone().unwrap();
+    app.editor.open(&outside).unwrap();
+    app.notebook_kernel_request(crate::notebook_kernel::Request::Restart);
+    let asked = requests.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(
+        matches!(asked, Ok(crate::notebook_kernel::Request::Shutdown)),
+        "{asked:?}"
+    );
+    app.notebook_kernels.clear();
+    app.editor.open(&before).unwrap();
     app.select_python_interpreter(Some(ws.join("missing")));
     assert_eq!(
         crate::python_env::explicit_interpreter(&ws),
@@ -853,6 +873,18 @@ fn select_python_interpreter_targets_active_workspace_folder_in_multi_root() {
         app2.python_status_for_active_root()
     );
 
+    // A folder inside another is its own workspace: clearing its choice goes
+    // back to its own environment, not to the outer folder's choice.
+    let nested = primary.join("service");
+    std::fs::create_dir_all(&nested).unwrap();
+    let nested_py = make_venv_of(&nested, ".venv", "3.13.1");
+    app2.editor.open_pinned(&primary_script).unwrap();
+    app2.select_python_interpreter(Some(alt_env_py.clone()));
+    assert_eq!(super::project_python_for(&nested, &nested), alt_env_py);
+    app2.add_workspace_folder(nested.clone());
+    assert_eq!(super::project_python_for(&nested, &nested), nested_py);
+
+    crate::python_env::clear_workspace(&nested);
     crate::python_env::clear_workspace(&primary);
     crate::python_env::clear_workspace(&secondary);
 }
@@ -1921,6 +1953,7 @@ fn watch_pre_launch_task_blocks_on_errors_and_ordinary_task_waits_for_exit() {
         is_build: false,
         is_default: false,
         problem_matcher: matcher,
+        runs_pytest: false,
         is_background: background,
         vscode: None,
     };

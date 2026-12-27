@@ -259,7 +259,7 @@ jobs:
         # at the end then skips this verify: it ships this same checkout.
         if: steps.index.outputs.uploaded != 'true'
         # --locked: the lockfile is what CI tested, so it is what ships.
-        run: cargo publish --locked --dry-run
+        run: cargo publish --workspace --locked --dry-run
 
       - name: Tag the commit
         env:
@@ -355,5 +355,5 @@ jobs:
           VERSION: ${{ needs.decide.outputs.version }}
         # --no-verify: the dry run above built this same checkout.
         run: |
-          cargo publish --locked --no-verify
+          cargo publish --workspace --locked --no-verify
           echo "- published **${VERSION}** to crates.io" >> "$GITHUB_STEP_SUMMARY"
