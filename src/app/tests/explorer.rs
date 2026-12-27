@@ -2277,6 +2277,21 @@ fn a_folder_added_during_startup_keeps_the_saved_ones() {
     assert!(app.status.starts_with("Restored") || app.status.starts_with("Added"));
     assert_eq!(saved(), [b.clone(), c.clone()]);
 
+    // Cancelling the added one leaves the saved ones on their way, and the
+    // workspace is not saved without them.
+    let mut app = start();
+    app.add_workspace_folder(d.clone());
+    let file = root.join("all.code-workspace");
+    app.save_workspace_file(&file);
+    assert!(app.status.contains("still opening") && !file.exists());
+    assert!(app.cancel_workspace_load());
+    app.save_workspace_file(&file);
+    assert!(!file.exists());
+    app.settle_workspace_load();
+    assert_eq!(app.roots.as_slice(), [a.clone(), b.clone(), c.clone()]);
+    app.save_workspace_file(&file);
+    assert!(file.exists(), "{}", app.status);
+
     let mut app = start();
     app.cancel_workspace_load();
     app.add_workspace_folder(d.clone());
@@ -2395,6 +2410,7 @@ fn restored_lane_agents_wait_for_the_saved_folders() {
             branch: String::from("agent/lane"),
             agent: Some(String::from("probe")),
             base: None,
+            launch_owed: false,
         }),
     };
     let sessions = root.join("sessions.json");
@@ -2487,6 +2503,21 @@ fn an_added_folder_has_its_saved_python_at_once() {
     let status = &app.python_interpreter_statuses[&added];
     assert!(status.contains("oenv"), "{status}");
     crate::python_env::clear_workspace(&added);
+
+    // A workspace whose settings name no interpreter opens without the one
+    // the last had.
+    app.apply_python_interpreter_setting(&crate::prefs::Prefs {
+        python_interpreter: Some(env.join("bin/python").display().to_string()),
+        ..Default::default()
+    });
+    let next = root.join("next");
+    std::fs::create_dir(&next).unwrap();
+    app.change_workspace_root(next.clone());
+    app.settle_workspace_load();
+    assert_eq!(app.python_interpreter_setting, None);
+    assert_eq!(crate::python_env::configured_user_default(), None);
+    let status = &app.python_interpreter_statuses[&next];
+    assert!(!status.contains("oenv"), "{status}");
 }
 
 #[test]

@@ -3244,6 +3244,7 @@ impl App {
                 branch: lane.branch.clone(),
                 agent: if seated { agent.clone() } else { None },
                 base: lane.base.clone(),
+                launch_owed: false,
             },
         );
         self.insert_terminal(term);
@@ -3272,6 +3273,7 @@ impl App {
         if self.lane_launches.is_empty() {
             return;
         }
+        let waiting = self.lane_launches.len();
         for launch in std::mem::take(&mut self.lane_launches) {
             if self
                 .workspace_load
@@ -3312,6 +3314,9 @@ impl App {
             } else {
                 format!("{} ({note})", self.status)
             };
+        }
+        if self.lane_launches.len() < waiting {
+            self.save_terminal_session_if_hosted();
         }
     }
 

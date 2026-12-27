@@ -161,7 +161,12 @@ impl App {
                     .display()
                     .to_string(),
                 name: t.manual_name().map(str::to_string),
-                lane: self.lane_panes.get(&t.uid()).cloned(),
+                lane: self.lane_panes.get(&t.uid()).map(|lane| {
+                    crate::terminal_session::LaneRecord {
+                        launch_owed: self.lane_launches.iter().any(|l| l.pane == t.uid()),
+                        ..lane.clone()
+                    }
+                }),
                 // The pane's own output, so a restored pane shows what you
                 // were doing instead of a blank grid (#249). Trailing blank
                 // rows are dropped: a mostly-empty screen would otherwise
@@ -230,6 +235,7 @@ impl App {
         let mut terms = Vec::new();
         let mut lanes = std::collections::BTreeMap::new();
         let mut launches = Vec::new();
+        let mut owed = Vec::new();
         let mut active = 0;
         for (i, p) in rec.panes.iter().enumerate() {
             // A lane pane belongs in its worktree, whatever cwd its shell
@@ -264,6 +270,9 @@ impl App {
             if let Some(mut t) = reattached {
                 t.set_manual_name(p.name.clone());
                 if let Some(lane) = lane {
+                    if lane.launch_owed {
+                        owed.push(lane.clone());
+                    }
                     lanes.insert(t.uid(), lane.clone());
                 }
                 if i == rec.active {
@@ -330,6 +339,22 @@ impl App {
         self.active_terminal = active.min(self.terminals.len() - 1);
         self.sync_focus_flags();
         self.status = format!("Restored terminal session ({} panes)", self.terminals.len());
+        // Not sent now: it may have been, just before croft ended.
+        for lane in owed {
+            let launch = lane.agent.as_deref();
+            let launch = launch.and_then(|agent| self.agents.launch_line(agent));
+            let note = format!(
+                "Lane {}: its agent may not have been started before croft ended",
+                lane.path
+            );
+            let line = launch.map(|line| format!(". Its launch line: {line}"));
+            crate::output::push(
+                "Agents",
+                crate::output::OutputLevel::Warn,
+                &format!("{note}{}", line.unwrap_or_default()),
+            );
+            self.status = note;
+        }
         self.save_terminal_session_if_hosted();
     }
 

@@ -1638,28 +1638,26 @@ impl App {
         true
     }
 
-    /// Apply the user-level `python_interpreter` setting (#1373), restarting
-    /// running Python language servers if it changed.
-    pub(super) fn apply_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) {
+    /// Take over the user-level `python_interpreter` setting without looking
+    /// at a folder, restarting running Python language servers. Returns
+    /// whether it changed.
+    pub(super) fn adopt_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) -> bool {
         if p.python_interpreter == self.python_interpreter_setting {
-            return;
+            return false;
         }
         self.python_interpreter_setting = p.python_interpreter.clone();
-        let resolved = p.python_interpreter.as_deref().and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
-                && let Some(home) = std::env::var_os("HOME")
-            {
-                PathBuf::from(home).join(rest)
-            } else {
-                PathBuf::from(trimmed)
-            };
-            Some(expanded)
-        });
-        crate::python_env::set_user_default(resolved);
+        crate::python_env::set_user_default(crate::python_env::user_default_of(
+            p.python_interpreter.as_deref(),
+        ));
+        self.restart_python_language_servers();
+        true
+    }
+
+    /// Apply the user-level `python_interpreter` setting (#1373).
+    pub(super) fn apply_python_interpreter_setting(&mut self, p: &crate::prefs::Prefs) {
+        if !self.adopt_python_interpreter_setting(p) {
+            return;
+        }
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         for root in &roots {
             self.restore_python_interpreter_for(root);
@@ -1669,7 +1667,6 @@ impl App {
                 self.kick_python_interpreter_discovery_for(root);
             }
         }
-        self.restart_python_language_servers();
     }
 
     /// Discover Poetry / Pipenv / Hatch / pyenv / conda / venv interpreters
