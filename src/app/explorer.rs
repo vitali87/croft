@@ -2099,7 +2099,9 @@ impl App {
         // A second jump must not disappear when the previous root finishes.
         if matches!(
             self.workspace_load.as_ref().map(|load| &load.request),
-            Some(WorkspaceRequest::Root(_) | WorkspaceRequest::File(_))
+            Some(
+                WorkspaceRequest::Root(_) | WorkspaceRequest::Folder(_) | WorkspaceRequest::File(_)
+            )
         ) {
             self.cancel_workspace_load();
         }
@@ -2868,6 +2870,9 @@ impl App {
         // Results from a pending link probe belong to the old workspace.
         self.tree_symlink_rx = None;
         self.tree.set_root(listing);
+        if sync_terminals {
+            self.record_recent_folder(&new_root);
+        }
         self.arm_startup_project_check();
         self.tree_clipboard = None;
         self.compare_anchor = None;

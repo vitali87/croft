@@ -16,8 +16,8 @@ pub(crate) use croft_software_core::{
     default_formatter, diff, editorconfig, file_encoding, file_index, git, glob_list, gradient,
     hot_exit, idle_wait, io_cap, jobs, jsonc, jsonc_edit, keymap, layout_prefs, line_edit, magic,
     oom, output, packed_lines, paths, permalink, proc, profiles, program_status, python_env,
-    session, session_host, session_record, session_state, shell_integration, snippets, ssh_hosts,
-    startup_gate, sticky_notes, tex_text, text_edit, workspace,
+    recent, session, session_host, session_record, session_state, shell_integration, snippets,
+    ssh_hosts, startup_gate, sticky_notes, tex_text, text_edit, workspace,
 };
 #[allow(unused_imports)]
 pub(crate) use croft_software_formats::{

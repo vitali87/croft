@@ -76,6 +76,7 @@ pub mod proc;
 pub mod profiles;
 pub mod program_status;
 pub mod python_env;
+pub mod recent;
 pub mod session;
 pub mod session_host;
 pub mod session_record;

@@ -2087,7 +2087,9 @@ impl Named for (workspace_load::Current, workspace_load::Request) {
     fn named(&self) -> String {
         use workspace_load::Request;
         match &self.1 {
-            Request::Root(p) | Request::File(p) | Request::Add(p) => p.display().to_string(),
+            Request::Root(p) | Request::Folder(p) | Request::File(p) | Request::Add(p) => {
+                p.display().to_string()
+            }
             Request::Codeql(db, _) => db.name.clone(),
             Request::Restore(paths) | Request::Launch(paths) => paths[0].display().to_string(),
         }

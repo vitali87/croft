@@ -3405,6 +3405,15 @@ pub struct App {
     /// VS Code-style Cmd+P / Ctrl+P quick-open file finder. None when
     /// the modal is closed.
     pub file_finder: Option<crate::widgets::file_finder::FileFinder>,
+    /// Shared across picker lifetimes to cap outstanding directory reads.
+    path_loader: crate::widgets::file_finder::PathLoader,
+    /// Most-recently-used workspace folders and files (`recent.json`, #1498).
+    pub(super) recent: crate::recent::RecentList,
+    /// Writes `recent.json` off the UI thread.
+    pub(super) recent_saver: crate::recent::Saver,
+    /// Targets backing the currently open **File: Open Recent…** picker
+    /// (`(is_folder, path)`), indexed by row `id`.
+    pending_recent: Vec<(bool, PathBuf)>,
     /// The range the last hinted quick-open pick installed, and the file it
     /// was installed in: the next pick clears it if it is still the
     /// selection there, and nothing else, so a selection the user made by
@@ -4760,6 +4769,10 @@ impl App {
             ending_terminals: Vec::new(),
             closed_tabs: Vec::new(),
             file_finder: None,
+            path_loader: crate::widgets::file_finder::path_loader(),
+            recent: crate::recent::RecentList::default(),
+            recent_saver: crate::recent::Saver::default(),
+            pending_recent: Vec::new(),
             quick_open_range: None,
             command_palette: None,
             go_to_symbol: None,
@@ -4965,6 +4978,7 @@ impl App {
         crate::highlight::set_syntax_palette(app.theme.syntax());
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
+        app.record_recent_folder(&root);
         app.watch_project_snippets();
         app.restore_python_interpreter_for(&root);
         if !cfg!(test) {
@@ -5106,6 +5120,12 @@ impl App {
         self.editor.indent_prefs = indent_prefs_in(&self.language_prefs, self.indent_prefs, scope);
         self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         self.sync_run_debug_if_file_changed();
+        if !self.editor.scratch
+            && self.tour.is_none()
+            && let Some(path) = self.editor.path.clone()
+        {
+            self.record_recent_file(&path);
+        }
     }
 
     pub(super) fn sync_editorconfig_poll_mtimes(&mut self) {
@@ -6361,6 +6381,11 @@ pub fn run(
     // that dies mid-grace-kill leaves the claude child running.
     crate::pair_host::join_teardowns();
     crate::dap::transport::join_teardowns();
+
+    if let Err(error) = app.recent_saver.finish(Duration::from_secs(2)) {
+        app.exit_notes
+            .push(format!("could not save Open Recent: {error}"));
+    }
 
     // What croft could not do on the way out, said once the shell is the
     // user's again (#862).

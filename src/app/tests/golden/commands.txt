@@ -531,6 +531,9 @@
 528 | SearchUndoReplaceAll | search_undo_replace_all | Search: Undo Replace All |  | Cmd+K Cmd+Z | Ctrl+K Ctrl+Z |
 529 | SelectPythonInterpreter | python_select_interpreter | Python: Select Interpreter |  | Cmd+K Cmd+Shift+P | Ctrl+K Ctrl+Shift+P |
 530 | DebugRunWithoutDebugging | debug_run_without_debugging | Debug: Run Without Debugging |  | Alt+F5 | Alt+F5 |
+531 | OpenFile | open_file | File: Open File… |  | Cmd+K Cmd+O | Ctrl+K Ctrl+O |
+532 | OpenFolder | open_folder | File: Open Folder… |  | Cmd+K Cmd+Shift+O | Ctrl+K Ctrl+Shift+O |
+533 | OpenRecent | open_recent | File: Open Recent… |  | Ctrl+R | Ctrl+R |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar
