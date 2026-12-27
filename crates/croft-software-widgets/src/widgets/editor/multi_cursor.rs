@@ -1297,6 +1297,103 @@ impl Editor {
         });
     }
 
+    /// Vim's rectangle includes both endpoint graphemes. Give each row
+    /// the same display cells and keep a tab or wide glyph whole when a
+    /// vertical edge runs through it. A short line gets an empty span.
+    pub fn vim_block_rows(
+        &self,
+        anchor: (usize, usize),
+        head: (usize, usize),
+    ) -> Vec<EditorSelection> {
+        use unicode_segmentation::UnicodeSegmentation;
+        self.sync_tab_cells();
+        let bounds = |(row, col): (usize, usize)| {
+            let line = &self.lines[row];
+            let left = cells_before(line, col);
+            let right = cells_before(line, self.next_grapheme_col_at(row, col));
+            (left, right.max(left + 1))
+        };
+        let (a, b) = bounds(anchor);
+        let (c, d) = bounds(head);
+        let (left, right) = (a.min(c), b.max(d));
+        (anchor.0.min(head.0)..=anchor.0.max(head.0))
+            .map(|row| {
+                let (mut start, mut end, mut cell) = (0, 0, 0);
+                for glyph in self.lines[row].graphemes(true) {
+                    if cell >= right {
+                        break;
+                    }
+                    cell += cluster_cells_at(glyph, cell);
+                    end += glyph.chars().count();
+                    if cell <= left {
+                        start = end;
+                    }
+                }
+                EditorSelection {
+                    anchor: (row, start),
+                    head: (row, end),
+                }
+            })
+            .collect()
+    }
+
+    /// Put a register taken from a Vim rectangle: each of its rows goes into
+    /// one line, at the same display cell, `count` times side by side. Short
+    /// lines are padded up to that cell and missing ones are added.
+    pub fn vim_put_block(&mut self, text: &str, after: bool, count: usize) {
+        self.sync_tab_cells();
+        let (first, col) = (self.cursor_row, self.cursor_col);
+        let line = self.lines.get(first).map_or("", String::as_str);
+        let col = if after && !line.is_empty() {
+            self.next_grapheme_col_at(first, col)
+        } else {
+            col
+        };
+        let left = cells_before(line, col);
+        let cells = |s: &str| cells_before(s, s.chars().count());
+        let rows: Vec<&str> = text.split('\n').collect();
+        let width = rows.iter().map(|r| cells(r)).max().unwrap_or(0);
+        let last = (first + rows.len()).min(self.lines.len()).max(first + 1) - 1;
+        let mut new_text = String::new();
+        for (i, piece) in rows.iter().enumerate() {
+            if i > 0 {
+                new_text.push('\n');
+            }
+            let line = self.lines.get(first + i).map_or("", String::as_str);
+            let mut at = 0;
+            for glyph in unicode_segmentation::UnicodeSegmentation::graphemes(line, true) {
+                let end = at + glyph.len();
+                if cells(&line[..end]) > left {
+                    break;
+                }
+                at = end;
+            }
+            let (head, tail) = line.split_at(at);
+            new_text.push_str(head);
+            if tail.is_empty() {
+                new_text.extend(std::iter::repeat_n(' ', left.saturating_sub(cells(head))));
+            }
+            for n in 0..count {
+                new_text.push_str(piece);
+                // The end of a line needs no trailing spaces.
+                if n + 1 < count || !tail.is_empty() {
+                    new_text.extend(std::iter::repeat_n(' ', width - cells(piece)));
+                }
+            }
+            new_text.push_str(tail);
+        }
+        let end = self.lines.get(last).map_or(0, |l| l.chars().count());
+        self.apply_span_edits(&[crate::text_edit::TextSpanEdit {
+            start: (first, 0),
+            end: (last, end),
+            new_text,
+            utf16: false,
+        }]);
+        self.cursor_row = first;
+        self.cursor_col = col;
+        self.ensure_cursor_col_visible();
+    }
+
     /// The carets and selections a keyboard column selection compares
     /// against what it left, so any edit or move starts a fresh box.
     pub(super) fn column_box_carets(&self) -> ColumnBoxCarets {

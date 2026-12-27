@@ -98,7 +98,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── cursor_blink.rs  caret blink timing
     ├── debugger.rs      Run and Debug: launch configs and Add Configuration, compounds and preLaunchTask waits, adapters, debug builds, attach pickers, the paused view, watches, the console, stepping, every kind of breakpoint, Debug Test and inline values: what every part shares (a launch parked behind its `preLaunchTask` and how it waits, what became of a compound member, whether a launch replaces the running set or joins it, what runs once a launch's `${input:...}` questions are answered, and the js-debug teardown grace); each feature is in a file in `debugger/` below
     ├── debugger/        the Run and Debug feature files, beside debugger.rs; each file's `//!` doc says what it holds
-    │   ├── active_file.rs      running and debugging the active file, the adapter picked by its kind
+    │   ├── active_file.rs      running and debugging the active file, the adapter picked by its kind, Python Run and F5 in the owning workspace folder
     │   ├── adapters.rs         finding lldb-dap, telling a runnable binary, and installing delve
     │   ├── attach.rs           the attach process pickers and attaching to the chosen process
     │   ├── breakpoint_list.rs  the BREAKPOINTS list: its rows, clicks and removal
@@ -111,13 +111,16 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     │   ├── debug_test.rs       Debug Test: the test at the caret or by name, its build, launch and failure breakpoint
     │   ├── events.rs           the sessions' events, drained each frame: stops, output and endings
     │   ├── inline_values.rs    inline values beside the paused lines
-    │   ├── launch.rs           F5 and launching a configuration: saving first, resolving, spawning, installing
+    │   ├── launch.rs           F5 and Run Without Debugging share saving, resolving configurations, spawning and installing
     │   ├── python.rs           which Python a debugged program runs under, and the note on an old one
     │   ├── view.rs             the view: its keys, button, paused-state tree, clicks, row menu and errors
     │   ├── watches.rs          watch expressions: adding, removing and evaluating them
     ├── diff_edit.rs     maps the editable right column of a working-tree or file comparison to a shared text tab for typing, undo, save and conflict detection
     ├── diff_merge.rs    diff editor upkeep and navigation, merge conflicts and the three-way merge editor, the history scrubber, local history and the who-wrote-this lens
     ├── editor_input.rs  editor keys, vim mode, macros, multi-cursor movement, word edits and line commands, typing toggles, copy, cut and paste routing and the clipboard, and reading dropped file paths out of a paste
+    ├── vim_ops.rs       applying Vim objects, marks, registers, block selections, jumps, scrolling and Ex commands
+    ├── vim_repeat.rs    repeat the last completed Vim change with bounded Insert text and one undo step
+    ├── vim_marks.rs     keep Vim marks and the last Visual selection on the lines they name through edits, undo and Save As
     ├── editor_layout.rs the tree of editor groups: splitting, moving focus between and collapsing them, and each group's rectangle; the focused group's tabs live in `App::editor`
     ├── editor_tabs.rs   tabs and editor groups, tab menus and pickers, Go Back/Forward, bookmarks, shared split buffers, symbol tabs, and moving or copying an editor into a new window
     ├── explorer.rs      the file tree (keys, type-to-jump, preview and pin gestures, context actions for paths, search, terminals and side editors, cut, copy and paste, rename and move with server fixes, delete, drag targets), Explorer sections, workspace folders and .code-workspace files, re-rooting, file watching and outside changes, zoxide jump
@@ -285,7 +288,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── history.rs            local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
 │       ├── iterm2.rs             iTerm2 plist mutation helpers for fonts and Croft key mappings; forwarders are tracked in a `Croft User Keymap Forwarders` ledger and swept before inserts, only while still the exact croft forwarder
 │       ├── iterm2_inline.rs      inline-image baking pipeline and protocol dispatch (iTerm2 OSC 1337 / Kitty graphics / DEC sixel): wordmark, image and PDF previews, activity-bar icons, minimap
-│       ├── notebook_kernel.rs    Jupyter kernels for notebook cells: jupyter_client bridge (assets/jupyter/bridge.py) over JSON lines, outputs folded into the .ipynb buffer
+│       ├── notebook_kernel.rs    Jupyter kernels for notebook cells through the jupyter_client bridge (assets/jupyter/bridge.py) over JSON lines, project Python selection and explicit ipykernel setup (#1376), JSON outputs folded into the .ipynb buffer
 │       ├── pdf.rs                PDF rasteriser (pdftoppm, falling back to macOS sips) plus link extraction via `pdftohtml -xml` and click hit-testing against cached link rects
 │       ├── plot.rs               `croft plot`: numbers, CSV/TSV or JSON lines on stdin drawn as a line, bar, spark or histogram chart — an SVG emitted with the inline-image escape, or braille and blocks with `--text`, a width-aware series legend, TTY colours, and distinct bar labels. Long series are bucketed to the dot width
 │       ├── port_detect.rs        loopback-port detection behind the PORTS panel: an output-stream scraper in the terminal reader thread plus a subtree-scoped lsof/ss poll, and the Cmd/Ctrl+click URL resolver; the scoped scan says what to SURFACE, never what is still up
@@ -306,7 +309,10 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── agents.rs             agent lanes: which panes are running a coding agent (claude, codex, aider, gemini, crush built in, extended by `~/.config/croft/agents.json`) and whether it is working, waiting or idle, taken from the agent's own OSC 7501 report when it gives one, else judged from output stamps and prompt patterns rather than OSC 133 marks
 │       ├── undo_rebase.rs        carries a collab peer's edit into this user's undo and redo states (#919), so Ctrl+Z reverts only your own steps: text a step left alone maps by offset, and an edit ending inside text the step wrote ends at its edge
 │       ├── update_watch.rs      remote self-update: watch for a newer binary installed under a running remote croft
-│       └── vim.rs               native modal (vim-style) editing: a pure key state machine (modes, counts, operators, text objects, f/t, search, ex-commands) that emits editing intents the app applies; toggled with Cmd+E
+│       ├── vim.rs               Vim key parser for modes, pending operations, counts, motions and searches
+│       └── vim/
+│           ├── objects.rs        character and line ranges for Vim word, quote, bracket, tag, paragraph and sentence objects
+│           └── ex.rs             Ex command and range parser, substitution and global deletion with Vim search patterns
 ├── croft-software-lang/     LSP, DAP, SARIF, CodeQL, tree-sitter highlighting, Markdown, search, prefs, themes, and web server (Layer 1)
 │   └── src/
 │       ├── find.rs              Find and Replace inside one buffer's lines: each line's matches, the count, the next and previous match, Replace All and a replacement's case and escapes, each optionally limited to a range (Find in Selection); the editor's Find bar (`widgets/editor_find.rs`) and the log view search with it
@@ -382,7 +388,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   │   ├── exceptions.rs        the exception filters an adapter offers, breaking on raised exceptions, and what was thrown
 │       │   │   ├── inspection.rs        threads, the call stack, frame-scoped variable reads and writes, evaluate, and locals for inline values
 │       │   │   ├── launch.rs            spawning or reaching each adapter, delve's build folder, the fresh session, and disconnecting
-│       │   │   ├── messages.rs          the per-frame poll: the handshake, each message's effect on the session, and the adapter's capabilities
+│       │   │   ├── messages.rs          the per-frame poll, the handshake (skipping breakpoints for `noDebug` launches), message handling and adapter capabilities
 │       │   │   ├── running_set.rs       the sessions in flight: their names, console streams and backlogs, and which one is focused
 │       │   │   ├── session_set_tests.rs the tests of the set of debug sessions in flight
 │       │   │   ├── start_requests.rs    `initialize`, each adapter family's `launch`, `configurationDone` and `disconnect`

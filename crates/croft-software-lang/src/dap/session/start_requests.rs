@@ -279,8 +279,14 @@ pub fn pytest_debug_launch_request(python: &Path, cwd: &Path, name: &str) -> Val
     })
 }
 
-/// Build the `launch` request body for a Python program under `interpreter`.
-pub fn launch_request(program: &Path, interpreter: &Path, stop_on_entry: bool) -> Value {
+/// Start the active Python file in its workspace folder. Omitting `cwd`
+/// would let debugpy start in the script's own directory (#1407).
+pub fn launch_request(
+    program: &Path,
+    interpreter: &Path,
+    cwd: &Path,
+    stop_on_entry: bool,
+) -> Value {
     json!({
         "type": "request",
         "command": "launch",
@@ -288,6 +294,7 @@ pub fn launch_request(program: &Path, interpreter: &Path, stop_on_entry: bool) -
             "request": "launch",
             "program": program.to_string_lossy(),
             "python": [interpreter.to_string_lossy()],
+            "cwd": cwd.to_string_lossy(),
             "console": "internalConsole",
             "stopOnEntry": stop_on_entry,
             // See `pytest_debug_launch_request` (#1519).
@@ -330,6 +337,12 @@ pub fn configuration_done_request() -> Value {
 /// launching one.
 pub(super) fn is_attach(request: &Value) -> bool {
     request["command"] == "attach"
+}
+
+/// Whether a start request launches without debugging (`noDebug: true`, #1404).
+pub(super) fn is_no_debug(request: &Value) -> bool {
+    request["command"] == "launch"
+        && request["arguments"].get("noDebug").and_then(Value::as_bool) == Some(true)
 }
 
 /// `disconnect`, ending the debuggee only when the session launched it.

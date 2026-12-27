@@ -1114,6 +1114,10 @@ struct ServerRestarts {
     gave_up: std::collections::HashSet<ClientKey>,
     /// When each framework server, which restarts by itself, last did so.
     framework_attempts: HashMap<(ClientKey, String), Vec<std::time::Instant>>,
+    /// Framework servers that used up their own [`MAX_RESTARTS`]: no probe
+    /// for another server starts them again until the root's servers are
+    /// restarted.
+    framework_gave_up: std::collections::HashSet<(ClientKey, String)>,
     /// Servers that never answered `initialize` for a root. They are not
     /// started there again until the root's servers are restarted, since
     /// each attempt holds the worker loop for the whole time limit.
