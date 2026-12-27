@@ -508,6 +508,9 @@ impl WorkerState {
                     key.1.display()
                 ));
             } else {
+                self.restarts
+                    .framework_gave_up
+                    .insert((key.clone(), managed.name.clone()));
                 self.report_gave_up(&format!(
                     "{} stopped {MAX_RESTARTS} times in 10 minutes; leaving it off until the language servers restart",
                     managed.name
@@ -659,6 +662,10 @@ impl WorkerState {
         self.restarts.gave_up.remove(key);
         self.restarts.unanswered.retain(|(k, _)| k != key);
         self.restarts.attempts.remove(key);
+        self.restarts
+            .framework_attempts
+            .retain(|(k, _), _| k != key);
+        self.restarts.framework_gave_up.retain(|(k, _)| k != key);
         self.publish_running_servers();
         names
     }
@@ -931,7 +938,10 @@ impl WorkerState {
                 .configs_for_root_within(key.0, &key.1, owner)
                 .into_iter()
                 .filter(|(c, _)| {
-                    !running_names.contains(c.name) && self.eslint_allowed(c.name, &key.1)
+                    let gave_up = (key.clone(), c.name.to_string());
+                    !running_names.contains(c.name)
+                        && !self.restarts.framework_gave_up.contains(&gave_up)
+                        && self.eslint_allowed(c.name, &key.1)
                 })
                 .map(|(c, additive)| (c.with_user_args(), additive))
                 .collect::<Vec<_>>();

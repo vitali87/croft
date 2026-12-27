@@ -5611,8 +5611,15 @@ fn a_late_installed_server_that_never_initializes_is_left_off() {
         std::fs::read_to_string(&ruff_log).is_ok_and(|s| s.contains("textDocument/didChange"))
     });
 
-    // A server that does answer still starts, and gets the open file.
+    // One that kept stopping is not started by a probe for another (#2276).
     install_wrapper(&ty_bin, &python, &[&script, &ty_log]);
+    let gave_up = (key.clone(), String::from("fake-ty"));
+    state.restarts.framework_gave_up.insert(gave_up.clone());
+    handle.block_on(state.probe_installed_servers(Language::PYTHON));
+    assert_eq!(names(&state), vec!["fake-ruff"]);
+    state.restarts.framework_gave_up.remove(&gave_up);
+
+    // A server that does answer still starts, and gets the open file.
     handle.block_on(state.probe_installed_servers(Language::PYTHON));
     assert_eq!(names(&state), vec!["fake-ty", "fake-ruff"]);
     crate::test_budget::await_spawned(Duration::from_secs(5), "ty didOpen", || {

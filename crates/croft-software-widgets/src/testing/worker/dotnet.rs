@@ -32,3 +32,34 @@ pub(super) fn run_dotnet<S: AsRef<std::ffi::OsStr>>(
     let cmd = dotnet_cmd(root, args);
     run_streaming(tx, cmd, one(crate::testing::dotnet::parse_result_line))
 }
+
+/// Run the one test `name`. A run can take in more than that test, so how it
+/// went is that test's own outcome, and the next run is tried until one
+/// reports it.
+pub(super) fn run_dotnet_case(tx: &EpochTx, root: &Path, name: &str) -> Option<bool> {
+    let frameworks = crate::testing::dotnet::frameworks(root);
+    let runs = crate::testing::dotnet::one_runs(name, frameworks);
+    run_dotnet_case_cmds(tx, runs.iter().map(|args| dotnet_cmd(root, args)), name)
+}
+
+pub(super) fn run_dotnet_case_cmds(
+    tx: &EpochTx,
+    cmds: impl Iterator<Item = Command>,
+    name: &str,
+) -> Option<bool> {
+    let mut exited_ok = false;
+    for cmd in cmds {
+        let mut passed = None;
+        exited_ok = run_streaming(tx, cmd, |line| {
+            let case = crate::testing::dotnet::parse_result_line(line);
+            if let Some(case) = case.as_ref().filter(|case| case.name == name) {
+                passed = Some(passed.unwrap_or(true) && case.status != TestStatus::Failed);
+            }
+            case.into_iter().collect()
+        })?;
+        if passed.is_some() {
+            return passed;
+        }
+    }
+    Some(exited_ok)
+}
