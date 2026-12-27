@@ -260,7 +260,7 @@ impl App {
             .into_iter()
             .flatten()
             .flatten()
-            .map(|e| (e.metadata().and_then(|meta| meta.modified()).ok(), e.path()))
+            .map(|e| (Self::codeql_source_added(&e.path()), e.path()))
             .collect();
         extracted.sort_by(|a, b| b.cmp(a));
         let extracted = extracted.into_iter().map(|(_, path)| path);
