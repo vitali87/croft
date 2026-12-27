@@ -1494,12 +1494,14 @@ fn build(ctx: &Context) -> Built {
     app.lsp.manager = None;
     app.session.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
-    let quiet = PtyTerminal::new_running(
+    let mut quiet = PtyTerminal::new_running(
         "/bin/sh",
         &[String::from("-c"), String::from("exec sleep 600")],
         &root,
     )
     .unwrap();
+    // It stands in for the shell, so a new root still types its `cd`.
+    quiet.act_as_shell_for_test();
     let shell = std::mem::replace(&mut app.terminals[0], quiet);
     app.clipboard_reader = || Some(String::from("CLIP"));
     crate::clipboard::test_clip::mock_write("CLIP");

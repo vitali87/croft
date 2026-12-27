@@ -116,9 +116,10 @@ pub struct DapTransport {
     pub incoming: Receiver<Value>,
     /// What the teardown on drop needs from the wire, shared with the reader.
     teardown: Arc<(Mutex<Teardown>, Condvar)>,
-    /// Whether the server this connects to is proven to be the process croft
-    /// spawned. Always false without `prove_listener`.
-    pub listener_proven: bool,
+    /// The process group of the server croft spawned, once it is proven to
+    /// hold the other end of this connection. Always `None` for a stdio
+    /// adapter and when no proof was asked for.
+    pub proven_server: Option<u32>,
 }
 
 /// What the reader and `send` have seen that decides how a dropped
@@ -234,7 +235,7 @@ impl DapTransport {
             seq: AtomicI64::new(0),
             incoming: rx,
             teardown,
-            listener_proven: false,
+            proven_server: None,
         })
     }
 
@@ -244,10 +245,9 @@ impl DapTransport {
     /// discarded (DAP rides the socket); croft retries the connect for a
     /// short window while the server binds its port.
     ///
-    /// With `prove_listener`, the connect waits for the server to say on its
-    /// stdout that it listens on `port`, and
-    /// [`listener_proven`](Self::listener_proven) tells whether it did: any
-    /// other local process could have taken the port first.
+    /// With `prove_listener`, [`proven_server`](Self::proven_server) tells
+    /// whether the spawned server holds the other end of the connection: any
+    /// other local process could have taken the port.
     pub fn connect_tcp_server(
         program: &str,
         args: &[String],
@@ -262,11 +262,7 @@ impl DapTransport {
         cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(if prove_listener {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdout(Stdio::null())
             .stderr(Stdio::null());
         // js-debug spawns the debuggee with a bare `node`, so when croft resolved
         // node outside PATH (nvm/fnm/etc.) its directory must be on the server's
@@ -290,25 +286,35 @@ impl DapTransport {
                 Ok(())
             });
         }
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawning debug server `{program}`"))?;
-        let listener_proven = child
-            .stdout
-            .take()
-            .is_some_and(|stdout| says_it_listens(stdout, port));
-        let stream = connect_with_retry(host, port)?;
-        let mut transport = Self::from_stream(stream, Some(child))?;
-        transport.listener_proven = listener_proven;
-        Ok(transport)
+        // The server leads the process group `setsid` gave it.
+        let group = prove_listener.then(|| child.id());
+        Self::connect_proven(host, port, group, Some(child))
     }
 
     /// Connect to an already-running DAP debug server over TCP, owning no child
     /// process. vscode-js-debug's child sessions reuse the parent's server, so
     /// the child transport just opens a second socket to the same `host:port`.
-    pub fn connect_tcp(host: &str, port: u16) -> Result<DapTransport> {
+    /// With `server`, [`proven_server`](Self::proven_server) tells whether
+    /// that process group is behind this connection too.
+    pub fn connect_tcp(host: &str, port: u16, server: Option<u32>) -> Result<DapTransport> {
+        Self::connect_proven(host, port, server, None)
+    }
+
+    fn connect_proven(
+        host: &str,
+        port: u16,
+        server: Option<u32>,
+        child: Option<Child>,
+    ) -> Result<DapTransport> {
         let stream = connect_with_retry(host, port)?;
-        Self::from_stream(stream, None)
+        let proven =
+            server.filter(|group| crate::proc::peer::group_holds_other_end(*group, &stream));
+        let mut transport = Self::from_stream(stream, child)?;
+        transport.proven_server = proven;
+        Ok(transport)
     }
 
     /// Connect to a DAP server something else already started (#1417), once
@@ -339,7 +345,7 @@ impl DapTransport {
             seq: AtomicI64::new(0),
             incoming: rx,
             teardown,
-            listener_proven: false,
+            proven_server: None,
         })
     }
 
@@ -491,31 +497,6 @@ fn connect_with_retry(host: &str, port: u16) -> Result<std::net::TcpStream> {
     ))
 }
 
-/// Whether a debug server announces on its `stdout`, within a few seconds,
-/// that it listens on `port`: "Debug server listening at 127.0.0.1:4711" from
-/// js-debug, "DAP server listening at: 127.0.0.1:4711" from delve. Only the
-/// process that bound the port says so. The rest of the output is read and
-/// dropped, so the server never blocks on it or gets a broken pipe.
-fn says_it_listens(stdout: impl Read + Send + 'static, port: u16) -> bool {
-    use std::io::BufRead;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let end = format!(":{port}");
-        let mut tx = Some(tx);
-        for line in std::io::BufReader::new(stdout).split(b'\n') {
-            let Ok(line) = line else { return };
-            let line = String::from_utf8_lossy(&line);
-            if line.contains("listening at") && line.trim_end().ends_with(&end) {
-                // Dropped once used, and with the output's end.
-                if let Some(tx) = tx.take() {
-                    let _ = tx.send(());
-                }
-            }
-        }
-    });
-    rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
-}
-
 /// One connect attempt per resolved address of `host:port`, each bounded by
 /// a short timeout; the first that answers wins, else the last error.
 fn connect_once(host: &str, port: u16) -> Result<std::net::TcpStream> {
@@ -644,17 +625,28 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// #1032: only the server that bound the port says it listens on it.
+    /// #1032: another local process can take the debug server's port before
+    /// the server binds it, or once the server let it go. The connection then
+    /// works, but it proves nothing.
     #[test]
-    fn a_debug_server_proves_its_listener_by_announcing_the_port() {
-        let says = |text: &'static str| says_it_listens(text.as_bytes(), 4711);
-        assert!(says("Debug server listening at 127.0.0.1:4711\nmore\n"));
-        assert!(says("note\nDAP server listening at: 127.0.0.1:4711\r\n"));
-        assert!(!says("DAP server listening at: 127.0.0.1:47110\n"));
-        assert!(!says(
-            "couldn't start listener: listen tcp 127.0.0.1:4711: bind: address already in use\n"
-        ));
-        assert!(!says(""));
+    fn a_connection_another_process_accepted_does_not_prove_the_debug_server() {
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = squatter.local_addr().unwrap().port();
+        let accepted = std::thread::spawn(move || squatter.accept().unwrap());
+        // The server says it listens, then gives the port up.
+        let says = format!("echo Debug server listening at 127.0.0.1:{port}; exec sleep 60");
+        let transport = DapTransport::connect_tcp_server(
+            "/bin/sh",
+            &[String::from("-c"), says],
+            std::path::Path::new("/"),
+            "127.0.0.1",
+            port,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(transport.proven_server, None);
+        drop(accepted.join().unwrap());
     }
 
     /// #1417: direct attach tries every resolved address (`localhost` reaches an

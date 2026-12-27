@@ -1726,10 +1726,17 @@ fn a_terminal_request_belongs_to_the_launched_child_that_sent_it() {
     let _parent = listener.accept().unwrap();
     session.js_server = Some((String::from("127.0.0.1"), port));
     session.terminal_root = Some(PathBuf::from("/work"));
+    // SAFETY: getpgrp only reads this process's own group.
+    let this_group = unsafe { libc::getpgrp() }.cast_unsigned();
+    session.transport.proven_server = Some(this_group);
     let open = |session: &mut DapSession, request: &str| {
-        session.open_child_session(&json!({"request": request}), None);
+        // Accepted while croft looks who is there.
+        let (stream, _) = std::thread::scope(|scope| {
+            let accepted = scope.spawn(|| listener.accept().unwrap());
+            session.open_child_session(&json!({"request": request}), None);
+            accepted.join().unwrap()
+        });
         session.child_polled = session.child_number;
-        let (stream, _) = listener.accept().unwrap();
         let mut reader = std::io::BufReader::new(stream);
         let init = read_dap_message(&mut reader).expect("croft's initialize");
         read_dap_message(&mut reader).expect("croft's start request");
@@ -1764,6 +1771,14 @@ fn a_terminal_request_belongs_to_the_launched_child_that_sent_it() {
     let reply = read_dap_message(&mut second).expect("the attached child is declined");
     assert_eq!(reply["request_seq"], 7);
     assert_eq!(reply["success"], false);
+
+    // So does a launched one on a port that is no longer the server's.
+    session.transport.proven_server = Some(i32::MAX.cast_unsigned());
+    let (_stranger, supported) = open(&mut session, "launch");
+    assert_eq!(supported, false);
+    session.handle_message(ask.clone(), true, &mut events);
+    assert!(events.is_empty());
+    session.transport.proven_server = Some(this_group);
 
     // Neither does one replaced while its messages were being handled.
     let (_third, _) = open(&mut session, "launch");
