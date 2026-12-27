@@ -4,44 +4,6 @@
 
 use super::*;
 
-/// How long an extraction whose archive has changed stays after a croft last
-/// opened it. Long enough that no window, tab or link still counts on it.
-const OLD_SOURCE_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
-
-/// A lock on one extracted database source in croft's cache, shared by every
-/// croft that has it open: however long that lasts, it is not deleted. It is
-/// on the folder itself and goes with the process.
-pub(in crate::app) struct SourceHold {
-    _folder: std::fs::File,
-}
-
-impl SourceHold {
-    /// Keep the extraction `root` is, or lies in, and note that it was opened
-    /// now. `None` for a folder that is not in the cache. Reads the disk.
-    pub(in crate::app) fn keep(root: &Path) -> Option<Self> {
-        let folder = std::fs::File::open(Self::extraction_of(root)?).ok()?;
-        let _ = folder.set_modified(std::time::SystemTime::now());
-        folder.try_lock_shared().ok()?;
-        Some(Self { _folder: folder })
-    }
-
-    /// Take the extraction at `path` for its deletion, unless a croft has it
-    /// open or opened it lately.
-    fn take_unused(path: &Path) -> Option<Self> {
-        let folder = std::fs::File::open(path).ok()?;
-        folder.try_lock().ok()?;
-        let opened = folder.metadata().ok()?.modified().ok()?;
-        (opened.elapsed().ok()? > OLD_SOURCE_KEPT_FOR).then_some(Self { _folder: folder })
-    }
-
-    fn extraction_of(root: &Path) -> Option<PathBuf> {
-        let cache = App::codeql_source_cache_dir().canonicalize().ok()?;
-        let root = root.canonicalize().ok()?;
-        let name = root.strip_prefix(&cache).ok()?.components().next()?;
-        Some(cache.join(name))
-    }
-}
-
 impl App {
     /// The four places a CodeQL database comes from, in a picker whose rows
     /// run the matching side-bar action.
@@ -104,6 +66,8 @@ impl App {
 
     /// Source discovery and archive extraction may touch the same slow
     /// mount as the incoming folder. Both run on the workspace worker.
+    /// An extraction stays when its archive changes: it may be open in another
+    /// window, or through a link, which nothing here can rule out.
     pub(in crate::app) fn prepare_codeql_source(
         db: &crate::codeql_db::DbEntry,
     ) -> Result<PathBuf, String> {
@@ -140,49 +104,10 @@ impl App {
                         }
                     }
                 }
-                let prefix = crate::codeql_db::source_cache_prefix(&db.path);
-                Self::drop_old_sources(&cache, &prefix, &dest);
                 dest
             }
         };
         Ok(folder.canonicalize().unwrap_or(folder))
-    }
-
-    /// Delete the extractions of a database other than `current`, once
-    /// unused for [`OLD_SOURCE_KEPT_FOR`]: their archive has changed since.
-    fn drop_old_sources(cache: &Path, prefix: &str, current: &Path) {
-        // Only folders of the cache itself: what a link in it leads to is
-        // not croft's to remove.
-        let unused: Vec<_> = cache
-            .canonicalize()
-            .and_then(std::fs::read_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|old| {
-                old.file_name().to_string_lossy().starts_with(prefix)
-                    && current.file_name() != Some(&old.file_name())
-                    && old.file_type().is_ok_and(|kind| kind.is_dir())
-            })
-            .filter_map(|old| Some((SourceHold::take_unused(&old.path())?, old.path())))
-            .collect();
-        if unused.is_empty() {
-            return;
-        }
-        let _ = std::thread::Builder::new()
-            .name(String::from("remove-folders"))
-            .spawn(move || {
-                for (_hold, path) in unused {
-                    // Under another name first: cut short, what is left must
-                    // not pass for the whole source. A later run removes it.
-                    let mut away = path.clone().into_os_string();
-                    away.push(".outdated");
-                    let away = PathBuf::from(away);
-                    if std::fs::rename(&path, &away).is_ok() {
-                        let _ = std::fs::remove_dir_all(away);
-                    }
-                }
-            });
     }
 }
 

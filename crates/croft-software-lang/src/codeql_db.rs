@@ -267,8 +267,7 @@ pub fn source_cache_name(db: &Path, zip: &Path) -> String {
 }
 
 /// The part of [`source_cache_name`] shared by every extraction of the
-/// database at `db`, whatever its archive: older ones are found and
-/// removed by it.
+/// database at `db`, whatever its archive.
 pub fn source_cache_prefix(db: &Path) -> String {
     use sha2::Digest;
     let canon = db.canonicalize().unwrap_or_else(|_| db.to_path_buf());

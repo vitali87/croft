@@ -7,7 +7,6 @@ use super::*;
 use crate::jobs::{Latest, Poll};
 use crate::python_env::FolderPython;
 use crate::widgets::file_tree::RootListing;
-use codeql::SourceHold;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
@@ -66,7 +65,6 @@ enum Save {
 pub(super) struct Prepared {
     primary: Option<Primary>,
     extra: Vec<(RootListing, FolderPython)>,
-    source_holds: Vec<(PathBuf, SourceHold)>,
     /// Folders that are there but could not be read.
     unreadable: Vec<String>,
     save: Save,
@@ -164,12 +162,8 @@ impl Current {
         // then shows as newer than what was read.
         let mut watch =
             crate::config_sync::ConfigWatch::new(config_watch_paths(&self.settings_chain));
-        let mut source_holds = Vec::new();
         let primary = if let Some(path) = new_root {
             check()?;
-            if let Some(hold) = SourceHold::keep(&path) {
-                source_holds.push((path.clone(), hold));
-            }
             if !path.is_dir() {
                 if workspace_file.is_some() {
                     return Err(format!("Workspace file: missing folder {}", path.display()));
@@ -216,7 +210,6 @@ impl Current {
         let mut unreadable = Vec::new();
         for path in folders {
             check()?;
-            let hold = SourceHold::keep(&path);
             let listing =
                 match RootListing::read(path.clone(), Some(self.roots.primary()), &self.exclude) {
                     Ok(folder) => folder,
@@ -251,7 +244,6 @@ impl Current {
             }
             if self.roots.add(listing.path.clone()) {
                 let python = python(&listing.path);
-                source_holds.extend(hold.map(|hold| (listing.path.clone(), hold)));
                 extra.push((listing, python));
             } else if adding {
                 return Err(String::from("Folder is already in the workspace"));
@@ -266,7 +258,6 @@ impl Current {
         Ok(Prepared {
             primary,
             extra,
-            source_holds,
             // The live set is not the whole one while a folder is missing.
             save: if exact && unreadable.is_empty() {
                 Save::Exact
@@ -368,33 +359,12 @@ impl App {
         if crate::startup_gate::first_frame_pending() {
             return false;
         }
-        self.poll_launch_hold();
         let result = match self.workspace_loader.poll() {
             Poll::Pending => return false,
             Poll::Died => Err(String::from("Workspace loader stopped")),
             Poll::Done(outcome) => outcome,
         };
         self.finish_workspace_load(result)
-    }
-
-    /// Take the hold on the root croft was launched in, if it is an extracted
-    /// source and still the root.
-    fn poll_launch_hold(&mut self) {
-        let Some(job) = self.launch_hold.take() else {
-            return;
-        };
-        let (root, hold) = match job.poll() {
-            Poll::Pending => {
-                self.launch_hold = Some(job);
-                return;
-            }
-            Poll::Died => return,
-            Poll::Done(done) => done,
-        };
-        if self.workspace_root() != root {
-            return;
-        }
-        self.source_holds.extend(hold.map(|hold| (root, hold)));
     }
 
     pub(super) fn finish_workspace_load(&mut self, result: Result<Prepared, String>) -> bool {
@@ -445,7 +415,6 @@ impl App {
             self.saved_folders = None;
             self.fs_watch.seed_folder(&primary.tree, true);
             self.workspace_file = primary.workspace_file;
-            self.source_holds.clear();
             shell_synced = self.apply_workspace_root(
                 primary.tree,
                 primary.ledger,
@@ -462,7 +431,6 @@ impl App {
             self.tree.exclude = crate::search::PathFilter::excluding(&self.files_exclude);
             primary.settings
         });
-        self.source_holds.extend(ready.source_holds);
         let count = ready.extra.len();
         for (listing, python) in ready.extra {
             self.fs_watch.seed_folder(&listing, false);
