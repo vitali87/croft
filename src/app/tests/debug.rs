@@ -7346,6 +7346,42 @@ fn dap_run_in_terminal_spawns_interactive_terminal_and_replies_with_pid() {
     }
 }
 
+/// #1032: a program whose adapter did not end it after Stop, as when its
+/// connection broke, is ended by croft once the grace period is over.
+#[test]
+fn stopping_ends_a_terminal_program_its_adapter_left_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut open = |label: &str| {
+        let term =
+            PtyTerminal::new_running_with_env("cat", &[], tmp.path(), &[], Some(label.to_string()))
+                .unwrap();
+        let uid = term.uid();
+        app.terminals.push(term);
+        uid
+    };
+    let (debugged, other) = (open("debugged"), open("other"));
+    let mut session = stub_member(false);
+    session.terminal_panes.push(debugged);
+    app.debug.sessions.push("Ask", session);
+    app.debug_stop();
+    let exited = |app: &mut App, uid: u64| {
+        let term = app.terminals.iter_mut().find(|t| t.uid() == uid).unwrap();
+        term.poll_exit();
+        term.has_exited()
+    };
+    let now = std::time::Instant::now();
+    app.end_leftover_terminals(now);
+    assert!(!exited(&mut app, debugged), "the adapter gets its time");
+    app.end_leftover_terminals(now + crate::app::debugger::TERMINAL_END_GRACE);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(750),
+        "the program to be ended",
+        || exited(&mut app, debugged),
+    );
+    assert!(!exited(&mut app, other), "no other pane is touched");
+}
+
 /// #1032: a compound's later members add their terminals without taking the
 /// keyboard from the member the debugger shows.
 #[test]

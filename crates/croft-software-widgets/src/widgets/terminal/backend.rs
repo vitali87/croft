@@ -53,6 +53,14 @@ impl PtyTerminal {
         self.exit.is_some()
     }
 
+    /// End the program this pane runs, if it still does. The pane stays, with
+    /// its output.
+    pub fn end_program(&mut self) {
+        if self.exit.is_none() {
+            self.backend.end();
+        }
+    }
+
     /// Whether this is a `new_running` program pane rather than a shell.
     pub fn is_run_pane(&self) -> bool {
         self.run_pane

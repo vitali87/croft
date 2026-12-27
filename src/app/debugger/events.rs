@@ -29,6 +29,7 @@ impl App {
     /// the session down when the debuggee exits.
     pub fn poll_dap(&mut self) -> bool {
         use crate::dap::session::{DapEvent, SessionPhase};
+        self.end_leftover_terminals(std::time::Instant::now());
         if self.debug.sessions.is_empty() {
             return false;
         }
@@ -592,6 +593,9 @@ impl App {
             session.respond_run_in_terminal(&req, Err("Debug session ended"));
             return;
         }
+        if !session.awaits_terminal(&req) {
+            return;
+        }
         let Some((program, args)) = req.args.split_first() else {
             session.respond_run_in_terminal(&req, Err("Missing terminal program"));
             return;
@@ -612,7 +616,16 @@ impl App {
                 } else {
                     "Debugging"
                 };
-                session.respond_run_in_terminal(&req, Ok(pid));
+                if !session.respond_run_in_terminal(&req, Ok(pid)) {
+                    // Nothing is left to debug the program or to stop it.
+                    // Dropping the pane ends it.
+                    drop(term);
+                    self.status = String::from("The debugger went away before its terminal opened");
+                    return;
+                }
+                if let Some(session) = self.debug.sessions.get_mut(session_index) {
+                    session.terminal_panes.push(term.uid());
+                }
                 self.show_debug_terminal(term, focus_terminal);
                 if focus_terminal {
                     self.terminal_status(format!("{verb} in terminal: {label}"));
@@ -623,6 +636,23 @@ impl App {
                 session.respond_run_in_terminal(&req, Err(&msg));
                 self.debug_console_push(msg.clone());
                 self.status = msg;
+            }
+        }
+    }
+
+    /// End the programs still running in the terminals of stopped sessions
+    /// whose time is up at `now`.
+    pub(in crate::app) fn end_leftover_terminals(&mut self, now: std::time::Instant) {
+        let ending = &mut self.debug.ending_terminals;
+        if ending.is_empty() {
+            return;
+        }
+        let (due, later) = ending.iter().partition(|(_, at)| *at <= now);
+        *ending = later;
+        let due: Vec<(u64, std::time::Instant)> = due;
+        for term in &mut self.terminals {
+            if due.iter().any(|(pane, _)| *pane == term.uid()) {
+                term.end_program();
             }
         }
     }
