@@ -1425,6 +1425,49 @@ fn cmd_p_index_refreshes_after_a_new_file_lands_on_disk() {
     );
 }
 
+/// #3304: Quick Open lists a file made while the index of a large workspace is
+/// still being rebuilt, and keeps it when a rebuild that missed it lands.
+#[test]
+fn quick_open_lists_a_new_file_before_the_rebuild_ends() {
+    use crate::jobs::{Job, Start};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("alpha.rs"), b"").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let wait = std::time::Duration::from_secs(10);
+    crate::test_budget::await_spawned(wait, "the watcher and the first index", || {
+        app.drain_fs_events();
+        app.fs_watch.watcher_installed() && app.file_finder_index.is_some()
+    });
+    app.open_file_finder();
+    // A rebuild that takes long, and began before the file was made.
+    let old = crate::file_index::build_file_index(&root);
+    let (land, landed) = std::sync::mpsc::channel::<()>();
+    let slow = Job::spawn("file-index", Start::Now, move || {
+        let _ = landed.recv();
+        old
+    });
+    app.file_finder_index_job = Some(slow.unwrap());
+
+    std::fs::write(root.join("beta.rs"), b"").unwrap();
+    let listed = |app: &App| {
+        let finder = app.file_finder.as_ref().unwrap();
+        finder.entries.iter().any(|e| e.rel == "beta.rs")
+    };
+    crate::test_budget::await_spawned(wait, "the new file to be listed", || {
+        app.drain_fs_events();
+        listed(&app)
+    });
+    assert!(app.file_finder_index_dirty, "the slow rebuild still runs");
+
+    land.send(()).unwrap();
+    crate::test_budget::await_spawned(wait, "both rebuilds to land", || {
+        app.poll_file_finder_index();
+        assert!(listed(&app), "the rebuild that missed it dropped it");
+        app.file_finder_index_job.is_none()
+    });
+}
+
 /// #2618: a Go to File index rebuild asked for while another was running
 /// still runs when the running one crashes, instead of waiting for the next
 /// file change.

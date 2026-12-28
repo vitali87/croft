@@ -1768,6 +1768,7 @@ impl App {
         if drain.dirs_changed {
             self.refresh_git_status_debounced();
             if drain.finder_relevant {
+                self.add_new_files_to_finder_index(drain.created_files.union(&drain.moved_in));
                 self.kick_file_finder_index_rebuild();
             }
         }
@@ -2586,6 +2587,7 @@ impl App {
     /// the LSP project-root bound.
     pub(super) fn sync_workspace_fanout(&mut self) {
         self.file_finder_index = None;
+        self.file_finder_new = Default::default();
         self.file_finder = None;
         self.kick_file_finder_index_rebuild();
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();

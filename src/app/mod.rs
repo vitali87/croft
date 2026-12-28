@@ -3673,6 +3673,9 @@ pub struct App {
     /// crashed (#2618), so a long-running rebuild (multi-GB monorepo) can
     /// never miss a later FS event that landed mid-walk.
     file_finder_index_dirty: bool,
+    /// New files on their way into that index ahead of the rebuild they
+    /// started (#3304).
+    file_finder_new: search::NewFiles,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -4885,6 +4888,7 @@ impl App {
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
+            file_finder_new: search::NewFiles::default(),
             quick_suggestions: !built.disable_quick_suggestions,
             word_suggestions: crate::word_suggest::WordSuggestions::from_pref(
                 &built.word_based_suggestions,

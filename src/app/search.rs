@@ -32,6 +32,22 @@ pub(super) fn is_search_editor_tab(path: Option<&Path>) -> bool {
 /// notice names (#2618).
 pub(super) const FILE_INDEX_THREAD: &str = "file-index";
 
+/// New files Quick Open's index is yet to hold (#3304). A rebuild of a large
+/// workspace takes many seconds, so they are looked up one by one meanwhile.
+#[derive(Default)]
+pub(super) struct NewFiles {
+    /// The files no lookup has taken yet.
+    waiting: std::collections::HashSet<PathBuf>,
+    /// The files made since the running rebuild began, which it may have
+    /// walked past already.
+    since_rebuild: std::collections::HashSet<PathBuf>,
+    /// The running lookup, which hands back the index it was given with the
+    /// files in it, and that index, for when the lookup dies.
+    lookup: Option<(crate::jobs::Job<FileIndex>, FileIndex)>,
+}
+
+type FileIndex = std::sync::Arc<Vec<crate::file_index::FileEntry>>;
+
 /// A query as the status line quotes it, shortened.
 pub(super) fn header_query_for_status(query: &str) -> String {
     let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
@@ -936,18 +952,105 @@ impl App {
     /// replacing stays, and the queued rebuild still starts, rather than
     /// waiting for the next file change.
     pub(super) fn poll_file_finder_index(&mut self) {
+        self.poll_file_finder_rebuild();
+        if let Some((job, given)) = self.file_finder_new.lookup.as_ref() {
+            let index = match job.poll() {
+                crate::jobs::Poll::Pending => return,
+                crate::jobs::Poll::Done(index) => index,
+                crate::jobs::Poll::Died => given.clone(),
+            };
+            self.file_finder_new.lookup = None;
+            self.set_file_finder_index(index);
+            self.look_up_new_files();
+        }
+    }
+
+    fn set_file_finder_index(&mut self, index: FileIndex) {
+        let known = self.file_finder_index.replace(index.clone());
+        // A save of a file it lists changes nothing.
+        if self.file_finder.is_none() || known.is_some_and(|k| std::sync::Arc::ptr_eq(&k, &index)) {
+            return;
+        }
+        let visible = self.without_project_excludes(index);
+        if let Some(finder) = self.file_finder.as_mut() {
+            finder.replace_entries(visible);
+        }
+    }
+
+    /// Have Quick Open list `files` ahead of the rebuild they start (#3304).
+    pub(super) fn add_new_files_to_finder_index<'a>(
+        &mut self,
+        files: impl Iterator<Item = &'a PathBuf>,
+    ) {
+        let roots = &self.roots;
+        let files: Vec<PathBuf> = files
+            .filter(|file| {
+                roots
+                    .owning_root(file)
+                    .is_some_and(|root| !crate::file_index::is_noise_path_under_root(file, root))
+            })
+            .cloned()
+            .collect();
+        let new = &mut self.file_finder_new;
+        if self.file_finder_index_job.is_some() {
+            new.since_rebuild.extend(files.iter().cloned());
+        }
+        // Before the first index lands there is none to add them to.
+        if self.file_finder_index.is_some() {
+            new.waiting.extend(files);
+            self.look_up_new_files();
+        }
+    }
+
+    /// Look up the waiting files, unless a lookup is running: it starts the
+    /// next one when it ends.
+    fn look_up_new_files(&mut self) {
+        let Some(index) = self.file_finder_index.clone() else {
+            return;
+        };
+        if self.file_finder_new.lookup.is_none() {
+            self.look_up_new_files_for(index);
+        }
+    }
+
+    fn look_up_new_files_for(&mut self, index: FileIndex) {
+        let files = std::mem::take(&mut self.file_finder_new.waiting);
+        if files.is_empty() {
+            return self.set_file_finder_index(index);
+        }
+        let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
+        let given = index.clone();
+        let job = crate::jobs::Job::spawn(FILE_INDEX_THREAD, crate::jobs::Start::Now, move || {
+            match crate::file_index::index_with_files(&index, &roots, files) {
+                Some(more) => std::sync::Arc::new(more),
+                None => index,
+            }
+        });
+        match job {
+            Ok(job) => self.file_finder_new.lookup = Some((job, given)),
+            // The rebuild finds them.
+            Err(_) => self.set_file_finder_index(given),
+        }
+    }
+
+    fn poll_file_finder_rebuild(&mut self) {
         let Some(job) = self.file_finder_index_job.as_ref() else {
             return;
         };
         match job.poll() {
             crate::jobs::Poll::Pending => return,
             crate::jobs::Poll::Done(entries) => {
-                let arc = std::sync::Arc::new(entries);
-                self.file_finder_index = Some(arc.clone());
-                let visible = self.without_project_excludes(arc);
-                if let Some(finder) = self.file_finder.as_mut() {
-                    finder.replace_entries(visible);
+                let index = std::sync::Arc::new(entries);
+                // Files made while it walked go in before it is shown, or
+                // they would go missing until the next rebuild. A running
+                // lookup is for the index this one replaces.
+                let new = &mut self.file_finder_new;
+                new.lookup = None;
+                new.waiting = std::mem::take(&mut new.since_rebuild);
+                if self.file_finder_index.is_none() {
+                    self.file_finder_index = Some(index.clone());
                 }
+                self.look_up_new_files_for(index);
             }
             crate::jobs::Poll::Died => {}
         }
@@ -971,6 +1074,7 @@ impl App {
             return;
         }
         self.file_finder_index_dirty = false;
+        self.file_finder_new.since_rebuild.clear();
         let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
         let job = crate::jobs::Job::spawn(FILE_INDEX_THREAD, crate::jobs::Start::Now, move || {
             crate::file_index::build_multi_file_index(&roots)
