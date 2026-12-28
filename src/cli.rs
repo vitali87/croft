@@ -24,7 +24,7 @@ use commands::*;
 #[cfg(test)]
 pub(crate) use cross::CROSS_TARGETS;
 use cross::*;
-use extension::*;
+use extension::extension;
 use git_editor::*;
 use hook::*;
 use keys::*;

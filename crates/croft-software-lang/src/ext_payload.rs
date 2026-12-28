@@ -185,7 +185,7 @@ pub fn payload_for_test(files: &[(&str, &[u8])]) -> (Payload, Vec<u8>) {
     for (path, body) in files {
         let mut header = tar::Header::new_gnu();
         header.set_size(body.len() as u64);
-        header.set_mode(0o644);
+        header.set_mode(0o600);
         header.set_cksum();
         tar.append_data(&mut header, path, *body).unwrap();
     }

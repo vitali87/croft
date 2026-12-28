@@ -1,7 +1,11 @@
 //! `croft extension`: an extension as a file, for a machine that cannot reach
 //! croft's extension index.
 
-use super::*;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+
+use super::ExtensionAction;
 
 /// `croft extension bundle|install`. Each says where the result is.
 pub(super) fn extension(action: ExtensionAction) -> Result<()> {

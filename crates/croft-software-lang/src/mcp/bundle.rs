@@ -39,7 +39,7 @@ impl Parts {
         let mut add = |name: &str, body: &[u8]| {
             let mut header = tar::Header::new_gnu();
             header.set_size(body.len() as u64);
-            header.set_mode(0o644);
+            header.set_mode(0o600);
             tar.append_data(&mut header, name, body)
         };
         add(INDEX, &self.index)?;
