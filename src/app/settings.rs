@@ -2060,10 +2060,17 @@ impl App {
         for revoked in old.mcp_consented.difference(&p.mcp_consented) {
             self.consented_extensions.remove(revoked);
         }
-        for granted in p.mcp_consented.difference(&old.mcp_consented) {
-            self.consented_extensions.insert(granted.clone());
-            self.remember_manifest(granted);
-        }
+        let granted: std::collections::BTreeSet<String> = p
+            .mcp_consented
+            .difference(&old.mcp_consented)
+            .cloned()
+            .collect();
+        self.consented_manifests
+            .extend(crate::mcp::registry::manifest_sha256s_in_dir(
+                &self.config_dir,
+                &granted,
+            ));
+        self.consented_extensions.extend(granted);
     }
 }
 

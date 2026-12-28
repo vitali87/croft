@@ -62,6 +62,11 @@ fn a_replaced_manifest_asks_for_consent_again() {
     app.close_input_prompt();
     app.run_extension_command("tconsent.go");
     assert!(asks_for_consent(&app), "cancelling allowed nothing");
+
+    // Back to one that was allowed before: the prompt showed the third.
+    replace("/bin/second");
+    app.submit_input_prompt();
+    assert!(asks_for_consent(&app) && title(&app).contains("/bin/second"));
 }
 
 /// First-run MCP consent gate (#485 review) and settings-reload sync (#2920):

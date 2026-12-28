@@ -74,20 +74,26 @@ pub fn available() -> Vec<ExtensionSummary> {
 fn write_into(dir: &Path, id: &str) -> Result<PathBuf> {
     let source = find_source(id).with_context(|| format!("no catalog entry '{id}'"))?;
     let _held = hold_now(dir)?;
-    holds_already(dir, id, source.as_bytes())?;
-    crate::mcp::registry_index::write_manifest(dir, id, source.as_bytes())
+    let body = source.as_bytes();
+    match holds_already(dir, id, body)? {
+        Some(same) => crate::mcp::registry_index::put_manifest(dir, id, same, body),
+        // Nothing the user allowed or disabled is replaced, so settings that
+        // cannot be written do not keep a built-in entry from being added.
+        None => crate::mcp::registry_index::write_manifest(dir, id, body),
+    }
 }
 
-/// Whether `dir` has exactly `body` as the manifest of `id` already. An error
+/// Whether the manifest of `id` in `dir` is exactly `body` already, and `None`
+/// when there is none. An error
 /// when it has one croft may not replace: the user's own, or one that cannot be
 /// read to tell.
-pub(super) fn holds_already(dir: &Path, id: &str, body: &[u8]) -> Result<bool> {
+pub(super) fn holds_already(dir: &Path, id: &str, body: &[u8]) -> Result<Option<bool>> {
     let path = dir.join(id).join("extension.toml");
     match std::fs::read(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {path:?}")),
-        Ok(there) if there == body => Ok(true),
-        Ok(_) if is_removable(dir, id) => Ok(false),
+        Ok(there) if there == body => Ok(Some(true)),
+        Ok(_) if is_removable(dir, id) => Ok(Some(false)),
         Ok(_) => anyhow::bail!(
             "'{id}' is already there as an extension of your own; move {:?} away first",
             dir.join(id)
@@ -181,9 +187,17 @@ pub(super) fn hold(dir: &Path, wait: bool) -> Result<Option<std::fs::File>> {
     }
 }
 
-/// [`hold`] for the UI thread, which does not wait for another croft.
+/// [`hold`] for the UI thread, which does not wait for another croft to finish.
+/// It does try for a moment: a child process croft is just starting shares a
+/// lock already released here until it runs its own program.
 fn hold_now(dir: &Path) -> Result<std::fs::File> {
-    hold(dir, false)?.context("another croft is changing the extensions; try again when it is done")
+    for _ in 0..10 {
+        if let Some(held) = hold(dir, false)? {
+            return Ok(held);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    anyhow::bail!("another croft is changing the extensions; try again when it is done")
 }
 
 /// Remove an added entry's manifest under `dir`, for hermetic testing.
@@ -353,6 +367,26 @@ mod tests {
         assert!(is_catalog_entry("mcp-fetch"));
         assert!(!is_catalog_entry("my-own-ext"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A bundled entry written over another manifest of its id, as one from an
+    /// older croft, does not take over what the user allowed that one to run.
+    #[test]
+    fn a_replaced_catalog_entry_loses_its_consent() {
+        let config = tempfile::tempdir().unwrap();
+        let dir = config.path().join("extensions");
+        let consented = || {
+            let prefs = crate::prefs::Prefs::load(&config.path().join("config.json"));
+            prefs.unwrap().mcp_consented.contains("mcp-time")
+        };
+        std::fs::create_dir_all(dir.join("mcp-time")).unwrap();
+        std::fs::write(dir.join("mcp-time/extension.toml"), "# older").unwrap();
+        crate::prefs::save_mcp_consent_in(config.path(), "mcp-time").unwrap();
+        write_into(&dir, "mcp-time").unwrap();
+        assert!(!consented());
+        crate::prefs::save_mcp_consent_in(config.path(), "mcp-time").unwrap();
+        write_into(&dir, "mcp-time").unwrap();
+        assert!(consented(), "the same manifest again keeps it");
     }
 
     /// Every uv-provisioned catalog server, run at its pinned version, must

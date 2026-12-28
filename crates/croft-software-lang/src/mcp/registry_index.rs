@@ -315,15 +315,25 @@ pub(super) fn install_entry(
     // Held from here on, so an uninstall cannot take the program away before
     // the manifest that names it is there.
     let _held = catalog::hold(dir, true)?;
-    let same = catalog::holds_already(dir, id, body)?;
+    let same = catalog::holds_already(dir, id, body)? == Some(true);
     let placed = program
         .map(|(payload, bytes)| ext_payload::install(store, &parsed, payload, &bytes))
         .transpose()?;
-    let config_dir = dir.parent().context("no config folder")?;
-    let was_disabled = settle_preferences(config_dir, id, same)?;
-    let path = write_manifest(dir, id, body).map_err(|e| {
+    let path = put_manifest(dir, id, same, body)?;
+    if let Some(placed) = placed {
+        placed.keep();
+    }
+    Ok(path)
+}
+
+/// Write `body` as the manifest of `id` with the user's settings ready for it.
+/// `same` when it is there already ([`catalog::holds_already`]).
+pub(super) fn put_manifest(dir: &Path, id: &str, same: bool, body: &[u8]) -> Result<PathBuf> {
+    let was_disabled = settle_preferences(dir, id, same)?;
+    write_manifest(dir, id, body).map_err(|e| {
         // The one that is still there stays off, as the user had it.
         if was_disabled
+            && let Some(config_dir) = dir.parent()
             && let Err(also) = crate::prefs::set_extension_disabled_in(config_dir, id, true)
         {
             return e.context(format!(
@@ -331,11 +341,7 @@ pub(super) fn install_entry(
             ));
         }
         e
-    })?;
-    if let Some(placed) = placed {
-        placed.keep();
-    }
-    Ok(path)
+    })
 }
 
 /// Ready the user's settings for `id`, before its manifest makes it installed
@@ -343,7 +349,8 @@ pub(super) fn install_entry(
 /// it is not disabled any more. Unless it is the `same` manifest again, what the
 /// user allowed the old one to run is forgotten: this one may run another
 /// program under the same id. Returns whether it was disabled.
-fn settle_preferences(config_dir: &Path, id: &str, same: bool) -> Result<bool> {
+fn settle_preferences(dir: &Path, id: &str, same: bool) -> Result<bool> {
+    let config_dir = dir.parent().context("no config folder")?;
     if !same {
         let commands = super::registry::command_ids_of_in_dir(config_dir, id);
         crate::prefs::forget_mcp_tool_fingerprints_in(config_dir, &commands)?;

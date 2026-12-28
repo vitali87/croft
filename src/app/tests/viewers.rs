@@ -3932,6 +3932,7 @@ fn opening_a_file_in_a_viewer_runs_the_tool_on_it_in_a_new_terminal_pane() {
         ],
         extensions: vec!["csv".into()],
         provision: None,
+        manifest_sha256: String::new(),
     };
     app.open_in_viewer(&viewer, &data);
     assert_eq!(app.terminals.len(), before + 1);
@@ -3966,6 +3967,7 @@ fn a_viewer_refuses_a_path_it_cannot_pass_faithfully() {
         args: vec!["-c".into(), "sleep 30".into(), "sh".into(), "{file}".into()],
         extensions: vec!["csv".into()],
         provision: None,
+        manifest_sha256: String::new(),
     };
     let before = app.terminals.len();
     app.open_in_viewer(&viewer, &odd);
@@ -4134,6 +4136,7 @@ extensions = ["csv"]
         args: vec!["-c".into(), "sleep 30".into()],
         extensions: vec!["csv".into(), "tsv".into()],
         provision: None,
+        manifest_sha256: String::new(),
     };
     let before = app.terminals.len();
     app.editor.path = None;

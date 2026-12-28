@@ -2674,7 +2674,7 @@ pub struct App {
     consented_extensions: std::collections::BTreeSet<String>,
     /// The sha256 of the manifest each of those consents is about, or the one
     /// a consent prompt is showing (`has_extension_consent`).
-    consented_manifests: std::collections::BTreeMap<String, Option<String>>,
+    consented_manifests: std::collections::BTreeMap<String, String>,
     /// The config dir this app reads extensions and consent from. Carried
     /// rather than re-derived so a test can point one app at a scratch dir
     /// instead of mutating the process-wide environment, which this repo
@@ -4586,14 +4586,10 @@ impl App {
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
             consented_extensions: built.mcp_consented.clone(),
-            consented_manifests: built
-                .mcp_consented
-                .iter()
-                .map(|id| {
-                    let dir = crate::ext_manifest::user_extensions_dir();
-                    (id.clone(), commands::manifest_sha256(&dir, id))
-                })
-                .collect(),
+            consented_manifests: crate::mcp::registry::manifest_sha256s_in_dir(
+                &crate::paths::config_dir(),
+                &built.mcp_consented,
+            ),
             config_dir: crate::paths::config_dir(),
             settings_profile: if cfg!(test) {
                 None
