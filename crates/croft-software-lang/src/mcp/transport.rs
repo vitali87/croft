@@ -313,11 +313,6 @@ fn reader_loop<R: Read>(source: R, tx: Sender<Value>, tail: &Mutex<StderrTail>) 
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 decoder.feed(&chunk[..n]);
-                while let Some(msg) = decoder.next_message() {
-                    if tx.send(msg).is_err() {
-                        return;
-                    }
-                }
                 if decoder.is_overlong() {
                     let mut tail = tail
                         .lock()
@@ -325,6 +320,11 @@ fn reader_loop<R: Read>(source: R, tx: Sender<Value>, tail: &Mutex<StderrTail>) 
                     tail.bytes = b"its answer is too long".to_vec();
                     tail.closed = true;
                     return;
+                }
+                while let Some(msg) = decoder.next_message() {
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
                 }
             }
         }

@@ -151,6 +151,7 @@ pub fn install(
     // this deletes nothing but the new one.
     let placed = Placed {
         program: dir.join(program),
+        inode: inode(&staged.0),
         aside,
         dir,
     };
@@ -168,6 +169,8 @@ pub fn install(
 pub struct Placed {
     dir: PathBuf,
     program: PathBuf,
+    /// Which folder it is, as another croft can put its own in the same place.
+    inode: Option<u64>,
     /// Where the folder of the same manifest stepped aside to for this one.
     aside: Option<PathBuf>,
 }
@@ -192,6 +195,13 @@ impl Drop for Placed {
         // The program that comes back is not the one a start may just have
         // checked. Without the lock it still has to come back.
         let _held = (self.dir.parent().and_then(Path::parent)).and_then(|store| hold(store).ok());
+        // Another install put its own there since, so nothing is left to undo.
+        if inode(&self.dir).is_some_and(|there| Some(there) != self.inode) {
+            if let Some(aside) = self.aside.take() {
+                let _ = std::fs::remove_dir_all(aside);
+            }
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
         match self.aside.take() {
             // If it cannot go back, it stays where it stepped aside to.
@@ -238,6 +248,11 @@ fn named_program(manifest: &ExtensionManifest) -> Result<(&str, &str)> {
         (Some(version), Some(runtime)) => Ok((version, &runtime.program)),
         _ => bail!("'{}' brings no program", manifest.id),
     }
+}
+
+fn inode(dir: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).ok().map(|m| m.ino())
 }
 
 /// A real file, not a link to one: nothing outside the store is ever run.
@@ -362,6 +377,15 @@ mod tests {
             undo.join().unwrap();
         });
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
+
+        // One whose place another install took since has nothing to undo.
+        let undone = super::install(store.path(), &m, body.as_bytes(), &other, &bytes).unwrap();
+        super::install(store.path(), &m, body.as_bytes(), &other, &bytes)
+            .unwrap()
+            .keep();
+        drop(undone);
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(names_in(&store.path().join("held")).len(), 1);
     }
 
     #[test]

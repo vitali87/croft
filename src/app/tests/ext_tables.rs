@@ -211,6 +211,8 @@ fn the_question_names_everything_the_extension_runs() {
     let manifest = app.config_dir.join("extensions/lines/extension.toml");
     let source = std::fs::read_to_string(&manifest).unwrap()
         + "\n[[mcp_servers]]\nid = \"s\"\ncommand = \"serve\"\nargs = [\"--all\"]\n\
+           \n[[viewers]]\nid = \"v\"\nlabel = \"V\"\ncommand = \"sh\"\n\
+           args = [\"-c\", \"less\"]\nextensions = [\"x\"]\n\
            \n[[commands]]\nid = \"lines.go\"\ntitle = \"Go\"\nserver = \"s\"\ntool = \"go\"\n";
     std::fs::write(&manifest, &source).unwrap();
     let parsed = crate::ext_manifest::parse(&source).unwrap();
@@ -226,7 +228,8 @@ fn the_question_names_everything_the_extension_runs() {
     let of_command = app.input_prompt.take().unwrap().details;
     assert_eq!(of_tables, of_command);
     assert_eq!(of_tables[0], "serve --all");
-    assert!(of_tables[1].ends_with("/run {file}"), "{of_tables:?}");
+    assert!(of_tables[1].ends_with("/run"), "{of_tables:?}");
+    assert_eq!(of_tables[2..], ["sh -c less {file}"]);
 }
 
 /// Written while the program reads it: what it read is shown, then the new.

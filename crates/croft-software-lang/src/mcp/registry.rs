@@ -369,7 +369,13 @@ pub fn all_it_runs_in_dir(config_dir: &Path, ext_id: &str, store: &Path) -> Vec<
     let viewers = viewers_in(&sources, &BTreeSet::new());
     let viewers = (viewers.iter().filter(|v| v.ext_id == ext_id)).map(|v| {
         let program = v.program_path(store).unwrap_or_else(|_| v.command.clone());
-        line(&program, &v.args)
+        // Its own program is told the file later, not started with it.
+        let args = if v.program.is_some() {
+            &[][..]
+        } else {
+            &v.args
+        };
+        line(&program, args)
     });
     servers.chain(viewers).collect()
 }
