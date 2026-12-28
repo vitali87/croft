@@ -2,6 +2,7 @@
 //! its keys, mouse and drawing, and jumping to the chosen symbol.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 impl App {
@@ -71,7 +72,9 @@ impl App {
                     picker.select_next();
                 }
             }
-            _ => picker.edit_key(key),
+            _ => {
+                picker.edit_key(key);
+            }
         }
     }
 
