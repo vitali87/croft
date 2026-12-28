@@ -348,27 +348,8 @@ pub fn render_command_palette(
         return;
     }
 
-    let query_style = Style::default()
-        .fg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::BOLD);
-    let caret_style = Style::default()
-        .fg(theme.ui(picker_colours::BODY))
-        .bg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::SLOW_BLINK);
-    let selected_style = query_style.bg(theme.ui(picker_colours::SELECTION));
-    let mut prompt = vec![Span::styled(
-        "> ",
-        Style::default().fg(theme.ui(picker_colours::PROMPT)),
-    )];
-    prompt.extend(picker_query::spans(
-        &palette.query,
-        palette.cursor,
-        palette.anchor,
-        query_style,
-        selected_style,
-        caret_style,
-    ));
-    let prompt_line = Line::from(prompt);
+    let prompt_line =
+        picker_query::prompt("> ", &palette.query, palette.cursor, palette.anchor, theme);
     let prompt_rect = Rect {
         x: inner.x,
         y: inner.y,
