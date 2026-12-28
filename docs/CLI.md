@@ -78,6 +78,19 @@ croft locale-template fr --write                # start or update a translation 
 croft sync-config devbox                        # push your keybindings, snippets, triggers to a host now (never over its own edits)
 ```
 
+## Extensions on a machine with no network
+
+```bash
+croft extension bundle codeql                       # with a network: write codeql.croft-extension
+croft extension install codeql.croft-extension      # without one: add it from that file
+croft extension bundle codeql --target aarch64-unknown-linux-musl  # for another kind of machine
+```
+
+The file carries croft's signed index beside the extension, so installing makes
+the same checks as adding it from the Extensions panel. Installing a different
+version over one you have asks again before it runs anything; a manifest you
+edited yourself is left alone.
+
 ## Guided tour
 
 ```bash

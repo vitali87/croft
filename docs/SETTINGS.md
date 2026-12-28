@@ -85,7 +85,11 @@ root. Re-rooting re-merges against the new primary.
   as extend. The two exclusion lists are the exception (see
   [Project exclusions](#project-exclusions)), and so is `mcp_consented`: an
   extension allowed in `config.json` or in `config.local.json` is allowed,
-  and croft records a new consent in `config.json`. Uninstalling an
+  and croft records a new consent in `config.json`, with the version of the
+  extension you allowed in `mcp_consented_manifests`: when the extension's
+  manifest changes, croft asks again in every profile. An id you add to
+  `mcp_consented` yourself counts only for an extension you put in the folder
+  yourself; for one that croft installed, add its version too. Uninstalling an
   extension takes its consent out of every one of your settings files that
   lists it, platform blocks and `extends` files included.
 - **Comments are fine.** All layer files tolerate `//` and `/* */` comments
@@ -154,7 +158,7 @@ which croft runs only when it has it), `tab_size`, `insert_spaces`, `detect_inde
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
 per-language editor keys; see below), `files_encoding`, `json_schemas` and `yaml_schemas`.
 
-Everything else — `disabled_extensions`, `push_follow_tags`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
+Everything else — `disabled_extensions`, `push_follow_tags`, `mcp_consented`, `mcp_consented_manifests`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
 `mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
 `python_interpreter`, `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.

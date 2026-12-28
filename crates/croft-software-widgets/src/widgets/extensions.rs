@@ -293,6 +293,8 @@ pub fn items_from_vscode(rows: &[crate::vscode_extensions::Comparison]) -> Vec<E
 pub struct ExtensionsPanel {
     pub last_area: Rect,
     items: Vec<ExtensionItem>,
+    /// Ids of the extensions being downloaded, whose Add shows as under way.
+    adding: std::collections::BTreeSet<String>,
     /// Local filter query. Narrows the visible list by case-insensitive match on
     /// name / description / id; never searches a remote marketplace (there is
     /// none).
@@ -329,6 +331,7 @@ impl ExtensionsPanel {
         Self {
             last_area: Rect::default(),
             items: Vec::new(),
+            adding: Default::default(),
             filter: String::new(),
             filter_caret: None,
             selected: 0,
@@ -557,6 +560,11 @@ impl ExtensionsPanel {
         };
         let removable = self.item_at(idx).map(|it| it.removable).unwrap_or(false);
         removable && x >= self.last_uninstall_left && x < self.last_switch_left
+    }
+
+    /// Show `ids` as being added.
+    pub fn set_adding(&mut self, ids: std::collections::BTreeSet<String>) {
+        self.adding = ids;
     }
 
     /// Whether the click landed on the filter's clear (✕) button.
@@ -813,7 +821,15 @@ impl ExtensionsPanel {
             // Installed rows get an enable/disable switch; AVAILABLE catalog
             // rows get a "+ Add" affordance in the same hit zone (toggling it
             // installs the entry rather than enabling it).
-            if item.available {
+            if self
+                .adding
+                .contains(item.install.as_deref().unwrap_or(&item.id))
+            {
+                let wait_style = Style::default()
+                    .fg(DESC_FG)
+                    .bg(row_bg.unwrap_or(Color::Reset));
+                put_clipped(buf, sw_x, y, right, "\u{2026}", wait_style);
+            } else if item.available {
                 let add_style = Style::default()
                     .fg(pal.accent)
                     .bg(row_bg.unwrap_or(Color::Reset))
@@ -1027,6 +1043,30 @@ mod tests {
             None,
             "a built-in VS Code row installs nothing"
         );
+    }
+
+    /// #3095: an extension being downloaded shows that it is under way instead
+    /// of offering Add again, and offers it again when the download ends.
+    #[test]
+    fn a_row_being_added_shows_an_ellipsis_in_place_of_add() {
+        let mut panel = ExtensionsPanel::new();
+        let summary = crate::ext_manifest::ExtensionSummary {
+            id: "codeql".into(),
+            name: "CodeQL".into(),
+            description: String::new(),
+            builtin: false,
+        };
+        panel.set_items(items_from_available(vec![summary]));
+        let shown = |panel: &mut ExtensionsPanel| render(panel, &ViewCx::default(), 40, 10).1;
+        assert!(shown(&mut panel).contains("+Add"));
+        panel.set_adding(["codeql".to_string()].into());
+        let adding = shown(&mut panel);
+        assert!(
+            !adding.contains("+Add") && adding.contains('\u{2026}'),
+            "{adding}"
+        );
+        panel.set_adding(Default::default());
+        assert!(shown(&mut panel).contains("+Add"));
     }
 
     /// Pointer hit-testing covers row mapping below section headers, switch

@@ -845,9 +845,13 @@ impl App {
                 // The session grant first, so the open passes the gate; the
                 // prefs write after, so a failure it reports is the status
                 // the user is left with rather than one the open overwrote.
-                self.consented_extensions.insert(viewer.ext_id.clone());
+                // When its manifest was replaced while the prompt was up, the
+                // open asks about the new one, and nothing is allowed yet.
+                let allowed = self.grant_asked_consent(&viewer.ext_id, &viewer.manifest_sha256);
                 self.open_in_viewer(&viewer, &path);
-                self.persist_extension_consent(&viewer.ext_id);
+                if allowed {
+                    self.persist_extension_consent(&viewer.ext_id, &viewer.manifest_sha256);
+                }
             }
             InputPurpose::McpConsent { command_id } => {
                 // The user confirmed; record consent for this command's
@@ -859,15 +863,17 @@ impl App {
                 // run ends on its own argument prompt with no status of its
                 // own, so a failure reported after it would sit under that
                 // prompt and be cleared with it.
-                let ext_id = crate::mcp::registry::resolve_command_in_dir(
+                let resolved = crate::mcp::registry::resolve_command_in_dir(
                     &self.config_dir,
                     &self.disabled_extensions,
                     &command_id,
-                )
-                .map(|r| r.ext_id);
-                if let Some(ext_id) = &ext_id {
-                    self.consented_extensions.insert(ext_id.clone());
-                    self.persist_extension_consent(ext_id);
+                );
+                // As for a viewer above: when the command is another one now, in
+                // this extension or a different one, the run below asks again.
+                if let Some(resolved) = &resolved
+                    && self.grant_asked_consent(&resolved.ext_id, &resolved.manifest_sha256)
+                {
+                    self.persist_extension_consent(&resolved.ext_id, &resolved.manifest_sha256);
                 }
                 self.run_extension_command(&command_id);
             }
@@ -878,7 +884,13 @@ impl App {
                     &self.disabled_extensions,
                     &command_id,
                 ) {
-                    self.spawn_mcp_command(resolved, Some(value));
+                    let (id, sha256) = (&resolved.ext_id, &resolved.manifest_sha256);
+                    if self.prompt_was_about(id, sha256) && self.has_extension_consent(id, sha256) {
+                        self.spawn_mcp_command(resolved, Some(value));
+                    } else {
+                        // The argument was typed for another command: ask first.
+                        self.run_extension_command(&command_id);
+                    }
                 }
             }
             InputPurpose::ExtensionUninstall { id } => {

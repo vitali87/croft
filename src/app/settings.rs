@@ -2059,9 +2059,22 @@ impl App {
         // failed was never in the file, so it holds for the session.
         for revoked in old.mcp_consented.difference(&p.mcp_consented) {
             self.consented_extensions.remove(revoked);
+            self.consented_manifests.remove(revoked);
         }
-        for granted in p.mcp_consented.difference(&old.mcp_consented) {
+        for granted in &p.mcp_consented {
+            let given_for = p.mcp_consented_manifests.get(granted);
+            if old.mcp_consented.contains(granted)
+                && old.mcp_consented_manifests.get(granted) == given_for
+            {
+                continue;
+            }
             self.consented_extensions.insert(granted.clone());
+            match given_for {
+                Some(sha256) => self
+                    .consented_manifests
+                    .insert(granted.clone(), sha256.clone()),
+                None => self.consented_manifests.remove(granted),
+            };
         }
     }
 }

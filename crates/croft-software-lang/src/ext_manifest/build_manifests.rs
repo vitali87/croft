@@ -70,6 +70,8 @@ struct Manifest {
     hidden: bool,
     api_version: u32,
     #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
     languages: Vec<LanguageDecl>,
     #[serde(default)]
     language_servers: Vec<LanguageServerDecl>,
@@ -701,6 +703,14 @@ fn emit_manifest(out: &mut String, m: &Manifest) {
     writeln!(out, ",\n        builtin: {},", m.builtin).unwrap();
     writeln!(out, "        hidden: {},", m.hidden).unwrap();
     writeln!(out, "        api_version: {},", m.api_version).unwrap();
+    writeln!(
+        out,
+        "        version: {:?}.map(str::to_string),",
+        m.version.as_deref()
+    )
+    .unwrap();
+    // A bundled extension is data: a program would have to ship inside croft.
+    out.push_str("        runtime: None,\n");
 
     // languages
     if m.languages.is_empty() {

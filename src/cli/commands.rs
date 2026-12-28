@@ -26,6 +26,31 @@ pub enum HookAction {
     ClaudeCode,
 }
 
+/// What `croft extension` does.
+#[derive(Subcommand, Debug)]
+pub enum ExtensionAction {
+    /// Download an extension from croft's index into one file, with croft's
+    /// signature over it.
+    Bundle {
+        /// The extension's id, as the index lists it (`codeql`).
+        id: String,
+        /// The machine it is for, when that is not this one: a target triple
+        /// such as `aarch64-unknown-linux-musl`. Only an extension with a
+        /// program of its own needs it.
+        #[arg(long)]
+        target: Option<String>,
+        /// Where to write it (default: `<id>.croft-extension` here).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Add an extension from a file `croft extension bundle` wrote, after
+    /// checking croft's signature. Nothing is downloaded.
+    Install {
+        /// The bundle file.
+        bundle: PathBuf,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
     // Issue #377.
@@ -490,6 +515,14 @@ pub enum CliCommand {
         /// Print the manifest instead of installing it.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+    },
+    // Issue #3095.
+    /// Move an extension to a machine that cannot reach croft's extension
+    /// index: `bundle` writes it to a file where there is a network, `install`
+    /// adds it from that file where there is none.
+    Extension {
+        #[command(subcommand)]
+        action: ExtensionAction,
     },
     /// Configure Ghostty for Croft: forward croft chords as CSI-u sequences
     /// instead of letting Ghostty's own keybinds swallow them (`Cmd` chords on

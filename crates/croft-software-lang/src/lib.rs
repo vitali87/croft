@@ -34,6 +34,7 @@ pub mod config_layers;
 pub mod config_sync;
 pub mod dap;
 pub mod ext_manifest;
+pub mod ext_payload;
 pub mod find;
 pub mod guarded_replace;
 pub mod highlight;

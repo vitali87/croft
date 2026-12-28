@@ -2274,6 +2274,9 @@ pub struct App {
     /// so its completion reports a status line; the silent startup refresh
     /// doesn't, to avoid clobbering more useful startup messages.
     ext_index_manual_refresh: bool,
+    /// Extensions being added from the signed index: a download each, off the
+    /// main loop (#3095).
+    ext_adds: Vec<(String, crate::jobs::Job<Result<(), String>>)>,
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
@@ -2669,6 +2672,13 @@ pub struct App {
     /// is granted here), so a viewer's gate is a set lookup rather than a
     /// prefs read per click, and a test can seed it without a prefs file.
     consented_extensions: std::collections::BTreeSet<String>,
+    /// The extension an open consent, argument or uninstall prompt is about,
+    /// and the sha256 of the manifest it was made from: the answer is for that
+    /// one alone (`prompt_was_about`).
+    prompted_manifest: Option<(String, String)>,
+    /// The sha256 of the manifest each of those consents is about
+    /// (`has_extension_consent`); none for an id the user put in the file.
+    consented_manifests: std::collections::BTreeMap<String, String>,
     /// The config dir this app reads extensions and consent from. Carried
     /// rather than re-derived so a test can point one app at a scratch dir
     /// instead of mutating the process-wide environment, which this repo
@@ -4452,6 +4462,7 @@ impl App {
             welcome,
             ext_index_refresh,
             ext_index_manual_refresh: false,
+            ext_adds: Vec::new(),
             search_query_tx,
             search_results_rx,
             cell_pixel: None,
@@ -4579,6 +4590,8 @@ impl App {
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
             consented_extensions: built.mcp_consented.clone(),
+            prompted_manifest: None,
+            consented_manifests: built.mcp_consented_manifests.clone(),
             config_dir: crate::paths::config_dir(),
             settings_profile: if cfg!(test) {
                 None

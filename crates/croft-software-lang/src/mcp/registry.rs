@@ -56,6 +56,9 @@ pub struct ResolvedCommand {
     pub arg: Option<String>,
     pub prompt: Option<String>,
     pub server: ServerSpawn,
+    /// The sha256 of the manifest this was read from: what a consent is given
+    /// for.
+    pub manifest_sha256: String,
 }
 
 fn server_spawn(decl: &McpServerDecl) -> ServerSpawn {
@@ -128,12 +131,12 @@ fn resolve_in(
             continue;
         };
         let server = m.mcp_servers.iter().find(|s| s.id == cmd.server)?;
-        return Some(resolved(&m.id, cmd, server));
+        return Some(resolved(src, &m.id, cmd, server));
     }
     None
 }
 
-fn resolved(ext_id: &str, cmd: &CommandDecl, server: &McpServerDecl) -> ResolvedCommand {
+fn resolved(src: &str, ext_id: &str, cmd: &CommandDecl, server: &McpServerDecl) -> ResolvedCommand {
     ResolvedCommand {
         ext_id: ext_id.to_string(),
         command_id: cmd.id.clone(),
@@ -142,6 +145,7 @@ fn resolved(ext_id: &str, cmd: &CommandDecl, server: &McpServerDecl) -> Resolved
         arg: cmd.arg.clone(),
         prompt: cmd.prompt.clone(),
         server: server_spawn(server),
+        manifest_sha256: crate::net::sha256_hex(src.as_bytes()),
     }
 }
 
@@ -156,6 +160,8 @@ pub struct ContributedViewer {
     pub args: Vec<String>,
     pub extensions: Vec<String>,
     pub provision: Option<crate::lsp::install::Provision>,
+    /// As in [`ResolvedCommand`].
+    pub manifest_sha256: String,
 }
 
 impl ContributedViewer {
@@ -187,10 +193,11 @@ pub const VIEWER_COMMAND_PREFIX: &str = "viewer:";
 fn viewers_in(sources: &[String], disabled: &BTreeSet<String>) -> Vec<ContributedViewer> {
     sources
         .iter()
-        .filter_map(|s| manifest::parse(s).ok())
-        .filter(|m| !disabled.contains(&m.id))
-        .flat_map(|m| {
+        .filter_map(|s| Some((s, manifest::parse(s).ok()?)))
+        .filter(|(_, m)| !m.viewers.is_empty() && !disabled.contains(&m.id))
+        .flat_map(|(s, m)| {
             let ext_id = m.id;
+            let sha256 = crate::net::sha256_hex(s.as_bytes());
             m.viewers.into_iter().map(move |v| ContributedViewer {
                 ext_id: ext_id.clone(),
                 id: v.id,
@@ -209,6 +216,7 @@ fn viewers_in(sources: &[String], disabled: &BTreeSet<String>) -> Vec<Contribute
                 },
                 extensions: v.extensions.iter().map(|e| e.to_lowercase()).collect(),
                 provision: v.provision.as_ref().map(|p| p.to_provision()),
+                manifest_sha256: sha256.clone(),
             })
         })
         .collect()
@@ -381,6 +389,7 @@ provision = { kind = "binary", bin = "csvlens", archive = "tar.xz", targets = { 
             args: Vec::new(),
             extensions: Vec::new(),
             provision: None,
+            manifest_sha256: String::new(),
         };
         assert_ne!(
             mk("alpha-x", "y").install_name(),

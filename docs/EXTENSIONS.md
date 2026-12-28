@@ -94,8 +94,9 @@ Why a separate process, rather than loading code into croft:
 * **Adding an extension:**
   * downloads the payload for the running target;
   * checks its sha256 against the signed index;
-  * unpacks it under `~/.croft/extensions/<id>/<version>/` (beside the managed
-    language servers in `~/.croft/servers/`);
+  * unpacks it under `~/.croft/extensions/<id>/<version>-<hash>/` (beside the
+    managed language servers in `~/.croft/servers/`), where the hash is the start
+    of the manifest's sha256;
   * only then writes the manifest into the user extensions folder
     (`~/.config/croft/extensions/<id>/`).
 
@@ -107,7 +108,7 @@ Why a separate process, rather than loading code into croft:
 * **Offline machines** install from a bundle: `croft extension install
   <bundle>`.
   * A fresh offline machine has no cached index, so the bundle carries the
-    payload together with `index.json` and its signature.
+    manifest and payload together with `index.json` and its signature.
   * croft verifies the signature against the baked key and the payload against
     the signed sha256, exactly as an online install does.
   * It refuses a bundle that fails either check.
@@ -121,14 +122,29 @@ Why a separate process, rather than loading code into croft:
 
   Install writes the manifest only after that version is unpacked and the named
   program exists in it. Launch runs only
-  `~/.croft/extensions/<id>/<version>/<path>` for the version the manifest
-  names. A missing or incomplete payload is reported; nothing else is started.
+  `~/.croft/extensions/<id>/<version>-<hash>/<path>` for the installed manifest,
+  so replacing the manifest is what switches programs, also between two of the
+  same version. A missing or incomplete payload is reported; nothing else is started.
 * **Upgrades** unpack the new version beside the old one and replace the
   manifest last. A failed upgrade leaves the old version installed and working.
   The old version's folder is removed once nothing runs from it.
 * **Start-up.** No extension starts before the first frame (tenet 1). A program
   starts when its feature is first used: opening a SQLite file, clicking the
   CodeQL icon.
+
+### What exists so far
+
+* **Manifest:** `version` and `[runtime] program` name the program. A manifest
+  with a `[runtime]` needs `api_version = 2`.
+* **Index:** an entry's `payloads` maps a target triple to `url`, `size` and
+  `sha256`. An entry with no payload for this machine is not offered.
+* **Install:** `src/ext_payload.rs` in `croft-software-lang` checks and unpacks
+  a payload; the manifest is written last. A different manifest under an id
+  the user had approved asks for that approval again.
+* **Bundles:** `croft extension bundle` and `croft extension install`
+  (docs/CLI.md).
+* **Not yet:** starting the program. Until croft can, it understands
+  `api_version = 1` only, so the index's programs stay hidden.
 
 ### Where extensions are built
 

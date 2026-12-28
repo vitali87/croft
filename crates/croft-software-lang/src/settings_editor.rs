@@ -363,6 +363,7 @@ mod tests {
             "disabled_extensions",
             "tour_done",
             "mcp_consented",
+            "mcp_consented_manifests",
             "mcp_tool_fingerprints",
             "layout",
         ];

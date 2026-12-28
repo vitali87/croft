@@ -255,33 +255,7 @@ impl App {
                 .selected_install_target()
                 .map(str::to_string)
                 .unwrap_or(id);
-            match crate::mcp::catalog::install_in(&self.extensions_dir(), &id) {
-                Ok(_) => {
-                    // Adding is asking for it: a disabled state left from
-                    // when it was built in (CodeQL, #1842) must not hide it.
-                    let saved = if self.disabled_extensions.remove(&id) {
-                        crate::prefs::save_disabled_extensions_in(
-                            &self.config_dir,
-                            &self.disabled_extensions,
-                        )
-                    } else {
-                        Ok(())
-                    };
-                    self.refresh_extensions();
-                    self.status = if id == "codeql" {
-                        String::from(
-                            "Added 'codeql' — open it from the QL icon in the activity bar",
-                        )
-                    } else {
-                        format!(
-                            "Added '{id}' — invoke it from the Command Palette (its server installs on first use)"
-                        )
-                    };
-                    // After the confirmation, so a failed save is what shows.
-                    self.report_unsaved_setting(saved);
-                }
-                Err(e) => self.status = format!("Could not add '{id}': {e}"),
-            }
+            self.add_extension(id);
             return;
         }
         let now_enabled = self.disabled_extensions.contains(&id);
@@ -290,6 +264,116 @@ impl App {
             if now_enabled { "Enabled" } else { "Disabled" }
         );
         self.set_extension_enabled(&id, now_enabled);
+    }
+
+    /// Add the extension `id`. A bundled one is only a file to write; one from
+    /// the signed index is downloaded, its program included, so it is added off
+    /// the main loop and its row says so meanwhile (#3095).
+    fn add_extension(&mut self, id: String) {
+        let dir = self.extensions_dir();
+        // Now, not once the download is under way: one that is disabled in
+        // another window from here on stays so.
+        let was_disabled = crate::mcp::catalog::is_disabled(&dir, &id);
+        let add = {
+            let id = id.clone();
+            move || {
+                crate::mcp::catalog::install_in(&dir, &id, was_disabled)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            }
+        };
+        if crate::mcp::catalog::is_catalog_entry(&id) {
+            self.finish_extension_add(&id, add());
+            return;
+        }
+        if self.ext_adds.iter().any(|(adding, _)| *adding == id) {
+            return;
+        }
+        match crate::jobs::Job::spawn("extension add", crate::jobs::Start::Now, add) {
+            Ok(job) => {
+                self.status = format!("Adding '{id}'\u{2026}");
+                self.ext_adds.push((id, job));
+                self.show_extension_adds();
+            }
+            Err(e) => self.finish_extension_add(&id, Err(e.to_string())),
+        }
+    }
+
+    /// Settle the extensions whose download has ended. True when one has.
+    pub fn drain_extension_adds(&mut self) -> bool {
+        use crate::jobs::Poll;
+        let mut ended = Vec::new();
+        self.ext_adds.retain(|(id, job)| match job.poll() {
+            Poll::Pending => true,
+            Poll::Done(outcome) => {
+                ended.push((id.clone(), outcome));
+                false
+            }
+            Poll::Died => {
+                ended.push((id.clone(), Err(String::from("it stopped unexpectedly"))));
+                false
+            }
+        });
+        if ended.is_empty() {
+            return false;
+        }
+        self.show_extension_adds();
+        for (id, outcome) in ended {
+            self.finish_extension_add(&id, outcome);
+        }
+        true
+    }
+
+    /// Mark the rows of the extensions being added.
+    fn show_extension_adds(&mut self) {
+        self.extensions
+            .set_adding(self.ext_adds.iter().map(|(id, _)| id.clone()).collect());
+    }
+
+    /// Say how adding `id` went, and take it in when it is there.
+    fn finish_extension_add(&mut self, id: &str, outcome: Result<(), String>) {
+        if let Err(why) = outcome {
+            self.status = format!("Could not add '{id}': {why}");
+            return;
+        }
+        // Adding is asking for it: a disabled state left from
+        // when it was built in (CodeQL, #1842) must not hide it. The install
+        // has cleared that in the settings, so one that is there now was put
+        // there since, in another window, or could not be cleared.
+        let was_disabled = self.disabled_extensions.remove(id);
+        let saved = if was_disabled && crate::mcp::catalog::is_catalog_entry(id) {
+            // Again, for the error to show: a first install goes on without.
+            crate::prefs::set_extension_disabled_in(&self.config_dir, id, false)
+        } else {
+            Ok(())
+        };
+        let disabled = crate::config_layers::is_extension_disabled_in(&self.config_dir, id);
+        if disabled {
+            self.disabled_extensions.insert(id.to_string());
+        }
+        // An install forgets what an earlier one was allowed to run.
+        self.consented_extensions.remove(id);
+        self.applied_settings.mcp_consented.remove(id);
+        self.refresh_extensions();
+        // One that was here all along, and only switched on or off, is no
+        // change the refresh sees.
+        if was_disabled != disabled {
+            self.reload_lsp_extensions();
+            if id == "codeql" {
+                self.codeql_availability_changed();
+            }
+        }
+        self.status = if disabled {
+            format!("Added '{id}', but your settings have it disabled")
+        } else if id == "codeql" {
+            String::from("Added 'codeql' — open it from the QL icon in the activity bar")
+        } else {
+            format!(
+                "Added '{id}' — invoke it from the Command Palette (its server installs on first use)"
+            )
+        };
+        // After the confirmation, so a failed save is what shows.
+        self.report_unsaved_setting(saved);
     }
 
     /// Uninstall the selected INSTALLED extension: delete its manifest from the
@@ -304,18 +388,31 @@ impl App {
         let Some(id) = self.extensions.selected_id().map(str::to_string) else {
             return;
         };
-        if !crate::mcp::catalog::is_removable(&id) {
+        if !crate::mcp::catalog::is_removable(&self.extensions_dir(), &id) {
             self.status =
                 format!("'{id}' is your own extension — croft won't delete it; disable it instead");
             return;
         }
+        // What the confirmation is about, so another installed meanwhile stays.
+        let Some(sha256) = crate::mcp::catalog::manifest_sha256(&self.extensions_dir(), &id) else {
+            self.status = format!("'{id}' is not installed any more");
+            self.refresh_extensions();
+            return;
+        };
+        self.prompted_manifest = Some((id.clone(), sha256));
         // Confirm before removing: uninstall is destructive and must never fire
         // from a single Delete keypress (or trash click) without asking. Enter in
         // the popup performs it; Esc keeps the extension.
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
         self.open_input_prompt(InputPrompt::confirm(
             InputPurpose::ExtensionUninstall { id: id.clone() },
-            format!("Uninstall '{id}'?  It returns to Available."),
+            if crate::mcp::catalog::is_catalog_entry(&id) {
+                format!("Uninstall '{id}'?  It returns to Available.")
+            } else if crate::mcp::catalog::is_listed(&id) {
+                format!("Uninstall '{id}'?  Adding it again needs a network, or its bundle.")
+            } else {
+                format!("Uninstall '{id}'?  Adding it again needs its bundle.")
+            },
             "Enter or Y to uninstall · Esc or N to keep",
         ));
     }
@@ -326,23 +423,35 @@ impl App {
         // Read before the manifest goes: a re-add of a newer version must
         // approve its tools afresh, like its consent below.
         let command_ids = crate::mcp::registry::command_ids_of_in_dir(&self.config_dir, id);
-        match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id) {
+        let seen = self
+            .prompted_manifest
+            .take()
+            .filter(|(asked, _)| asked == id);
+        let seen = seen.as_ref().map(|(_, sha256)| sha256.as_str());
+        match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id, seen) {
             Ok(()) => {
                 let mut saved =
                     crate::prefs::forget_mcp_tool_fingerprints_in(&self.config_dir, &command_ids);
                 // Drop any stale disabled-state for the removed id so a later
                 // re-add starts enabled, matching a fresh install.
                 if self.disabled_extensions.remove(id) {
-                    saved = saved.and(crate::prefs::save_disabled_extensions_in(
+                    saved = saved.and(crate::prefs::set_extension_disabled_in(
                         &self.config_dir,
-                        &self.disabled_extensions,
+                        id,
+                        false,
                     ));
                 }
                 // And its consent: a re-add is a program the user has not
                 // approved this time, so the first-run gate asks again.
                 saved = saved.and(self.forget_extension_consent(id));
                 self.refresh_extensions();
-                self.status = format!("Uninstalled '{id}' — it's back under AVAILABLE to re-add");
+                self.status = if crate::mcp::catalog::is_catalog_entry(id) {
+                    format!("Uninstalled '{id}' — it's back under AVAILABLE to re-add")
+                } else if crate::mcp::catalog::is_listed(id) {
+                    format!("Uninstalled '{id}' — adding it again needs a network, or its bundle")
+                } else {
+                    format!("Uninstalled '{id}' — adding it again needs its bundle")
+                };
                 self.report_unsaved_setting(saved);
             }
             Err(e) => self.status = format!("Could not uninstall '{id}': {e}"),
@@ -354,15 +463,17 @@ impl App {
     /// either way; a prefs write that fails is said in the status rather
     /// than swallowed, since the user would otherwise be asked again next
     /// launch with no idea why.
-    pub(super) fn persist_extension_consent(&mut self, ext_id: &str) {
-        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
+    pub(super) fn persist_extension_consent(&mut self, ext_id: &str, sha256: &str) {
+        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id, sha256) {
             // Noted as the file's value, so taking it out of the file again
             // revokes it on the reload (#2920): the settings watch may skip
             // croft's own write, and the reload compares with this snapshot.
             Ok(()) => {
-                self.applied_settings
-                    .mcp_consented
-                    .insert(ext_id.to_string());
+                let applied = &mut self.applied_settings;
+                applied.mcp_consented.insert(ext_id.to_string());
+                applied
+                    .mcp_consented_manifests
+                    .insert(ext_id.to_string(), sha256.to_string());
             }
             Err(e) => {
                 self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
@@ -377,6 +488,47 @@ impl App {
         crate::config_layers::forget_mcp_consent_in(&self.config_dir, id)?;
         self.applied_settings.mcp_consented.remove(id);
         Ok(())
+    }
+
+    /// Whether the user allowed the extension `id` to run what its manifest
+    /// with this `sha256` says. Another croft can replace the manifest, so the
+    /// id alone does not say. The caller passes the sha256 that came with the
+    /// command it is about to run, so both are from one reading.
+    pub(super) fn has_extension_consent(&self, id: &str, sha256: &str) -> bool {
+        self.consented_extensions.contains(id)
+            && match self.consented_manifests.get(id) {
+                Some(given_for) => given_for == sha256,
+                None => !crate::mcp::catalog::has_install_note(&self.extensions_dir(), id),
+            }
+    }
+
+    /// The user said yes to a consent prompt: allow `id` for this session if the
+    /// prompt was about it and the manifest with this `sha256`. Returns whether
+    /// it was.
+    pub(super) fn grant_asked_consent(&mut self, id: &str, sha256: &str) -> bool {
+        if !self.prompt_was_about(id, sha256) {
+            return false;
+        }
+        self.consented_extensions.insert(id.to_string());
+        self.consented_manifests
+            .insert(id.to_string(), sha256.to_string());
+        true
+    }
+
+    /// Before a consent prompt for `id` opens: whatever was allowed before does
+    /// not hold, also when the prompt is cancelled, and the answer is about the
+    /// manifest the prompt was made from.
+    fn ask_consent_afresh(&mut self, id: &str, sha256: &str) {
+        self.consented_extensions.remove(id);
+        self.prompted_manifest = Some((id.to_string(), sha256.to_string()));
+    }
+
+    /// Whether the prompt just answered was about the extension `id` and the
+    /// manifest with this `sha256`.
+    pub(super) fn prompt_was_about(&mut self, id: &str, sha256: &str) -> bool {
+        self.prompted_manifest
+            .take()
+            .is_some_and(|(asked, about)| asked == id && about == sha256)
     }
 
     /// The user's added extensions, under the app's config dir.
@@ -503,8 +655,7 @@ impl App {
         } else {
             self.disabled_extensions.insert(id.to_string());
         }
-        let mut saved =
-            crate::prefs::save_disabled_extensions_in(&self.config_dir, &self.disabled_extensions);
+        let mut saved = crate::prefs::set_extension_disabled_in(&self.config_dir, id, !enabled);
         // Turning an extension off forgets its tools' fingerprints, so
         // turning it back on re-approves a tool whose definition changed.
         if !enabled {
@@ -739,7 +890,8 @@ impl App {
         // signed remote index, not only the bundled catalog. The first run of
         // an extension's viewer shows the exact command line and spawns
         // nothing until the user allows it; allowing resumes this open.
-        if !self.consented_extensions.contains(&viewer.ext_id) {
+        if !self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256) {
+            self.ask_consent_afresh(&viewer.ext_id, &viewer.manifest_sha256);
             use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
             let spawn_line = std::iter::once(viewer.command.clone())
                 .chain(viewer.args.iter().map(|a| a.replace("{file}", &file)))
@@ -882,7 +1034,8 @@ impl App {
         // One set answers this gate and the viewer gate alike: it is loaded
         // from prefs at startup and fed by every grant since, so the two
         // cannot disagree, whatever became of a prefs write.
-        if !self.consented_extensions.contains(&resolved.ext_id) {
+        if !self.has_extension_consent(&resolved.ext_id, &resolved.manifest_sha256) {
+            self.ask_consent_afresh(&resolved.ext_id, &resolved.manifest_sha256);
             let spawn_line = std::iter::once(resolved.server.command.clone())
                 .chain(resolved.server.args.iter().cloned())
                 .collect::<Vec<_>>()
@@ -898,6 +1051,8 @@ impl App {
         }
         // Collect the declared argument, if any, then run.
         if let (Some(_), Some(label)) = (resolved.arg.as_ref(), resolved.prompt.as_ref()) {
+            self.prompted_manifest =
+                Some((resolved.ext_id.clone(), resolved.manifest_sha256.clone()));
             self.open_input_prompt(InputPrompt::new(
                 InputPurpose::McpArg {
                     command_id: command_id.to_string(),
@@ -2613,7 +2768,8 @@ pub(super) fn build_extension_items(
     vscode: &[crate::vscode_extensions::Comparison],
 ) -> Vec<crate::widgets::extensions::ExtensionItem> {
     use crate::ext_manifest as manifest;
-    let user = manifest::read_extension_sources(&manifest::user_extensions_dir());
+    let user_dir = manifest::user_extensions_dir();
+    let user = manifest::read_extension_sources(&user_dir);
     let mut sources: Vec<&str> = manifest::BUNDLED_MANIFESTS.to_vec();
     sources.extend(user.iter().map(String::as_str));
     let summaries = manifest::summaries(&sources);
@@ -2622,7 +2778,8 @@ pub(super) fn build_extension_items(
     // (so uninstall is reversible), while a hand-dropped user manifest is the
     // user's own file and is never deleted. Drives the per-row trash button.
     for it in &mut items {
-        it.removable = !it.builtin && !it.available && crate::mcp::catalog::is_removable(&it.id);
+        it.removable =
+            !it.builtin && !it.available && crate::mcp::catalog::is_removable(&user_dir, &it.id);
     }
     // Append the curated MCP catalog's not-yet-installed entries under AVAILABLE.
     items.extend(crate::widgets::extensions::items_from_available(

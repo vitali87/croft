@@ -751,6 +751,16 @@ pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
     first_error.map_or(Ok(()), Err)
 }
 
+/// Whether the user's own settings under `config_dir`, all layers of them, have
+/// the extension `id` disabled.
+pub fn is_extension_disabled_in(config_dir: &Path, id: &str) -> bool {
+    let prefs_path = prefs_file_in(config_dir);
+    let user_dir = prefs_path.parent().unwrap_or(config_dir);
+    let platform = crate::layer_file::current_platform();
+    let merged = load_merged_with(user_dir, config_dir, None, platform);
+    merged.prefs.disabled_extensions.contains(id)
+}
+
 /// Take `ext_id` out of the `mcp_consented` lists of the settings file at
 /// `path` (the top level and each platform block), editing the file in
 /// place; nothing is written when it does not list it or does not exist.
@@ -760,6 +770,7 @@ pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
 /// its size limit) gave no consent to forget, and reading it here would hang
 /// or never end (#2920 review).
 fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
+    let _writing = crate::prefs::writing(path)?;
     let Some(text) = crate::layer_file::read_layer_file(path, &mut Vec::new()) else {
         return Ok(());
     };

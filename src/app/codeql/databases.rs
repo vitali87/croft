@@ -131,6 +131,7 @@ impl App {
             .count();
         if same_name == 0 {
             let history_path = Self::codeql_history_path();
+            let _held = crate::codeql_query::History::hold(&history_path);
             let mut history = crate::codeql_query::History::load(&history_path);
             if history.adopt_legacy(&old, path)
                 && let Err(e) = history.save(&history_path)

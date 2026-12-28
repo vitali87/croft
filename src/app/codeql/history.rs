@@ -88,6 +88,7 @@ impl App {
     /// results folder when it is croft's own, and save.
     pub(in crate::app) fn perform_remove_codeql_history(&mut self, output: &Path) {
         let path = Self::codeql_history_path();
+        let held = crate::codeql_query::History::hold(&path);
         let mut history = crate::codeql_query::History::load(&path);
         let Some(i) = history.position(output) else {
             self.status = String::from("That query history entry is no longer listed");
@@ -100,6 +101,8 @@ impl App {
             self.status = format!("Could not save the CodeQL query history: {e}");
             return;
         }
+        // Deleting can take a while, and another window may be waiting.
+        drop(held);
         self.status = match cached.map(std::fs::remove_dir_all) {
             Some(Err(e)) => {
                 format!("Removed {name} from the query history, but not its results: {e}")
@@ -138,6 +141,7 @@ impl App {
 
     pub(in crate::app) fn submit_rename_codeql_history(&mut self, output: &Path, value: &str) {
         let path = Self::codeql_history_path();
+        let _held = crate::codeql_query::History::hold(&path);
         let mut history = crate::codeql_query::History::load(&path);
         let Some(i) = history.position(output) else {
             self.status = String::from("That query history entry is no longer listed");
@@ -163,6 +167,7 @@ impl App {
     /// keeping the selection on the same entry.
     pub(in crate::app) fn sort_codeql_history(&mut self) {
         let path = Self::codeql_history_path();
+        let _held = crate::codeql_query::History::hold(&path);
         let mut history = crate::codeql_query::History::load(&path);
         let selected = self
             .codeql

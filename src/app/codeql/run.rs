@@ -180,6 +180,7 @@ impl App {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&text, std::fs::Permissions::from_mode(0o444));
         }
+        let held = History::hold(&Self::codeql_history_path());
         let mut history = History::load(&Self::codeql_history_path());
         history.push(HistoryEntry {
             query: query.clone(),
@@ -196,6 +197,7 @@ impl App {
             results: None,
         });
         let _ = history.save(&Self::codeql_history_path());
+        drop(held);
         self.refresh_codeql_history();
         let name = match &mode {
             CodeqlRunMode::Quick(q) => q.title(),
@@ -494,15 +496,18 @@ impl App {
         // another croft window can save the history without it.
         let output = self.codeql_jobs.run_output.clone();
         let name = self.codeql_jobs.run_name.clone();
+        let results = (status == RunStatus::Succeeded)
+            .then(|| crate::codeql_query::count_results(&output))
+            .flatten();
+        let held = History::hold(&Self::codeql_history_path());
         let mut history = History::load(&Self::codeql_history_path());
         if let Some(entry) = history.entries.iter_mut().find(|e| e.output == output) {
             entry.status = status.clone();
             entry.seconds = seconds;
-            entry.results = (status == RunStatus::Succeeded)
-                .then(|| crate::codeql_query::count_results(&output))
-                .flatten();
+            entry.results = results;
             let _ = history.save(&Self::codeql_history_path());
         }
+        drop(held);
         self.refresh_codeql_history();
         match status {
             RunStatus::Failed(why) => self.status = format!("{name} failed: {why}"),

@@ -102,8 +102,17 @@ pub struct ExtensionManifest {
     /// appear in the user-facing Extensions panel.
     #[serde(default)]
     pub hidden: bool,
-    #[allow(dead_code)] // a required manifest key; croft never reads it back
+    /// The manifest format, and for an extension with a [`runtime`](Self::runtime)
+    /// the protocol its program speaks.
     pub api_version: u32,
+    /// The extension's own version, the one the signed index lists. It names
+    /// the folder its program is unpacked in, so a [`runtime`](Self::runtime)
+    /// needs one.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The program this extension brings (#3095), if it is more than data.
+    #[serde(default)]
+    pub runtime: Option<RuntimeDecl>,
     #[serde(default)]
     pub languages: Vec<LanguageDecl>,
     #[serde(default)]
@@ -142,6 +151,16 @@ pub struct ExtensionManifest {
     #[serde(default, deserialize_with = "valid_grammars")]
     pub grammars: Vec<GrammarDecl>,
 }
+
+/// The program an extension brings, unpacked by [`crate::ext_payload`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RuntimeDecl {
+    /// The program's path inside the payload.
+    pub program: String,
+}
+
+/// The first `api_version` whose manifests may name a program to run.
+pub const RUNTIME_API_VERSION: u32 = 2;
 
 fn default_true() -> bool {
     true
@@ -821,6 +840,31 @@ fn parse_uncached(src: &str) -> Result<ExtensionManifest, toml::de::Error> {
         if !id_is_sound(id) {
             return Err(serde::de::Error::custom(format!(
                 "{what} id {id:?} is not allowed: ids are non-empty, contain no `/`, `\\` or whitespace, and are not `.` or `..`"
+            )));
+        }
+    }
+    // Both are joined under the payload store and the result is run.
+    if let Some(version) = &m.version
+        && (!id_is_sound(version) || version.starts_with('.'))
+    {
+        return Err(serde::de::Error::custom(format!(
+            "version {version:?} is not allowed: it names a folder, so it contains no `/`, `\\` or whitespace and does not start with a dot"
+        )));
+    }
+    if let Some(runtime) = &m.runtime {
+        let why = if !provisioned_path_stays_in_store(&runtime.program) {
+            "its program must be a path inside the payload"
+        } else if m.version.is_none() {
+            "it needs a `version`"
+        } else if m.api_version < RUNTIME_API_VERSION {
+            "it needs `api_version = 2` or later"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            return Err(serde::de::Error::custom(format!(
+                "extension {:?} has a [runtime], but {why}",
+                m.id
             )));
         }
     }
