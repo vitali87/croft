@@ -51,7 +51,7 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// How many messages croft holds that nothing has asked for yet: a server that
 /// goes on sending waits until they are read.
-const MAX_UNREAD: usize = 64;
+const MAX_UNREAD: usize = 4;
 
 impl LineDecoder {
     pub fn new() -> Self {

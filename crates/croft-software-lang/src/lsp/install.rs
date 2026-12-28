@@ -276,7 +276,8 @@ pub fn provisioned_command(name: &str, provision: &Provision) -> Option<(String,
 }
 
 /// What croft runs for `provision` and where it gets that, for a question that
-/// asks to allow it: the command in the manifest names neither.
+/// asks to allow it: the command in the manifest names neither. A copy the user
+/// has on PATH can be run instead of the one croft installs.
 pub fn origin(provision: &Provision) -> String {
     let at = |version: &Option<&str>| version.map(|v| format!(" {v}")).unwrap_or_default();
     let (program, from) = match provision {
@@ -302,9 +303,11 @@ pub fn origin(provision: &Provision) -> String {
             bin_path,
             ..
         } => {
-            let from = target_entry(targets, std::env::consts::OS, std::env::consts::ARCH)
-                .map_or("your PATH", |(_, url)| url);
-            (bin_path.unwrap_or(bin), from.to_string())
+            let program = bin_path.unwrap_or(bin);
+            match target_entry(targets, std::env::consts::OS, std::env::consts::ARCH) {
+                Some((_, url)) => (program, url.to_string()),
+                None => return format!("{program} from your PATH"),
+            }
         }
     };
     let termux = match provision {
@@ -312,8 +315,8 @@ pub fn origin(provision: &Provision) -> String {
         Provision::Npm { .. } | Provision::Go { .. } => None,
     };
     match termux.filter(|_| cfg!(target_os = "android")) {
-        Some(package) => format!("{program} from the Termux package {package}"),
-        None => format!("{program} from {from}"),
+        Some(package) => format!("{program} from your PATH or the Termux package {package}"),
+        None => format!("{program} from your PATH or {from}"),
     }
 }
 

@@ -269,9 +269,9 @@ fn the_question_names_everything_the_extension_runs() {
     assert_eq!(app.input_prompt.take().unwrap().details, of_tables);
     // Also what croft installs for it, which the command does not say.
     let served = if cfg!(target_os = "android") {
-        "serve --all (runs other from the Termux package tools)"
+        "serve --all (runs other from your PATH or the Termux package tools)"
     } else {
-        "serve --all (runs other from the PyPI package tools 1.2)"
+        "serve --all (runs other from your PATH or the PyPI package tools 1.2)"
     };
     assert_eq!(of_tables[0], served);
     assert!(of_tables[1].ends_with("/run"), "{of_tables:?}");
@@ -312,6 +312,14 @@ fn turning_an_extension_off_drops_what_it_was_asked() {
     open(&mut app, &file);
     assert_eq!(app.table_asks.len(), 1);
     app.stop_program("other");
+    assert_eq!(app.table_asks.len(), 1);
+    // So does taking its consent out of the settings.
+    let allowed = r#"{"mcp_consented":["lines"]}"#;
+    app.applied_settings = serde_json::from_str(allowed).unwrap();
+    app.apply_merged_settings(&serde_json::from_str("{}").unwrap());
+    assert!(app.table_asks.is_empty());
+    allow(&mut app, "lines");
+    open(&mut app, &file);
     assert_eq!(app.table_asks.len(), 1);
     app.set_extension_enabled("lines", false);
     assert!(app.table_asks.is_empty() && app.editor.sheet.is_none());

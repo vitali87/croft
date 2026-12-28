@@ -2060,6 +2060,7 @@ impl App {
         for revoked in old.mcp_consented.difference(&p.mcp_consented) {
             self.consented_extensions.remove(revoked);
             self.consented_manifests.remove(revoked);
+            self.stop_program(revoked);
         }
         for granted in &p.mcp_consented {
             let given_for = p.mcp_consented_manifests.get(granted);
