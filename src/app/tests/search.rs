@@ -601,7 +601,16 @@ fn search_result_tooltip_shows_full_path_and_follows_moving_rows() {
         .unwrap();
     assert!(app.drain_search_results());
     app.poll_ui_tooltip();
-    assert_ne!(row_path(&app), before);
+    // #3282: the row the pointer rests on does not move under it...
+    assert_eq!(row_path(&app), before);
+    assert!(app.search.hits.last().unwrap().path.ends_with("a/mod.rs"));
+    // ...and the late hit takes its place once the pointer leaves the rows.
+    point_at(&mut app, (inner.x + 3, inner.y));
+    assert!(app.drain_search_results());
+    assert!(app.search.hits[0].path.ends_with("a/mod.rs"));
+    assert!(!app.drain_search_results());
+    point_at(&mut app, cell);
+    app.poll_ui_tooltip();
     assert_eq!(
         app.ui_tooltip_label.as_deref(),
         Some(row_path(&app).as_str())

@@ -2256,6 +2256,9 @@ impl App {
         }
         if matches!(m.kind, MouseEventKind::Moved) {
             self.pointer_cell = Some((m.column, m.row));
+            let on_search = self.show_tree && self.sidebar_view == SidebarView::Search;
+            self.search
+                .pointer_moved(on_search.then_some((m.column, m.row)));
             // Name the preview link under the pointer (#931), as a
             // browser's status bar does.
             if in_editor

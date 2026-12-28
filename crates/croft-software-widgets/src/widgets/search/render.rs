@@ -914,13 +914,29 @@ impl SearchPanel {
                     if results == 1 { "" } else { "s" },
                     if files == 1 { "" } else { "s" },
                 );
-                let truncated = self.progress == SearchProgress::Truncated;
-                let (plus, suffix) = if truncated {
-                    ("+", " (limit)")
-                } else {
-                    ("", "")
+                let (plus, suffix) = match self.progress {
+                    SearchProgress::Truncated => ("+", " (limit)"),
+                    // More may come (#3282).
+                    SearchProgress::Running => ("", "\u{2026}"),
+                    _ => ("", ""),
+                };
+                // Zero is an answer only once every file was looked at.
+                let no_answer = match self.progress {
+                    _ if results > 0 => None,
+                    SearchProgress::Running => Some("Searching\u{2026}"),
+                    SearchProgress::Cancelled | SearchProgress::Crashed => {
+                        Some("Search did not finish")
+                    }
+                    SearchProgress::Finished | SearchProgress::Truncated => None,
                 };
                 let caption = match tones {
+                    _ if let Some(text) = no_answer => Line::from(Span::styled(
+                        text,
+                        Style::default().fg(match tones {
+                            Some(t) => t.muted(),
+                            None => cx.theme.ui(Color::Rgb(0x9d, 0xa5, 0xb4)),
+                        }),
+                    )),
                     // Croft Loch: a quiet sentence in the muted ink whose
                     // two counts, the part worth reading, are body text.
                     Some(t) => {
