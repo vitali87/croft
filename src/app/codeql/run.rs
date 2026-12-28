@@ -4,6 +4,23 @@
 
 use super::*;
 
+/// `base`, or `base-2`, `base-3` and so on: the first folder that this call
+/// creates. Creating it is what claims it, so two croft windows starting the
+/// same query in the same second never share one. Where no folder can be made,
+/// the run reports why when it needs it.
+fn claim_dir(base: &Path) -> PathBuf {
+    if let Some(parent) = base.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut dir = base.to_path_buf();
+    let mut n = 1;
+    while std::fs::create_dir(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+        n += 1;
+        dir = PathBuf::from(format!("{}-{n}", base.display()));
+    }
+    dir
+}
+
 impl App {
     /// Run the open `.ql` query or `.qls` suite on the current database
     /// (#578). The CLI reads the file from disk, so an unsaved buffer is
@@ -129,12 +146,7 @@ impl App {
         // Runs of a pack start back to back, so two queries of the same
         // name can start within the same second; each keeps its own folder.
         let base = Self::codeql_results_dir().join(format!("{started}-{stem}"));
-        let mut dir = base.clone();
-        let mut n = 1;
-        while dir.exists() {
-            n += 1;
-            dir = PathBuf::from(format!("{}-{n}", base.display()));
-        }
+        let dir = claim_dir(&base);
         let kind = match mode {
             CodeqlRunMode::Quick(_) => Output::Table,
             CodeqlRunMode::Pack => Output::Sarif,
@@ -506,5 +518,22 @@ impl App {
                 Err(e) => self.status = format!("{}: {e}", output.display()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_run_claims_a_results_folder_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("results/1700-find");
+        let claimed: std::collections::BTreeSet<PathBuf> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..8).map(|_| s.spawn(|| claim_dir(&base))).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert_eq!(claimed.len(), 8, "{claimed:?}");
+        assert!(claimed.contains(&base) && claimed.iter().all(|d| d.is_dir()));
     }
 }
