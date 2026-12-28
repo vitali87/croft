@@ -1400,6 +1400,18 @@ pub fn save_disabled_extensions_in(config_dir: &Path, disabled: &BTreeSet<String
     prefs.save(&path)
 }
 
+/// Clear the disabled state of extension `id`, left from an earlier install:
+/// adding it again is asking for it. A machine croft has never run on has no
+/// settings yet, so there is nothing to clear and nothing is written.
+pub fn enable_extension_in(config_dir: &Path, id: &str) -> Result<()> {
+    let path = prefs_file_in(config_dir);
+    let mut prefs = Prefs::load_for_update(&path)?;
+    if prefs.disabled_extensions.remove(id) {
+        prefs.save(&path)?;
+    }
+    Ok(())
+}
+
 /// Record that the tour was finished or skipped (#377), under an explicit
 /// config dir so a test can point it at a scratch dir.
 pub fn save_tour_done_in(config_dir: &Path) -> Result<()> {
@@ -2181,5 +2193,23 @@ mod tests {
         assert_eq!(terminal_scrollback_lines(20_000, 5000), 20_000);
         assert_eq!(terminal_scrollback_lines(5, 5000), 100, "floor");
         assert_eq!(terminal_scrollback_lines(9_999_999, 5000), 200_000, "cap");
+    }
+
+    /// #3095: the machine a bundle is for may never have run croft, so a
+    /// missing settings file is fine, and a broken one is not overwritten.
+    #[test]
+    fn enabling_an_extension_needs_no_settings_file() {
+        let croft = tempfile::tempdir().unwrap();
+        let settings = croft.path().join("config.json");
+        enable_extension_in(croft.path(), "codeql").unwrap();
+        assert!(!settings.exists(), "nothing to write");
+
+        std::fs::write(&settings, r#"{"disabled_extensions":["codeql","other"]}"#).unwrap();
+        enable_extension_in(croft.path(), "codeql").unwrap();
+        let left = Prefs::load(&settings).unwrap();
+        assert_eq!(left.disabled_extensions, ["other".to_string()].into());
+
+        std::fs::write(&settings, "{ not json").unwrap();
+        assert!(enable_extension_in(croft.path(), "codeql").is_err());
     }
 }
