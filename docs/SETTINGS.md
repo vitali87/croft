@@ -33,10 +33,15 @@ key by key:
   and host accents re-merge on the spot.
 - `terminal_scrollback`, `terminal_rewind_mb` and `terminal_persistent_panes`
   apply to the next terminal pane you open.
-- Four settings are read once, when croft starts, and need a relaunch:
-  `layout`, `locale`, `disabled_extensions` (the Extensions view's own
+- Five settings are read once, when croft starts, and need a relaunch.
+  They are `disable_editor_restore`, `layout`, `locale`, `disabled_extensions` (the Extensions view's own
   switches apply at once) and `tour_done` (whether the welcome page offers
-  its tour); Settings (UI) says so when you save one.
+  its tour). Settings (UI) says so when you save one.
+- Set `disable_editor_restore` to `true` in your user settings to start at
+  Welcome on a normal launch. By default, reopening a workspace restores
+  the saved tabs, caret, scroll positions and expanded Explorer folders.
+  An explicit file takes priority. Bookmarks, crash recovery and in-place
+  updates still work with this setting enabled.
 - A layer, or a file one `extends`, changed outside croft (a `git pull`, an
   edit in the terminal, a dotfiles sync, another croft window) applies
   within about two seconds.

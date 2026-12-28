@@ -29,13 +29,13 @@ caret: hidden
 20|    ▏       │   Auto closing pairs                On                                      default          │            |
 21|    ▏       │   Bracket pair colors               On                                      default          │            |
 22|    ▏       │   Compact folders                   On                                      default          │    ━       |
-23|    ▏       │   Indent guides                     On                                      default          │            |
-24|    ▏       │   Inlay hints                       On                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
-25|    ▏       │   Inline blame                      On                                      default          │           |
-26|    ▏       │   Inline debug values               On                                      default          │▔▔▔Grouped▔▔|
-27|    ▏       │   Log highlighting                  On                                      default          │            |
-28|    ▏       │   Reindent pasted text              On                                      default          │            |
-29|    ▏       │   Proactive navigator               On                                      default          │            |
+23|    ▏       │   Restore editors                   On                                      default          │            |
+24|    ▏       │   Indent guides                     On                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
+25|    ▏       │   Inlay hints                       On                                      default          │           |
+26|    ▏       │   Inline blame                      On                                      default          │▔▔▔Grouped▔▔|
+27|    ▏       │   Inline debug values               On                                      default          │            |
+28|    ▏       │   Log highlighting                  On                                      default          │            |
+29|    ▏       │   Reindent pasted text              On                                      default          │            |
 30|    ▏       │ auto_save · Default Off                                                                      │            |
 31|    ▏       │ Save edited files after a short pause in typing.                                             │            |
 32|    ▏       │                                                                                              │            |

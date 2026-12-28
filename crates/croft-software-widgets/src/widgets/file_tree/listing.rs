@@ -12,15 +12,43 @@ pub(super) struct DirEntryInfo {
 }
 
 /// Read a directory with the Explorer's filter, including when a new
-/// workspace is still being prepared and has no live FileTree yet.
+/// workspace is still being prepared and has no live FileTree yet. Entries
+/// that cannot be read are left out.
 pub(super) fn list_directory(
     root: &Path,
     dir: &Path,
     exclude: &crate::search::PathFilter,
     defer_links_for: Option<&FileTree>,
 ) -> std::io::Result<Vec<DirEntryInfo>> {
-    Ok(std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
+    let entries = std::fs::read_dir(dir)?.filter_map(Result::ok);
+    Ok(shown_entries(entries, root, exclude, defer_links_for))
+}
+
+/// [`list_directory`], failing unless every entry can be read.
+pub(super) fn list_whole_directory(
+    root: &Path,
+    dir: &Path,
+    exclude: &crate::search::PathFilter,
+) -> std::io::Result<Vec<DirEntryInfo>> {
+    whole_listing(std::fs::read_dir(dir)?, root, exclude)
+}
+
+pub(super) fn whole_listing(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    root: &Path,
+    exclude: &crate::search::PathFilter,
+) -> std::io::Result<Vec<DirEntryInfo>> {
+    let entries = entries.collect::<std::io::Result<Vec<_>>>()?;
+    Ok(shown_entries(entries.into_iter(), root, exclude, None))
+}
+
+fn shown_entries(
+    entries: impl Iterator<Item = std::fs::DirEntry>,
+    root: &Path,
+    exclude: &crate::search::PathFilter,
+    defer_links_for: Option<&FileTree>,
+) -> Vec<DirEntryInfo> {
+    entries
         .filter_map(|e| {
             let path = e.path();
             if exclude.excludes(root, &path) {
@@ -51,7 +79,7 @@ pub(super) fn list_directory(
                 symlink,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// The same order and unloaded child rows for roots and expansions.
@@ -250,12 +278,19 @@ impl FileTree {
     /// root never folds: it heads its section. Stop on both sides of a
     /// symlink, keeping the link's name and badge visible and never folding a
     /// cycle (#985).
-    fn fold_node(&self, node: &mut Node) -> Vec<DirEntryInfo> {
+    /// `list` reads one folder. When it fails, `node` is left as the folder
+    /// its chain starts at.
+    fn fold_node(
+        &self,
+        node: &mut Node,
+        list: &mut impl FnMut(&Path) -> std::io::Result<Vec<DirEntryInfo>>,
+    ) -> std::io::Result<Vec<DirEntryInfo>> {
         if let Some(top) = node.path.ancestors().nth(node.folded) {
             node.path = top.to_path_buf();
         }
         node.folded = 0;
-        let mut entries = self.read_entries(&node.path);
+        let top = node.path.clone();
+        let mut entries = list(&top)?;
         while self.compact_folders
             && node.depth > 0
             && node.symlink.is_none()
@@ -264,11 +299,18 @@ impl FileTree {
             && entries[0].symlink.is_none()
         {
             let only = entries[0].path.clone();
-            entries = self.read_entries(&only);
+            entries = match list(&only) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    node.path = top;
+                    node.folded = 0;
+                    return Err(e);
+                }
+            };
             node.path = only;
             node.folded += 1;
         }
-        entries
+        Ok(entries)
     }
 
     /// Re-derive row `idx`'s compact chain from disk (#1486) and return the
@@ -288,19 +330,25 @@ impl FileTree {
                 folded: 0,
             },
         );
-        let entries = self.fold_node(&mut node);
+        let entries = self
+            .fold_node(&mut node, &mut |dir| Ok(self.read_entries(dir)))
+            .unwrap_or_default();
         self.nodes[idx] = node;
         entries
     }
 
-    fn sorted_folded_entries(&self, node: &mut Node) -> Vec<DirEntryInfo> {
-        let mut entries = self.fold_node(node);
+    fn sorted_folded_entries(
+        &self,
+        node: &mut Node,
+        list: &mut impl FnMut(&Path) -> std::io::Result<Vec<DirEntryInfo>>,
+    ) -> std::io::Result<Vec<DirEntryInfo>> {
+        let mut entries = self.fold_node(node, list)?;
         entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             _ => explorer_name_cmp(&a.path, &b.path),
         });
-        entries
+        Ok(entries)
     }
 
     pub(super) fn load_children(&mut self, idx: usize) {
@@ -314,6 +362,31 @@ impl FileTree {
         self.nodes[idx].loaded = true;
     }
 
+    /// Prepare a saved branch on the worker, reading each folder with `list`,
+    /// including every folder inside a compact row. One that cannot be read
+    /// stays closed, so that opening it reads it again.
+    pub(super) fn restored_branch(
+        &self,
+        mut row: Node,
+        expanded_paths: &BTreeSet<PathBuf>,
+        list: &mut impl FnMut(&Path) -> std::io::Result<Vec<DirEntryInfo>>,
+    ) -> std::io::Result<Vec<Node>> {
+        let entries = self.sorted_folded_entries(&mut row, list)?;
+        row.loaded = true;
+        row.expanded = true;
+        let depth = row.depth + 1;
+        let mut out = vec![row];
+        self.collect_children_preserving_expansion(
+            entries,
+            depth,
+            expanded_paths,
+            &BTreeSet::new(),
+            &mut out,
+            list,
+        );
+        Ok(out)
+    }
+
     /// Recursively collect children into `out`, re-expanding those in
     /// `expanded_paths` and re-folding the collapsed compact rows whose top
     /// folder is in `folded_tops` (#1486), so callers can splice the entire
@@ -325,6 +398,7 @@ impl FileTree {
         expanded_paths: &BTreeSet<PathBuf>,
         folded_tops: &BTreeSet<PathBuf>,
         out: &mut Vec<Node>,
+        list: &mut impl FnMut(&Path) -> std::io::Result<Vec<DirEntryInfo>>,
     ) {
         for e in entries {
             let mut node = Node {
@@ -336,9 +410,11 @@ impl FileTree {
                 loaded: false,
                 folded: 0,
             };
-            if node.is_dir && expanded_paths.contains(&node.path) {
+            if node.is_dir
+                && expanded_paths.contains(&node.path)
+                && let Ok(sub) = self.sorted_folded_entries(&mut node, list)
+            {
                 node.expanded = true;
-                let sub = self.sorted_folded_entries(&mut node);
                 node.loaded = true;
                 out.push(node);
                 self.collect_children_preserving_expansion(
@@ -347,10 +423,11 @@ impl FileTree {
                     expanded_paths,
                     folded_tops,
                     out,
+                    list,
                 );
             } else {
                 if folded_tops.contains(&node.path) {
-                    self.fold_node(&mut node);
+                    let _ = self.fold_node(&mut node, list);
                 }
                 out.push(node);
             }
@@ -420,6 +497,7 @@ impl FileTree {
                 &expanded_paths,
                 &folded_tops,
                 &mut subtree,
+                &mut |dir| Ok(self.read_entries(dir)),
             );
             self.nodes.splice((idx + 1)..end, subtree);
         } else {

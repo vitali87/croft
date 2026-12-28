@@ -12,8 +12,8 @@ pub(crate) use croft_software_core::{alloc_count, test_budget, test_git};
 pub(crate) use croft_software_core::{
     cell_map, command_history, command_registry, diff, editorconfig, file_encoding, file_index,
     git, gradient, idle_wait, in_test_harness, jobs, jsonc, magic, output, packed_lines, paths,
-    proc, program_status, python_env, recent, session, session_host, shell_integration, snippets,
-    ssh_hosts, startup_gate, text_edit, workspace,
+    proc, program_status, python_env, recent, session, session_host, session_state,
+    shell_integration, snippets, ssh_hosts, startup_gate, text_edit, workspace,
 };
 pub(crate) use croft_software_formats::{
     agent_lane, agents, ansi_backend, archive, code_lens, dependencies, docx, emmet, file_ref,

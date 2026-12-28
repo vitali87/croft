@@ -2574,6 +2574,9 @@ pub struct App {
     /// [`crate::session_state::saved_path`]). `None` saves none, as under
     /// test unless a test points it at a tempdir.
     pub session_dir: Option<PathBuf>,
+    /// Normal startup only. Crash recovery and update handoffs are independent.
+    restore_editors: bool,
+    saved_folders: Option<SavedFolders>,
     /// The saved session being read off the UI thread once the first frame
     /// is up, and whether its tabs may come back (hot exit brought none) or
     /// only its bookmarks.
@@ -4533,6 +4536,8 @@ impl App {
             hot_exit_unremoved: Vec::new(),
             exit_notes: Vec::new(),
             session_dir: data_dir.as_deref().map(|dir| dir.join("sessions")),
+            restore_editors: !loaded_prefs.disable_editor_restore,
+            saved_folders: None,
             saved_session: None,
             closed_bookmarks: std::collections::HashMap::new(),
             run_tasks: Vec::new(),
@@ -6151,17 +6156,32 @@ pub fn run(
     // link and tour in order after restoring the launch workspace.
     let launch_focus = std::env::var("CROFT_FOCUS").ok();
     let defer_file = open_file.is_some() || launch_focus.is_some();
+    // Its open folders go into the saved session, which is read and written.
     let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
-        state
-            .tabs
-            .iter()
-            .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
+        !state.explorer.is_empty()
+            || state
+                .tabs
+                .iter()
+                .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
     });
     let mut launch = Some(|app: &mut App| {
         if let Some((session_path, state)) = handoff {
             let left = app.apply_session_state(&state);
+            let folders_saved = app.save_pending_folders();
             if app.hold_unrestored_tabs(left) {
-                let _ = std::fs::remove_file(session_path);
+                match folders_saved {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(session_path);
+                    }
+                    Err(e) => {
+                        // The tabs are back, so only the layout is still owed.
+                        let _ = state.without_unsaved_text().save(session_path);
+                        app.status = format!(
+                            "Could not save the open folders ({e:#}); the session is kept at {}",
+                            session_path.display()
+                        );
+                    }
+                }
             } else {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(

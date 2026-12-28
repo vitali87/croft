@@ -5,6 +5,19 @@
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, confirm_width, draw_confirm};
 
+/// The folder set can arrive ahead of the workspace's other roots (#1115).
+/// Start the listings only once those sections are present.
+pub(super) enum SavedFolders {
+    Waiting(crate::session_state::ExplorerState),
+    Reading {
+        saved: crate::session_state::ExplorerState,
+        job: crate::jobs::Job<crate::widgets::file_tree::RestoredFolders>,
+        excludes: Vec<String>,
+    },
+    /// They could not be read. Still the layout to save, for a later launch.
+    Unread(crate::session_state::ExplorerState),
+}
+
 /// What an unsaved-changes prompt (#862) goes on to do once it is answered.
 /// Everything that would drop a dirty buffer asks first: a quit that goes
 /// ahead removes the hot-exit backup, so the prompt is the last chance to
@@ -471,6 +484,7 @@ impl App {
             sidebar_width: self.sidebar_width,
             terminal_height: self.terminal_height,
             focus_editor: self.focus == Pane::Editor,
+            explorer: self.folders_to_save(),
             // A path that is not UTF-8 cannot be a JSON key, and one such
             // mark would fail the whole save.
             bookmarks: self
@@ -513,9 +527,18 @@ impl App {
         // Every tab is its own editor with its own marks: hand each the saved
         // set once its file is open, trimmed to the lines the file still has.
         self.restore_bookmarks_everywhere(&state.bookmarks);
-        if state.active_tab < self.editor.tab_count() {
-            self.editor.select(state.active_tab);
+        // A missing tab before the active one shifts its index. Prefer
+        // the identity of the saved file when it is still present.
+        let active = state
+            .tabs
+            .get(state.active_tab)
+            .and_then(|tab| tab.path.as_ref())
+            .and_then(|path| self.editor.find_tab_with_path(path))
+            .unwrap_or(state.active_tab);
+        if active < self.editor.tab_count() {
+            self.editor.select(active);
         }
+        self.queue_saved_folders(&state.explorer);
         if let Some(view) = sidebar_view_from_label(&state.sidebar_view)
             // A CodeQL view saved before the extension was disabled restores
             // to the Explorer rather than to a side bar with no icon.
@@ -615,7 +638,7 @@ impl App {
                 let _ = tx.send(state);
             }
         });
-        self.saved_session = Some((rx, tabs));
+        self.saved_session = Some((rx, tabs && self.restore_editors));
     }
 
     /// Apply the saved session once it is read (see
@@ -624,6 +647,9 @@ impl App {
     /// or one the user opened first, is not covered over. Returns whether
     /// anything changed, for a redraw.
     pub(super) fn poll_saved_session(&mut self) -> bool {
+        if !matches!(self.saved_folders, None | Some(SavedFolders::Unread(_))) {
+            return self.poll_saved_folders();
+        }
         let Some((rx, tabs)) = self.saved_session.as_ref() else {
             return false;
         };
@@ -637,15 +663,118 @@ impl App {
         };
         let tabs = *tabs;
         self.saved_session = None;
-        if tabs && self.editor.is_blank_initial() && !state.tabs.is_empty() {
+        let restore = tabs && self.editor.is_blank_initial();
+        if restore && !state.tabs.is_empty() {
             // No unsaved text, so nothing is left over to keep.
             let _ = self.apply_session_state(&state);
             self.sync_open_file_poll_mtime();
         } else {
+            if restore {
+                // An Explorer-only session has no tabs to reopen.
+                self.queue_saved_folders(&state.explorer);
+            }
             self.restore_bookmarks_everywhere(&state.bookmarks);
             self.carry_saved_marks_onto_unsaved_tabs(&state.bookmarks);
         }
         true
+    }
+
+    fn queue_saved_folders(&mut self, state: &crate::session_state::ExplorerState) {
+        self.saved_folders = (!state.is_empty()).then(|| SavedFolders::Waiting(state.clone()));
+    }
+
+    /// The Explorer's open folders, or the saved ones it is about to open.
+    fn folders_to_save(&self) -> crate::session_state::ExplorerState {
+        match &self.saved_folders {
+            Some(
+                SavedFolders::Waiting(saved)
+                | SavedFolders::Reading { saved, .. }
+                | SavedFolders::Unread(saved),
+            ) if self.tree.can_restore_folders() => saved.clone(),
+            _ => self.tree.capture_folders(),
+        }
+    }
+
+    /// Put the folders a relaunch handed over in the saved session: until
+    /// they are open, the handoff file holds the only copy.
+    pub(super) fn save_pending_folders(&self) -> Result<()> {
+        // Asked first: finding the path reads the disk, before the first frame
+        // when the relaunch has no folders to open.
+        if self.saved_folders.is_none() {
+            return Ok(());
+        }
+        let Some(path) = self.saved_session_path() else {
+            return Ok(());
+        };
+        let mut state = crate::session_state::SessionState::load(&path)
+            .ok()
+            .filter(|state| state.is_of(self.workspace_root()))
+            .unwrap_or_else(|| {
+                self.capture_session_state_with(false)
+                    .without_unsaved_text()
+            });
+        state.explorer = self.folders_to_save();
+        state.save(&path)
+    }
+
+    fn poll_saved_folders(&mut self) -> bool {
+        use crate::jobs::Poll;
+        if self.workspace_load.is_some() {
+            return false;
+        }
+        match self.saved_folders.take() {
+            Some(SavedFolders::Waiting(state)) => {
+                if self.tree.can_restore_folders() {
+                    match self.tree.prepare_folders(state.clone()) {
+                        Ok(job) => {
+                            self.saved_folders = Some(SavedFolders::Reading {
+                                saved: state,
+                                job,
+                                excludes: self.files_exclude.clone(),
+                            })
+                        }
+                        Err(error) => {
+                            crate::output::push(
+                                "Explorer",
+                                crate::output::OutputLevel::Warn,
+                                &error.to_string(),
+                            );
+                            self.saved_folders = Some(SavedFolders::Unread(state));
+                        }
+                    }
+                }
+                false
+            }
+            Some(SavedFolders::Reading {
+                saved,
+                job,
+                excludes,
+            }) => {
+                match job.poll() {
+                    Poll::Pending => {
+                        self.saved_folders = Some(SavedFolders::Reading {
+                            saved,
+                            job,
+                            excludes,
+                        });
+                    }
+                    Poll::Done(ready) if excludes == self.files_exclude => {
+                        if let Some(stamps) = self.tree.install_folders(ready) {
+                            self.fs_watch.seed_restored_folders(&self.tree, stamps);
+                            return true;
+                        }
+                    }
+                    // Read with excludes that have changed since.
+                    Poll::Done(_) => self.saved_folders = Some(SavedFolders::Waiting(saved)),
+                    Poll::Died => self.saved_folders = Some(SavedFolders::Unread(saved)),
+                }
+                false
+            }
+            unread_or_none => {
+                self.saved_folders = unread_or_none;
+                false
+            }
+        }
     }
 
     /// The saved marks sit on each file's lines on disk (a clean exit saves

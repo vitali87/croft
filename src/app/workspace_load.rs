@@ -438,6 +438,9 @@ impl App {
     fn install_workspace(&mut self, ready: Prepared, sync_terminals: bool) {
         let mut shell_synced = true;
         let settings = ready.primary.map(|primary| {
+            // A late startup session belongs only to the workspace being left.
+            self.saved_session = None;
+            self.saved_folders = None;
             self.fs_watch.seed_folder(&primary.tree, true);
             self.workspace_file = primary.workspace_file;
             shell_synced = self.apply_workspace_root(
