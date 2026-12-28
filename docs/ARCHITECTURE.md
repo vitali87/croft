@@ -183,6 +183,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── scm.rs           Source Control: the panel and its keys, background git and its log, commits, push, pull and sync, stash, branches and pickers, hunks, mapping selected diff lines to Git, permalinks, the commit graph, its dialogs, change gutters and inline blame
     ├── screencast.rs    Screencast Mode (Ctrl+Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
     ├── search.rs        the Search view and Replace All, Search Editor tabs, the find/replace bar (including patch gutters, diffs and logs), Quick Open, and Switch Header/Source
+    ├── search_refresh.rs keeps the Search view's list true once its run has ended: files that change after it, in an open tab or on disk, are searched again on their own (`crate::search::FileSearch`) and their hits replaced (#3305)
     ├── settings.rs      the Settings editor and hub, live and per-language settings, watching config files, snippets, file associations and encodings, the Keyboard Shortcuts editor and the F1 overlay, the theme picker and profiles
     ├── shortcut_capture.rs    Keyboard Shortcuts recording, conflict preview, confirmation and reset
     ├── sidebar_dwell.rs side bar auto-hide's grace delay: how long focus must stay away before the side bar collapses

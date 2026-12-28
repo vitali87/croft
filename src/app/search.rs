@@ -79,6 +79,7 @@ impl App {
         // A new run: whatever an earlier one still sends is dropped, the same
         // query's included (#2608).
         self.search.begin_run();
+        self.restart_search_refresh();
         // Snapshot unsaved editor buffers so the worker searches their live
         // content (and skips the stale disk copy). This is what makes an
         // unsaved edit — e.g. a Rename Symbol — findable before save, matching

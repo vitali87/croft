@@ -3526,3 +3526,128 @@ fn remaining_panel_and_modal_boxes_navigate_with_arrows() {
     );
     assert_eq!(ui.reason.as_deref(), Some("ab!"));
 }
+
+/// #3305: the results of a search that ended follow the files: an edit not yet
+/// saved, its undo, a file made, changed and removed on disk. Ignored files
+/// stay out, and the selection stays on its hit.
+#[test]
+fn search_results_follow_edits_and_files_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(root.join("b.txt"), "needle one\nneedle two\n").unwrap();
+    std::fs::write(root.join("sub/c.txt"), "needle three\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.submit_search_query();
+    let lists = |app: &mut App, want: &[&str]| {
+        let shown = |app: &App| -> Vec<String> {
+            let name = |h: &crate::search::SearchHit| {
+                let file = h.path.strip_prefix(&root).unwrap().display().to_string();
+                format!("{file}:{} {}", h.line_no, h.line_text)
+            };
+            app.search.hits.iter().map(name).collect()
+        };
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(10),
+            &format!("the results to be {want:?}"),
+            || {
+                app.drain_fs_events();
+                app.drain_search_results();
+                app.poll_search_refresh();
+                shown(app) == want
+            },
+        );
+    };
+    let first = [
+        "b.txt:1 needle one",
+        "b.txt:2 needle two",
+        "sub/c.txt:1 needle three",
+    ];
+    lists(&mut app, &first);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "the run to end and the watcher to start",
+        || {
+            app.drain_fs_events();
+            app.drain_search_results();
+            app.search.progress == crate::widgets::search::SearchProgress::Finished
+                && app.fs_watch.watcher_installed()
+        },
+    );
+    app.search.selected = 2;
+
+    app.editor.open(&root.join("b.txt")).unwrap();
+    app.focus_pane(Pane::Editor);
+    for c in "needle zero".chars() {
+        app.editor.insert_char(c);
+    }
+    app.editor.insert_newline();
+    let edited = [
+        "b.txt:1 needle zero",
+        "b.txt:2 needle one",
+        "b.txt:3 needle two",
+        "sub/c.txt:1 needle three",
+    ];
+    lists(&mut app, &edited);
+    assert_eq!(app.search.selected, 3, "still on needle three");
+
+    while app.editor.dirty {
+        app.editor.undo();
+    }
+    lists(&mut app, &first);
+    assert_eq!(app.search.selected, 2);
+
+    std::fs::write(root.join("noise.log"), "needle\n").unwrap();
+    std::fs::write(root.join("a.txt"), "needle new\n").unwrap();
+    std::fs::write(root.join("sub/c.txt"), "nothing\nneedle three\n").unwrap();
+    let on_disk = [
+        "a.txt:1 needle new",
+        "b.txt:1 needle one",
+        "b.txt:2 needle two",
+        "sub/c.txt:2 needle three",
+    ];
+    lists(&mut app, &on_disk);
+    assert_eq!(app.search.selected, 3, "still on needle three");
+
+    // A folder goes with everything in it.
+    std::fs::rename(root.join("sub"), tmp.path().join(".git/away")).unwrap();
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    lists(&mut app, &first[..2]);
+    assert_eq!(app.search.selected, 1);
+}
+
+/// #3305: files that change while another side bar is shown are searched on
+/// coming back, and a hit about to be clicked does not move.
+#[test]
+fn search_results_wait_for_the_panel_and_the_pointer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "needle\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.search.run_query();
+    app.set_sidebar_view(SidebarView::Explorer);
+    std::fs::write(&file, "needle\nneedle\n").unwrap();
+    app.search_files_changed([file.clone()].iter());
+    app.poll_search_refresh();
+    assert_eq!(app.next_search_refresh(), None, "the panel is hidden");
+
+    app.set_sidebar_view(SidebarView::Search);
+    let due = app.next_search_refresh().expect("it is searched again");
+    app.search.last_inner = Rect::new(0, 0, 30, 20);
+    app.search.pointer_moved(Some((3, 10)));
+    assert!(
+        app.next_search_refresh().unwrap() > due,
+        "the pointer moved"
+    );
+    app.search.pointer_moved(None);
+    assert_eq!(app.next_search_refresh(), Some(due));
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the second hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 2
+    });
+}

@@ -125,6 +125,14 @@ impl SearchPanel {
         self.pointed = at.is_some_and(|(col, row)| {
             (inner.x..inner.right()).contains(&col) && (top..inner.bottom()).contains(&row)
         });
+        self.pointed_at = self.pointed.then(std::time::Instant::now);
+    }
+
+    /// Until when the pointer, which moved over the results, may be on its way
+    /// to a click. One left there while its hit is edited is not.
+    pub fn pointed_until(&self) -> Option<std::time::Instant> {
+        self.pointed_at
+            .map(|at| at + std::time::Duration::from_secs(1))
     }
 
     /// Put the hits that waited for the user to finish aiming in their
@@ -162,6 +170,81 @@ impl SearchPanel {
         if in_view {
             self.ensure_selected_visible();
         }
+        true
+    }
+
+    /// Put `found` in the place of the hits listed in `files`, and in what is
+    /// under those that are folders (#3305). The selection stays on its hit
+    /// and a scrolled list on its top row, or on the next one left. True when
+    /// the list changed.
+    pub fn replace_file_hits(
+        &mut self,
+        files: &HashSet<PathBuf>,
+        mut found: Vec<SearchHit>,
+    ) -> bool {
+        self.settle_hits();
+        let mut last: Option<(PathBuf, bool)> = None;
+        let mut in_files = |hit: &SearchHit| match &last {
+            Some((path, is)) if *path == hit.path => *is,
+            _ => {
+                let is = hit.path.ancestors().any(|p| files.contains(p));
+                last = Some((hit.path.clone(), is));
+                is
+            }
+        };
+        let (mut kept, mut old) = (Vec::with_capacity(self.hits.len()), Vec::new());
+        let (mut selected, mut top) = (0, 0);
+        for (i, hit) in std::mem::take(&mut self.hits).into_iter().enumerate() {
+            if in_files(&hit) {
+                old.push((i, hit));
+                continue;
+            }
+            selected += usize::from(i < self.selected);
+            top += usize::from(i < self.scroll);
+            kept.push(hit);
+        }
+        found.sort_by_cached_key(|h| {
+            let (root, rel, line) = self.hit_order(h);
+            (root, rel.to_path_buf(), line)
+        });
+        if old.iter().map(|(_, hit)| hit).eq(&found) {
+            for (i, hit) in old {
+                kept.insert(i, hit);
+            }
+            self.hits = kept;
+            return false;
+        }
+        // The nearest hit of the same text in the file: an edit above it moves
+        // its line.
+        let place = |i: usize| {
+            let (_, was) = old.iter().find(|(at, _)| *at == i)?;
+            let same = |h: &&SearchHit| h.path == was.path && h.line_text == was.line_text;
+            let by = |h: &&SearchHit| h.line_no.abs_diff(was.line_no);
+            let hit = found.iter().filter(same).min_by_key(by)?;
+            Some((hit.path.clone(), hit.line_no))
+        };
+        let places = (place(self.selected), place(self.scroll));
+        self.hits = kept;
+        self.hits_revision = self.hits_revision.wrapping_add(1);
+        let scrolled = self.scroll > 0;
+        (self.selected, self.scroll) = (selected, top);
+        self.merge_hits(found);
+        let now = |place: Option<(PathBuf, usize)>| {
+            let (path, line) = place?;
+            let at = |h: &SearchHit| h.path == path && h.line_no == line;
+            self.hits.iter().position(at)
+        };
+        let (selected, top) = (now(places.0), now(places.1));
+        let last = self.hits.len().saturating_sub(1);
+        self.selected = selected.unwrap_or(self.selected).min(last);
+        let furthest = self
+            .hits
+            .len()
+            .saturating_sub(self.results_viewport_height());
+        self.scroll = match scrolled {
+            true => top.unwrap_or(self.scroll).min(furthest),
+            false => 0,
+        };
         true
     }
 

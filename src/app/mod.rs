@@ -64,6 +64,7 @@ mod saved_marks;
 mod scm;
 mod screencast;
 mod search;
+mod search_refresh;
 mod settings;
 mod shortcut_capture;
 pub(crate) mod sidebar_dwell;
@@ -2286,6 +2287,7 @@ pub struct App {
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
     search_query_tx: std::sync::mpsc::Sender<crate::search::SearchRequest>,
+    search_refresh: search_refresh::SearchRefresh,
     /// Results coming back from the search worker: `(query, hits)`. The
     /// query is echoed so we can drop stale results when the user has
     /// typed past the query that produced them.
@@ -4476,6 +4478,7 @@ impl App {
             ),
             table_asks: Vec::new(),
             search_query_tx,
+            search_refresh: search_refresh::SearchRefresh::default(),
             search_results_rx,
             cell_pixel: None,
             chrome_bake: None,
@@ -6626,6 +6629,9 @@ impl App {
         }
         if let Some(until) = self.zen_hint_until {
             cap(until);
+        }
+        if let Some(due) = self.next_search_refresh() {
+            cap(due);
         }
         if let Some(leader) = &self.cmd_k_leader {
             cap(leader.at + CMD_K_LEADER_TIMEOUT);

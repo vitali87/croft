@@ -1765,6 +1765,7 @@ impl App {
             }
         }
         self.forward_disk_changes_to_lsp(&drain);
+        self.search_files_changed(drain.changed_files.iter().chain(&drain.vanished));
         if drain.dirs_changed {
             self.refresh_git_status_debounced();
             if drain.finder_relevant {
