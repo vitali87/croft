@@ -728,8 +728,6 @@ pub fn ensure_workspace_local_ignored(root: &Path) -> std::io::Result<()> {
 /// first file that cannot be written is the error, after the rest are
 /// done.
 pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
-    let _editing = crate::prefs::editing_a_list();
-    let _writing = crate::prefs::writing();
     let prefs_path = prefs_file_in(config_dir);
     let user_dir = prefs_path.parent().unwrap_or(config_dir);
     let merged = crate::config_layers::load_merged_with(
@@ -772,6 +770,7 @@ pub fn is_extension_disabled_in(config_dir: &Path, id: &str) -> bool {
 /// its size limit) gave no consent to forget, and reading it here would hang
 /// or never end (#2920 review).
 fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
+    let _writing = crate::prefs::writing(path)?;
     let Some(text) = crate::layer_file::read_layer_file(path, &mut Vec::new()) else {
         return Ok(());
     };

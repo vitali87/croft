@@ -76,7 +76,14 @@ fn write_into(dir: &Path, id: &str) -> Result<PathBuf> {
     let _held = hold_now(dir)?;
     let body = source.as_bytes();
     let there = holds_already(dir, id, body)?;
-    crate::mcp::registry_index::put_manifest(dir, id, there, body, None)
+    crate::mcp::registry_index::put_manifest(dir, id, there, body, is_disabled(dir, id), None)
+}
+
+/// Whether the user's settings beside the extensions folder `dir` have `id`
+/// disabled.
+pub fn is_disabled(dir: &Path, id: &str) -> bool {
+    dir.parent()
+        .is_some_and(|config_dir| crate::config_layers::is_extension_disabled_in(config_dir, id))
 }
 
 /// Whether the manifest of `id` in `dir` is exactly `body` already, and `None`
@@ -441,7 +448,7 @@ mod tests {
         assert!(trusted("older") && !trusted("newer"));
         write_into(&dir, "mcp-time").unwrap();
         assert!(!consented());
-        assert!(trusted("newer"), "its tools are trusted afresh");
+        assert!(trusted("older") && !trusted("newer"), "nor its tools");
         assert!(has_install_note(&dir, "mcp-time"));
         crate::prefs::save_mcp_consent_in(config.path(), "mcp-time", "sum").unwrap();
         write_into(&dir, "mcp-time").unwrap();

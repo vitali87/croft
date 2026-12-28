@@ -4,10 +4,11 @@
 //! An extension with a `[runtime]` in its manifest is a program as well as
 //! data. The signed index lists one payload per target, an archive with its
 //! size and sha256. [`install`] unpacks one into
-//! `~/.croft/extensions/<id>/<version>/`, beside croft's managed language
+//! `~/.croft/extensions/<id>/<version>-<hash>/`, beside croft's managed language
 //! servers, and [`program`] is the only way to the file croft may run: the one
-//! the manifest names, in the version the manifest names. Versions sit side by
-//! side, so an upgrade that fails leaves the installed one as it was.
+//! the manifest names, in the folder of that very manifest, whose sha256 the
+//! hash is from. So writing the manifest is what switches programs, and an
+//! install that fails or is interrupted leaves the installed one as it was.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,8 +53,10 @@ pub fn store_dir() -> Result<PathBuf> {
     Ok(Path::new(&home).join(".croft").join("extensions"))
 }
 
-fn version_dir(store: &Path, id: &str, version: &str) -> PathBuf {
-    store.join(id).join(version)
+/// The folder of the program that came with the manifest whose text is `body`.
+fn payload_dir(store: &Path, id: &str, version: &str, body: &[u8]) -> PathBuf {
+    let sha256 = crate::net::sha256_hex(body);
+    store.join(id).join(format!("{version}-{}", &sha256[..16]))
 }
 
 /// Check a download for `id` against the row the signed index has for it.
@@ -71,8 +74,8 @@ pub fn check(id: &str, payload: &Payload, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Check `bytes` against the signed `payload` and unpack them as the version
-/// `manifest` names. The version's folder appears whole or not at all: the
+/// Check `bytes` against the signed `payload` and unpack them for `manifest`,
+/// whose text is `body`. The folder appears whole or not at all: the
 /// archive is unpacked beside it and moved into place once the program the
 /// manifest names is there. What was there before comes back unless the result
 /// is [kept](Placed::keep), which its caller does once the rest of the install
@@ -80,6 +83,7 @@ pub fn check(id: &str, payload: &Payload, bytes: &[u8]) -> Result<()> {
 pub fn install(
     store: &Path,
     manifest: &ExtensionManifest,
+    body: &[u8],
     payload: &Payload,
     bytes: &[u8],
 ) -> Result<Placed> {
@@ -99,8 +103,8 @@ pub fn install(
     );
     crate::lsp::install::set_executable(&unpacked)?;
 
-    let dir = version_dir(store, id, version);
-    // The same version again is a repair: the old folder steps aside until the
+    let dir = payload_dir(store, id, version, body);
+    // The same manifest again is a repair: the old folder steps aside until the
     // install is done. A program running from it keeps its file.
     let aside = dir.exists().then(|| scratch_path(&home));
     if let Some(aside) = &aside {
@@ -125,7 +129,7 @@ pub fn install(
 pub struct Placed {
     dir: PathBuf,
     program: PathBuf,
-    /// Where the folder of the same version stepped aside to for this one.
+    /// Where the folder of the same manifest stepped aside to for this one.
     aside: Option<PathBuf>,
 }
 
@@ -161,11 +165,11 @@ impl Drop for Placed {
     }
 }
 
-/// The program to run for `manifest`: the file it names in the version it
-/// names, and nothing else. An error says what is missing.
-pub fn program(store: &Path, manifest: &ExtensionManifest) -> Result<PathBuf> {
+/// The program to run for `manifest`, whose text is `body`: the file it names
+/// among those that came with it, and nothing else. An error says what is missing.
+pub fn program(store: &Path, manifest: &ExtensionManifest, body: &[u8]) -> Result<PathBuf> {
     let (version, program) = named_program(manifest)?;
-    let path = version_dir(store, &manifest.id, version).join(program);
+    let path = payload_dir(store, &manifest.id, version, body).join(program);
     ensure!(
         is_regular_file(&path),
         "'{}' {version} is not fully installed: {path:?} is missing",
@@ -248,11 +252,26 @@ pub fn payload_for_test(files: &[(&str, &[u8])]) -> (Payload, Vec<u8>) {
 mod tests {
     use super::*;
 
-    fn manifest(version: &str) -> ExtensionManifest {
-        crate::ext_manifest::parse(&format!(
+    fn source(version: &str) -> String {
+        format!(
             "id = \"sqlite\"\nname = \"SQLite\"\nversion = \"{version}\"\napi_version = 2\n[runtime]\nprogram = \"bin/croft-sqlite\"\n"
-        ))
-        .unwrap()
+        )
+    }
+
+    fn install(store: &Path, source: &str, payload: &Payload, bytes: &[u8]) -> Result<Placed> {
+        let manifest = crate::ext_manifest::parse(source).unwrap();
+        super::install(store, &manifest, source.as_bytes(), payload, bytes)
+    }
+
+    fn program(store: &Path, source: &str) -> Result<PathBuf> {
+        let manifest = crate::ext_manifest::parse(source).unwrap();
+        super::program(store, &manifest, source.as_bytes())
+    }
+
+    /// The name of the folder the program of `source` is in.
+    fn folder(version: &str) -> String {
+        let sha256 = crate::net::sha256_hex(source(version).as_bytes());
+        format!("{version}-{}", &sha256[..16])
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
@@ -270,12 +289,19 @@ mod tests {
     #[test]
     fn a_payload_is_unpacked_whole_and_only_its_named_program_runs() {
         let store = tempfile::tempdir().unwrap();
-        let m = manifest("1.0.0");
+        let m = source("1.0.0");
         assert!(program(store.path(), &m).is_err(), "nothing installed yet");
         let (payload, bytes) =
             payload_for_test(&[("bin/croft-sqlite", b"one"), ("LICENSE", b"MIT")]);
         let path = install(store.path(), &m, &payload, &bytes).unwrap().keep();
-        assert_eq!(path, store.path().join("sqlite/1.0.0/bin/croft-sqlite"));
+        assert_eq!(
+            path,
+            store
+                .path()
+                .join("sqlite")
+                .join(folder("1.0.0"))
+                .join("bin/croft-sqlite")
+        );
         assert_eq!(program(store.path(), &m).unwrap(), path);
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
         #[cfg(unix)]
@@ -284,7 +310,7 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o111, 0o111, "marked executable");
         }
-        assert_eq!(names_in(&store.path().join("sqlite")), ["1.0.0"]);
+        assert_eq!(names_in(&store.path().join("sqlite")), [folder("1.0.0")]);
 
         std::fs::remove_file(&path).unwrap();
         let why = program(store.path(), &m).unwrap_err().to_string();
@@ -292,7 +318,7 @@ mod tests {
 
         let repaired = install(store.path(), &m, &payload, &bytes);
         repaired.expect("the same version repairs").keep();
-        assert_eq!(names_in(&store.path().join("sqlite")), ["1.0.0"]);
+        assert_eq!(names_in(&store.path().join("sqlite")), [folder("1.0.0")]);
 
         remove(store.path(), "sqlite").unwrap();
         remove(store.path(), "sqlite").expect("nothing left is fine");
@@ -304,13 +330,13 @@ mod tests {
     #[test]
     fn a_refused_upgrade_leaves_the_installed_version_alone() {
         let store = tempfile::tempdir().unwrap();
-        let old = manifest("1.0.0");
+        let old = source("1.0.0");
         let (payload, bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
         install(store.path(), &old, &payload, &bytes)
             .unwrap()
             .keep();
 
-        let new = manifest("1.1.0");
+        let new = source("1.1.0");
         let wrong_hash = Payload {
             sha256: "0".repeat(64),
             ..payload.clone()
@@ -334,7 +360,11 @@ mod tests {
         ] {
             let e = install(store.path(), &new, row, body).unwrap_err();
             assert!(e.to_string().contains(why), "{why}: {e}");
-            assert_eq!(names_in(&store.path().join("sqlite")), ["1.0.0"], "{why}");
+            assert_eq!(
+                names_in(&store.path().join("sqlite")),
+                [folder("1.0.0")],
+                "{why}"
+            );
             assert!(program(store.path(), &old).is_ok(), "{why}");
         }
     }
@@ -344,7 +374,7 @@ mod tests {
     #[test]
     fn a_program_that_is_not_kept_gives_its_place_back() {
         let store = tempfile::tempdir().unwrap();
-        let m = manifest("1.0.0");
+        let m = source("1.0.0");
         let (one, one_bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
         let (two, two_bytes) = payload_for_test(&[("bin/croft-sqlite", b"two")]);
         drop(install(store.path(), &m, &one, &one_bytes).unwrap());
@@ -355,7 +385,27 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         drop(placed);
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
-        assert_eq!(names_in(&store.path().join("sqlite")), ["1.0.0"]);
+        assert_eq!(names_in(&store.path().join("sqlite")), [folder("1.0.0")]);
+    }
+
+    /// A new manifest that kept its version, and the program of the one that is
+    /// still installed: until the manifest is replaced, the old one has its own.
+    #[test]
+    fn two_manifests_of_one_version_each_have_their_program() {
+        let store = tempfile::tempdir().unwrap();
+        let old = source("1.0.0");
+        let new = format!("{old}# changed\n");
+        let (one, one_bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
+        let (two, two_bytes) = payload_for_test(&[("bin/croft-sqlite", b"two")]);
+        install(store.path(), &old, &one, &one_bytes)
+            .unwrap()
+            .keep();
+        let placed = install(store.path(), &new, &two, &two_bytes).unwrap();
+        let runs = |source| std::fs::read(program(store.path(), source).unwrap()).unwrap();
+        assert_eq!((runs(&old), runs(&new)), (b"one".to_vec(), b"two".to_vec()));
+        drop(placed);
+        assert_eq!(runs(&old), b"one");
+        assert!(program(store.path(), &new).is_err());
     }
 
     #[test]

@@ -94,8 +94,9 @@ Why a separate process, rather than loading code into croft:
 * **Adding an extension:**
   * downloads the payload for the running target;
   * checks its sha256 against the signed index;
-  * unpacks it under `~/.croft/extensions/<id>/<version>/` (beside the managed
-    language servers in `~/.croft/servers/`);
+  * unpacks it under `~/.croft/extensions/<id>/<version>-<hash>/` (beside the
+    managed language servers in `~/.croft/servers/`), where the hash is the start
+    of the manifest's sha256;
   * only then writes the manifest into the user extensions folder
     (`~/.config/croft/extensions/<id>/`).
 
@@ -121,8 +122,9 @@ Why a separate process, rather than loading code into croft:
 
   Install writes the manifest only after that version is unpacked and the named
   program exists in it. Launch runs only
-  `~/.croft/extensions/<id>/<version>/<path>` for the version the manifest
-  names. A missing or incomplete payload is reported; nothing else is started.
+  `~/.croft/extensions/<id>/<version>-<hash>/<path>` for the installed manifest,
+  so replacing the manifest is what switches programs, also between two of the
+  same version. A missing or incomplete payload is reported; nothing else is started.
 * **Upgrades** unpack the new version beside the old one and replace the
   manifest last. A failed upgrade leaves the old version installed and working.
   The old version's folder is removed once nothing runs from it.

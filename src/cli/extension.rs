@@ -25,7 +25,11 @@ pub(super) fn extension(action: ExtensionAction) -> Result<()> {
         ExtensionAction::Install { bundle } => {
             let dir = crate::ext_manifest::user_extensions_dir();
             let id = crate::mcp::bundle::install(&bundle, &dir)?;
-            println!("Added '{id}'. A croft that is already open shows it after a restart.");
+            if crate::mcp::catalog::is_disabled(&dir, &id) {
+                println!("Added '{id}', but your settings have it disabled.");
+            } else {
+                println!("Added '{id}'. A croft that is already open shows it after a restart.");
+            }
         }
     }
     Ok(())

@@ -300,7 +300,8 @@ pub(super) fn checked_manifest(entry: &IndexEntry, body: &[u8]) -> Result<Extens
 }
 
 /// Install one verified entry: its program first, from `fetch`, into `store`,
-/// then its manifest into `dir/<id>/extension.toml`. The manifest is what makes
+/// then its manifest into `dir/<id>/extension.toml`. `was_disabled` is whether
+/// it was disabled when the user asked for it. The manifest is what makes
 /// it installed, so it goes last and in one step: whatever fails before leaves
 /// an earlier version working and nothing half added.
 pub(super) fn install_entry(
@@ -308,6 +309,7 @@ pub(super) fn install_entry(
     store: &Path,
     entry: &IndexEntry,
     body: &[u8],
+    was_disabled: bool,
     fetch: &dyn Fn(&Payload) -> Result<Vec<u8>>,
 ) -> Result<PathBuf> {
     let parsed = checked_manifest(entry, body)?;
@@ -325,35 +327,41 @@ pub(super) fn install_entry(
     let _held = catalog::hold(dir, true)?;
     let there = catalog::holds_already(dir, id, body)?;
     let placed = program
-        .map(|(payload, bytes)| ext_payload::install(store, &parsed, payload, &bytes))
+        .map(|(payload, bytes)| ext_payload::install(store, &parsed, body, payload, &bytes))
         .transpose()?;
-    put_manifest(dir, id, there, body, placed)
+    put_manifest(dir, id, there, body, was_disabled, placed)
 }
 
 /// Write `body` as the manifest of `id`, whose program is in place as `placed`
 /// if it brings one, with the user's settings ready for it. `there` is what
 /// [`catalog::holds_already`] said.
 ///
-/// Adding it is asking for it, so it is not disabled any more. A first install
+/// Adding it is asking for it, so one that `was_disabled` then is not any more;
+/// one disabled since, in another window, stays so. A first install
 /// is enabled before its manifest makes it installed, and a replacement after,
 /// so an interruption leaves neither a new one that stays off nor an old one
-/// that is back on. Unless it is the same manifest again, what the user allowed
+/// that is back on. Settings that cannot be changed do not undo an install: the
+/// caller says that it is still disabled.
+///
+/// Unless it is the same manifest again, what the user allowed
 /// the old one to run is forgotten: this one may run another program under the
-/// same id.
+/// same id. The definitions its tools had are kept, so one that changed is
+/// refused until the user approves it.
 pub(super) fn put_manifest(
     dir: &Path,
     id: &str,
     there: Option<bool>,
     body: &[u8],
+    was_disabled: bool,
     placed: Option<ext_payload::Placed>,
 ) -> Result<PathBuf> {
     let config_dir = dir.parent().context("no config folder")?;
-    let enable = || crate::prefs::set_extension_disabled_in(config_dir, id, false);
-    let forget = || {
-        let commands = super::registry::command_ids_of_in_dir(config_dir, id);
-        crate::prefs::forget_mcp_tool_fingerprints_in(config_dir, &commands)?;
-        crate::config_layers::forget_mcp_consent_in(config_dir, id)
+    let enable = || {
+        if was_disabled {
+            let _ = crate::prefs::set_extension_disabled_in(config_dir, id, false);
+        }
     };
+    let forget = || crate::config_layers::forget_mcp_consent_in(config_dir, id);
     let path = match there {
         // The same bytes stay as they are, and so does whose they are.
         Some(true) => dir.join(id).join("extension.toml"),
@@ -362,10 +370,10 @@ pub(super) fn put_manifest(
             write_manifest(dir, id, body)?
         }
         // Settings that cannot be read or written are no reason to refuse a
-        // first install: nothing the user allowed is replaced by it, and one
-        // that is still disabled says so where it is added.
+        // first install: nothing the user allowed is replaced by it.
         None => {
-            let _ = forget().and(enable());
+            let _ = forget();
+            enable();
             write_manifest(dir, id, body)?
         }
     };
@@ -373,11 +381,7 @@ pub(super) fn put_manifest(
         placed.keep();
     }
     if there.is_some() {
-        enable().with_context(|| {
-            format!(
-                "'{id}' is installed, but the settings that say whether it is disabled could not be changed"
-            )
-        })?;
+        enable();
     }
     Ok(path)
 }
@@ -411,9 +415,17 @@ fn cached_entry(id: &str) -> Result<IndexEntry> {
 /// its program, if it has one, and verify both against the signed index.
 pub fn install_remote_in(extensions_dir: &Path, id: &str) -> Result<PathBuf> {
     let entry = cached_entry(id)?;
+    let was_disabled = catalog::is_disabled(extensions_dir, id);
     let body = http_get(&entry.manifest_url)?;
     let store = ext_payload::store_dir()?;
-    install_entry(extensions_dir, &store, &entry, &body, &fetch_payload)
+    install_entry(
+        extensions_dir,
+        &store,
+        &entry,
+        &body,
+        was_disabled,
+        &fetch_payload,
+    )
 }
 
 /// The CodeQL manifest croft-extensions publishes (#1842), byte for byte.
@@ -568,7 +580,7 @@ api_version = 1
         };
 
         // Happy path writes a loadable manifest.
-        let path = install_entry(&tmp, no_store(), &entry, manifest_src, &no_payload)
+        let path = install_entry(&tmp, no_store(), &entry, manifest_src, false, &no_payload)
             .expect("writes verified manifest");
         assert!(path.is_file());
         assert_eq!(
@@ -580,12 +592,12 @@ api_version = 1
 
         // A sha256 mismatch is refused (tampered manifest in transit).
         entry.sha256 = "deadbeef".into();
-        assert!(install_entry(&tmp, no_store(), &entry, manifest_src, &no_payload).is_err());
+        assert!(install_entry(&tmp, no_store(), &entry, manifest_src, false, &no_payload).is_err());
 
         // An index id that disagrees with the manifest id is refused.
         entry.sha256 = good_sha;
         entry.id = "mcp-other".into();
-        assert!(install_entry(&tmp, no_store(), &entry, manifest_src, &no_payload).is_err());
+        assert!(install_entry(&tmp, no_store(), &entry, manifest_src, false, &no_payload).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -610,6 +622,7 @@ api_version = 1
             no_store(),
             &entry,
             CODEQL_MANIFEST.as_bytes(),
+            false,
             &no_payload,
         )
         .expect("the published manifest installs");
@@ -633,6 +646,32 @@ api_version = 1
         }
     }
 
+    /// Adding an extension turns on one that was disabled when it was asked
+    /// for. One disabled since, in another window, stays disabled, and settings
+    /// that cannot be written do not turn a finished install into a failure.
+    #[test]
+    fn an_install_turns_on_only_what_was_disabled_when_it_began() {
+        let config = tempfile::tempdir().unwrap();
+        let dir = config.path().join("extensions");
+        let disabled = || catalog::is_disabled(&dir, "codeql");
+        let disable = || crate::prefs::set_extension_disabled_in(config.path(), "codeql", true);
+        let add = |body: &str, was_disabled| {
+            let there = catalog::holds_already(&dir, "codeql", body.as_bytes()).unwrap();
+            put_manifest(&dir, "codeql", there, body.as_bytes(), was_disabled, None)
+        };
+        disable().unwrap();
+        add(CODEQL_MANIFEST, true).unwrap();
+        assert!(!disabled());
+        disable().unwrap();
+        add(CODEQL_MANIFEST, false).unwrap();
+        assert!(disabled(), "disabled in the meantime");
+
+        let settings = config.path().join("config.json");
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::create_dir(&settings).unwrap();
+        add(CODEQL_MANIFEST, true).expect("it is installed all the same");
+    }
+
     /// #3095: a program is downloaded, checked and unpacked before the
     /// manifest that makes the extension installed is written, so a failed
     /// download adds nothing.
@@ -648,12 +687,14 @@ api_version = 1
         let written = dir.join("sqlite/extension.toml");
         let entry = program_entry(host, &payload);
 
-        let offline = install_entry(&dir, &store, &entry, body, &|_| bail!("no network"));
+        let offline = install_entry(&dir, &store, &entry, body, false, &|_| bail!("no network"));
         assert!(offline.is_err() && !written.exists());
-        let cut = install_entry(&dir, &store, &entry, body, &|_| Ok(bytes[1..].to_vec()));
+        let cut = install_entry(&dir, &store, &entry, body, false, &|_| {
+            Ok(bytes[1..].to_vec())
+        });
         assert!(cut.is_err() && !written.exists());
         let elsewhere = program_entry("riscv64-unknown-none", &payload);
-        let why = install_entry(&dir, &store, &elsewhere, body, &no_payload).unwrap_err();
+        let why = install_entry(&dir, &store, &elsewhere, body, false, &no_payload).unwrap_err();
         assert!(
             why.to_string().contains("no program for this machine"),
             "{why}"
@@ -661,15 +702,16 @@ api_version = 1
         let mut data_only = entry.clone();
         data_only.payloads.clear();
         assert!(
-            install_entry(&dir, &store, &data_only, body, &no_payload).is_err(),
+            install_entry(&dir, &store, &data_only, body, false, &no_payload).is_err(),
             "a manifest that names a program the index does not sign"
         );
         assert!(!written.exists());
 
-        let path = install_entry(&dir, &store, &entry, body, &|_| Ok(bytes.clone())).unwrap();
+        let path =
+            install_entry(&dir, &store, &entry, body, false, &|_| Ok(bytes.clone())).unwrap();
         assert_eq!(path, written);
         let m = manifest::parse(PROGRAM_MANIFEST).unwrap();
-        assert!(ext_payload::program(&store, &m).is_ok());
+        assert!(ext_payload::program(&store, &m, body).is_ok());
     }
 
     /// #3095: croft offers a program only where it has a build to run.

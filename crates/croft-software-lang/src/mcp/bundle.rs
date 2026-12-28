@@ -154,20 +154,20 @@ fn install_parts(
         .context("manifest is not UTF-8")
         .and_then(|text| Ok(crate::ext_manifest::parse(text)?))?;
     let entry = entry_for(&parts.index, &named.id)?;
-    let _: PathBuf =
-        index::install_entry(
-            extensions_dir,
-            store,
-            &entry,
-            &parts.manifest,
-            &|_| match &parts.payload {
-                Some((triple, body)) if Some(triple.as_str()) == ext_payload::host_triple() => {
-                    Ok(body.clone())
-                }
-                Some((triple, _)) => bail!("this bundle is for {triple}, not for this machine"),
-                None => bail!("this bundle is missing the extension's program"),
-            },
-        )?;
+    let _: PathBuf = index::install_entry(
+        extensions_dir,
+        store,
+        &entry,
+        &parts.manifest,
+        super::catalog::is_disabled(extensions_dir, &named.id),
+        &|_| match &parts.payload {
+            Some((triple, body)) if Some(triple.as_str()) == ext_payload::host_triple() => {
+                Ok(body.clone())
+            }
+            Some((triple, _)) => bail!("this bundle is for {triple}, not for this machine"),
+            None => bail!("this bundle is missing the extension's program"),
+        },
+    )?;
     Ok(entry.id)
 }
 
