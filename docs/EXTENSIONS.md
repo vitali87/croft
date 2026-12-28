@@ -223,7 +223,9 @@ cp target/release/examples/sqlite_tables "$to/"
 ```
 
 Restart croft, right-click a `.gpkg` file in the Explorer and choose **Open with
-SQLite tables**. croft asks once before it runs the program.
+SQLite tables**. croft asks once before it runs the program, and does not ask
+again when you copy a new build over it: only a program that croft unpacked is
+recorded by its archive.
 The program's folder is named for the manifest's hash, so after editing the
 manifest, run the last four lines again.
 

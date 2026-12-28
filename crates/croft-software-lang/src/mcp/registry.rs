@@ -350,6 +350,28 @@ pub fn command_ids_of_in_dir(config_dir: &Path, ext_id: &str) -> Vec<String> {
         .collect()
 }
 
+/// Everything the extension `ext_id` can start, for one that brings a program of
+/// its own (in `store`): a consent covers the whole extension, so the question
+/// names them all. Empty for the others, whose question names what it is about.
+pub fn all_it_runs_in_dir(config_dir: &Path, ext_id: &str, store: &Path) -> Vec<String> {
+    let sources = all_sources_in_dir(config_dir);
+    let Some(m) = (sources.iter().filter_map(|s| manifest::parse(s).ok()))
+        .find(|m| m.id == ext_id && m.runtime.is_some())
+    else {
+        return Vec::new();
+    };
+    let servers = m.mcp_servers.iter().map(|s| {
+        let line: Vec<&str> = (std::iter::once(&s.command).chain(&s.args))
+            .map(String::as_str)
+            .collect();
+        line.join(" ")
+    });
+    let viewers = viewers_in(&sources, &BTreeSet::new());
+    let viewers = (viewers.iter().filter(|v| v.ext_id == ext_id))
+        .map(|v| v.program_path(store).unwrap_or_else(|_| v.command.clone()));
+    servers.chain(viewers).collect()
+}
+
 /// Resolve a palette command id to its server and tool, reading the
 /// extensions under an explicit config dir; `disabled` as for
 /// [`viewer_for_path_in_dir`].

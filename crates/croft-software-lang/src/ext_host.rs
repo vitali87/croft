@@ -152,14 +152,7 @@ impl Program {
         if unwanted.load(Ordering::Relaxed) {
             return Err(String::from("stopped"));
         }
-        let path = ext_payload::program(&self.store, &self.manifest, &self.sha256)
-            .map_err(|e| e.to_string())?;
-        if ext_payload::approval(&self.store, &self.manifest.id, &self.sha256) != self.approval {
-            return Err(format!(
-                "'{}' was replaced; open the file with it again",
-                self.manifest.id
-            ));
-        }
+        let path = self.approved()?;
         // After an upgrade the new version answers from here on.
         let mut running = match slot
             .take()
@@ -167,7 +160,7 @@ impl Program {
             .and_then(Running::if_alive)
         {
             Some(running) => running,
-            None => self.start(path, unwanted)?,
+            None => self.start(unwanted)?,
         };
         let answer = running.call(method, &params, self.timeout, unwanted);
         if !matches!(answer, Err(Trouble::Lost(_))) {
@@ -184,16 +177,33 @@ impl Program {
         }
     }
 
+    /// The path of the program, if it is still the one that was approved.
+    fn approved(&self) -> Result<PathBuf, String> {
+        let path = ext_payload::program(&self.store, &self.manifest, &self.sha256)
+            .map_err(|e| e.to_string())?;
+        if ext_payload::approval(&self.store, &self.manifest.id, &self.sha256) != self.approval {
+            return Err(format!(
+                "'{}' was replaced; open the file with it again",
+                self.manifest.id
+            ));
+        }
+        Ok(path)
+    }
+
     /// Start the program and agree on the protocol.
-    fn start(&self, path: PathBuf, unwanted: &AtomicBool) -> Result<Running, String> {
+    fn start(&self, unwanted: &AtomicBool) -> Result<Running, String> {
         let id = &self.manifest.id;
         let environment: BTreeMap<String, String> = ENVIRONMENT
             .iter()
             .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
             .collect();
+        // Held until it runs, so nothing takes its place after the check.
+        let held = ext_payload::hold(&self.store).map_err(|e| e.to_string())?;
+        let path = self.approved()?;
         let here = path.parent().unwrap_or(Path::new("/"));
         let transport = McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment)
             .map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
+        drop(held);
         let mut running = Running {
             path,
             approval: self.approval.clone(),
@@ -241,6 +251,9 @@ impl Running {
         timeout: Duration,
         unwanted: &AtomicBool,
     ) -> Result<serde_json::Value, Trouble> {
+        if unwanted.load(Ordering::Relaxed) {
+            return Err(Trouble::Lost(String::from("stopped")));
+        }
         self.last_id += 1;
         let id = self.last_id;
         if self

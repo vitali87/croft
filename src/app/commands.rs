@@ -538,6 +538,26 @@ impl App {
         true
     }
 
+    /// Asks whether the extension `id` may run `command`. A yes is for the whole
+    /// extension, so one that brings a program is shown with all it can run.
+    fn ask_to_run(
+        &mut self,
+        purpose: crate::widgets::input_prompt::InputPurpose,
+        id: &str,
+        command: &str,
+    ) {
+        let store = &self.ext_programs.store;
+        let all = crate::mcp::registry::all_it_runs_in_dir(&self.config_dir, id, store);
+        self.open_input_prompt(
+            crate::widgets::input_prompt::InputPrompt::confirm(
+                purpose,
+                format!("Allow {id} to run:  {command}"),
+                "Enter or Y to allow · Esc or N to cancel",
+            )
+            .with_details(all),
+        );
+    }
+
     /// Before a consent prompt for `id` opens: whatever was allowed before does
     /// not hold, also when the prompt is cancelled, and the answer is about the
     /// manifest the prompt was made from.
@@ -917,7 +937,6 @@ impl App {
         // nothing until the user allows it; allowing resumes this open.
         if !self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256) {
             self.ask_consent_afresh(&viewer.ext_id, &viewer.manifest_sha256);
-            use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
             let program = match viewer.program_path(&self.ext_programs.store) {
                 Ok(program) => program,
                 Err(why) => {
@@ -929,14 +948,11 @@ impl App {
                 .chain(viewer.args.iter().map(|a| a.replace("{file}", &file)))
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.open_input_prompt(InputPrompt::confirm(
-                InputPurpose::ViewerConsent {
-                    key: viewer.key(),
-                    path: path.to_path_buf(),
-                },
-                format!("Allow {} to run:  {}", viewer.ext_id, spawn_line),
-                "Enter or Y to allow · Esc or N to cancel",
-            ));
+            let purpose = crate::widgets::input_prompt::InputPurpose::ViewerConsent {
+                key: viewer.key(),
+                path: path.to_path_buf(),
+            };
+            self.ask_to_run(purpose, &viewer.ext_id, &spawn_line);
             return;
         }
         if viewer.program.is_some() {
@@ -1076,13 +1092,10 @@ impl App {
                 .chain(resolved.server.args.iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.open_input_prompt(InputPrompt::confirm(
-                InputPurpose::McpConsent {
-                    command_id: command_id.to_string(),
-                },
-                format!("Allow {} to run:  {}", resolved.ext_id, spawn_line),
-                "Enter or Y to allow · Esc or N to cancel",
-            ));
+            let purpose = InputPurpose::McpConsent {
+                command_id: command_id.to_string(),
+            };
+            self.ask_to_run(purpose, &resolved.ext_id, &spawn_line);
             return;
         }
         // Collect the declared argument, if any, then run.

@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,6 +124,8 @@ pub struct McpTransport {
     child: Child,
     /// `None` once shutdown has closed the server's stdin.
     writer: Mutex<Option<Sender<Vec<u8>>>>,
+    /// Set by shutdown: what is not written yet is not wanted any more.
+    closing: Arc<AtomicBool>,
     /// Drained by the client: every decoded incoming message (responses,
     /// server-initiated notifications and requests alike).
     pub incoming: Receiver<Value>,
@@ -188,14 +191,17 @@ impl McpTransport {
             .context("spawning mcp-reader thread")?;
 
         let (writer, messages) = std::sync::mpsc::channel();
+        let closing = Arc::new(AtomicBool::new(false));
+        let unwanted = Arc::clone(&closing);
         std::thread::Builder::new()
             .name("mcp-writer".into())
-            .spawn(move || writer_loop(stdin, messages))
+            .spawn(move || writer_loop(stdin, messages, &unwanted))
             .context("spawning mcp-writer thread")?;
 
         Ok(McpTransport {
             child,
             writer: Mutex::new(Some(writer)),
+            closing,
             incoming: rx,
             stderr_tail,
         })
@@ -236,8 +242,8 @@ impl McpTransport {
         let writer = writer.as_ref().context("MCP server stdin already closed")?;
         writer
             .send(bytes)
-            .ok()
-            .context("the MCP server closed its stdin")
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            .context("writing to MCP server")
     }
 
     /// Best-effort terminate the server. MCP's stdio shutdown is "close stdin,
@@ -246,7 +252,11 @@ impl McpTransport {
     /// to SIGKILL. The writer must be closed explicitly here: as a struct field
     /// it would otherwise drop only after `Drop::drop` returns, i.e. after the
     /// kill, so the server was SIGKILLed without ever seeing EOF (#685).
+    ///
+    /// A message that is not wholly written by then never is: its caller has
+    /// given up on it, so the server must not act on it.
     pub fn kill(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
         self.writer
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -273,15 +283,18 @@ impl Drop for McpTransport {
 }
 
 /// Write each message to the server's stdin, which closes when there are no more
-/// to come or the server stops taking them. Killing the server ends a write that
-/// is stuck.
-fn writer_loop(mut stdin: impl Write, messages: Receiver<Vec<u8>>) {
+/// to come, the server stops taking them or `closing` is set. Killing the server
+/// ends a write that is stuck.
+fn writer_loop(mut stdin: impl Write, messages: Receiver<Vec<u8>>, closing: &AtomicBool) {
     for bytes in messages {
-        if stdin
-            .write_all(&bytes)
-            .and_then(|()| stdin.flush())
-            .is_err()
-        {
+        // A pipe takes a piece of this size whole, so a stuck write is at most
+        // one piece, and `closing` stops the rest.
+        for piece in bytes.chunks(512) {
+            if closing.load(Ordering::Relaxed) || stdin.write_all(piece).is_err() {
+                return;
+            }
+        }
+        if stdin.flush().is_err() {
             return;
         }
     }
@@ -479,6 +492,30 @@ mod tests {
             .unwrap();
         drop(t);
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// A server that reads again once croft has given up gets no whole message
+    /// to act on.
+    #[test]
+    fn a_message_given_up_on_is_not_delivered_at_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        // It reads from the moment croft closes its stdin.
+        let script =
+            r#"until [ -e go ]; do sleep 0.01; done; wc -l > lines.tmp; mv lines.tmp lines"#;
+        let args = ["-c".to_string(), script.to_string()];
+        let env = BTreeMap::from([("PATH".to_string(), std::env::var("PATH").unwrap())]);
+        let mut t = McpTransport::spawn("sh", &args, dir.path(), &env).unwrap();
+        t.send(&json!({ "id": 1, "params": "x".repeat(1 << 20) }))
+            .unwrap();
+        t.send(&json!({ "id": 2 })).unwrap();
+        t.closing.store(true, Ordering::Relaxed);
+        t.writer.get_mut().unwrap().take();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        crate::test_budget::await_spawned(Duration::from_secs(2), "it reads to the end", || {
+            dir.path().join("lines").exists()
+        });
+        let lines = std::fs::read_to_string(dir.path().join("lines")).unwrap();
+        assert_eq!(lines.trim(), "0");
     }
 
     #[test]

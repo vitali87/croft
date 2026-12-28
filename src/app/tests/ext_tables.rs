@@ -164,7 +164,7 @@ fn an_open_tab_does_not_run_a_replaced_program_without_consent() {
     std::fs::write(&manifest, format!("{before}# replaced\n")).unwrap();
     app.sqlite_load_page(1, true);
     assert!(app.table_asks.is_empty(), "a page");
-    assert!(app.status.contains("not allowed"), "{}", app.status);
+    assert!(app.status.contains("was replaced"), "{}", app.status);
     std::fs::write(&file, "changed\n").unwrap();
     assert!(app.reload_open_file_after_external_change());
     app.drain_table_asks();
@@ -186,14 +186,61 @@ fn a_consent_is_about_the_program_too() {
     crate::ext_host::install_script_for_test(&app.ext_programs.store, "lines", &other);
     app.sqlite_load_page(1, true);
     assert!(app.table_asks.is_empty());
-    assert!(app.status.contains("not allowed"), "{}", app.status);
+    assert!(app.status.contains("was replaced"), "{}", app.status);
     open(&mut app, &file);
     assert!(app.input_prompt.is_some(), "asked again");
+    // The tab that is still open is not handed to the new one.
     app.submit_input_prompt();
+    app.table_asks.clear();
+    app.sqlite_load_page(1, true);
+    assert!(app.table_asks.is_empty() && app.status.contains("was replaced"));
+    open(&mut app, &file);
     settle(&mut app);
-    assert_eq!(shown(&app).1, ["one", "two"]);
+    app.sqlite_load_page(1, true);
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["three", "four"]);
     let saved = crate::prefs::Prefs::load(&app.config_dir.join("config.json")).unwrap();
     assert_eq!(saved.mcp_consented_manifests, app.consented_manifests);
+}
+
+/// A yes covers the whole extension, so the question names all it runs.
+#[test]
+fn the_question_names_everything_the_extension_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    let manifest = app.config_dir.join("extensions/lines/extension.toml");
+    let source = std::fs::read_to_string(&manifest).unwrap()
+        + "\n[[mcp_servers]]\nid = \"s\"\ncommand = \"serve\"\nargs = [\"--all\"]\n\
+           \n[[commands]]\nid = \"lines.go\"\ntitle = \"Go\"\nserver = \"s\"\ntool = \"go\"\n";
+    std::fs::write(&manifest, &source).unwrap();
+    let parsed = crate::ext_manifest::parse(&source).unwrap();
+    let (row, bytes) = crate::ext_payload::payload_for_test(&[("run", b"#!/bin/sh\n")]);
+    let store = app.ext_programs.store.clone();
+    crate::ext_payload::install(&store, &parsed, source.as_bytes(), &row, &bytes)
+        .unwrap()
+        .keep();
+    app.consented_extensions.clear();
+    open(&mut app, &file);
+    let of_tables = app.input_prompt.take().unwrap().details;
+    app.run_extension_command("lines.go");
+    let of_command = app.input_prompt.take().unwrap().details;
+    assert_eq!(of_tables, of_command);
+    assert_eq!(of_tables[0], "serve --all");
+    assert!(of_tables[1].ends_with("/run"), "{of_tables:?}");
+}
+
+/// Written while the program reads it: what it read is shown, then the new.
+#[test]
+fn a_file_changed_while_it_is_opened_is_read_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    app.table_asks[0].stamp = None;
+    std::fs::write(&file, "new\n").unwrap();
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["new"]);
+    let program = app.editor.sheet.as_ref().unwrap().program.as_ref();
+    assert!(program.unwrap().waiting.is_none() && !program.unwrap().behind);
 }
 
 #[test]

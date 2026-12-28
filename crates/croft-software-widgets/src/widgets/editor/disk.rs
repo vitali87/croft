@@ -1067,7 +1067,7 @@ impl Editor {
     /// reader sees, so a commit moves the stamp and the tab reloads. Only a
     /// SQLite view counts it: a plain file with a `<name>-wal` sibling keeps
     /// its own stamp, untouched by whatever that sibling is.
-    pub(super) fn disk_stamp_with_wal(path: &Path, sqlite: bool) -> Option<(SystemTime, u64)> {
+    pub fn disk_stamp_with_wal(path: &Path, sqlite: bool) -> Option<(SystemTime, u64)> {
         let stamp = Self::disk_stamp_of(path)?;
         if !sqlite {
             return Some(stamp);

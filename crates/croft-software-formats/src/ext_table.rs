@@ -84,6 +84,7 @@ pub fn view(key: &str, byte_size: u64, read: Tables) -> Result<SheetView, String
             .collect(),
         stale: false,
         behind: false,
+        approval: String::new(),
         waiting: None,
     };
     let mut pages = Vec::new();

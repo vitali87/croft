@@ -159,6 +159,9 @@ impl SheetView {
 pub struct TableProgram {
     /// The viewer that opened the file, `<extension id>/<viewer id>`.
     pub key: String,
+    /// What was allowed to run when it did: a program that replaced it does not
+    /// answer for this view.
+    pub approval: String,
     /// How many rows a full page holds.
     pub page_rows: usize,
     /// What the reader sees for each table, by its place in the view.

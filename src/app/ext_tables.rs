@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use crate::app::App;
 use crate::app::viewers::{sheet_follow_cursor, sheet_visible_rows};
@@ -24,6 +25,10 @@ pub(super) struct TableAsk {
     /// The viewer asked, `<extension id>/<viewer id>`.
     key: String,
     want: Want,
+    /// What was allowed to answer it.
+    approval: String,
+    /// The file as it was when this was asked.
+    pub(super) stamp: Option<(SystemTime, u64)>,
     job: Job<Result<Got, String>>,
 }
 
@@ -127,7 +132,7 @@ impl App {
             viewer.label,
             self.status_path(path)
         );
-        self.ask_program(viewer, path, Want::Open, next_id());
+        self.ask_program(viewer, path, Want::Open, next_id(), None);
     }
 
     fn has_unsaved_tab(&self, path: &Path) -> bool {
@@ -180,23 +185,32 @@ impl App {
         }
         let id = next_id();
         let before = program.waiting.replace(id);
-        let key = program.key.clone();
+        let (key, approval) = (program.key.clone(), program.approval.clone());
         self.table_asks.retain(|a| Some(a.id) != before);
-        self.ask_viewer(&key, &path, want, id);
+        self.ask_viewer(&key, &path, want, id, &approval);
     }
 
-    fn ask_viewer(&mut self, key: &str, path: &Path, want: Want, id: u64) {
+    /// Ask for a tab that the viewer `key` opened, `approval` being what was
+    /// allowed to run then.
+    fn ask_viewer(&mut self, key: &str, path: &Path, want: Want, id: u64, approval: &str) {
         match crate::mcp::registry::viewer_by_id_in_dir(
             &self.config_dir,
             &self.disabled_extensions,
             key,
         ) {
-            Some(viewer) => self.ask_program(&viewer, path, want, id),
+            Some(viewer) => self.ask_program(&viewer, path, want, id, Some(approval)),
             None => self.status = format!("{key} is no longer available"),
         }
     }
 
-    fn ask_program(&mut self, viewer: &ContributedViewer, path: &Path, want: Want, id: u64) {
+    fn ask_program(
+        &mut self,
+        viewer: &ContributedViewer,
+        path: &Path,
+        want: Want,
+        id: u64,
+        opened_by: Option<&str>,
+    ) {
         let Some(manifest) = &viewer.program else {
             return;
         };
@@ -204,9 +218,18 @@ impl App {
         // allowed: a tab outlives the version of the extension it was opened with.
         // The approval is read first, so what runs is what the check was about.
         let approval = self.approval(&viewer.ext_id, &viewer.manifest_sha256);
+        // Another program may not read this file at all, or split it otherwise.
+        if opened_by.is_some_and(|before| before != approval) {
+            self.status = format!(
+                "{} was replaced; open {} with it again",
+                viewer.ext_id,
+                self.status_path(path)
+            );
+            return;
+        }
         if !self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256) {
             self.status = format!(
-                "{} is not allowed to run as it is now; open {} with it again to allow it",
+                "{} is not allowed to run; open {} with it again to allow it",
                 viewer.ext_id,
                 self.status_path(path)
             );
@@ -214,7 +237,8 @@ impl App {
         }
         let program = self
             .ext_programs
-            .of(manifest, &viewer.manifest_sha256, approval);
+            .of(manifest, &viewer.manifest_sha256, approval.clone());
+        let stamp = Editor::disk_stamp_with_wal(path, true);
         let (file, asked) = (path.to_path_buf(), want.clone());
         let job = Job::spawn_stoppable("ext-tables", Start::Now, move |unwanted| {
             asked.ask(&program, &file, unwanted)
@@ -225,6 +249,8 @@ impl App {
                 path: path.to_path_buf(),
                 key: viewer.key(),
                 want,
+                approval,
+                stamp,
                 job,
             }),
             Err(e) => self.status = format!("{}: {e}", viewer.label),
@@ -261,16 +287,20 @@ impl App {
                 if self.has_unsaved_tab(path) {
                     return Err(String::from("it has unsaved changes now; save it first"));
                 }
-                let view = crate::ext_table::view(key, size_of(path), tables)?;
                 self.editor
-                    .open_tables(path, view)
+                    .open_tables(path, view_of(ask, tables)?)
                     .map_err(|e| e.to_string())?;
+                // Written while it was read: read it once more.
+                let changed = self.editor.disk_stamp() != ask.stamp;
+                if let Some(program) = program_of(&mut self.editor) {
+                    program.stale = changed;
+                }
                 self.status = format!("Opened {} ({key})", self.status_path(path));
                 self.editor.status.clone_from(&self.status);
             }
             (Want::Again { table, land, .. }, Got::Tables(tables, page)) => {
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
-                    let view = crate::ext_table::view(key, size_of(path), tables)?;
+                    let view = view_of(ask, tables)?;
                     // It may have changed once more since this was asked.
                     let stale = program_of(tab).is_some_and(|p| p.stale);
                     tab.refresh_tables(view, table, page)?;
@@ -330,10 +360,11 @@ impl App {
                 program.behind = true;
                 let id = next_id();
                 let before = program.waiting.replace(id);
-                changed.push((program.key.clone(), path.clone(), place, id, before));
+                let by = (program.key.clone(), program.approval.clone());
+                changed.push((by, path.clone(), place, id, before));
             }
         }
-        for (key, path, (table, page), id, before) in changed {
+        for ((key, approval), path, (table, page), id, before) in changed {
             let before = (self.table_asks.iter())
                 .position(|a| Some(a.id) == before)
                 .map(|at| self.table_asks.remove(at).want);
@@ -351,7 +382,7 @@ impl App {
                     land: None,
                 },
             };
-            self.ask_viewer(&key, &path, want, id);
+            self.ask_viewer(&key, &path, want, id, &approval);
         }
     }
 }
@@ -360,8 +391,14 @@ fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {
     tab.sheet.as_mut()?.program.as_mut()
 }
 
-fn size_of(path: &Path) -> u64 {
-    std::fs::metadata(path).map(|m| m.len()).unwrap_or_default()
+/// The answer to `ask` as a view.
+fn view_of(ask: &TableAsk, tables: Tables) -> Result<SheetView, String> {
+    let size = std::fs::metadata(&ask.path).map_or(0, |m| m.len());
+    let mut view = crate::ext_table::view(&ask.key, size, tables)?;
+    if let Some(program) = &mut view.program {
+        program.approval.clone_from(&ask.approval);
+    }
+    Ok(view)
 }
 
 /// Show page `page` of `table`.

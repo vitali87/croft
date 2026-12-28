@@ -58,6 +58,13 @@ fn payload_dir(store: &Path, id: &str, version: &str, sha256: &str) -> PathBuf {
     store.join(id).join(format!("{version}-{}", short(sha256)))
 }
 
+/// Hold the store: while this lock lives, no croft puts one program in another's
+/// place, so the one that was checked is the one that starts.
+pub fn hold(store: &Path) -> Result<std::fs::File> {
+    let path = store.join("programs");
+    crate::config_sync::lock_file(&path).with_context(|| format!("locking {path:?}"))
+}
+
 /// The file beside a program croft unpacked with the sha256 of the archive it is
 /// from.
 const PAYLOAD_NOTE: &str = ".croft-payload";
@@ -132,6 +139,7 @@ pub fn install(
     let note = staged.0.join(PAYLOAD_NOTE);
     std::fs::write(&note, &payload.sha256).with_context(|| format!("writing {note:?}"))?;
 
+    let _held = hold(store)?;
     let dir = payload_dir(store, id, version, &crate::net::sha256_hex(body));
     // The same manifest again is a repair: the old folder steps aside until the
     // install is done. A program running from it keeps its file.
@@ -179,6 +187,8 @@ impl Drop for Placed {
         if self.dir.as_os_str().is_empty() {
             return;
         }
+        // No need to hold the store: what comes back is a program that has an
+        // approval of its own.
         let _ = std::fs::remove_dir_all(&self.dir);
         match self.aside.take() {
             // If it cannot go back, it stays where it stepped aside to.
@@ -315,6 +325,29 @@ mod tests {
         names
     }
 
+    /// A program is checked and started under this lock, so none can take its
+    /// place in between.
+    #[test]
+    fn an_install_waits_while_the_store_is_held() {
+        let store = tempfile::tempdir().unwrap();
+        let body = crate::ext_host::script_manifest_for_test("held");
+        let m = crate::ext_manifest::parse(&body).unwrap();
+        let (payload, bytes) = payload_for_test(&[("run", b"one")]);
+        let held = super::hold(store.path()).unwrap();
+        std::thread::scope(|scope| {
+            let install = scope.spawn(|| {
+                super::install(store.path(), &m, body.as_bytes(), &payload, &bytes)
+                    .unwrap()
+                    .keep()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let sha256 = crate::net::sha256_hex(body.as_bytes());
+            assert!(super::program(store.path(), &m, &sha256).is_err());
+            drop(held);
+            assert!(install.join().unwrap().exists());
+        });
+    }
+
     #[test]
     fn a_payload_is_unpacked_whole_and_only_its_named_program_runs() {
         let store = tempfile::tempdir().unwrap();
@@ -351,7 +384,7 @@ mod tests {
 
         remove(store.path(), "sqlite").unwrap();
         remove(store.path(), "sqlite").expect("nothing left is fine");
-        assert!(names_in(store.path()).is_empty());
+        assert_eq!(names_in(store.path()), ["programs.lock"]);
     }
 
     /// Every way a download can be wrong leaves the installed version working
@@ -407,7 +440,7 @@ mod tests {
         let (one, one_bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
         let (two, two_bytes) = payload_for_test(&[("bin/croft-sqlite", b"two")]);
         drop(install(store.path(), &m, &one, &one_bytes).unwrap());
-        assert!(names_in(store.path()).is_empty(), "there was none");
+        assert_eq!(names_in(store.path()), ["programs.lock"], "there was none");
 
         let path = install(store.path(), &m, &one, &one_bytes).unwrap().keep();
         let placed = install(store.path(), &m, &two, &two_bytes).unwrap();
