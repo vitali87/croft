@@ -27,6 +27,20 @@ impl App {
         self.set_codeql_program(resolved.program);
     }
 
+    /// Whether no run could start for want of a CLI: none in settings, on
+    /// `PATH` or in croft's cache. It looks again first, since one may have
+    /// been installed since the last look.
+    pub(in crate::app) fn codeql_cli_missing(&mut self) -> bool {
+        let unresolved = |app: &Self| {
+            app.codeql_jobs.cli_source == crate::codeql_cli::Source::Fallback
+                && app.codeql_jobs.program == Path::new("codeql")
+        };
+        if unresolved(self) {
+            self.resolve_codeql_cli();
+        }
+        unresolved(self)
+    }
+
     /// Ask the CodeQL CLI for its version on a worker thread (#578, VS
     /// Code's "CodeQL: Copy Version Information");
     /// [`Self::drain_codeql_version`] copies the report.
@@ -150,6 +164,7 @@ impl App {
                 }
             }
         };
+        let installed = outcome.is_ok();
         self.status = match outcome {
             Ok((version, _))
                 if self.codeql_jobs.cli_source == crate::codeql_cli::Source::Settings =>
@@ -166,6 +181,21 @@ impl App {
             }
             Err(why) => format!("Could not install the CodeQL CLI: {why}"),
         };
+        // The run that started the download, and a batch's rest after it.
+        if let Some(held) = self.codeql_jobs.cli_wait.take() {
+            if installed {
+                self.run_codeql_file_on(
+                    held.query,
+                    &held.source,
+                    held.mode,
+                    held.database.as_deref(),
+                );
+            }
+            if self.codeql_jobs.run.is_none() {
+                self.codeql_jobs.run_queue.clear();
+                self.codeql_jobs.batch = (0, 0);
+            }
+        }
         true
     }
 

@@ -3786,6 +3786,70 @@ fn codeql_cli_version_update_check_and_download() {
     });
 }
 
+/// #578: with no CLI in settings, on `PATH` or in croft's cache, running a
+/// query downloads one and then runs it, a pack's queries in turn; a failed
+/// download says why and leaves no run behind, and a cancel drops the wait.
+#[cfg(unix)]
+#[test]
+fn a_query_run_without_a_cli_downloads_one_and_then_runs() {
+    use crate::widgets::command_palette::Command;
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    if crate::codeql_cli::asset_name(os, arch).is_none()
+        || crate::proc::find::on_path("codeql").is_some()
+    {
+        return;
+    }
+    with_codeql_env(|_, tmp| {
+        let bin = tempfile::tempdir().unwrap();
+        let script = std::fs::read_to_string(fake_codeql(bin.path(), "col0\n1\n", 0, "")).unwrap();
+        let zip = bin.path().join("release.zip");
+        crate::codeql_cli::write_test_archive(&zip, &script);
+        let urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut app = codeql_query_fixture(tmp, "select 1");
+        let settle = |app: &mut App| {
+            wait_codeql("CLI download", || {
+                app.drain_codeql_cli_download();
+                app.codeql_jobs.cli_download.is_none()
+            });
+        };
+        let runs = || crate::codeql_query::History::load(&App::codeql_history_path()).entries;
+
+        app.codeql_jobs.cli_net = offline_codeql_net("2.30.0", None, urls.clone());
+        app.run_command(Command::CodeqlRunQuery);
+        assert_eq!(
+            app.status,
+            "Downloading the CodeQL CLI; q.ql runs when it is ready"
+        );
+        settle(&mut app);
+        assert_eq!(
+            app.status,
+            "Could not install the CodeQL CLI: download failed: offline"
+        );
+        assert!(app.codeql_jobs.cli_wait.is_none() && app.codeql_jobs.run.is_none());
+        assert!(runs().is_empty(), "nothing ran, so no history entry");
+
+        app.run_command(Command::CodeqlRunQuery);
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        settle(&mut app);
+        assert!(app.codeql_jobs.cli_wait.is_none() && app.codeql_jobs.run.is_none());
+
+        app.codeql_jobs.cli_net = offline_codeql_net("2.30.0", Some(zip), urls);
+        let other = tmp.join("r.ql");
+        std::fs::write(&other, "select 2").unwrap();
+        app.run_codeql_batch(vec![tmp.join("q.ql"), other], "none");
+        assert!(app.codeql_jobs.cli_wait.is_some());
+        settle(&mut app);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "Ran 2 CodeQL queries");
+        let done = runs();
+        assert_eq!(done.len(), 2);
+        assert!(
+            done.iter()
+                .all(|e| e.status == crate::codeql_query::RunStatus::Succeeded)
+        );
+    });
+}
+
 /// Spawning `codeql` retries a briefly busy executable (ETXTBSY) for stdout,
 /// command, and version calls, fails within a bounded window if it stays busy,
 /// and fails immediately when the binary is missing.

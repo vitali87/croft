@@ -106,6 +106,9 @@ pub(super) struct CodeqlJobs {
     pub(super) cli_latest: Option<String>,
     /// The CLI download in flight (#578).
     pub(super) cli_download: Option<std::sync::mpsc::Receiver<crate::codeql_cli::JobUpdate>>,
+    /// The run waiting for that download, started from a machine with no CLI
+    /// (#578); [`Self::run_queue`] waits behind it.
+    pub(super) cli_wait: Option<CodeqlHeldRun>,
     /// The CLI update check in flight (#578): the latest release and the
     /// version in use, if it could be read.
     pub(super) cli_check: Option<std::sync::mpsc::Receiver<CodeqlCliCheck>>,
@@ -171,6 +174,7 @@ impl CodeqlJobs {
             cli_source: crate::codeql_cli::Source::Fallback,
             cli_latest: None,
             cli_download: None,
+            cli_wait: None,
             cli_check: None,
             cli_net: crate::codeql_cli::Net::default(),
             code_search: None,
@@ -190,6 +194,15 @@ pub(super) enum CodeqlRunMode {
     Whole,
     Quick(crate::codeql_qs::QuickEval),
     Pack,
+}
+
+/// A run asked for before there was a CLI to run it (#578): what
+/// [`App::run_codeql_file_on`] was given.
+pub(super) struct CodeqlHeldRun {
+    pub(super) query: PathBuf,
+    pub(super) source: String,
+    pub(super) mode: CodeqlRunMode,
+    pub(super) database: Option<PathBuf>,
 }
 
 /// What "CodeQL: Check for CLI Updates" learns (#578): the latest release,

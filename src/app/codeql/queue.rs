@@ -213,6 +213,10 @@ impl App {
             };
             if let Some(database) = next.database {
                 self.run_codeql_file_on(path, &source, CodeqlRunMode::Whole, Some(&database));
+                if self.codeql_jobs.cli_wait.is_some() {
+                    // It waits for the CLI's download, the rest behind it.
+                    return;
+                }
                 if self.codeql_jobs.run.is_none() {
                     // That database went away meanwhile: the others may
                     // still be there.
@@ -221,6 +225,9 @@ impl App {
                 }
             } else {
                 self.run_codeql_file(path, &source);
+                if self.codeql_jobs.cli_wait.is_some() {
+                    return;
+                }
             }
             if self.codeql_jobs.run.is_none() {
                 // Refused (the database went away meanwhile): the rest

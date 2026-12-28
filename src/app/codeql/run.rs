@@ -82,6 +82,23 @@ impl App {
             };
             return;
         };
+        if self.codeql_cli_missing() {
+            self.download_codeql_cli();
+            if self.codeql_jobs.cli_download.is_some() {
+                let name = query.file_name().map(|n| n.to_string_lossy().into_owned());
+                self.status = format!(
+                    "Downloading the CodeQL CLI; {} runs when it is ready",
+                    name.unwrap_or_default()
+                );
+                self.codeql_jobs.cli_wait = Some(CodeqlHeldRun {
+                    query,
+                    source: source.to_string(),
+                    mode,
+                    database: database.map(Path::to_path_buf),
+                });
+            }
+            return;
+        }
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -342,6 +359,13 @@ impl App {
     /// CodeQL: Cancel Running Query (#578): stop the query in flight, and
     /// the queries a pack or multi-database run has queued after it.
     pub(in crate::app) fn cancel_codeql_run(&mut self) {
+        if self.codeql_jobs.cli_wait.take().is_some() {
+            self.codeql_jobs.run_queue.clear();
+            self.codeql_jobs.batch = (0, 0);
+            self.status =
+                String::from("Cancelled; the CodeQL CLI is still downloading for next time");
+            return;
+        }
         if self.codeql_jobs.run.is_none() {
             self.status = String::from("No CodeQL query is running");
             return;
