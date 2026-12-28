@@ -115,10 +115,9 @@ fn push_extensions(
         };
         match sent {
             Ok(()) => {
-                // Read again: another connect may have written it meanwhile.
-                let mut state = SyncState::load(state_path);
-                state.file_mut(host, id).pushed = Some(sha256.clone());
-                let _ = state.save(state_path);
+                let _ = SyncState::update(state_path, |state| {
+                    state.file_mut(host, id).pushed = Some(sha256.clone());
+                });
                 if !same {
                     log(format!("Extensions: added '{id}' on {host}"));
                 }
@@ -148,7 +147,7 @@ fn look_at_remote(host: &str, socket: &Path, ids: &[&str]) -> Option<Remote> {
     for id in ids {
         let id = shell_quote(id);
         script.push_str(&format!(
-            r#"d="$HOME/.config/croft/extensions/"{id}
+            r#"d="${{XDG_CONFIG_HOME:-$HOME/.config}}/croft/extensions/"{id}
 if [ -f "$d/extension.toml" ]; then
   h=$( (sha256sum < "$d/extension.toml" || shasum -a 256 < "$d/extension.toml") 2>/dev/null | cut -d' ' -f1)
   if [ -n "$h" ] && grep -q "$h" "$d/.croft-added" 2>/dev/null; then echo "$h" {id}; else echo own {id}; fi
@@ -201,10 +200,16 @@ fn parse_remote(said: &str) -> Option<Remote> {
 /// Ship `bundle` over `lane` and have the croft there install it.
 fn install_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]) -> Result<()> {
     let local = scratch_file("extension", bundle)?;
-    // Two crofts may be sending at once.
-    let name = format!(".cache/croft/{}.croft-extension", std::process::id());
+    // The scratch file's name is its own, so two sends at once, from this croft
+    // or another, never write the same file there.
+    let own = local.file_name().unwrap_or_default().to_string_lossy();
+    let name = format!(".cache/croft/{own}.croft-extension");
     let mut ship = ship_file_rsync_command(lane, socket, &local, &format!("{host}:{name}"));
-    let shipped = run_quietly(&mut ship).context("sending it");
+    let shipped = run_quietly(&mut ship).or_else(|rsync| {
+        // Either side may have no rsync, as for the config files (#960).
+        stream_there(lane, host, socket, &name, bundle)
+            .with_context(|| format!("sending it (rsync: {rsync:#})"))
+    });
     let _ = std::fs::remove_file(&local);
     shipped?;
     let mut install = lane.ssh_command(socket);
@@ -214,13 +219,57 @@ fn install_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]
     run_quietly(&mut install)
 }
 
+/// Pipe `bundle` through ssh into `name` in the remote's home, no faster than
+/// rsync is let on this lane.
+fn stream_there(
+    lane: &bulk::BulkLane,
+    host: &str,
+    socket: &Path,
+    name: &str,
+    bundle: &[u8],
+) -> Result<()> {
+    use std::io::Write as _;
+    const CHUNK_KB: usize = 64;
+    let mut command = lane.writing_ssh_command(socket);
+    command
+        .arg(host)
+        .arg(format!(
+            "cat > \"$HOME/{name}\" || {{ rm -f \"$HOME/{name}\"; exit 1; }}"
+        ))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = crate::proc::spawn_retrying_busy(&mut command)?;
+    let pause =
+        std::time::Duration::from_secs_f64(CHUNK_KB as f64 / f64::from(lane.bwlimit_kbps().max(1)));
+    let mut written = Ok(());
+    if let Some(mut stdin) = child.stdin.take() {
+        for (i, chunk) in bundle.chunks(CHUNK_KB * 1024).enumerate() {
+            if i > 0 {
+                thread::sleep(pause);
+            }
+            written = stdin.write_all(chunk);
+            if written.is_err() {
+                break;
+            }
+        }
+    }
+    // What the remote said tells more than the broken pipe it left.
+    succeeded(child.wait_with_output()?)?;
+    Ok(written?)
+}
+
 /// Run `command` off the terminal, with the last thing it said as the error.
 fn run_quietly(command: &mut Command) -> Result<()> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let out = crate::proc::spawn_retrying_busy(command).and_then(Child::wait_with_output)?;
+    succeeded(crate::proc::spawn_retrying_busy(command).and_then(Child::wait_with_output)?)
+}
+
+/// The last thing a command that failed said, as the error.
+fn succeeded(out: std::process::Output) -> Result<()> {
     if out.status.success() {
         return Ok(());
     }
@@ -336,6 +385,27 @@ mod tests {
         assert_eq!(installed(), "lite;lite;");
         send(&[("lite", "3")]);
         assert_eq!(installed(), "lite;lite;lite;");
+
+        // A remote with its config elsewhere is looked at there.
+        let elsewhere = tmp.path().join("xdg");
+        let moved = elsewhere.join("croft/extensions");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::rename(&lite, moved.join("lite")).unwrap();
+        crate::proc::stand_in_script(
+            &bin,
+            "ssh",
+            &super::super::tests::fake_ssh_body(&home).replace(
+                "HOME=",
+                &format!("XDG_CONFIG_HOME='{}' HOME=", elsewhere.display()),
+            ),
+        );
+        assert!(send(&[("lite", "5")]).contains("another version"));
+
+        // Without rsync the bundle goes through ssh.
+        crate::proc::stand_in_script(&bin, "rsync", "echo 'no rsync' >&2\nexit 127\n");
+        let said = send(&[("big", "1")]);
+        assert_eq!(said, "Extensions: added 'big' on box");
+        assert!(installed().ends_with("lite;big;"), "{}", installed());
         let left = home.join(".cache/croft").read_dir().unwrap().count();
         assert_eq!(left, 0, "nothing stays behind");
     }

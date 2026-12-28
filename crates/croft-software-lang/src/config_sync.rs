@@ -642,11 +642,32 @@ impl SyncState {
     }
 
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        // Renamed in whole: a read meanwhile must not find half of it, which
+        // is empty state.
+        crate::private_file::write_private_atomically(path, text.as_bytes())
+            .map_err(std::io::Error::other)
+    }
+
+    /// Change what is kept at `path`, one croft and thread at a time, so
+    /// neither of two that write at once loses the other's change.
+    pub fn update(
+        path: &std::path::Path,
+        change: impl FnOnce(&mut SyncState),
+    ) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, text)
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("json.lock"))?;
+        // Released when `lock` is dropped at the end of the call.
+        lock.lock()?;
+        let mut state = SyncState::load(path);
+        change(&mut state);
+        state.save(path)
     }
 
     pub fn file(&self, host: &str, name: &str) -> Option<&FileState> {
@@ -993,6 +1014,24 @@ mod tests {
             SyncState::load(&dir.path().join("none")),
             SyncState::default()
         );
+    }
+
+    #[test]
+    fn updates_at_once_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache/s.json");
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    SyncState::update(path, |state| {
+                        state.file_mut("box", &n.to_string()).pushed = Some(String::from("x"));
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(SyncState::load(&path).hosts["box"].len(), 8);
     }
 
     /// #262, #1435: `ConfigWatch` reports modify/create/delete events once per

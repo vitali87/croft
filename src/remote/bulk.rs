@@ -85,12 +85,13 @@ impl BulkLane {
             .into_command()
     }
 
-    /// An ssh invocation the caller intends to WRITE to. Only the throughput
-    /// probe does: it pipes a fixed payload into a remote `cat` and times it.
+    /// An ssh invocation the caller intends to WRITE to: the throughput probe,
+    /// which pipes a fixed payload into a remote `cat` and times it, and an
+    /// extension sent without rsync.
     /// It gets no `-n`, which would point ssh's stdin at /dev/null and drop the
-    /// pipe the probe writes into. Terminal isolation is not at stake here
+    /// pipe the caller writes into. Terminal isolation is not at stake here
     /// because the caller replaces stdin with its own pipe either way.
-    pub fn probe_ssh_command(&self, interactive_socket: &Path) -> Command {
+    pub fn writing_ssh_command(&self, interactive_socket: &Path) -> Command {
         crate::remote::Ssh::client(self.socket(interactive_socket)).into_command()
     }
 
@@ -230,7 +231,7 @@ fn measure_throughput(
     interactive_socket: &Path,
     host: &str,
 ) -> Option<(u64, Duration)> {
-    let mut cmd = lane.probe_ssh_command(interactive_socket);
+    let mut cmd = lane.writing_ssh_command(interactive_socket);
     cmd.arg(host)
         .arg("cat >/dev/null")
         .stdin(Stdio::piped())
@@ -388,7 +389,7 @@ mod tests {
             },
             512,
         );
-        let cmd = lane.probe_ssh_command(Path::new("/tmp/interactive/ctl"));
+        let cmd = lane.writing_ssh_command(Path::new("/tmp/interactive/ctl"));
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

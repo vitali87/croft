@@ -18,7 +18,7 @@ fn fake_ssh_script(home: &Path) -> String {
 
 /// [`fake_ssh_script`] after its `#!` line.
 #[cfg(unix)]
-fn fake_ssh_body(home: &Path) -> String {
+pub(super) fn fake_ssh_body(home: &Path) -> String {
     format!(
         "while [ $# -gt 0 ]; do case \"$1\" in -S|-o) shift 2;; -*) shift;; *) break;; esac; done\nshift\nHOME='{}' exec sh -c \"$*\"\n",
         home.display()
