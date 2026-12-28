@@ -148,6 +148,56 @@ fn a_changed_file_is_read_again_in_place() {
     assert_eq!(shown(&app).1, ["one"]);
 }
 
+/// An open tab outlives the extension it was opened with: the program of one
+/// that replaced it runs only once the user allowed it, whatever asks.
+#[test]
+fn an_open_tab_does_not_run_a_replaced_program_without_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    app.consented_extensions.clear();
+    open(&mut app, &file);
+    app.submit_input_prompt();
+    settle(&mut app);
+
+    let manifest = app.config_dir.join("extensions/lines/extension.toml");
+    let before = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, format!("{before}# replaced\n")).unwrap();
+    app.sqlite_load_page(1, true);
+    assert!(app.table_asks.is_empty(), "a page");
+    assert!(app.status.contains("not allowed"), "{}", app.status);
+    std::fs::write(&file, "changed\n").unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty(), "a reload");
+    assert_eq!(shown(&app).1, ["one", "two"], "what was read stays");
+}
+
+/// Two extensions that read the same file: choosing the other one while the
+/// first is still at it opens the other.
+#[test]
+fn the_viewer_chosen_last_is_the_one_that_opens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    let source = crate::ext_host::script_manifest_for_test("other");
+    let other = app.config_dir.join("extensions/other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("extension.toml"), source).unwrap();
+    crate::ext_host::install_script_for_test(&app.ext_programs.store, "other", LINES);
+    app.consented_extensions.insert("other".into());
+    for key in ["lines/tables", "other/tables"] {
+        let viewer = crate::mcp::registry::viewer_by_id_in_dir(
+            &app.config_dir,
+            &app.disabled_extensions,
+            key,
+        )
+        .unwrap();
+        app.open_in_viewer(&viewer, &file);
+    }
+    settle(&mut app);
+    let program = app.editor.sheet.as_ref().unwrap().program.as_ref();
+    assert_eq!(program.unwrap().key, "other/tables");
+}
+
 #[test]
 fn a_program_that_cannot_answer_leaves_the_tabs_alone() {
     let tmp = tempfile::tempdir().unwrap();

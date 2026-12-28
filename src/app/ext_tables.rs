@@ -153,11 +153,22 @@ impl App {
         let Some(manifest) = &viewer.program else {
             return;
         };
+        // Every question passes here, so none reaches a program the user has not
+        // allowed: a tab outlives the version of the extension it was opened with.
+        if !self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256) {
+            self.status = format!(
+                "{} is not allowed to run as it is now; open {} with it again to allow it",
+                viewer.ext_id,
+                self.status_path(path)
+            );
+            return;
+        }
         // The same key pressed again while it is being answered.
+        let key = viewer.key();
         if self
             .table_asks
             .iter()
-            .any(|a| a.path == path && a.want == want)
+            .any(|a| a.path == path && a.key == key && a.want == want)
         {
             return;
         }
@@ -170,7 +181,7 @@ impl App {
         match job {
             Ok(job) => self.table_asks.push(TableAsk {
                 path: path.to_path_buf(),
-                key: viewer.key(),
+                key,
                 want,
                 job,
             }),
