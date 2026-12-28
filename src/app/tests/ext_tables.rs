@@ -2,6 +2,7 @@
 //! a shell script that shows a file's lines, two to a page.
 
 use super::*;
+use crate::jobs::Job;
 
 const LINES: &str = r#"
 page() { sed -n "$((2 * $1 + 1)),$((2 * $1 + 2))p" "$file" | sed 's/.*/["&",null]/' | paste -sd, -; }
@@ -368,6 +369,26 @@ fn a_page_turned_after_a_change_comes_with_the_new_tables() {
     let view = app.editor.sheet.as_ref().unwrap();
     assert!(!view.program.as_ref().unwrap().behind);
     assert_eq!(shown(&app).1, ["x", "y"]);
+}
+
+/// A file is empty for a moment while it is written anew. Read just then, it
+/// has no such page, but the reader stays on theirs.
+#[test]
+fn a_page_outlasts_a_file_read_half_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    app.sqlite_load_page(1, true);
+    settle(&mut app);
+    std::fs::write(&file, "").unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    app.drain_table_asks();
+    let ask = &mut app.table_asks[0];
+    ask.job = Job::finished(ask.job.wait().expect("an answer"));
+    std::fs::write(&file, "A\nB\nC\nD\n").unwrap();
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["C", "D"]);
 }
 
 /// The same file in two groups, each on a page of its own.

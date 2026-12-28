@@ -29,7 +29,7 @@ pub(super) struct TableAsk {
     approval: String,
     /// The file as it was when this was asked.
     pub(super) stamp: Option<(SystemTime, u64)>,
-    job: Job<Result<Got, String>>,
+    pub(super) job: Job<Result<Got, String>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub(super) enum Land {
     End,
 }
 
-enum Got {
+pub(super) enum Got {
     /// The file, and the page a reload asked for beside it.
     Tables(Tables, Option<(usize, TablePage)>),
     Page(usize, TablePage),
@@ -306,12 +306,17 @@ impl App {
                     let changed = Editor::disk_stamp_with_wal(path, true) != ask.stamp;
                     let stale = changed || program_of(tab).is_some_and(|p| p.stale);
                     tab.refresh_tables(view, table, page)?;
-                    if let Some(program) = program_of(tab) {
-                        program.stale = stale;
-                    }
                     let visible = sheet_visible_rows(tab.last_inner);
                     if let (Some(land), Some(view)) = (land, tab.sheet.as_mut()) {
                         land_cursor(view, table, *land, visible);
+                    }
+                    if stale && let Some(program) = program_of(tab) {
+                        program.behind = true;
+                        let id = next_id();
+                        program.waiting = Some(id);
+                        // The same question, not one about what is shown now: a
+                        // file read half written may have lacked the page.
+                        self.ask_viewer(key, path, ask.want.clone(), id, &ask.approval);
                     }
                 }
             }
