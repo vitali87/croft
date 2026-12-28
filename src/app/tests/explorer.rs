@@ -2331,8 +2331,10 @@ fn a_ledger_settled_during_a_workspace_load_is_read_again() {
     app.finish_baselines(&owner, Vec::new());
     assert!(app.pending_ledgers.is_empty(), "precondition: saved");
     assert_eq!(mount.next_asked().0, owner);
-    assert_eq!(mount.answer(), (owner, true));
-    mount.go.send(()).unwrap();
+    // The two readings run side by side, so either can be the first let go.
+    let mut heard = [mount.answer(), mount.answer()];
+    heard.sort();
+    assert_eq!(heard, [(owner.clone(), false), (owner, true)]);
 }
 
 /// #3121 review: a ledger whose save failed while its workspace was closed is
