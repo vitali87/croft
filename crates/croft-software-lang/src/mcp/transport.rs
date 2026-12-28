@@ -54,9 +54,11 @@ impl LineDecoder {
         Self::default()
     }
 
-    /// Whether the line that is still coming in is too long to be a message.
+    /// Whether the next line, ended or still coming in, is too long to be a
+    /// message.
     fn is_overlong(&self) -> bool {
-        self.buf.len() > MAX_MESSAGE_BYTES
+        let end = self.buf[self.searched..].iter().position(|&b| b == b'\n');
+        end.map_or(self.buf.len(), |at| self.searched + at) > MAX_MESSAGE_BYTES
     }
 
     /// Append freshly-read bytes to the internal buffer.
@@ -508,6 +510,14 @@ mod tests {
         assert!(rx.recv().is_err());
         let why = last_stderr_line(&tail.lock().unwrap().bytes);
         assert_eq!(why.as_deref(), Some("its answer is too long"));
+
+        // What follows a message in the same read does not count.
+        let mut decoder = LineDecoder::new();
+        decoder.feed(&vec![b' '; MAX_MESSAGE_BYTES]);
+        decoder.feed(b"\n{}\n");
+        assert!(!decoder.is_overlong());
+        decoder.buf.insert(0, b' ');
+        assert!(decoder.is_overlong());
     }
 
     /// #685 backstop: a server that ignores stdin EOF is still killed once the

@@ -197,13 +197,13 @@ impl Program {
             .iter()
             .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
             .collect();
-        // Held until it runs, so nothing takes its place after the check.
-        let held = ext_payload::hold(&self.store).map_err(|e| e.to_string())?;
+        // Held until it answers, so nothing takes its place after the check: the
+        // interpreter of a script opens it only once it runs.
+        let _held = ext_payload::hold(&self.store, id).map_err(|e| e.to_string())?;
         let path = self.approved()?;
         let here = path.parent().unwrap_or(Path::new("/"));
         let transport = McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment)
             .map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
-        drop(held);
         let mut running = Running {
             path,
             approval: self.approval.clone(),
@@ -384,6 +384,30 @@ mod tests {
         let unwanted = AtomicBool::new(true);
         let why = program.table_page(Path::new("/f.tbl"), "t", 0, &unwanted);
         assert_eq!(why.unwrap_err(), "stopped");
+    }
+
+    #[test]
+    fn a_program_is_not_replaced_while_it_starts() {
+        let store = tempfile::tempdir().unwrap();
+        let mark = |name: &str| store.path().join(name);
+        let (up, answered) = (mark("up"), mark("answered"));
+        let script = format!(
+            "touch {up:?}; read -r _; sleep 0.3; touch {answered:?}\necho '{{\"id\":1,\"result\":{{\"protocol\":2}}}}'\ncat\n"
+        );
+        let (manifest, sha256) = install_script_for_test(store.path(), "slow", &script);
+        let approval = ext_payload::approval(store.path(), "slow", &sha256);
+        let program = Programs::new(store.path().into()).of(&manifest, &sha256, approval);
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| program.start(&WANTED).map(drop));
+            while !up.exists() && !start.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            install_script_for_test(store.path(), "slow", "exit 9\n");
+            assert!(answered.exists());
+            start.join().unwrap().unwrap();
+        });
+        let why = program.start(&WANTED).map(drop).unwrap_err();
+        assert!(why.contains("was replaced"), "{why}");
     }
 
     #[test]

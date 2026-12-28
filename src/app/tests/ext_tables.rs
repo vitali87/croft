@@ -22,6 +22,23 @@ while read -r ask; do
 done
 "#;
 
+/// Allow the program of `id` to run, as the answer to the question does.
+fn allow(app: &mut App, id: &str) {
+    let source = crate::ext_host::script_manifest_for_test(id);
+    let approval = app.approval(id, &crate::net::sha256_hex(source.as_bytes()));
+    app.consented_extensions.insert(id.into());
+    app.consented_manifests.insert(id.into(), approval);
+}
+
+/// Say yes to the question, once it was on screen.
+fn say_yes(app: &mut App) {
+    let screen = ratatui::layout::Rect::new(0, 0, 200, 50);
+    let mut buf = ratatui::buffer::Buffer::empty(screen);
+    let prompt = app.input_prompt.as_mut().expect("a question");
+    crate::widgets::input_prompt::render_input_prompt(prompt, screen, &mut buf, app.theme);
+    app.submit_input_prompt();
+}
+
 /// An app with the extension installed and allowed, and a five-line file.
 fn app_with_program(tmp: &Path) -> (App, tempfile::TempDir, PathBuf) {
     let (scratch, croft) =
@@ -33,7 +50,7 @@ fn app_with_program(tmp: &Path) -> (App, tempfile::TempDir, PathBuf) {
     let mut app = App::new(tmp.to_path_buf()).unwrap();
     app.config_dir = croft;
     app.ext_programs = crate::ext_host::Programs::new(store);
-    app.consented_extensions.insert("lines".into());
+    allow(&mut app, "lines");
     (app, scratch, file)
 }
 
@@ -83,7 +100,7 @@ fn a_program_opens_a_file_as_pages_in_the_grid() {
         asked.title
     );
     assert!(app.table_asks.is_empty(), "nothing ran");
-    app.submit_input_prompt();
+    say_yes(&mut app);
     settle(&mut app);
     assert_eq!(app.editor.path.as_ref(), Some(&file));
     let (name, rows, _) = shown(&app);
@@ -156,7 +173,7 @@ fn an_open_tab_does_not_run_a_replaced_program_without_consent() {
     let (mut app, _scratch, file) = app_with_program(tmp.path());
     app.consented_extensions.clear();
     open(&mut app, &file);
-    app.submit_input_prompt();
+    say_yes(&mut app);
     settle(&mut app);
 
     let manifest = app.config_dir.join("extensions/lines/extension.toml");
@@ -179,7 +196,7 @@ fn a_consent_is_about_the_program_too() {
     let (mut app, _scratch, file) = app_with_program(tmp.path());
     app.consented_extensions.clear();
     open(&mut app, &file);
-    app.submit_input_prompt();
+    say_yes(&mut app);
     settle(&mut app);
 
     let other = format!("{LINES}# another");
@@ -190,7 +207,7 @@ fn a_consent_is_about_the_program_too() {
     open(&mut app, &file);
     assert!(app.input_prompt.is_some(), "asked again");
     // The tab that is still open is not handed to the new one.
-    app.submit_input_prompt();
+    say_yes(&mut app);
     app.table_asks.clear();
     app.sqlite_load_page(1, true);
     assert!(app.table_asks.is_empty() && app.status.contains("was replaced"));
@@ -201,6 +218,19 @@ fn a_consent_is_about_the_program_too() {
     assert_eq!(shown(&app).1, ["three", "four"]);
     let saved = crate::prefs::Prefs::load(&app.config_dir.join("config.json")).unwrap();
     assert_eq!(saved.mcp_consented_manifests, app.consented_manifests);
+}
+
+/// The id alone in the settings does not say which program was allowed.
+#[test]
+fn a_consent_to_an_id_alone_does_not_start_a_program() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    app.consented_manifests.clear();
+    open(&mut app, &file);
+    assert!(app.table_asks.is_empty());
+    say_yes(&mut app);
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
 }
 
 /// A yes covers the whole extension, so the question names all it runs.
@@ -346,7 +376,7 @@ fn the_viewer_chosen_last_is_the_one_that_opens() {
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("extension.toml"), source).unwrap();
     crate::ext_host::install_script_for_test(&app.ext_programs.store, "other", LINES);
-    app.consented_extensions.insert("other".into());
+    allow(&mut app, "other");
     for key in ["lines/tables", "other/tables"] {
         let viewer = crate::mcp::registry::viewer_by_id_in_dir(
             &app.config_dir,
@@ -385,6 +415,7 @@ fn a_program_that_cannot_answer_leaves_the_tabs_alone() {
         "lines",
         "echo 'no disk' >&2; exit 1\n",
     );
+    allow(&mut app, "lines");
     open(&mut app, &file);
     settle(&mut app);
     assert!(app.status.contains("no disk"), "{}", app.status);

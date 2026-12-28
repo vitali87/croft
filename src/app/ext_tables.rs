@@ -227,7 +227,7 @@ impl App {
             );
             return;
         }
-        if !self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256) {
+        if !self.has_program_consent(&viewer.ext_id, &approval) {
             self.status = format!(
                 "{} is not allowed to run; open {} with it again to allow it",
                 viewer.ext_id,

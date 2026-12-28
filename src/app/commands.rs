@@ -519,6 +519,14 @@ impl App {
             }
     }
 
+    /// Whether the user allowed the program of the extension `id` that
+    /// `approval` is about. An id alone is no yes to a program: whoever wrote it
+    /// was not shown which one runs.
+    pub(super) fn has_program_consent(&self, id: &str, approval: &str) -> bool {
+        self.consented_extensions.contains(id)
+            && (self.consented_manifests.get(id)).is_some_and(|given_for| given_for == approval)
+    }
+
     /// What a consent to the extension `id` with this manifest is saved as.
     pub(super) fn approval(&self, id: &str, sha256: &str) -> String {
         crate::ext_payload::approval(&self.ext_programs.store, id, sha256)
@@ -935,7 +943,13 @@ impl App {
         // signed remote index, not only the bundled catalog. The first run of
         // an extension's viewer shows the exact command line and spawns
         // nothing until the user allows it; allowing resumes this open.
-        if !self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256) {
+        let (id, sha256) = (&viewer.ext_id, &viewer.manifest_sha256);
+        let allowed = if viewer.program.is_some() {
+            self.has_program_consent(id, &self.approval(id, sha256))
+        } else {
+            self.has_extension_consent(id, sha256)
+        };
+        if !allowed {
             self.ask_consent_afresh(&viewer.ext_id, &viewer.manifest_sha256);
             let program = match viewer.program_path(&self.ext_programs.store) {
                 Ok(program) => program,

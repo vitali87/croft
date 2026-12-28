@@ -58,10 +58,11 @@ fn payload_dir(store: &Path, id: &str, version: &str, sha256: &str) -> PathBuf {
     store.join(id).join(format!("{version}-{}", short(sha256)))
 }
 
-/// Hold the store: while this lock lives, no croft puts one program in another's
-/// place, so the one that was checked is the one that starts.
-pub fn hold(store: &Path) -> Result<std::fs::File> {
-    let path = store.join("programs");
+/// Hold the programs of the extension `id`: while this lock lives, no croft puts
+/// one in another's place, so the one that was checked is the one that starts.
+pub fn hold(store: &Path, id: &str) -> Result<std::fs::File> {
+    // No id has a space in it, so this is no extension's folder.
+    let path = store.join(format!("program {id}.toml"));
     crate::config_sync::lock_file(&path).with_context(|| format!("locking {path:?}"))
 }
 
@@ -139,7 +140,7 @@ pub fn install(
     let note = staged.0.join(PAYLOAD_NOTE);
     std::fs::write(&note, &payload.sha256).with_context(|| format!("writing {note:?}"))?;
 
-    let held = hold(store)?;
+    let held = hold(store, id)?;
     let dir = payload_dir(store, id, version, &crate::net::sha256_hex(body));
     // The same manifest again is a repair: the old folder steps aside until the
     // install is done. A program running from it keeps its file.
@@ -151,14 +152,12 @@ pub fn install(
     // this deletes nothing but the new one.
     let placed = Placed {
         program: dir.join(program),
-        inode: inode(&staged.0),
+        _held: held,
         aside,
         dir,
     };
-    let moved = std::fs::rename(&staged.0, &placed.dir);
-    // Dropping `placed` holds the store itself.
-    drop(held);
-    moved.with_context(|| format!("moving '{id}' {version} into place"))?;
+    std::fs::rename(&staged.0, &placed.dir)
+        .with_context(|| format!("moving '{id}' {version} into place"))?;
     Ok(placed)
 }
 
@@ -169,8 +168,8 @@ pub fn install(
 pub struct Placed {
     dir: PathBuf,
     program: PathBuf,
-    /// Which folder it is, as another croft can put its own in the same place.
-    inode: Option<u64>,
+    /// No other install and no start comes in between until it is settled.
+    _held: std::fs::File,
     /// Where the folder of the same manifest stepped aside to for this one.
     aside: Option<PathBuf>,
 }
@@ -190,20 +189,6 @@ impl Placed {
 impl Drop for Placed {
     fn drop(&mut self) {
         if self.dir.as_os_str().is_empty() {
-            return;
-        }
-        // The program that comes back is not the one a start may just have
-        // checked. Without the lock the new one stays: it is a verified program
-        // too, with an approval of its own.
-        let store = self.dir.parent().and_then(Path::parent);
-        let Some(_held) = store.and_then(|store| hold(store).ok()) else {
-            return;
-        };
-        // Another install put its own there since, so nothing is left to undo.
-        if inode(&self.dir).is_some_and(|there| Some(there) != self.inode) {
-            if let Some(aside) = self.aside.take() {
-                let _ = std::fs::remove_dir_all(aside);
-            }
             return;
         }
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -252,11 +237,6 @@ fn named_program(manifest: &ExtensionManifest) -> Result<(&str, &str)> {
         (Some(version), Some(runtime)) => Ok((version, &runtime.program)),
         _ => bail!("'{}' brings no program", manifest.id),
     }
-}
-
-fn inode(dir: &Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(dir).ok().map(|m| m.ino())
 }
 
 /// A real file, not a link to one: nothing outside the store is ever run.
@@ -355,7 +335,7 @@ mod tests {
         let body = crate::ext_host::script_manifest_for_test("held");
         let m = crate::ext_manifest::parse(&body).unwrap();
         let (payload, bytes) = payload_for_test(&[("run", b"one")]);
-        let held = super::hold(store.path()).unwrap();
+        let held = super::hold(store.path(), "held").unwrap();
         std::thread::scope(|scope| {
             let install = scope.spawn(|| {
                 super::install(store.path(), &m, body.as_bytes(), &payload, &bytes)
@@ -368,37 +348,22 @@ mod tests {
             drop(held);
             assert!(install.join().unwrap().exists());
         });
-        // Nor does one that is undone give its place back.
+        // Nor while an install is not settled: undoing it gives the place back.
         let (other, bytes) = payload_for_test(&[("run", b"two")]);
         let placed = super::install(store.path(), &m, body.as_bytes(), &other, &bytes).unwrap();
         let path = placed.program.clone();
-        let held = super::hold(store.path()).unwrap();
         std::thread::scope(|scope| {
-            let undo = scope.spawn(|| drop(placed));
+            let next = scope.spawn(|| {
+                drop(super::hold(store.path(), "held"));
+                std::fs::read(&path).unwrap()
+            });
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert_eq!(std::fs::read(&path).unwrap(), b"two");
-            drop(held);
-            undo.join().unwrap();
+            drop(super::hold(store.path(), "another").unwrap());
+            drop(placed);
+            assert_eq!(next.join().unwrap(), b"one");
         });
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
-
-        // One whose place another install took since has nothing to undo.
-        let undone = super::install(store.path(), &m, body.as_bytes(), &other, &bytes).unwrap();
-        super::install(store.path(), &m, body.as_bytes(), &other, &bytes)
-            .unwrap()
-            .keep();
-        drop(undone);
-        assert_eq!(std::fs::read(&path).unwrap(), b"two");
-        assert_eq!(names_in(&store.path().join("held")).len(), 1);
-
-        // Without the lock nothing takes anything's place.
-        let (last, bytes) = payload_for_test(&[("run", b"three")]);
-        let undone = super::install(store.path(), &m, body.as_bytes(), &last, &bytes).unwrap();
-        let lock = store.path().join("programs.lock");
-        std::fs::remove_file(&lock).unwrap();
-        std::fs::create_dir(&lock).unwrap();
-        drop(undone);
-        assert_eq!(std::fs::read(&path).unwrap(), b"three");
     }
 
     #[test]
@@ -437,7 +402,7 @@ mod tests {
 
         remove(store.path(), "sqlite").unwrap();
         remove(store.path(), "sqlite").expect("nothing left is fine");
-        assert_eq!(names_in(store.path()), ["programs.lock"]);
+        assert_eq!(names_in(store.path()), ["program sqlite.lock"]);
     }
 
     /// Every way a download can be wrong leaves the installed version working
@@ -493,7 +458,11 @@ mod tests {
         let (one, one_bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
         let (two, two_bytes) = payload_for_test(&[("bin/croft-sqlite", b"two")]);
         drop(install(store.path(), &m, &one, &one_bytes).unwrap());
-        assert_eq!(names_in(store.path()), ["programs.lock"], "there was none");
+        assert_eq!(
+            names_in(store.path()),
+            ["program sqlite.lock"],
+            "there was none"
+        );
 
         let path = install(store.path(), &m, &one, &one_bytes).unwrap().keep();
         let placed = install(store.path(), &m, &two, &two_bytes).unwrap();

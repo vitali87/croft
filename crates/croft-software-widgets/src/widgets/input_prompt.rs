@@ -380,6 +380,8 @@ impl InputPrompt {
 
     /// Show `details` under a confirm's question.
     pub fn with_details(mut self, details: Vec<String>) -> Self {
+        // None of them is on screen yet, and a key can come before the first frame.
+        self.details_cut = !details.is_empty();
         self.details = details;
         self
     }
@@ -1160,6 +1162,7 @@ mod tests {
             crate::theme::Theme::from_id("loch"),
         ] {
             let mut p = trash_confirm().with_details(vec!["x".into(); 20]);
+            assert_eq!(p.submit_value(), None, "before the first frame");
             for (height, answer) in [(12, None), (40, Some(""))] {
                 let screen = Rect::new(0, 0, 80, height);
                 let mut buf = Buffer::empty(screen);
