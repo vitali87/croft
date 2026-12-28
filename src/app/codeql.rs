@@ -47,9 +47,9 @@ pub(super) struct CodeqlJobs {
     pub(super) run_name: String,
     /// Queries "Run Queries in Pack" has yet to start, in order (#578).
     pub(super) run_queue: std::collections::VecDeque<crate::codeql_query::QueuedRun>,
-    /// "Run Query on Multiple Databases" being set up (#578): the query,
-    /// its text, and the databases checked so far.
-    pub(super) multi_db: Option<(PathBuf, String, Vec<PathBuf>)>,
+    /// "Run Query on Multiple Databases" being set up (#578): the query and
+    /// the databases checked so far.
+    pub(super) multi_db: Option<(PathBuf, Vec<PathBuf>)>,
     /// How many queries the pack run holds and how many have failed so
     /// far, for the status line; the total is 0 when no pack run is on.
     pub(super) batch: (usize, usize),
@@ -106,6 +106,9 @@ pub(super) struct CodeqlJobs {
     pub(super) cli_latest: Option<String>,
     /// The CLI download in flight (#578).
     pub(super) cli_download: Option<std::sync::mpsc::Receiver<crate::codeql_cli::JobUpdate>>,
+    /// The run waiting for that download, started from a machine with no CLI
+    /// (#578); [`Self::run_queue`] waits behind it.
+    pub(super) cli_wait: Option<CodeqlHeldRun>,
     /// The CLI update check in flight (#578): the latest release and the
     /// version in use, if it could be read.
     pub(super) cli_check: Option<std::sync::mpsc::Receiver<CodeqlCliCheck>>,
@@ -171,6 +174,7 @@ impl CodeqlJobs {
             cli_source: crate::codeql_cli::Source::Fallback,
             cli_latest: None,
             cli_download: None,
+            cli_wait: None,
             cli_check: None,
             cli_net: crate::codeql_cli::Net::default(),
             code_search: None,
@@ -182,6 +186,11 @@ impl CodeqlJobs {
             queries_job: None,
         }
     }
+
+    /// Whether a query is running, or was asked for and waits for the CLI.
+    pub(super) fn run_pending(&self) -> bool {
+        self.run.is_some() || self.cli_wait.is_some()
+    }
 }
 
 /// What a CodeQL run evaluates (#578): the whole query, a quick
@@ -190,6 +199,18 @@ pub(super) enum CodeqlRunMode {
     Whole,
     Quick(crate::codeql_qs::QuickEval),
     Pack,
+}
+
+/// A run asked for before there was a CLI to run it (#578): what
+/// [`App::run_codeql_file_on`] was given, and the database it was asked for
+/// on, which stays its own if another is selected meanwhile.
+pub(super) struct CodeqlHeldRun {
+    pub(super) query: PathBuf,
+    pub(super) source: String,
+    /// The query's file as it was then, to tell whether it has changed.
+    pub(super) on_disk: Option<String>,
+    pub(super) mode: CodeqlRunMode,
+    pub(super) database: PathBuf,
 }
 
 /// What "CodeQL: Check for CLI Updates" learns (#578): the latest release,

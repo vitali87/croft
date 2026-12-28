@@ -226,10 +226,11 @@ impl CapturesPanel {
         }
 
         // Header row.
-        buf.set_string(
+        buf.set_stringn(
             area.x + 1,
             area.y,
             format!("{:<12}{:<28}{}", "PANE", "MATCH", "LINE"),
+            usize::from(area.width - 1),
             Style::default()
                 .fg(cx.theme.ui(COLOR_HEAD))
                 .add_modifier(Modifier::BOLD),

@@ -789,6 +789,15 @@ impl Widget for &mut Editor {
         };
         let gutter_width = digits + 1 + SIGN_MARGIN;
         self.last_gutter_width = gutter_width;
+        // A pane squeezed narrower than the gutter has no cell for text, and
+        // line numbers cut to their first digits would read as other lines.
+        // Nor does a click there land on what an earlier, wider frame showed.
+        if self.too_narrow_for_text() {
+            self.last_wrap_rows.clear();
+            self.sticky_click_rows.clear();
+            self.last_hscrollbar = Rect::default();
+            return;
+        }
         // Rebuild the git-gutter marks if the buffer moved since last frame
         // (cheap no-op otherwise), so the bars below diff against HEAD.
         self.refresh_git_marks();
@@ -2209,11 +2218,11 @@ impl Editor {
             let right = frame.inner.x + frame.inner.width;
             if start_x < right {
                 let avail = (right - start_x) as usize;
-                let shown: String = note.chars().take(avail).collect();
-                buf.set_string(
+                let (end_x, _) = buf.set_stringn(
                     start_x,
                     y,
-                    &shown,
+                    &note,
+                    avail,
                     Style::default()
                         .fg(self.theme.ignored_fg())
                         .add_modifier(Modifier::ITALIC),
@@ -2222,8 +2231,7 @@ impl Editor {
                 // `Uncommitted changes` has none to show.
                 if let Some(LineBlame::Commit(c)) = self.cursor_line_blame() {
                     let hash = c.hash.clone();
-                    let w = unicode_width::UnicodeWidthStr::width(shown.as_str()) as u16;
-                    self.blame_span = Some((y, start_x..(start_x + w).min(right), hash));
+                    self.blame_span = Some((y, start_x..end_x, hash));
                 }
             }
         }
@@ -2240,11 +2248,11 @@ impl Editor {
             let right = frame.inner.x + frame.inner.width;
             if start_x < right {
                 let avail = (right - start_x) as usize;
-                let shown: String = note.chars().take(avail).collect();
-                buf.set_string(
+                buf.set_stringn(
                     start_x,
                     y,
-                    &shown,
+                    note,
+                    avail,
                     Style::default()
                         .fg(self.theme.ignored_fg())
                         .add_modifier(Modifier::ITALIC),
@@ -2298,11 +2306,11 @@ impl Editor {
                 } else {
                     first.to_string()
                 };
-                let clipped: String = shown.chars().take((right - x) as usize).collect();
-                buf.set_string(
+                buf.set_stringn(
                     x,
                     y,
-                    &clipped,
+                    &shown,
+                    usize::from(right - x),
                     Style::default()
                         .fg(self.theme.ignored_fg())
                         .add_modifier(Modifier::ITALIC),
@@ -2335,11 +2343,9 @@ impl Editor {
                         break;
                     }
                     let title = &self.code_lenses[idx].title;
-                    let shown: String = title.chars().take((right - x) as usize).collect();
-                    let w = unicode_width::UnicodeWidthStr::width(shown.as_str()) as u16;
-                    buf.set_string(x, y, &shown, style);
-                    self.code_lens_spans.push((y, x..x + w, idx));
-                    x += w;
+                    let (end, _) = buf.set_stringn(x, y, title, usize::from(right - x), style);
+                    self.code_lens_spans.push((y, x..end, idx));
+                    x = end;
                 }
             }
         }
@@ -2366,15 +2372,9 @@ impl Editor {
                     crate::live_run::Kind::Timeout => self.theme.ui(Color::Rgb(0xcc, 0xa7, 0x00)),
                 };
                 let avail = (right - x) as usize;
-                let shown: String = text.chars().take(avail).collect();
-                let width = unicode_width::UnicodeWidthStr::width(shown.as_str()) as u16;
-                buf.set_string(
-                    x,
-                    y,
-                    &shown,
-                    Style::default().fg(color).add_modifier(Modifier::ITALIC),
-                );
-                x = x.saturating_add(width + 2);
+                let style = Style::default().fg(color).add_modifier(Modifier::ITALIC);
+                (x, _) = buf.set_stringn(x, y, text, avail, style);
+                x = x.saturating_add(2);
             }
         }
     }

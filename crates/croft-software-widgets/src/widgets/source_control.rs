@@ -140,10 +140,15 @@ pub struct SourceControlPanel {
     pub selected_change: Option<usize>,
     /// Indices of all rows currently selected (multi-select). Always
     /// includes `selected_change` when that is `Some`. Cmd+A populates this
-    /// with every entry; a plain click resets it to the single clicked row.
+    /// with every entry, `Shift` extends it over a range and an `Alt` or
+    /// `Ctrl` click adds or removes one row (#3280); a plain click resets it
+    /// to the single clicked row.
     /// The Stage shortcut (Cmd+S) acts on this set; click on an action icon
     /// still acts on just that row.
     pub multi_selection: BTreeSet<usize>,
+    /// The row a range last reached (#3280); its other end is
+    /// `selected_change`. `None` when the selection is not a range.
+    pub(super) range_end: Option<usize>,
     /// Which of the view's Tab stops has the keys (#871): one at a time,
     /// so only one of them ever draws as focused.
     pub keys: KeyStop,
@@ -208,6 +213,7 @@ impl SourceControlPanel {
             scroll: 0,
             selected_change: None,
             multi_selection: BTreeSet::new(),
+            range_end: None,
             keys: KeyStop::Message,
             repo_cursor: 0,
             card_button: 0,

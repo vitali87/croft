@@ -16,16 +16,21 @@ impl App {
                 return;
             }
         };
-        if self.editor.dirty {
-            let name = query
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            self.status = format!("Save {name} before running it: CodeQL reads it from disk");
+        if self.codeql_query_unsaved(&query) {
             return;
         }
         let source = self.editor.lines.join("\n");
         self.run_codeql_file(query, &source);
+    }
+
+    /// Whether the open `query` has unsaved edits, which a run would miss;
+    /// the status line then asks to save it.
+    pub(in crate::app) fn codeql_query_unsaved(&mut self, query: &Path) -> bool {
+        if self.editor.dirty {
+            let name = query.file_name().unwrap_or_default().to_string_lossy();
+            self.status = format!("Save {name} before running it: CodeQL reads it from disk");
+        }
+        self.editor.dirty
     }
 
     /// Run `query`, whose text is `source`, on the current database (#578):
@@ -52,6 +57,20 @@ impl App {
         self.run_codeql_file_on(query, source, mode, None);
     }
 
+    /// Whether a query is running or waits for the CLI's download, and so
+    /// another cannot start; the status line says which.
+    pub(in crate::app) fn codeql_run_refused(&mut self) -> bool {
+        let jobs = &self.codeql_jobs;
+        if jobs.run_pending() {
+            self.status = String::from(match jobs.cli_wait {
+                Some(_) => "A CodeQL query is already waiting for the CLI to download",
+                None => "A CodeQL query is already running",
+            });
+            return true;
+        }
+        false
+    }
+
     /// [`Self::run_codeql_file_with`] on the database at `database`, or on
     /// the current one when that is `None`.
     pub(in crate::app) fn run_codeql_file_on(
@@ -62,8 +81,7 @@ impl App {
         database: Option<&Path>,
     ) {
         use crate::codeql_query::{self as cq, History, HistoryEntry, Output, RunStatus};
-        if self.codeql_jobs.run.is_some() {
-            self.status = String::from("A CodeQL query is already running");
+        if self.codeql_run_refused() {
             return;
         }
         if let Some((_, job, _, _)) = self.codeql_jobs.upgrade.as_ref() {
@@ -82,6 +100,24 @@ impl App {
             };
             return;
         };
+        if self.codeql_cli_missing() {
+            self.download_codeql_cli();
+            if self.codeql_jobs.cli_download.is_some() {
+                let name = query.file_name().map(|n| n.to_string_lossy().into_owned());
+                self.status = format!(
+                    "Downloading the CodeQL CLI; {} runs when it is ready",
+                    name.unwrap_or_default()
+                );
+                self.codeql_jobs.cli_wait = Some(CodeqlHeldRun {
+                    on_disk: std::fs::read_to_string(&query).ok(),
+                    query,
+                    source: source.to_string(),
+                    mode,
+                    database: db.path,
+                });
+            }
+            return;
+        }
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -342,6 +378,13 @@ impl App {
     /// CodeQL: Cancel Running Query (#578): stop the query in flight, and
     /// the queries a pack or multi-database run has queued after it.
     pub(in crate::app) fn cancel_codeql_run(&mut self) {
+        if self.codeql_jobs.cli_wait.take().is_some() {
+            self.codeql_jobs.run_queue.clear();
+            self.codeql_jobs.batch = (0, 0);
+            self.status =
+                String::from("Cancelled; the CodeQL CLI is still downloading for next time");
+            return;
+        }
         if self.codeql_jobs.run.is_none() {
             self.status = String::from("No CodeQL query is running");
             return;

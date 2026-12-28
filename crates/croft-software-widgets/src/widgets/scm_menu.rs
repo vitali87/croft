@@ -815,9 +815,8 @@ fn paint_card_row(
         Style::default().fg(icon_fg),
     );
     let avail = row.width.saturating_sub(3 + if submenu { 2 } else { 1 }) as usize;
-    let shown: String = label.chars().take(avail).collect();
     let ink = if active { t.strong() } else { t.text() };
-    buf.set_string(row.x + 3, row.y, &shown, Style::default().fg(ink));
+    buf.set_stringn(row.x + 3, row.y, label, avail, Style::default().fg(ink));
     if submenu && row.width >= 2 {
         let fg = if active { t.text() } else { t.faint() };
         buf.set_string(row.x + row.width - 2, row.y, "›", Style::default().fg(fg));
@@ -856,8 +855,13 @@ fn paint_row(
     let avail = row
         .width
         .saturating_sub(3 + if arrow.is_some() { 2 } else { 1 }) as usize;
-    let shown: String = label.chars().take(avail).collect();
-    buf.set_string(row.x + 3, row.y, &shown, Style::default().fg(ink).bg(bg));
+    buf.set_stringn(
+        row.x + 3,
+        row.y,
+        label,
+        avail,
+        Style::default().fg(ink).bg(bg),
+    );
     if let Some(arrow) = arrow
         && row.width >= 2
     {

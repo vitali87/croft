@@ -62,11 +62,7 @@ impl App {
     pub(super) fn submit_search_query(&mut self) {
         // A new run: whatever an earlier one still sends is dropped, the same
         // query's included (#2608).
-        self.search.run += 1;
-        self.search.progress = SearchProgress::Running;
-        self.search.hits.clear();
-        self.search.selected = 0;
-        self.search.scroll = 0;
+        self.search.begin_run();
         // Snapshot unsaved editor buffers so the worker searches their live
         // content (and skips the stale disk copy). This is what makes an
         // unsaved edit — e.g. a Rename Symbol — findable before save, matching
@@ -131,6 +127,12 @@ impl App {
             }
         }
         self.search.add_hits(arrived);
+        // Rows that waited while the user aimed go to their places once they
+        // are done (#3282): the pointer left, or the scan they steered by
+        // the keyboard ended.
+        if !self.search.aiming() {
+            applied |= self.search.settle_hits();
+        }
         applied
     }
 
@@ -2443,6 +2445,7 @@ impl App {
             include: self.search.include.clone(),
             exclude: self.search.exclude.clone(),
         };
+        self.search.settle_hits();
         let text = crate::search_editor::render(&header, &self.search.hits, &self.tree.root);
         let label = search_editor_label(&header.query);
         match self.editor.open_text_buffer(&label, &text) {

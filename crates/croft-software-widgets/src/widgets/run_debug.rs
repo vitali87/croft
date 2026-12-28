@@ -12,6 +12,7 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 use std::path::PathBuf;
+use unicode_width::UnicodeWidthStr;
 
 const BODY_FG_RGB: (u8, u8, u8) = (0xb0, 0xb8, 0xc8);
 const TITLE_FG_RGB: (u8, u8, u8) = (0xff, 0xff, 0xff);
@@ -1254,14 +1255,11 @@ impl RunDebugPanel {
                         },
                         Style::default().bg(cx.theme.ui(DBG_BAR_BG)),
                     );
-                    let t: String = title
-                        .chars()
-                        .take(inner.width.saturating_sub(2) as usize)
-                        .collect();
-                    buf.set_string(
+                    buf.set_stringn(
                         inner.x + 1,
                         row_y,
-                        &t,
+                        title,
+                        usize::from(inner.width.saturating_sub(2)),
                         Style::default()
                             .fg(cx.theme.ui(DBG_BAR_FG))
                             .bg(cx.theme.ui(DBG_BAR_BG))
@@ -1971,14 +1969,11 @@ impl RunDebugPanel {
         if let Some(label) = self.config_row_label()
             && next_y < inner.y + inner.height
         {
-            let shown: String = label
-                .chars()
-                .take(inner.width.saturating_sub(2) as usize)
-                .collect();
-            let w = shown.chars().count() as u16;
+            let room = inner.width.saturating_sub(2);
+            let w = u16::try_from(label.width()).map_or(room, |w| w.min(room));
             let x = inner.x + inner.width.saturating_sub(w) / 2;
             let style = Style::default().fg(cx.theme.ui(Color::Rgb(0x8f, 0xd9, 0xcf)));
-            buf.set_string(x, next_y, &shown, style);
+            buf.set_stringn(x, next_y, &label, usize::from(room), style);
             self.last_config_area = Rect {
                 x,
                 y: next_y,

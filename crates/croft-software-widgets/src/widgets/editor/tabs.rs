@@ -2107,6 +2107,13 @@ impl Widget for &mut EditorTabs {
             buf.set_string(strip_right, strip.y, " \u{2261} ", style);
         }
         let avail = usize::from(strip_right.saturating_sub(strip.x));
+        // A name longer than the whole strip is cut to it: a tab only paints
+        // whole, so that one would never show at all (#1121).
+        if avail > extra_w {
+            for w in &mut self.tab_strip.widths_scratch {
+                *w = (*w).min(avail);
+            }
+        }
         // Last scroll that still fills the strip: past it the tail would leave
         // blank room on the right while earlier tabs stay hidden.
         let max_scroll = {
@@ -2145,9 +2152,13 @@ impl Widget for &mut EditorTabs {
         let mut cursor_x = strip.x;
         let mut hidden_rest = false;
         for (i, ed) in self.editors.iter().enumerate() {
-            let label_text = self.tab_strip.cached_labels[i].as_str();
-            let label_chars = self.tab_strip.cached_label_widths[i];
             let width = self.tab_strip.widths_scratch[i] as u16;
+            let label_chars =
+                self.tab_strip.cached_label_widths[i].min(width.saturating_sub(extra_w as u16));
+            let label_text = crate::widgets::surface::fit_cells(
+                &self.tab_strip.cached_labels[i],
+                usize::from(label_chars),
+            );
             if i < self.tab_strip.scroll
                 || hidden_rest
                 || usize::from(cursor_x.saturating_add(width)) > usize::from(strip_right)

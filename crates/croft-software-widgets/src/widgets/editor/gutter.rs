@@ -157,7 +157,7 @@ impl Editor {
     /// resolves body clicks) and drives the gutter right-click breakpoint menu,
     /// mirroring VS Code's glyph-margin context menu.
     pub fn gutter_line_at(&self, col: u16, row: u16) -> Option<usize> {
-        if self.last_inner.height == 0 || self.lines.is_empty() {
+        if self.last_inner.height == 0 || self.lines.is_empty() || self.too_narrow_for_text() {
             return None;
         }
         if row < self.last_inner.y || row >= self.last_inner.y + self.last_inner.height {

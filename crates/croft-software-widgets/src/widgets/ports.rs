@@ -421,13 +421,14 @@ impl PortsPanel {
             width: area.width,
             height: 1,
         };
-        buf.set_string(
+        buf.set_stringn(
             header.x + 1,
             header.y,
             format!(
                 "{:<8}{:<24}{:<18}{}",
                 "PORT", "ADDRESS", "PROCESS", "ORIGIN"
             ),
+            usize::from(header.width - 1),
             Style::default()
                 .fg(cx.theme.ui(COLOR_HEAD))
                 .add_modifier(Modifier::BOLD),

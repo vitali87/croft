@@ -599,6 +599,110 @@ fn streamed_batches_sort_by_root_and_path_preserving_selection() {
     assert_eq!((sel.path.clone(), sel.line_no), (root.join("m.rs"), 5));
 }
 
+/// #3282: while the user aims at a row, by pointer or arrow keys, later hits
+/// wait below the listed ones; they sort in once the aiming is over, with the
+/// selection and the top row where they were. A pointer that only rests
+/// there from before the run holds nothing.
+#[test]
+fn rows_hold_still_while_aimed_at_and_sort_in_afterwards() {
+    let tmp = TempDir::new().unwrap();
+    let at = |name: &str| hit(&tmp.path().join(name), 1);
+    let names =
+        |p: &SearchPanel| -> Vec<String> { listed(p).into_iter().map(|(n, _)| n).collect() };
+    let mut panel = SearchPanel::new(tmp.path().to_path_buf());
+    panel.query = "x".into();
+    draw_rect(&mut panel, &ViewCx::default(), 40, 12);
+    let row = panel.last_inner.y + panel.results_start_offset;
+    let col = panel.last_inner.x + 2;
+
+    panel.add_hits(vec![at("m"), at("p")]);
+    panel.pointer_moved(Some((col, row)));
+    panel.add_hits(vec![at("c")]);
+    panel.add_hits(vec![at("a"), at("z")]);
+    assert_eq!(names(&panel), ["m", "p", "c", "a", "z"]);
+    panel.selected = 3;
+    panel.progress = SearchProgress::Finished;
+    assert!(panel.aiming(), "the end of the scan moves nothing either");
+    panel.pointer_moved(Some((col, row - 1)));
+    assert!(!panel.aiming());
+    assert!(panel.settle_hits());
+    assert_eq!(names(&panel), ["a", "c", "m", "p", "z"]);
+    assert_eq!(panel.selected, 0, "the selection followed its hit");
+    assert!(!panel.settle_hits());
+
+    // Two matches of one line that waited: the second stays chosen.
+    let on_one_line = |column: usize| {
+        let mut h = at("z");
+        h.multiline = Some(Box::new(crate::search::MultilineSpan {
+            column,
+            end_line: 1,
+            preview: 0..1,
+            clipped: false,
+        }));
+        h
+    };
+    panel.begin_run();
+    panel.add_hits(vec![at("m")]);
+    panel.pointer_moved(Some((col, row)));
+    panel.add_hits(vec![on_one_line(0), on_one_line(2)]);
+    panel.selected = 2;
+    panel.pointer_moved(None);
+    assert!(panel.settle_hits());
+    let chosen = panel.hits[panel.selected].multiline.as_ref().unwrap();
+    assert_eq!(chosen.column, 2);
+
+    // The arrow keys hold the rows until the scan ends.
+    panel.begin_run();
+    panel.add_hits(vec![at("m"), at("p")]);
+    panel.move_down();
+    panel.add_hits(vec![at("a")]);
+    assert_eq!(names(&panel), ["m", "p", "a"]);
+    panel.progress = SearchProgress::Finished;
+    assert!(panel.settle_hits());
+    assert_eq!(names(&panel), ["a", "m", "p"]);
+    assert_eq!(panel.selected, 2);
+
+    // A pointer left over the list while a new query is typed.
+    panel.pointer_moved(Some((col, row)));
+    panel.begin_run();
+    panel.add_hits(vec![at("m")]);
+    panel.add_hits(vec![at("a")]);
+    assert_eq!(names(&panel), ["a", "m"]);
+
+    // A scrolled list keeps its top row as earlier files arrive.
+    panel.begin_run();
+    panel.add_hits((10..40).map(|i| at(&format!("f{i}"))).collect());
+    panel.scroll = 5;
+    panel.add_hits(vec![at("a"), at("b"), at("f12x")]);
+    assert_eq!(names(&panel)[panel.scroll], "f15");
+}
+
+/// #3282: "0 results" is only said once every file was looked at.
+#[test]
+fn a_scan_in_progress_is_not_reported_as_zero_results() {
+    let tmp = TempDir::new().unwrap();
+    let mut panel = SearchPanel::new(tmp.path().to_path_buf());
+    panel.query = "x".into();
+    let mut caption = |progress, hits: Vec<SearchHit>| {
+        panel.begin_run();
+        panel.add_hits(hits);
+        panel.progress = progress;
+        buffer_to_string(&draw_rect(&mut panel, &ViewCx::default(), 40, 12))
+    };
+    let text = caption(SearchProgress::Running, vec![]);
+    assert!(
+        text.contains("Searching\u{2026}") && !text.contains("0 results"),
+        "{text}"
+    );
+    let one = || vec![hit(&tmp.path().join("a"), 1)];
+    let text = caption(SearchProgress::Running, one());
+    assert!(text.contains("1 result in 1 file\u{2026}"), "{text}");
+    let text = caption(SearchProgress::Finished, one());
+    assert!(!text.contains("1 file\u{2026}"), "{text}");
+    assert!(caption(SearchProgress::Finished, vec![]).contains("0 results in 0 files"));
+    assert!(caption(SearchProgress::Crashed, vec![]).contains("Search did not finish"));
+}
+
 /// #2007: hits now find their place by binary search instead of being
 /// compared against every listed hit, so the list must still come out as
 /// one full sort would put it, whatever the arrival order, with the

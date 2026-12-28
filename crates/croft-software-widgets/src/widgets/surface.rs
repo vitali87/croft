@@ -1078,18 +1078,27 @@ fn paint_card_edge(
     }
 }
 
+/// As much of `s` as fits in `cells` cells, for text that is measured or put
+/// together before it is drawn. It counts cells, as [`put_clipped`] does.
+pub fn fit_cells(s: &str, cells: usize) -> &str {
+    use unicode_width::UnicodeWidthChar;
+    let mut used = 0;
+    let end = s.char_indices().find_map(|(at, c)| {
+        used += c.width().unwrap_or(0);
+        (used > cells).then_some(at)
+    });
+    &s[..end.unwrap_or(s.len())]
+}
+
 /// Write `s` at `(x, y)` styled, clipped to the half-open column range
 /// `[x, right)`, and return the column just past what was drawn, so a
-/// view can lay coloured segments left to right without overflowing.
+/// view can lay coloured segments left to right without overflowing. The
+/// clip counts cells, not characters: a CJK character takes two (#1121).
 pub fn put_clipped(buf: &mut Buffer, x: u16, y: u16, right: u16, s: &str, style: Style) -> u16 {
     if x >= right {
         return x;
     }
-    let budget = (right - x) as usize;
-    let clipped: String = s.chars().take(budget).collect();
-    let drawn = clipped.chars().count() as u16;
-    buf.set_string(x, y, &clipped, style);
-    x + drawn
+    buf.set_stringn(x, y, s, usize::from(right - x), style).0
 }
 
 #[cfg(test)]

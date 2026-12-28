@@ -382,7 +382,7 @@ fn render_filter_row(
         .fg(theme.ui(Color::White))
         .add_modifier(Modifier::BOLD);
     let prefix = "filter: ";
-    buf.set_string(area.x, area.y, prefix, label_style);
+    buf.set_stringn(area.x, area.y, prefix, usize::from(area.width), label_style);
     let prefix_w = prefix.chars().count();
     let avail = usize::from(area.width).saturating_sub(prefix_w);
     if avail == 0 {
@@ -454,10 +454,11 @@ fn render_empty_state(panel: &mut RemotePanel, cx: &ViewCx, buf: &mut Buffer, ar
     let title_w = title.chars().count() as u16;
     if y < content_end_y {
         let tx = content_x + (content_w.saturating_sub(title_w)) / 2;
-        buf.set_string(
+        buf.set_stringn(
             tx,
             y,
             title,
+            usize::from(content_w),
             Style::default()
                 .fg(cx.theme.ui(Color::White))
                 .add_modifier(Modifier::BOLD),
@@ -473,7 +474,7 @@ fn render_empty_state(panel: &mut RemotePanel, cx: &ViewCx, buf: &mut Buffer, ar
         }
         let w = line.chars().count() as u16;
         let lx = content_x + (content_w.saturating_sub(w)) / 2;
-        buf.set_string(lx, y, line, body_fg);
+        buf.set_stringn(lx, y, line, usize::from(content_w), body_fg);
         y += 1;
     }
     y = y.saturating_add(1);
@@ -586,7 +587,7 @@ fn render_filled_button(
     buf[(right, y + 2)].set_char('╯');
     let lbl_w = label.chars().count() as u16;
     let lbl_x = x + (width.saturating_sub(lbl_w)) / 2;
-    buf.set_string(lbl_x, y + 1, label, label_style);
+    buf.set_stringn(lbl_x, y + 1, label, usize::from(width), label_style);
     Rect {
         x,
         y,
@@ -629,7 +630,7 @@ fn render_outlined_button(
         .add_modifier(Modifier::BOLD);
     let lbl_w = label.chars().count() as u16;
     let lbl_x = x + (width.saturating_sub(lbl_w)) / 2;
-    buf.set_string(lbl_x, y + 1, label, label_style);
+    buf.set_stringn(lbl_x, y + 1, label, usize::from(width), label_style);
     Rect {
         x,
         y,
@@ -738,12 +739,13 @@ impl RemotePanel {
                 render_empty_state(self, cx, buf, self.last_list_area);
             } else if !self.filter.is_empty() && self.last_list_area.height > 0 {
                 let msg = format!("No hosts match \"{}\"", self.filter);
-                let w = msg.chars().count() as u16;
+                let w = unicode_width::UnicodeWidthStr::width(msg.as_str()) as u16;
                 let x = inner.x + inner.width.saturating_sub(w) / 2;
-                buf.set_string(
+                buf.set_stringn(
                     x,
                     self.last_list_area.y,
                     &msg,
+                    usize::from(inner.width),
                     Style::default()
                         .fg(cx.theme.ui(BODY_FG))
                         .add_modifier(Modifier::ITALIC),

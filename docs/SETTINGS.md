@@ -710,8 +710,10 @@ order:
 
 1. `codeql` on `PATH`;
 2. the newest CLI it downloaded itself into
-   `~/.cache/croft/codeql/cli/<version>/`;
-3. plain `codeql`.
+   `~/.cache/croft/codeql/cli/<version>/`.
+
+With none of them, running a query downloads the CLI first, then runs the
+query. **CodeQL: Cancel Running Query** drops the waiting query.
 
 Commands:
 

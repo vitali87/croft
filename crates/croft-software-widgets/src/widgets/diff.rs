@@ -631,7 +631,7 @@ impl DiffData {
                         || line.starts_with("+++ ")
                         || line == "---"
                         || line == "+++"
-                        || line.starts_with("new file mode")
+                        || line == "new file mode 100644"
                         || line.starts_with("deleted file mode")
                         || line.starts_with("similarity index")
                         || line.starts_with("dissimilarity index")
@@ -643,7 +643,9 @@ impl DiffData {
                 // Header / metadata noise — skip; the `diff --git` line
                 // already names the file pair.
                 // `old mode` / `new mode` stay: for a file whose executable
-                // bit alone changed they are the whole change (#3264).
+                // bit alone changed they are the whole change (#3264). So does
+                // the mode of an added file that is not an ordinary one: an
+                // executable, a symlink, a submodule.
                 continue;
             } else if !in_header
                 && parents == 1
@@ -3258,6 +3260,22 @@ diff --git a/a.py b/a.py
         for line in ["old mode 100644", "new mode 100755"] {
             let row = d.right_lines.iter().position(|l| l == line).expect(line);
             assert_eq!(d.right_line_number(row), None);
+        }
+    }
+
+    /// An added file says so when it is executable, and an ordinary one does
+    /// not repeat the obvious.
+    #[test]
+    fn an_added_file_shows_its_mode_only_when_it_is_not_an_ordinary_file() {
+        for (mode, shown) in [("100755", true), ("120000", true), ("100644", false)] {
+            let raw = format!(
+                "commit abcdef0\n\n    Add it\n\ndiff --git a/run.sh b/run.sh\n\
+                 new file mode {mode}\nindex 0000000..e69de29\n--- /dev/null\n+++ b/run.sh\n\
+                 @@ -0,0 +1 @@\n+x\n"
+            );
+            let d = DiffData::build_side_by_side_from_git_text("commit abcdef0".into(), &raw);
+            let line = format!("new file mode {mode}");
+            assert_eq!(d.right_lines.contains(&line), shown, "{mode}");
         }
     }
 

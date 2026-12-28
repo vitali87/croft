@@ -59,6 +59,9 @@ pub mod workspace_symbols;
 pub mod zoxide_jump;
 
 #[cfg(test)]
+mod overflow_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn line_edit_word_flags_classify_as_the_editor_does() {

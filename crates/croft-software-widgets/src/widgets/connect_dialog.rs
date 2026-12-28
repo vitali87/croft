@@ -785,16 +785,9 @@ impl Widget for &mut ConnectDialog {
     }
 }
 
+/// Cut plainly, with no ellipsis marker.
 fn truncate(s: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    let count = s.chars().count();
-    if count <= max {
-        return s.to_string();
-    }
-    // Cut plainly, no trailing ellipsis marker (no ellipsis anywhere in croft).
-    s.chars().take(max).collect()
+    crate::widgets::surface::fit_cells(s, max).to_string()
 }
 
 #[cfg(test)]

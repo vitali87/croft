@@ -1301,6 +1301,19 @@ impl App {
             (KeyCode::BackTab, _) => self.step_source_control_keys(false),
             (KeyCode::Tab, _) => self.step_source_control_keys(true),
             (KeyCode::Char('r'), _) => self.refresh_source_control_from_key(),
+            (KeyCode::Up | KeyCode::Down, _) if key.modifiers == KeyModifiers::SHIFT => {
+                let n = sc.extend_selection(key.code == KeyCode::Up);
+                self.say_changes_selected(n);
+            }
+            // S and U take every selected row (#3280): each acts on the ones
+            // it can, so a selection across both sections stages or unstages
+            // its own part.
+            (KeyCode::Char(' ' | 's'), Some(idx)) if sc.acts_on_selection(idx) => {
+                self.stage_selected_source_control_entries()
+            }
+            (KeyCode::Char('u'), Some(idx)) if sc.acts_on_selection(idx) => {
+                self.unstage_selected_source_control_entries()
+            }
             (KeyCode::Up, _) => {
                 if !sc.move_selection(true) {
                     sc.keys = KeyStop::Message;
@@ -2033,6 +2046,48 @@ impl App {
                 self.status = format!("git init failed: {e}");
             }
         }
+    }
+
+    /// Say how many changes are selected, and what to press (#3280).
+    pub(super) fn say_changes_selected(&mut self, n: usize) {
+        self.status = match n {
+            0 => String::from("No change selected"),
+            1 => String::from("1 change selected"),
+            n => format!("{n} changes selected: S stages them, U unstages them"),
+        };
+    }
+
+    /// Unstage the staged rows of the selection, and leave its other rows
+    /// and every unselected file as they are (#3280).
+    pub(super) fn unstage_selected_source_control_entries(&mut self) {
+        if self.repo_git_busy() {
+            return;
+        }
+        let sc = &self.source_control;
+        let paths: Vec<String> = sc
+            .multi_selection
+            .iter()
+            .filter_map(|&i| sc.entries.get(i))
+            .filter(|e| e.kind.section() == crate::git::ChangeSection::Staged)
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.status = String::from("Nothing selected is staged");
+            return;
+        }
+        match crate::git::unstage_paths(&self.scm_root(), &paths) {
+            Ok(()) if paths.len() == 1 => self.status = format!("Unstaged {}", paths[0]),
+            Ok(()) => self.status = format!("Unstaged {} files", paths.len()),
+            Err(err) => {
+                let why = self.git_error_line("reset -q HEAD --", &err);
+                self.status = format!("Unstage failed: {why}");
+                self.source_control.commit_feedback = Some(why);
+                self.source_control.commit_feedback_is_error = true;
+            }
+        }
+        self.active_git_bypass_debounce();
+        self.refresh_git_status_debounced();
+        self.refresh_source_control();
     }
 
     pub fn stage_selected_source_control_entries(&mut self) {

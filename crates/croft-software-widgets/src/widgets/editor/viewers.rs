@@ -311,10 +311,11 @@ pub(super) fn render_image_placeholder(
             image.format_label,
         )
     };
-    buf.set_string(
+    buf.set_stringn(
         inner.x,
         inner.y,
         &header,
+        usize::from(inner.width),
         Style::default()
             .fg(theme.ui(Color::White))
             .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
@@ -918,10 +919,11 @@ pub(super) fn render_sheet(
         col_count,
         if dirty { " · edited (Cmd+S)" } else { "" },
     );
-    buf.set_string(
+    buf.set_stringn(
         inner.x,
         inner.y,
         &header,
+        usize::from(inner.width),
         Style::default()
             .fg(theme.ui(Color::White))
             .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))

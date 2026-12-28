@@ -168,8 +168,7 @@ impl App {
     /// Each run keeps its own history entry. Refused while a query is
     /// running, so two pack runs never interleave.
     pub(in crate::app) fn run_codeql_pack(&mut self, pack: usize) {
-        if self.codeql_jobs.run.is_some() {
-            self.status = String::from("A CodeQL query is already running");
+        if self.codeql_run_refused() {
             return;
         }
         let Some(queries) = self.codeql.queries.get(pack).map(|p| p.queries.clone()) else {

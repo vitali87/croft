@@ -1,0 +1,1 @@
+fix: text no longer runs out of its panel into the one beside it (#1121): the header over an image, PDF or spreadsheet, the header and footer of a diff, the Remote Explorer's "No hosts match", the Run and Debug button, and names in characters two cells wide. A tab whose name is wider than the tab strip is cut to it instead of disappearing.

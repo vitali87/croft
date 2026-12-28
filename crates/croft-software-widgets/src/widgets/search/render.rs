@@ -2,6 +2,7 @@
 //! whole panel, results included.
 
 use super::*;
+use crate::widgets::surface::put_clipped;
 
 /// Keep capture expansion on the original text. Collapse line breaks only
 /// for display so a CRLF occupies one cell and single-line slices stay borrowed.
@@ -480,7 +481,7 @@ impl SearchPanel {
                 .fg(cx.theme.ui(Color::Rgb(0xb0, 0xb8, 0xc8)))
                 .add_modifier(Modifier::BOLD),
         };
-        buf.set_string(inner.x, inner.y, "SEARCH", title_style);
+        put_clipped(buf, inner.x, inner.y, inner.right(), "SEARCH", title_style);
 
         // Header action icons, laid out from the right edge: clear (rightmost)
         // then refresh, each a single-cell click target that lifts to the accent
@@ -914,13 +915,29 @@ impl SearchPanel {
                     if results == 1 { "" } else { "s" },
                     if files == 1 { "" } else { "s" },
                 );
-                let truncated = self.progress == SearchProgress::Truncated;
-                let (plus, suffix) = if truncated {
-                    ("+", " (limit)")
-                } else {
-                    ("", "")
+                let (plus, suffix) = match self.progress {
+                    SearchProgress::Truncated => ("+", " (limit)"),
+                    // More may come (#3282).
+                    SearchProgress::Running => ("", "\u{2026}"),
+                    _ => ("", ""),
+                };
+                // Zero is an answer only once every file was looked at.
+                let no_answer = match self.progress {
+                    _ if results > 0 => None,
+                    SearchProgress::Running => Some("Searching\u{2026}"),
+                    SearchProgress::Cancelled | SearchProgress::Crashed => {
+                        Some("Search did not finish")
+                    }
+                    SearchProgress::Finished | SearchProgress::Truncated => None,
                 };
                 let caption = match tones {
+                    _ if let Some(text) = no_answer => Line::from(Span::styled(
+                        text,
+                        Style::default().fg(match tones {
+                            Some(t) => t.muted(),
+                            None => cx.theme.ui(Color::Rgb(0x9d, 0xa5, 0xb4)),
+                        }),
+                    )),
                     // Croft Loch: a quiet sentence in the muted ink whose
                     // two counts, the part worth reading, are body text.
                     Some(t) => {
