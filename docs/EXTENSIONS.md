@@ -104,7 +104,7 @@ Why a separate process, rather than loading code into croft:
   already exists for language servers (`Provision::Binary` in
   `src/lsp/install.rs`) and is reused.
 * **Remote parity.** `croft remote` installs the payload for the server's own
-  target through the same path, so an extension works the same over SSH.
+  target as an offline bundle, so an extension works the same over SSH.
 * **Offline machines** install from a bundle: `croft extension install
   <bundle>`.
   * A fresh offline machine has no cached index, so the bundle carries the
@@ -152,8 +152,10 @@ Why a separate process, rather than loading code into croft:
 * **Old versions:** an upgrade deletes the folder of the version it replaced. If
   a croft still runs a program from it, it goes the next time the new version
   starts.
-* **Not yet:** the other views, `croft remote`, and an extension in the index
-  that brings a program.
+* **Remotes:** `croft remote` sends the extensions croft added here to the
+  server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
+* **Not yet:** the other views, and an extension in the index that brings a
+  program.
 
 ### Where extensions are built
 

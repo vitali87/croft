@@ -56,6 +56,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
 │   ├── config_repush.rs  re-pushing changed config during a session over the bulk lane
 │   ├── control.rs        the SSH control master: starting or adopting it, commands over its socket, and closing one an install could not use (#2610)
 │   ├── cross_build.rs    building a static croft for the remote here: toolchain probes, the build, shipping it
+│   ├── extension_push.rs sending the extensions croft added here to the remote, once each, as bundles its own croft checks and installs (#3095)
 │   ├── forward.rs        the relay's open and forward requests: links in the local browser, forwarded ports
 │   ├── install.rs        whether the remote needs croft, the release binary, the remote build, swapping the binary in
 │   ├── install_stream.rs the install the connect dialog runs, its output streamed and logged; the background install

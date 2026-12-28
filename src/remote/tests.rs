@@ -5,7 +5,7 @@ use super::*;
 /// A fake `ssh` for this test thread: it drops ssh's own flags and the
 /// host, then runs the remote command locally with `home` as `$HOME`.
 #[cfg(unix)]
-fn fake_ssh(dir: &Path, home: &Path) {
+pub(super) fn fake_ssh(dir: &Path, home: &Path) {
     crate::proc::stand_in_script(dir, "ssh", &fake_ssh_body(home));
 }
 

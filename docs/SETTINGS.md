@@ -648,13 +648,29 @@ per machine.
 - To keep a different theme on one box, set it in that box's
   `config.local.json`, or exclude `config.synced.json` for everyone.
 
+### Extensions
+
+The extensions croft added here from its extension index are added on the
+remote as well, with the program for that machine.
+
+- This happens in the background after the session has opened, so an extension
+  shows there after the remote croft restarts. `croft sync-config <host>` does
+  it at once.
+- The remote's croft checks each against the signed index, and asks there before
+  it runs anything.
+- Each version is sent once. An extension you remove on the remote stays
+  removed until this machine has another version of it.
+- Disabled extensions, your own, and one the remote has as your own are left
+  alone. Removing an extension here does not remove it there.
+- `~/.cache/croft/config-sync.log` says what was sent.
+
 ### Opting out
 
 Two user-layer settings opt out:
 
 ```jsonc
 {
-  // Never push to these hosts (ssh config aliases, case-insensitive).
+  // Never push to these hosts, extensions included (ssh config aliases, case-insensitive).
   "config_sync_excluded_hosts": ["shared-box"],
   // Never push these files to any host.
   "config_sync_excluded_files": ["keybindings.json"]

@@ -215,7 +215,7 @@ pub struct SyncResolution {
 
 /// `croft sync-config <host>` (#262): push the syncable config now, the
 /// same way a connect does, or with `diff` set show how the remote's copy
-/// of that file differs from the local one.
+/// of that file differs from the local one. The extensions go along.
 pub fn sync_config_now(host: &str, resolution: &SyncResolution, diff: Option<&str>) -> Result<()> {
     for name in resolution
         .take_local
@@ -235,7 +235,11 @@ pub fn sync_config_now(host: &str, resolution: &SyncResolution, diff: Option<&st
     let ssh = SshControl::start(host)?;
     match diff {
         Some(name) => print_config_diff(&ssh, name),
-        None => push_config_files_checked(&ssh, resolution, &mut |msg| println!("{msg}")),
+        None => {
+            let pushed = push_config_files_checked(&ssh, resolution, &mut |msg| println!("{msg}"));
+            push_extensions_now(&ssh.host, &ssh.socket_path, &mut |msg| println!("{msg}"));
+            pushed
+        }
     }
 }
 
@@ -284,11 +288,11 @@ pub(super) fn print_config_diff(ssh: &SshControl, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// A new file holding `bytes` in the temp dir, for `diff` to read. Its name
+/// A new file holding `bytes` in the temp dir, for `diff` or `rsync` to read. Its name
 /// carries the time and a counter as well as the pid, and it is made fresh
 /// ([`write_new`]), so a name another local user took first, a planted
 /// symlink included, is refused rather than followed (#2794).
-fn scratch_file(name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+pub(super) fn scratch_file(name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

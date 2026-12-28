@@ -551,8 +551,8 @@ pub enum CliCommand {
         path: Option<PathBuf>,
     },
     // Issue #262.
-    /// Push your keybindings, snippets, triggers, matchers and macros to a
-    /// remote now, as connecting does. A file edited on the remote
+    /// Push your keybindings, snippets, triggers, matchers, macros and
+    /// extensions to a remote now, as connecting does. A file edited on the remote
     /// since the last push is left alone: --diff compares it, and
     /// --take-local or --keep-remote settles it.
     SyncConfig {

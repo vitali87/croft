@@ -75,7 +75,7 @@ croft open-link 'croft://decide?host=devbox&path=/srv/app&token=…&decision=all
 croft theme-import theme.json                   # use a VS Code colour theme in croft
 croft theme-import dracula-theme.theme-dracula  # ...or fetch one from the marketplace
 croft locale-template fr --write                # start or update a translation of croft's UI (see SETTINGS.md)
-croft sync-config devbox                        # push your keybindings, snippets, triggers to a host now (never over its own edits)
+croft sync-config devbox                        # push your keybindings, snippets, triggers and extensions to a host now (never over its own edits)
 ```
 
 ## Extensions on a machine with no network
