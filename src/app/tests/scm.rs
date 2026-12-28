@@ -2517,6 +2517,87 @@ fn push_refuses_ambiguous_or_missing_remotes_and_sync_pulls_tracked_branch() {
     );
 }
 
+/// #3280: Shift extends a range, Alt+click adds or removes one row, and S and
+/// U stage and unstage just the selection. A plain click goes back to one.
+#[test]
+fn several_picked_changes_stage_and_unstage_in_one_action() {
+    let tmp = make_committed_repo();
+    for f in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        std::fs::write(tmp.path().join(f), b"new\n").unwrap();
+    }
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .len()
+        == 5));
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.focus_pane(Pane::Tree);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let area = app.source_control.last_list_area;
+    let click = |app: &mut App, name: &str, modifiers| {
+        let row = (area.y..area.bottom())
+            .find(|&y| {
+                app.source_control
+                    .entry_at_y(y)
+                    .is_some_and(|i| app.source_control.entries[i].path == name)
+            })
+            .unwrap();
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 4,
+            row,
+            modifiers,
+        });
+    };
+    let picked = |app: &App| -> Vec<String> {
+        let sc = &app.source_control;
+        sc.multi_selection
+            .iter()
+            .map(|&i| sc.entries[i].path.clone())
+            .collect()
+    };
+    let staged = |app: &App| -> Vec<String> {
+        app.source_control
+            .entries
+            .iter()
+            .filter(|e| e.kind.section() == crate::git::ChangeSection::Staged)
+            .map(|e| e.path.clone())
+            .collect()
+    };
+
+    click(&mut app, "a.txt", KeyModifiers::NONE);
+    click(&mut app, "c.txt", KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["a.txt", "b.txt", "c.txt"]);
+    click(&mut app, "b.txt", KeyModifiers::ALT);
+    click(&mut app, "e.txt", KeyModifiers::CONTROL);
+    assert_eq!(picked(&app), ["a.txt", "c.txt", "e.txt"]);
+    assert!(app.status.contains("3 changes selected"), "{}", app.status);
+    app.focus_pane(Pane::Tree);
+    let press = |app: &mut App, code, m| app.handle_key(KeyEvent::new(code, m)).unwrap();
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(app.status.contains("Staged 3 files"), "{}", app.status);
+    assert!(wait_for_changes(&mut app, |a| staged(a).len() == 3));
+    assert_eq!(staged(&app), ["a.txt", "c.txt", "e.txt"]);
+
+    // The selection followed its files into Staged Changes, so U undoes it.
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert!(app.status.contains("Unstaged 3 files"), "{}", app.status);
+    assert!(wait_for_changes(&mut app, |a| staged(a).is_empty()));
+
+    // The keyboard's range grows and shrinks from the selected row.
+    term.draw(|f| app.render(f)).unwrap();
+    click(&mut app, "b.txt", KeyModifiers::NONE);
+    assert_eq!(picked(&app), ["b.txt"], "a plain click selects one row");
+    app.focus_pane(Pane::Tree);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["b.txt", "c.txt", "d.txt"]);
+    press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["b.txt", "c.txt"]);
+}
+
 /// Staging and unstaging a single entry, staging a porcelain-quoted filename
 /// with spaces, and Stage All / Unstage All round-trip every change cleanly.
 #[test]

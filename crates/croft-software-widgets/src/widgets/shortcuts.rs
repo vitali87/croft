@@ -1611,6 +1611,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Shift+Up / Down, Shift+Click, Alt+Click",
+                description: "In the change list: select a range, or add and remove one file. S stages the selection, U unstages it",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Click + / -",
                 description: "Stage / unstage a file",
                 handler: "",

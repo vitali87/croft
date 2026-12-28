@@ -537,7 +537,10 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | Command Palette: `Diff: Toggle Ignore Whitespace` | Cycle through off, leading and all whitespace. The displayed lines realign. Hunk actions keep the original text. Turn the filter off to select one half of a realigned replacement. |
 | Command Palette: `Diff: Toggle Group by Seat` | In a working-tree diff, mark who wrote each added line: a seat-coloured bar in the right gutter and a per-seat tally in the header. Off by default, per-view |
 | `Cmd`+`A` / `Ctrl`+`A`, then `Cmd`+`S` / `Ctrl`+`S` | Select every change, then stage the selection |
-| Click `+` on a selected unstaged row | Stage that file |
+| `Shift`+`↑` / `↓` or `Shift`+click in the change list | Select a range of changes from the selected row |
+| `Alt`/`Option`+click or `Ctrl`+click a change row | Add that change to the selection, or take it out |
+| `S` / `U`, or the row's `+` / `−`, with several changes selected | Stage / unstage just those files in one step; the others stay as they are |
+| Click `+` on a selected unstaged row | Stage that file, or the whole selection when it is one of several |
 | Click `↶` on a selected unstaged row | Discard that file (confirms first; deletes untracked files) |
 | Click `−` on a selected staged row | Unstage that file |
 | Click the branch name | Checkout / Create Branch picker: type to filter, `Enter` to switch, or a new name and `Enter` to create it. A remote branch checks out as a local tracking branch |

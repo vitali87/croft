@@ -19,6 +19,7 @@ impl SourceControlPanel {
             .iter()
             .filter_map(|&i| row_of(i))
             .collect();
+        let range_end = self.range_end.and_then(row_of);
         self.entries = entries;
         // A change set refresh can re-order entries (staging an untracked
         // file moves it up): the selection follows its file, so the next
@@ -36,6 +37,7 @@ impl SourceControlPanel {
         // The multi-selection follows its files the same way, so Ctrl+S
         // stages what is highlighted; a file that left the list leaves it.
         let multi_selection = multi.iter().filter_map(follow).collect();
+        self.range_end = range_end.as_ref().and_then(follow);
         if let Some(idx) = selected.as_ref().and_then(follow) {
             self.selected_change = Some(idx);
         } else if let Some(idx) = self.selected_change
@@ -65,6 +67,7 @@ impl SourceControlPanel {
     /// file. Returns the new selection count.
     pub fn select_all_changes(&mut self) -> usize {
         self.multi_selection = (0..self.entries.len()).collect();
+        self.range_end = None;
         if self.selected_change.is_none() && !self.entries.is_empty() {
             self.selected_change = Some(0);
         }
@@ -123,21 +126,76 @@ impl SourceControlPanel {
             .collect()
     }
 
-    pub(super) fn select_only(&mut self, idx: usize) {
+    pub fn select_only(&mut self, idx: usize) {
         self.selected_change = Some(idx);
+        self.range_end = None;
         self.multi_selection.clear();
         self.multi_selection.insert(idx);
+    }
+
+    /// Select every row from the selected one to `idx`, in the order they are
+    /// drawn (`Shift`+click, #3280). Returns how many are selected.
+    pub fn extend_selection_to(&mut self, idx: usize) -> usize {
+        let order = self.entry_order();
+        let at = |i: usize| order.iter().position(|&o| o == i);
+        let from = self.selected_change.unwrap_or(idx);
+        if let (Some(a), Some(b)) = (at(from), at(idx)) {
+            self.selected_change = Some(from);
+            self.multi_selection = order[a.min(b)..=a.max(b)].iter().copied().collect();
+            self.range_end = Some(idx);
+        }
+        self.multi_selection.len()
+    }
+
+    /// Grow or shrink the range by one row (`Shift`+`Up` / `Down`).
+    pub fn extend_selection(&mut self, up: bool) -> usize {
+        let order = self.entry_order();
+        let end = self.range_end.or(self.selected_change);
+        let next = match end.and_then(|e| order.iter().position(|&i| i == e)) {
+            None => 0,
+            Some(p) if up => p.saturating_sub(1),
+            Some(p) => (p + 1).min(order.len().saturating_sub(1)),
+        };
+        if let Some(&idx) = order.get(next) {
+            self.extend_selection_to(idx);
+            self.reveal(idx);
+        }
+        self.multi_selection.len()
+    }
+
+    /// Add the row to the selection, or take it out (`Alt`+click, #3280).
+    /// An added row becomes the selected one, which a range starts from.
+    pub fn toggle_selected(&mut self, idx: usize) -> usize {
+        self.range_end = None;
+        self.multi_selection.extend(self.selected_change);
+        if self.multi_selection.remove(&idx) {
+            if self.selected_change == Some(idx) {
+                self.selected_change = self.multi_selection.first().copied();
+            }
+        } else {
+            self.multi_selection.insert(idx);
+            self.selected_change = Some(idx);
+        }
+        self.multi_selection.len()
+    }
+
+    /// Whether an action on row `idx` means all of several selected rows.
+    pub fn acts_on_selection(&self, idx: usize) -> bool {
+        self.multi_selection.len() > 1 && self.multi_selection.contains(&idx)
     }
 
     /// Scroll so the selected row is on screen, with its section header
     /// when that is the row above it.
     pub(super) fn reveal_selected(&mut self) {
+        if let Some(idx) = self.selected_change {
+            self.reveal(idx);
+        }
+    }
+
+    fn reveal(&mut self, idx: usize) {
         let viewport = self.last_list_area.height as usize;
         let lines = self.list_layout();
-        let Some(line) = self
-            .selected_change
-            .and_then(|s| lines.iter().position(|l| *l == ListLine::Entry(s)))
-        else {
+        let Some(line) = lines.iter().position(|l| *l == ListLine::Entry(idx)) else {
             return;
         };
         if viewport == 0 {

@@ -3109,15 +3109,39 @@ impl App {
                         return;
                     }
                     if let Some(idx) = self.source_control.click_stage_action(m.column, m.row) {
-                        self.stage_source_control_entry(idx);
+                        if self.source_control.acts_on_selection(idx) {
+                            self.stage_selected_source_control_entries();
+                        } else {
+                            self.stage_source_control_entry(idx);
+                        }
                         return;
                     }
                     if let Some(idx) = self.source_control.click_unstage_action(m.column, m.row) {
-                        self.unstage_source_control_entry(idx);
+                        if self.source_control.acts_on_selection(idx) {
+                            self.unstage_selected_source_control_entries();
+                        } else {
+                            self.unstage_source_control_entry(idx);
+                        }
                         return;
                     }
                     if let Some(idx) = self.source_control.entry_at_y(m.row) {
                         self.source_control.keys = KeyStop::List;
+                        // The Explorer's selection clicks (#3280): terminals
+                        // put no Cmd bit on a mouse event, so Alt or Ctrl
+                        // picks single rows.
+                        if m.modifiers.contains(KeyModifiers::SHIFT) {
+                            let n = self.source_control.extend_selection_to(idx);
+                            self.say_changes_selected(n);
+                            return;
+                        }
+                        if m.modifiers
+                            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                        {
+                            let n = self.source_control.toggle_selected(idx);
+                            self.say_changes_selected(n);
+                            return;
+                        }
+                        self.source_control.select_only(idx);
                         self.open_source_control_entry(idx);
                     }
                     return;
