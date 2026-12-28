@@ -20,7 +20,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,10 @@ pub struct LineDecoder {
 /// The longest line a server may send. One that goes on past it is not
 /// answering, and croft does not hold all it sends.
 const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many messages croft holds that nothing has asked for yet: a server that
+/// goes on sending waits until they are read.
+const MAX_UNREAD: usize = 64;
 
 impl LineDecoder {
     pub fn new() -> Self {
@@ -185,7 +189,7 @@ impl McpTransport {
             .spawn(move || stderr_loop(stderr, &tail))
             .context("spawning mcp-stderr thread")?;
 
-        let (tx, rx): (Sender<Value>, Receiver<Value>) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_UNREAD);
         let tail = Arc::clone(&stderr_tail);
         std::thread::Builder::new()
             .name("mcp-reader".into())
@@ -306,7 +310,7 @@ fn writer_loop(mut stdin: impl Write, messages: Receiver<Vec<u8>>, unwritten: &A
 /// Read newline-framed messages off the server's stdout until EOF, forwarding
 /// each to the client. Exits when the channel receiver is dropped, stdout
 /// closes, or a message is too long, which goes to `tail` as the reason.
-fn reader_loop<R: Read>(source: R, tx: Sender<Value>, tail: &Mutex<StderrTail>) {
+fn reader_loop<R: Read>(source: R, tx: SyncSender<Value>, tail: &Mutex<StderrTail>) {
     let mut reader = BufReader::new(source);
     let mut decoder = LineDecoder::new();
     let mut chunk = [0u8; 8192];
@@ -505,7 +509,7 @@ mod tests {
     #[test]
     fn a_line_without_an_end_is_given_up_on() {
         let tail = Mutex::new(StderrTail::default());
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
         reader_loop(std::io::repeat(b' '), tx, &tail);
         assert!(rx.recv().is_err());
         let why = last_stderr_line(&tail.lock().unwrap().bytes);

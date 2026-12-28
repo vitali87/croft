@@ -546,16 +546,17 @@ impl App {
         true
     }
 
-    /// Asks whether the extension `id` may run `command`. A yes is for the whole
+    /// Asks whether the extension `id`, whose manifest has this `sha256`, may run `command`. A yes is for the whole
     /// extension, so one that brings a program is shown with all it can run.
     fn ask_to_run(
         &mut self,
         purpose: crate::widgets::input_prompt::InputPurpose,
         id: &str,
+        sha256: &str,
         command: &str,
     ) {
         let store = &self.ext_programs.store;
-        let all = crate::mcp::registry::all_it_runs_in_dir(&self.config_dir, id, store);
+        let all = crate::mcp::registry::all_it_runs_in_dir(&self.config_dir, sha256, store);
         self.open_input_prompt(
             crate::widgets::input_prompt::InputPrompt::confirm(
                 purpose,
@@ -966,7 +967,7 @@ impl App {
                 key: viewer.key(),
                 path: path.to_path_buf(),
             };
-            self.ask_to_run(purpose, &viewer.ext_id, &spawn_line);
+            self.ask_to_run(purpose, id, sha256, &spawn_line);
             return;
         }
         if viewer.program.is_some() {
@@ -1109,7 +1110,12 @@ impl App {
             let purpose = InputPurpose::McpConsent {
                 command_id: command_id.to_string(),
             };
-            self.ask_to_run(purpose, &resolved.ext_id, &spawn_line);
+            self.ask_to_run(
+                purpose,
+                &resolved.ext_id,
+                &resolved.manifest_sha256,
+                &spawn_line,
+            );
             return;
         }
         // Collect the declared argument, if any, then run.

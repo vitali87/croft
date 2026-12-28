@@ -350,13 +350,17 @@ pub fn command_ids_of_in_dir(config_dir: &Path, ext_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// Everything the extension `ext_id` can start, for one that brings a program of
-/// its own (in `store`): a consent covers the whole extension, so the question
-/// names them all. Empty for the others, whose question names what it is about.
-pub fn all_it_runs_in_dir(config_dir: &Path, ext_id: &str, store: &Path) -> Vec<String> {
+/// Everything the extension with the manifest of this `sha256` can start, for one
+/// that brings a program of its own (in `store`): a consent covers the whole
+/// extension, so the question names them all. Empty for the others, whose
+/// question names what it is about.
+pub fn all_it_runs_in_dir(config_dir: &Path, sha256: &str, store: &Path) -> Vec<String> {
+    // Two manifests can have one id, and the consent is for one of them.
     let sources = all_sources_in_dir(config_dir);
-    let Some(m) = (sources.iter().filter_map(|s| manifest::parse(s).ok()))
-        .find(|m| m.id == ext_id && m.runtime.is_some())
+    let Some((source, m)) = (sources.iter())
+        .find(|s| crate::net::sha256_hex(s.as_bytes()) == sha256)
+        .and_then(|s| Some((s, manifest::parse(s).ok()?)))
+        .filter(|(_, m)| m.runtime.is_some())
     else {
         return Vec::new();
     };
@@ -373,8 +377,8 @@ pub fn all_it_runs_in_dir(config_dir: &Path, ext_id: &str, store: &Path) -> Vec<
         let provision = s.provision.as_ref().map(|p| p.to_provision());
         line(&s.command, &s.args, provision.as_ref())
     });
-    let viewers = viewers_in(&sources, &BTreeSet::new());
-    let viewers = (viewers.iter().filter(|v| v.ext_id == ext_id)).map(|v| {
+    let viewers = viewers_in(std::slice::from_ref(source), &BTreeSet::new());
+    let viewers = viewers.iter().map(|v| {
         // Its whole path also while an install has it out of its place: a yes
         // is for it too.
         let program = (v.program.as_ref())

@@ -260,10 +260,19 @@ fn the_question_names_everything_the_extension_runs() {
     assert_eq!(of_tables, of_command);
     // Also while the program is out of its place.
     crate::ext_payload::remove(&store, "lines").unwrap();
+    // And beside another manifest with the same id.
+    let twin = app.config_dir.join("extensions/a-twin");
+    std::fs::create_dir_all(&twin).unwrap();
+    let body = crate::ext_host::script_manifest_for_test("lines");
+    std::fs::write(twin.join("extension.toml"), body).unwrap();
     app.run_extension_command("lines.go");
     assert_eq!(app.input_prompt.take().unwrap().details, of_tables);
     // Also what croft installs for it, which the command does not say.
-    let served = "serve --all (runs other from the PyPI package tools 1.2)";
+    let served = if cfg!(target_os = "android") {
+        "serve --all (runs other from the Termux package tools)"
+    } else {
+        "serve --all (runs other from the PyPI package tools 1.2)"
+    };
     assert_eq!(of_tables[0], served);
     assert!(of_tables[1].ends_with("/run"), "{of_tables:?}");
     assert_eq!(of_tables[2..], ["sh -c less {file}"]);
