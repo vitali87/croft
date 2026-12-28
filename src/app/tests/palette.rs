@@ -345,13 +345,14 @@ fn palette_editing_and_file_creation_commands() {
 /// pickers, so typing replaces it, and Ctrl+U or Cmd+Backspace clears it.
 #[test]
 fn every_quick_input_selects_and_clears_its_query() {
+    type Show = fn(&mut App, PathBuf);
     type Query = fn(&App) -> String;
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("a.rs"), "fn a() {}\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open_pinned(&tmp.path().join("a.rs")).unwrap();
     let root = tmp.path().to_path_buf();
-    let open: [(fn(&mut App, PathBuf), Query); 4] = [
+    let open: [(Show, Query); 4] = [
         (
             |app, _| app.open_command_palette(),
             |app| app.command_palette.as_ref().unwrap().query.clone(),
