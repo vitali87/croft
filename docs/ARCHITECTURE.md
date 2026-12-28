@@ -33,6 +33,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
 │   ├── run.rs            running what was parsed: each subcommand handed to its code, or the workspace opened
 │   ├── terminal_setup.rs `croft setup-terminal`, `setup-iterm2` and `setup-ghostty`: setting up macOS terminals and Linux Ghostty for croft
 │   ├── tests.rs          the command line's own tests
+│   ├── extension.rs      `croft extension bundle` and `install`: an extension as one file, for a machine with no network
 │   ├── theme_import.rs   `croft theme-import`: converting a VS Code theme from a file or the marketplace, and installing it
 │   ├── typos.rs          a misspelled subcommand clap took as a folder, turned into an error that names the one meant
 │   ├── version.rs        the plain version `--version` prints, and the provenance line `--build-info` prints
@@ -388,6 +389,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   ├── config.rs             per-language LSP config (basedpyright, ruff, ty, vtsls, rust-analyzer, gopls); the ServerConfig factories are the executable spec the bundled manifests reproduce, and Language is an open newtype so extensions can add one
 │       │   ├── languages.rs          language table: filenames, extensions, first-line patterns, literal and suffix root markers and server family, all built from extension manifests' [[languages]] blocks (replaces the old hardcoded Language enum match arms), rebuilt when an extension is added or removed
 │       │   └── provision.rs          how a server is installed (`Provision`, `ArchiveKind`), which `lsp/install.rs` carries out
+│       ├── ext_payload.rs        the program an extension brings (#3095): checked against the signed index, unpacked under `~/.croft/extensions/<id>/<version>/` whole or not at all, and the one path croft may run
 │       ├── import_vscode.rs      one-shot VS Code profile import (`croft import-vscode`): settings, keybindings, snippets with transform warnings and the colour theme converted into croft's own files; merge never overwrite, and everything unmapped is REPORTED rather than dropped
 │       ├── net.rs                the setup every ureq request shares: the proxy from `https_proxy` / `http_proxy` / `all_proxy` unless `no_proxy` (or loopback) exempts the host, and a trust store of the platform CAs (or `SSL_CERT_FILE` / `SSL_CERT_DIR`) on top of the Mozilla roots, so downloads work behind a TLS-inspecting proxy; `describe` turns a failure into a reason fit for the status bar, and `read_capped` reads a body up to a cap and refuses a longer one rather than truncating it. Transport errors can report an untrusted issuer without including resolved URLs, headers or certificate identities.
 │       ├── net/cancel.rs         interruptible socket for a single HTTP request, below the shared TLS transport
@@ -443,6 +445,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   ├── transport.rs     JSON-RPC 2.0 over newline-delimited JSON on the server's stdio (the MCP stdio framing; simpler than DAP's Content-Length); setsid-detached child, reader thread -> mpsc, stderr drained into an 8 KiB tail whose last line names why a server exited before answering, least-privilege env_clear()+envs()
 │       │   ├── client.rs        the MCP lifecycle, dual-era: a server/discover probe settles each server's era once, then 2026-07-28 per-request _meta with no handshake, or the legacy initialize -> notifications/initialized fallback, before tools/list -> tools/call; synchronous id-correlated calls; tool_fingerprint for trust-on-first-use rug-pull detection
 │       │   ├── registry.rs           data-driven command registry: `contributed_commands_in_dir()` for eager palette registration and `resolve_command_in_dir()` for lazy tool/server resolution from `[[commands]]`/`[[mcp_servers]]`, plus the `[[viewers]]` lookups
+│       │   ├── bundle.rs             an extension as one file (index, signature, manifest, program) for an offline install that makes the same checks as an online one
 │       │   ├── catalog.rs            the curated MCP catalog (AVAILABLE tier of the Extensions panel): bundled CATALOG_MANIFESTS merged with the remote signed index, with install/uninstall gated by provenance so croft removes only what it added, never a hand-dropped user manifest
 │       │   └── registry_index.rs the remote vetted index (extensions.croft.software): fetches index.json plus its signature and verifies ed25519 against a baked `INDEX_PUBLIC_KEY` BEFORE caching; stale-while-revalidate, disarmed when the key is all-zero
 │       └── lsp/                 LSP client stack

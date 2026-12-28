@@ -522,14 +522,14 @@ fn binary_command(name: &str, bin: &str, bin_path: Option<&str>) -> Option<Strin
 /// Mark a downloaded file executable (no-op on non-unix; croft's targets are
 /// macOS/Linux/Android, all unix).
 #[cfg(unix)]
-fn set_executable(path: &Path) -> std::io::Result<()> {
+pub fn set_executable(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = std::fs::metadata(path)?.permissions();
     perms.set_mode(perms.mode() | 0o755);
     std::fs::set_permissions(path, perms)
 }
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) -> std::io::Result<()> {
+pub fn set_executable(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -537,7 +537,7 @@ fn set_executable(_path: &Path) -> std::io::Result<()> {
 /// its first `max` bytes. Follows redirects (release URLs 302 to a CDN). On
 /// failure, the reason: the HTTP status, the transport error (DNS, refused,
 /// timeout, TLS) or the size limit, so the log and status bar can say it.
-fn download_capped(url: &str, max: u64) -> Result<Vec<u8>, String> {
+pub fn download_capped(url: &str, max: u64) -> Result<Vec<u8>, String> {
     let resp = crate::net::get(url)
         .call()
         .map_err(|e| crate::net::describe(&e))?;
@@ -600,6 +600,33 @@ fn extract_tar_xz(bytes: &[u8], dir: &Path, target: &Path) -> std::io::Result<()
 /// decompressed stream and the sum of the entries it holds must both stay
 /// under `cap`, or nothing is written.
 fn extract_tar_xz_capped(bytes: &[u8], dir: &Path, target: &Path, cap: u64) -> std::io::Result<()> {
+    unpack_tar_xz(bytes, dir, cap)?;
+    if !target.is_file()
+        && let Some(name) = target.file_name()
+        && let Some(found) = find_file_named(dir, name)
+    {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if std::fs::rename(&found, target).is_err() {
+            std::fs::copy(&found, target)?;
+        }
+    }
+    if !target.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "the archive holds no {:?}",
+                target.file_name().unwrap_or_default()
+            ),
+        ));
+    }
+    set_executable(target)
+}
+
+/// Unpack a `.tar.xz` into `dir`, refusing one that carries links or decodes
+/// to more than `cap` bytes before anything is written.
+pub fn unpack_tar_xz(bytes: &[u8], dir: &Path, cap: u64) -> std::io::Result<()> {
     // The download cap covered compressed bytes; a high-ratio archive could
     // still expand to fill memory and disk. The stream's own index says how
     // much it decodes to, so an archive past the ceiling, or one whose index
@@ -648,28 +675,7 @@ fn extract_tar_xz_capped(bytes: &[u8], dir: &Path, target: &Path, cap: u64) -> s
             ));
         }
     }
-    tar::Archive::new(std::io::Cursor::new(tar_bytes)).unpack(dir)?;
-    if !target.is_file()
-        && let Some(name) = target.file_name()
-        && let Some(found) = find_file_named(dir, name)
-    {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if std::fs::rename(&found, target).is_err() {
-            std::fs::copy(&found, target)?;
-        }
-    }
-    if !target.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
-                "the archive holds no {:?}",
-                target.file_name().unwrap_or_default()
-            ),
-        ));
-    }
-    set_executable(target)
+    tar::Archive::new(std::io::Cursor::new(tar_bytes)).unpack(dir)
 }
 
 pub use crate::io_cap::{Capped, xz_declared_size};

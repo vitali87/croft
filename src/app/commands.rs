@@ -255,33 +255,7 @@ impl App {
                 .selected_install_target()
                 .map(str::to_string)
                 .unwrap_or(id);
-            match crate::mcp::catalog::install_in(&self.extensions_dir(), &id) {
-                Ok(_) => {
-                    // Adding is asking for it: a disabled state left from
-                    // when it was built in (CodeQL, #1842) must not hide it.
-                    let saved = if self.disabled_extensions.remove(&id) {
-                        crate::prefs::save_disabled_extensions_in(
-                            &self.config_dir,
-                            &self.disabled_extensions,
-                        )
-                    } else {
-                        Ok(())
-                    };
-                    self.refresh_extensions();
-                    self.status = if id == "codeql" {
-                        String::from(
-                            "Added 'codeql' — open it from the QL icon in the activity bar",
-                        )
-                    } else {
-                        format!(
-                            "Added '{id}' — invoke it from the Command Palette (its server installs on first use)"
-                        )
-                    };
-                    // After the confirmation, so a failed save is what shows.
-                    self.report_unsaved_setting(saved);
-                }
-                Err(e) => self.status = format!("Could not add '{id}': {e}"),
-            }
+            self.add_extension(id);
             return;
         }
         let now_enabled = self.disabled_extensions.contains(&id);
@@ -290,6 +264,92 @@ impl App {
             if now_enabled { "Enabled" } else { "Disabled" }
         );
         self.set_extension_enabled(&id, now_enabled);
+    }
+
+    /// Add the extension `id`. A bundled one is only a file to write; one from
+    /// the signed index is downloaded, its program included, so it is added off
+    /// the main loop and its row says so meanwhile (#3095).
+    fn add_extension(&mut self, id: String) {
+        let dir = self.extensions_dir();
+        let add = {
+            let id = id.clone();
+            move || {
+                crate::mcp::catalog::install_in(&dir, &id)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+            }
+        };
+        if crate::mcp::catalog::is_catalog_entry(&id) {
+            self.finish_extension_add(&id, add());
+            return;
+        }
+        if self.ext_adds.iter().any(|(adding, _)| *adding == id) {
+            return;
+        }
+        match crate::jobs::Job::spawn("extension add", crate::jobs::Start::Now, add) {
+            Ok(job) => {
+                self.status = format!("Adding '{id}'\u{2026}");
+                self.ext_adds.push((id, job));
+                self.show_extension_adds();
+            }
+            Err(e) => self.finish_extension_add(&id, Err(e.to_string())),
+        }
+    }
+
+    /// Settle the extensions whose download has ended. True when one has.
+    pub fn drain_extension_adds(&mut self) -> bool {
+        use crate::jobs::Poll;
+        let mut ended = Vec::new();
+        self.ext_adds.retain(|(id, job)| match job.poll() {
+            Poll::Pending => true,
+            Poll::Done(outcome) => {
+                ended.push((id.clone(), outcome));
+                false
+            }
+            Poll::Died => {
+                ended.push((id.clone(), Err(String::from("it stopped unexpectedly"))));
+                false
+            }
+        });
+        if ended.is_empty() {
+            return false;
+        }
+        self.show_extension_adds();
+        for (id, outcome) in ended {
+            self.finish_extension_add(&id, outcome);
+        }
+        true
+    }
+
+    /// Mark the rows of the extensions being added.
+    fn show_extension_adds(&mut self) {
+        self.extensions
+            .set_adding(self.ext_adds.iter().map(|(id, _)| id.clone()).collect());
+    }
+
+    /// Say how adding `id` went, and take it in when it is there.
+    fn finish_extension_add(&mut self, id: &str, outcome: Result<(), String>) {
+        if let Err(why) = outcome {
+            self.status = format!("Could not add '{id}': {why}");
+            return;
+        }
+        // Adding is asking for it: a disabled state left from
+        // when it was built in (CodeQL, #1842) must not hide it.
+        let saved = if self.disabled_extensions.remove(id) {
+            crate::prefs::save_disabled_extensions_in(&self.config_dir, &self.disabled_extensions)
+        } else {
+            Ok(())
+        };
+        self.refresh_extensions();
+        self.status = if id == "codeql" {
+            String::from("Added 'codeql' — open it from the QL icon in the activity bar")
+        } else {
+            format!(
+                "Added '{id}' — invoke it from the Command Palette (its server installs on first use)"
+            )
+        };
+        // After the confirmation, so a failed save is what shows.
+        self.report_unsaved_setting(saved);
     }
 
     /// Uninstall the selected INSTALLED extension: delete its manifest from the

@@ -1,0 +1,2 @@
+feature: `croft extension bundle <id>` writes an extension from croft's index to one file, and `croft extension install <file>` adds it on a machine with no internet, after checking croft's signature (#3095).
+fix: Adding an extension from croft's index downloads in the background, so croft stays responsive; its row shows … until it is in (#3095).

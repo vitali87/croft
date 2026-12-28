@@ -540,3 +540,36 @@ fn open_files_follow_the_grammars_of_extensions() {
     app.set_extension_enabled("lang-gleam", true);
     assert_eq!(label(&app), "Rust");
 }
+
+/// #3095: an extension from the signed index is added off the main loop. Its
+/// row waits, a failed download says why and adds nothing, and a finished one
+/// is taken in, enabled even if it was switched off before.
+#[test]
+fn an_extension_downloads_in_the_background_and_settles_on_a_tick() {
+    use crate::jobs::Job;
+    let (_scratch, croft) = scratch_config(&[]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    assert!(!app.drain_extension_adds(), "nothing is being added");
+
+    let failed = Job::finished(Err(String::from("no network")));
+    app.ext_adds.push((String::from("codeql"), failed));
+    assert!(app.drain_extension_adds());
+    assert_eq!(app.status, "Could not add 'codeql': no network");
+    assert!(app.ext_adds.is_empty() && !app.is_extension_enabled("codeql"));
+
+    app.disabled_extensions.insert("codeql".into());
+    let dir = croft.join("extensions/codeql");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("extension.toml"),
+        crate::mcp::registry_index::CODEQL_MANIFEST,
+    )
+    .unwrap();
+    app.ext_adds
+        .push((String::from("codeql"), Job::finished(Ok(()))));
+    assert!(app.drain_extension_adds());
+    assert!(app.status.starts_with("Added 'codeql'"), "{}", app.status);
+    assert!(app.is_extension_enabled("codeql"));
+}

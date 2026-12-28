@@ -2274,6 +2274,9 @@ pub struct App {
     /// so its completion reports a status line; the silent startup refresh
     /// doesn't, to avoid clobbering more useful startup messages.
     ext_index_manual_refresh: bool,
+    /// Extensions being added from the signed index: a download each, off the
+    /// main loop (#3095).
+    ext_adds: Vec<(String, crate::jobs::Job<Result<(), String>>)>,
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
@@ -4452,6 +4455,7 @@ impl App {
             welcome,
             ext_index_refresh,
             ext_index_manual_refresh: false,
+            ext_adds: Vec::new(),
             search_query_tx,
             search_results_rx,
             cell_pixel: None,

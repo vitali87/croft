@@ -5,6 +5,7 @@ use std::process::Command;
 
 mod commands;
 mod cross;
+mod extension;
 mod git_editor;
 mod hook;
 mod keys;
@@ -23,6 +24,7 @@ use commands::*;
 #[cfg(test)]
 pub(crate) use cross::CROSS_TARGETS;
 use cross::*;
+use extension::*;
 use git_editor::*;
 use hook::*;
 use keys::*;

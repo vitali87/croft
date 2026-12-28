@@ -21,16 +21,16 @@
 //! [`INDEX_PUBLIC_KEY`] is all-zero, [`index_armed`] is false, and croft makes
 //! no network calls and shows only the bundled catalog (fail-closed).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 
-use crate::ext_manifest::{self as manifest, ExtensionSummary};
+use crate::ext_manifest::{self as manifest, ExtensionManifest, ExtensionSummary};
+use crate::ext_payload::{self, Payload};
 
 /// Where the signed index and the manifests are published.
 const INDEX_BASE_URL: &str = "https://extensions.croft.software";
@@ -39,15 +39,17 @@ const INDEX_BASE_URL: &str = "https://extensions.croft.software";
 /// All-zero would be the "no key baked yet" sentinel (fail-closed); this is the
 /// real key whose private half lives root-only on the publish host
 /// (`/opt/croft-extensions-src/croft-index.key`) and signs the index in CI.
-const INDEX_PUBLIC_KEY: [u8; 32] = [
+pub(super) const INDEX_PUBLIC_KEY: [u8; 32] = [
     0x43, 0x2b, 0x12, 0xdf, 0x93, 0x08, 0x20, 0x47, 0xdd, 0x55, 0x88, 0xe1, 0x97, 0x08, 0x40, 0xb6,
     0x39, 0x7a, 0x7c, 0x98, 0xe9, 0x89, 0x95, 0x19, 0xf6, 0xfa, 0x9c, 0x73, 0xcd, 0xb5, 0x5c, 0x9b,
 ];
 
 /// Highest manifest `api_version` this build understands. Entries declaring a
 /// higher version are hidden (update croft to use them), never installed against
-/// an incompatible format.
-const SUPPORTED_API_VERSION: u32 = 1;
+/// an incompatible format. It stays below [`manifest::RUNTIME_API_VERSION`]
+/// until croft can start an extension's program: one it would install and never
+/// run is not offered.
+pub(super) const SUPPORTED_API_VERSION: u32 = 1;
 
 /// Index `schema` versions this build can parse.
 const SUPPORTED_SCHEMA: u32 = 1;
@@ -73,7 +75,7 @@ struct SignedIndex {
 /// One published extension: identity + blurb (panel display), `api_version`
 /// (compat gate), `manifest_url` (fetch) and `sha256` (integrity). Mirrors the
 /// output of `croft-extensions/scripts/build-index.py`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct IndexEntry {
     pub id: String,
     pub name: String,
@@ -84,6 +86,17 @@ pub struct IndexEntry {
     pub api_version: u32,
     pub sha256: String,
     pub manifest_url: String,
+    /// The extension's program (#3095), one archive per target triple. Empty
+    /// for an extension that is only data.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub payloads: BTreeMap<String, Payload>,
+}
+
+impl IndexEntry {
+    /// The archive for `triple`, when this extension has a program for it.
+    pub(super) fn payload_for(&self, triple: Option<&str>) -> Option<&Payload> {
+        self.payloads.get(triple?)
+    }
 }
 
 /// Whether a real signing key has been baked in. Until then the remote index is
@@ -94,7 +107,7 @@ fn index_armed() -> bool {
 
 /// Verify a raw ed25519 signature over `index_bytes` with a raw 32-byte
 /// `pubkey`. Any malformed input yields false — never panics, never trusts.
-fn verify_signature(index_bytes: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
+pub(super) fn verify_signature(index_bytes: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
     use ring::signature;
     signature::UnparsedPublicKey::new(&signature::ED25519, pubkey)
         .verify(index_bytes, sig)
@@ -102,7 +115,7 @@ fn verify_signature(index_bytes: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
 }
 
 /// Parse already-verified index bytes, rejecting a schema newer than this build.
-fn parse_index(bytes: &[u8]) -> Option<Vec<IndexEntry>> {
+pub(super) fn parse_index(bytes: &[u8]) -> Option<Vec<IndexEntry>> {
     let idx: SignedIndex = serde_json::from_slice(bytes).ok()?;
     if idx.schema > SUPPORTED_SCHEMA {
         return None;
@@ -110,27 +123,14 @@ fn parse_index(bytes: &[u8]) -> Option<Vec<IndexEntry>> {
     Some(idx.extensions)
 }
 
-/// Drop entries whose `api_version` this build can't handle.
-fn supported(entries: Vec<IndexEntry>, max_api: u32) -> Vec<IndexEntry> {
+/// Drop entries this croft can't use: a newer `api_version`, or a program
+/// with no build for this machine.
+fn supported(entries: Vec<IndexEntry>, max_api: u32, triple: Option<&str>) -> Vec<IndexEntry> {
     entries
         .into_iter()
         .filter(|e| e.api_version <= max_api)
+        .filter(|e| e.payloads.is_empty() || e.payload_for(triple).is_some())
         .collect()
-}
-
-/// Whether `bytes` hashes to `expected` (hex sha256, case-insensitive).
-fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
-    let digest = Sha256::digest(bytes);
-    hex_encode(&digest).eq_ignore_ascii_case(expected)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 fn cache_path() -> PathBuf {
@@ -143,7 +143,7 @@ fn read_cache_bytes() -> Option<Vec<u8>> {
 }
 
 /// Atomically replace the cache with `bytes` (write-temp-then-rename).
-fn write_cache(bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_cache(bytes: &[u8]) -> std::io::Result<()> {
     let dir = crate::paths::dirs_cache_croft();
     std::fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!("{CACHE_FILE}.tmp{}", std::process::id()));
@@ -152,7 +152,7 @@ fn write_cache(bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// GET `url` into memory, capped at [`MAX_FETCH_BYTES`].
-fn http_get(url: &str) -> Result<Vec<u8>> {
+pub(super) fn http_get(url: &str) -> Result<Vec<u8>> {
     let resp = crate::net::builder(url)
         .timeout(FETCH_TIMEOUT)
         .build()
@@ -165,15 +165,16 @@ fn http_get(url: &str) -> Result<Vec<u8>> {
 }
 
 /// Fetch `index.json` + `index.json.sig`, verify the signature against the baked
-/// key, and confirm the bytes parse — returning the verified index bytes.
-fn fetch_verified_index() -> Result<Vec<u8>> {
+/// key, and confirm the bytes parse, returning the verified index bytes and the
+/// signature over them.
+pub(super) fn fetch_verified_index() -> Result<(Vec<u8>, Vec<u8>)> {
     let index = http_get(&format!("{INDEX_BASE_URL}/index.json"))?;
     let sig = http_get(&format!("{INDEX_BASE_URL}/index.json.sig"))?;
     if !verify_signature(&index, &sig, &INDEX_PUBLIC_KEY) {
         bail!("extension index signature verification failed");
     }
     parse_index(&index).context("verified index did not parse")?;
-    Ok(index)
+    Ok((index, sig))
 }
 
 /// Stale-while-revalidate refresh: always refetch when armed (the cached copy is
@@ -190,7 +191,7 @@ fn refresh_blocking() -> bool {
     if crate::in_test_harness() || !index_armed() {
         return false;
     }
-    let Ok(fresh) = fetch_verified_index() else {
+    let Ok((fresh, _)) = fetch_verified_index() else {
         return false;
     };
     if read_cache_bytes().as_deref() == Some(fresh.as_slice()) {
@@ -220,7 +221,7 @@ fn cached_entries() -> Vec<IndexEntry> {
     }
     read_cache_bytes()
         .and_then(|b| parse_index(&b))
-        .map(|e| supported(e, SUPPORTED_API_VERSION))
+        .map(|e| supported(e, SUPPORTED_API_VERSION, ext_payload::host_triple()))
         .unwrap_or_default()
 }
 
@@ -251,20 +252,21 @@ pub fn available_summaries(
         .collect()
 }
 
-/// Write a verified remote manifest into `dir/<id>/extension.toml` — pure over
-/// the target dir for hermetic testing. Rejects a body whose sha256 disagrees
-/// with the signed index, that is not UTF-8/valid TOML, or whose manifest id
-/// disagrees with the index id.
-fn write_remote_into(dir: &Path, entry: &IndexEntry, body: &[u8]) -> Result<PathBuf> {
-    if !sha256_matches(body, &entry.sha256) {
-        bail!("manifest sha256 mismatch for '{}'", entry.id);
-    }
+/// Parse a manifest the index points at. Rejects a body whose sha256 disagrees
+/// with the signed index, that is not UTF-8/valid TOML, or that is not the
+/// extension, or the version, the index lists.
+pub(super) fn checked_manifest(entry: &IndexEntry, body: &[u8]) -> Result<ExtensionManifest> {
+    ensure!(
+        crate::net::sha256_matches(body, &entry.sha256),
+        "manifest sha256 mismatch for '{}'",
+        entry.id
+    );
     let text = std::str::from_utf8(body).context("manifest is not UTF-8")?;
     let parsed = manifest::parse(text).with_context(|| format!("parsing '{}'", entry.id))?;
     if parsed.id != entry.id {
         bail!("manifest id '{}' != index id '{}'", parsed.id, entry.id);
     }
-    // The index delivers and vouches for the manifest alone.
+    // The index delivers and vouches for the manifest and the program alone.
     if let Some(g) = parsed.grammars.iter().find(|g| g.highlights.is_some()) {
         bail!(
             "'{}' needs a query file for its {} grammar, which the extension index does not deliver; copy the extension's folder into the extensions folder instead",
@@ -272,22 +274,86 @@ fn write_remote_into(dir: &Path, entry: &IndexEntry, body: &[u8]) -> Result<Path
             g.id
         );
     }
-    let ext_dir = dir.join(&entry.id);
+    ensure!(
+        parsed.runtime.is_some() != entry.payloads.is_empty(),
+        "the index and the manifest of '{}' disagree on whether it brings a program",
+        entry.id
+    );
+    if let Some(version) = &parsed.version {
+        ensure!(
+            *version == entry.version,
+            "manifest version {version} of '{}' is not the index's {}",
+            entry.id,
+            entry.version
+        );
+    }
+    Ok(parsed)
+}
+
+/// Install one verified entry: its program first, from `fetch`, into `store`,
+/// then its manifest into `dir/<id>/extension.toml`. The manifest is what makes
+/// it installed, so it goes last and in one step: whatever fails before leaves
+/// an earlier version working and nothing half added.
+pub(super) fn install_entry(
+    dir: &Path,
+    store: &Path,
+    entry: &IndexEntry,
+    body: &[u8],
+    fetch: &dyn Fn(&Payload) -> Result<Vec<u8>>,
+) -> Result<PathBuf> {
+    let parsed = checked_manifest(entry, body)?;
+    let mut fresh = false;
+    if parsed.runtime.is_some() {
+        let payload = entry
+            .payload_for(ext_payload::host_triple())
+            .with_context(|| format!("'{}' has no program for this machine", entry.id))?;
+        fresh = ext_payload::program(store, &parsed).is_err();
+        ext_payload::install(store, &parsed, payload, &fetch(payload)?)?;
+    }
+    write_manifest(dir, &entry.id, body).inspect_err(|_| {
+        if fresh {
+            ext_payload::remove_version(store, &parsed);
+        }
+    })
+}
+
+/// Put `body` at `dir/<id>/extension.toml`, whole or not at all.
+fn write_manifest(dir: &Path, id: &str, body: &[u8]) -> Result<PathBuf> {
+    let ext_dir = dir.join(id);
     std::fs::create_dir_all(&ext_dir).with_context(|| format!("creating {ext_dir:?}"))?;
     let path = ext_dir.join("extension.toml");
-    std::fs::write(&path, body).with_context(|| format!("writing {path:?}"))?;
+    let tmp = ext_dir.join(format!(".extension.toml.tmp{}", std::process::id()));
+    std::fs::write(&tmp, body)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("writing {path:?}"))?;
     Ok(path)
 }
 
-/// Install a remote index entry: fetch its manifest, verify its sha256 against
-/// the signed index, and materialize it into the user extensions dir.
-pub fn install_remote(id: &str) -> Result<PathBuf> {
-    let entry = cached_entries()
+/// Download a payload the index lists, refusing a body past its signed size.
+pub(super) fn fetch_payload(payload: &Payload) -> Result<Vec<u8>> {
+    let cap = payload.size.min(ext_payload::MAX_PAYLOAD_BYTES);
+    crate::lsp::install::download_capped(&payload.url, cap)
+        .map_err(|why| anyhow::anyhow!("downloading {}: {why}", payload.url))
+}
+
+/// The cached index's row for `id`.
+fn cached_entry(id: &str) -> Result<IndexEntry> {
+    cached_entries()
         .into_iter()
         .find(|e| e.id == id)
-        .with_context(|| format!("no remote index entry '{id}'"))?;
+        .with_context(|| format!("no remote index entry '{id}'"))
+}
+
+/// Install a remote index entry into `extensions_dir`: fetch its manifest and
+/// its program, if it has one, and verify both against the signed index.
+pub fn install_remote_in(extensions_dir: &Path, id: &str) -> Result<PathBuf> {
+    let entry = cached_entry(id)?;
     let body = http_get(&entry.manifest_url)?;
-    write_remote_into(&manifest::user_extensions_dir(), &entry, &body)
+    let store = ext_payload::store_dir()?;
+    install_entry(extensions_dir, &store, &entry, &body, &fetch_payload)
 }
 
 /// The CodeQL manifest croft-extensions publishes (#1842), byte for byte.
@@ -311,7 +377,7 @@ pub fn cache_index_for_test(manifests: &[&str]) {
                 "description": m.description,
                 "version": "1.0.0",
                 "api_version": SUPPORTED_API_VERSION,
-                "sha256": hex_encode(&Sha256::digest(src.as_bytes())),
+                "sha256": crate::net::sha256_hex(src.as_bytes()),
             })
         })
         .collect();
@@ -338,6 +404,14 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    fn no_store() -> &'static Path {
+        Path::new("/nonexistent")
+    }
+
+    fn no_payload(_: &Payload) -> Result<Vec<u8>> {
+        panic!("an extension that is only data downloads no program")
     }
 
     fn ring_keypair() -> (Ed25519KeyPair, Vec<u8>) {
@@ -404,23 +478,15 @@ mod tests {
             api_version: api,
             sha256: String::new(),
             manifest_url: String::new(),
+            payloads: BTreeMap::new(),
         };
-        let kept = supported(vec![entry("ok", 1), entry("future", 2)], 1);
+        let kept = supported(vec![entry("ok", 1), entry("future", 2)], 1, None);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "ok");
     }
 
     #[test]
-    fn sha256_matches_is_exact_and_case_insensitive() {
-        // sha256("") = e3b0c442...
-        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        assert!(sha256_matches(b"", empty));
-        assert!(sha256_matches(b"", &empty.to_uppercase()));
-        assert!(!sha256_matches(b"x", empty));
-    }
-
-    #[test]
-    fn write_remote_into_enforces_sha256_utf8_and_id() {
+    fn an_index_install_enforces_sha256_utf8_and_id() {
         let tmp = std::env::temp_dir().join(format!("croft-regidx-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
 
@@ -429,7 +495,7 @@ name = "Good"
 description = "ok"
 api_version = 1
 "#;
-        let good_sha = hex_encode(&Sha256::digest(manifest_src));
+        let good_sha = crate::net::sha256_hex(manifest_src);
         let mut entry = IndexEntry {
             id: "mcp-good".into(),
             name: "Good".into(),
@@ -438,10 +504,12 @@ api_version = 1
             api_version: 1,
             sha256: good_sha.clone(),
             manifest_url: String::new(),
+            payloads: BTreeMap::new(),
         };
 
         // Happy path writes a loadable manifest.
-        let path = write_remote_into(&tmp, &entry, manifest_src).expect("writes verified manifest");
+        let path = install_entry(&tmp, no_store(), &entry, manifest_src, &no_payload)
+            .expect("writes verified manifest");
         assert!(path.is_file());
         assert_eq!(
             manifest::parse(&std::fs::read_to_string(&path).unwrap())
@@ -452,12 +520,12 @@ api_version = 1
 
         // A sha256 mismatch is refused (tampered manifest in transit).
         entry.sha256 = "deadbeef".into();
-        assert!(write_remote_into(&tmp, &entry, manifest_src).is_err());
+        assert!(install_entry(&tmp, no_store(), &entry, manifest_src, &no_payload).is_err());
 
         // An index id that disagrees with the manifest id is refused.
         entry.sha256 = good_sha;
         entry.id = "mcp-other".into();
-        assert!(write_remote_into(&tmp, &entry, manifest_src).is_err());
+        assert!(install_entry(&tmp, no_store(), &entry, manifest_src, &no_payload).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -472,15 +540,91 @@ api_version = 1
             description: String::new(),
             version: "1.0.0".into(),
             api_version: 1,
-            sha256: hex_encode(&Sha256::digest(CODEQL_MANIFEST.as_bytes())),
+            sha256: crate::net::sha256_hex(CODEQL_MANIFEST.as_bytes()),
             manifest_url: String::new(),
+            payloads: BTreeMap::new(),
         };
         let tmp = tempfile::tempdir().unwrap();
-        let path = write_remote_into(tmp.path(), &entry, CODEQL_MANIFEST.as_bytes())
-            .expect("the published manifest installs");
+        let path = install_entry(
+            tmp.path(),
+            no_store(),
+            &entry,
+            CODEQL_MANIFEST.as_bytes(),
+            &no_payload,
+        )
+        .expect("the published manifest installs");
         let m = manifest::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert!(!m.builtin);
         assert_eq!(m.language_servers[0].command, "codeql");
+    }
+
+    const PROGRAM_MANIFEST: &str = "id = \"sqlite\"\nname = \"SQLite\"\nversion = \"1.0.0\"\napi_version = 2\n[runtime]\nprogram = \"bin/croft-sqlite\"\n";
+
+    fn program_entry(triple: &str, payload: &Payload) -> IndexEntry {
+        IndexEntry {
+            id: "sqlite".into(),
+            name: "SQLite".into(),
+            description: String::new(),
+            version: "1.0.0".into(),
+            api_version: 2,
+            sha256: crate::net::sha256_hex(PROGRAM_MANIFEST.as_bytes()),
+            manifest_url: String::new(),
+            payloads: [(triple.to_string(), payload.clone())].into(),
+        }
+    }
+
+    /// #3095: a program is downloaded, checked and unpacked before the
+    /// manifest that makes the extension installed is written, so a failed
+    /// download adds nothing.
+    #[test]
+    fn a_program_is_installed_before_its_manifest_and_a_failure_adds_nothing() {
+        let Some(host) = ext_payload::host_triple() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, store) = (tmp.path().join("ext"), tmp.path().join("store"));
+        let (payload, bytes) = ext_payload::payload_for_test(&[("bin/croft-sqlite", b"one")]);
+        let body = PROGRAM_MANIFEST.as_bytes();
+        let written = dir.join("sqlite/extension.toml");
+        let entry = program_entry(host, &payload);
+
+        let offline = install_entry(&dir, &store, &entry, body, &|_| bail!("no network"));
+        assert!(offline.is_err() && !written.exists());
+        let cut = install_entry(&dir, &store, &entry, body, &|_| Ok(bytes[1..].to_vec()));
+        assert!(cut.is_err() && !written.exists());
+        let elsewhere = program_entry("riscv64-unknown-none", &payload);
+        let why = install_entry(&dir, &store, &elsewhere, body, &no_payload).unwrap_err();
+        assert!(
+            why.to_string().contains("no program for this machine"),
+            "{why}"
+        );
+        let mut data_only = entry.clone();
+        data_only.payloads.clear();
+        assert!(
+            install_entry(&dir, &store, &data_only, body, &no_payload).is_err(),
+            "a manifest that names a program the index does not sign"
+        );
+        assert!(!written.exists());
+
+        let path = install_entry(&dir, &store, &entry, body, &|_| Ok(bytes.clone())).unwrap();
+        assert_eq!(path, written);
+        let m = manifest::parse(PROGRAM_MANIFEST).unwrap();
+        assert!(ext_payload::program(&store, &m).is_ok());
+    }
+
+    /// #3095: croft offers a program only where it has a build to run.
+    #[test]
+    fn a_program_is_offered_only_where_it_runs() {
+        let (payload, _) = ext_payload::payload_for_test(&[("bin/croft-sqlite", b"one")]);
+        let entry = program_entry("aarch64-apple-darwin", &payload);
+        let offered = |api, triple| supported(vec![entry.clone()], api, triple).len();
+        assert_eq!(offered(2, Some("aarch64-apple-darwin")), 1);
+        assert_eq!(offered(2, Some("x86_64-apple-darwin")), 0);
+        assert_eq!(offered(2, None), 0);
+        assert_eq!(
+            offered(SUPPORTED_API_VERSION, Some("aarch64-apple-darwin")),
+            0
+        );
     }
 
     #[test]

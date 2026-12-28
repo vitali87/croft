@@ -83,13 +83,12 @@ fn write_into(dir: &Path, id: &str) -> Result<PathBuf> {
 /// Add (install) an entry. A bundled catalog entry materializes from its
 /// embedded manifest into `extensions_dir` (the app's own, as for
 /// [`uninstall_in`]); a remote (signed-index) entry is fetched and its sha256
-/// verified against the index before it is written to the user extensions
-/// dir. Either way it loads like any installed extension on next refresh.
+/// verified against the index before it is written there. Either way it loads like any installed extension on next refresh.
 pub fn install_in(extensions_dir: &Path, id: &str) -> Result<PathBuf> {
     if find_source(id).is_some() {
         write_into(extensions_dir, id)
     } else {
-        crate::mcp::registry_index::install_remote(id)
+        crate::mcp::registry_index::install_remote_in(extensions_dir, id)
     }
 }
 
@@ -114,7 +113,7 @@ pub fn is_removable(id: &str) -> bool {
 /// Remove an added entry's manifest under `dir`, for hermetic testing.
 /// Errors unless croft added `id`, from the catalog or the signed index
 /// ([`is_removable`]): an index entry such as CodeQL (#1842) uninstalls too.
-fn remove_from(dir: &Path, id: &str) -> Result<()> {
+fn remove_from(dir: &Path, store: &Path, id: &str) -> Result<()> {
     if !is_removable(id) {
         anyhow::bail!(
             "'{id}' is not from the catalog or the extension index; croft only uninstalls what it added"
@@ -124,6 +123,15 @@ fn remove_from(dir: &Path, id: &str) -> Result<()> {
     // so the dir goes only once it is empty.
     let ext_dir = dir.join(id);
     let manifest = ext_dir.join("extension.toml");
+    // Its program goes with it. Only croft writes there, so nothing of the
+    // user's is in it.
+    let brings_program = std::fs::read_to_string(&manifest)
+        .ok()
+        .and_then(|src| crate::ext_manifest::parse(&src).ok())
+        .is_some_and(|m| m.runtime.is_some());
+    if brings_program {
+        crate::ext_payload::remove(store, id)?;
+    }
     if manifest.exists() {
         std::fs::remove_file(&manifest).with_context(|| format!("removing {manifest:?}"))?;
     }
@@ -134,7 +142,7 @@ fn remove_from(dir: &Path, id: &str) -> Result<()> {
 /// Remove an added catalog extension from an explicit user-extensions dir (see
 /// `prefs::save_mcp_consent_in` for why the dir is a parameter).
 pub fn uninstall_in(extensions_dir: &Path, id: &str) -> Result<()> {
-    remove_from(extensions_dir, id)
+    remove_from(extensions_dir, &crate::ext_payload::store_dir()?, id)
 }
 
 #[cfg(test)]
@@ -230,12 +238,14 @@ mod tests {
         // Install then uninstall round-trips the manifest dir off disk.
         let path = write_into(&tmp, "mcp-time").expect("writes the manifest");
         assert!(path.is_file());
-        remove_from(&tmp, "mcp-time").expect("uninstalls the catalog entry");
+        remove_from(&tmp, Path::new("/nonexistent"), "mcp-time")
+            .expect("uninstalls the catalog entry");
         assert!(!tmp.join("mcp-time").exists(), "manifest dir must be gone");
         // A file the user put beside the manifest stays, and so its dir.
         write_into(&tmp, "mcp-time").unwrap();
         std::fs::write(tmp.join("mcp-time/notes.md"), "mine").unwrap();
-        remove_from(&tmp, "mcp-time").expect("uninstalls the catalog entry");
+        remove_from(&tmp, Path::new("/nonexistent"), "mcp-time")
+            .expect("uninstalls the catalog entry");
         assert!(!tmp.join("mcp-time/extension.toml").exists());
         assert!(
             tmp.join("mcp-time/notes.md").is_file(),
@@ -245,10 +255,11 @@ mod tests {
         // and leave any such dir untouched.
         let user_dir = tmp.join("my-own-ext");
         std::fs::create_dir_all(&user_dir).unwrap();
-        assert!(remove_from(&tmp, "my-own-ext").is_err());
+        assert!(remove_from(&tmp, Path::new("/nonexistent"), "my-own-ext").is_err());
         assert!(user_dir.exists(), "a non-catalog dir is never deleted");
         // Uninstalling an absent catalog entry is a no-op success (idempotent).
-        remove_from(&tmp, "mcp-fetch").expect("absent catalog entry is a no-op");
+        remove_from(&tmp, Path::new("/nonexistent"), "mcp-fetch")
+            .expect("absent catalog entry is a no-op");
         assert!(is_catalog_entry("mcp-fetch"));
         assert!(!is_catalog_entry("my-own-ext"));
         let _ = std::fs::remove_dir_all(&tmp);
