@@ -31,6 +31,7 @@
 # not pressed | F1 Search sidebar | Type | typing, not a chord
 # not pressed | F1 Source Control sidebar | Click + / - | a mouse gesture
 # not pressed | F1 Source Control sidebar | Click branch name | a mouse gesture
+# not pressed | F1 Source Control sidebar | Shift+Up / Down, Shift+Click, Alt+Click | a mouse gesture
 # not pressed | F1 Source Control sidebar | Type | typing, not a chord
 # not pressed | F1 Terminal | Any key | typing, not a chord
 # not pressed | F1 Terminal | Click the prompt line | a mouse gesture
