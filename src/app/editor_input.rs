@@ -3,6 +3,7 @@
 //! of a paste.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VimOp {

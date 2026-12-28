@@ -1790,8 +1790,13 @@ impl App {
             let result = crate::git::show_commit(&root, &hash);
             Box::new(move |app: &mut App| match result {
                 Ok(text) => {
+                    // The diff viewer, as every other git diff opens in: as
+                    // plain text the patch had no colour at all (#3264).
                     let label = format!("commit {short_hash}");
-                    match app.editor.open_text_buffer(Path::new(&label), &text) {
+                    match app
+                        .editor
+                        .open_git_diff_side_by_side(Path::new(&label), &text)
+                    {
                         Ok(()) => {
                             app.focus_pane(Pane::Editor);
                             app.sync_open_file_poll_mtime();

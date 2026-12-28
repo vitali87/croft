@@ -75,6 +75,7 @@ const CHORDS: &[(&str, &str)] = &[
     ("cmd+g", pl::CMD_G_HEX),
     ("cmd+k", pl::CMD_K_HEX),
     ("cmd+y", pl::CMD_Y_HEX),
+    ("cmd+n", pl::CMD_N_HEX),
     ("cmd+o", pl::CMD_O_HEX),
     ("cmd+e", pl::CMD_E_HEX),
     ("cmd+p", pl::CMD_P_HEX),
@@ -520,6 +521,8 @@ mod tests {
         assert!(block.starts_with(BLOCK_BEGIN));
         assert!(block.ends_with(BLOCK_END));
         assert!(block.contains("keybind = cmd+t=csi:116;9u"));
+        // New Untitled Text File, over Ghostty's new_window (#3281).
+        assert!(block.contains("keybind = cmd+n=csi:110;9u"));
         // cmd+5 forwards codepoint '5' (53) with Super.
         assert!(block.contains("keybind = cmd+5=csi:53;9u"));
         // The backslash trigger survives literally.

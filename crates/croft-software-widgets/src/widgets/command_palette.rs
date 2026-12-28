@@ -14,7 +14,7 @@ use ratatui::{
 
 use crate::widgets::file_finder::fuzzy_score;
 use crate::widgets::picker_colours;
-use crate::widgets::picker_query;
+use crate::widgets::picker_query::{self, QueryField};
 
 pub use crate::command_registry::{ALL_COMMANDS, Command, glyph_hint_for_platform, platform_hint};
 
@@ -64,6 +64,8 @@ impl PaletteItem {
 pub struct CommandPalette {
     pub query: String,
     pub cursor: usize,
+    /// Where the query's selection started; it runs to `cursor` (#3283).
+    pub anchor: Option<usize>,
     pub results: Vec<PaletteItem>,
     /// Extension-contributed commands injected by the app (empty until set), kept
     /// separate from the built-in registry and merged into `results` on each
@@ -90,11 +92,24 @@ pub struct CommandPalette {
     pub last_caret: Option<(u16, u16)>,
 }
 
+impl QueryField for CommandPalette {
+    fn field(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
+        (&mut self.query, &mut self.cursor, &mut self.anchor)
+    }
+
+    fn rank(&mut self) {
+        self.refresh_results();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+}
+
 impl CommandPalette {
     pub fn new() -> Self {
         let mut me = Self {
             query: String::new(),
             cursor: 0,
+            anchor: None,
             results: Vec::new(),
             extensions: Vec::new(),
             hidden: Vec::new(),
@@ -157,50 +172,10 @@ impl CommandPalette {
     pub fn set_query(&mut self, q: &str) {
         self.query = q.to_string();
         self.cursor = self.query.chars().count();
+        self.anchor = None;
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;
-    }
-
-    pub fn push_char(&mut self, c: char) {
-        picker_query::insert(&mut self.query, &mut self.cursor, c);
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    pub fn pop_char(&mut self) {
-        if !picker_query::backspace(&mut self.query, &mut self.cursor) {
-            return;
-        }
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    pub fn delete_char(&mut self) {
-        if !picker_query::delete(&mut self.query, self.cursor) {
-            return;
-        }
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    pub fn move_cursor_left(&mut self) {
-        picker_query::left(&mut self.cursor);
-    }
-
-    pub fn move_cursor_right(&mut self) {
-        picker_query::right(&self.query, &mut self.cursor);
-    }
-
-    pub fn move_cursor_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_cursor_end(&mut self) {
-        picker_query::end(&self.query, &mut self.cursor);
     }
 
     pub fn select_next(&mut self) {
@@ -367,24 +342,8 @@ pub fn render_command_palette(
         return;
     }
 
-    let query_style = Style::default()
-        .fg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::BOLD);
-    let caret_style = Style::default()
-        .fg(theme.ui(picker_colours::BODY))
-        .bg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::SLOW_BLINK);
-    let cursor = palette.cursor.min(palette.query.chars().count());
-    let before: String = palette.query.chars().take(cursor).collect();
-    let at: String = palette.query.chars().skip(cursor).take(1).collect();
-    let after: String = palette.query.chars().skip(cursor + 1).collect();
-    let caret_glyph = if at.is_empty() { String::from(" ") } else { at };
-    let prompt_line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(theme.ui(picker_colours::PROMPT))),
-        Span::styled(before, query_style),
-        Span::styled(caret_glyph, caret_style),
-        Span::styled(after, query_style),
-    ]);
+    let prompt_line =
+        picker_query::prompt("> ", &palette.query, palette.cursor, palette.anchor, theme);
     let prompt_rect = Rect {
         x: inner.x,
         y: inner.y,
@@ -513,6 +472,7 @@ fn render_palette_card(
             glyph: ">",
             query: &palette.query,
             cursor: palette.cursor,
+            anchor: palette.anchor,
             placeholder: "Type a command",
             count: &count,
             verb: "run",

@@ -75,6 +75,7 @@ Per platform:
 
 * `Ctrl+Alt+s` / `Cmd+Opt+s`: a tab changed on disk, with an encoding that would lose characters, an unresolved merge, or a hex or sheet edit is left for its own `Cmd+S`.
 
+* The query in Quick Open, the Command Palette and both symbol pickers edits like any text field: `Cmd+A` (`Ctrl+A`) selects it, `Shift` with `←` `→` `Home` `End` selects part of it, and `Ctrl+U` or `Cmd+Backspace` clears back to the start.
 * Quick-pick popups (Quick Open, Command Palette, Go to Symbol, the branch and directory pickers): click a row to open it, wheel to move the selection.
 
 * `File: Save As…`: the prompt takes a workspace-relative path, prefilled with the file's own.
@@ -326,7 +327,7 @@ Every choice except the side-bar / panel visibility persists across launches in 
 | C/C++: Switch Header/Source | `Alt`+`O` | Open the counterpart of a C, C++ or Objective-C source or header |
 | Explorer: Jump to Directory (zoxide) | `Cmd`+`Z` in the Explorer | Open the zoxide jump popup from any pane. In the Explorer on Linux use `Ctrl`+`Z` |
 | Session: Detach | `Cmd`+`K` `Shift`+`Q` | Detach this client; the session keeps running. Run the same `croft attach` / `croft remote` command to reattach |
-| File: New Untitled Text File | `Cmd`+`N` (from the editor or the side bar) | A scratch tab (`Untitled-1`, `Untitled-2`, …) with no file behind it; saving asks where to write it |
+| File: New Untitled Text File | `Cmd`+`N` (from the editor or the side bar; in iTerm2 and Ghostty after `croft setup-iterm2` / `croft setup-ghostty`) | A scratch tab (`Untitled-1`, `Untitled-2`, …) with no file behind it; saving asks where to write it |
 | File: New File… / File: New Folder… | palette only (`Cmd`+`F` / `Cmd`+`Shift`+`N` while the Explorer is focused) | The Explorer's create prompt from any pane: beside the active file, or in the Explorer selection when the Explorer has focus or no file is open |
 | Select All | `Cmd`+`A` | Select the whole active editor buffer. On Linux use `Ctrl`+`A` |
 | View: Show Ports / View: Show Captures | palette only | Show and focus the PORTS / CAPTURES tab of the bottom panel |
@@ -1468,6 +1469,7 @@ When the line carries a `path:line` that resolves to an existing file, that file
 | `⌘⇧E` / `⌘⇧F` / `⌘⇧S` / `⌘⇧D` / `⌘⇧R` / `⌘⇧X` | Jump to Explorer / Search / Source Control / Run and Debug / Remote / Extensions |
 | `⌘⇧L` | Disconnect a remote session |
 | `⌘⇧B` | Run the project's build task (auto-detected); iTerm2's View ▸ Show Toolbelt is relocated to `⌃⌘B` |
+| `⌘N` | New untitled text file; iTerm2's Shell ▸ New Window is relocated to `⌃⌘N` |
 | `⌘⇧N` | Explorer "New folder" prompt |
 | `⌃⇧J` | Maximize the terminal pane |
 | `⌥⌘R` | Reveal in Finder: the selected Explorer entry, or the active editor file when the editor is focused (local macOS only) |
@@ -1502,11 +1504,11 @@ When the line carries a `path:line` that resolves to an existing file, that file
 
 ## Ghostty key mappings
 
-By default Ghostty's own keybinds swallow several croft chords: on macOS (`new_tab`, `goto_tab`, ...) they take `⌘T`, `⌘1`..`⌘9`, and the `Cmd` chords; on Linux they take `Ctrl+Shift+P` / `E` / `F` / `O` / `N` / `Enter` / `J` / `V` (see [LINUX.md](LINUX.md#ghostty-kitty-and-wezterm-default-ctrlshift-binds)). `croft setup-ghostty` adds a managed `keybind` block to your Ghostty config that forwards them via Ghostty's `csi:` action; reload the config (`⌘⇧,` on macOS, `Ctrl+Shift+,` on Linux) or restart Ghostty afterwards.
+By default Ghostty's own keybinds swallow several croft chords: on macOS (`new_tab`, `new_window`, `goto_tab`, ...) they take `⌘T`, `⌘N`, `⌘1`..`⌘9`, and the `Cmd` chords; on Linux they take `Ctrl+Shift+P` / `E` / `F` / `O` / `N` / `Enter` / `J` / `V` (see [LINUX.md](LINUX.md#ghostty-kitty-and-wezterm-default-ctrlshift-binds)). `croft setup-ghostty` adds a managed `keybind` block to your Ghostty config that forwards them via Ghostty's `csi:` action; reload the config (`⌘⇧,` on macOS, `Ctrl+Shift+,` on Linux) or restart Ghostty afterwards.
 
 The config is the last of `config`, `config.ghostty` found in `$XDG_CONFIG_HOME/ghostty` (default `~/.config/ghostty`) and, on macOS, `~/Library/Application Support/com.mitchellh.ghostty`. Only the block between croft's marker comments is rewritten on each run.
 
-* **macOS:** the chord set is identical to the [iTerm2 key mappings](#iterm2-key-mappings) above (`⌘T` / `⌘W` / `⌘[` / `⌘]`, `⌘1`..`⌘9` / `⌘0`, the `⌘F12` family, and user `Cmd` bindings), and `⌘V` stays on Ghostty's native paste. With no Ghostty config, a new `config` is created in `~/Library/Application Support/com.mitchellh.ghostty`.
+* **macOS:** the chord set is identical to the [iTerm2 key mappings](#iterm2-key-mappings) above (`⌘T` / `⌘N` / `⌘W` / `⌘[` / `⌘]`, `⌘1`..`⌘9` / `⌘0`, the `⌘F12` family, and user `Cmd` bindings), and `⌘V` stays on Ghostty's native paste. With no Ghostty config, a new `config` is created in `~/Library/Application Support/com.mitchellh.ghostty`.
 * **Linux:** opt-in forwards for the colliding `Ctrl+Shift` chords (`P`, `E`, `F`, `O`, `N`, `Enter`, `J`), plus `Ctrl+Alt+V` sending `Ctrl+Shift+V` so Ghostty keeps `Ctrl+Shift+V` for clipboard paste (and keeps `Ctrl+Shift+C` / `T` / `W`). The command lists the Ghostty default actions you give up before asking to confirm. Or leave Ghostty's config untouched and press `Super+Shift+<key>` instead. With no Ghostty config, a new `config` is created in `$XDG_CONFIG_HOME/ghostty`.
 
 ## Mouse bindings in `keybindings.json`

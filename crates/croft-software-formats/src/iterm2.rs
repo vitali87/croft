@@ -193,6 +193,16 @@ const CMD_SHIFT_L_HEX: &str = "0x1b 0x5b 0x37 0x36 0x3b 0x31 0x30 0x75";
 /// layer before croft's Explorer-pane handler sees it.
 const CMD_SHIFT_N_KEY: &str = "0x4e-0x120000-0x2d";
 const CMD_SHIFT_N_HEX: &str = "0x1b 0x5b 0x37 0x38 0x3b 0x31 0x30 0x75";
+/// `Cmd+N` — File: New Untitled Text File (#3281). iTerm2 binds the bare
+/// chord to its "New Window" menu item; the NSUserKeyEquivalents override
+/// below relocates it so this forwarder wins. Codepoint 'n' (0x6e = 110),
+/// virtualKeyCode `kVK_ANSI_N` = 0x2d. CSI-u `ESC [ 110 ; 9 u`.
+const CMD_N_KEY: &str = "0x6e-0x100000-0x2d";
+const CMD_N_HEX: &str = "0x1b 0x5b 0x31 0x31 0x30 0x3b 0x39 0x75";
+/// iTerm2's Shell > "New Window" and the chord it is relocated to, `@^n` =
+/// Cmd+Ctrl+N, beside "New Tab" on Cmd+Ctrl+T.
+const NEW_WINDOW_MENU_KEY: &str = "New Window";
+const NEW_WINDOW_MENU_EQUIV: &str = "@^n";
 /// `Cmd+Shift+T` — focus the Terminal pane from any pane. iTerm2 binds
 /// the bare chord to "Restore Closed Session"; the NSUserKeyEquivalents
 /// override below relocates that menu item to Cmd+Opt+Shift+T so this
@@ -555,6 +565,7 @@ pub mod payloads {
     pub const CMD_G_HEX: &str = super::CMD_G_HEX;
     pub const CMD_K_HEX: &str = super::CMD_K_HEX;
     pub const CMD_LBRACKET_HEX: &str = super::CMD_LBRACKET_HEX;
+    pub const CMD_N_HEX: &str = super::CMD_N_HEX;
     pub const CMD_O_HEX: &str = super::CMD_O_HEX;
     pub const CMD_OPT_LEFT_HEX: &str = super::CMD_OPT_LEFT_HEX;
     pub const CMD_OPT_R_HEX: &str = super::CMD_OPT_R_HEX;
@@ -769,6 +780,9 @@ pub fn apply_croft_key_settings(plist: &mut Value) -> Result<(), ITerm2Error> {
     // can claim it. Cmd+Ctrl+T keeps the iTerm2 action reachable and stays
     // clear of the Cmd+Opt+T "New Tab Next to Current Tab" alternate.
     set_string(menu, NEW_TAB_MENU_KEY, NEW_TAB_MENU_EQUIV.to_string());
+    // Relocate iTerm2's "New Window" off Cmd+N so croft's New Untitled Text
+    // File can claim it. Cmd+Ctrl+N keeps the iTerm2 action reachable.
+    set_string(menu, NEW_WINDOW_MENU_KEY, NEW_WINDOW_MENU_EQUIV.to_string());
     // Relocate iTerm2's "Previous Pane" / "Next Pane" off Cmd+[ / Cmd+] so
     // croft's terminal-cycle chords can claim them. Cmd+Opt+[ / Cmd+Opt+]
     // keep pane navigation reachable.
@@ -835,6 +849,7 @@ pub fn apply_croft_key_settings(plist: &mut Value) -> Result<(), ITerm2Error> {
         (CMD_G_KEY, CMD_G_HEX),
         (CMD_K_KEY, CMD_K_HEX),
         (CMD_Y_KEY, CMD_Y_HEX),
+        (CMD_N_KEY, CMD_N_HEX),
         (CMD_O_KEY, CMD_O_HEX),
         (CMD_E_KEY, CMD_E_HEX),
         (CMD_P_KEY, CMD_P_HEX),
@@ -1359,6 +1374,7 @@ mod tests {
             ("Cmd+G", CMD_G_KEY, CMD_G_HEX),
             ("Cmd+K", CMD_K_KEY, CMD_K_HEX),
             ("Cmd+Y", CMD_Y_KEY, CMD_Y_HEX),
+            ("Cmd+N", CMD_N_KEY, CMD_N_HEX),
             ("Cmd+O", CMD_O_KEY, CMD_O_HEX),
             ("Cmd+E", CMD_E_KEY, CMD_E_HEX),
             ("Cmd+P", CMD_P_KEY, CMD_P_HEX),
@@ -1490,6 +1506,7 @@ mod tests {
             ("Password Manager", "@~^f"),
             ("Show Toolbelt", "@^b"),
             (NEW_TAB_MENU_KEY, NEW_TAB_MENU_EQUIV),
+            (NEW_WINDOW_MENU_KEY, NEW_WINDOW_MENU_EQUIV),
             (PREV_PANE_MENU_KEY, PREV_PANE_MENU_EQUIV),
             (NEXT_PANE_MENU_KEY, NEXT_PANE_MENU_EQUIV),
         ] {

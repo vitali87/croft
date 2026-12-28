@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, confirm_width, draw_confirm};
+use crate::widgets::picker_query::QueryField;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 /// A Search Editor tab's label (#615): not a file on disk, so it names the
@@ -1235,16 +1236,9 @@ impl App {
                     finder.select_next();
                 }
             }
-            (KeyCode::Left, _) => finder.move_cursor_left(),
-            (KeyCode::Right, _) => finder.move_cursor_right(),
-            (KeyCode::Home, _) => finder.move_cursor_home(),
-            (KeyCode::End, _) => finder.move_cursor_end(),
-            (KeyCode::Backspace, _) => finder.pop_char(),
-            (KeyCode::Delete, _) => finder.delete_char(),
-            (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
-                finder.push_char(c);
+            _ => {
+                finder.edit_key(key);
             }
-            _ => {}
         }
         self.follow_quick_open_prefix();
     }

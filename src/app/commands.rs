@@ -2,6 +2,7 @@
 //! tools, viewers) and Show Memory Usage.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 impl App {
@@ -662,16 +663,9 @@ impl App {
                     palette.select_next();
                 }
             }
-            (KeyCode::Left, _) => palette.move_cursor_left(),
-            (KeyCode::Right, _) => palette.move_cursor_right(),
-            (KeyCode::Home, _) => palette.move_cursor_home(),
-            (KeyCode::End, _) => palette.move_cursor_end(),
-            (KeyCode::Backspace, _) => palette.pop_char(),
-            (KeyCode::Delete, _) => palette.delete_char(),
-            (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
-                palette.push_char(c);
+            _ => {
+                palette.edit_key(key);
             }
-            _ => {}
         }
     }
 

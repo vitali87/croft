@@ -1075,6 +1075,44 @@ fn serve_broadcasts_output_enforces_readonly_and_propagates_exit() {
     assert!(!socket.exists(), "server must unlink its socket on exit");
 }
 
+/// Clients that join at once are announced in the order they joined: a roster
+/// that is already out of date must not follow the one that replaced it, or
+/// everyone attached goes on seeing it.
+#[test]
+fn an_older_roster_never_follows_a_newer_one() {
+    const JOINING: usize = 48;
+    for _ in 0..10 {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.mux.sock");
+        let _server = spawn_test_server(socket.clone());
+        wait_alive(&socket);
+        let mut watcher = TestClient::connect(&socket, "watcher", 80, 24);
+        // Seated before the others, so it is sent one roster per join.
+        watcher.read_until(|f| matches!(f, Frame::Control(Control::Presence { .. })));
+        let joined: Vec<TestClient> = std::thread::scope(|s| {
+            let joining: Vec<_> = (0..JOINING)
+                .map(|i| {
+                    let socket = &socket;
+                    s.spawn(move || TestClient::connect(socket, &format!("c{i}"), 80, 24))
+                })
+                .collect();
+            joining.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        let mut sizes = Vec::new();
+        while sizes.len() < JOINING {
+            let frames =
+                watcher.read_until(|f| matches!(f, Frame::Control(Control::Presence { .. })));
+            sizes.extend(frames.iter().filter_map(|f| match f {
+                Frame::Control(Control::Presence { participants }) => Some(participants.len()),
+                _ => None,
+            }));
+        }
+        assert!(sizes.is_sorted(), "a smaller roster came later: {sizes:?}");
+        assert_eq!(sizes.last(), Some(&(JOINING + 1)));
+        drop(joined);
+    }
+}
+
 /// #229: a reconnecting client with a matching `client_id` displaces its own
 /// half-open ghost (keeping write control and updating winsize), while distinct
 /// `client_id`s (even with identical names) and empty legacy ids never displace.

@@ -3,6 +3,7 @@
 //! symbol.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 impl App {
@@ -167,23 +168,11 @@ impl App {
                     picker.select_next();
                 }
             }
-            (KeyCode::Left, _) => picker.move_cursor_left(),
-            (KeyCode::Right, _) => picker.move_cursor_right(),
-            (KeyCode::Home, _) => picker.move_cursor_home(),
-            (KeyCode::End, _) => picker.move_cursor_end(),
-            (KeyCode::Backspace, _) => {
-                picker.pop_char();
-                self.workspace_symbols_requery();
+            _ => {
+                if picker.edit_key(key) {
+                    self.workspace_symbols_requery();
+                }
             }
-            (KeyCode::Delete, _) => {
-                picker.delete_char();
-                self.workspace_symbols_requery();
-            }
-            (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
-                picker.push_char(c);
-                self.workspace_symbols_requery();
-            }
-            _ => {}
         }
     }
 

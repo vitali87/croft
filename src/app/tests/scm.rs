@@ -4691,10 +4691,18 @@ fn clicking_a_commit_graph_row_opens_the_commit_patch_tab() {
         Some(Path::new(&format!("commit {short}"))),
         "the active tab must be the clicked commit's patch"
     );
-    let body = app.editor.lines.join("\n");
+    // The diff viewer, which colours added and removed lines (#3264).
+    let diff = app.editor.diff.as_ref().expect("a diff, not plain text");
+    let body = diff.right_lines.join("\n");
     assert!(
         body.contains("first commit") && body.contains("diff --git"),
         "the patch tab must carry the commit message and its diff"
+    );
+    assert!(
+        diff.rows
+            .iter()
+            .any(|r| matches!(r, crate::diff::DiffRow::Added { .. })),
+        "the commit's added lines are marked as added"
     );
 }
 
