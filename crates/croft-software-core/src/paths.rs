@@ -494,6 +494,19 @@ pub fn detect_termux() -> bool {
     })
 }
 
+/// `path` as a person reads it: `~` for the home directory.
+pub fn abbreviate_home(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        if home.is_absolute()
+            && let Ok(rest) = path.strip_prefix(&home)
+        {
+            return format!("~/{}", rest.display());
+        }
+    }
+    path.display().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     /// #2062: a test build never reads or writes the developer's own config

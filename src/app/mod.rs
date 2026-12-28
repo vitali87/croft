@@ -36,6 +36,7 @@ mod editor_layout;
 mod editor_tabs;
 mod explorer;
 mod explorer_undo;
+mod ext_tables;
 mod frame;
 mod fs_watch;
 mod git_worker;
@@ -2277,6 +2278,10 @@ pub struct App {
     /// Extensions being added from the signed index: a download each, off the
     /// main loop (#3095).
     ext_adds: Vec<(String, crate::jobs::Job<Result<(), String>>)>,
+    /// The extension programs that are running, and what they are being asked
+    /// (#3095).
+    ext_programs: crate::ext_host::Programs,
+    table_asks: Vec<ext_tables::TableAsk>,
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
@@ -4463,6 +4468,10 @@ impl App {
             ext_index_refresh,
             ext_index_manual_refresh: false,
             ext_adds: Vec::new(),
+            ext_programs: crate::ext_host::Programs::new(
+                crate::ext_payload::store_dir().unwrap_or_default(),
+            ),
+            table_asks: Vec::new(),
             search_query_tx,
             search_results_rx,
             cell_pixel: None,

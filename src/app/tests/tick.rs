@@ -22,6 +22,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.live_clock_phase",
     "app.drain_ext_index_refresh",
     "app.drain_extension_adds",
+    "app.drain_table_asks",
     "app.drain_codeql_run",
     "app.drain_codeql_ast",
     "app.drain_codeql_model",

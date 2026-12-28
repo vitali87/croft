@@ -47,10 +47,8 @@ pub(super) const INDEX_PUBLIC_KEY: [u8; 32] = [
 
 /// Highest manifest `api_version` this build understands. Entries declaring a
 /// higher version are hidden (update croft to use them), never installed against
-/// an incompatible format. It stays below [`manifest::RUNTIME_API_VERSION`]
-/// until croft can start an extension's program: one it would install and never
-/// run is not offered.
-pub(super) const SUPPORTED_API_VERSION: u32 = 1;
+/// an incompatible format.
+pub(super) const SUPPORTED_API_VERSION: u32 = manifest::RUNTIME_API_VERSION;
 
 /// Index `schema` versions this build can parse.
 const SUPPORTED_SCHEMA: u32 = 1;
@@ -710,7 +708,7 @@ api_version = 1
             install_entry(&dir, &store, &entry, body, false, &|_| Ok(bytes.clone())).unwrap();
         assert_eq!(path, written);
         let m = manifest::parse(PROGRAM_MANIFEST).unwrap();
-        assert!(ext_payload::program(&store, &m, body).is_ok());
+        assert!(ext_payload::program(&store, &m, &entry.sha256).is_ok());
     }
 
     /// #3095: croft offers a program only where it has a build to run.
@@ -724,7 +722,8 @@ api_version = 1
         assert_eq!(offered(2, None), 0);
         assert_eq!(
             offered(SUPPORTED_API_VERSION, Some("aarch64-apple-darwin")),
-            0
+            1,
+            "this croft can start it"
         );
     }
 

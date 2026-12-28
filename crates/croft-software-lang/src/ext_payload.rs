@@ -53,10 +53,45 @@ pub fn store_dir() -> Result<PathBuf> {
     Ok(Path::new(&home).join(".croft").join("extensions"))
 }
 
-/// The folder of the program that came with the manifest whose text is `body`.
-fn payload_dir(store: &Path, id: &str, version: &str, body: &[u8]) -> PathBuf {
-    let sha256 = crate::net::sha256_hex(body);
-    store.join(id).join(format!("{version}-{}", &sha256[..16]))
+/// The folder of the program that came with the manifest with this `sha256`.
+fn payload_dir(store: &Path, id: &str, version: &str, sha256: &str) -> PathBuf {
+    store.join(id).join(format!("{version}-{}", short(sha256)))
+}
+
+/// Hold the programs of the extension `id`: while this lock lives, no croft puts
+/// one in another's place, so the one that was checked is the one that starts.
+pub fn hold(store: &Path, id: &str) -> Result<std::fs::File> {
+    // No id has a space in it, so this is no extension's folder.
+    let path = store.join(format!("program {id}.toml"));
+    crate::config_sync::lock_file(&path).with_context(|| format!("locking {path:?}"))
+}
+
+/// The file beside a program croft unpacked with the sha256 of the archive it is
+/// from.
+const PAYLOAD_NOTE: &str = ".croft-payload";
+
+/// What a consent to run the extension `id` is about: the sha256 of its
+/// manifest, and with a program that croft unpacked, one of that and the archive
+/// it came in. The index can list another archive for the same manifest.
+pub fn approval(store: &Path, id: &str, manifest_sha256: &str) -> String {
+    let hash = short(manifest_sha256);
+    let payload = std::fs::read_dir(store.join(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.rsplit_once('-').is_some_and(|(_, of)| of == hash)
+        })
+        .find_map(|entry| std::fs::read_to_string(entry.path().join(PAYLOAD_NOTE)).ok());
+    match payload {
+        Some(payload) => crate::net::sha256_hex(format!("{manifest_sha256}\n{payload}").as_bytes()),
+        None => manifest_sha256.to_string(),
+    }
+}
+
+fn short(sha256: &str) -> &str {
+    sha256.get(..16).unwrap_or(sha256)
 }
 
 /// Check a download for `id` against the row the signed index has for it.
@@ -102,8 +137,11 @@ pub fn install(
         "the archive for '{id}' {version} holds no {program:?}"
     );
     crate::lsp::install::set_executable(&unpacked)?;
+    let note = staged.0.join(PAYLOAD_NOTE);
+    std::fs::write(&note, &payload.sha256).with_context(|| format!("writing {note:?}"))?;
 
-    let dir = payload_dir(store, id, version, body);
+    let held = hold(store, id)?;
+    let dir = payload_dir(store, id, version, &crate::net::sha256_hex(body));
     // The same manifest again is a repair: the old folder steps aside until the
     // install is done. A program running from it keeps its file.
     let aside = dir.exists().then(|| scratch_path(&home));
@@ -114,6 +152,7 @@ pub fn install(
     // this deletes nothing but the new one.
     let placed = Placed {
         program: dir.join(program),
+        _held: held,
         aside,
         dir,
     };
@@ -129,6 +168,8 @@ pub fn install(
 pub struct Placed {
     dir: PathBuf,
     program: PathBuf,
+    /// No other install and no start comes in between until it is settled.
+    _held: std::fs::File,
     /// Where the folder of the same manifest stepped aside to for this one.
     aside: Option<PathBuf>,
 }
@@ -165,17 +206,23 @@ impl Drop for Placed {
     }
 }
 
-/// The program to run for `manifest`, whose text is `body`: the file it names
+/// The program to run for `manifest`, whose text has this `sha256`: the file it names
 /// among those that came with it, and nothing else. An error says what is missing.
-pub fn program(store: &Path, manifest: &ExtensionManifest, body: &[u8]) -> Result<PathBuf> {
-    let (version, program) = named_program(manifest)?;
-    let path = payload_dir(store, &manifest.id, version, body).join(program);
+pub fn program(store: &Path, manifest: &ExtensionManifest, sha256: &str) -> Result<PathBuf> {
+    let path = place(store, manifest, sha256)?;
     ensure!(
         is_regular_file(&path),
-        "'{}' {version} is not fully installed: {path:?} is missing",
-        manifest.id
+        "'{}' {} is not fully installed: {path:?} is missing",
+        manifest.id,
+        manifest.version.as_deref().unwrap_or_default()
     );
     Ok(path)
+}
+
+/// Where [`program`] is once it is installed.
+pub fn place(store: &Path, manifest: &ExtensionManifest, sha256: &str) -> Result<PathBuf> {
+    let (version, program) = named_program(manifest)?;
+    Ok(payload_dir(store, &manifest.id, version, sha256).join(program))
 }
 
 /// Delete every version unpacked for `id`. Nothing there is not an error.
@@ -265,7 +312,7 @@ mod tests {
 
     fn program(store: &Path, source: &str) -> Result<PathBuf> {
         let manifest = crate::ext_manifest::parse(source).unwrap();
-        super::program(store, &manifest, source.as_bytes())
+        super::program(store, &manifest, &crate::net::sha256_hex(source.as_bytes()))
     }
 
     /// The name of the folder the program of `source` is in.
@@ -284,6 +331,45 @@ mod tests {
             .unwrap_or_default();
         names.sort();
         names
+    }
+
+    /// A program is checked and started under this lock, so none can take its
+    /// place in between.
+    #[test]
+    fn no_program_takes_anothers_place_while_the_store_is_held() {
+        let store = tempfile::tempdir().unwrap();
+        let body = crate::ext_host::script_manifest_for_test("held");
+        let m = crate::ext_manifest::parse(&body).unwrap();
+        let (payload, bytes) = payload_for_test(&[("run", b"one")]);
+        let held = super::hold(store.path(), "held").unwrap();
+        std::thread::scope(|scope| {
+            let install = scope.spawn(|| {
+                super::install(store.path(), &m, body.as_bytes(), &payload, &bytes)
+                    .unwrap()
+                    .keep()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let sha256 = crate::net::sha256_hex(body.as_bytes());
+            assert!(super::program(store.path(), &m, &sha256).is_err());
+            drop(held);
+            assert!(install.join().unwrap().exists());
+        });
+        // Nor while an install is not settled: undoing it gives the place back.
+        let (other, bytes) = payload_for_test(&[("run", b"two")]);
+        let placed = super::install(store.path(), &m, body.as_bytes(), &other, &bytes).unwrap();
+        let path = placed.program.clone();
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                drop(super::hold(store.path(), "held"));
+                std::fs::read(&path).unwrap()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(std::fs::read(&path).unwrap(), b"two");
+            drop(super::hold(store.path(), "another").unwrap());
+            drop(placed);
+            assert_eq!(next.join().unwrap(), b"one");
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
     }
 
     #[test]
@@ -322,7 +408,7 @@ mod tests {
 
         remove(store.path(), "sqlite").unwrap();
         remove(store.path(), "sqlite").expect("nothing left is fine");
-        assert!(names_in(store.path()).is_empty());
+        assert_eq!(names_in(store.path()), ["program sqlite.lock"]);
     }
 
     /// Every way a download can be wrong leaves the installed version working
@@ -378,13 +464,23 @@ mod tests {
         let (one, one_bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
         let (two, two_bytes) = payload_for_test(&[("bin/croft-sqlite", b"two")]);
         drop(install(store.path(), &m, &one, &one_bytes).unwrap());
-        assert!(names_in(store.path()).is_empty(), "there was none");
+        assert_eq!(
+            names_in(store.path()),
+            ["program sqlite.lock"],
+            "there was none"
+        );
 
         let path = install(store.path(), &m, &one, &one_bytes).unwrap().keep();
         let placed = install(store.path(), &m, &two, &two_bytes).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let sha256 = crate::net::sha256_hex(m.as_bytes());
+        let approval = || super::approval(store.path(), "sqlite", &sha256);
+        let of_two = approval();
         drop(placed);
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        assert_ne!(approval(), of_two, "a consent is for one program");
+        assert_ne!(approval(), sha256);
+        assert_eq!(super::approval(store.path(), "other", &sha256), sha256);
         assert_eq!(names_in(&store.path().join("sqlite")), [folder("1.0.0")]);
     }
 

@@ -275,6 +275,52 @@ pub fn provisioned_command(name: &str, provision: &Provision) -> Option<(String,
     }
 }
 
+/// What croft runs for `provision` and where it gets that, for a question that
+/// asks to allow it: the command in the manifest names neither. A copy the user
+/// has on PATH can be run instead of the one croft installs.
+pub fn origin(provision: &Provision) -> String {
+    let at = |version: &Option<&str>| version.map(|v| format!(" {v}")).unwrap_or_default();
+    let (program, from) = match provision {
+        Provision::Npm {
+            package,
+            version,
+            bin,
+        } => (*bin, format!("the npm package {package}{}", at(version))),
+        Provision::Uv {
+            package,
+            version,
+            bin,
+            ..
+        } => (*bin, format!("the PyPI package {package}{}", at(version))),
+        Provision::Go {
+            package,
+            version,
+            bin,
+        } => (*bin, format!("the Go package {package}{}", at(version))),
+        Provision::Binary {
+            targets,
+            bin,
+            bin_path,
+            ..
+        } => {
+            let from = target_entry(targets, std::env::consts::OS, std::env::consts::ARCH);
+            (
+                bin_path.unwrap_or(bin),
+                from.map_or(String::new(), |(_, url)| url.to_string()),
+            )
+        }
+    };
+    let termux = match provision {
+        Provision::Uv { termux_pkg, .. } | Provision::Binary { termux_pkg, .. } => *termux_pkg,
+        Provision::Npm { .. } | Provision::Go { .. } => None,
+    };
+    match termux.filter(|_| cfg!(target_os = "android")) {
+        Some(package) => format!("{program} from your PATH or the Termux package {package}"),
+        None if from.is_empty() => format!("{program} from your PATH"),
+        None => format!("{program} from your PATH or {from}"),
+    }
+}
+
 /// The program croft needs before it can install `provision`, when the box
 /// lacks it. Only the Go backend builds with a toolchain croft never fetches:
 /// npm and uv report their own missing tools once an install is tried.

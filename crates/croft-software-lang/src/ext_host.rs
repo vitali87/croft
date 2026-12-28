@@ -1,0 +1,467 @@
+//! Running the programs extensions bring (#3095), and asking them things in
+//! [`crate::ext_proto`]'s terms.
+//!
+//! A program starts with the first request for it and then stays, one per
+//! extension, until croft lets it go. Requests block, so they are made from a
+//! [`Job`](crate::jobs::Job), never on the UI thread. One that nobody wants
+//! any more, takes too long or crashes costs that process only: the next
+//! request starts a new one.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+use crate::ext_manifest::ExtensionManifest;
+use crate::ext_payload;
+use crate::ext_proto::{
+    self, GetLastPage, GetPage, INITIALIZE, Initialize, Initialized, LastPage, OpenTables,
+    TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TablePage, Tables,
+};
+use crate::mcp::client::{request, response_result};
+use crate::mcp::transport::McpTransport;
+
+/// How long one request may take before the program is stopped.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often a waiting request looks whether it is still wanted.
+const WANTED_EVERY: Duration = Duration::from_millis(50);
+
+/// How long a request whose program died waits for the rest of its stderr.
+const EXIT_REASON_WAIT: Duration = Duration::from_millis(500);
+
+/// What croft passes on from its own environment. The rest, tokens included,
+/// is not the program's business.
+const ENVIRONMENT: [&str; 6] = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"];
+
+/// The programs that are running, by extension.
+pub struct Programs {
+    /// Where they are unpacked.
+    pub store: PathBuf,
+    slots: HashMap<String, Arc<Slot>>,
+}
+
+/// One extension's program. The lock is held for a whole request, so requests
+/// take turns.
+#[derive(Default)]
+struct Slot(Mutex<Option<Running>>);
+
+struct Running {
+    path: PathBuf,
+    approval: String,
+    transport: McpTransport,
+    last_id: i64,
+}
+
+impl Programs {
+    pub fn new(store: PathBuf) -> Self {
+        Self {
+            store,
+            slots: HashMap::new(),
+        }
+    }
+
+    /// The program that came with `manifest`, whose text has this `sha256`, to
+    /// be asked things. Nothing is started until it is, and then only the one
+    /// this `approval` is about ([`ext_payload::approval`]).
+    pub fn of(&mut self, manifest: &ExtensionManifest, sha256: &str, approval: String) -> Program {
+        Program {
+            slot: Arc::clone(self.slots.entry(manifest.id.clone()).or_default()),
+            store: self.store.clone(),
+            manifest: manifest.clone(),
+            sha256: sha256.to_string(),
+            approval,
+            timeout: REQUEST_TIMEOUT,
+        }
+    }
+
+    /// Let `id`'s program go, once what it is doing has ended: its extension
+    /// was turned off, removed or replaced.
+    pub fn stop(&mut self, id: &str) {
+        if let Some(slot) = self.slots.remove(id) {
+            // Stopping waits for the program to leave, so not here.
+            let _ = std::thread::Builder::new()
+                .name(String::from("ext-stop"))
+                .spawn(move || drop(slot));
+        }
+    }
+}
+
+/// An extension's program, as a job on another thread uses it.
+pub struct Program {
+    slot: Arc<Slot>,
+    store: PathBuf,
+    manifest: ExtensionManifest,
+    sha256: String,
+    approval: String,
+    timeout: Duration,
+}
+
+impl Program {
+    /// The tables in the file at `path`. `unwanted` stops this and every
+    /// other request here once it is set.
+    pub fn open_tables(&self, path: &Path, unwanted: &AtomicBool) -> Result<Tables, String> {
+        let path = path.to_path_buf();
+        self.ask(TABLES_OPEN, OpenTables { path }, unwanted)
+    }
+
+    /// One page of a table that [`Self::open_tables`] listed.
+    pub fn table_page(
+        &self,
+        path: &Path,
+        table: &str,
+        page: usize,
+        unwanted: &AtomicBool,
+    ) -> Result<TablePage, String> {
+        let ask = GetPage {
+            path: path.to_path_buf(),
+            table: table.to_string(),
+            page,
+        };
+        self.ask(TABLES_PAGE, ask, unwanted)
+    }
+
+    /// The number of a table's last page.
+    pub fn last_page(
+        &self,
+        path: &Path,
+        table: &str,
+        unwanted: &AtomicBool,
+    ) -> Result<usize, String> {
+        let ask = GetLastPage {
+            path: path.to_path_buf(),
+            table: table.to_string(),
+        };
+        self.ask(TABLES_LAST_PAGE, ask, unwanted)
+            .map(|last: LastPage| last.page)
+    }
+
+    fn ask<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        unwanted: &AtomicBool,
+    ) -> Result<T, String> {
+        let mut slot = self.slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if unwanted.load(Ordering::Relaxed) {
+            return Err(String::from("stopped"));
+        }
+        let path = self.approved()?;
+        // After an upgrade the new version answers from here on.
+        let mut running = match slot
+            .take()
+            .filter(|r| r.path == path && r.approval == self.approval)
+            .and_then(Running::if_alive)
+        {
+            Some(running) => running,
+            None => self.start(unwanted)?,
+        };
+        let answer = running.call(method, &params, self.timeout, unwanted);
+        if !matches!(answer, Err(Trouble::Lost(_))) {
+            *slot = Some(running);
+        }
+        match answer {
+            Ok(result) => T::deserialize(result).map_err(|e| {
+                format!(
+                    "'{}' gave an answer croft cannot read: {e}",
+                    self.manifest.id
+                )
+            }),
+            Err(Trouble::Refused(why) | Trouble::Lost(why)) => Err(why),
+        }
+    }
+
+    /// The path of the program, if it is still the one that was approved.
+    fn approved(&self) -> Result<PathBuf, String> {
+        let path = ext_payload::program(&self.store, &self.manifest, &self.sha256)
+            .map_err(|e| e.to_string())?;
+        if ext_payload::approval(&self.store, &self.manifest.id, &self.sha256) != self.approval {
+            return Err(format!(
+                "'{}' was replaced; open the file with it again",
+                self.manifest.id
+            ));
+        }
+        Ok(path)
+    }
+
+    /// Start the program and agree on the protocol.
+    fn start(&self, unwanted: &AtomicBool) -> Result<Running, String> {
+        let id = &self.manifest.id;
+        let environment: BTreeMap<String, String> = ENVIRONMENT
+            .iter()
+            .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
+            .collect();
+        // Held until it answers, so nothing takes its place after the check: the
+        // interpreter of a script opens it only once it runs.
+        let _held = ext_payload::hold(&self.store, id).map_err(|e| e.to_string())?;
+        let path = self.approved()?;
+        // An install can have held it for a while.
+        if unwanted.load(Ordering::Relaxed) {
+            return Err(String::from("stopped"));
+        }
+        let here = path.parent().unwrap_or(Path::new("/"));
+        let transport = McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment)
+            .map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
+        let mut running = Running {
+            path,
+            approval: self.approval.clone(),
+            transport,
+            last_id: 0,
+        };
+        let hello = Initialize {
+            protocol: ext_proto::VERSION,
+            croft: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        let answer = match running.call(INITIALIZE, &hello, self.timeout, unwanted) {
+            Ok(answer) => answer,
+            Err(Trouble::Refused(why) | Trouble::Lost(why)) => {
+                return Err(format!("'{id}' did not start: {why}"));
+            }
+        };
+        match serde_json::from_value::<Initialized>(answer) {
+            Ok(agreed) if agreed.protocol == ext_proto::VERSION => Ok(running),
+            _ => Err(format!(
+                "'{id}' does not speak version {} of the extension protocol",
+                ext_proto::VERSION
+            )),
+        }
+    }
+}
+
+/// Why a request got no result.
+enum Trouble {
+    /// The program answered with an error and is fine to ask again.
+    Refused(String),
+    /// The program is gone or has to go: a later answer to this request would
+    /// be taken for the next one's.
+    Lost(String),
+}
+
+impl Running {
+    fn if_alive(mut self) -> Option<Self> {
+        self.transport.is_running().then_some(self)
+    }
+
+    fn call(
+        &mut self,
+        method: &str,
+        params: &impl Serialize,
+        timeout: Duration,
+        unwanted: &AtomicBool,
+    ) -> Result<serde_json::Value, Trouble> {
+        if unwanted.load(Ordering::Relaxed) {
+            return Err(Trouble::Lost(String::from("stopped")));
+        }
+        self.last_id += 1;
+        let id = self.last_id;
+        if self
+            .transport
+            .send(&request(id, method, json!(params)))
+            .is_err()
+        {
+            return Err(Trouble::Lost(self.transport.exit_reason(EXIT_REASON_WAIT)));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.transport.incoming.recv_timeout(WANTED_EVERY) {
+                Ok(message) if message["id"] == id && message.get("method").is_none() => {
+                    if let Some(why) = message["error"]["message"].as_str() {
+                        return Err(Trouble::Refused(why.to_string()));
+                    }
+                    return response_result(&message).map_err(|e| Trouble::Refused(e.to_string()));
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Trouble::Lost(self.transport.exit_reason(EXIT_REASON_WAIT)));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if unwanted.load(Ordering::Relaxed) {
+                return Err(Trouble::Lost(String::from("stopped")));
+            }
+            if Instant::now() >= deadline {
+                return Err(Trouble::Lost(format!(
+                    "no answer after {} s, so it was stopped",
+                    timeout.as_secs()
+                )));
+            }
+        }
+    }
+}
+
+/// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
+/// which opens `.tbl` files, and return the manifest it is installed with and
+/// the sha256 of its text.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn install_script_for_test(
+    store: &Path,
+    id: &str,
+    script: &str,
+) -> (ExtensionManifest, String) {
+    let source = script_manifest_for_test(id);
+    let manifest = crate::ext_manifest::parse(&source).unwrap();
+    let (payload, bytes) =
+        ext_payload::payload_for_test(&[("run", format!("#!/bin/sh\n{script}").as_bytes())]);
+    ext_payload::install(store, &manifest, source.as_bytes(), &payload, &bytes)
+        .unwrap()
+        .keep();
+    (manifest, crate::net::sha256_hex(source.as_bytes()))
+}
+
+/// The `extension.toml` of [`install_script_for_test`].
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn script_manifest_for_test(id: &str) -> String {
+    format!(
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Answers `initialize`, then hands each later line to `each`.
+    fn answering(each: &str) -> String {
+        format!(
+            "read -r _\necho '{{\"id\":1,\"result\":{{\"protocol\":2}}}}'\nn=1\nwhile read -r line; do n=$((n+1)); {each}; done\n"
+        )
+    }
+
+    static WANTED: AtomicBool = AtomicBool::new(false);
+
+    /// One process answers every request, and it is a new one after an
+    /// upgrade, a crash, or a request that was stopped.
+    #[test]
+    fn a_program_stays_until_it_is_lost() {
+        let store = tempfile::tempdir().unwrap();
+        let mut programs = Programs::new(store.path().into());
+        // A page number answers with the process id; page 13 is a crash and
+        // page 99 never answers.
+        let script = answering(
+            r#"case "$line" in
+              *'"page":13'*) echo "out of luck" >&2; exit 3;;
+              *'"page":99'*) ;;
+              *'"page":98'*) echo "{\"id\":$n,\"result\":{\"columns\":[\"$$\"],\"rows\":[],\"more\":false}}"; exec sleep 30;;
+              *'"page":4'*) echo "{\"id\":$n,\"error\":{\"code\":-32000,\"message\":\"no such page\"}}";;
+              *) echo "{\"id\":$n,\"result\":{\"columns\":[\"$$\"],\"rows\":[],\"more\":false}}";;
+            esac"#,
+        );
+        let (manifest, sha256) = install_script_for_test(store.path(), "lite", &script);
+        let approval = ext_payload::approval(store.path(), "lite", &sha256);
+        let mut program = programs.of(&manifest, &sha256, approval);
+        program.timeout = Duration::from_millis(300);
+        let page = |n| program.table_page(Path::new("/f.tbl"), "t", n, &WANTED);
+        let pid = |n| page(n).unwrap().columns[0].clone();
+
+        let first = pid(0);
+        assert_eq!(pid(1), first, "the same process");
+        assert_eq!(page(4).unwrap_err(), "no such page");
+        assert_eq!(pid(2), first, "an error is only an answer");
+        let why = page(13).unwrap_err();
+        assert!(why.contains("out of luck"), "{why}");
+        let second = pid(3);
+        assert_ne!(second, first, "started again after a crash");
+        let why = page(99).unwrap_err();
+        assert!(why.contains("no answer"), "{why}");
+        assert_ne!(pid(5), second, "started again after it hung");
+
+        // It stops reading: the request that does not fit the pipe ends too.
+        page(98).unwrap();
+        let long = "t".repeat(1 << 20);
+        let why = program.table_page(Path::new("/f.tbl"), &long, 6, &WANTED);
+        assert!(why.unwrap_err().contains("no answer"));
+        assert!(page(6).is_ok());
+
+        let (new, bytes) = ext_payload::payload_for_test(&[("run", b"#!/bin/sh\nexit 9\n")]);
+        let body = script_manifest_for_test("lite");
+        let placed = ext_payload::install(store.path(), &manifest, body.as_bytes(), &new, &bytes);
+        placed.unwrap().keep();
+        let why = page(7).unwrap_err();
+        assert!(why.contains("was replaced"), "{why}");
+
+        let unwanted = AtomicBool::new(true);
+        let why = program.table_page(Path::new("/f.tbl"), "t", 0, &unwanted);
+        assert_eq!(why.unwrap_err(), "stopped");
+    }
+
+    #[test]
+    fn a_program_is_not_replaced_while_it_starts() {
+        let store = tempfile::tempdir().unwrap();
+        let mark = |name: &str| store.path().join(name);
+        let (up, answered) = (mark("up"), mark("answered"));
+        let script = format!(
+            "touch {up:?}; read -r _; sleep 0.3; touch {answered:?}\necho '{{\"id\":1,\"result\":{{\"protocol\":2}}}}'\ncat\n"
+        );
+        let (manifest, sha256) = install_script_for_test(store.path(), "slow", &script);
+        let approval = ext_payload::approval(store.path(), "slow", &sha256);
+        let program = Programs::new(store.path().into()).of(&manifest, &sha256, approval);
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| program.start(&WANTED).map(drop));
+            while !up.exists() && !start.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            install_script_for_test(store.path(), "slow", "exit 9\n");
+            assert!(answered.exists());
+            start.join().unwrap().unwrap();
+        });
+        let why = program.start(&WANTED).map(drop).unwrap_err();
+        assert!(why.contains("was replaced"), "{why}");
+
+        // Let go while it waits for its turn: it does not start at all.
+        let (manifest, sha256) = install_script_for_test(store.path(), "slow", &script);
+        std::fs::remove_file(&up).unwrap();
+        let approval = ext_payload::approval(store.path(), "slow", &sha256);
+        let program = Programs::new(store.path().into()).of(&manifest, &sha256, approval);
+        let unwanted = AtomicBool::new(false);
+        let held = ext_payload::hold(store.path(), "slow").unwrap();
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| program.start(&unwanted).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            unwanted.store(true, Ordering::Relaxed);
+            drop(held);
+            assert_eq!(start.join().unwrap().unwrap_err(), "stopped");
+        });
+        assert!(!up.exists());
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_used_says_why() {
+        let store = tempfile::tempdir().unwrap();
+        let mut programs = Programs::new(store.path().into());
+        let mut open = |id: &str, script: Option<&str>| {
+            let (manifest, sha256) = match script {
+                Some(script) => install_script_for_test(store.path(), id, script),
+                None => {
+                    let source = script_manifest_for_test(id);
+                    (
+                        crate::ext_manifest::parse(&source).unwrap(),
+                        crate::net::sha256_hex(source.as_bytes()),
+                    )
+                }
+            };
+            let approval = ext_payload::approval(store.path(), id, &sha256);
+            programs
+                .of(&manifest, &sha256, approval)
+                .open_tables(Path::new("/f.tbl"), &WANTED)
+                .unwrap_err()
+        };
+        let why = open("absent", None);
+        assert!(why.contains("not fully installed"), "{why}");
+        let why = open("dies", Some("echo 'needs a newer system' >&2; exit 1\n"));
+        assert!(why.contains("needs a newer system"), "{why}");
+        let why = open(
+            "old",
+            Some("read -r _; echo '{\"id\":1,\"result\":{\"protocol\":1}}'; cat\n"),
+        );
+        assert!(why.contains("does not speak version 2"), "{why}");
+        let nonsense = answering(r#"echo "{\"id\":$n,\"result\":[]}""#);
+        let why = open("odd", Some(&nonsense));
+        assert!(why.contains("cannot read"), "{why}");
+    }
+}

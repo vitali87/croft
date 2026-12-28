@@ -850,7 +850,7 @@ impl App {
                 let allowed = self.grant_asked_consent(&viewer.ext_id, &viewer.manifest_sha256);
                 self.open_in_viewer(&viewer, &path);
                 if allowed {
-                    self.persist_extension_consent(&viewer.ext_id, &viewer.manifest_sha256);
+                    self.persist_extension_consent(&viewer.ext_id);
                 }
             }
             InputPurpose::McpConsent { command_id } => {
@@ -873,7 +873,7 @@ impl App {
                 if let Some(resolved) = &resolved
                     && self.grant_asked_consent(&resolved.ext_id, &resolved.manifest_sha256)
                 {
-                    self.persist_extension_consent(&resolved.ext_id, &resolved.manifest_sha256);
+                    self.persist_extension_consent(&resolved.ext_id);
                 }
                 self.run_extension_command(&command_id);
             }

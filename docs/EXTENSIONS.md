@@ -143,8 +143,15 @@ Why a separate process, rather than loading code into croft:
   the user had approved asks for that approval again.
 * **Bundles:** `croft extension bundle` and `croft extension install`
   (docs/CLI.md).
-* **Not yet:** starting the program. Until croft can, it understands
-  `api_version = 1` only, so the index's programs stay hidden.
+* **Running:** `src/ext_host.rs` in `croft-software-lang` starts a program the
+  first time it is asked something, and again if it crashed, hung or was
+  upgraded.
+* **Tables:** a program that names file extensions in `tables` is offered for
+  those files in the Explorer's menu and the Command Palette, and croft shows
+  what it reads in the grid that SQLite files use.
+* **Not yet:** the other views, `croft remote`, removing the old version's folder
+  after an upgrade (uninstalling removes them all), and an extension in the index
+  that brings a program.
 
 ### Where extensions are built
 
@@ -156,20 +163,71 @@ Why a separate process, rather than loading code into croft:
   [croft-extensions](https://codeberg.org/vitali87/croft-extensions) reads their
   URLs and hashes and signs them with the rest of the index.
 
-### The protocol, in outline
+### The protocol
 
-The full message set is specified in phase 3. Its shape:
+Version 2, which is the manifest's `api_version`. `src/ext_proto.rs` in
+`croft-software-core` has it as Rust types, and a `serve` function that is a Rust
+program's whole `main`. In any language it is this:
 
-* **Handshake:** croft sends `initialize` with its protocol version, and the
-  program answers with what it provides.
-* **From croft:** open a file, run a command, cancel a request, shut down.
-* **From the extension:** a view to draw, an update to it, diagnostics, a status
-  line, progress.
-* **Views croft draws natively:** a table (the sheet grid that already serves
-  CSV, spreadsheets and SQLite), a tree, a list, styled text and Markdown,
-  diagnostics.
-* **An extension describes what to show; croft owns how it looks,** so themes,
-  shortcuts and accessibility stay consistent (tenets 5 and 6).
+* croft starts the program with no arguments, a small environment (`PATH`,
+  `HOME`, `TMPDIR`, the locale and `TZ`) and its own folder as the working
+  directory.
+* croft writes one JSON-RPC 2.0 request per line to its stdin and reads one
+  answer per line from its stdout, one request at a time.
+* stderr is for logging. If the program dies, croft shows its last line.
+* Closed stdin means croft is done: exit.
+* **Every request stands alone,** so nothing has to be remembered between them.
+  croft cancels a request by stopping the program and starting it again for the
+  next one. It does the same after a minute without an answer.
+* One answer is at most 64 MiB, and fills at most two million cells: its rows,
+  each as wide as `columns`, counted over every table in it.
+
+| Request | Params | Result |
+|---|---|---|
+| `initialize` | `protocol`, `croft` (its version) | `protocol` |
+| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label` and `error` |
+| `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more` |
+| `tables/last_page` | `path`, `table` | `page` |
+
+A cell is a string, or `null` for a missing value. An `error` answer's `message`
+is shown to the reader.
+
+**An extension describes what to show; croft owns how it looks,** so themes,
+shortcuts and accessibility stay consistent (tenets 5 and 6). Trees, documents,
+diagnostics, status lines and progress will be added the same way.
+
+### Try a program of your own
+
+`crates/croft-software-formats/examples/sqlite_tables.rs` is a complete program
+that shows SQLite files. To run it from a checkout as an extension for
+`.gpkg` files:
+
+```sh
+cargo build --release -p croft-software-formats --example sqlite_tables
+manifest=~/.config/croft/extensions/sqlite-tables/extension.toml
+mkdir -p "$(dirname "$manifest")"
+cat > "$manifest" <<'END'
+id = "sqlite-tables"
+name = "SQLite tables"
+version = "0.1.0"
+api_version = 2
+
+[runtime]
+program = "bin/sqlite_tables"
+tables = ["gpkg"]
+END
+hash=$(shasum -a 256 "$manifest" | cut -c1-16)
+to=~/.croft/extensions/sqlite-tables/0.1.0-$hash/bin
+mkdir -p "$to"
+cp target/release/examples/sqlite_tables "$to/"
+```
+
+Restart croft, right-click a `.gpkg` file in the Explorer and choose **Open with
+SQLite tables**. croft asks once before it runs the program, and does not ask
+again when you copy a new build over it: only a program that croft unpacked is
+recorded by its archive.
+The program's folder is named for the manifest's hash, so after editing the
+manifest, run the last four lines again.
 
 ## Grammars
 
