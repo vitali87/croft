@@ -139,7 +139,7 @@ pub fn install(
     let note = staged.0.join(PAYLOAD_NOTE);
     std::fs::write(&note, &payload.sha256).with_context(|| format!("writing {note:?}"))?;
 
-    let _held = hold(store)?;
+    let held = hold(store)?;
     let dir = payload_dir(store, id, version, &crate::net::sha256_hex(body));
     // The same manifest again is a repair: the old folder steps aside until the
     // install is done. A program running from it keeps its file.
@@ -154,8 +154,10 @@ pub fn install(
         aside,
         dir,
     };
-    std::fs::rename(&staged.0, &placed.dir)
-        .with_context(|| format!("moving '{id}' {version} into place"))?;
+    let moved = std::fs::rename(&staged.0, &placed.dir);
+    // Dropping `placed` holds the store itself.
+    drop(held);
+    moved.with_context(|| format!("moving '{id}' {version} into place"))?;
     Ok(placed)
 }
 
@@ -187,8 +189,9 @@ impl Drop for Placed {
         if self.dir.as_os_str().is_empty() {
             return;
         }
-        // No need to hold the store: what comes back is a program that has an
-        // approval of its own.
+        // The program that comes back is not the one a start may just have
+        // checked. Without the lock it still has to come back.
+        let _held = (self.dir.parent().and_then(Path::parent)).and_then(|store| hold(store).ok());
         let _ = std::fs::remove_dir_all(&self.dir);
         match self.aside.take() {
             // If it cannot go back, it stays where it stepped aside to.
@@ -328,7 +331,7 @@ mod tests {
     /// A program is checked and started under this lock, so none can take its
     /// place in between.
     #[test]
-    fn an_install_waits_while_the_store_is_held() {
+    fn no_program_takes_anothers_place_while_the_store_is_held() {
         let store = tempfile::tempdir().unwrap();
         let body = crate::ext_host::script_manifest_for_test("held");
         let m = crate::ext_manifest::parse(&body).unwrap();
@@ -346,6 +349,19 @@ mod tests {
             drop(held);
             assert!(install.join().unwrap().exists());
         });
+        // Nor does one that is undone give its place back.
+        let (other, bytes) = payload_for_test(&[("run", b"two")]);
+        let placed = super::install(store.path(), &m, body.as_bytes(), &other, &bytes).unwrap();
+        let path = placed.program.clone();
+        let held = super::hold(store.path()).unwrap();
+        std::thread::scope(|scope| {
+            let undo = scope.spawn(|| drop(placed));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(std::fs::read(&path).unwrap(), b"two");
+            drop(held);
+            undo.join().unwrap();
+        });
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
     }
 
     #[test]
