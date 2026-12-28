@@ -136,6 +136,12 @@ pub struct SessionState {
     /// User-entered expressions only. Values and change highlights belong to a stop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_expressions: Vec<String>,
+    /// Exception breakpoints can be set before the first F5 (#975).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::exception_prefs::ExceptionPrefs::is_empty"
+    )]
+    pub exception_prefs: crate::exception_prefs::ExceptionPrefs,
     /// In a relaunch handoff: the workspace's own session file already has
     /// these marks, so losing the handoff would not lose them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -545,6 +551,7 @@ mod tests {
             breakpoints: Default::default(),
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
+            exception_prefs: Default::default(),
             marks_saved: false,
             marks_unread: false,
         };
@@ -590,6 +597,7 @@ mod tests {
             breakpoints: Default::default(),
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
+            exception_prefs: Default::default(),
             marks_saved: false,
             marks_unread: false,
         };

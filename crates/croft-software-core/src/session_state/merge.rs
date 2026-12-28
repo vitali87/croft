@@ -60,6 +60,8 @@ impl SessionState {
             &base.watch_expressions,
             &mine.watch_expressions,
         );
+        self.exception_prefs
+            .merge(&base.exception_prefs, &mine.exception_prefs);
     }
 
     /// This session with none of its marks.
@@ -70,6 +72,7 @@ impl SessionState {
             breakpoints: HashMap::new(),
             function_breakpoints: Vec::new(),
             watch_expressions: Vec::new(),
+            exception_prefs: Default::default(),
             ..self.clone()
         }
     }
@@ -81,6 +84,7 @@ impl SessionState {
         self.breakpoints = other.breakpoints;
         self.function_breakpoints = other.function_breakpoints;
         self.watch_expressions = other.watch_expressions;
+        self.exception_prefs = other.exception_prefs;
     }
 
     /// Hold `path`'s marks as `known` has them: this croft can't tell now

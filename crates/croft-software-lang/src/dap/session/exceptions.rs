@@ -4,30 +4,9 @@
 
 use super::*;
 
-/// The ids adapters give their "break where an exception is thrown, caught
-/// or not" filter (#1426): debugpy `raised`, js-debug and netcoredbg `all`,
-/// java `caught`. First offered wins.
-pub(super) const RAISED_FILTER_IDS: &[&str] = &["raised", "all", "caught"];
-
-/// lldb-dap and CodeLLDB split "break on throw" per language: C++
-/// `cpp_throw`, Objective-C `objc_throw`, Swift `swift_throw`. Every one
-/// offered is turned on, so Objective-C(++) `@throw` stops too.
-pub(super) const THROW_FILTER_IDS: &[&str] = &["cpp_throw", "objc_throw", "swift_throw"];
-
-/// The filter ids that mean "break on raised exceptions" among those an
-/// adapter offers; `None` when it offers none of them.
-pub(super) fn raised_filter_ids(offered: &[(String, bool)]) -> Option<Vec<String>> {
-    let has = |id: &str| offered.iter().any(|(o, _)| o == id);
-    if let Some(id) = RAISED_FILTER_IDS.iter().find(|id| has(id)) {
-        return Some(vec![id.to_string()]);
-    }
-    let throws: Vec<String> = THROW_FILTER_IDS
-        .iter()
-        .filter(|id| has(id))
-        .map(|id| id.to_string())
-        .collect();
-    (!throws.is_empty()).then_some(throws)
-}
+pub use croft_software_core::exception_prefs::{
+    ExceptionPrefs, is_raised_filter_id, raised_filter_ids,
+};
 
 /// The exception filters an adapter's `initialize` reply offers, as
 /// `(id, default)`. `None` when the reply lists none.
@@ -93,7 +72,7 @@ impl DapSession {
     /// the change takes effect mid-session (debugpy accepts it at any time).
     pub fn set_exception_filters(&mut self, filters: Vec<String>) {
         self.exception_filters = filters;
-        if self.no_debug {
+        if self.no_debug || matches!(self.phase, SessionPhase::Initializing) {
             return;
         }
         // The active connection: for js-debug that is the child session,
@@ -111,19 +90,54 @@ impl DapSession {
         raised_filter_ids(&offered_exception_filters(&self.capabilities)?)
     }
 
-    /// Turn the adapter's raised-exceptions filters on or off, keeping the
-    /// other active filters (`uncaught`), and resend. `Some(on)` says which
-    /// way it went; `None` (nothing sent) when the adapter has no such filter.
-    /// Before the adapter answers `initialize` the wanted state is kept and
-    /// applied with its own ids once it does.
-    pub fn toggle_raised_exceptions(&mut self) -> Option<bool> {
+    /// The filter ids and labels to display under BREAKPOINTS. A debugger
+    /// without filters contributes no rows.
+    pub fn exception_filter_labels(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.capabilities
+            .get("exceptionBreakpointFilters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                let id = f.get("filter")?.as_str()?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                let label = f
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or(id);
+                Some((id, label))
+            })
+    }
+
+    /// Seed a newly launched session with the workspace's saved exception
+    /// breakpoint preferences (#975). Applied against the adapter's own
+    /// filter ids as soon as `initialize` answers (or immediately if it
+    /// already has), so early exceptions during startup/imports are caught.
+    pub fn apply_initial_exception_prefs(&mut self, prefs: &ExceptionPrefs) {
         if self.capabilities.is_null() {
-            let on = !self.pending_raised.unwrap_or(false);
-            self.pending_raised = Some(on);
+            self.pending_exceptions = prefs.clone();
+            // Some adapters omit the filter list. Preserve their original
+            // launch set apart from an explicit change to uncaught.
+            if let Some(enabled) = prefs.uncaught {
+                self.set_exception_filter_enabled("uncaught", enabled);
+            }
+        } else if let Some(offered) = offered_exception_filters(&self.capabilities) {
+            self.set_exception_filters(prefs.resolve(&offered, &self.exception_filters));
+        }
+    }
+
+    /// Set the adapter's raised-exceptions filters to `on` without touching
+    /// unrelated filters (`uncaught`), returning `Some(on)` or `None` when
+    /// the adapter offers no raised-exceptions filter (#975).
+    pub fn set_raised_exceptions(&mut self, on: bool) -> Option<bool> {
+        if self.capabilities.is_null() {
+            self.pending_exceptions.set_raised(on);
             return Some(on);
         }
         let raised = self.raised_exception_filters()?;
-        let on = !raised.iter().any(|r| self.has_exception_filter(r));
         let mut filters: Vec<String> = self
             .exception_filters
             .iter()
@@ -135,6 +149,51 @@ impl DapSession {
         }
         self.set_exception_filters(filters);
         Some(on)
+    }
+
+    /// Turn a single adapter exception filter `id` on or off and resend
+    /// `setExceptionBreakpoints` (#975).
+    pub fn set_exception_filter_enabled(&mut self, id: &str, enabled: bool) {
+        if self.capabilities.is_null() {
+            self.pending_exceptions.set_filter(id, enabled);
+            if id == "uncaught" {
+                self.exception_filters.retain(|f| f != id);
+                if enabled {
+                    self.exception_filters.push(id.to_owned());
+                }
+            }
+            return;
+        }
+        if !self
+            .exception_filter_labels()
+            .any(|(offered, _)| offered == id)
+            || self.has_exception_filter(id) == enabled
+        {
+            return;
+        }
+        let mut filters = self.exception_filters.clone();
+        if enabled {
+            filters.push(id.to_owned());
+        } else {
+            filters.retain(|f| f != id);
+        }
+        self.set_exception_filters(filters);
+    }
+
+    /// Turn the adapter's raised-exceptions filters on or off, keeping the
+    /// other active filters (`uncaught`), and resend. `Some(on)` says which
+    /// way it went; `None` (nothing sent) when the adapter has no such filter.
+    /// Before the adapter answers `initialize` the wanted state is kept and
+    /// applied with its own ids once it does.
+    pub fn toggle_raised_exceptions(&mut self) -> Option<bool> {
+        if self.capabilities.is_null() {
+            let on = !self.pending_exceptions.raised.unwrap_or(false);
+            self.pending_exceptions.set_raised(on);
+            return Some(on);
+        }
+        let raised = self.raised_exception_filters()?;
+        let on = !raised.iter().any(|r| self.has_exception_filter(r));
+        self.set_raised_exceptions(on)
     }
 
     /// Whether an exception filter id is currently active.

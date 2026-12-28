@@ -95,6 +95,7 @@ impl App {
                 .collect(),
             function_breakpoints: self.function_breakpoints.clone(),
             watch_expressions: self.watch_exprs.clone(),
+            exception_prefs: self.debug.exception_prefs.clone(),
             marks_saved: false,
             marks_unread: false,
         }
@@ -534,6 +535,7 @@ impl App {
         self.reset_watch_runtime();
         self.function_breakpoints.clear();
         self.debug.temp_breakpoint = None;
+        self.debug.exception_prefs = Default::default();
         self.sync_breakpoint_list();
     }
 
@@ -545,6 +547,16 @@ impl App {
     }
 
     pub(super) fn restore_debug_marks(&mut self, state: &SessionState) {
+        // Choices made while the saved session was loading go on top.
+        let mut prefs = state.exception_prefs.clone();
+        prefs.merge(&Default::default(), &self.debug.exception_prefs);
+        self.debug.exception_prefs = prefs;
+        let root = self.roots.primary();
+        for session in self.debug.sessions.iter_mut() {
+            if session.belongs_to(root) && session.capabilities.is_null() {
+                session.apply_initial_exception_prefs(&self.debug.exception_prefs);
+            }
+        }
         for (path, bps) in &state.breakpoints {
             // An edit made while the saved session was loading wins.
             if self.breakpoint_source(path).is_none() {

@@ -697,6 +697,7 @@ impl App {
         slot: LaunchSlot,
     ) {
         session.set_function_breakpoints(self.function_breakpoints.clone());
+        session.apply_initial_exception_prefs(&self.debug.exception_prefs);
         session.workspace = Some(self.workspace_root().to_path_buf());
         match slot {
             LaunchSlot::Replace => self.debug.sessions.replace_with(name, session),

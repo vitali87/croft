@@ -101,7 +101,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     │   ├── active_file.rs      running and debugging the active file, the adapter picked by its kind, Python Run and F5 in the owning workspace folder
     │   ├── adapters.rs         finding lldb-dap, telling a runnable binary, and installing delve
     │   ├── attach.rs           the attach process pickers and attaching to the chosen process
-    │   ├── breakpoint_list.rs  the BREAKPOINTS list: its rows, clicks and removal
+    │   ├── breakpoint_list.rs  the BREAKPOINTS list, its checkable exception filters and the controls for line breakpoints (#975)
     │   ├── breakpoints.rs      line, conditional, hit-count, function and data breakpoints, logpoints, exceptions
     │   ├── builds.rs           debug builds: `cargo`, C/C++ and single Rust files, then lldb-dap on the binary
     │   ├── compounds.rs        compounds, preLaunchTask waits and postDebugTask in their own folders, and switching sessions
@@ -390,7 +390,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       │   │   ├── child_sessions.rs    reverse requests, opening the vscode-js-debug child and validating `runInTerminal` for local launches
 │       │   │   ├── completions.rs       selected-frame console suggestions, adapter insertion text, and UTF-16 replacement ranges
 │       │   │   ├── events.rs            a raw DAP message classified into a `DapEvent`, the output worth showing, and why an adapter refused to start
-│       │   │   ├── exceptions.rs        the exception filters an adapter offers, breaking on raised exceptions, and what was thrown
+│       │   │   ├── exceptions.rs        per-workspace exception choices, negotiation of supported filters during launch, live updates and what was thrown (#975)
 │       │   │   ├── inspection.rs        threads, the call stack, frame-scoped variable reads and writes, evaluate, and locals for inline values
 │       │   │   ├── launch.rs            spawning or reaching each adapter, delve's build folder, the fresh session, and disconnecting
 │       │   │   ├── messages.rs          the per-frame poll, the handshake (skipping breakpoints for `noDebug` launches), message handling and adapter capabilities

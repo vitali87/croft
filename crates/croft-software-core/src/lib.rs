@@ -51,6 +51,7 @@ pub mod deep_link;
 pub mod default_formatter;
 pub mod diff;
 pub mod editorconfig;
+pub mod exception_prefs;
 pub mod file_encoding;
 pub mod file_index;
 pub mod git;
