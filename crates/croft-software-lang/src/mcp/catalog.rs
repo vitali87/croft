@@ -153,14 +153,12 @@ pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("writing {path:?}"))
 }
 
-/// Whether croft has put another manifest over the one `id` had, or cannot
-/// tell. A consent that does not say which manifest it is for may be about the
-/// earlier one then.
-pub fn was_replaced(dir: &Path, id: &str) -> bool {
-    match std::fs::read_to_string(dir.join(id).join(ADDED_BY_CROFT)) {
-        Ok(known) => known.lines().count() > 1,
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    }
+/// Whether croft noted that it installed `id`, or cannot tell. Such a croft
+/// also saves which manifest a consent is for, so a consent that does not say
+/// may be about an earlier manifest, whose note went with an uninstall.
+pub fn has_install_note(dir: &Path, id: &str) -> bool {
+    std::fs::symlink_metadata(dir.join(id).join(ADDED_BY_CROFT))
+        .map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |_| true)
 }
 
 /// Whether croft may uninstall the `id` in the extensions folder `dir`: croft
@@ -428,7 +426,7 @@ mod tests {
         std::fs::write(dir.join("mcp-time/extension.toml"), &older).unwrap();
         let sha256 = crate::net::sha256_hex(older.as_bytes());
         crate::prefs::save_mcp_consent_in(config.path(), "mcp-time", &sha256).unwrap();
-        assert!(!was_replaced(&dir, "mcp-time"));
+        assert!(!has_install_note(&dir, "mcp-time"));
         assert!(consented());
         let commands = crate::mcp::registry::command_ids_of_in_dir(config.path(), "mcp-time");
         let trusted = |print| crate::prefs::trust_mcp_tool_in(config.path(), &commands[0], print);
@@ -444,7 +442,7 @@ mod tests {
         write_into(&dir, "mcp-time").unwrap();
         assert!(!consented());
         assert!(trusted("newer"), "its tools are trusted afresh");
-        assert!(was_replaced(&dir, "mcp-time"));
+        assert!(has_install_note(&dir, "mcp-time"));
         crate::prefs::save_mcp_consent_in(config.path(), "mcp-time", "sum").unwrap();
         write_into(&dir, "mcp-time").unwrap();
         assert!(consented(), "the same manifest again keeps it");

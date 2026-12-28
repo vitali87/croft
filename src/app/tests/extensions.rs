@@ -116,9 +116,12 @@ fn a_saved_consent_does_not_pass_to_a_replaced_manifest() {
     std::fs::write(dir.join("extension.toml"), &next).unwrap();
     assert!(asks(&given), "another manifest");
     assert!(!asks(by_hand), "the user's own edit");
+    // Another profile uninstalls it, which takes the note along, and installs
+    // the next one: nothing says any more that there was an earlier manifest.
     let next = crate::net::sha256_hex(next.as_bytes());
-    std::fs::write(dir.join(".croft-added"), format!("{sha256}\n{next}\n")).unwrap();
-    assert!(asks(by_hand), "croft put it over the earlier one");
+    std::fs::write(dir.join(".croft-added"), format!("{next}\n")).unwrap();
+    assert!(asks(by_hand), "croft installed it, so the id may be older");
+    assert!(!asks(&given.replace(&sha256, &next)));
 }
 
 /// First-run MCP consent gate (#485 review) and settings-reload sync (#2920):

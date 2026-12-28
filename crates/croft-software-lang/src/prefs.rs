@@ -999,7 +999,9 @@ impl Prefs {
 /// threads of this croft do not write over each other.
 pub(crate) fn writing() -> std::sync::MutexGuard<'static, ()> {
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    WRITING.lock().unwrap_or_else(|e| e.into_inner())
+    WRITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Held around a change to one member of a list setting (a disabled or an
@@ -1007,7 +1009,9 @@ pub(crate) fn writing() -> std::sync::MutexGuard<'static, ()> {
 /// [`writing`].
 pub(crate) fn editing_a_list() -> std::sync::MutexGuard<'static, ()> {
     static EDITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    EDITING.lock().unwrap_or_else(|e| e.into_inner())
+    EDITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Persist the on-screen keyboard split choice, preserving other settings.

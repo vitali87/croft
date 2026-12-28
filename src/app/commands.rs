@@ -495,7 +495,7 @@ impl App {
         self.consented_extensions.contains(id)
             && match self.consented_manifests.get(id) {
                 Some(given_for) => given_for == sha256,
-                None => !crate::mcp::catalog::was_replaced(&self.extensions_dir(), id),
+                None => !crate::mcp::catalog::has_install_note(&self.extensions_dir(), id),
             }
     }
 

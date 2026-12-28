@@ -88,8 +88,8 @@ root. Re-rooting re-merges against the new primary.
   and croft records a new consent in `config.json`, with the version of the
   extension you allowed in `mcp_consented_manifests`: when the extension's
   manifest changes, croft asks again in every profile. An id you add to
-  `mcp_consented` yourself allows whatever version is there, until croft
-  installs another one over it. Uninstalling an
+  `mcp_consented` yourself counts only for an extension you put in the folder
+  yourself; for one that croft installed, add its version too. Uninstalling an
   extension takes its consent out of every one of your settings files that
   lists it, platform blocks and `extends` files included.
 - **Comments are fine.** All layer files tolerate `//` and `/* */` comments
