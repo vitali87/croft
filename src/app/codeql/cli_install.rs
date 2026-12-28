@@ -184,12 +184,7 @@ impl App {
         // The run that started the download, and a batch's rest after it.
         if let Some(held) = self.codeql_jobs.cli_wait.take() {
             if installed {
-                self.run_codeql_file_on(
-                    held.query,
-                    &held.source,
-                    held.mode,
-                    held.database.as_deref(),
-                );
+                self.resume_held_codeql_run(held);
             }
             if self.codeql_jobs.run.is_none() {
                 self.codeql_jobs.run_queue.clear();
@@ -197,6 +192,28 @@ impl App {
             }
         }
         true
+    }
+
+    /// Start the run that waited for the CLI. `codeql` reads the query from
+    /// disk, so one saved again meanwhile runs, and is recorded, as it is
+    /// now. A quick evaluation is of a place in the old text, which may be
+    /// another place in the new one, so that is asked for again instead.
+    pub(in crate::app) fn resume_held_codeql_run(&mut self, held: CodeqlHeldRun) {
+        let now = match held.mode {
+            CodeqlRunMode::Pack => None,
+            _ => std::fs::read_to_string(&held.query).ok(),
+        };
+        let changed = now.is_some() && now != held.on_disk;
+        if changed && matches!(held.mode, CodeqlRunMode::Quick(_)) {
+            let name = held.query.file_name().unwrap_or_default();
+            self.status = format!(
+                "{} changed while the CodeQL CLI downloaded; select what to evaluate again",
+                name.to_string_lossy()
+            );
+            return;
+        }
+        let source = now.filter(|_| changed).unwrap_or(held.source);
+        self.run_codeql_file_on(held.query, &source, held.mode, Some(&held.database));
     }
 
     /// Look up the newest CodeQL CLI release and the version in use on a

@@ -8,15 +8,14 @@ impl App {
     /// Run `queries` one after another on the current database, through
     /// the queue a pack run uses; `none` is what to say when there are none.
     pub(in crate::app) fn run_codeql_batch(&mut self, queries: Vec<PathBuf>, none: &str) {
-        if self.codeql_jobs.run.is_some() {
-            self.status = String::from("A CodeQL query is already running");
+        if self.codeql_run_refused() {
             return;
         }
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
-        if store.current.and_then(|i| store.databases.get(i)).is_none() {
+        let Some(db) = store.current.and_then(|i| store.databases.get(i)) else {
             self.status = String::from("Add a CodeQL database and select it first");
             return;
-        }
+        };
         if queries.is_empty() {
             self.status = none.to_string();
             return;
@@ -27,7 +26,7 @@ impl App {
             .map(|query| crate::codeql_query::QueuedRun {
                 query,
                 source: None,
-                database: None,
+                database: Some(db.path.clone()),
             })
             .collect();
         self.start_next_queued_codeql();
@@ -128,8 +127,7 @@ impl App {
         let Some((query, source, checked)) = self.codeql_jobs.multi_db.take() else {
             return;
         };
-        if self.codeql_jobs.run.is_some() {
-            self.status = String::from("A CodeQL query is already running");
+        if self.codeql_run_refused() {
             return;
         }
         // In the list's order, not the order they were checked in.

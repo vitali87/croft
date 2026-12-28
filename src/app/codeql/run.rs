@@ -52,6 +52,20 @@ impl App {
         self.run_codeql_file_on(query, source, mode, None);
     }
 
+    /// Whether a query is running or waits for the CLI's download, and so
+    /// another cannot start; the status line says which.
+    pub(in crate::app) fn codeql_run_refused(&mut self) -> bool {
+        let jobs = &self.codeql_jobs;
+        if jobs.run_pending() {
+            self.status = String::from(match jobs.cli_wait {
+                Some(_) => "A CodeQL query is already waiting for the CLI to download",
+                None => "A CodeQL query is already running",
+            });
+            return true;
+        }
+        false
+    }
+
     /// [`Self::run_codeql_file_with`] on the database at `database`, or on
     /// the current one when that is `None`.
     pub(in crate::app) fn run_codeql_file_on(
@@ -62,8 +76,7 @@ impl App {
         database: Option<&Path>,
     ) {
         use crate::codeql_query::{self as cq, History, HistoryEntry, Output, RunStatus};
-        if self.codeql_jobs.run.is_some() {
-            self.status = String::from("A CodeQL query is already running");
+        if self.codeql_run_refused() {
             return;
         }
         if let Some((_, job, _, _)) = self.codeql_jobs.upgrade.as_ref() {
@@ -91,10 +104,11 @@ impl App {
                     name.unwrap_or_default()
                 );
                 self.codeql_jobs.cli_wait = Some(CodeqlHeldRun {
+                    on_disk: std::fs::read_to_string(&query).ok(),
                     query,
                     source: source.to_string(),
                     mode,
-                    database: database.map(Path::to_path_buf),
+                    database: db.path,
                 });
             }
             return;

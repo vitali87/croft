@@ -3833,16 +3833,71 @@ fn a_query_run_without_a_cli_downloads_one_and_then_runs() {
         settle(&mut app);
         assert!(app.codeql_jobs.cli_wait.is_none() && app.codeql_jobs.run.is_none());
 
-        app.codeql_jobs.cli_net = offline_codeql_net("2.30.0", Some(zip), urls);
+        // Esc drops a whole batch that waits, its first query too.
         let other = tmp.join("r.ql");
         std::fs::write(&other, "select 2").unwrap();
+        app.run_codeql_batch(vec![tmp.join("q.ql"), other.clone()], "none");
+        app.handle_codeql_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.codeql_jobs.run_pending() && app.codeql_jobs.run_queue.is_empty());
+        settle(&mut app);
+
+        // A selection in a query saved again since is not evaluated.
+        let q = tmp.join("q.ql");
+        app.run_codeql_file(q.clone(), "select 1");
+        let quick = crate::codeql_qs::QuickEval {
+            span: crate::codeql_qs::Span {
+                line: 1,
+                column: 1,
+                end_line: 1,
+                end_column: 6,
+            },
+            count: false,
+            label: String::from("select"),
+        };
+        let mut held = app.codeql_jobs.cli_wait.take().unwrap();
+        held.mode = super::super::codeql::CodeqlRunMode::Quick(quick);
+        std::fs::write(&q, "\nselect 1").unwrap();
+        app.resume_held_codeql_run(held);
+        assert_eq!(
+            app.status,
+            "q.ql changed while the CodeQL CLI downloaded; select what to evaluate again"
+        );
+        assert!(!app.codeql_jobs.run_pending());
+        std::fs::write(&q, "select 1").unwrap();
+        settle(&mut app);
+
+        app.codeql_jobs.cli_net = offline_codeql_net("2.30.0", Some(zip), urls);
         app.run_codeql_batch(vec![tmp.join("q.ql"), other], "none");
         assert!(app.codeql_jobs.cli_wait.is_some());
+        // Meanwhile another query is turned away, not put in its place, and
+        // selecting another database does not move what was asked for.
+        app.run_command(Command::CodeqlRunQuery);
+        assert_eq!(
+            app.status,
+            "A CodeQL query is already waiting for the CLI to download"
+        );
+        let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
+        let asked = store.databases[store.current.unwrap()].path.clone();
+        let mut second = store.databases[store.current.unwrap()].clone();
+        second.path = tmp.join("second-db");
+        std::fs::create_dir_all(&second.path).unwrap();
+        store.databases.push(second);
+        store.current = Some(store.databases.len() - 1);
+        store.save(&App::codeql_db_store_path()).unwrap();
+        // The query is saved again too: the text on record is what ran.
+        std::fs::write(tmp.join("q.ql"), "select 3").unwrap();
         settle(&mut app);
         wait_for_codeql(&mut app);
         assert_eq!(app.status, "Ran 2 CodeQL queries");
         let done = runs();
         assert_eq!(done.len(), 2);
+        assert!(
+            done.iter()
+                .all(|e| e.database_path.as_ref() == Some(&asked))
+        );
+        let first = done.iter().find(|e| e.query.ends_with("q.ql")).unwrap();
+        let text = crate::codeql_query::query_text_path(&first.output, &first.query);
+        assert_eq!(std::fs::read_to_string(text).unwrap(), "select 3");
         assert!(
             done.iter()
                 .all(|e| e.status == crate::codeql_query::RunStatus::Succeeded)
