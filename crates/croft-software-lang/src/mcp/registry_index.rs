@@ -267,6 +267,14 @@ pub(super) fn checked_manifest(entry: &IndexEntry, body: &[u8]) -> Result<Extens
     if parsed.id != entry.id {
         bail!("manifest id '{}' != index id '{}'", parsed.id, entry.id);
     }
+    // What this croft understands was judged by the index's word for it.
+    ensure!(
+        parsed.api_version <= entry.api_version,
+        "'{}' needs api_version {}, and the index says {}",
+        entry.id,
+        parsed.api_version,
+        entry.api_version
+    );
     // The index delivers and vouches for the manifest and the program alone.
     if let Some(g) = parsed.grammars.iter().find(|g| g.highlights.is_some()) {
         bail!(
@@ -315,48 +323,47 @@ pub(super) fn install_entry(
     // Held from here on, so an uninstall cannot take the program away before
     // the manifest that names it is there.
     let _held = catalog::hold(dir, true)?;
-    let same = catalog::holds_already(dir, id, body)? == Some(true);
+    let there = catalog::holds_already(dir, id, body)?;
     let placed = program
         .map(|(payload, bytes)| ext_payload::install(store, &parsed, payload, &bytes))
         .transpose()?;
-    let path = put_manifest(dir, id, same, body)?;
-    if let Some(placed) = placed {
-        placed.keep();
-    }
-    Ok(path)
+    put_manifest(dir, id, there, body, placed)
 }
 
-/// Write `body` as the manifest of `id` with the user's settings ready for it.
-/// `same` when it is there already ([`catalog::holds_already`]).
-pub(super) fn put_manifest(dir: &Path, id: &str, same: bool, body: &[u8]) -> Result<PathBuf> {
-    let was_disabled = settle_preferences(dir, id, same)?;
-    write_manifest(dir, id, body).map_err(|e| {
-        // The one that is still there stays off, as the user had it.
-        if was_disabled
-            && let Some(config_dir) = dir.parent()
-            && let Err(also) = crate::prefs::set_extension_disabled_in(config_dir, id, true)
-        {
-            return e.context(format!(
-                "'{id}' was disabled and is enabled now, because the settings could not be written either ({also:#})"
-            ));
-        }
-        e
-    })
-}
-
-/// Ready the user's settings for `id`, before its manifest makes it installed
-/// so that an interruption leaves no step undone. Adding it is asking for it, so
-/// it is not disabled any more. Unless it is the `same` manifest again, what the
-/// user allowed the old one to run is forgotten: this one may run another
-/// program under the same id. Returns whether it was disabled.
-fn settle_preferences(dir: &Path, id: &str, same: bool) -> Result<bool> {
+/// Write `body` as the manifest of `id`, whose program is in place as `placed`
+/// if it brings one, with the user's settings ready for it. `there` is what
+/// [`catalog::holds_already`] said.
+///
+/// Adding it is asking for it, so it is not disabled any more. A first install
+/// is enabled before its manifest makes it installed, and a replacement after,
+/// so an interruption leaves neither a new one that stays off nor an old one
+/// that is back on. Unless it is the same manifest again, what the user allowed
+/// the old one to run is forgotten: this one may run another program under the
+/// same id.
+pub(super) fn put_manifest(
+    dir: &Path,
+    id: &str,
+    there: Option<bool>,
+    body: &[u8],
+    placed: Option<ext_payload::Placed>,
+) -> Result<PathBuf> {
     let config_dir = dir.parent().context("no config folder")?;
-    if !same {
+    if there != Some(true) {
         let commands = super::registry::command_ids_of_in_dir(config_dir, id);
         crate::prefs::forget_mcp_tool_fingerprints_in(config_dir, &commands)?;
         crate::config_layers::forget_mcp_consent_in(config_dir, id)?;
     }
-    crate::prefs::set_extension_disabled_in(config_dir, id, false)
+    if there.is_none() {
+        crate::prefs::set_extension_disabled_in(config_dir, id, false)?;
+    }
+    let path = write_manifest(dir, id, body)?;
+    if let Some(placed) = placed {
+        placed.keep();
+    }
+    crate::prefs::set_extension_disabled_in(config_dir, id, false).with_context(|| {
+        format!("'{id}' is installed, but the settings that say whether it is disabled could not be changed")
+    })?;
+    Ok(path)
 }
 
 /// Put `body` at `dir/<id>/extension.toml`, whole or not at all.

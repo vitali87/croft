@@ -884,10 +884,11 @@ impl App {
                     &self.disabled_extensions,
                     &command_id,
                 ) {
-                    if self.has_extension_consent(&resolved.ext_id, &resolved.manifest_sha256) {
+                    let (id, sha256) = (&resolved.ext_id, &resolved.manifest_sha256);
+                    if self.prompt_was_about(id, sha256) && self.has_extension_consent(id, sha256) {
                         self.spawn_mcp_command(resolved, Some(value));
                     } else {
-                        // Replaced while its argument was typed: ask first.
+                        // The argument was typed for another command: ask first.
                         self.run_extension_command(&command_id);
                     }
                 }

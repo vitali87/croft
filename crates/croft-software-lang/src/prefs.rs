@@ -1400,14 +1400,19 @@ pub fn save_disabled_extensions_in(config_dir: &Path, disabled: &BTreeSet<String
     prefs.save(&path)
 }
 
-/// Set whether the one extension `id` is disabled, and return whether it was.
+/// Whether `config.json` has the extension `id` disabled.
+pub fn is_extension_disabled_in(config_dir: &Path, id: &str) -> bool {
+    Prefs::load(&prefs_file_in(config_dir))
+        .is_ok_and(|prefs| prefs.disabled_extensions.contains(id))
+}
+
+/// Set whether the one extension `id` is disabled.
 /// Nothing is written when nothing changes: a machine croft has never run on
 /// has no settings yet, and enabling there needs none.
-pub fn set_extension_disabled_in(config_dir: &Path, id: &str, disabled: bool) -> Result<bool> {
+pub fn set_extension_disabled_in(config_dir: &Path, id: &str, disabled: bool) -> Result<()> {
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
-    let was = prefs.disabled_extensions.contains(id);
-    if was != disabled {
+    if prefs.disabled_extensions.contains(id) != disabled {
         if disabled {
             prefs.disabled_extensions.insert(id.to_string());
         } else {
@@ -1415,7 +1420,7 @@ pub fn set_extension_disabled_in(config_dir: &Path, id: &str, disabled: bool) ->
         }
         prefs.save(&path)?;
     }
-    Ok(was)
+    Ok(())
 }
 
 /// Record that the tour was finished or skipped (#377), under an explicit

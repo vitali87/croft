@@ -285,10 +285,10 @@ mod tests {
         let parts = Parts::read(bundle.as_slice()).unwrap();
         install_parts(parts, &dir, &store, &pubkey).unwrap();
         let held = crate::mcp::catalog::hold(&dir, true).unwrap();
-        let why = crate::mcp::catalog::uninstall_in(&dir, "codeql").unwrap_err();
+        let why = crate::mcp::catalog::uninstall_in(&dir, "codeql", None).unwrap_err();
         assert!(why.to_string().contains("another croft"), "{why}");
         drop(held);
-        crate::mcp::catalog::uninstall_in(&dir, "codeql").unwrap();
+        crate::mcp::catalog::uninstall_in(&dir, "codeql", None).unwrap();
         assert!(!dir.join("codeql").exists(), "the note goes too");
     }
 

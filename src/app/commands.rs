@@ -334,20 +334,27 @@ impl App {
             return;
         }
         // Adding is asking for it: a disabled state left from
-        // when it was built in (CodeQL, #1842) must not hide it.
-        let was_disabled = self.disabled_extensions.remove(id);
-        let saved = if was_disabled {
-            crate::prefs::save_disabled_extensions_in(&self.config_dir, &self.disabled_extensions)
+        // when it was built in (CodeQL, #1842) must not hide it. The install
+        // of one from the index has cleared that already, so one that is in
+        // the settings now was put there since, in another window.
+        let was_disabled = self.disabled_extensions.contains(id);
+        let saved = if was_disabled && crate::mcp::catalog::is_catalog_entry(id) {
+            crate::prefs::set_extension_disabled_in(&self.config_dir, id, false)
         } else {
             Ok(())
         };
+        let enabled = was_disabled
+            && (saved.is_err() || !crate::prefs::is_extension_disabled_in(&self.config_dir, id));
+        if enabled {
+            self.disabled_extensions.remove(id);
+        }
         // An install forgets what an earlier one was allowed to run.
         self.consented_extensions.remove(id);
         self.applied_settings.mcp_consented.remove(id);
         self.refresh_extensions();
         // One that was here all along, only disabled (another croft put it
         // there), is no change the refresh sees.
-        if was_disabled {
+        if enabled {
             self.reload_lsp_extensions();
             if id == "codeql" {
                 self.codeql_availability_changed();
@@ -381,6 +388,8 @@ impl App {
                 format!("'{id}' is your own extension — croft won't delete it; disable it instead");
             return;
         }
+        self.prompted_manifest = crate::mcp::catalog::manifest_sha256(&self.extensions_dir(), &id)
+            .map(|sha256| (id.clone(), sha256));
         // Confirm before removing: uninstall is destructive and must never fire
         // from a single Delete keypress (or trash click) without asking. Enter in
         // the popup performs it; Esc keeps the extension.
@@ -404,7 +413,12 @@ impl App {
         // Read before the manifest goes: a re-add of a newer version must
         // approve its tools afresh, like its consent below.
         let command_ids = crate::mcp::registry::command_ids_of_in_dir(&self.config_dir, id);
-        match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id) {
+        let seen = self
+            .prompted_manifest
+            .take()
+            .filter(|(asked, _)| asked == id);
+        let seen = seen.as_ref().map(|(_, sha256)| sha256.as_str());
+        match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id, seen) {
             Ok(()) => {
                 let mut saved =
                     crate::prefs::forget_mcp_tool_fingerprints_in(&self.config_dir, &command_ids);
@@ -420,8 +434,10 @@ impl App {
                 // approved this time, so the first-run gate asks again.
                 saved = saved.and(self.forget_extension_consent(id));
                 self.refresh_extensions();
-                self.status = if crate::mcp::catalog::is_listed(id) {
+                self.status = if crate::mcp::catalog::is_catalog_entry(id) {
                     format!("Uninstalled '{id}' — it's back under AVAILABLE to re-add")
+                } else if crate::mcp::catalog::is_listed(id) {
+                    format!("Uninstalled '{id}' — adding it again needs a network, or its bundle")
                 } else {
                     format!("Uninstalled '{id}' — adding it again needs its bundle")
                 };
@@ -480,8 +496,7 @@ impl App {
     /// prompt was about it and the manifest with this `sha256`. Returns whether
     /// it was.
     pub(super) fn grant_asked_consent(&mut self, id: &str, sha256: &str) -> bool {
-        let asked = self.consent_asked.take();
-        if asked != Some((id.to_string(), sha256.to_string())) {
+        if !self.prompt_was_about(id, sha256) {
             return false;
         }
         self.consented_extensions.insert(id.to_string());
@@ -495,7 +510,15 @@ impl App {
     /// manifest the prompt was made from.
     fn ask_consent_afresh(&mut self, id: &str, sha256: &str) {
         self.consented_extensions.remove(id);
-        self.consent_asked = Some((id.to_string(), sha256.to_string()));
+        self.prompted_manifest = Some((id.to_string(), sha256.to_string()));
+    }
+
+    /// Whether the prompt just answered was about the extension `id` and the
+    /// manifest with this `sha256`.
+    pub(super) fn prompt_was_about(&mut self, id: &str, sha256: &str) -> bool {
+        self.prompted_manifest
+            .take()
+            .is_some_and(|(asked, about)| asked == id && about == sha256)
     }
 
     /// The user's added extensions, under the app's config dir.
@@ -1019,6 +1042,8 @@ impl App {
         }
         // Collect the declared argument, if any, then run.
         if let (Some(_), Some(label)) = (resolved.arg.as_ref(), resolved.prompt.as_ref()) {
+            self.prompted_manifest =
+                Some((resolved.ext_id.clone(), resolved.manifest_sha256.clone()));
             self.open_input_prompt(InputPrompt::new(
                 InputPurpose::McpArg {
                     command_id: command_id.to_string(),

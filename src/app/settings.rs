@@ -2059,16 +2059,23 @@ impl App {
         // failed was never in the file, so it holds for the session.
         for revoked in old.mcp_consented.difference(&p.mcp_consented) {
             self.consented_extensions.remove(revoked);
+            self.consented_manifests.remove(revoked);
         }
         let granted: std::collections::BTreeSet<String> = p
             .mcp_consented
             .difference(&old.mcp_consented)
             .cloned()
             .collect();
+        // At start they are all known already, so no manifest is read again.
+        let unknown = granted
+            .iter()
+            .filter(|id| !self.consented_manifests.contains_key(*id))
+            .cloned()
+            .collect();
         self.consented_manifests
             .extend(crate::mcp::registry::manifest_sha256s_in_dir(
                 &self.config_dir,
-                &granted,
+                &unknown,
             ));
         self.consented_extensions.extend(granted);
     }

@@ -76,7 +76,7 @@ fn write_into(dir: &Path, id: &str) -> Result<PathBuf> {
     let _held = hold_now(dir)?;
     let body = source.as_bytes();
     match holds_already(dir, id, body)? {
-        Some(same) => crate::mcp::registry_index::put_manifest(dir, id, same, body),
+        there @ Some(_) => crate::mcp::registry_index::put_manifest(dir, id, there, body, None),
         // Nothing the user allowed or disabled is replaced, so settings that
         // cannot be written do not keep a built-in entry from being added.
         None => crate::mcp::registry_index::write_manifest(dir, id, body),
@@ -127,10 +127,15 @@ pub fn is_catalog_entry(id: &str) -> bool {
 const ADDED_BY_CROFT: &str = ".croft-added";
 
 /// Note that croft is about to put a manifest with `sha256` into `ext_dir`.
-/// The earlier ones stay, since the manifest is replaced only after this.
+/// The earlier ones stay, since the manifest is replaced only after this, and
+/// so does one that croft put there before it kept notes.
 pub(super) fn note_added(ext_dir: &Path, sha256: &str) -> Result<()> {
     let path = ext_dir.join(ADDED_BY_CROFT);
-    let mut known = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut known = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        std::fs::read(ext_dir.join("extension.toml"))
+            .map(|there| format!("{}\n", crate::net::sha256_hex(&there)))
+            .unwrap_or_default()
+    });
     if !known.lines().any(|line| line == sha256) {
         known.push_str(sha256);
         known.push('\n');
@@ -220,13 +225,18 @@ fn hold_now(dir: &Path) -> Result<std::fs::File> {
 /// Errors unless croft added `id` ([`is_removable`]): an index entry such as
 /// CodeQL (#1842) uninstalls too. Called on the UI thread, so it does not wait
 /// for an install elsewhere to end.
-fn remove_from(dir: &Path, store: &Path, id: &str) -> Result<()> {
+fn remove_from(dir: &Path, store: &Path, id: &str, seen: Option<&str>) -> Result<()> {
+    let _held = hold_now(dir)?;
+    if let Some(seen) = seen
+        && manifest_sha256(dir, id).is_some_and(|now| now != seen)
+    {
+        anyhow::bail!("it was replaced in the meantime; look at it again first");
+    }
     if !is_removable(dir, id) {
         anyhow::bail!(
             "'{id}' is not from the catalog or the extension index; croft only uninstalls what it added"
         );
     }
-    let _held = hold_now(dir)?;
     // Only the manifest croft wrote: anything else in the dir is the user's,
     // so the dir goes only once it is empty.
     let ext_dir = dir.join(id);
@@ -250,8 +260,17 @@ fn remove_from(dir: &Path, store: &Path, id: &str) -> Result<()> {
 
 /// Remove an added catalog extension from an explicit user-extensions dir (see
 /// `prefs::save_mcp_consent_in` for why the dir is a parameter).
-pub fn uninstall_in(extensions_dir: &Path, id: &str) -> Result<()> {
-    remove_from(extensions_dir, &crate::ext_payload::store_dir()?, id)
+///
+/// `seen` is the [`manifest_sha256`] of the one the user confirmed: another
+/// that was installed over it since stays.
+pub fn uninstall_in(extensions_dir: &Path, id: &str, seen: Option<&str>) -> Result<()> {
+    remove_from(extensions_dir, &crate::ext_payload::store_dir()?, id, seen)
+}
+
+/// The sha256 of the manifest `id` has in `dir`, if it has one.
+pub fn manifest_sha256(dir: &Path, id: &str) -> Option<String> {
+    let manifest = std::fs::read(dir.join(id).join("extension.toml")).ok()?;
+    Some(crate::net::sha256_hex(&manifest))
 }
 
 #[cfg(test)]
@@ -292,7 +311,7 @@ mod tests {
         std::fs::create_dir_all(&added).unwrap();
         std::fs::write(added.join("extension.toml"), CODEQL_MANIFEST).unwrap();
         assert!(!offered(dir.path()), "added, it leaves AVAILABLE");
-        uninstall_in(dir.path(), "codeql").expect("an index entry uninstalls");
+        uninstall_in(dir.path(), "codeql", None).expect("an index entry uninstalls");
         assert!(!added.exists());
         assert!(offered(dir.path()), "and is back under AVAILABLE");
     }
@@ -347,23 +366,29 @@ mod tests {
         // Install then uninstall round-trips the manifest dir off disk.
         let path = write_into(&tmp, "mcp-time").expect("writes the manifest");
         assert!(path.is_file());
-        remove_from(&tmp, Path::new("/nonexistent"), "mcp-time")
+        remove_from(&tmp, Path::new("/nonexistent"), "mcp-time", None)
             .expect("uninstalls the catalog entry");
         assert!(!tmp.join("mcp-time").exists(), "manifest dir must be gone");
         // A file the user put beside the manifest stays, and so its dir.
         write_into(&tmp, "mcp-time").unwrap();
         std::fs::write(tmp.join("mcp-time/notes.md"), "mine").unwrap();
-        remove_from(&tmp, Path::new("/nonexistent"), "mcp-time")
+        remove_from(&tmp, Path::new("/nonexistent"), "mcp-time", None)
             .expect("uninstalls the catalog entry");
         assert!(!tmp.join("mcp-time/extension.toml").exists());
         assert!(
             tmp.join("mcp-time/notes.md").is_file(),
             "the user's file stays"
         );
+        // One installed over the one that was confirmed stays.
+        let path = write_into(&tmp, "mcp-time").unwrap();
+        let seen = Some("0".repeat(64));
+        let why = remove_from(&tmp, Path::new("/nonexistent"), "mcp-time", seen.as_deref());
+        assert!(why.unwrap_err().to_string().contains("replaced"));
+        assert!(path.is_file());
         // Once edited it is the user's: neither removed nor replaced.
         let path = write_into(&tmp, "mcp-time").unwrap();
         std::fs::write(&path, "# mine").unwrap();
-        assert!(remove_from(&tmp, Path::new("/nonexistent"), "mcp-time").is_err());
+        assert!(remove_from(&tmp, Path::new("/nonexistent"), "mcp-time", None).is_err());
         assert!(write_into(&tmp, "mcp-time").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine");
         // One that cannot be read is not taken for missing.
@@ -375,10 +400,10 @@ mod tests {
         // and leave any such dir untouched.
         let user_dir = tmp.join("my-own-ext");
         std::fs::create_dir_all(&user_dir).unwrap();
-        assert!(remove_from(&tmp, Path::new("/nonexistent"), "my-own-ext").is_err());
+        assert!(remove_from(&tmp, Path::new("/nonexistent"), "my-own-ext", None).is_err());
         assert!(user_dir.exists(), "a non-catalog dir is never deleted");
         // Uninstalling an absent catalog entry is a no-op success (idempotent).
-        remove_from(&tmp, Path::new("/nonexistent"), "mcp-fetch")
+        remove_from(&tmp, Path::new("/nonexistent"), "mcp-fetch", None)
             .expect("absent catalog entry is a no-op");
         assert!(is_catalog_entry("mcp-fetch"));
         assert!(!is_catalog_entry("my-own-ext"));
@@ -404,6 +429,12 @@ mod tests {
         let commands = crate::mcp::registry::command_ids_of_in_dir(config.path(), "mcp-time");
         let trusted = |print| crate::prefs::trust_mcp_tool_in(config.path(), &commands[0], print);
         assert!(trusted("older") && !trusted("newer"));
+        // A write that fails leaves the older one croft's to manage.
+        let blocked = format!("mcp-time/.extension.toml.tmp{}", std::process::id());
+        std::fs::create_dir(dir.join(&blocked)).unwrap();
+        write_into(&dir, "mcp-time").unwrap_err();
+        std::fs::remove_dir(dir.join(&blocked)).unwrap();
+        assert!(is_removable(&dir, "mcp-time"));
         write_into(&dir, "mcp-time").unwrap();
         assert!(!consented());
         assert!(trusted("newer"), "its tools are trusted afresh");

@@ -419,6 +419,7 @@ fn extensions_panel_toggle_handles_available_installed_and_vscode_rows() {
     app.config_dir = croft.clone();
     let add_time = |app: &mut App| {
         app.disabled_extensions.insert(String::from("mcp-time"));
+        let _ = crate::prefs::set_extension_disabled_in(&app.config_dir, "mcp-time", true);
         app.extensions
             .set_items(crate::widgets::extensions::items_from_available(
                 crate::ext_manifest::summaries(crate::ext_manifest::CATALOG_MANIFESTS)
@@ -601,10 +602,18 @@ fn open_files_follow_the_grammars_of_extensions() {
     // refreshed the panel (#3298): it takes effect all the same.
     app.set_extension_enabled("lang-gleam", false);
     app.refresh_extensions();
+    crate::prefs::set_extension_disabled_in(&croft, "lang-gleam", false).unwrap();
     let added = crate::jobs::Job::finished(Ok(()));
     app.ext_adds.push((String::from("lang-gleam"), added));
     assert!(app.drain_extension_adds());
     assert_eq!(label(&app), "Gleam");
+    // Disabled in another window once the install was done: it stays off.
+    app.set_extension_enabled("lang-gleam", false);
+    let added = crate::jobs::Job::finished(Ok(()));
+    app.ext_adds.push((String::from("lang-gleam"), added));
+    assert!(app.drain_extension_adds());
+    assert_eq!(label(&app), plain);
+    app.set_extension_enabled("lang-gleam", true);
 
     app.set_editor_language("rust");
     app.set_extension_enabled("lang-gleam", false);
