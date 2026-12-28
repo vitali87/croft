@@ -210,7 +210,7 @@ impl App {
             self.status = format!("A CodeQL database {} is already running", running.noun());
             return;
         }
-        if self.codeql_jobs.run.is_some() {
+        if self.codeql_jobs.run_pending() {
             self.status = format!(
                 "Wait for the CodeQL query run to finish before {}",
                 job.gerund()

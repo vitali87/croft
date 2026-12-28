@@ -3838,11 +3838,30 @@ fn a_query_run_without_a_cli_downloads_one_and_then_runs() {
         std::fs::write(&other, "select 2").unwrap();
         app.run_codeql_batch(vec![tmp.join("q.ql"), other], "none");
         assert!(app.codeql_jobs.cli_wait.is_some());
+        // Meanwhile another query is turned away, not put in its place, and
+        // selecting another database does not move what was asked for.
+        app.run_command(Command::CodeqlRunQuery);
+        assert_eq!(
+            app.status,
+            "A CodeQL query is already waiting for the CLI to download"
+        );
+        let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
+        let asked = store.databases[store.current.unwrap()].path.clone();
+        let mut second = store.databases[store.current.unwrap()].clone();
+        second.path = tmp.join("second-db");
+        std::fs::create_dir_all(&second.path).unwrap();
+        store.databases.push(second);
+        store.current = Some(store.databases.len() - 1);
+        store.save(&App::codeql_db_store_path()).unwrap();
         settle(&mut app);
         wait_for_codeql(&mut app);
         assert_eq!(app.status, "Ran 2 CodeQL queries");
         let done = runs();
         assert_eq!(done.len(), 2);
+        assert!(
+            done.iter()
+                .all(|e| e.database_path.as_ref() == Some(&asked))
+        );
         assert!(
             done.iter()
                 .all(|e| e.status == crate::codeql_query::RunStatus::Succeeded)

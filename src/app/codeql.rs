@@ -186,6 +186,11 @@ impl CodeqlJobs {
             queries_job: None,
         }
     }
+
+    /// Whether a query is running, or was asked for and waits for the CLI.
+    pub(super) fn run_pending(&self) -> bool {
+        self.run.is_some() || self.cli_wait.is_some()
+    }
 }
 
 /// What a CodeQL run evaluates (#578): the whole query, a quick
@@ -197,12 +202,13 @@ pub(super) enum CodeqlRunMode {
 }
 
 /// A run asked for before there was a CLI to run it (#578): what
-/// [`App::run_codeql_file_on`] was given.
+/// [`App::run_codeql_file_on`] was given, and the database it was asked for
+/// on, which stays its own if another is selected meanwhile.
 pub(super) struct CodeqlHeldRun {
     pub(super) query: PathBuf,
     pub(super) source: String,
     pub(super) mode: CodeqlRunMode,
-    pub(super) database: Option<PathBuf>,
+    pub(super) database: PathBuf,
 }
 
 /// What "CodeQL: Check for CLI Updates" learns (#578): the latest release,

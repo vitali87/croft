@@ -184,12 +184,7 @@ impl App {
         // The run that started the download, and a batch's rest after it.
         if let Some(held) = self.codeql_jobs.cli_wait.take() {
             if installed {
-                self.run_codeql_file_on(
-                    held.query,
-                    &held.source,
-                    held.mode,
-                    held.database.as_deref(),
-                );
+                self.run_codeql_file_on(held.query, &held.source, held.mode, Some(&held.database));
             }
             if self.codeql_jobs.run.is_none() {
                 self.codeql_jobs.run_queue.clear();
