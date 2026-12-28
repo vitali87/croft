@@ -99,7 +99,7 @@ pub(super) fn push_config_files_checked(
     let state_path = crate::config_sync::SyncState::path();
     let mut state = crate::config_sync::SyncState::load(&state_path);
 
-    let bulk = crate::remote_bulk::establish(&ssh.host, &ssh.socket_path, |_| {});
+    let bulk = crate::remote::bulk::establish(&ssh.host, &ssh.socket_path, |_| {});
     let mut pushed = Vec::new();
     let mut failed: Vec<(&str, String)> = Vec::new();
     let mut kept = Vec::new();
@@ -369,7 +369,7 @@ pub(super) fn config_sync_log() -> impl FnMut(String) {
 /// rather than mtime, so a caller shipping config files (#262) gets
 /// push-only-if-different for free and needs no stamp of its own.
 pub(super) fn ship_file_rsync_command(
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     interactive_socket: &Path,
     local: &Path,
     dest: &str,
@@ -386,7 +386,7 @@ pub(super) fn ship_file_rsync_command(
 /// atomic SSH stdin pipe (`cat > tmp; mv tmp dest`) when `rsync` is missing
 /// or fails on either side (#960).
 pub(super) fn ship_config_file(
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     interactive_socket: &Path,
     host: &str,
     name: &str,
@@ -534,9 +534,9 @@ mod scratch_tests {
                     captured_c.display()
                 ),
             );
-            let lane = crate::remote_bulk::BulkLane::new(
-                crate::remote_bulk::LaneMode::SharedMux,
-                crate::remote_bulk::BWLIMIT_FLOOR_KBPS,
+            let lane = crate::remote::bulk::BulkLane::new(
+                crate::remote::bulk::LaneMode::SharedMux,
+                crate::remote::bulk::BWLIMIT_FLOOR_KBPS,
             );
             ship_config_file(
                 &lane,
@@ -569,9 +569,9 @@ mod scratch_tests {
                 "ssh",
                 "echo 'permission denied' >&2\nexit 1\n",
             );
-            let lane = crate::remote_bulk::BulkLane::new(
-                crate::remote_bulk::LaneMode::SharedMux,
-                crate::remote_bulk::BWLIMIT_FLOOR_KBPS,
+            let lane = crate::remote::bulk::BulkLane::new(
+                crate::remote::bulk::LaneMode::SharedMux,
+                crate::remote::bulk::BWLIMIT_FLOOR_KBPS,
             );
             ship_config_file(
                 &lane,
@@ -642,9 +642,9 @@ mod scratch_tests {
                         remote_bin_path.display()
                     ),
                 );
-                let lane = crate::remote_bulk::BulkLane::new(
-                    crate::remote_bulk::LaneMode::SharedMux,
-                    crate::remote_bulk::BWLIMIT_FLOOR_KBPS,
+                let lane = crate::remote::bulk::BulkLane::new(
+                    crate::remote::bulk::LaneMode::SharedMux,
+                    crate::remote::bulk::BWLIMIT_FLOOR_KBPS,
                 );
                 ship_config_file(
                     &lane,

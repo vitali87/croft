@@ -134,7 +134,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn cache_path() -> PathBuf {
-    crate::session_state::dirs_cache_croft().join(CACHE_FILE)
+    crate::paths::dirs_cache_croft().join(CACHE_FILE)
 }
 
 /// Read the cached index bytes (trusted: written only after signature verify).
@@ -144,7 +144,7 @@ fn read_cache_bytes() -> Option<Vec<u8>> {
 
 /// Atomically replace the cache with `bytes` (write-temp-then-rename).
 fn write_cache(bytes: &[u8]) -> std::io::Result<()> {
-    let dir = crate::session_state::dirs_cache_croft();
+    let dir = crate::paths::dirs_cache_croft();
     std::fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!("{CACHE_FILE}.tmp{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
@@ -297,7 +297,7 @@ pub const CODEQL_MANIFEST: &str = include_str!("testdata/codeql/extension.toml")
 
 /// Cache an index listing `manifests` as a verified fetch leaves it, so they
 /// show under AVAILABLE and count as index entries. Point this test thread's
-/// cache at a scratch dir first (`session_state::CacheDirForThisTestThread`).
+/// cache at a scratch dir first (`paths::CacheDirForThisTestThread`).
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn cache_index_for_test(manifests: &[&str]) {
     let extensions: Vec<serde_json::Value> = manifests

@@ -188,7 +188,7 @@ fn compiled_for(kind: LangKind) -> Option<Arc<Compiled>> {
     let built = match Query::new(&lang, src) {
         Ok(query) => Some(Arc::new(Compiled { lang, query })),
         Err(e) => {
-            crate::lsp::log_file::log(&format!(
+            crate::log_file::log(&format!(
                 "outline_syntax: outline query for {kind:?} failed to compile: {e}"
             ));
             None

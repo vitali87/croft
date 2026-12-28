@@ -35,8 +35,8 @@ use tokio::process::{Child, Command};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tower::ServiceBuilder;
 
+use crate::log_file;
 use crate::lsp::config::ServerConfig;
-use crate::lsp::log_file;
 use crate::lsp::manager::{
     CompletionTrigger, Diagnostic, DiagnosticSeverity, DiagnosticsUpdate, ServerEvent,
     ServerUpdate, message_is_shown,

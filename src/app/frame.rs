@@ -1760,7 +1760,7 @@ impl App {
             left.paint_str(
                 &format!(
                     " ⟳ croft {} < repo {current} - {UPDATE_CROFT_CHORD} to rebuild ",
-                    crate::cli::git_hash()
+                    crate::build_commit::git_hash()
                 ),
                 Style::default()
                     .bg(self.theme.ui(Color::Rgb(0x8a, 0x60, 0x00)))

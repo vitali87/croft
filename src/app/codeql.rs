@@ -191,6 +191,14 @@ impl CodeqlJobs {
     pub(super) fn run_pending(&self) -> bool {
         self.run.is_some() || self.cli_wait.is_some()
     }
+
+    /// Whether a query that has yet to start was asked for on `database`.
+    pub(super) fn waits_for(&self, database: &Path) -> bool {
+        self.cli_wait
+            .as_ref()
+            .is_some_and(|h| h.database == database)
+            || self.run_queue.iter().any(|q| q.database == database)
+    }
 }
 
 /// What a CodeQL run evaluates (#578): the whole query, a quick

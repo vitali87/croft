@@ -6,7 +6,7 @@
 //! `window.createOutputChannel` model, where each producer owns a channel, and
 //! Zed's per-language-server log view with its RPC-messages toggle.
 //!
-//! This is a sibling of the always-on `lsp::log_file` disk log: producers
+//! This is a sibling of the always-on `log_file` disk log: producers
 //! mirror to both, so the on-disk log keeps working while the UI gets a live,
 //! per-channel, in-memory view with no file polling.
 

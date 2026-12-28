@@ -84,7 +84,7 @@ pub(super) fn install_only_streaming_over(
     // master. Route every bulk byte of this install through a bulk lane so
     // the transfer never queues ahead of their keystrokes in the shared
     // TCP stream (SSH multiplexing is head-of-line blocking).
-    let bulk = crate::remote_bulk::establish(&ssh.host, &ssh.socket_path, |msg| {
+    let bulk = crate::remote::bulk::establish(&ssh.host, &ssh.socket_path, |msg| {
         let _ = log_tx.send(msg);
     });
     let _ = log_tx.send(format!("Installing/updating Croft on {host_label}"));
@@ -155,7 +155,7 @@ pub(super) fn install_log_path() -> PathBuf {
 /// the bulk lane, for an install inside croft: rsync's output goes into the
 /// log, and its stdin is empty (#2792).
 pub(super) fn ship_prebuilt_logged(
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     ssh: &SshControl,
     binary: &Path,
     log_tx: &std::sync::mpsc::Sender<String>,
@@ -214,7 +214,7 @@ pub(super) fn run_command_streaming(
 /// `croft setup-cross`. The slow path never engages on its own.
 pub(super) fn install_remote_croft_streaming(
     ssh: &SshControl,
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     source_stamp: &str,
     log_tx: &std::sync::mpsc::Sender<String>,
     confirm_fallback: &mut dyn FnMut(&str) -> bool,
@@ -266,7 +266,7 @@ pub(super) fn install_remote_croft_streaming(
 /// `Err` = the fast path was attempted and broke.
 pub(super) fn try_local_cross_install_streaming(
     ssh: &SshControl,
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     source_stamp: &str,
     log_tx: &std::sync::mpsc::Sender<String>,
 ) -> Result<Option<String>> {
@@ -325,7 +325,7 @@ pub(super) fn try_local_cross_install_streaming(
 /// keystrokes on the shared interactive master.
 pub(super) fn sync_local_source_to_remote_streaming(
     ssh: &SshControl,
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     log_tx: &std::sync::mpsc::Sender<String>,
 ) -> Result<()> {
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

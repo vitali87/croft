@@ -1,6 +1,6 @@
 //! Optional DAP wire log.
 //!
-//! Mirrors [`crate::lsp::log_file`]: append-only `~/.croft/dap.log`, one line per
+//! Mirrors [`crate::log_file`]: append-only `~/.croft/dap.log`, one line per
 //! event with a unix-epoch timestamp. Writing is gated behind the `CROFT_DAP_LOG`
 //! environment variable so the hot path pays nothing unless a debug session is
 //! being diagnosed; when unset, [`log`] returns before touching the filesystem.

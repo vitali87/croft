@@ -95,8 +95,6 @@ use frame::*;
 use fs_watch::FsWatch;
 use git_worker::GitWorker;
 pub(crate) use host_integration::reattach_reassert_seq;
-pub(crate) use host_integration::reset_host_colors_seq;
-pub(crate) use host_integration::reset_session_bg_seq;
 pub(crate) use host_integration::takeover_mode_seq;
 use host_integration::*;
 use hover::{HOVER_DELAY, HoverDwell};
@@ -2371,7 +2369,7 @@ pub struct App {
     /// `Some(0)` disables the per-host timeout.
     fleet_timeout_secs: Option<u64>,
     /// The `code_scanning` setting (#577).
-    code_scanning: crate::sarif::github::CodeScanningMode,
+    code_scanning: crate::prefs::CodeScanningMode,
     /// The branch (or detached HEAD) code scanning last looked at, so a
     /// checkout of another one is noticed.
     code_scan_seen: Option<String>,
@@ -4587,7 +4585,7 @@ impl App {
             } else {
                 crate::profiles::active()
             },
-            scrollback_dir: crate::session_state::dirs_cache_croft().join("scrollback"),
+            scrollback_dir: crate::paths::dirs_cache_croft().join("scrollback"),
             terminal_rail_scroll: 0,
             terminal_rail_revealed: None,
             terminal_pane_maximized: false,
@@ -6381,9 +6379,11 @@ pub fn run(
         // Revert the host terminal's default colors (OSC 110/111, plus the
         // iTerm2 sRGB override where present) so the user's shell after
         // croft exits doesn't keep our forced theme colours.
-        out.write_all(reset_host_colors_seq().as_bytes()).ok();
+        out.write_all(crate::host_colors::reset_host_colors_seq().as_bytes())
+            .ok();
         if crate::iterm2_inline::detect_iterm2_inline_support() {
-            out.write_all(reset_session_bg_seq().as_bytes()).ok();
+            out.write_all(crate::host_colors::reset_session_bg_seq().as_bytes())
+                .ok();
         }
         out.flush().ok();
     }

@@ -132,7 +132,10 @@ fn terminal_title_and_session_escape_sequences() {
 
     // On exit we must revert iTerm2's session bg so the user's shell
     // doesn't keep croft's forced bg colour.
-    assert_eq!(reset_session_bg_seq(), "\x1b]1337;SetColors=bg=default\x07");
+    assert_eq!(
+        crate::host_colors::reset_session_bg_seq(),
+        "\x1b]1337;SetColors=bg=default\x07"
+    );
 }
 
 /// Status bar workspace cap formatting and cell-width elision, high-contrast

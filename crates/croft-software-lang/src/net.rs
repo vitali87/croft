@@ -725,7 +725,7 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
     let config = CONFIG.get_or_init(|| {
         let native = rustls_native_certs::load_native_certs();
         for e in &native.errors {
-            crate::lsp::log_file::log(&format!("net: reading the platform CA store: {e}"));
+            crate::log_file::log(&format!("net: reading the platform CA store: {e}"));
         }
         client_config(native.certs)
     });

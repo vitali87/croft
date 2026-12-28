@@ -1,0 +1,1 @@
+refactor: Took apart most of the circles in which croft's modules depended on each other, so parts can move to crates of their own, and added a test that stops new ones (#3095). Nothing changes in use.

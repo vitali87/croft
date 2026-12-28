@@ -24,6 +24,7 @@ mod apply;
 mod caret;
 mod claude_cli;
 mod context;
+mod event;
 mod fence;
 mod history;
 pub mod local;
@@ -43,6 +44,7 @@ use apply::*;
 pub use claude_cli::FAKE_CLAUDE;
 pub use claude_cli::claude_command;
 use claude_cli::*;
+pub use event::PairEvent;
 use fence::*;
 pub use history::forget_conversation;
 pub use history::local_path as history_path;
@@ -128,7 +130,7 @@ pub struct PairState {
     /// The in-process host's sink: when seated inside croft the pilot's
     /// voice (commentary, notes, diagnostics) goes here instead of
     /// stdout/stderr, which belong to the TUI. None = terminal REPL.
-    events: Option<Sender<crate::pair_host::PairEvent>>,
+    events: Option<Sender<crate::pair::PairEvent>>,
     /// This turn is a yielded one: the navigator may only comment. EDIT
     /// fences are discarded at the host, not just discouraged in the
     /// prompt. Reset at each turn's result.

@@ -912,7 +912,7 @@ fn unique_temp_dir(stem: &str) -> std::io::Result<PathBuf> {
     // Under croft's own cache dir, never the system temp dir: /tmp is
     // world-writable on Linux, so a same-named leftover owned by another
     // user would make the remove_dir_all below fail and the render with it.
-    let base = crate::session_state::dirs_cache_croft().join("tmp");
+    let base = crate::paths::dirs_cache_croft().join("tmp");
     std::fs::create_dir_all(&base)?;
     let path = base.join(format!("{stem}-{pid}-{seq}"));
     if path.exists() {

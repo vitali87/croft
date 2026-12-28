@@ -1271,7 +1271,7 @@ fn html_text(raw: &str) -> String {
             String::from(" ")
         };
     }
-    let mut out = crate::docx::md_escape(&collapsed);
+    let mut out = crate::doc_markdown::md_escape(&collapsed);
     // Keep the spaces at either end: they separate this run from the
     // emphasis or text beside it.
     if text.starts_with(char::is_whitespace) {

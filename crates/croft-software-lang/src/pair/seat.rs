@@ -160,12 +160,12 @@ impl Pilot {
 
 /// Connect the collab seat, spawn the claude child, and start the reader,
 /// stderr, and pump threads. `events` seats the pilot inside croft (its
-/// voice becomes [`crate::pair_host::PairEvent`]s); None keeps stdio.
+/// voice becomes [`crate::pair::PairEvent`]s); None keeps stdio.
 pub fn seat_pilot(
     socket: &Path,
     name: &str,
     mut cmd: Command,
-    events: Option<Sender<crate::pair_host::PairEvent>>,
+    events: Option<Sender<crate::pair::PairEvent>>,
 ) -> Result<Pilot> {
     let session = connect_session(socket, name)?;
     let state = Arc::new(Mutex::new(PairState::new(session, events.clone())));
@@ -284,7 +284,7 @@ pub fn seat_local(
     base_url: &str,
     context: Option<usize>,
     model: &str,
-    events: Option<Sender<crate::pair_host::PairEvent>>,
+    events: Option<Sender<crate::pair::PairEvent>>,
 ) -> Result<Pilot> {
     let session = connect_session(socket, name)?;
     let state = Arc::new(Mutex::new(PairState::new(session, events)));

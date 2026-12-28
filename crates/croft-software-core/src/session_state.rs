@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::paths::dirs_cache_croft;
+use crate::private_file::write_private_atomically;
+
 mod merge;
 
 /// One pending cell edit in an xlsx workbook: `(sheet_name, row, col, value)`.
@@ -178,7 +181,7 @@ impl SessionState {
         for path in paths {
             // Use the same bounded regular-file reader and encoding
             // defaults as the editor, including UTF-16 and EditorConfig.
-            let Some(decoded) = crate::file_encoding::read_text_for_listing(&path) else {
+            let Some(decoded) = crate::editorconfig::read_text_for_listing(&path) else {
                 self.breakpoints.remove(&path);
                 continue;
             };
@@ -197,7 +200,7 @@ impl SessionState {
 
     /// Whether this session was saved for the workspace at `root`.
     pub fn is_of(&self, root: &Path) -> bool {
-        crate::hot_exit::canonical(&self.workspace_root) == crate::hot_exit::canonical(root)
+        crate::paths::canonical(&self.workspace_root) == crate::paths::canonical(root)
     }
 
     /// What a clean exit keeps for the next launch: the files open, where
@@ -287,25 +290,6 @@ pub fn relocate_breakpoints(bps: &[SavedBreakpoint], lines: &[&str]) -> Vec<Save
     out.into_values().collect()
 }
 
-/// Write `bytes` to `path` owner-only and written aside, then renamed over:
-/// the files that go through here (the relaunch handoff, the hot-exit
-/// backup) carry unsaved text, and a crash mid-write must not leave half.
-/// Creates `path`'s directory as needed.
-pub fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish_private(path, bytes, true, 0o600)
-}
-
-/// Publish a complete private file only if nothing else won the name.
-pub fn create_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish_private(path, bytes, false, 0o600)
-}
-
-/// Publish a verified executable with owner-only access, without ever
-/// replacing an existing file or following a destination symlink.
-pub fn create_executable_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish_private(path, bytes, false, 0o700)
-}
-
 /// Whether a file could not be locked because its file system has no locks,
 /// which waiting would not change.
 fn has_no_locks(error: &std::io::Error) -> bool {
@@ -345,50 +329,12 @@ pub fn hold_for_update(path: &Path) -> Result<Option<std::fs::File>> {
     }
 }
 
-fn publish_private(path: &Path, bytes: &[u8], replace: bool, mode: u32) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension(format!(
-        "json.{}.{:?}.tmp",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-    let write = || -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(mode);
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        if replace {
-            std::fs::rename(&tmp, path)
-        } else {
-            // A hard link to our sibling temporary cannot replace the
-            // destination. No cross-device link to the legacy file is needed.
-            std::fs::hard_link(&tmp, path)?;
-            let _ = std::fs::remove_file(&tmp);
-            Ok(())
-        }
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        anyhow::Error::new(e).context(format!("writing {}", path.display()))
-    })
-}
-
 /// Where the session saved at a clean exit is kept for the workspace at
 /// `root`: one file per workspace under `dir`, named like its hot-exit
 /// folder (a digest of the canonical root), so a launch from any directory
 /// finds its own and two workspaces never share one.
 pub fn saved_path(dir: &Path, root: &Path) -> PathBuf {
-    crate::hot_exit::workspace_dir(dir, root).with_extension("json")
+    crate::paths::workspace_dir(dir, root).with_extension("json")
 }
 
 /// Per-pid scratch path for the session handoff file. Pid-scoping keeps
@@ -397,45 +343,6 @@ pub fn saved_path(dir: &Path, root: &Path) -> PathBuf {
 pub fn handoff_path() -> PathBuf {
     let base = dirs_cache_croft();
     base.join(format!("session-{}.json", std::process::id()))
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-thread_local! {
-    /// Where `dirs_cache_croft` points for the current test thread only.
-    pub static CACHE_DIR_FOR_THIS_TEST_THREAD: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Points `dirs_cache_croft` at a dir on this test thread until dropped.
-#[cfg(any(test, feature = "test-hooks"))]
-pub struct CacheDirForThisTestThread;
-
-#[cfg(any(test, feature = "test-hooks"))]
-impl CacheDirForThisTestThread {
-    pub fn set(dir: &Path) -> Self {
-        CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
-        Self
-    }
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-impl Drop for CacheDirForThisTestThread {
-    fn drop(&mut self) {
-        CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| *d.borrow_mut() = None);
-    }
-}
-
-pub fn dirs_cache_croft() -> PathBuf {
-    // A test that redirects croft's cache must not reach the real one. The
-    // redirect is per thread so tests running alongside keep their own.
-    #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(dir) = CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| d.borrow().clone()) {
-        return dir;
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".cache").join("croft")
 }
 
 #[cfg(test)]

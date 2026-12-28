@@ -50,22 +50,22 @@ ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o
 ## run_remote_croft solo, no croft there
 ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -tt box 'export CROFT_REMOTE_AUTOUPDATE=1; export CROFT_UNDERLINE_COLORS='\''0'\''; export CROFT_RELAY_KEY='\''c2f8f60eca464df5'\''; export CROFT_CLIENT_NONCE='\''<nonce>'\''; export PATH="$HOME/.cargo/bin:$PATH"; command -v croft >/dev/null 2>&1 || { echo '\''croft not found on remote PATH'\'' >&2; exit 127; }; if croft collab-relay --probe >/dev/null 2>&1; then mkdir -p "$(dirname "$HOME/.cache/croft/sessions/d1fba762150c532c.collab.sock")"; croft collab-relay --ensure --socket "$HOME/.cache/croft/sessions/d1fba762150c532c.collab.sock"; export CROFT_COLLAB_SOCKET="$HOME/.cache/croft/sessions/d1fba762150c532c.collab.sock"; export CROFT_COLLAB_ROLE=guest; exec croft; else exec croft; fi'
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
-## remote_bulk::establish, a connection of its own
+## remote::bulk::establish, a connection of its own
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
-## remote_bulk::establish's connection closed
+## remote::bulk::establish's connection closed
 ssh -S <scratch>/ctl -O exit box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-## remote_bulk::establish, sharing the session's connection
+## remote::bulk::establish, sharing the session's connection
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
-## remote_bulk::establish's shared lane dropped
+## remote::bulk::establish's shared lane dropped
 ## place_prebuilt on the terminal, as `croft remote` runs it (its copy is the test's)
 ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'mkdir -p "$HOME/.cargo/bin" "$HOME/.cache/croft"'
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session

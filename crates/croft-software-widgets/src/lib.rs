@@ -16,9 +16,10 @@ pub(crate) use croft_software_core::{
     shell_integration, snippets, ssh_hosts, startup_gate, text_edit, workspace,
 };
 pub(crate) use croft_software_formats::{
-    agent_lane, agents, ansi_backend, archive, code_lens, dependencies, docx, emmet, file_ref,
-    fleet, hex, history, iterm2_inline, live_run, media, merge, merge_editor, notebook_kernel, pdf,
-    port_detect, pr_review, provenance, rewind, sheet, sqlite_view, svg, triggers, undo_rebase,
+    agent_lane, agents, ansi_backend, archive, code_lens, dependencies, doc_markdown, docx, emmet,
+    file_ref, fleet, hex, history, iterm2_inline, live_run, media, merge, merge_editor,
+    notebook_kernel, pdf, port_detect, pr_review, provenance, rewind, sheet, sqlite_view, svg,
+    triggers, undo_rebase,
 };
 pub(crate) use croft_software_lang::{
     agent_approval, ansi_text, codeql_ast, codeql_db, codeql_evallog, codeql_model, codeql_query,

@@ -1907,7 +1907,7 @@ impl App {
         let mut died = false;
         for event in events {
             match event {
-                crate::pair_host::PairEvent::Commentary(text) => {
+                crate::pair::PairEvent::Commentary(text) => {
                     // The navigator's voice is its comment boxes: prose
                     // accumulates and lands as one box when the turn ends.
                     if !text.trim().is_empty() {
@@ -1917,20 +1917,20 @@ impl App {
                         self.pair.commentary_buf.push_str(text.trim_end());
                     }
                 }
-                crate::pair_host::PairEvent::Thinking(text) => {
+                crate::pair::PairEvent::Thinking(text) => {
                     if let Some(popup) = self.thinking_popup.as_mut() {
                         popup.set_text(&text);
                     }
                     self.pair.thinking = text;
                 }
-                crate::pair_host::PairEvent::NoteAdded { file, row, body } => {
+                crate::pair::PairEvent::NoteAdded { file, row, body } => {
                     let snippet: String = body.chars().take(60).collect();
                     self.status = format!("{name} commented on {file}:{}: {snippet}", row + 1);
                     self.pair.notes_this_turn += 1;
                     self.pair.noted_files.insert(file.clone());
                     self.pair.last_noted_file = Some(file);
                 }
-                crate::pair_host::PairEvent::TurnDone { cancelled, failed } => {
+                crate::pair::PairEvent::TurnDone { cancelled, failed } => {
                     let mut notes = std::mem::take(&mut self.pair.notes_this_turn);
                     let mut files = std::mem::take(&mut self.pair.noted_files);
                     let file = self.pair.last_noted_file.take();
@@ -2026,7 +2026,7 @@ impl App {
                         format!("{name} finished its turn")
                     };
                 }
-                crate::pair_host::PairEvent::Died(reason) => {
+                crate::pair::PairEvent::Died(reason) => {
                     self.status = format!("Navigator: {reason}");
                     died = true;
                 }
@@ -4204,7 +4204,7 @@ impl App {
     ) -> Result<AgentLaneTexts, String> {
         let path = &row.path;
         let encoding = encoding.unwrap_or_else(|| {
-            crate::file_encoding::declared_for(path, &crate::editorconfig::for_file(path))
+            crate::file_encoding::declared_for(path, crate::editorconfig::for_file(path).charset)
                 .map_or(encoding_rs::UTF_8, |c| c.encoding)
         });
         if std::fs::metadata(path).is_ok_and(|m| m.len() > crate::agent_lane::MAX_HASH_BYTES) {

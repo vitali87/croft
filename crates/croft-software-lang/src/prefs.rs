@@ -350,6 +350,20 @@ impl Default for IndentPrefs {
     }
 }
 
+/// Whether croft loads GitHub code scanning results by itself (#577): the
+/// `code_scanning` setting. `On` loads the current branch's analyses, and
+/// again whenever the branch changes; `Prompt` says they are there and
+/// waits for "SARIF: Load Code Scanning Results"; `Off` (the default) never
+/// calls GitHub unasked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeScanningMode {
+    #[default]
+    Off,
+    On,
+    Prompt,
+}
+
 /// The on-disk preferences document. New fields must default so an older
 /// config still parses; `#[serde(default)]` covers that.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -701,7 +715,7 @@ pub struct Prefs {
     /// branch change, or `"prompt"` to say so and wait. User layers only:
     /// a repository must not decide that croft calls GitHub for it.
     #[serde(default)]
-    pub code_scanning: crate::sarif::github::CodeScanningMode,
+    pub code_scanning: CodeScanningMode,
     /// The agent a new worktree lane starts in its pane (#348): the name of
     /// an `agents.json` row (built in: claude, codex, aider, gemini), whose
     /// `launch` line is typed into the lane's fresh shell. Unset, a lane
@@ -1470,7 +1484,7 @@ fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
     let Some(text) = crate::config_layers::read_layer_file(path, &mut Vec::new()) else {
         return Ok(());
     };
-    let Some(edited) = crate::settings_editor::remove_from_list(&text, "mcp_consented", ext_id)
+    let Some(edited) = crate::layer_file::remove_from_list(&text, "mcp_consented", ext_id)
         .map_err(anyhow::Error::msg)
         .with_context(|| format!("editing {}", path.display()))?
     else {
@@ -1791,6 +1805,16 @@ mod tests {
         let mut keys: Vec<String> = doc.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         keys
+    }
+
+    /// #577: code scanning results load by themselves only when asked to.
+    #[test]
+    fn code_scanning_is_off_unless_set() {
+        assert_eq!(
+            serde_json::from_str::<CodeScanningMode>("\"prompt\"").unwrap(),
+            CodeScanningMode::Prompt
+        );
+        assert_eq!(CodeScanningMode::default(), CodeScanningMode::Off);
     }
 
     /// #1617: the first save writes only changed top-level or nested fields so

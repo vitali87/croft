@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+use crate::log_file;
 use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::log_file;
 
 /// How croft obtains a server it manages itself. Each variant maps to one
 /// ecosystem installer. `version` pins an exact release for reproducibility;

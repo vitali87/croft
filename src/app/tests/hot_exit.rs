@@ -708,7 +708,7 @@ fn hot_exit_backup_write_settle_dedup_clean_and_permissions() {
     settle_hot_exit(&mut app);
     assert!(hot_exit_files(cache.path(), tmp.path()).is_empty());
     assert!(
-        !crate::hot_exit::workspace_dir(cache.path(), tmp.path()).exists(),
+        !crate::paths::workspace_dir(cache.path(), tmp.path()).exists(),
         "clean buffer creates not even the directory"
     );
 
@@ -1179,7 +1179,7 @@ fn hot_exit_retries_failed_writes_and_keeps_old_backup_until_rewrite_lands() {
     {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
-        let dir = crate::hot_exit::workspace_dir(cache.path(), tmp.path());
+        let dir = crate::paths::workspace_dir(cache.path(), tmp.path());
         let empty = dir.join("999999999.json");
         crate::hot_exit::Backup {
             workspace_root: tmp.path().to_path_buf(),
@@ -1264,7 +1264,7 @@ fn hot_exit_reports_unremovable_backups_at_settle_and_quit() {
 fn hot_exit_handles_corrupt_backups_fresh_vs_expired() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let dir = crate::hot_exit::workspace_dir(cache.path(), tmp.path());
+    let dir = crate::paths::workspace_dir(cache.path(), tmp.path());
     std::fs::create_dir_all(&dir).unwrap();
     let corrupt = dir.join("999999999.json");
     std::fs::write(&corrupt, "{\"workspace_root\": \"/tm").unwrap();

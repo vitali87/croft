@@ -1461,7 +1461,7 @@ struct Built {
     seen: Seen,
     /// The shell App::new started, which the quiet child replaced.
     shell: PtyTerminal,
-    _cache: crate::session_state::CacheDirForThisTestThread,
+    _cache: crate::paths::CacheDirForThisTestThread,
     _tmp: tempfile::TempDir,
 }
 
@@ -1488,7 +1488,7 @@ fn build(ctx: &Context) -> Built {
         repository(&root);
     }
     // croft's cache (scrollback dumps, sessions) goes beside it, not home.
-    let cache = crate::session_state::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
+    let cache = crate::paths::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
     let mut app = App::new(root.clone()).unwrap();
     super::golden::without_user_files(&mut app, &tmp.path().join("config"));
     app.lsp.manager = None;

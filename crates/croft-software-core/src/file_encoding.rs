@@ -113,7 +113,7 @@ fn remembered_file() -> Option<PathBuf> {
     if crate::in_test_harness() {
         return None;
     }
-    Some(crate::session_state::dirs_cache_croft().join("encodings.json"))
+    Some(crate::paths::dirs_cache_croft().join("encodings.json"))
 }
 
 fn load_remembered() -> BTreeMap<PathBuf, &'static Encoding> {
@@ -150,7 +150,7 @@ pub fn remember(path: &Path, enc: &'static Encoding) {
     };
     let names: BTreeMap<&PathBuf, &str> = map.iter().map(|(p, e)| (p, e.name())).collect();
     if let Ok(json) = serde_json::to_string(&names) {
-        let _ = crate::session_state::write_private_atomically(&file, json.as_bytes());
+        let _ = crate::private_file::write_private_atomically(&file, json.as_bytes());
     }
 }
 
@@ -160,14 +160,14 @@ fn remembered(path: &Path) -> Option<&'static Encoding> {
 }
 
 /// The encoding to decode `path` in when its bytes carry no BOM, or `None`
-/// for plain UTF-8. `editorconfig` is the file's resolved `.editorconfig`.
-pub fn declared_for(path: &Path, editorconfig: &crate::editorconfig::Props) -> Option<Charset> {
+/// for plain UTF-8. `editorconfig` is the charset its `.editorconfig` asks for.
+pub fn declared_for(path: &Path, editorconfig: Option<Charset>) -> Option<Charset> {
     remembered(path)
         .map(|encoding| Charset {
             encoding,
             bom: false,
         })
-        .or(editorconfig.charset)
+        .or(editorconfig)
         .or_else(|| workspace_default(path))
         .or_else(|| workspace_default(&key(path)))
 }
@@ -213,25 +213,6 @@ pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         opts.custom_flags(libc::O_NONBLOCK);
     }
     read_regular_text_file(opts.open(path)?)
-}
-
-/// A file's text decoded the way the editor decodes it on open (a byte-order
-/// mark first, else the remembered, `.editorconfig` or default encoding,
-/// else UTF-8), for a list that only quotes lines of it. `None` for what the
-/// editor would not open as text: over `MAX_FILE_BYTES`, unreadable or binary.
-pub fn read_text_for_listing(path: &Path) -> Option<String> {
-    let bytes = read_regular_text_bytes(path).ok()?;
-    let enc = match encoding_rs::Encoding::for_bom(&bytes) {
-        Some((enc, _)) => enc,
-        None => {
-            if is_binary(&bytes) {
-                return None;
-            }
-            declared_for(path, &crate::editorconfig::for_file(path))
-                .map_or(encoding_rs::UTF_8, |c| c.encoding)
-        }
-    };
-    Some(enc.decode(&bytes).0.into_owned())
 }
 
 pub fn is_binary(data: &[u8]) -> bool {
@@ -294,8 +275,7 @@ mod tests {
         let inner = root.join("legacy");
         set_workspace_default(&root, parse("shiftjis"));
         set_workspace_default(&inner, parse("windows1252"));
-        let none = crate::editorconfig::Props::default();
-        let name = |p: &Path| declared_for(p, &none).map(|c| c.encoding.name());
+        let name = |p: &Path| declared_for(p, None).map(|c| c.encoding.name());
         assert_eq!(name(&root.join("a.txt")), Some("Shift_JIS"));
         assert_eq!(name(&inner.join("b.txt")), Some("windows-1252"));
         assert_eq!(name(Path::new("/elsewhere/c.txt")), None);
@@ -311,22 +291,15 @@ mod tests {
         let file = dir.path().join("notes.txt");
         std::fs::write(&file, b"x").unwrap();
         set_workspace_default(dir.path(), parse("koi8r"));
-        let ec = crate::editorconfig::Props {
-            charset: parse("latin1"),
-            ..Default::default()
-        };
+        let latin1 = parse("latin1");
         assert_eq!(
-            declared_for(&file, &ec).unwrap().encoding.name(),
+            declared_for(&file, latin1).unwrap().encoding.name(),
             "windows-1252"
         );
-        let none = crate::editorconfig::Props::default();
-        assert_eq!(
-            declared_for(&file, &none).unwrap().encoding.name(),
-            "KOI8-R"
-        );
+        assert_eq!(declared_for(&file, None).unwrap().encoding.name(), "KOI8-R");
         remember(&file, encoding_rs::SHIFT_JIS);
         assert_eq!(
-            declared_for(&file, &ec).unwrap().encoding.name(),
+            declared_for(&file, latin1).unwrap().encoding.name(),
             "Shift_JIS"
         );
         set_workspace_default(dir.path(), None);
