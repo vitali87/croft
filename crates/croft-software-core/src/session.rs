@@ -300,7 +300,8 @@ pub struct PairTuning {
     /// Reply cap in tokens (`max_tokens`), for reasoning models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
-    /// `reasoning_effort` sent on the OpenAI wire ("low", "high", ...);
+    /// The reasoning effort ("low", "high", ...), sent as `reasoning_effort`
+    /// on the OpenAI wire and as `output_config.effort` on the Anthropic wire;
     /// absent = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,

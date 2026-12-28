@@ -97,8 +97,10 @@ pub(super) fn turn_tuning() -> crate::session::PairTuning {
     TUNING.with_borrow(Clone::clone)
 }
 
-/// `reasoning_effort` for the OpenAI wire: `CROFT_PAIR_REASONING`, else the
-/// workspace record. None leaves the model's own default.
+/// The reasoning effort of this turn: `CROFT_PAIR_REASONING`, else the
+/// workspace record. It goes out as `reasoning_effort` on the OpenAI wire and
+/// as `output_config.effort` on the Anthropic wire. None leaves the model's
+/// own default.
 fn reasoning_effort() -> Option<String> {
     std::env::var("CROFT_PAIR_REASONING")
         .ok()
@@ -183,6 +185,9 @@ pub fn request(api: Api, p: &RequestParams, messages: &[Value]) -> Request {
             }
             if let Some(v) = s.top_k {
                 body["top_k"] = json!(v);
+            }
+            if let Some(effort) = p.reasoning {
+                body["output_config"] = json!({ "effort": effort });
             }
             // No seed and no penalties: the Anthropic wire has neither.
             Request {

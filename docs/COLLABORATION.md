@@ -327,7 +327,7 @@ with the workspace) changes the ceiling: raise it for a slow local model, lower 
 connection is given up on sooner. There is no separate idle or first-token timeout yet.
 
 **Reasoning.** `croft pair --reasoning low|high|...` (or `CROFT_PAIR_REASONING`) sends `reasoning_effort` on the OpenAI
-wire; `low` answers faster and leaves more of the reply cap for the answer. It is recorded with the workspace.
+wire and `output_config.effort` on the Anthropic wire (a server that rejects that field needs it left unset); `low` answers faster and leaves more of the reply cap for the answer. It is recorded with the workspace.
 
 **Wires and sampling.** Each wire gets its own request, built in one place: the OpenAI wire (`/v1/chat/completions`)
 carries the system prompt as the first message and never a top-level `system`; the Anthropic wire (`/v1/messages`)

@@ -3227,6 +3227,22 @@ fn the_anthropic_body_keeps_system_top_level() {
     assert!(r.body.get("anthropic-version").is_none());
 }
 
+/// The reasoning effort goes out in each wire's own field, and only when set.
+#[test]
+fn the_reasoning_effort_uses_each_wires_own_field() {
+    let none = crate::session::PairTuning::default();
+    let mut p = params("S", &none);
+    let a = local::request(local::Api::Anthropic, &p, &convo()).body;
+    assert!(a.get("output_config").is_none());
+    p.reasoning = Some("low");
+    let a = local::request(local::Api::Anthropic, &p, &convo()).body;
+    assert_eq!(a["output_config"], json!({ "effort": "low" }));
+    assert!(a.get("reasoning_effort").is_none() && a.get("thinking").is_none());
+    let o = local::request(local::Api::OpenAi, &p, &convo()).body;
+    assert_eq!(o["reasoning_effort"], "low");
+    assert!(o.get("output_config").is_none());
+}
+
 /// A system message already in the conversation wins; there is exactly one
 /// system prompt on either wire.
 #[test]
