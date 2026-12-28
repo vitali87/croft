@@ -6,19 +6,23 @@ use super::*;
 
 /// `base`, or `base-2`, `base-3` and so on: the first folder that this call
 /// creates. Creating it is what claims it, so two croft windows starting the
-/// same query in the same second never share one. Where no folder can be made,
-/// the run reports why when it needs it.
-fn claim_dir(base: &Path) -> PathBuf {
+/// same query in the same second never share one.
+fn claim_dir(base: &Path) -> std::io::Result<PathBuf> {
     if let Some(parent) = base.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let mut dir = base.to_path_buf();
     let mut n = 1;
-    while std::fs::create_dir(&dir).is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
-        n += 1;
-        dir = PathBuf::from(format!("{}-{n}", base.display()));
+    loop {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                dir = PathBuf::from(format!("{}-{n}", base.display()));
+            }
+            Err(e) => return Err(e),
+        }
     }
-    dir
 }
 
 impl App {
@@ -146,7 +150,15 @@ impl App {
         // Runs of a pack start back to back, so two queries of the same
         // name can start within the same second; each keeps its own folder.
         let base = Self::codeql_results_dir().join(format!("{started}-{stem}"));
-        let dir = claim_dir(&base);
+        let dir = match claim_dir(&base) {
+            Ok(dir) => dir,
+            // The history tells runs apart by their folders, so a run with
+            // none of its own does not start.
+            Err(e) => {
+                self.status = format!("Could not make a folder for the CodeQL results: {e}");
+                return;
+            }
+        };
         let kind = match mode {
             CodeqlRunMode::Quick(_) => Output::Table,
             CodeqlRunMode::Pack => Output::Sarif,
@@ -478,28 +490,19 @@ impl App {
         seconds: u64,
     ) {
         use crate::codeql_query::{History, RunStatus};
+        // This run's own, so its outcome shows even when its entry is gone:
+        // another croft window can save the history without it.
+        let output = self.codeql_jobs.run_output.clone();
+        let name = self.codeql_jobs.run_name.clone();
         let mut history = History::load(&Self::codeql_history_path());
-        // It may have been removed meanwhile.
-        let run = &self.codeql_jobs.run_output;
-        let Some(entry) = history.entries.iter_mut().find(|e| e.output == *run) else {
-            return;
-        };
-        entry.status = status.clone();
-        entry.seconds = seconds;
-        entry.results = (status == RunStatus::Succeeded)
-            .then(|| crate::codeql_query::count_results(&entry.output))
-            .flatten();
-        let output = entry.output.clone();
-        // A published pack's run names the pack by its reference.
-        let name = match entry.query.is_relative() {
-            true => entry.query.display().to_string(),
-            false => entry
-                .query
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        };
-        let _ = history.save(&Self::codeql_history_path());
+        if let Some(entry) = history.entries.iter_mut().find(|e| e.output == output) {
+            entry.status = status.clone();
+            entry.seconds = seconds;
+            entry.results = (status == RunStatus::Succeeded)
+                .then(|| crate::codeql_query::count_results(&output))
+                .flatten();
+            let _ = history.save(&Self::codeql_history_path());
+        }
         self.refresh_codeql_history();
         match status {
             RunStatus::Failed(why) => self.status = format!("{name} failed: {why}"),
@@ -530,10 +533,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("results/1700-find");
         let claimed: std::collections::BTreeSet<PathBuf> = std::thread::scope(|s| {
-            let runs: Vec<_> = (0..8).map(|_| s.spawn(|| claim_dir(&base))).collect();
+            let runs: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| claim_dir(&base).unwrap()))
+                .collect();
             runs.into_iter().map(|r| r.join().unwrap()).collect()
         });
         assert_eq!(claimed.len(), 8, "{claimed:?}");
         assert!(claimed.contains(&base) && claimed.iter().all(|d| d.is_dir()));
+
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(claim_dir(&file.join("results/1700-find")).is_err());
     }
 }
