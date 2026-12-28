@@ -303,11 +303,11 @@ pub fn origin(provision: &Provision) -> String {
             bin_path,
             ..
         } => {
-            let program = bin_path.unwrap_or(bin);
-            match target_entry(targets, std::env::consts::OS, std::env::consts::ARCH) {
-                Some((_, url)) => (program, url.to_string()),
-                None => return format!("{program} from your PATH"),
-            }
+            let from = target_entry(targets, std::env::consts::OS, std::env::consts::ARCH);
+            (
+                bin_path.unwrap_or(bin),
+                from.map_or(String::new(), |(_, url)| url.to_string()),
+            )
         }
     };
     let termux = match provision {
@@ -316,6 +316,7 @@ pub fn origin(provision: &Provision) -> String {
     };
     match termux.filter(|_| cfg!(target_os = "android")) {
         Some(package) => format!("{program} from your PATH or the Termux package {package}"),
+        None if from.is_empty() => format!("{program} from your PATH"),
         None => format!("{program} from your PATH or {from}"),
     }
 }
