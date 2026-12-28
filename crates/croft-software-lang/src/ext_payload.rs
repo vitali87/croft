@@ -9,6 +9,8 @@
 //! the manifest names, in the folder of that very manifest, whose sha256 the
 //! hash is from. So writing the manifest is what switches programs, and an
 //! install that fails or is interrupted leaves the installed one as it was.
+//! The folder of a replaced program goes once nothing runs from it: whoever
+//! runs one [says so](in_use) with a lock.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,6 +71,10 @@ pub fn hold(store: &Path, id: &str) -> Result<std::fs::File> {
 /// The file beside a program croft unpacked with the sha256 of the archive it is
 /// from.
 const PAYLOAD_NOTE: &str = ".croft-payload";
+
+/// The file that marks a folder whose program was replaced while it ran, to be
+/// deleted later.
+const REPLACED_NOTE: &str = ".croft-replaced";
 
 /// What a consent to run the extension `id` is about: the sha256 of its
 /// manifest, and with a program that croft unpacked, one of that and the archive
@@ -137,10 +143,11 @@ pub fn install(
         "the archive for '{id}' {version} holds no {program:?}"
     );
     crate::lsp::install::set_executable(&unpacked)?;
-    let note = staged.0.join(PAYLOAD_NOTE);
-    std::fs::write(&note, &payload.sha256).with_context(|| format!("writing {note:?}"))?;
 
     let held = hold(store, id)?;
+    // Only a folder with a note is ever swept, and that is done under this lock.
+    let note = staged.0.join(PAYLOAD_NOTE);
+    std::fs::write(&note, &payload.sha256).with_context(|| format!("writing {note:?}"))?;
     let dir = payload_dir(store, id, version, &crate::net::sha256_hex(body));
     // The same manifest again is a repair: the old folder steps aside until the
     // install is done. A program running from it keeps its file.
@@ -175,13 +182,12 @@ pub struct Placed {
 }
 
 impl Placed {
-    /// Settle on the new version. Returns its program's path.
+    /// Settle on the new version, whose manifest is written. Returns its
+    /// program's path.
     pub fn keep(mut self) -> PathBuf {
-        if let Some(aside) = self.aside.take() {
-            let _ = std::fs::remove_dir_all(aside);
-        }
-        // Nothing is left for `drop` to undo.
-        self.dir = PathBuf::new();
+        self.aside = None;
+        // With no folder set, nothing is left for `drop` to undo.
+        sweep(&std::mem::take(&mut self.dir), false);
         std::mem::take(&mut self.program)
     }
 }
@@ -204,6 +210,48 @@ impl Drop for Placed {
             }
         }
     }
+}
+
+/// Delete the other programs beside the folder `current`, but for those that are
+/// running: they are marked, and go when this is called again. With
+/// `only_marked`, no other is looked at. Called while the extension is
+/// [held](hold), so none starts meanwhile. What cannot be deleted is left.
+fn sweep(current: &Path, only_marked: bool) {
+    let beside = current.parent().and_then(|home| home.read_dir().ok());
+    for entry in beside.into_iter().flatten().flatten() {
+        let dir = entry.path();
+        if dir == current || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let marked = dir.join(REPLACED_NOTE);
+        if only_marked && !marked.exists() {
+            continue;
+        }
+        let note = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join(PAYLOAD_NOTE));
+        // Without a note, it is still being unpacked.
+        let Ok(note) = note else { continue };
+        let _ = match note.try_lock() {
+            Ok(()) => std::fs::remove_dir_all(&dir),
+            Err(_) => std::fs::write(&marked, ""),
+        };
+    }
+}
+
+/// Keep the folder of `manifest`'s program for as long as the result lives, for
+/// one that is about to start from it, and delete those it replaced that no
+/// longer run. Called while the extension is [held](hold).
+pub fn in_use(store: &Path, manifest: &ExtensionManifest, sha256: &str) -> Result<std::fs::File> {
+    let (version, _) = named_program(manifest)?;
+    let dir = payload_dir(store, &manifest.id, version, sha256);
+    let path = dir.join(PAYLOAD_NOTE);
+    let note = std::fs::File::open(&path).with_context(|| format!("opening {path:?}"))?;
+    note.try_lock_shared()
+        .with_context(|| format!("locking {path:?}"))?;
+    sweep(&dir, true);
+    Ok(note)
 }
 
 /// The program to run for `manifest`, whose text has this `sha256`: the file it names
@@ -502,6 +550,52 @@ mod tests {
         drop(placed);
         assert_eq!(runs(&old), b"one");
         assert!(program(store.path(), &new).is_err());
+    }
+
+    /// An upgrade deletes the old program's folder, unless it is running: then it
+    /// goes with the first start after that.
+    #[test]
+    fn a_replaced_program_goes_once_it_no_longer_runs() {
+        let store = tempfile::tempdir().unwrap();
+        let (payload, bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
+        let add = |version| {
+            install(store.path(), &source(version), &payload, &bytes)
+                .unwrap()
+                .keep()
+        };
+        let run = |version| {
+            let source = source(version);
+            let manifest = crate::ext_manifest::parse(&source).unwrap();
+            let sha256 = crate::net::sha256_hex(source.as_bytes());
+            super::in_use(store.path(), &manifest, &sha256).unwrap()
+        };
+        let there = || names_in(&store.path().join("sqlite"));
+        add("1.0.0");
+        add("1.1.0");
+        assert_eq!(there(), [folder("1.1.0")]);
+
+        // Another folder is not croft's to judge while it is being unpacked.
+        let unpacking = store.path().join("sqlite/.unpack-1-1");
+        std::fs::create_dir(&unpacking).unwrap();
+        let (one, two) = (run("1.1.0"), run("1.1.0"));
+        add("1.2.0");
+        assert!(unpacking.exists());
+        std::fs::remove_dir(&unpacking).unwrap();
+        assert_eq!(there(), [folder("1.1.0"), folder("1.2.0")]);
+        assert!(program(store.path(), &source("1.1.0")).is_ok());
+        drop(one);
+        let new = run("1.2.0");
+        assert_eq!(there().len(), 2, "another croft still runs it");
+        drop(two);
+        run("1.2.0");
+        assert_eq!(there(), [folder("1.2.0")]);
+
+        // A repair under a running program leaves it its files too.
+        add("1.2.0");
+        assert_eq!(there().len(), 2);
+        drop(new);
+        run("1.2.0");
+        assert_eq!(there(), [folder("1.2.0")]);
     }
 
     #[test]
