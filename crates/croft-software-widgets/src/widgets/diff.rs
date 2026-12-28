@@ -633,8 +633,6 @@ impl DiffData {
                         || line == "+++"
                         || line.starts_with("new file mode")
                         || line.starts_with("deleted file mode")
-                        || line.starts_with("old mode")
-                        || line.starts_with("new mode")
                         || line.starts_with("similarity index")
                         || line.starts_with("dissimilarity index")
                         || line.starts_with("rename from")
@@ -644,6 +642,8 @@ impl DiffData {
             {
                 // Header / metadata noise — skip; the `diff --git` line
                 // already names the file pair.
+                // `old mode` / `new mode` stay: for a file whose executable
+                // bit alone changed they are the whole change (#3264).
                 continue;
             } else if !in_header
                 && parents == 1
@@ -3242,6 +3242,23 @@ diff --git a/a.py b/a.py
         // Find in diff reports a hit in a meta banner once, not twice.
         let header_hits = d.find_matches("Double f41", SearchOpts::default());
         assert_eq!(header_hits.len(), 1);
+    }
+
+    /// #3264: a commit that only flips the executable bit has no hunk, so
+    /// its mode lines are what there is to see.
+    #[test]
+    fn a_mode_only_change_keeps_its_mode_lines_as_unnumbered_rows() {
+        let raw = concat!(
+            "commit abcdef0\n\n    Make it run\n\n",
+            "diff --git a/run.sh b/run.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+        );
+        let d = DiffData::build_side_by_side_from_git_text("commit abcdef0".into(), raw);
+        for line in ["old mode 100644", "new mode 100755"] {
+            let row = d.right_lines.iter().position(|l| l == line).expect(line);
+            assert_eq!(d.right_line_number(row), None);
+        }
     }
 
     /// #964: when lines are inserted at the top of a file, old and new line

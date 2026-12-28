@@ -356,27 +356,8 @@ pub fn render_workspace_symbols(
         return;
     }
 
-    let query_style = Style::default()
-        .fg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::BOLD);
-    let caret_style = Style::default()
-        .fg(theme.ui(picker_colours::BODY))
-        .bg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::SLOW_BLINK);
-    let selected_style = query_style.bg(theme.ui(picker_colours::SELECTION));
-    let mut prompt = vec![Span::styled(
-        "# ",
-        Style::default().fg(theme.ui(picker_colours::PROMPT)),
-    )];
-    prompt.extend(picker_query::spans(
-        &picker.query,
-        picker.cursor,
-        picker.anchor,
-        query_style,
-        selected_style,
-        caret_style,
-    ));
-    let prompt_line = Line::from(prompt);
+    let prompt_line =
+        picker_query::prompt("# ", &picker.query, picker.cursor, picker.anchor, theme);
     Widget::render(
         Paragraph::new(prompt_line),
         Rect {

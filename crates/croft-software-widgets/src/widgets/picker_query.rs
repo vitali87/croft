@@ -10,8 +10,14 @@
 //! select or clear the whole query (#3283).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::{style::Style, text::Span};
+use ratatui::{
+    style::{Modifier, Style},
+    text::{Line, Span},
+};
 use std::ops::Range;
+
+use crate::theme::Theme;
+use crate::widgets::picker_colours;
 
 /// The byte offset of character `char_idx` in `query`, or its length when
 /// `char_idx` is at or past the end.
@@ -204,9 +210,31 @@ fn move_caret(
     }
 }
 
+/// The prompt row of a boxed picker: its `glyph`, then the query.
+pub fn prompt(
+    glyph: &'static str,
+    query: &str,
+    caret: usize,
+    anchor: Option<usize>,
+    theme: Theme,
+) -> Line<'static> {
+    let text = Style::default()
+        .fg(theme.ui(picker_colours::TEXT))
+        .add_modifier(Modifier::BOLD);
+    let caret_style = Style::default()
+        .fg(theme.ui(picker_colours::BODY))
+        .bg(theme.ui(picker_colours::TEXT))
+        .add_modifier(Modifier::SLOW_BLINK);
+    let selected = text.bg(theme.ui(picker_colours::SELECTION));
+    let glyph_style = Style::default().fg(theme.ui(picker_colours::PROMPT));
+    let mut line = vec![Span::styled(glyph, glyph_style)];
+    line.extend(spans(query, caret, anchor, text, selected, caret_style));
+    Line::from(line)
+}
+
 /// The query as a boxed popup draws it: the selection on `selected`'s
 /// background, and the caret as a painted block (a space past the end).
-pub fn spans(
+fn spans(
     query: &str,
     caret: usize,
     anchor: Option<usize>,
@@ -214,13 +242,15 @@ pub fn spans(
     selected: Style,
     caret_style: Style,
 ) -> Vec<Span<'static>> {
-    let caret = caret.min(char_count(query));
+    // Counted once: a pasted query can be long, and this runs every redraw.
+    let len = char_count(query);
+    let caret = caret.min(len);
     let range = selection(query, caret, anchor).unwrap_or(0..0);
     let mut out: Vec<Span<'static>> = Vec::new();
     let mut run = String::new();
     let mut run_style = text;
     for (i, c) in query.chars().chain(std::iter::once(' ')).enumerate() {
-        if i == char_count(query) && i != caret {
+        if i == len && i != caret {
             break;
         }
         let style = if i == caret {
