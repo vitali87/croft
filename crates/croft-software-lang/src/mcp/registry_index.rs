@@ -413,9 +413,8 @@ fn cached_entry(id: &str) -> Result<IndexEntry> {
 
 /// Install a remote index entry into `extensions_dir`: fetch its manifest and
 /// its program, if it has one, and verify both against the signed index.
-pub fn install_remote_in(extensions_dir: &Path, id: &str) -> Result<PathBuf> {
+pub fn install_remote_in(extensions_dir: &Path, id: &str, was_disabled: bool) -> Result<PathBuf> {
     let entry = cached_entry(id)?;
-    let was_disabled = catalog::is_disabled(extensions_dir, id);
     let body = http_get(&entry.manifest_url)?;
     let store = ext_payload::store_dir()?;
     install_entry(

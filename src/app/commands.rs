@@ -271,10 +271,13 @@ impl App {
     /// the main loop and its row says so meanwhile (#3095).
     fn add_extension(&mut self, id: String) {
         let dir = self.extensions_dir();
+        // Now, not once the download is under way: one that is disabled in
+        // another window from here on stays so.
+        let was_disabled = crate::mcp::catalog::is_disabled(&dir, &id);
         let add = {
             let id = id.clone();
             move || {
-                crate::mcp::catalog::install_in(&dir, &id)
+                crate::mcp::catalog::install_in(&dir, &id, was_disabled)
                     .map(|_| ())
                     .map_err(|e| format!("{e:#}"))
             }

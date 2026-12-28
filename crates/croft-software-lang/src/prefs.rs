@@ -1047,15 +1047,20 @@ pub(crate) fn writing(path: &Path) -> Result<Writing> {
 /// Change the settings under `config_dir` as they are now: a list is saved
 /// whole, so it is read and written under one lock. `change` says whether it
 /// changed anything; when it did not, nothing is written.
-fn update_in(config_dir: &Path, change: impl FnOnce(&mut Prefs) -> bool) -> Result<()> {
+fn update_in(config_dir: &Path, change: impl Fn(&mut Prefs) -> bool) -> Result<()> {
     let path = prefs_file_in(config_dir);
+    // There has to be a folder to lock. It is made only for a change that
+    // would be written.
+    if let Some(dir) = path.parent().filter(|dir| !dir.exists()) {
+        if !change(&mut Prefs::default()) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     let writing = writing(&path)?;
     let mut prefs = Prefs::load_for_update(&path)?;
     if !change(&mut prefs) {
         return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     prefs.save_held(&path, &writing)
 }
@@ -2306,6 +2311,26 @@ mod tests {
         assert_eq!(prefs.disabled_extensions.len(), 40);
         assert_eq!(prefs.mcp_consented.len(), 40);
         assert!(prefs.tour_done);
+    }
+
+    /// The first change makes the settings folder before it reads anything, so
+    /// there is one to lock, and a change that alters nothing makes none.
+    #[test]
+    fn a_change_locks_a_settings_folder_that_was_not_there() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("croft");
+        set_extension_disabled_in(&dir, "codeql", false).unwrap();
+        assert!(!dir.exists());
+        let locked = std::cell::Cell::new(false);
+        update_in(&dir, |prefs| {
+            // The last call is the one whose result is saved.
+            locked.set(std::fs::File::open(&dir).is_ok_and(|other| other.try_lock().is_err()));
+            prefs.disabled_extensions.insert(String::from("codeql"))
+        })
+        .unwrap();
+        assert!(locked.get(), "another croft waits from the read on");
+        let saved = Prefs::load(&dir.join("config.json")).unwrap();
+        assert!(saved.disabled_extensions.contains("codeql"));
     }
 
     /// Another croft is a process of its own, such as `croft extension install`

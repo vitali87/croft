@@ -71,12 +71,12 @@ pub fn available() -> Vec<ExtensionSummary> {
 
 /// Write a catalog entry's manifest into `dir/<id>/extension.toml` — pure over
 /// the target dir, for hermetic testing.
-fn write_into(dir: &Path, id: &str) -> Result<PathBuf> {
+fn write_into(dir: &Path, id: &str, was_disabled: bool) -> Result<PathBuf> {
     let source = find_source(id).with_context(|| format!("no catalog entry '{id}'"))?;
     let _held = hold_now(dir)?;
     let body = source.as_bytes();
     let there = holds_already(dir, id, body)?;
-    crate::mcp::registry_index::put_manifest(dir, id, there, body, is_disabled(dir, id), None)
+    crate::mcp::registry_index::put_manifest(dir, id, there, body, was_disabled, None)
 }
 
 /// Whether the user's settings beside the extensions folder `dir` have `id`
@@ -108,11 +108,13 @@ pub(super) fn holds_already(dir: &Path, id: &str, body: &[u8]) -> Result<Option<
 /// embedded manifest into `extensions_dir` (the app's own, as for
 /// [`uninstall_in`]); a remote (signed-index) entry is fetched and its sha256
 /// verified against the index before it is written there. Either way it loads like any installed extension on next refresh.
-pub fn install_in(extensions_dir: &Path, id: &str) -> Result<PathBuf> {
+/// `was_disabled` is whether it was disabled ([`is_disabled`]) when the user
+/// asked for it, which turns it on.
+pub fn install_in(extensions_dir: &Path, id: &str, was_disabled: bool) -> Result<PathBuf> {
     if find_source(id).is_some() {
-        write_into(extensions_dir, id)
+        write_into(extensions_dir, id, was_disabled)
     } else {
-        crate::mcp::registry_index::install_remote_in(extensions_dir, id)
+        crate::mcp::registry_index::install_remote_in(extensions_dir, id, was_disabled)
     }
 }
 
@@ -357,13 +359,13 @@ mod tests {
     fn install_writes_a_loadable_manifest_and_rejects_unknown() {
         let tmp = std::env::temp_dir().join(format!("croft-catalog-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let path = write_into(&tmp, "mcp-time").expect("writes the manifest");
+        let path = write_into(&tmp, "mcp-time", false).expect("writes the manifest");
         assert!(path.is_file());
         let m = manifest::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(m.id, "mcp-time");
         assert_eq!(m.mcp_servers.len(), 1);
         assert_eq!(m.commands.len(), 1);
-        assert!(write_into(&tmp, "no-such-entry").is_err());
+        assert!(write_into(&tmp, "no-such-entry", false).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -372,13 +374,13 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("croft-catalog-rm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         // Install then uninstall round-trips the manifest dir off disk.
-        let path = write_into(&tmp, "mcp-time").expect("writes the manifest");
+        let path = write_into(&tmp, "mcp-time", false).expect("writes the manifest");
         assert!(path.is_file());
         remove_from(&tmp, Path::new("/nonexistent"), "mcp-time", None)
             .expect("uninstalls the catalog entry");
         assert!(!tmp.join("mcp-time").exists(), "manifest dir must be gone");
         // A file the user put beside the manifest stays, and so its dir.
-        write_into(&tmp, "mcp-time").unwrap();
+        write_into(&tmp, "mcp-time", false).unwrap();
         std::fs::write(tmp.join("mcp-time/notes.md"), "mine").unwrap();
         remove_from(&tmp, Path::new("/nonexistent"), "mcp-time", None)
             .expect("uninstalls the catalog entry");
@@ -388,21 +390,21 @@ mod tests {
             "the user's file stays"
         );
         // One installed over the one that was confirmed stays.
-        let path = write_into(&tmp, "mcp-time").unwrap();
+        let path = write_into(&tmp, "mcp-time", false).unwrap();
         let seen = Some("0".repeat(64));
         let why = remove_from(&tmp, Path::new("/nonexistent"), "mcp-time", seen.as_deref());
         assert!(why.unwrap_err().to_string().contains("replaced"));
         assert!(path.is_file());
         // Once edited it is the user's: neither removed nor replaced.
-        let path = write_into(&tmp, "mcp-time").unwrap();
+        let path = write_into(&tmp, "mcp-time", false).unwrap();
         std::fs::write(&path, "# mine").unwrap();
         assert!(remove_from(&tmp, Path::new("/nonexistent"), "mcp-time", None).is_err());
-        assert!(write_into(&tmp, "mcp-time").is_err());
+        assert!(write_into(&tmp, "mcp-time", false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine");
         // One that cannot be read is not taken for missing.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let why = write_into(&tmp, "mcp-time").unwrap_err().to_string();
+        let why = write_into(&tmp, "mcp-time", false).unwrap_err().to_string();
         assert!(why.contains("reading"), "{why}");
         // A user-dropped (non-catalog) extension is the user's file: refuse it,
         // and leave any such dir untouched.
@@ -441,17 +443,17 @@ mod tests {
         // A write that fails leaves the older one croft's to manage.
         let blocked = format!("mcp-time/.extension.toml.tmp{}", std::process::id());
         std::fs::create_dir(dir.join(&blocked)).unwrap();
-        write_into(&dir, "mcp-time").unwrap_err();
+        write_into(&dir, "mcp-time", false).unwrap_err();
         std::fs::remove_dir(dir.join(&blocked)).unwrap();
         assert!(is_removable(&dir, "mcp-time"));
         crate::prefs::save_mcp_consent_in(config.path(), "mcp-time", &sha256).unwrap();
         assert!(trusted("older") && !trusted("newer"));
-        write_into(&dir, "mcp-time").unwrap();
+        write_into(&dir, "mcp-time", false).unwrap();
         assert!(!consented());
         assert!(trusted("older") && !trusted("newer"), "nor its tools");
         assert!(has_install_note(&dir, "mcp-time"));
         crate::prefs::save_mcp_consent_in(config.path(), "mcp-time", "sum").unwrap();
-        write_into(&dir, "mcp-time").unwrap();
+        write_into(&dir, "mcp-time", false).unwrap();
         assert!(consented(), "the same manifest again keeps it");
     }
 
