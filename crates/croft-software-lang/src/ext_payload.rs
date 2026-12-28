@@ -193,8 +193,12 @@ impl Drop for Placed {
             return;
         }
         // The program that comes back is not the one a start may just have
-        // checked. Without the lock it still has to come back.
-        let _held = (self.dir.parent().and_then(Path::parent)).and_then(|store| hold(store).ok());
+        // checked. Without the lock the new one stays: it is a verified program
+        // too, with an approval of its own.
+        let store = self.dir.parent().and_then(Path::parent);
+        let Some(_held) = store.and_then(|store| hold(store).ok()) else {
+            return;
+        };
         // Another install put its own there since, so nothing is left to undo.
         if inode(&self.dir).is_some_and(|there| Some(there) != self.inode) {
             if let Some(aside) = self.aside.take() {
@@ -386,6 +390,15 @@ mod tests {
         drop(undone);
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert_eq!(names_in(&store.path().join("held")).len(), 1);
+
+        // Without the lock nothing takes anything's place.
+        let (last, bytes) = payload_for_test(&[("run", b"three")]);
+        let undone = super::install(store.path(), &m, body.as_bytes(), &last, &bytes).unwrap();
+        let lock = store.path().join("programs.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        drop(undone);
+        assert_eq!(std::fs::read(&path).unwrap(), b"three");
     }
 
     #[test]
