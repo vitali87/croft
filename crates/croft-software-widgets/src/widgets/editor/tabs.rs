@@ -712,7 +712,8 @@ impl EditorTabs {
     pub fn scroll_tabs(&mut self, delta: isize) {
         let last = self.editors.len().saturating_sub(1);
         self.tab_strip.scroll = self.tab_strip.scroll.saturating_add_signed(delta).min(last);
-        self.tab_strip.revealed = Some((self.active, self.editors.len()));
+        let width = self.tab_strip.widths_scratch.get(self.active).copied();
+        self.tab_strip.revealed = Some((self.active, self.editors.len(), width.unwrap_or(0)));
     }
 
     /// Full filesystem path for a tab, used as the hover tooltip that
@@ -1697,10 +1698,11 @@ pub(super) struct TabStripState {
     /// there are more of them than fit (wheel over the strip, or the active
     /// tab changing).
     scroll: usize,
-    /// The `(active, tab count)` the strip last scrolled itself to reveal, so
-    /// a wheel scroll away from the active tab is not undone on the next
-    /// frame.
-    revealed: Option<(usize, usize)>,
+    /// The `(active, tab count, active tab width)` the strip last scrolled
+    /// itself to reveal, so a wheel scroll away from the active tab is not
+    /// undone on the next frame. The width is in the key because a preview
+    /// tab reopened on another file keeps its slot but not its label.
+    revealed: Option<(usize, usize, usize)>,
     /// Cells at the strip's right end the app paints over (the Customize
     /// Layout icons); tabs stop short of them. Set before each render.
     reserved_right: u16,
@@ -2087,8 +2089,14 @@ impl Widget for &mut EditorTabs {
             }
             first
         };
-        if self.tab_strip.revealed != Some((active, n)) {
-            self.tab_strip.revealed = Some((active, n));
+        let active_width = self
+            .tab_strip
+            .widths_scratch
+            .get(active)
+            .copied()
+            .unwrap_or(0);
+        if self.tab_strip.revealed != Some((active, n, active_width)) {
+            self.tab_strip.revealed = Some((active, n, active_width));
             if active < self.tab_strip.scroll {
                 self.tab_strip.scroll = active;
             } else {

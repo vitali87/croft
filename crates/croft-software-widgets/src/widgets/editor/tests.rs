@@ -12445,6 +12445,38 @@ fn a_crowded_tab_strip_scrolls_and_stops_short_of_the_layout_icons() {
     assert!(visible(&tabs).contains(&11));
 }
 
+/// A preview tab at the end reopened on a file with a longer name keeps its
+/// slot, the active index and the tab count, but its label no longer fits:
+/// the strip scrolls so the active tab is still shown.
+#[test]
+fn a_preview_tab_reopened_on_a_longer_name_stays_in_view() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut tabs = EditorTabs::new();
+    for i in 0..8 {
+        let f = tmp.path().join(format!("file_{i:02}.txt"));
+        std::fs::write(&f, "x\n").unwrap();
+        tabs.open_pinned(&f).unwrap();
+    }
+    let short = tmp.path().join("a.txt");
+    std::fs::write(&short, "x\n").unwrap();
+    tabs.open_preview(&short).unwrap();
+    let long = tmp.path().join("a_longer_preview_name.hpp");
+    std::fs::write(&long, "x\n").unwrap();
+    let area = Rect::new(0, 0, 60, 10);
+    let draw = |tabs: &mut EditorTabs| {
+        tabs.set_tab_reserved_right(9);
+        let mut buf = Buffer::empty(area);
+        ratatui::widgets::Widget::render(&mut *tabs, area, &mut buf);
+    };
+    draw(&mut tabs);
+    let last = tabs.active_index();
+    assert!(tabs.tab_screen_x(last).is_some_and(|(_, w)| w > 0));
+    tabs.open_preview(&long).unwrap();
+    assert_eq!(tabs.active_index(), last);
+    draw(&mut tabs);
+    assert!(tabs.tab_screen_x(last).is_some_and(|(_, w)| w > 0));
+}
+
 /// `cursor_screen_pos` maps inside/scrolled-off positions and handles soft-wrap
 /// edge cases (blank line, EOL, wrap boundary, degenerate zero-width pane clamp).
 #[test]
