@@ -7,8 +7,9 @@
 use super::*;
 use crate::config_sync::SyncState;
 
-/// Fetches the bundle of an extension for a target triple.
-type Bundle<'a> = &'a dyn Fn(&str, &str) -> Result<Vec<u8>>;
+/// Fetches the bundle of an extension for a target triple: of the version whose
+/// manifest has the given sha256, or without one, of the index's.
+type Bundle<'a> = &'a dyn Fn(&str, &str, Option<&str>) -> Result<Vec<u8>>;
 
 /// Send the extensions in the background, so a session never waits for a
 /// download. It is told of in `config-sync.log`; the terminal belongs to the
@@ -36,7 +37,7 @@ pub(super) fn push_extensions_now(host: &str, socket: &Path, log: &mut dyn FnMut
         socket,
         &sendable(&crate::ext_manifest::user_extensions_dir()),
         &SyncState::path().with_file_name("extension-sync.json"),
-        &|id, triple| crate::mcp::bundle::download(id, Some(triple)),
+        &|id, triple, only| crate::mcp::bundle::download(id, Some(triple), only),
         log,
     );
 }
@@ -93,23 +94,34 @@ fn push_extensions(
     };
     let mut lane = None;
     for (id, sha256) in new {
-        if there.own.contains(id) {
+        let has = there.extensions.get(id);
+        if has.is_some_and(Option::is_none) {
             log(format!(
                 "Extensions: left '{id}' alone: {host} has one of your own"
             ));
             continue;
         }
-        let sent = bundle(id, &there.triple).and_then(|bytes| {
-            let lane = lane.get_or_insert_with(|| bulk::establish(host, socket, |_| {}));
-            install_there(&lane.lane, host, socket, &bytes)
-        });
+        let same = has.is_some_and(|there| there.as_ref() == Some(sha256));
+        // Another version there gives way to this machine's only, not to a newer
+        // one that nobody asked for.
+        let only = has.map(|_| sha256.as_str());
+        let sent = if same {
+            Ok(())
+        } else {
+            bundle(id, &there.triple, only).and_then(|bytes| {
+                let lane = lane.get_or_insert_with(|| bulk::establish(host, socket, |_| {}));
+                install_there(&lane.lane, host, socket, &bytes)
+            })
+        };
         match sent {
             Ok(()) => {
                 // Read again: another connect may have written it meanwhile.
                 let mut state = SyncState::load(state_path);
                 state.file_mut(host, id).pushed = Some(sha256.clone());
                 let _ = state.save(state_path);
-                log(format!("Extensions: added '{id}' on {host}"));
+                if !same {
+                    log(format!("Extensions: added '{id}' on {host}"));
+                }
             }
             Err(e) => log(format!("Extensions: could not add '{id}' on {host}: {e:#}")),
         }
@@ -122,20 +134,26 @@ struct Remote {
     /// The target its programs are for, or what it calls itself when croft
     /// builds none for it. An extension without a program goes there all the same.
     triple: String,
-    /// Which of the extensions it has as the user's own.
-    own: Vec<String>,
+    /// Which of the extensions it has: the sha256 of the manifest croft put
+    /// there, or `None` for the user's own.
+    extensions: std::collections::BTreeMap<String, Option<String>>,
 }
 
 /// Look at the remote's machine and extensions. `None` when its croft cannot
 /// install a bundle, or it cannot be asked.
 fn look_at_remote(host: &str, socket: &Path, ids: &[&str]) -> Option<Remote> {
     let mut script = format!(
-        "{REMOTE_CROFT}croft extension install --help >/dev/null 2>&1 || exit 1\nmkdir -p \"$HOME/.cache/croft\"\nuname -sm\nuname -o 2>/dev/null || echo\n"
+        "{REMOTE_CROFT}croft extension install --help 2>/dev/null | grep -q keep-disabled || exit 1\nmkdir -p \"$HOME/.cache/croft\"\nuname -sm\nuname -o 2>/dev/null || echo\n"
     );
     for id in ids {
         let id = shell_quote(id);
         script.push_str(&format!(
-            "if [ -f \"$HOME/.config/croft/extensions/\"{id}/extension.toml ] && [ ! -f \"$HOME/.config/croft/extensions/\"{id}/.croft-added ]; then echo {id}; fi\n"
+            r#"d="$HOME/.config/croft/extensions/"{id}
+if [ -f "$d/extension.toml" ]; then
+  h=$( (sha256sum < "$d/extension.toml" || shasum -a 256 < "$d/extension.toml") 2>/dev/null | cut -d' ' -f1)
+  if [ -n "$h" ] && grep -q "$h" "$d/.croft-added" 2>/dev/null; then echo "$h" {id}; else echo own {id}; fi
+fi
+"#
         ));
     }
     script.push_str("exit 0\n");
@@ -170,7 +188,13 @@ fn parse_remote(said: &str) -> Option<Remote> {
     let triple = crate::ext_payload::triple_for(system, arch);
     Some(Remote {
         triple: triple.unwrap_or(machine).to_string(),
-        own: lines.map(String::from).collect(),
+        extensions: lines
+            .filter_map(|line| line.split_once(' '))
+            .map(|(has, id)| {
+                let sha256 = (has != "own").then(|| has.to_string());
+                (id.to_string(), sha256)
+            })
+            .collect(),
     })
 }
 
@@ -185,7 +209,7 @@ fn install_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]
     shipped?;
     let mut install = lane.ssh_command(socket);
     install.arg(host).arg(format!(
-        "{REMOTE_CROFT}croft extension install \"$HOME/{name}\"; done=$?; rm -f \"$HOME/{name}\"; exit $done"
+        "{REMOTE_CROFT}croft extension install --keep-disabled \"$HOME/{name}\"; got=$?; rm -f \"$HOME/{name}\"; exit $got"
     ));
     run_quietly(&mut install)
 }
@@ -222,8 +246,9 @@ mod tests {
         assert_eq!(triple("Linux aarch64\nAndroid\n"), "aarch64-linux-android");
         assert_eq!(triple("FreeBSD amd64\nFreeBSD\n"), "FreeBSD amd64");
         assert_eq!(parse_remote(""), None);
-        let own = parse_remote("Linux x86_64\nGNU/Linux\nmine\n").unwrap().own;
-        assert_eq!(own, ["mine"]);
+        let remote = parse_remote("Linux x86_64\nGNU/Linux\nown mine\nabc lite\n").unwrap();
+        assert_eq!(remote.extensions["mine"], None);
+        assert_eq!(remote.extensions["lite"].as_deref(), Some("abc"));
     }
 
     /// An extension goes to a remote once, not over the user's own there, and
@@ -249,7 +274,8 @@ mod tests {
         );
         // The remote's croft: `extension install FILE` notes what is in it.
         let croft = remote_bin.join("croft");
-        let works = "#!/bin/sh\n[ \"$3\" = --help ] && exit 0\ncat \"$3\" >> \"$HOME/installed\"\n";
+        let help = "#!/bin/sh\n[ \"$3\" = --help ] && exec echo ' --keep-disabled'\n";
+        let works = format!("{help}cat \"$4\" >> \"$HOME/installed\"\n");
         let write_croft = |script: &str| {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::write(&croft, script).unwrap();
@@ -267,8 +293,9 @@ mod tests {
                 &tmp.path().join("ctl"),
                 &extensions,
                 &state,
-                &|id, triple| {
+                &|id, triple, only| {
                     anyhow::ensure!(id != "gone", "the extension index has no 'gone'");
+                    anyhow::ensure!(only.is_none_or(|sha| sha == "3"), "another version");
                     assert_eq!(Some(triple), crate::ext_payload::host_triple());
                     Ok(format!("{id};").into_bytes())
                 },
@@ -280,16 +307,14 @@ mod tests {
 
         let said = send(&[("lite", "1")]);
         assert!(said.contains("cannot add lite yet"), "no croft: {said}");
-        write_croft(
-            "#!/bin/sh\n[ \"$3\" = --help ] && exit 0\necho 'needs a newer croft' >&2\nexit 1\n",
-        );
+        write_croft(&format!("{help}echo 'needs a newer croft' >&2\nexit 1\n"));
         let said = send(&[("lite", "1")]);
         assert!(
             said.contains("'lite' on box: needs a newer croft"),
             "{said}"
         );
 
-        write_croft(works);
+        write_croft(&works);
         let said = send(&[("gone", "1"), ("lite", "1"), ("mine", "1")]);
         assert!(said.contains("the extension index has no 'gone'"), "{said}");
         assert!(said.contains("left 'mine' alone"), "{said}");
@@ -297,6 +322,20 @@ mod tests {
         assert_eq!(send(&[("lite", "1")]), "", "it was sent");
         send(&[("lite", "2")]);
         assert_eq!(installed(), "lite;lite;", "another version");
+
+        // Croft added it there as well: the same one is left, and another gives
+        // way only to the version this machine has.
+        let lite = home.join(".config/croft/extensions/lite");
+        std::fs::create_dir_all(&lite).unwrap();
+        std::fs::write(lite.join("extension.toml"), "lite").unwrap();
+        let sha = crate::net::sha256_hex(b"lite");
+        std::fs::write(lite.join(".croft-added"), format!("{sha}\n")).unwrap();
+        assert_eq!(send(&[("lite", &sha)]), "");
+        assert_eq!(send(&[("lite", &sha)]), "");
+        assert!(send(&[("lite", "4")]).contains("another version"));
+        assert_eq!(installed(), "lite;lite;");
+        send(&[("lite", "3")]);
+        assert_eq!(installed(), "lite;lite;lite;");
         let left = home.join(".cache/croft").read_dir().unwrap().count();
         assert_eq!(left, 0, "nothing stays behind");
     }

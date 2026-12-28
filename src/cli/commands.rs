@@ -48,6 +48,10 @@ pub enum ExtensionAction {
     Install {
         /// The bundle file.
         bundle: PathBuf,
+        /// Leave it disabled if your settings have it so. Otherwise adding it
+        /// turns it on.
+        #[arg(long)]
+        keep_disabled: bool,
     },
 }
 

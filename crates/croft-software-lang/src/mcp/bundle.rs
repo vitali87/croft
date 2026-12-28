@@ -94,10 +94,15 @@ fn entry_for(index_bytes: &[u8], id: &str) -> Result<IndexEntry> {
 
 /// Download `id` and everything needed to install it offline on `triple` (this
 /// machine's when `None`), checked as an install would check it. Returns the
-/// bundle's bytes.
-pub fn download(id: &str, triple: Option<&str>) -> Result<Vec<u8>> {
+/// bundle's bytes. The index has one version of each; with `only`, any but the
+/// one whose manifest has that sha256 is refused.
+pub fn download(id: &str, triple: Option<&str>, only: Option<&str>) -> Result<Vec<u8>> {
     let (index_bytes, signature) = index::fetch_verified_index()?;
     let entry = entry_for(&index_bytes, id)?;
+    ensure!(
+        only.is_none_or(|sha256| entry.sha256.eq_ignore_ascii_case(sha256)),
+        "the extension index has another version of '{id}' than this machine"
+    );
     let manifest = index::http_get(&entry.manifest_url)?;
     let parsed = index::checked_manifest(&entry, &manifest)?;
     let payload = if parsed.runtime.is_some() {
@@ -127,8 +132,9 @@ pub fn download(id: &str, triple: Option<&str>) -> Result<Vec<u8>> {
 }
 
 /// Install the bundle at `path` into `extensions_dir` without touching the
-/// network. Returns the extension's id.
-pub fn install(path: &Path, extensions_dir: &Path) -> Result<String> {
+/// network. Unless `keep_disabled`, one the user has disabled is turned on.
+/// Returns the extension's id.
+pub fn install(path: &Path, extensions_dir: &Path, keep_disabled: bool) -> Result<String> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let parts = Parts::read(std::io::BufReader::new(file))
         .with_context(|| format!("{} is not an extension bundle", path.display()))?;
@@ -137,6 +143,7 @@ pub fn install(path: &Path, extensions_dir: &Path) -> Result<String> {
         extensions_dir,
         &ext_payload::store_dir()?,
         &index::INDEX_PUBLIC_KEY,
+        keep_disabled,
     )
 }
 
@@ -145,6 +152,7 @@ fn install_parts(
     extensions_dir: &Path,
     store: &Path,
     pubkey: &[u8],
+    keep_disabled: bool,
 ) -> Result<String> {
     ensure!(
         index::verify_signature(&parts.index, &parts.signature, pubkey),
@@ -159,7 +167,7 @@ fn install_parts(
         store,
         &entry,
         &parts.manifest,
-        super::catalog::is_disabled(extensions_dir, &named.id),
+        !keep_disabled && super::catalog::is_disabled(extensions_dir, &named.id),
         &|_| match &parts.payload {
             Some((triple, body)) if Some(triple.as_str()) == ext_payload::host_triple() => {
                 Ok(body.clone())
@@ -218,7 +226,7 @@ mod tests {
         .unwrap();
         let parts = Parts::read(bundle.as_slice()).unwrap();
         assert_eq!(
-            install_parts(parts, &dir, &store, &pubkey).unwrap(),
+            install_parts(parts, &dir, &store, &pubkey, false).unwrap(),
             "codeql"
         );
         let written = std::fs::read_to_string(dir.join("codeql/extension.toml")).unwrap();
@@ -233,10 +241,17 @@ mod tests {
             "what an earlier codeql was allowed to run is forgotten"
         );
 
+        // One that is only sent along stays off where the user has it so.
+        crate::prefs::set_extension_disabled_in(tmp.path(), "codeql", true).unwrap();
+        let sent = Parts::read(bundle.as_slice()).unwrap();
+        install_parts(sent, &dir, &store, &pubkey, true).unwrap();
+        let prefs = crate::prefs::Prefs::load(&settings).unwrap();
+        assert!(prefs.disabled_extensions.contains("codeql"));
+
         // The same one again repairs it, and what was allowed stays allowed.
         crate::prefs::save_mcp_consent_in(tmp.path(), "codeql", &sha).unwrap();
         let again = || Parts::read(bundle.as_slice()).unwrap();
-        install_parts(again(), &dir, &store, &pubkey).unwrap();
+        install_parts(again(), &dir, &store, &pubkey, false).unwrap();
         let prefs = crate::prefs::Prefs::load(&settings).unwrap();
         assert!(prefs.mcp_consented.contains("codeql"));
 
@@ -250,7 +265,7 @@ mod tests {
         let blocked = dir.join("codeql").join(blocked);
         std::fs::create_dir(&blocked).unwrap();
         let parts = Parts::read(upgrade.as_slice()).unwrap();
-        install_parts(parts, &dir, &store, &upgrade_key).unwrap_err();
+        install_parts(parts, &dir, &store, &upgrade_key, false).unwrap_err();
         std::fs::remove_dir(&blocked).unwrap();
         let prefs = crate::prefs::Prefs::load(&settings).unwrap();
         assert!(prefs.disabled_extensions.contains("codeql"));
@@ -260,7 +275,7 @@ mod tests {
         let mine = format!("{CODEQL_MANIFEST}\n# mine\n");
         std::fs::write(dir.join("codeql/extension.toml"), &mine).unwrap();
         assert!(!removable("codeql"));
-        let why = install_parts(again(), &dir, &store, &pubkey).unwrap_err();
+        let why = install_parts(again(), &dir, &store, &pubkey, false).unwrap_err();
         assert!(why.to_string().contains("of your own"), "{why}");
         let kept = std::fs::read_to_string(dir.join("codeql/extension.toml")).unwrap();
         assert_eq!(kept, mine);
@@ -283,7 +298,7 @@ mod tests {
         let sha = crate::net::sha256_hex(CODEQL_MANIFEST.as_bytes());
         let (bundle, pubkey) = signed_bundle(CODEQL_MANIFEST, &sha);
         let parts = Parts::read(bundle.as_slice()).unwrap();
-        install_parts(parts, &dir, &store, &pubkey).unwrap();
+        install_parts(parts, &dir, &store, &pubkey, false).unwrap();
         let held = crate::mcp::catalog::hold(&dir, true).unwrap();
         let why = crate::mcp::catalog::uninstall_in(&dir, "codeql", None).unwrap_err();
         assert!(why.to_string().contains("another croft"), "{why}");
@@ -300,7 +315,7 @@ mod tests {
         let sha = crate::net::sha256_hex(CODEQL_MANIFEST.as_bytes());
         let refuse = |bundle: &[u8], pubkey: &[u8], why: &str| {
             let parts = Parts::read(bundle).unwrap();
-            let e = install_parts(parts, &dir, &store, pubkey).unwrap_err();
+            let e = install_parts(parts, &dir, &store, pubkey, false).unwrap_err();
             assert!(e.to_string().contains(why), "{why}: {e}");
             assert!(!dir.exists(), "{why}");
         };

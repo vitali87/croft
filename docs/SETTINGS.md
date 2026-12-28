@@ -660,8 +660,12 @@ remote as well, with the program for that machine.
   it runs anything.
 - Each version is sent once. An extension you remove on the remote stays
   removed until this machine has another version of it.
-- Disabled extensions, your own, and one the remote has as your own are left
-  alone. Removing an extension here does not remove it there.
+- Extensions disabled here and your own are not sent. One that is disabled on
+  the remote stays disabled, and one of your own there is left alone.
+- The extension index has only the newest version of each. A remote without the
+  extension gets that one; a version it already has is replaced only by the
+  one this machine has.
+- Removing an extension here does not remove it there.
 - `~/.cache/croft/config-sync.log` says what was sent.
 
 ### Opting out
