@@ -855,6 +855,12 @@ impl EditorTabs {
         self.find_tab_matching(target, |e| e.diff.is_none() && e.symbol_view.is_none())
     }
 
+    /// Whether the tab that shows `target`, under this or another name for the
+    /// same file, holds work not yet saved.
+    pub fn has_unsaved_tab(&self, target: &Path) -> bool {
+        self.find_tab_matching(target, holds_unsaved_work).is_some()
+    }
+
     pub(super) fn find_tab_matching(
         &self,
         target: &Path,

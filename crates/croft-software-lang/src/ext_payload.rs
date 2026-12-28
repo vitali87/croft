@@ -55,8 +55,35 @@ pub fn store_dir() -> Result<PathBuf> {
 
 /// The folder of the program that came with the manifest with this `sha256`.
 fn payload_dir(store: &Path, id: &str, version: &str, sha256: &str) -> PathBuf {
-    let hash = sha256.get(..16).unwrap_or(sha256);
-    store.join(id).join(format!("{version}-{hash}"))
+    store.join(id).join(format!("{version}-{}", short(sha256)))
+}
+
+/// The file beside a program croft unpacked with the sha256 of the archive it is
+/// from.
+const PAYLOAD_NOTE: &str = ".croft-payload";
+
+/// What a consent to run the extension `id` is about: the sha256 of its
+/// manifest, and with a program that croft unpacked, one of that and the archive
+/// it came in. The index can list another archive for the same manifest.
+pub fn approval(store: &Path, id: &str, manifest_sha256: &str) -> String {
+    let hash = short(manifest_sha256);
+    let payload = std::fs::read_dir(store.join(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.rsplit_once('-').is_some_and(|(_, of)| of == hash)
+        })
+        .find_map(|entry| std::fs::read_to_string(entry.path().join(PAYLOAD_NOTE)).ok());
+    match payload {
+        Some(payload) => crate::net::sha256_hex(format!("{manifest_sha256}\n{payload}").as_bytes()),
+        None => manifest_sha256.to_string(),
+    }
+}
+
+fn short(sha256: &str) -> &str {
+    sha256.get(..16).unwrap_or(sha256)
 }
 
 /// Check a download for `id` against the row the signed index has for it.
@@ -102,6 +129,8 @@ pub fn install(
         "the archive for '{id}' {version} holds no {program:?}"
     );
     crate::lsp::install::set_executable(&unpacked)?;
+    let note = staged.0.join(PAYLOAD_NOTE);
+    std::fs::write(&note, &payload.sha256).with_context(|| format!("writing {note:?}"))?;
 
     let dir = payload_dir(store, id, version, &crate::net::sha256_hex(body));
     // The same manifest again is a repair: the old folder steps aside until the
@@ -383,8 +412,14 @@ mod tests {
         let path = install(store.path(), &m, &one, &one_bytes).unwrap().keep();
         let placed = install(store.path(), &m, &two, &two_bytes).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let sha256 = crate::net::sha256_hex(m.as_bytes());
+        let approval = || super::approval(store.path(), "sqlite", &sha256);
+        let of_two = approval();
         drop(placed);
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        assert_ne!(approval(), of_two, "a consent is for one program");
+        assert_ne!(approval(), sha256);
+        assert_eq!(super::approval(store.path(), "other", &sha256), sha256);
         assert_eq!(names_in(&store.path().join("sqlite")), [folder("1.0.0")]);
     }
 

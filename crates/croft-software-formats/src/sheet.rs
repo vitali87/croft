@@ -163,8 +163,13 @@ pub struct TableProgram {
     pub page_rows: usize,
     /// What the reader sees for each table, by its place in the view.
     pub labels: Vec<String>,
-    /// The file changed on disk since these tables were read.
+    /// The file changed on disk, and nobody has asked for its tables since.
     pub stale: bool,
+    /// The file changed on disk since these tables were read, whether or not
+    /// they were asked for again.
+    pub behind: bool,
+    /// The number of the request this view is waiting for.
+    pub waiting: Option<u64>,
 }
 
 /// In-grid cell input state (#177): plain value + char cursor.

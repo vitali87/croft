@@ -8,8 +8,9 @@
 //!
 //! Like the DAP transport this is deliberately blocking + thread-based (not
 //! tokio): an MCP server is a single stdio child, so one reader thread that
-//! frames stdout lines into an mpsc channel — plus a stdin writer behind a mutex
-//! — is the simplest correct shape. The server's stderr is drained on its own
+//! frames stdout lines into an mpsc channel — plus a writer thread, so a server
+//! that stops reading its stdin never blocks a caller past its own deadline — is
+//! the simplest correct shape. The server's stderr is drained on its own
 //! thread into a bounded tail, never treated as an error (the spec reserves
 //! stderr for free-form server logging), but read back to say why a server
 //! that exited without answering died.
@@ -39,11 +40,22 @@ pub fn encode(message: &Value) -> Vec<u8> {
 #[derive(Default)]
 pub struct LineDecoder {
     buf: Vec<u8>,
+    /// How much of `buf` is known to hold no newline.
+    searched: usize,
 }
+
+/// The longest line a server may send. One that goes on past it is not
+/// answering, and croft does not hold all it sends.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 impl LineDecoder {
     pub fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self::default()
+    }
+
+    /// Whether the line that is still coming in is too long to be a message.
+    fn is_overlong(&self) -> bool {
+        self.buf.len() > MAX_MESSAGE_BYTES
     }
 
     /// Append freshly-read bytes to the internal buffer.
@@ -56,7 +68,11 @@ impl LineDecoder {
     /// lines and lines that fail to parse (returns the next valid one, or `None`).
     pub fn next_message(&mut self) -> Option<Value> {
         loop {
-            let nl = self.buf.iter().position(|&b| b == b'\n')?;
+            let Some(nl) = self.buf[self.searched..].iter().position(|&b| b == b'\n') else {
+                self.searched = self.buf.len();
+                return None;
+            };
+            let nl = std::mem::take(&mut self.searched) + nl;
             let line: Vec<u8> = self.buf.drain(..=nl).collect();
             let trimmed = &line[..line.len() - 1]; // drop the '\n'
             if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
@@ -101,11 +117,12 @@ pub fn last_stderr_line(tail: &[u8]) -> Option<String> {
 }
 
 /// A running MCP server connection plus its message plumbing. Owns the child
-/// process, a line-framed reader thread feeding `incoming`, and a stdin writer.
+/// process, a line-framed reader thread feeding `incoming`, and a thread that
+/// writes its stdin.
 pub struct McpTransport {
     child: Child,
     /// `None` once shutdown has closed the server's stdin.
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    writer: Mutex<Option<Sender<Vec<u8>>>>,
     /// Drained by the client: every decoded incoming message (responses,
     /// server-initiated notifications and requests alike).
     pub incoming: Receiver<Value>,
@@ -164,14 +181,21 @@ impl McpTransport {
             .context("spawning mcp-stderr thread")?;
 
         let (tx, rx): (Sender<Value>, Receiver<Value>) = std::sync::mpsc::channel();
+        let tail = Arc::clone(&stderr_tail);
         std::thread::Builder::new()
             .name("mcp-reader".into())
-            .spawn(move || reader_loop(stdout, tx))
+            .spawn(move || reader_loop(stdout, tx, &tail))
             .context("spawning mcp-reader thread")?;
+
+        let (writer, messages) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("mcp-writer".into())
+            .spawn(move || writer_loop(stdin, messages))
+            .context("spawning mcp-writer thread")?;
 
         Ok(McpTransport {
             child,
-            writer: Mutex::new(Some(Box::new(stdin))),
+            writer: Mutex::new(Some(writer)),
             incoming: rx,
             stderr_tail,
         })
@@ -204,14 +228,16 @@ impl McpTransport {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Write an already-built JSON-RPC message to the server.
+    /// Write an already-built JSON-RPC message to the server. It is written on
+    /// a thread of its own, so this returns also when the server is not reading.
     pub fn send(&self, message: &Value) -> Result<()> {
         let bytes = encode(message);
-        let mut writer = self.writer.lock().expect("mcp writer mutex poisoned");
-        let writer = writer.as_mut().context("MCP server stdin already closed")?;
-        writer.write_all(&bytes).context("writing to MCP server")?;
-        writer.flush().context("flushing MCP server")?;
-        Ok(())
+        let writer = self.writer.lock().expect("mcp writer mutex poisoned");
+        let writer = writer.as_ref().context("MCP server stdin already closed")?;
+        writer
+            .send(bytes)
+            .ok()
+            .context("the MCP server closed its stdin")
     }
 
     /// Best-effort terminate the server. MCP's stdio shutdown is "close stdin,
@@ -246,10 +272,25 @@ impl Drop for McpTransport {
     }
 }
 
+/// Write each message to the server's stdin, which closes when there are no more
+/// to come or the server stops taking them. Killing the server ends a write that
+/// is stuck.
+fn writer_loop(mut stdin: impl Write, messages: Receiver<Vec<u8>>) {
+    for bytes in messages {
+        if stdin
+            .write_all(&bytes)
+            .and_then(|()| stdin.flush())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
 /// Read newline-framed messages off the server's stdout until EOF, forwarding
-/// each to the client. Exits when the channel receiver is dropped or stdout
-/// closes.
-fn reader_loop<R: Read>(source: R, tx: Sender<Value>) {
+/// each to the client. Exits when the channel receiver is dropped, stdout
+/// closes, or a message is too long, which goes to `tail` as the reason.
+fn reader_loop<R: Read>(source: R, tx: Sender<Value>, tail: &Mutex<StderrTail>) {
     let mut reader = BufReader::new(source);
     let mut decoder = LineDecoder::new();
     let mut chunk = [0u8; 8192];
@@ -262,6 +303,14 @@ fn reader_loop<R: Read>(source: R, tx: Sender<Value>) {
                     if tx.send(msg).is_err() {
                         return;
                     }
+                }
+                if decoder.is_overlong() {
+                    let mut tail = tail
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    tail.bytes = b"its answer is too long".to_vec();
+                    tail.closed = true;
+                    return;
                 }
             }
         }
@@ -417,6 +466,29 @@ mod tests {
             saw_eof,
             "the server was killed without ever seeing stdin EOF"
         );
+    }
+
+    /// A message larger than the pipe holds, to a server that never reads it.
+    #[test]
+    fn a_server_that_does_not_read_blocks_neither_a_message_nor_the_shutdown() {
+        let script = ["-c".to_string(), "exec sleep 30".to_string()];
+        let t = McpTransport::spawn("sh", &script, &std::env::temp_dir(), &BTreeMap::new())
+            .expect("spawn stand-in server");
+        let started = Instant::now();
+        t.send(&json!({ "id": 1, "params": "x".repeat(1 << 20) }))
+            .unwrap();
+        drop(t);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_line_without_an_end_is_given_up_on() {
+        let tail = Mutex::new(StderrTail::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        reader_loop(std::io::repeat(b' '), tx, &tail);
+        assert!(rx.recv().is_err());
+        let why = last_stderr_line(&tail.lock().unwrap().bytes);
+        assert_eq!(why.as_deref(), Some("its answer is too long"));
     }
 
     /// #685 backstop: a server that ignores stdin EOF is still killed once the

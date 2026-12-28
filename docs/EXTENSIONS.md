@@ -179,6 +179,8 @@ program's whole `main`. In any language it is this:
 * **Every request stands alone,** so nothing has to be remembered between them.
   croft cancels a request by stopping the program and starting it again for the
   next one. It does the same after a minute without an answer.
+* One answer is at most 64 MiB, and fills at most two million cells: its rows,
+  each as wide as `columns`, counted over every table in it.
 
 | Request | Params | Result |
 |---|---|---|

@@ -172,6 +172,106 @@ fn an_open_tab_does_not_run_a_replaced_program_without_consent() {
     assert_eq!(shown(&app).1, ["one", "two"], "what was read stays");
 }
 
+/// The index can list another program for a manifest that did not change.
+#[test]
+fn a_consent_is_about_the_program_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    app.consented_extensions.clear();
+    open(&mut app, &file);
+    app.submit_input_prompt();
+    settle(&mut app);
+
+    let other = format!("{LINES}# another");
+    crate::ext_host::install_script_for_test(&app.ext_programs.store, "lines", &other);
+    app.sqlite_load_page(1, true);
+    assert!(app.table_asks.is_empty());
+    assert!(app.status.contains("not allowed"), "{}", app.status);
+    open(&mut app, &file);
+    assert!(app.input_prompt.is_some(), "asked again");
+    app.submit_input_prompt();
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    let saved = crate::prefs::Prefs::load(&app.config_dir.join("config.json")).unwrap();
+    assert_eq!(saved.mcp_consented_manifests, app.consented_manifests);
+}
+
+#[test]
+fn turning_an_extension_off_drops_what_it_was_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    assert_eq!(app.table_asks.len(), 1);
+    app.stop_program("other");
+    assert_eq!(app.table_asks.len(), 1);
+    app.set_extension_enabled("lines", false);
+    assert!(app.table_asks.is_empty() && app.editor.sheet.is_none());
+}
+
+/// Pages of two versions of a file never mix: after a change the tables are
+/// read again first, also when that failed once or the file changed meanwhile.
+#[test]
+fn a_page_turned_after_a_change_comes_with_the_new_tables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    let change = |app: &mut App, text: &str| {
+        std::fs::write(&file, text).unwrap();
+        assert!(app.reload_open_file_after_external_change());
+    };
+
+    // The page asked for is still where the reader is going.
+    app.sqlite_load_page(1, true);
+    change(&mut app, "1\n2\n3\n4\n5\n");
+    app.drain_table_asks();
+    settle(&mut app);
+    assert_eq!(
+        (shown(&app).1, shown(&app).2),
+        (vec!["3".into(), "4".into()], (1, 0))
+    );
+
+    // One more change while the first is being read.
+    change(&mut app, "a\nb\nc\nd\n");
+    app.drain_table_asks();
+    change(&mut app, "A\nB\nC\nD\n");
+    settle(&mut app);
+    app.drain_table_asks();
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["C", "D"]);
+
+    // A reload that failed is made up for by the next page.
+    app.disabled_extensions.insert("lines".into());
+    change(&mut app, "x\ny\nz\n");
+    app.drain_table_asks();
+    assert!(app.status.contains("no longer available"), "{}", app.status);
+    app.disabled_extensions.clear();
+    app.sqlite_load_page(0, false);
+    settle(&mut app);
+    let view = app.editor.sheet.as_ref().unwrap();
+    assert!(!view.program.as_ref().unwrap().behind);
+    assert_eq!(shown(&app).1, ["x", "y"]);
+}
+
+/// The same file in two groups, each on a page of its own.
+#[test]
+fn a_page_lands_in_the_tab_that_asked_for_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    app.split_editor();
+    open(&mut app, &file);
+    settle(&mut app);
+    app.sqlite_load_page(1, false);
+    app.focus_editor_group(true);
+    app.sqlite_load_page(2, false);
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["five"]);
+    app.focus_editor_group(false);
+    assert_eq!(shown(&app).1, ["three", "four"]);
+}
+
 /// Two extensions that read the same file: choosing the other one while the
 /// first is still at it opens the other.
 #[test]
@@ -208,6 +308,13 @@ fn a_program_that_cannot_answer_leaves_the_tabs_alone() {
     open(&mut app, &file);
     assert!(app.status.contains("save"), "{}", app.status);
     assert!(app.table_asks.is_empty() && app.editor.sheet.is_none());
+    // Under another name of the file too.
+    let alias = tmp.path().join("alias.tbl");
+    std::os::unix::fs::symlink(&file, &alias).unwrap();
+    app.status.clear();
+    open(&mut app, &alias);
+    assert!(app.status.contains("save"), "{}", app.status);
+    assert!(app.table_asks.is_empty());
     app.editor.dirty = false;
 
     crate::ext_host::install_script_for_test(

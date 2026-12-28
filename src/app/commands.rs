@@ -440,7 +440,7 @@ impl App {
         let seen = seen.as_ref().map(|(_, sha256)| sha256.as_str());
         match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id, seen) {
             Ok(()) => {
-                self.ext_programs.stop(id);
+                self.stop_program(id);
                 let mut saved =
                     crate::prefs::forget_mcp_tool_fingerprints_in(&self.config_dir, &command_ids);
                 // Drop any stale disabled-state for the removed id so a later
@@ -474,8 +474,11 @@ impl App {
     /// either way; a prefs write that fails is said in the status rather
     /// than swallowed, since the user would otherwise be asked again next
     /// launch with no idea why.
-    pub(super) fn persist_extension_consent(&mut self, ext_id: &str, sha256: &str) {
-        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id, sha256) {
+    pub(super) fn persist_extension_consent(&mut self, ext_id: &str) {
+        let Some(given_for) = self.consented_manifests.get(ext_id) else {
+            return;
+        };
+        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id, given_for) {
             // Noted as the file's value, so taking it out of the file again
             // revokes it on the reload (#2920): the settings watch may skip
             // croft's own write, and the reload compares with this snapshot.
@@ -484,7 +487,7 @@ impl App {
                 applied.mcp_consented.insert(ext_id.to_string());
                 applied
                     .mcp_consented_manifests
-                    .insert(ext_id.to_string(), sha256.to_string());
+                    .insert(ext_id.to_string(), given_for.clone());
             }
             Err(e) => {
                 self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
@@ -505,24 +508,33 @@ impl App {
     /// with this `sha256` says. Another croft can replace the manifest, so the
     /// id alone does not say. The caller passes the sha256 that came with the
     /// command it is about to run, so both are from one reading.
+    ///
+    /// A consent is saved as an [`Self::approval`], which for an extension that
+    /// brings a program is about that program too.
     pub(super) fn has_extension_consent(&self, id: &str, sha256: &str) -> bool {
         self.consented_extensions.contains(id)
             && match self.consented_manifests.get(id) {
-                Some(given_for) => given_for == sha256,
+                Some(given_for) => *given_for == self.approval(id, sha256),
                 None => !crate::mcp::catalog::has_install_note(&self.extensions_dir(), id),
             }
+    }
+
+    /// What a consent to the extension `id` with this manifest is saved as.
+    pub(super) fn approval(&self, id: &str, sha256: &str) -> String {
+        crate::ext_payload::approval(&self.ext_programs.store, id, sha256)
     }
 
     /// The user said yes to a consent prompt: allow `id` for this session if the
     /// prompt was about it and the manifest with this `sha256`. Returns whether
     /// it was.
     pub(super) fn grant_asked_consent(&mut self, id: &str, sha256: &str) -> bool {
-        if !self.prompt_was_about(id, sha256) {
+        let approval = self.approval(id, sha256);
+        let asked = self.prompted_manifest.take();
+        if asked.is_none_or(|(asked, about)| asked != id || about != approval) {
             return false;
         }
         self.consented_extensions.insert(id.to_string());
-        self.consented_manifests
-            .insert(id.to_string(), sha256.to_string());
+        self.consented_manifests.insert(id.to_string(), approval);
         true
     }
 
@@ -531,15 +543,16 @@ impl App {
     /// manifest the prompt was made from.
     fn ask_consent_afresh(&mut self, id: &str, sha256: &str) {
         self.consented_extensions.remove(id);
-        self.prompted_manifest = Some((id.to_string(), sha256.to_string()));
+        self.prompted_manifest = Some((id.to_string(), self.approval(id, sha256)));
     }
 
     /// Whether the prompt just answered was about the extension `id` and the
     /// manifest with this `sha256`.
     pub(super) fn prompt_was_about(&mut self, id: &str, sha256: &str) -> bool {
+        let approval = self.approval(id, sha256);
         self.prompted_manifest
             .take()
-            .is_some_and(|(asked, about)| asked == id && about == sha256)
+            .is_some_and(|(asked, about)| asked == id && about == approval)
     }
 
     /// The user's added extensions, under the app's config dir.
@@ -665,7 +678,7 @@ impl App {
             self.disabled_extensions.remove(id);
         } else {
             self.disabled_extensions.insert(id.to_string());
-            self.ext_programs.stop(id);
+            self.stop_program(id);
         }
         let mut saved = crate::prefs::set_extension_disabled_in(&self.config_dir, id, !enabled);
         // Turning an extension off forgets its tools' fingerprints, so
@@ -1074,8 +1087,8 @@ impl App {
         }
         // Collect the declared argument, if any, then run.
         if let (Some(_), Some(label)) = (resolved.arg.as_ref(), resolved.prompt.as_ref()) {
-            self.prompted_manifest =
-                Some((resolved.ext_id.clone(), resolved.manifest_sha256.clone()));
+            let approval = self.approval(&resolved.ext_id, &resolved.manifest_sha256);
+            self.prompted_manifest = Some((resolved.ext_id.clone(), approval));
             self.open_input_prompt(InputPrompt::new(
                 InputPurpose::McpArg {
                     command_id: command_id.to_string(),

@@ -1,11 +1,11 @@
 //! Files an extension's program shows as tables (#3095): asking it for them
 //! off the main loop, and putting its answers in the grid.
 //!
-//! Each open file has at most one question out. Asking another lets the
-//! earlier one go, which stops the program if it was busy with it.
+//! Each tab has at most one question out. Asking another lets the earlier one
+//! go, which stops the program if it was busy with it.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::app::App;
 use crate::app::viewers::{sheet_follow_cursor, sheet_visible_rows};
@@ -13,10 +13,13 @@ use crate::ext_host::Program;
 use crate::ext_proto::{TablePage, Tables};
 use crate::jobs::{Job, Poll, Start};
 use crate::mcp::registry::ContributedViewer;
-use crate::sheet::{SheetKind, SheetView};
+use crate::sheet::{SheetKind, SheetView, TableProgram};
+use crate::widgets::editor::Editor;
 
 /// One question a program is answering.
 pub(super) struct TableAsk {
+    /// What the tab that asked knows it by; opening a file has no tab yet.
+    id: u64,
     path: PathBuf,
     /// The viewer asked, `<extension id>/<viewer id>`.
     key: String,
@@ -28,8 +31,13 @@ pub(super) struct TableAsk {
 enum Want {
     /// Show the file, in a tab of its own.
     Open,
-    /// The file changed: read it again, `table` at `page` too.
-    Again { table: String, page: usize },
+    /// The file changed: read it again, `table` at `page` too. The cursor stays
+    /// unless the reader asked to `land` elsewhere.
+    Again {
+        table: String,
+        page: Target,
+        land: Option<Land>,
+    },
     Page {
         table: String,
         page: Target,
@@ -61,34 +69,43 @@ enum Got {
 impl Want {
     /// Ask `program`, on a job's thread.
     fn ask(&self, program: &Program, path: &Path, unwanted: &AtomicBool) -> Result<Got, String> {
+        let last = |table: &str| {
+            let at = program.last_page(path, table, unwanted)?;
+            Ok::<_, String>((at, program.table_page(path, table, at, unwanted)?))
+        };
         match self {
             Want::Open => program
                 .open_tables(path, unwanted)
                 .map(|tables| Got::Tables(tables, None)),
-            Want::Again { table, page } => {
+            Want::Again { table, page, .. } => {
                 let tables = program.open_tables(path, unwanted)?;
-                if *page == 0 || !tables.tables.iter().any(|t| t.name == *table) {
+                if *page == Target::At(0) || !tables.tables.iter().any(|t| t.name == *table) {
                     return Ok(Got::Tables(tables, None));
                 }
-                let mut at = *page;
-                let mut got = program.table_page(path, table, at, unwanted)?;
-                if got.rows.is_empty() {
+                let mut got = match page {
+                    Target::At(at) => (*at, program.table_page(path, table, *at, unwanted)?),
+                    Target::Last => last(table)?,
+                };
+                if got.1.rows.is_empty() {
                     // The table shrank short of it.
-                    at = program.last_page(path, table, unwanted)?;
-                    got = program.table_page(path, table, at, unwanted)?;
+                    got = last(table)?;
                 }
-                Ok(Got::Tables(tables, Some((at, got))))
+                Ok(Got::Tables(tables, Some(got)))
             }
             Want::Page { table, page, .. } => {
-                let at = match page {
-                    Target::At(page) => *page,
-                    Target::Last => program.last_page(path, table, unwanted)?,
+                let (at, got) = match page {
+                    Target::At(at) => (*at, program.table_page(path, table, *at, unwanted)?),
+                    Target::Last => last(table)?,
                 };
-                let got = program.table_page(path, table, at, unwanted)?;
                 Ok(Got::Page(at, got))
             }
         }
     }
+}
+
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl App {
@@ -98,19 +115,32 @@ impl App {
             self.status = format!("{}: save {} first", viewer.label, self.status_path(path));
             return;
         }
+        let key = viewer.key();
+        let is_open = |a: &TableAsk| a.want == Want::Open && a.path == path;
+        // The same choice made again while it is being answered.
+        if self.table_asks.iter().any(|a| is_open(a) && a.key == key) {
+            return;
+        }
+        self.table_asks.retain(|a| !is_open(a));
         self.status = format!(
             "{}: reading {}\u{2026}",
             viewer.label,
             self.status_path(path)
         );
-        self.ask_program(viewer, path, Want::Open);
+        self.ask_program(viewer, path, Want::Open, next_id());
     }
 
     fn has_unsaved_tab(&self, path: &Path) -> bool {
         self.editor_layout
             .all_groups(&self.editor)
-            .flat_map(|g| g.editors.iter())
-            .any(|e| e.dirty && e.path.as_deref() == Some(path))
+            .any(|g| g.has_unsaved_tab(path))
+    }
+
+    /// Let the program of the extension `id` go, and what it was asked.
+    pub(super) fn stop_program(&mut self, id: &str) {
+        self.table_asks
+            .retain(|a| a.key.split_once('/').is_none_or(|(of, _)| of != id));
+        self.ext_programs.stop(id);
     }
 
     /// Turn the active tab's table to page `page`.
@@ -124,37 +154,56 @@ impl App {
     }
 
     fn ask_page(&mut self, page: Target, land: Land) {
-        let (Some(path), Some(view)) = (self.editor.path.clone(), self.editor.sheet.as_ref())
+        let (Some(path), Some(view)) = (self.editor.path.clone(), self.editor.sheet.as_mut())
         else {
             return;
         };
         let (Some(program), Some((table, _))) = (
-            view.program.as_ref(),
+            view.program.as_mut(),
             view.sqlite_pages.get(view.current_sheet),
         ) else {
             return;
         };
-        let (key, table) = (program.key.clone(), table.clone());
-        self.ask_viewer(&key, &path, Want::Page { table, page, land });
+        let table = table.clone();
+        program.behind |= std::mem::take(&mut program.stale);
+        // A page of the file as it is now would not match the tables read from
+        // it before, so they are read again too.
+        let want = if program.behind {
+            let land = Some(land);
+            Want::Again { table, page, land }
+        } else {
+            Want::Page { table, page, land }
+        };
+        // The same key pressed again while it is being answered.
+        if (self.table_asks.iter()).any(|a| Some(a.id) == program.waiting && a.want == want) {
+            return;
+        }
+        let id = next_id();
+        let before = program.waiting.replace(id);
+        let key = program.key.clone();
+        self.table_asks.retain(|a| Some(a.id) != before);
+        self.ask_viewer(&key, &path, want, id);
     }
 
-    fn ask_viewer(&mut self, key: &str, path: &Path, want: Want) {
+    fn ask_viewer(&mut self, key: &str, path: &Path, want: Want, id: u64) {
         match crate::mcp::registry::viewer_by_id_in_dir(
             &self.config_dir,
             &self.disabled_extensions,
             key,
         ) {
-            Some(viewer) => self.ask_program(&viewer, path, want),
+            Some(viewer) => self.ask_program(&viewer, path, want, id),
             None => self.status = format!("{key} is no longer available"),
         }
     }
 
-    fn ask_program(&mut self, viewer: &ContributedViewer, path: &Path, want: Want) {
+    fn ask_program(&mut self, viewer: &ContributedViewer, path: &Path, want: Want, id: u64) {
         let Some(manifest) = &viewer.program else {
             return;
         };
         // Every question passes here, so none reaches a program the user has not
         // allowed: a tab outlives the version of the extension it was opened with.
+        // The approval is read first, so what runs is what the check was about.
+        let approval = self.approval(&viewer.ext_id, &viewer.manifest_sha256);
         if !self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256) {
             self.status = format!(
                 "{} is not allowed to run as it is now; open {} with it again to allow it",
@@ -163,25 +212,18 @@ impl App {
             );
             return;
         }
-        // The same key pressed again while it is being answered.
-        let key = viewer.key();
-        if self
-            .table_asks
-            .iter()
-            .any(|a| a.path == path && a.key == key && a.want == want)
-        {
-            return;
-        }
-        let program = self.ext_programs.of(manifest, &viewer.manifest_sha256);
+        let program = self
+            .ext_programs
+            .of(manifest, &viewer.manifest_sha256, approval);
         let (file, asked) = (path.to_path_buf(), want.clone());
         let job = Job::spawn_stoppable("ext-tables", Start::Now, move |unwanted| {
             asked.ask(&program, &file, unwanted)
         });
-        self.table_asks.retain(|a| a.path != path);
         match job {
             Ok(job) => self.table_asks.push(TableAsk {
+                id,
                 path: path.to_path_buf(),
-                key,
+                key: viewer.key(),
                 want,
                 job,
             }),
@@ -193,29 +235,28 @@ impl App {
     /// files that changed on disk. True when something changed.
     pub(super) fn drain_table_asks(&mut self) -> bool {
         let mut answers = Vec::new();
-        self.table_asks.retain_mut(|ask| {
-            let answer = match ask.job.poll() {
-                Poll::Pending => return true,
-                Poll::Done(answer) => answer,
-                Poll::Died => Err(String::from("it stopped unexpectedly")),
-            };
-            let taken = std::mem::take(&mut ask.path);
-            answers.push((taken, ask.key.clone(), ask.want.clone(), answer));
-            false
-        });
+        let mut pending = Vec::new();
+        for ask in std::mem::take(&mut self.table_asks) {
+            match ask.job.poll() {
+                Poll::Pending => pending.push(ask),
+                Poll::Done(answer) => answers.push((ask, answer)),
+                Poll::Died => answers.push((ask, Err(String::from("it stopped unexpectedly")))),
+            }
+        }
+        self.table_asks = pending;
         let changed = !answers.is_empty();
-        for (path, key, want, answer) in answers {
-            let landed = answer.and_then(|got| self.land_answer(&path, &key, want, got));
-            if let Err(why) = landed {
-                self.status = format!("{}: {why}", self.status_path(&path));
+        for (ask, answer) in answers {
+            if let Err(why) = answer.and_then(|got| self.land_answer(&ask, got)) {
+                self.status = format!("{}: {why}", self.status_path(&ask.path));
             }
         }
         self.ask_about_changed_files();
         changed
     }
 
-    fn land_answer(&mut self, path: &Path, key: &str, want: Want, got: Got) -> Result<(), String> {
-        match (want, got) {
+    fn land_answer(&mut self, ask: &TableAsk, got: Got) -> Result<(), String> {
+        let (path, key) = (ask.path.as_path(), ask.key.as_str());
+        match (&ask.want, got) {
             (Want::Open, Got::Tables(tables, _)) => {
                 if self.has_unsaved_tab(path) {
                     return Err(String::from("it has unsaved changes now; save it first"));
@@ -227,20 +268,30 @@ impl App {
                 self.status = format!("Opened {} ({key})", self.status_path(path));
                 self.editor.status.clone_from(&self.status);
             }
-            (Want::Again { table, .. }, Got::Tables(tables, page)) => {
-                for tab in self.tabs_reading(path, key) {
-                    let view = crate::ext_table::view(key, size_of(path), tables.clone())?;
-                    tab.refresh_tables(view, &table, page.clone());
+            (Want::Again { table, land, .. }, Got::Tables(tables, page)) => {
+                if let Some(tab) = self.tab_waiting_for(ask.id) {
+                    let view = crate::ext_table::view(key, size_of(path), tables)?;
+                    // It may have changed once more since this was asked.
+                    let stale = program_of(tab).is_some_and(|p| p.stale);
+                    tab.refresh_tables(view, table, page)?;
+                    if let Some(program) = program_of(tab) {
+                        program.stale = stale;
+                    }
+                    let visible = sheet_visible_rows(tab.last_inner);
+                    if let (Some(land), Some(view)) = (land, tab.sheet.as_mut()) {
+                        land_cursor(view, table, *land, visible);
+                    }
                 }
             }
             (Want::Page { table, page, land }, Got::Page(at, got)) => {
-                if got.rows.is_empty() && at > 0 && page != Target::Last {
+                if got.rows.is_empty() && at > 0 && *page != Target::Last {
                     return Err(String::from("that was the last page"));
                 }
-                for tab in self.tabs_reading(path, key) {
+                if let Some(tab) = self.tab_waiting_for(ask.id) {
                     let visible = sheet_visible_rows(tab.last_inner);
                     if let Some(view) = tab.sheet.as_mut() {
-                        turn_page(view, &table, at, got.clone(), land, visible);
+                        turn_page(view, table, at, got)?;
+                        land_cursor(view, table, *land, visible);
                     }
                 }
             }
@@ -249,21 +300,14 @@ impl App {
         Ok(())
     }
 
-    /// The tabs that show `path` through viewer `key`.
-    fn tabs_reading<'a>(
-        &'a mut self,
-        path: &'a Path,
-        key: &'a str,
-    ) -> impl Iterator<Item = &'a mut crate::widgets::editor::Editor> {
+    /// The tab that asked the question `id`, unless it has asked another since.
+    fn tab_waiting_for(&mut self, id: u64) -> Option<&mut Editor> {
         self.editor_layout
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
-            .filter(move |e| {
-                e.path.as_deref() == Some(path)
-                    && e.sheet
-                        .as_ref()
-                        .and_then(|s| s.program.as_ref())
-                        .is_some_and(|p| p.key == key)
+            .find(|e| {
+                let program = e.sheet.as_ref().and_then(|s| s.program.as_ref());
+                program.is_some_and(|p| p.waiting == Some(id))
             })
     }
 
@@ -279,47 +323,74 @@ impl App {
                 continue;
             };
             let place = view.sqlite_pages.get(view.current_sheet).cloned();
-            if let (Some(program), Some(path), Some((table, page))) =
+            if let (Some(program), Some(path), Some(place)) =
                 (view.program.as_mut(), &tab.path, place)
                 && std::mem::take(&mut program.stale)
             {
-                let again = Want::Again { table, page };
-                changed.push((program.key.clone(), path.clone(), again));
+                program.behind = true;
+                let id = next_id();
+                let before = program.waiting.replace(id);
+                changed.push((program.key.clone(), path.clone(), place, id, before));
             }
         }
-        for (key, path, want) in changed {
-            self.ask_viewer(&key, &path, want);
+        for (key, path, (table, page), id, before) in changed {
+            let before = (self.table_asks.iter())
+                .position(|a| Some(a.id) == before)
+                .map(|at| self.table_asks.remove(at).want);
+            // The page the reader was turning to is still where they are going.
+            let want = match before {
+                Some(Want::Page { table, page, land }) => Want::Again {
+                    table,
+                    page,
+                    land: Some(land),
+                },
+                Some(again @ Want::Again { .. }) => again,
+                _ => Want::Again {
+                    table,
+                    page: Target::At(page),
+                    land: None,
+                },
+            };
+            self.ask_viewer(&key, &path, want, id);
         }
     }
+}
+
+fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {
+    tab.sheet.as_mut()?.program.as_mut()
 }
 
 fn size_of(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or_default()
 }
 
-/// Show page `page` of `table`, `visible` rows high.
-fn turn_page(
-    view: &mut SheetView,
-    table: &str,
-    page: usize,
-    got: TablePage,
-    land: Land,
-    visible: usize,
-) {
-    let (Some(program), Some(idx)) = (
-        &view.program,
-        view.sqlite_pages.iter().position(|(t, _)| t == table),
-    ) else {
+/// Show page `page` of `table`.
+fn turn_page(view: &mut SheetView, table: &str, page: usize, got: TablePage) -> Result<(), String> {
+    let (Some(program), Some(idx)) = (&view.program, place_of(view, table)) else {
+        return Ok(());
+    };
+    view.sheets[idx] = crate::ext_table::sheet(program, idx, page, got)?;
+    view.sqlite_pages[idx].1 = page;
+    Ok(())
+}
+
+/// Put the cell cursor where `land` says in the page of `table`, `visible` rows
+/// of which are on screen.
+fn land_cursor(view: &mut SheetView, table: &str, land: Land, visible: usize) {
+    let Some(idx) = place_of(view, table) else {
         return;
     };
-    let mut data = crate::ext_table::sheet(program, idx, page, got);
-    if land != Land::Top {
-        data.cur_row = data.row_count().saturating_sub(1);
-    }
+    let data = &mut view.sheets[idx];
+    data.cur_row = match land {
+        Land::Top => 0,
+        Land::Bottom | Land::End => data.row_count().saturating_sub(1),
+    };
     if land == Land::End {
         data.cur_col = data.col_count().saturating_sub(1);
     }
-    view.sheets[idx] = data;
-    view.sqlite_pages[idx].1 = page;
     sheet_follow_cursor(view, idx, visible);
+}
+
+fn place_of(view: &SheetView, table: &str) -> Option<usize> {
+    view.sqlite_pages.iter().position(|(t, _)| t == table)
 }

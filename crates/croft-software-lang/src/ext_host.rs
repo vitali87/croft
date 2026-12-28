@@ -54,6 +54,7 @@ struct Slot(Mutex<Option<Running>>);
 
 struct Running {
     path: PathBuf,
+    approval: String,
     transport: McpTransport,
     last_id: i64,
 }
@@ -67,13 +68,15 @@ impl Programs {
     }
 
     /// The program that came with `manifest`, whose text has this `sha256`, to
-    /// be asked things. Nothing is started until it is.
-    pub fn of(&mut self, manifest: &ExtensionManifest, sha256: &str) -> Program {
+    /// be asked things. Nothing is started until it is, and then only the one
+    /// this `approval` is about ([`ext_payload::approval`]).
+    pub fn of(&mut self, manifest: &ExtensionManifest, sha256: &str, approval: String) -> Program {
         Program {
             slot: Arc::clone(self.slots.entry(manifest.id.clone()).or_default()),
             store: self.store.clone(),
             manifest: manifest.clone(),
             sha256: sha256.to_string(),
+            approval,
             timeout: REQUEST_TIMEOUT,
         }
     }
@@ -96,6 +99,7 @@ pub struct Program {
     store: PathBuf,
     manifest: ExtensionManifest,
     sha256: String,
+    approval: String,
     timeout: Duration,
 }
 
@@ -150,10 +154,16 @@ impl Program {
         }
         let path = ext_payload::program(&self.store, &self.manifest, &self.sha256)
             .map_err(|e| e.to_string())?;
-        // An upgrade changes the path: the new version answers from here on.
+        if ext_payload::approval(&self.store, &self.manifest.id, &self.sha256) != self.approval {
+            return Err(format!(
+                "'{}' was replaced; open the file with it again",
+                self.manifest.id
+            ));
+        }
+        // After an upgrade the new version answers from here on.
         let mut running = match slot
             .take()
-            .filter(|r| r.path == path)
+            .filter(|r| r.path == path && r.approval == self.approval)
             .and_then(Running::if_alive)
         {
             Some(running) => running,
@@ -186,6 +196,7 @@ impl Program {
             .map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
         let mut running = Running {
             path,
+            approval: self.approval.clone(),
             transport,
             last_id: 0,
         };
@@ -319,12 +330,14 @@ mod tests {
             r#"case "$line" in
               *'"page":13'*) echo "out of luck" >&2; exit 3;;
               *'"page":99'*) ;;
+              *'"page":98'*) echo "{\"id\":$n,\"result\":{\"columns\":[\"$$\"],\"rows\":[],\"more\":false}}"; exec sleep 30;;
               *'"page":4'*) echo "{\"id\":$n,\"error\":{\"code\":-32000,\"message\":\"no such page\"}}";;
               *) echo "{\"id\":$n,\"result\":{\"columns\":[\"$$\"],\"rows\":[],\"more\":false}}";;
             esac"#,
         );
         let (manifest, sha256) = install_script_for_test(store.path(), "lite", &script);
-        let mut program = programs.of(&manifest, &sha256);
+        let approval = ext_payload::approval(store.path(), "lite", &sha256);
+        let mut program = programs.of(&manifest, &sha256, approval);
         program.timeout = Duration::from_millis(300);
         let page = |n| program.table_page(Path::new("/f.tbl"), "t", n, &WANTED);
         let pid = |n| page(n).unwrap().columns[0].clone();
@@ -340,6 +353,20 @@ mod tests {
         let why = page(99).unwrap_err();
         assert!(why.contains("no answer"), "{why}");
         assert_ne!(pid(5), second, "started again after it hung");
+
+        // It stops reading: the request that does not fit the pipe ends too.
+        page(98).unwrap();
+        let long = "t".repeat(1 << 20);
+        let why = program.table_page(Path::new("/f.tbl"), &long, 6, &WANTED);
+        assert!(why.unwrap_err().contains("no answer"));
+        assert!(page(6).is_ok());
+
+        let (new, bytes) = ext_payload::payload_for_test(&[("run", b"#!/bin/sh\nexit 9\n")]);
+        let body = script_manifest_for_test("lite");
+        let placed = ext_payload::install(store.path(), &manifest, body.as_bytes(), &new, &bytes);
+        placed.unwrap().keep();
+        let why = page(7).unwrap_err();
+        assert!(why.contains("was replaced"), "{why}");
 
         let unwanted = AtomicBool::new(true);
         let why = program.table_page(Path::new("/f.tbl"), "t", 0, &unwanted);
@@ -361,8 +388,9 @@ mod tests {
                     )
                 }
             };
+            let approval = ext_payload::approval(store.path(), id, &sha256);
             programs
-                .of(&manifest, &sha256)
+                .of(&manifest, &sha256, approval)
                 .open_tables(Path::new("/f.tbl"), &WANTED)
                 .unwrap_err()
         };

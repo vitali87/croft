@@ -3488,14 +3488,14 @@ impl Editor {
         mut view: crate::sheet::SheetView,
         table: &str,
         page: Option<(usize, crate::ext_proto::TablePage)>,
-    ) {
+    ) -> Result<(), String> {
         let Some(place) = self.table_place() else {
-            return;
+            return Ok(());
         };
         let find = |name: &str| view.sqlite_pages.iter().position(|(t, _)| t == name);
         let (paged, current) = (find(table), find(&place.table));
         if let (Some(idx), Some((page, got)), Some(program)) = (paged, page, &view.program) {
-            view.sheets[idx] = crate::ext_table::sheet(program, idx, page, got);
+            view.sheets[idx] = crate::ext_table::sheet(program, idx, page, got)?;
             view.sqlite_pages[idx].1 = page;
         }
         match current {
@@ -3506,6 +3506,7 @@ impl Editor {
             None => view.current_sheet = place.sheet.min(view.sheets.len().saturating_sub(1)),
         }
         self.sheet = Some(view);
+        Ok(())
     }
 
     /// Put the cell cursor and scroll back, clamped to what `data` holds.
