@@ -1,6 +1,7 @@
 //! The command palette, quick open, the file finder and pickers.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
 
 /// Go to Implementations / References share an async-reply shape with call
 /// hierarchy: a late reply must not replace an open context menu, and

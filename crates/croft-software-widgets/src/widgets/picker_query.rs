@@ -165,6 +165,32 @@ pub fn edit_key(
     if changed { Edit::Changed } else { Edit::Moved }
 }
 
+/// A picker with a query field that holds a selection (#3283).
+pub trait QueryField {
+    /// The query, its caret, and where its selection started.
+    fn field(&mut self) -> (&mut String, &mut usize, &mut Option<usize>);
+
+    /// Rank the results again, from the top. A picker whose results come
+    /// from elsewhere leaves this out and asks for them itself.
+    fn rank(&mut self) {}
+
+    /// Give a key to the field ([`edit_key`]). The results are ranked again
+    /// only when its text changed, which is what the answer says.
+    fn edit_key(&mut self, key: KeyEvent) -> bool {
+        let (query, caret, anchor) = self.field();
+        let changed = edit_key(key, query, caret, anchor) == Edit::Changed;
+        if changed {
+            self.rank();
+        }
+        changed
+    }
+
+    /// Type `c` at the caret, over the selection if there is one.
+    fn push_char(&mut self, c: char) {
+        self.edit_key(KeyEvent::from(KeyCode::Char(c)));
+    }
+}
+
 /// Delete the selection, or without one everything before the caret.
 fn clear_to_start(query: &mut String, caret: &mut usize, anchor: &mut Option<usize>) -> bool {
     if delete_selection(query, caret, anchor) {

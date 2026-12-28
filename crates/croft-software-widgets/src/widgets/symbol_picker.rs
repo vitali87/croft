@@ -7,7 +7,6 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -20,7 +19,7 @@ use crate::icons::for_outline_kind;
 use crate::lsp::manager::OutlineSymbol;
 use crate::widgets::file_finder::fuzzy_score;
 use crate::widgets::picker_colours;
-use crate::widgets::picker_query;
+use crate::widgets::picker_query::{self, QueryField};
 
 pub struct SymbolPicker {
     pub query: String,
@@ -37,6 +36,18 @@ pub struct SymbolPicker {
     pub last_inner_height: u16,
     /// The popup's screen rect from the last render, for click-outside-to-close.
     pub last_rect: Rect,
+}
+
+impl QueryField for SymbolPicker {
+    fn field(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
+        (&mut self.query, &mut self.cursor, &mut self.anchor)
+    }
+
+    fn rank(&mut self) {
+        self.refresh_results();
+        self.selected = 0;
+        self.scroll = 0;
+    }
 }
 
 impl SymbolPicker {
@@ -85,23 +96,6 @@ impl SymbolPicker {
         let idx = *self.results.get(self.selected)?;
         let sym = self.symbols.get(idx)?;
         Some((sym.line, sym.character))
-    }
-
-    /// Type `c` at the caret, over the selection if there is one.
-    pub fn push_char(&mut self, c: char) {
-        self.edit_key(KeyEvent::from(KeyCode::Char(c)));
-    }
-
-    /// Give a key to the query field ([`picker_query::edit_key`]): the
-    /// results are ranked again, from the top, only when its text changed.
-    pub fn edit_key(&mut self, key: KeyEvent) {
-        let edit = picker_query::edit_key(key, &mut self.query, &mut self.cursor, &mut self.anchor);
-        if edit != picker_query::Edit::Changed {
-            return;
-        }
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
     }
 
     pub fn select_next(&mut self) {

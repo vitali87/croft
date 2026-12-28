@@ -4,7 +4,6 @@
 //! second way to reach the ones that do. The widget owns only the query and
 //! selection; `App::run_command` performs the side effects.
 
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -15,7 +14,7 @@ use ratatui::{
 
 use crate::widgets::file_finder::fuzzy_score;
 use crate::widgets::picker_colours;
-use crate::widgets::picker_query;
+use crate::widgets::picker_query::{self, QueryField};
 
 pub use crate::command_registry::{ALL_COMMANDS, Command, glyph_hint_for_platform, platform_hint};
 
@@ -93,6 +92,18 @@ pub struct CommandPalette {
     pub last_caret: Option<(u16, u16)>,
 }
 
+impl QueryField for CommandPalette {
+    fn field(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
+        (&mut self.query, &mut self.cursor, &mut self.anchor)
+    }
+
+    fn rank(&mut self) {
+        self.refresh_results();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+}
+
 impl CommandPalette {
     pub fn new() -> Self {
         let mut me = Self {
@@ -162,23 +173,6 @@ impl CommandPalette {
         self.query = q.to_string();
         self.cursor = self.query.chars().count();
         self.anchor = None;
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    /// Type `c` at the caret, over the selection if there is one.
-    pub fn push_char(&mut self, c: char) {
-        self.edit_key(KeyEvent::from(KeyCode::Char(c)));
-    }
-
-    /// Give a key to the query field ([`picker_query::edit_key`]): the
-    /// results are ranked again, from the top, only when its text changed.
-    pub fn edit_key(&mut self, key: KeyEvent) {
-        let edit = picker_query::edit_key(key, &mut self.query, &mut self.cursor, &mut self.anchor);
-        if edit != picker_query::Edit::Changed {
-            return;
-        }
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;

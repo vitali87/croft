@@ -3,8 +3,7 @@ pub use paths::{PathAction, PathLoader, path_loader};
 
 use crate::file_index::FileEntry;
 use crate::widgets::picker_colours;
-use crate::widgets::picker_query;
-use crossterm::event::{KeyCode, KeyEvent};
+use crate::widgets::picker_query::{self, QueryField};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -258,6 +257,18 @@ struct LineCount {
     modified: Option<std::time::SystemTime>,
 }
 
+impl QueryField for FileFinder {
+    fn field(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
+        (&mut self.query, &mut self.cursor, &mut self.anchor)
+    }
+
+    fn rank(&mut self) {
+        self.refresh_results();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+}
+
 impl FileFinder {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(entries: Arc<Vec<FileEntry>>) -> Self {
@@ -456,23 +467,6 @@ impl FileFinder {
         picker_query::delete_selection(&mut self.query, &mut self.cursor, &mut self.anchor);
         for c in text.chars() {
             picker_query::insert(&mut self.query, &mut self.cursor, c);
-        }
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    /// Type `c` at the caret, over the selection if there is one.
-    pub fn push_char(&mut self, c: char) {
-        self.edit_key(KeyEvent::from(KeyCode::Char(c)));
-    }
-
-    /// Give a key to the query field ([`picker_query::edit_key`]): the
-    /// results are ranked again, from the top, only when its text changed.
-    pub fn edit_key(&mut self, key: KeyEvent) {
-        let edit = picker_query::edit_key(key, &mut self.query, &mut self.cursor, &mut self.anchor);
-        if edit != picker_query::Edit::Changed {
-            return;
         }
         self.refresh_results();
         self.selected = 0;
@@ -2075,6 +2069,7 @@ fn split_dir_file(rel: &str, filename_start: usize) -> (&str, &str) {
 mod tests {
     use super::*;
     use crate::file_index::{build_file_index, build_multi_file_index};
+    use crossterm::event::KeyCode;
 
     fn entry(rel: &str) -> FileEntry {
         let rel_lower = rel.to_lowercase();

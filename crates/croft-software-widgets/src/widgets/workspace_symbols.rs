@@ -9,7 +9,6 @@
 
 use std::path::{Path, PathBuf};
 
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -22,7 +21,7 @@ use crate::icons::for_outline_kind;
 use crate::lsp::manager::WorkspaceSymbolItem;
 use crate::widgets::file_finder::fuzzy_score;
 use crate::widgets::picker_colours;
-use crate::widgets::picker_query;
+use crate::widgets::picker_query::{self, QueryField};
 
 pub struct WorkspaceSymbolPicker {
     pub query: String,
@@ -41,6 +40,12 @@ pub struct WorkspaceSymbolPicker {
     pub last_inner_height: u16,
     /// The popup's screen rect from the last render, for click-outside-to-close.
     pub last_rect: Rect,
+}
+
+impl QueryField for WorkspaceSymbolPicker {
+    fn field(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
+        (&mut self.query, &mut self.cursor, &mut self.anchor)
+    }
 }
 
 impl WorkspaceSymbolPicker {
@@ -77,18 +82,6 @@ impl WorkspaceSymbolPicker {
     /// The selected row's jump target.
     pub fn selected_item(&self) -> Option<&WorkspaceSymbolItem> {
         self.results.get(self.selected)
-    }
-
-    /// Type `c` at the caret, over the selection if there is one.
-    pub fn push_char(&mut self, c: char) {
-        self.edit_key(KeyEvent::from(KeyCode::Char(c)));
-    }
-
-    /// Give a key to the query field ([`picker_query::edit_key`]). True when
-    /// the text changed, so the caller asks the servers again.
-    pub fn edit_key(&mut self, key: KeyEvent) -> bool {
-        picker_query::edit_key(key, &mut self.query, &mut self.cursor, &mut self.anchor)
-            == picker_query::Edit::Changed
     }
 
     pub fn select_next(&mut self) {
