@@ -149,8 +149,10 @@ Why a separate process, rather than loading code into croft:
 * **Tables:** a program that names file extensions in `tables` is offered for
   those files in the Explorer's menu and the Command Palette, and croft shows
   what it reads in the grid that SQLite files use.
-* **Not yet:** the other views, `croft remote`, removing the old version's folder
-  after an upgrade (uninstalling removes them all), and an extension in the index
+* **Old versions:** an upgrade deletes the folder of the version it replaced. If
+  a croft still runs a program from it, it goes the next time the new version
+  starts.
+* **Not yet:** the other views, `croft remote`, and an extension in the index
   that brings a program.
 
 ### Where extensions are built

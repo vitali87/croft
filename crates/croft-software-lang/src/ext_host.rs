@@ -57,6 +57,8 @@ struct Running {
     approval: String,
     transport: McpTransport,
     last_id: i64,
+    /// Keeps its folder until `transport`, dropped before it, has stopped it.
+    _in_use: Option<std::fs::File>,
 }
 
 impl Programs {
@@ -205,6 +207,9 @@ impl Program {
         if unwanted.load(Ordering::Relaxed) {
             return Err(String::from("stopped"));
         }
+        // A disk without locks is no reason not to run it: no folder is ever
+        // deleted there but by an uninstall.
+        let in_use = ext_payload::in_use(&self.store, &self.manifest, &self.sha256).ok();
         let here = path.parent().unwrap_or(Path::new("/"));
         let transport = McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment)
             .map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
@@ -213,6 +218,7 @@ impl Program {
             approval: self.approval.clone(),
             transport,
             last_id: 0,
+            _in_use: in_use,
         };
         let hello = Initialize {
             protocol: ext_proto::VERSION,
@@ -382,6 +388,8 @@ mod tests {
         let body = script_manifest_for_test("lite");
         let placed = ext_payload::install(store.path(), &manifest, body.as_bytes(), &new, &bytes);
         placed.unwrap().keep();
+        let folders = || store.path().join("lite").read_dir().unwrap().count();
+        assert_eq!(folders(), 2, "the old one runs, so its files stay");
         let why = page(7).unwrap_err();
         assert!(why.contains("was replaced"), "{why}");
 
