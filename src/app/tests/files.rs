@@ -3203,12 +3203,12 @@ fn detect_indentation_setting_controls_file_sniff_precedence() {
     assert!(!app.editor.indent_style().use_spaces);
 }
 
-/// #1553: `import_vscode::map_settings` maps all four core VS Code formatting
+/// #1553: `vscode_settings::map_settings` maps all four core VS Code formatting
 /// settings plus `editor.detectIndentation` both globally and in language
 /// blocks.
 #[test]
 fn vscode_indent_settings_and_language_blocks_import() {
-    let (settings, unmapped, _) = crate::import_vscode::map_settings(
+    let (settings, unmapped, _) = crate::vscode_settings::map_settings(
         serde_json::json!({
             "editor.tabSize": 2,
             "editor.insertSpaces": true,
@@ -3246,7 +3246,7 @@ fn vscode_indent_settings_and_language_blocks_import() {
         serde_json::json!("auto"),
     ] {
         let doc = serde_json::json!({ "editor.tabSize": invalid });
-        let (mapped, _, _) = crate::import_vscode::map_settings(doc.as_object().unwrap());
+        let (mapped, _, _) = crate::vscode_settings::map_settings(doc.as_object().unwrap());
         assert!(!mapped.contains_key("tab_size"));
     }
 }
@@ -3334,7 +3334,7 @@ fn save_clean_up_settings_editorconfig_precedence_and_vscode_import() {
     }
 
     // VS Code `files.*` save clean-up settings map onto croft keys.
-    let (settings, unmapped, _) = crate::import_vscode::map_settings(
+    let (settings, unmapped, _) = crate::vscode_settings::map_settings(
         serde_json::json!({
             "files.insertFinalNewline": true,
             "files.trimTrailingWhitespace": true,

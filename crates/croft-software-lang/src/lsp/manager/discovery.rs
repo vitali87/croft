@@ -20,7 +20,7 @@ pub fn path_and_first_line_to_language(path: &Path, first_line: Option<&str>) ->
     // An id croft does not know falls through to the name, extension and
     // first line, as it does for highlighting.
     if let Some(id) = crate::highlight::associated_language_id(path) {
-        let lang = crate::lsp::languages::resolve(&id);
+        let lang = crate::ext_manifest::languages::resolve(&id);
         if lang.is_some()
             || id == "plaintext"
             || crate::highlight::lang_for_language_id(&id).is_some()
@@ -68,7 +68,7 @@ pub(super) fn project_root_within(path: &Path, lang: Language, bound: &Path) -> 
             if !d.starts_with(bound) {
                 break;
             }
-            if crate::lsp::languages::has_root_marker(d, manifests) {
+            if crate::ext_manifest::languages::has_root_marker(d, manifests) {
                 return d.to_path_buf();
             }
             if d == bound {

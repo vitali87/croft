@@ -15,60 +15,64 @@
 //! intern is the right representation and keeps `ServerConfig`/`Provision`
 //! `Copy`-friendly and the install path untouched.
 
+pub mod config;
+pub mod languages;
+pub mod provision;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::install::{ArchiveKind, Provision};
+use crate::ext_manifest::config::{Language, ServerConfig};
+use crate::ext_manifest::provision::{ArchiveKind, Provision};
 
 /// Bundled (first-party) extension manifests, embedded so they ship in the
 /// binary and load identically on every host. The same declarative
 /// `extension.toml` format a third-party extension uses. `core-languages`
 /// declares the file-type identities for formats with no bundled server.
 pub const BUNDLED_MANIFESTS: &[&str] = &[
-    include_str!("../../assets/extensions/core-languages/extension.toml"),
-    include_str!("../../assets/extensions/pdf/extension.toml"),
-    include_str!("../../assets/extensions/csv/extension.toml"),
-    include_str!("../../assets/extensions/vim/extension.toml"),
-    include_str!("../../assets/extensions/lsp-python/extension.toml"),
-    include_str!("../../assets/extensions/lsp-typescript/extension.toml"),
-    include_str!("../../assets/extensions/lsp-rust/extension.toml"),
-    include_str!("../../assets/extensions/lsp-go/extension.toml"),
-    include_str!("../../assets/extensions/lsp-yaml/extension.toml"),
-    include_str!("../../assets/extensions/lsp-json/extension.toml"),
-    include_str!("../../assets/extensions/lsp-html/extension.toml"),
-    include_str!("../../assets/extensions/lsp-css/extension.toml"),
-    include_str!("../../assets/extensions/lsp-angular/extension.toml"),
-    include_str!("../../assets/extensions/lsp-tailwindcss/extension.toml"),
-    include_str!("../../assets/extensions/lsp-bash/extension.toml"),
-    include_str!("../../assets/extensions/lsp-toml/extension.toml"),
-    include_str!("../../assets/extensions/lsp-cpp/extension.toml"),
-    include_str!("../../assets/extensions/lsp-lua/extension.toml"),
-    include_str!("../../assets/extensions/lsp-markdown/extension.toml"),
-    include_str!("../../assets/extensions/lsp-java/extension.toml"),
-    include_str!("../../assets/extensions/lsp-ruby/extension.toml"),
-    include_str!("../../assets/extensions/lsp-csharp/extension.toml"),
-    include_str!("../../assets/extensions/lsp-sql/extension.toml"),
-    include_str!("../../assets/extensions/lsp-docker/extension.toml"),
-    include_str!("../../assets/extensions/lsp-makefile/extension.toml"),
-    include_str!("../../assets/extensions/dap-python/extension.toml"),
-    include_str!("../../assets/extensions/dap-lldb/extension.toml"),
-    include_str!("../../assets/extensions/dap-js/extension.toml"),
-    include_str!("../../assets/extensions/dap-go/extension.toml"),
-    include_str!("../../assets/extensions/dap-dotnet/extension.toml"),
+    include_str!("../assets/extensions/core-languages/extension.toml"),
+    include_str!("../assets/extensions/pdf/extension.toml"),
+    include_str!("../assets/extensions/csv/extension.toml"),
+    include_str!("../assets/extensions/vim/extension.toml"),
+    include_str!("../assets/extensions/lsp-python/extension.toml"),
+    include_str!("../assets/extensions/lsp-typescript/extension.toml"),
+    include_str!("../assets/extensions/lsp-rust/extension.toml"),
+    include_str!("../assets/extensions/lsp-go/extension.toml"),
+    include_str!("../assets/extensions/lsp-yaml/extension.toml"),
+    include_str!("../assets/extensions/lsp-json/extension.toml"),
+    include_str!("../assets/extensions/lsp-html/extension.toml"),
+    include_str!("../assets/extensions/lsp-css/extension.toml"),
+    include_str!("../assets/extensions/lsp-angular/extension.toml"),
+    include_str!("../assets/extensions/lsp-tailwindcss/extension.toml"),
+    include_str!("../assets/extensions/lsp-bash/extension.toml"),
+    include_str!("../assets/extensions/lsp-toml/extension.toml"),
+    include_str!("../assets/extensions/lsp-cpp/extension.toml"),
+    include_str!("../assets/extensions/lsp-lua/extension.toml"),
+    include_str!("../assets/extensions/lsp-markdown/extension.toml"),
+    include_str!("../assets/extensions/lsp-java/extension.toml"),
+    include_str!("../assets/extensions/lsp-ruby/extension.toml"),
+    include_str!("../assets/extensions/lsp-csharp/extension.toml"),
+    include_str!("../assets/extensions/lsp-sql/extension.toml"),
+    include_str!("../assets/extensions/lsp-docker/extension.toml"),
+    include_str!("../assets/extensions/lsp-makefile/extension.toml"),
+    include_str!("../assets/extensions/dap-python/extension.toml"),
+    include_str!("../assets/extensions/dap-lldb/extension.toml"),
+    include_str!("../assets/extensions/dap-js/extension.toml"),
+    include_str!("../assets/extensions/dap-go/extension.toml"),
+    include_str!("../assets/extensions/dap-dotnet/extension.toml"),
     // Runner order is detection priority: cargo, then the JS runners, then
     // pytest — a mixed repo's root is usually the crate.
-    include_str!("../../assets/extensions/test-cargo/extension.toml"),
-    include_str!("../../assets/extensions/test-vitest/extension.toml"),
-    include_str!("../../assets/extensions/test-jest/extension.toml"),
-    include_str!("../../assets/extensions/test-node/extension.toml"),
-    include_str!("../../assets/extensions/test-mocha/extension.toml"),
-    include_str!("../../assets/extensions/test-pytest/extension.toml"),
-    include_str!("../../assets/extensions/test-go/extension.toml"),
-    include_str!("../../assets/extensions/test-dotnet/extension.toml"),
-    include_str!("../../assets/extensions/themes/extension.toml"),
+    include_str!("../assets/extensions/test-cargo/extension.toml"),
+    include_str!("../assets/extensions/test-vitest/extension.toml"),
+    include_str!("../assets/extensions/test-jest/extension.toml"),
+    include_str!("../assets/extensions/test-node/extension.toml"),
+    include_str!("../assets/extensions/test-mocha/extension.toml"),
+    include_str!("../assets/extensions/test-pytest/extension.toml"),
+    include_str!("../assets/extensions/test-go/extension.toml"),
+    include_str!("../assets/extensions/test-dotnet/extension.toml"),
+    include_str!("../assets/extensions/themes/extension.toml"),
 ];
 
 /// The curated MCP-server catalog: vetted sidecars a user can *add* from the
@@ -78,10 +82,10 @@ pub const BUNDLED_MANIFESTS: &[&str] = &[
 /// extension. Same `extension.toml` format. Each is a keyless (or opt-in)
 /// server croft can drive through its single-argument command model.
 pub const CATALOG_MANIFESTS: &[&str] = &[
-    include_str!("../../assets/catalog/mcp-fetch/extension.toml"),
-    include_str!("../../assets/catalog/mcp-time/extension.toml"),
-    include_str!("../../assets/catalog/mcp-markitdown/extension.toml"),
-    include_str!("../../assets/catalog/csvlens/extension.toml"),
+    include_str!("../assets/catalog/mcp-fetch/extension.toml"),
+    include_str!("../assets/catalog/mcp-time/extension.toml"),
+    include_str!("../assets/catalog/mcp-markitdown/extension.toml"),
+    include_str!("../assets/catalog/csvlens/extension.toml"),
 ];
 
 /// A parsed `extension.toml`. Only the fields phase B1 consumes are modelled;
@@ -1111,7 +1115,7 @@ pub fn read_extension_sources_with_dirs(dir: &Path) -> Vec<(PathBuf, String)> {
 mod tests {
     use super::*;
 
-    const PYTHON: &str = include_str!("../../assets/extensions/lsp-python/extension.toml");
+    const PYTHON: &str = include_str!("../assets/extensions/lsp-python/extension.toml");
 
     /// Bundled manifests parse identically from cache or fresh (refusals included),
     /// hide infra in user-facing summaries, and expand Python servers in priority order.

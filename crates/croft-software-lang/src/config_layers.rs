@@ -36,8 +36,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::layer_file::PLATFORM_KEYS;
-use crate::prefs::Prefs;
+use anyhow::{Context, Result};
+
+use crate::layer_file::{
+    PLATFORM_KEYS, SYNCED_CONFIG_NAME, current_platform, deep_merge, read_layer_file,
+};
+use crate::prefs::{Prefs, prefs_file_in, write_keeping_mode};
 
 /// Which layer a value came from, for provenance display in the settings hub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -102,27 +106,6 @@ pub struct MergedConfig {
 /// stored without keeping the whole merged view around.
 pub fn layer_of(provenance: &BTreeMap<String, LayerKind>, key: &str) -> LayerKind {
     provenance.get(key).copied().unwrap_or(LayerKind::Default)
-}
-
-/// The synced layer's file name (#262). Config sync pushes the projection
-/// of the connecting machine's `config.json` here: a file of its own, so
-/// the push can never overwrite consent or fingerprints the remote keeps in
-/// its own `config.json`, and above that `config.json` in the merge, so the
-/// theme follows the user. `config.local.json` still wins on the box.
-pub const SYNCED_CONFIG_NAME: &str = "config.synced.json";
-
-/// The keys of a `config.json` document that may travel to another machine
-/// (#262): the appearance and editor toggles a workspace may also set
-/// ([`crate::settings_table::Scope::Workspace`]), read from the flat top
-/// level. `None` when the document has none of them, so a machine with
-/// nothing to share pushes nothing.
-pub fn synced_projection(doc: &Map<String, Value>) -> Option<Map<String, Value>> {
-    let out: Map<String, Value> = doc
-        .iter()
-        .filter(|(k, _)| crate::settings_table::workspace_may_set(k))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    (!out.is_empty()).then_some(out)
 }
 
 /// Where the synced layer is read from: beside the user's `config.json`.
@@ -221,17 +204,6 @@ pub fn with_user_layers<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// The platform key active on this build, matching the scope-block names.
-pub fn current_platform() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(target_os = "android") {
-        "android"
-    } else {
-        "linux"
-    }
-}
-
 /// Testable core: explicit user config dir and platform, with the
 /// machine-local layer in the same dir, as when no profile is active.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -312,61 +284,6 @@ pub fn load_merged_with(
         warnings,
         user_config_error,
     }
-}
-
-/// Largest layer file croft will read: layers are hand-written settings, so
-/// anything past this is a mistake (or a hostile `extends` target such as
-/// `/dev/zero`) and refusing beats an unbounded read.
-const LAYER_FILE_MAX: u64 = 1024 * 1024;
-
-/// Read a layer file's text, refusing non-regular files (a FIFO would block
-/// startup, a device file would read forever) and oversized ones, both with
-/// a warning. A missing file stays silent — absent layers are normal.
-pub fn read_layer_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return None;
-        }
-        // A file croft cannot even stat (a parent it may not search, a
-        // symlink loop) is as unreadable as one it cannot open.
-        Err(e) => {
-            warnings.push(format!(
-                "{}: could not be read ({e}) — layer ignored",
-                path.display()
-            ));
-            return None;
-        }
-    };
-    if !meta.is_file() {
-        warnings.push(format!(
-            "{}: not a regular file — layer ignored",
-            path.display()
-        ));
-        return None;
-    }
-    if meta.len() > LAYER_FILE_MAX {
-        warnings.push(format!(
-            "{}: larger than {LAYER_FILE_MAX} bytes — layer ignored",
-            path.display()
-        ));
-        return None;
-    }
-    // Unreadable (permissions, not UTF-8) is as broken as unparsable, and
-    // was just as silent.
-    std::fs::read_to_string(path)
-        .map_err(|e| {
-            warnings.push(format!(
-                "{}: could not be read ({e}) — layer ignored",
-                path.display()
-            ));
-        })
-        .ok()
 }
 
 /// Read one croft layer file: JSONC-tolerant parse, `extends` resolution
@@ -581,20 +498,6 @@ fn drop_negations(merged: &mut Map<String, Value>) {
     }
 }
 
-/// Deep-merge `over` into `base`: objects merge key-wise, everything else
-/// (arrays included) replaces. The documented rule — arrays replace so a
-/// workspace can *narrow* a list rather than only ever append.
-pub(crate) fn deep_merge(base: &mut Value, over: &Value) {
-    match (base, over) {
-        (Value::Object(b), Value::Object(o)) => {
-            for (k, v) in o {
-                deep_merge(b.entry(k.clone()).or_insert(Value::Null), v);
-            }
-        }
-        (slot, v) => *slot = v.clone(),
-    }
-}
-
 /// The mapped `.vscode/settings.json` subset: only settings with an exact
 /// croft equivalent, silently ignoring the rest (broad VS Code settings
 /// compatibility is explicitly a non-goal). A missing file is silent, but a
@@ -620,7 +523,7 @@ fn load_vscode_subset(path: &Path, warnings: &mut Vec<String>) -> Option<Map<Str
         return None;
     };
     // ONE mapping, shared with `croft import-vscode`
-    // (`crate::import_vscode::map_settings`). Keeping a second table here is
+    // (`crate::vscode_settings::map_settings`). Keeping a second table here is
     // how the two came to disagree: this one ignored
     // `files.autoSave: "onWindowChange"` while the importer mapped it, so the
     // same file meant different things depending on which path read it.
@@ -629,7 +532,7 @@ fn load_vscode_subset(path: &Path, warnings: &mut Vec<String>) -> Option<Map<Str
     // (`crate::settings_table::Scope::Workspace`), so the shared result is
     // filtered to those here rather than warning about keys the user never
     // wrote.
-    let (mapped, _unmapped, _warnings) = crate::import_vscode::map_settings(obj);
+    let (mapped, _unmapped, _warnings) = crate::vscode_settings::map_settings(obj);
     let out: Map<String, Value> = mapped
         .into_iter()
         .filter(|(k, _)| crate::settings_table::workspace_may_set(k))
@@ -673,7 +576,7 @@ fn unknown_key_warning(path: &Path, key: &str) -> Option<String> {
     if known.contains(key) || key.starts_with('$') {
         return None;
     }
-    let hint = match crate::import_vscode::croft_keys_for(key) {
+    let hint = match crate::vscode_settings::croft_keys_for(key) {
         Some([croft]) => format!(" (a VS Code setting; croft's is \"{croft}\")"),
         Some(croft) => format!(
             " (a VS Code setting; croft's are {})",
@@ -815,9 +718,74 @@ pub fn ensure_workspace_local_ignored(root: &Path) -> std::io::Result<()> {
     f.write_all(b"config.local.json\n")
 }
 
+/// Forget a recorded first-run consent under an explicit config dir; see
+/// [`save_mcp_consent_in`] for why the dir is a parameter. Every user
+/// settings file that grants it forgets it (#2920 review): `config.json`,
+/// where croft records consents, `config.local.json` beside it, whose list
+/// adds to that one, any file either `extends`, and the platform blocks in
+/// each, so an uninstalled extension asks again when it is added back.
+/// Each file is edited in place, so its other keys and comments stay; the
+/// first file that cannot be written is the error, after the rest are
+/// done.
+pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
+    let prefs_path = prefs_file_in(config_dir);
+    let user_dir = prefs_path.parent().unwrap_or(config_dir);
+    let merged = crate::config_layers::load_merged_with(
+        user_dir,
+        config_dir,
+        None,
+        crate::layer_file::current_platform(),
+    );
+    let mut files: Vec<&PathBuf> = Vec::new();
+    for path in &merged.chain {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    let mut first_error = None;
+    for path in files {
+        if let Err(e) = forget_mcp_consent_at(path, ext_id) {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Take `ext_id` out of the `mcp_consented` lists of the settings file at
+/// `path` (the top level and each platform block), editing the file in
+/// place; nothing is written when it does not list it or does not exist.
+///
+/// Read as the settings loader reads a layer: a file it refused (a named
+/// pipe or a device such as `/dev/zero` named by an `extends`, or one past
+/// its size limit) gave no consent to forget, and reading it here would hang
+/// or never end (#2920 review).
+fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
+    let Some(text) = crate::layer_file::read_layer_file(path, &mut Vec::new()) else {
+        return Ok(());
+    };
+    let Some(edited) = crate::layer_file::remove_from_list(&text, "mcp_consented", ext_id)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("editing {}", path.display()))?
+    else {
+        return Ok(());
+    };
+    let tmp = path.with_extension(format!(
+        "json.{}.{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    write_keeping_mode(&tmp, path, edited.as_bytes())
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replacing {}", path.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layer_file::{LAYER_FILE_MAX, synced_projection};
 
     /// #624: a test build reads the user layers from a dir outside the
     /// user's config dir, so their own settings never reach a test.

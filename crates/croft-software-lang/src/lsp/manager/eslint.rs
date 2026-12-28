@@ -31,7 +31,7 @@ pub(super) struct Project {
 }
 
 fn package_has_eslint_config(package: &Path) -> bool {
-    let Some(text) = crate::config_layers::read_layer_file(package, &mut Vec::new()) else {
+    let Some(text) = crate::layer_file::read_layer_file(package, &mut Vec::new()) else {
         return false;
     };
     let Ok(data) = serde_json::from_str::<Value>(&text) else {
@@ -47,7 +47,7 @@ pub fn workspace_uses_eslint(root: &Path) -> bool {
         return true;
     }
     let package = root.join("package.json");
-    let Some(raw) = crate::config_layers::read_layer_file(&package, &mut Vec::new()) else {
+    let Some(raw) = crate::layer_file::read_layer_file(&package, &mut Vec::new()) else {
         return false;
     };
     let Ok(data) = serde_json::from_str::<Value>(&raw) else {

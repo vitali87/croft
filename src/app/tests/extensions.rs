@@ -125,11 +125,8 @@ fn sidecar_consent_gate_and_settings_reload_sync() {
     // file consent revokes only it while keeping the unsaved session grant.
     app.submit_input_prompt();
     app.close_input_prompt();
-    let mut merged = crate::config_layers::load_merged_from(
-        &croft,
-        None,
-        crate::config_layers::current_platform(),
-    );
+    let mut merged =
+        crate::config_layers::load_merged_from(&croft, None, crate::layer_file::current_platform());
     app.apply_merged_settings(&merged.prefs);
     assert!(
         app.consented_extensions.contains("another"),
@@ -163,7 +160,7 @@ fn sidecar_consent_gate_and_settings_reload_sync() {
 /// sibling extensions' records intact (#2920 review).
 #[test]
 fn uninstalling_an_extension_forgets_consents_disabled_state_and_fingerprints() {
-    let time = crate::lsp::manifest::CATALOG_MANIFESTS
+    let time = crate::ext_manifest::CATALOG_MANIFESTS
         .iter()
         .copied()
         .find(|m| m.contains("id = \"mcp-time\""))
@@ -232,11 +229,8 @@ tool = "go"
         local.contains("\"other\"") && local.contains("// this box only") && local.contains("nord"),
         "rest of config.local.json stays: {local}"
     );
-    let merged = crate::config_layers::load_merged_from(
-        &croft,
-        None,
-        crate::config_layers::current_platform(),
-    );
+    let merged =
+        crate::config_layers::load_merged_from(&croft, None, crate::layer_file::current_platform());
     assert!(
         !merged.prefs.mcp_consented.contains("mcp-time"),
         "no layer consents to mcp-time: {:?}",
@@ -254,7 +248,7 @@ tool = "go"
     // 2) Platform blocks and `extends` files in config.json / config.local.json.
     let (_scratch, croft) = scratch_config(&[]);
     std::fs::create_dir_all(&croft).unwrap();
-    let platform = crate::config_layers::current_platform();
+    let platform = crate::layer_file::current_platform();
     std::fs::write(
         croft.join("team.json"),
         "{ \"mcp_consented\": [\"csvlens\", \"team-tool\"] }\n",
@@ -329,7 +323,7 @@ fn forgetting_a_consent_skips_an_extends_the_settings_loader_refuses() {
     let (tx, rx) = std::sync::mpsc::channel();
     let dir = croft.clone();
     std::thread::spawn(move || {
-        let forgot = crate::prefs::forget_mcp_consent_in(&dir, "csvlens");
+        let forgot = crate::config_layers::forget_mcp_consent_in(&dir, "csvlens");
         let _ = tx.send(forgot.map_err(|e| e.to_string()));
     });
     let forgot = rx.recv_timeout(std::time::Duration::from_secs(10));
@@ -365,7 +359,7 @@ fn extensions_panel_toggle_handles_available_installed_and_vscode_rows() {
         app.disabled_extensions.insert(String::from("mcp-time"));
         app.extensions
             .set_items(crate::widgets::extensions::items_from_available(
-                crate::lsp::manifest::summaries(crate::lsp::manifest::CATALOG_MANIFESTS)
+                crate::ext_manifest::summaries(crate::ext_manifest::CATALOG_MANIFESTS)
                     .into_iter()
                     .filter(|s| s.id == "mcp-time")
                     .collect(),
@@ -419,7 +413,7 @@ tool = "go"
     let toggle_tfp = |app: &mut App| {
         app.extensions
             .set_items(crate::widgets::extensions::items_from_summaries(
-                crate::lsp::manifest::summaries(&[EXT]),
+                crate::ext_manifest::summaries(&[EXT]),
                 &app.disabled_extensions,
             ));
         let pos = app

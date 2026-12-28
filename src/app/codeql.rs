@@ -45,6 +45,9 @@ pub(super) struct CodeqlJobs {
     pub(super) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The file name of the query in flight, for its status-bar chip.
     pub(super) run_name: String,
+    /// Where its results go, which names its history entry: another croft
+    /// window may have runs of its own in the same history.
+    pub(super) run_output: PathBuf,
     /// Queries "Run Queries in Pack" has yet to start, in order (#578).
     pub(super) run_queue: std::collections::VecDeque<crate::codeql_query::QueuedRun>,
     /// "Run Query on Multiple Databases" being set up (#578): the query and
@@ -153,6 +156,7 @@ impl CodeqlJobs {
             run: None,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             run_name: String::new(),
+            run_output: PathBuf::new(),
             run_queue: std::collections::VecDeque::new(),
             batch: (0, 0),
             multi_db: None,

@@ -51,7 +51,7 @@ use crate::session_host::{
     Control, Frame, FrameReader, Outbox, encode_bytes_frame, encode_control_frame, shutdown_now,
     spawn_writer,
 };
-use crate::widgets::terminal::VoidListener;
+use crate::terminal_grid::VoidListener;
 
 /// How long a host with no client keeps its shell before ending it.
 pub const IDLE_LIMIT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -236,10 +236,8 @@ pub fn spawn(spec: &PaneSpec) -> Result<()> {
 pub fn redraw(term: &Term<VoidListener>) -> Vec<u8> {
     let mut out = String::from("\x1b[0m\x1b[H\x1b[2J\x1b[3J");
     let alt = term.mode().contains(TermMode::ALT_SCREEN);
-    let rows = crate::widgets::terminal::ansi_rows_from(
-        term,
-        if alt { 0 } else { term.grid().topmost_line().0 },
-    );
+    let rows =
+        crate::terminal_grid::ansi_rows(term, if alt { 0 } else { term.grid().topmost_line().0 });
     // Printing scrollback pushes it off the top into the client's own
     // scrollback, leaving the screen rows on screen, as they were.
     if alt {
@@ -337,7 +335,7 @@ impl HeadlessTerm {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        crate::widgets::terminal::resize_term(
+        crate::terminal_grid::resize_term(
             &mut self.term,
             TermSize::new(cols as usize, rows as usize),
         );
@@ -520,7 +518,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
                 }
                 ModelMsg::Resize { cols, rows } => {
                     if cols > 0 && rows > 0 {
-                        crate::widgets::terminal::resize_term(
+                        crate::terminal_grid::resize_term(
                             &mut model.term,
                             TermSize::new(cols as usize, rows as usize),
                         );
@@ -528,7 +526,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
                 }
                 ModelMsg::Redraw { cols, rows, reply } => {
                     if cols > 0 && rows > 0 {
-                        crate::widgets::terminal::resize_term(
+                        crate::terminal_grid::resize_term(
                             &mut model.term,
                             TermSize::new(cols as usize, rows as usize),
                         );

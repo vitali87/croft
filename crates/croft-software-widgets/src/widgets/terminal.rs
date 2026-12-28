@@ -1,11 +1,9 @@
 use alacritty_terminal::Term;
-use alacritty_terminal::event::{Event as AlacEvent, EventListener};
-use alacritty_terminal::grid::{Dimensions, GridCell, Row, Scroll};
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection as TracerSelection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::ClipboardType;
-use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor, StdSyncHandler};
@@ -39,6 +37,7 @@ mod spawn;
 mod status;
 mod text;
 use crate::proc::info::{cwd_of_pid, foreground_group_of};
+use crate::terminal_grid::*;
 use backend::*;
 use captures::*;
 use clock::*;
@@ -56,7 +55,6 @@ pub use overlays::HintSpan;
 pub use processes::CLEAR_TYPED_LINE;
 #[cfg(test)]
 use processes::*;
-pub use scroll::resize_term;
 use scroll::scroll_line_to_top;
 #[cfg(test)]
 use scroll::*;
@@ -72,7 +70,6 @@ pub use spawn::publish_pane_settings;
 #[cfg(test)]
 use status::*;
 pub use text::FindLine;
-pub use text::ansi_rows_from;
 use text::*;
 
 const SCROLLBACK_LINES: usize = 5000;
@@ -117,39 +114,6 @@ struct AltSelAnchor {
     /// whose neighbours also match instead of the nearest lookalike.
     ctx_above: Option<String>,
     ctx_below: Option<String>,
-}
-
-/// Listener for events the embedded `Term` emits. Most variants (title
-/// changes, cursor-blink toggles, clipboard load, child exit, etc.)
-/// are owned by the outer croft TUI and ignored here. A clipboard STORE
-/// (OSC 52 copy) is latched for the app to deliver (#678). Two more
-/// MUST be reflected back into the shell's stdin or interactive TUIs
-/// running inside the embedded terminal hang waiting for replies:
-///
-///   * `PtyWrite(text)` — DSR (`ESC[6n`), DA1/DA2 (`ESC[c`, `ESC[>c`),
-///     keyboard modifier reports, sixel/synchronised-output queries,
-///     and OSC 52 read backs all surface here. atuin times out with
-///     "The cursor position could not be read within a normal duration"
-///     when the DSR reply never lands on the PTY; helix, fzf, btop and
-///     other Rust/Go TUIs do the same.
-///   * `TextAreaSizeRequest(cb)` — `CSI 14 t` / `CSI 18 t` pixel/cell
-///     size queries from TUIs that scale glyph cells (e.g. helix's
-///     terminal-size detection, sixel-aware viewers). The callback
-///     builds the reply string from the supplied `WindowSize`.
-///
-/// In tests we use `VoidListener::default()` (both channels `None`) so
-/// the listener silently drops every event — the test helpers exercise
-/// the parser, not the round-trip.
-#[derive(Clone, Default)]
-pub struct VoidListener {
-    pty_response_tx: Option<std::sync::mpsc::Sender<String>>,
-    size: Option<Arc<std::sync::Mutex<(u16, u16)>>>,
-    /// Latched when the child rings BEL (`\a`); the app drains it via
-    /// [`PtyTerminal::take_bell`] to surface the bell in the UI.
-    bell: Option<Arc<AtomicBool>>,
-    /// The newest OSC 52 clipboard store from the child (#678); drained by
-    /// [`PtyTerminal::take_clipboard_store`].
-    clipboard: Option<Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 /// The pane's monotonic scroll clock: lines the primary screen has

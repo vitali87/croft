@@ -488,7 +488,7 @@ fn codeql_sidebar_opens_from_activity_bar_and_add_database_picker() {
 fn codeql_is_added_from_the_index_and_uninstalled_back_to_it() {
     use crate::widgets::command_palette::Command;
     with_codeql_env(|_home, tmp| {
-        let summaries = crate::lsp::manifest::summaries(crate::lsp::manifest::BUNDLED_MANIFESTS);
+        let summaries = crate::ext_manifest::summaries(crate::ext_manifest::BUNDLED_MANIFESTS);
         assert!(!summaries.iter().any(|s| s.id == "codeql"), "not built in");
         assert_eq!(Command::from_id("show_codeql"), Some(Command::ShowCodeQL));
         assert_eq!(Command::ShowCodeQL.title(), "View: Show CodeQL");
@@ -2750,6 +2750,41 @@ fn a_running_codeql_query_shows_in_the_status_bar_and_a_click_cancels_it() {
         term.draw(|f| app.render(f)).unwrap();
         assert!(!screen_text(&term).contains("CodeQL q.ql"), "the chip goes");
         assert_eq!(app.status_hits.codeql, ratatui::layout::Rect::default());
+
+        // Cancelling a batch ends it without a sum of what ran, and leaves
+        // alone the newer run of another croft window in the same history.
+        let q = tmp.join("q.ql");
+        app.run_codeql_batch(vec![q.clone(), q], "none");
+        let mut history = crate::codeql_query::History::load(&App::codeql_history_path());
+        let mut theirs = history.entries[0].clone();
+        theirs.started += 60;
+        theirs.output = tmp.join("theirs.csv");
+        history.push(theirs.clone());
+        history.save(&App::codeql_history_path()).unwrap();
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "q.ql cancelled");
+        assert_eq!(app.codeql_jobs.batch, (0, 0));
+        let history = crate::codeql_query::History::load(&App::codeql_history_path());
+        let running: Vec<_> = history
+            .entries
+            .iter()
+            .filter(|e| e.status == crate::codeql_query::RunStatus::Running)
+            .collect();
+        assert_eq!(running, [&theirs]);
+
+        // The outcome shows even when another window saved the history
+        // without this run's entry, and theirs stays as it was.
+        app.run_command(Command::CodeqlRunQuery);
+        assert!(app.codeql_jobs.run.is_some(), "{}", app.status);
+        let mut history = crate::codeql_query::History::load(&App::codeql_history_path());
+        history.entries = vec![theirs.clone()];
+        history.save(&App::codeql_history_path()).unwrap();
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "q.ql cancelled");
+        let history = crate::codeql_query::History::load(&App::codeql_history_path());
+        assert_eq!(history.entries, [theirs]);
     });
 }
 

@@ -4,6 +4,27 @@
 
 use super::*;
 
+/// `base`, or `base-2`, `base-3` and so on: the first folder that this call
+/// creates. Creating it is what claims it, so two croft windows starting the
+/// same query in the same second never share one.
+fn claim_dir(base: &Path) -> std::io::Result<PathBuf> {
+    if let Some(parent) = base.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut dir = base.to_path_buf();
+    let mut n = 1;
+    loop {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                dir = PathBuf::from(format!("{}-{n}", base.display()));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl App {
     /// Run the open `.ql` query or `.qls` suite on the current database
     /// (#578). The CLI reads the file from disk, so an unsaved buffer is
@@ -129,12 +150,15 @@ impl App {
         // Runs of a pack start back to back, so two queries of the same
         // name can start within the same second; each keeps its own folder.
         let base = Self::codeql_results_dir().join(format!("{started}-{stem}"));
-        let mut dir = base.clone();
-        let mut n = 1;
-        while dir.exists() {
-            n += 1;
-            dir = PathBuf::from(format!("{}-{n}", base.display()));
-        }
+        let dir = match claim_dir(&base) {
+            Ok(dir) => dir,
+            // The history tells runs apart by their folders, so a run with
+            // none of its own does not start.
+            Err(e) => {
+                self.status = format!("Could not make a folder for the CodeQL results: {e}");
+                return;
+            }
+        };
         let kind = match mode {
             CodeqlRunMode::Quick(_) => Output::Table,
             CodeqlRunMode::Pack => Output::Sarif,
@@ -186,6 +210,7 @@ impl App {
         // The workspace's model packs (#578), which customize the run.
         let models = crate::codeql_model::model_pack_args(self.workspace_root());
         let program = self.codeql_jobs.program.clone();
+        let output_path = output.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         // A fresh flag per run, so a late cancel never stops the next one.
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -236,6 +261,7 @@ impl App {
         });
         self.codeql_jobs.run = Some((rx, std::time::Instant::now()));
         self.codeql_jobs.run_name = name.clone();
+        self.codeql_jobs.run_output = output_path;
         self.status = format!("Running {name} on {}\u{2026}", db.name);
     }
 
@@ -444,8 +470,12 @@ impl App {
         let seconds = since.elapsed().as_secs();
         self.codeql_jobs.run = None;
         let failed = matches!(status, RunStatus::Failed(_));
+        let cancelled = status == RunStatus::Cancelled;
         self.record_codeql_run(status, seconds);
-        if self.codeql_jobs.batch.0 > 0 {
+        if cancelled {
+            // The rest of its batch went with it, so there is no sum to give.
+            self.codeql_jobs.batch = (0, 0);
+        } else if self.codeql_jobs.batch.0 > 0 {
             self.codeql_jobs.batch.1 += usize::from(failed);
             self.start_next_queued_codeql();
         }
@@ -460,33 +490,19 @@ impl App {
         seconds: u64,
     ) {
         use crate::codeql_query::{History, RunStatus};
+        // This run's own, so its outcome shows even when its entry is gone:
+        // another croft window can save the history without it.
+        let output = self.codeql_jobs.run_output.clone();
+        let name = self.codeql_jobs.run_name.clone();
         let mut history = History::load(&Self::codeql_history_path());
-        // The newest run still marked running is this one; a sorted history
-        // need not have it on top, and it may have been removed meanwhile.
-        let Some(entry) = history
-            .entries
-            .iter_mut()
-            .filter(|e| e.status == RunStatus::Running)
-            .max_by_key(|e| e.started)
-        else {
-            return;
-        };
-        entry.status = status.clone();
-        entry.seconds = seconds;
-        entry.results = (status == RunStatus::Succeeded)
-            .then(|| crate::codeql_query::count_results(&entry.output))
-            .flatten();
-        let output = entry.output.clone();
-        // A published pack's run names the pack by its reference.
-        let name = match entry.query.is_relative() {
-            true => entry.query.display().to_string(),
-            false => entry
-                .query
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        };
-        let _ = history.save(&Self::codeql_history_path());
+        if let Some(entry) = history.entries.iter_mut().find(|e| e.output == output) {
+            entry.status = status.clone();
+            entry.seconds = seconds;
+            entry.results = (status == RunStatus::Succeeded)
+                .then(|| crate::codeql_query::count_results(&output))
+                .flatten();
+            let _ = history.save(&Self::codeql_history_path());
+        }
         self.refresh_codeql_history();
         match status {
             RunStatus::Failed(why) => self.status = format!("{name} failed: {why}"),
@@ -505,5 +521,28 @@ impl App {
                 Err(e) => self.status = format!("{}: {e}", output.display()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_run_claims_a_results_folder_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("results/1700-find");
+        let claimed: std::collections::BTreeSet<PathBuf> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| claim_dir(&base).unwrap()))
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert_eq!(claimed.len(), 8, "{claimed:?}");
+        assert!(claimed.contains(&base) && claimed.iter().all(|d| d.is_dir()));
+
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(claim_dir(&file.join("results/1700-find")).is_err());
     }
 }

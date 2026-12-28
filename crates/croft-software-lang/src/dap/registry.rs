@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 
 use crate::dap::session::AdapterKind;
-use crate::lsp::manifest::{self, AdapterKindDecl};
+use crate::ext_manifest::{self as manifest, AdapterKindDecl};
 
 /// Map a manifest's declared adapter kind onto the launch mechanism croft drives.
 fn kind_of(decl: AdapterKindDecl) -> AdapterKind {

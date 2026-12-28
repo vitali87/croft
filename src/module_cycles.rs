@@ -17,23 +17,8 @@ use crate::view_boundary::{rust_files, use_tree};
 const KNOWN: &[(&str, &[&[&str]])] = &[
     ("crates/croft-software-core/src", &[]),
     ("crates/croft-software-formats/src", &[]),
-    (
-        "crates/croft-software-lang/src",
-        &[&[
-            "config_layers",
-            "config_sync",
-            "highlight",
-            "import_vscode",
-            "lsp",
-            "prefs",
-            "theme",
-            "vscode_theme",
-        ]],
-    ),
-    (
-        "crates/croft-software-widgets/src",
-        &[&["pane_host", "testing", "widgets"]],
-    ),
+    ("crates/croft-software-lang/src", &[]),
+    ("crates/croft-software-widgets/src", &[]),
     ("src", &[]),
 ];
 
@@ -266,7 +251,7 @@ fn cycles(graph: &Graph) -> Vec<Vec<String>> {
         let group: Vec<String> = to
             .iter()
             .filter(|m| reach[*m].contains(from))
-            .map(|m| m.to_string())
+            .map(|m| (*m).to_string())
             .collect();
         if !group.is_empty() {
             groups.insert(group);

@@ -13,7 +13,7 @@ pub(super) fn worker_loop(
     // Found on PATH, as the CodeQL side bar finds it, until the app says
     // otherwise.
     let mut codeql = PathBuf::from("codeql");
-    let mut extensions = crate::lsp::manifest::user_extensions_dir();
+    let mut extensions = crate::ext_manifest::user_extensions_dir();
     while let Ok(Sent {
         number,
         epoch,

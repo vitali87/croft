@@ -21,7 +21,6 @@ use super::parse::{
 use super::regex_escape;
 use crate::jobs::{Start, Worker, WorkerPoll};
 use crate::output::{self, OutputLevel};
-use crate::widgets::testing::TestingPanel;
 
 /// The name of the test runner's thread, which the crash notice names.
 pub const RUNNER_THREAD: &str = "test-runner";
@@ -160,6 +159,27 @@ pub enum TestResponse {
     /// A coverage run's report, or why there is none. Sent before its
     /// `Finished`.
     Coverage(Result<crate::testing::coverage::Coverage, CoverageError>),
+}
+
+/// What the drain tells the results' owner, which is the Testing panel. The
+/// worker knows the owner only by this, so the runners compile without the
+/// view that shows them.
+pub trait ResultSink {
+    /// Whether a run or discovery is in flight.
+    fn is_busy(&self) -> bool;
+    fn on_busy_started(&mut self, activity: Activity);
+    fn apply_case(&mut self, case: TestCase);
+    fn record_cargo_target(&mut self, target: String, source: PathBuf);
+    fn set_failure(&mut self, name: String, failure: crate::testing::failure_site::Failure);
+    fn set_progress(&mut self, line: String);
+    fn on_finished(&mut self, ok: Option<bool>);
+    fn on_refused(&mut self);
+    /// A quiet discovery found no runner. Whether that changes what shows.
+    fn on_no_runner(&mut self) -> bool;
+    fn on_cancelled(&mut self);
+    /// The runner's thread crashed with a run or discovery in flight.
+    fn on_stopped(&mut self);
+    fn on_coverage(&mut self, result: Result<crate::testing::coverage::Coverage, CoverageError>);
 }
 
 /// Why a coverage run produced no report.

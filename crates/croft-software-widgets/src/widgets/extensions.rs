@@ -3,7 +3,7 @@
 //! coloured language/file mark, a toggle switch, and a one-line blurb. A filter
 //! box at the top narrows the list as you type.
 //!
-//! The panel is a pure projection of [`crate::lsp::manifest::summaries`] plus
+//! The panel is a pure projection of [`crate::ext_manifest::summaries`] plus
 //! the per-id enabled state held in [`crate::prefs`]; the app feeds both in via
 //! [`ExtensionsPanel::set_items`] whenever the view is shown or a toggle flips,
 //! and pushes the active [`crate::theme::Theme`] each frame so the panel matches
@@ -23,7 +23,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
-use crate::lsp::manifest::ExtensionSummary;
+use crate::ext_manifest::ExtensionSummary;
 use crate::theme::Theme;
 
 const SECTION_HEADER: Color = Color::Rgb(0xcc, 0xcc, 0xcc); // caption / group headers
@@ -210,7 +210,7 @@ impl ExtensionItem {
 }
 
 /// Project the manifest summaries (bundled + user, already hidden-filtered by
-/// [`crate::lsp::manifest::summaries`]) onto the panel's row list, stamping each
+/// [`crate::ext_manifest::summaries`]) onto the panel's row list, stamping each
 /// with its live enabled state: everything is enabled unless its id is in the
 /// disabled set. The single place the "disabled = opt-in, default enabled" rule
 /// is applied for the list view.

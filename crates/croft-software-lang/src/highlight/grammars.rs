@@ -21,7 +21,7 @@ use super::{
     HiSpan, LangKind, SyntaxPalette, comment_keyword_spans, palette_is_light,
     palette_style_for_name, project_range,
 };
-use crate::lsp::manifest::{self, GrammarDecl};
+use crate::ext_manifest::{self as manifest, GrammarDecl};
 
 /// Pure-data specification for a declarative syntax grammar (used both for the
 /// 12 built-in non-tree-sitter languages and for `[[grammars]]` declared in
@@ -1082,7 +1082,7 @@ pub(crate) fn custom_for_filename(path: &Path) -> Option<LangKind> {
                     .iter()
                     .rev()
                     .zip(names().rev())
-                    .all(|(pat, name)| crate::lsp::languages::wildcard_match(pat, name))
+                    .all(|(pat, name)| crate::ext_manifest::languages::wildcard_match(pat, name))
         })
         .map(|(_, id)| LangKind::Custom(id))
 }

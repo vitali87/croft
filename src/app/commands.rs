@@ -83,7 +83,7 @@ impl App {
     /// files, or stops serving them, without a relaunch.
     pub(super) fn reload_lsp_extensions(&mut self) {
         let user_with_dirs =
-            crate::lsp::manifest::read_extension_sources_with_dirs(&self.extensions_dir());
+            crate::ext_manifest::read_extension_sources_with_dirs(&self.extensions_dir());
         self.reload_grammars(&user_with_dirs);
         if self.lsp.manager.is_none() {
             return;
@@ -374,7 +374,7 @@ impl App {
     /// returning whether prefs took it.
     pub(super) fn forget_extension_consent(&mut self, id: &str) -> anyhow::Result<()> {
         self.consented_extensions.remove(id);
-        crate::prefs::forget_mcp_consent_in(&self.config_dir, id)?;
+        crate::config_layers::forget_mcp_consent_in(&self.config_dir, id)?;
         self.applied_settings.mcp_consented.remove(id);
         Ok(())
     }
@@ -763,11 +763,11 @@ impl App {
                     Some((command, _extra_paths)) => command,
                     None => {
                         let name: &'static str = crate::lsp::install::static_name(&install_name);
-                        let config = crate::lsp::config::ServerConfig {
+                        let config = crate::ext_manifest::config::ServerConfig {
                             name,
                             command: viewer.command.clone(),
                             args: viewer.args.clone(),
-                            language: crate::lsp::config::Language("viewer"),
+                            language: crate::ext_manifest::config::Language("viewer"),
                             initialization_options: None,
                             provision: Some(provision.clone()),
                         };
@@ -2612,7 +2612,7 @@ pub(super) fn build_extension_items(
     disabled: &std::collections::BTreeSet<String>,
     vscode: &[crate::vscode_extensions::Comparison],
 ) -> Vec<crate::widgets::extensions::ExtensionItem> {
-    use crate::lsp::manifest;
+    use crate::ext_manifest as manifest;
     let user = manifest::read_extension_sources(&manifest::user_extensions_dir());
     let mut sources: Vec<&str> = manifest::BUNDLED_MANIFESTS.to_vec();
     sources.extend(user.iter().map(String::as_str));
@@ -2650,11 +2650,11 @@ pub(super) fn resolve_mcp_program(
     // 'static once, only on this first-install path — `resolve_managed` keys its
     // install-started gate on it), and ask the user to retry once it lands.
     let name: &'static str = Box::leak(server.id.clone().into_boxed_str());
-    let config = crate::lsp::config::ServerConfig {
+    let config = crate::ext_manifest::config::ServerConfig {
         name,
         command: server.command.clone(),
         args: server.args.clone(),
-        language: crate::lsp::config::Language("mcp"),
+        language: crate::ext_manifest::config::Language("mcp"),
         initialization_options: None,
         provision: Some(provision.clone()),
     };

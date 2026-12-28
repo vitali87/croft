@@ -1102,7 +1102,7 @@ pub fn lang_for_path_and_first_line(
     by_name
         .or_else(|| path.extension()?.to_str().and_then(lang_for_extension))
         .or_else(|| {
-            let lang = crate::lsp::languages::from_path(path)?;
+            let lang = crate::ext_manifest::languages::from_path(path)?;
             lang_for_language_id(lang.lsp_id())
         })
         .or_else(|| first_line.and_then(lang_for_first_line))
@@ -1113,7 +1113,7 @@ pub fn lang_for_path_and_first_line(
 /// so highlighting and LSP routing agree on every shebang, with a fallback for
 /// Ruby scripts (which have a grammar but no bundled LSP).
 pub fn lang_for_first_line(first_line: &str) -> Option<LangKind> {
-    if let Some(lang) = crate::lsp::languages::from_first_line(first_line)
+    if let Some(lang) = crate::ext_manifest::languages::from_first_line(first_line)
         && let Some(kind) = lang_for_language_id(lang.lsp_id())
     {
         return Some(kind);
@@ -1235,7 +1235,7 @@ pub fn normalised_language_id(id: &str) -> String {
 pub fn known_language_id(id: &str) -> bool {
     id == "plaintext"
         || lang_for_language_id(id).is_some()
-        || crate::lsp::languages::resolve(id).is_some()
+        || crate::ext_manifest::languages::resolve(id).is_some()
 }
 
 /// One workspace's `files_associations` (#1574), ready to match: each glob

@@ -15,10 +15,11 @@ use crate::archive::{
 use crate::dap::session::{DapSession, SourceBreakpoint, delve_test_request};
 use crate::docx::to_markdown;
 use crate::highlight::{LangKind, lang_for_language_id, normalised_language_id};
-use crate::import_vscode::{Report, convert_settings, map_settings};
+use crate::import_vscode::{Report, convert_settings};
 use crate::iterm2_inline::{EXPLORER_SRC_SVG, IconInk, IconState, compose_icon_svg};
 use crate::lsp::manager::{LspManager, is_on_path};
 use crate::view_ipc::{extension_for, stage_stdin, stdin_extension};
+use crate::vscode_settings::map_settings;
 
 /// Build a zip with `n` empty stored members, through the crate the
 /// reader uses, so the fixture cannot disagree with it about the format.

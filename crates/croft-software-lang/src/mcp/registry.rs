@@ -21,8 +21,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::ext_manifest::{self as manifest, CommandDecl, McpServerDecl};
 use crate::lsp::install::Provision;
-use crate::lsp::manifest::{self, CommandDecl, McpServerDecl};
 
 /// A contributed palette command's identity, for eager registration. The
 /// `ext_id` is the contributing extension (the disabled-toggle key).
