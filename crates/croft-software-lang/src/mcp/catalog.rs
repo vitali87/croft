@@ -133,7 +133,9 @@ pub fn is_removable(dir: &Path, id: &str) -> bool {
             let sha256 = crate::net::sha256_hex(&manifest);
             known.lines().any(|line| line == sha256)
         }),
-        Err(_) => is_listed(id),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => is_listed(id),
+        // There is a note, and it cannot be read: nothing says it is croft's.
+        Err(_) => false,
     }
 }
 

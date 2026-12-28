@@ -2062,6 +2062,7 @@ impl App {
         }
         for granted in p.mcp_consented.difference(&old.mcp_consented) {
             self.consented_extensions.insert(granted.clone());
+            self.remember_manifest(granted);
         }
     }
 }

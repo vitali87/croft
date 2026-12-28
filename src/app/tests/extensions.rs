@@ -28,6 +28,42 @@ fn asks_for_consent(app: &App) -> bool {
     )
 }
 
+/// #3298: a consent is about the manifest it was given for. When another croft
+/// replaces that one, this window asks again, though its settings still name
+/// the extension, and an answer to a prompt about the old one allows nothing.
+#[test]
+fn a_replaced_manifest_asks_for_consent_again() {
+    let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    let replace = |command: &str| {
+        let manifest = CONSENT_EXT.replace("/bin/false", command);
+        std::fs::write(croft.join("extensions/tconsent/extension.toml"), manifest).unwrap();
+    };
+    let title = |app: &App| app.input_prompt.as_ref().unwrap().title.clone();
+
+    app.run_extension_command("tconsent.go");
+    assert!(asks_for_consent(&app) && title(&app).contains("/bin/false"));
+    replace("/bin/second");
+    app.submit_input_prompt();
+    assert!(asks_for_consent(&app) && title(&app).contains("/bin/second"));
+    assert!(!consent_on_disk(&croft).contains("tconsent"));
+    app.submit_input_prompt();
+    assert!(!asks_for_consent(&app), "allowed: on to its argument");
+    assert!(consent_on_disk(&croft).contains("tconsent"));
+
+    // Replaced while the argument is typed, and then a cancelled prompt.
+    app.input_prompt.as_mut().unwrap().value = String::from("query");
+    replace("/bin/third");
+    app.submit_input_prompt();
+    assert!(app.mcp_rx.is_none(), "nothing ran");
+    assert!(asks_for_consent(&app) && title(&app).contains("/bin/third"));
+    app.close_input_prompt();
+    app.run_extension_command("tconsent.go");
+    assert!(asks_for_consent(&app), "cancelling allowed nothing");
+}
+
 /// First-run MCP consent gate (#485 review) and settings-reload sync (#2920):
 /// a session grant skips re-prompting, an unwritable prefs file still holds the
 /// session grant while reporting the save error, removing a saved consent from

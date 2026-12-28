@@ -74,13 +74,15 @@ pub fn check(id: &str, payload: &Payload, bytes: &[u8]) -> Result<()> {
 /// Check `bytes` against the signed `payload` and unpack them as the version
 /// `manifest` names. The version's folder appears whole or not at all: the
 /// archive is unpacked beside it and moved into place once the program the
-/// manifest names is there. Returns that program's path.
+/// manifest names is there. What was there before comes back unless the result
+/// is [kept](Placed::keep), which its caller does once the rest of the install
+/// is done too.
 pub fn install(
     store: &Path,
     manifest: &ExtensionManifest,
     payload: &Payload,
     bytes: &[u8],
-) -> Result<PathBuf> {
+) -> Result<Placed> {
     let (version, program) = named_program(manifest)?;
     let id = &manifest.id;
     check(id, payload, bytes)?;
@@ -98,22 +100,66 @@ pub fn install(
     crate::lsp::install::set_executable(&unpacked)?;
 
     let dir = version_dir(store, id, version);
-    // The same version again is a repair: the old folder steps aside and goes
-    // once the new one is in place. A program running from it keeps its file.
-    let aside = Staged::new(&home);
-    let had_one = dir.exists();
-    if had_one {
-        std::fs::rename(&dir, &aside.0).with_context(|| format!("replacing {dir:?}"))?;
+    // The same version again is a repair: the old folder steps aside until the
+    // install is done. A program running from it keeps its file.
+    let mut placed = Placed {
+        program: dir.join(program),
+        aside: None,
+        dir,
+    };
+    if placed.dir.exists() {
+        let aside = Staged::new(&home);
+        std::fs::rename(&placed.dir, &aside.0)
+            .with_context(|| format!("replacing {:?}", placed.dir))?;
+        placed.aside = Some(aside);
     }
-    if let Err(e) = std::fs::rename(&staged.0, &dir) {
-        // If it cannot go back either, it stays where it stepped aside to
-        // rather than be deleted.
-        if had_one && std::fs::rename(&aside.0, &dir).is_err() {
-            std::mem::forget(aside);
+    std::fs::rename(&staged.0, &placed.dir)
+        .with_context(|| format!("moving '{id}' {version} into place"))?;
+    Ok(placed)
+}
+
+/// A version just unpacked into its place. Dropping it puts back what was
+/// there before.
+#[derive(Debug)]
+#[must_use = "dropping it undoes the install"]
+pub struct Placed {
+    dir: PathBuf,
+    program: PathBuf,
+    /// The folder of the same version that stepped aside for this one.
+    aside: Option<Staged>,
+}
+
+impl Placed {
+    /// Settle on the new version. Returns its program's path.
+    pub fn keep(mut self) -> PathBuf {
+        drop(self.aside.take());
+        // Nothing is left for `drop` to undo.
+        self.dir = PathBuf::new();
+        std::mem::take(&mut self.program)
+    }
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        if self.dir.as_os_str().is_empty() {
+            return;
         }
-        return Err(e).with_context(|| format!("moving '{id}' {version} into place"));
+        let _ = std::fs::remove_dir_all(&self.dir);
+        match self.aside.take() {
+            // If it cannot go back, it stays where it stepped aside to rather
+            // than be deleted.
+            Some(aside) => {
+                if std::fs::rename(&aside.0, &self.dir).is_err() {
+                    std::mem::forget(aside);
+                }
+            }
+            None => {
+                if let Some(home) = self.dir.parent() {
+                    let _ = std::fs::remove_dir(home);
+                }
+            }
+        }
     }
-    Ok(dir.join(program))
 }
 
 /// The program to run for `manifest`: the file it names in the version it
@@ -127,14 +173,6 @@ pub fn program(store: &Path, manifest: &ExtensionManifest) -> Result<PathBuf> {
         manifest.id
     );
     Ok(path)
-}
-
-/// Delete one unpacked version, when the install it belongs to did not finish.
-pub fn remove_version(store: &Path, manifest: &ExtensionManifest) {
-    if let Some(version) = &manifest.version {
-        let _ = std::fs::remove_dir_all(version_dir(store, &manifest.id, version));
-        let _ = std::fs::remove_dir(store.join(&manifest.id));
-    }
 }
 
 /// Delete every version unpacked for `id`. Nothing there is not an error.
@@ -164,6 +202,7 @@ fn is_regular_file(path: &Path) -> bool {
 
 /// A scratch folder beside the versions, deleted when it is dropped. The dot
 /// keeps it apart from a version, whose name never starts with one.
+#[derive(Debug)]
 struct Staged(PathBuf);
 
 impl Staged {
@@ -231,7 +270,7 @@ mod tests {
         assert!(program(store.path(), &m).is_err(), "nothing installed yet");
         let (payload, bytes) =
             payload_for_test(&[("bin/croft-sqlite", b"one"), ("LICENSE", b"MIT")]);
-        let path = install(store.path(), &m, &payload, &bytes).unwrap();
+        let path = install(store.path(), &m, &payload, &bytes).unwrap().keep();
         assert_eq!(path, store.path().join("sqlite/1.0.0/bin/croft-sqlite"));
         assert_eq!(program(store.path(), &m).unwrap(), path);
         assert_eq!(std::fs::read(&path).unwrap(), b"one");
@@ -247,7 +286,8 @@ mod tests {
         let why = program(store.path(), &m).unwrap_err().to_string();
         assert!(why.contains("not fully installed"), "{why}");
 
-        install(store.path(), &m, &payload, &bytes).expect("the same version repairs");
+        let repaired = install(store.path(), &m, &payload, &bytes);
+        repaired.expect("the same version repairs").keep();
         assert_eq!(names_in(&store.path().join("sqlite")), ["1.0.0"]);
 
         remove(store.path(), "sqlite").unwrap();
@@ -262,7 +302,9 @@ mod tests {
         let store = tempfile::tempdir().unwrap();
         let old = manifest("1.0.0");
         let (payload, bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
-        install(store.path(), &old, &payload, &bytes).unwrap();
+        install(store.path(), &old, &payload, &bytes)
+            .unwrap()
+            .keep();
 
         let new = manifest("1.1.0");
         let wrong_hash = Payload {
@@ -291,6 +333,25 @@ mod tests {
             assert_eq!(names_in(&store.path().join("sqlite")), ["1.0.0"], "{why}");
             assert!(program(store.path(), &old).is_ok(), "{why}");
         }
+    }
+
+    /// An install that stops after its program is in place, because its
+    /// manifest cannot be written, leaves the program that was there before.
+    #[test]
+    fn a_program_that_is_not_kept_gives_its_place_back() {
+        let store = tempfile::tempdir().unwrap();
+        let m = manifest("1.0.0");
+        let (one, one_bytes) = payload_for_test(&[("bin/croft-sqlite", b"one")]);
+        let (two, two_bytes) = payload_for_test(&[("bin/croft-sqlite", b"two")]);
+        drop(install(store.path(), &m, &one, &one_bytes).unwrap());
+        assert!(names_in(store.path()).is_empty(), "there was none");
+
+        let path = install(store.path(), &m, &one, &one_bytes).unwrap().keep();
+        let placed = install(store.path(), &m, &two, &two_bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        drop(placed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        assert_eq!(names_in(&store.path().join("sqlite")), ["1.0.0"]);
     }
 
     #[test]

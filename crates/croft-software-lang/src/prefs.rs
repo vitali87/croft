@@ -1400,16 +1400,22 @@ pub fn save_disabled_extensions_in(config_dir: &Path, disabled: &BTreeSet<String
     prefs.save(&path)
 }
 
-/// Clear the disabled state of extension `id`, left from an earlier install:
-/// adding it again is asking for it. A machine croft has never run on has no
-/// settings yet, so there is nothing to clear and nothing is written.
-pub fn enable_extension_in(config_dir: &Path, id: &str) -> Result<()> {
+/// Set whether the one extension `id` is disabled, and return whether it was.
+/// Nothing is written when nothing changes: a machine croft has never run on
+/// has no settings yet, and enabling there needs none.
+pub fn set_extension_disabled_in(config_dir: &Path, id: &str, disabled: bool) -> Result<bool> {
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
-    if prefs.disabled_extensions.remove(id) {
+    let was = prefs.disabled_extensions.contains(id);
+    if was != disabled {
+        if disabled {
+            prefs.disabled_extensions.insert(id.to_string());
+        } else {
+            prefs.disabled_extensions.remove(id);
+        }
         prefs.save(&path)?;
     }
-    Ok(())
+    Ok(was)
 }
 
 /// Record that the tour was finished or skipped (#377), under an explicit
@@ -2201,15 +2207,15 @@ mod tests {
     fn enabling_an_extension_needs_no_settings_file() {
         let croft = tempfile::tempdir().unwrap();
         let settings = croft.path().join("config.json");
-        enable_extension_in(croft.path(), "codeql").unwrap();
+        set_extension_disabled_in(croft.path(), "codeql", false).unwrap();
         assert!(!settings.exists(), "nothing to write");
 
         std::fs::write(&settings, r#"{"disabled_extensions":["codeql","other"]}"#).unwrap();
-        enable_extension_in(croft.path(), "codeql").unwrap();
+        set_extension_disabled_in(croft.path(), "codeql", false).unwrap();
         let left = Prefs::load(&settings).unwrap();
         assert_eq!(left.disabled_extensions, ["other".to_string()].into());
 
         std::fs::write(&settings, "{ not json").unwrap();
-        assert!(enable_extension_in(croft.path(), "codeql").is_err());
+        assert!(set_extension_disabled_in(croft.path(), "codeql", false).is_err());
     }
 }

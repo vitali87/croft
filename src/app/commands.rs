@@ -389,8 +389,10 @@ impl App {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
         self.open_input_prompt(InputPrompt::confirm(
             InputPurpose::ExtensionUninstall { id: id.clone() },
-            if crate::mcp::catalog::is_listed(&id) {
+            if crate::mcp::catalog::is_catalog_entry(&id) {
                 format!("Uninstall '{id}'?  It returns to Available.")
+            } else if crate::mcp::catalog::is_listed(&id) {
+                format!("Uninstall '{id}'?  Adding it again needs a network, or its bundle.")
             } else {
                 format!("Uninstall '{id}'?  Adding it again needs its bundle.")
             },
@@ -459,6 +461,31 @@ impl App {
         crate::config_layers::forget_mcp_consent_in(&self.config_dir, id)?;
         self.applied_settings.mcp_consented.remove(id);
         Ok(())
+    }
+
+    /// Whether the user allowed `id` to run, by the manifest it has now.
+    /// Another croft can replace the manifest, and this window may not have
+    /// read the settings since, so the id alone does not say.
+    pub(super) fn has_extension_consent(&self, id: &str) -> bool {
+        self.consented_extensions.contains(id)
+            && self
+                .consented_manifests
+                .get(id)
+                .is_none_or(|was| *was == manifest_sha256(&self.extensions_dir(), id))
+    }
+
+    /// Before a consent prompt for `id` opens: whatever was allowed before does
+    /// not hold, also when the prompt is cancelled, and the answer is about the
+    /// manifest it has now.
+    fn ask_consent_afresh(&mut self, id: &str) {
+        self.consented_extensions.remove(id);
+        self.remember_manifest(id);
+    }
+
+    /// Note the manifest of `id` as the one its consent is about.
+    pub(super) fn remember_manifest(&mut self, id: &str) {
+        let sha256 = manifest_sha256(&self.extensions_dir(), id);
+        self.consented_manifests.insert(id.to_string(), sha256);
     }
 
     /// The user's added extensions, under the app's config dir.
@@ -821,7 +848,8 @@ impl App {
         // signed remote index, not only the bundled catalog. The first run of
         // an extension's viewer shows the exact command line and spawns
         // nothing until the user allows it; allowing resumes this open.
-        if !self.consented_extensions.contains(&viewer.ext_id) {
+        if !self.has_extension_consent(&viewer.ext_id) {
+            self.ask_consent_afresh(&viewer.ext_id);
             use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
             let spawn_line = std::iter::once(viewer.command.clone())
                 .chain(viewer.args.iter().map(|a| a.replace("{file}", &file)))
@@ -964,7 +992,8 @@ impl App {
         // One set answers this gate and the viewer gate alike: it is loaded
         // from prefs at startup and fed by every grant since, so the two
         // cannot disagree, whatever became of a prefs write.
-        if !self.consented_extensions.contains(&resolved.ext_id) {
+        if !self.has_extension_consent(&resolved.ext_id) {
+            self.ask_consent_afresh(&resolved.ext_id);
             let spawn_line = std::iter::once(resolved.server.command.clone())
                 .chain(resolved.server.args.iter().cloned())
                 .collect::<Vec<_>>()
@@ -2683,6 +2712,13 @@ impl App {
             ),
         }
     }
+}
+
+/// The sha256 of the manifest of the added extension `id`; `None` for a
+/// built-in one, which only changes with croft itself.
+pub(super) fn manifest_sha256(extensions_dir: &Path, id: &str) -> Option<String> {
+    let manifest = std::fs::read(extensions_dir.join(id).join("extension.toml")).ok()?;
+    Some(crate::net::sha256_hex(&manifest))
 }
 
 /// Collect the bundled and user-installed extension manifests, project them to

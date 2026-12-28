@@ -240,6 +240,22 @@ mod tests {
         let prefs = crate::prefs::Prefs::load(&settings).unwrap();
         assert!(prefs.mcp_consented.contains("codeql"));
 
+        // An upgrade whose manifest cannot be written leaves the old one as
+        // the user had it: switched off.
+        crate::prefs::set_extension_disabled_in(tmp.path(), "codeql", true).unwrap();
+        let next = format!("{CODEQL_MANIFEST}\n# next\n");
+        let next_sha = crate::net::sha256_hex(next.as_bytes());
+        let (upgrade, upgrade_key) = signed_bundle(&next, &next_sha);
+        let blocked = format!(".extension.toml.tmp{}", std::process::id());
+        let blocked = dir.join("codeql").join(blocked);
+        std::fs::create_dir(&blocked).unwrap();
+        let parts = Parts::read(upgrade.as_slice()).unwrap();
+        install_parts(parts, &dir, &store, &upgrade_key).unwrap_err();
+        std::fs::remove_dir(&blocked).unwrap();
+        let prefs = crate::prefs::Prefs::load(&settings).unwrap();
+        assert!(prefs.disabled_extensions.contains("codeql"));
+        assert!(removable("codeql"), "the old one is still croft's");
+
         // Edited, it is the user's: neither removed nor replaced.
         let mine = format!("{CODEQL_MANIFEST}\n# mine\n");
         std::fs::write(dir.join("codeql/extension.toml"), &mine).unwrap();
@@ -248,6 +264,14 @@ mod tests {
         assert!(why.to_string().contains("of your own"), "{why}");
         let kept = std::fs::read_to_string(dir.join("codeql/extension.toml")).unwrap();
         assert_eq!(kept, mine);
+
+        // Nor is one whose record cannot be read, whatever the index lists.
+        index::cache_index_for_test(&[CODEQL_MANIFEST]);
+        let note = dir.join("codeql/.croft-added");
+        std::fs::write(&note, [0xff, 0xfe]).unwrap();
+        assert!(!removable("codeql"));
+        std::fs::remove_file(&note).unwrap();
+        assert!(removable("codeql"), "added before croft kept records");
     }
 
     /// An install elsewhere is not cut in half by an uninstall here.

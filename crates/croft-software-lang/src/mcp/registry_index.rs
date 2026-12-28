@@ -322,33 +322,35 @@ pub(super) fn install_entry(
         "'{id}' is already there as an extension of your own; move {:?} away first",
         dir.join(id)
     );
-    let mut fresh = false;
-    if let Some((payload, bytes)) = program {
-        fresh = ext_payload::program(store, &parsed).is_err();
-        ext_payload::install(store, &parsed, payload, &bytes)?;
+    let placed = program
+        .map(|(payload, bytes)| ext_payload::install(store, &parsed, payload, &bytes))
+        .transpose()?;
+    let config_dir = dir.parent().context("no config folder")?;
+    let was_disabled = settle_preferences(config_dir, id, same)?;
+    let path = write_manifest(dir, id, body).inspect_err(|_| {
+        // The one that is still there stays off, as the user had it.
+        if was_disabled {
+            let _ = crate::prefs::set_extension_disabled_in(config_dir, id, true);
+        }
+    })?;
+    if let Some(placed) = placed {
+        placed.keep();
     }
-    settle_preferences(dir, id, same)
-        .and_then(|()| write_manifest(dir, id, body))
-        .inspect_err(|_| {
-            if fresh {
-                ext_payload::remove_version(store, &parsed);
-            }
-        })
+    Ok(path)
 }
 
 /// Ready the user's settings for `id`, before its manifest makes it installed
 /// so that an interruption leaves no step undone. Adding it is asking for it, so
 /// it is not disabled any more. Unless it is the `same` manifest again, what the
 /// user allowed the old one to run is forgotten: this one may run another
-/// program under the same id.
-fn settle_preferences(dir: &Path, id: &str, same: bool) -> Result<()> {
-    let config_dir = dir.parent().context("no config folder")?;
+/// program under the same id. Returns whether it was disabled.
+fn settle_preferences(config_dir: &Path, id: &str, same: bool) -> Result<bool> {
     if !same {
         let commands = super::registry::command_ids_of_in_dir(config_dir, id);
         crate::prefs::forget_mcp_tool_fingerprints_in(config_dir, &commands)?;
         crate::config_layers::forget_mcp_consent_in(config_dir, id)?;
     }
-    crate::prefs::enable_extension_in(config_dir, id)
+    crate::prefs::set_extension_disabled_in(config_dir, id, false)
 }
 
 /// Put `body` at `dir/<id>/extension.toml`, whole or not at all.

@@ -846,8 +846,13 @@ impl App {
                 // prefs write after, so a failure it reports is the status
                 // the user is left with rather than one the open overwrote.
                 self.consented_extensions.insert(viewer.ext_id.clone());
+                // Its manifest was replaced while the prompt was up: the open
+                // asks about the new one, and nothing is allowed yet.
+                let allowed = self.has_extension_consent(&viewer.ext_id);
                 self.open_in_viewer(&viewer, &path);
-                self.persist_extension_consent(&viewer.ext_id);
+                if allowed {
+                    self.persist_extension_consent(&viewer.ext_id);
+                }
             }
             InputPurpose::McpConsent { command_id } => {
                 // The user confirmed; record consent for this command's
@@ -867,7 +872,11 @@ impl App {
                 .map(|r| r.ext_id);
                 if let Some(ext_id) = &ext_id {
                     self.consented_extensions.insert(ext_id.clone());
-                    self.persist_extension_consent(ext_id);
+                    // As for a viewer above: replaced meanwhile, the run
+                    // below asks again.
+                    if self.has_extension_consent(ext_id) {
+                        self.persist_extension_consent(ext_id);
+                    }
                 }
                 self.run_extension_command(&command_id);
             }
@@ -878,7 +887,12 @@ impl App {
                     &self.disabled_extensions,
                     &command_id,
                 ) {
-                    self.spawn_mcp_command(resolved, Some(value));
+                    if self.has_extension_consent(&resolved.ext_id) {
+                        self.spawn_mcp_command(resolved, Some(value));
+                    } else {
+                        // Replaced while its argument was typed: ask first.
+                        self.run_extension_command(&command_id);
+                    }
                 }
             }
             InputPurpose::ExtensionUninstall { id } => {
