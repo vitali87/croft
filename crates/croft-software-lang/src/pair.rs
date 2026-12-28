@@ -8,9 +8,9 @@
 //! streamed TEXT output:
 //!
 //! ```text
-//! <<<EDIT file:START_ROW:START_COL-END_ROW:END_COL>>>
+//! «EDIT file:START_ROW:START_COL-END_ROW:END_COL»
 //! <replacement text>
-//! <<<END>>>
+//! «END»
 //! ```
 //!
 //! Coordinates are 0-based CHARACTER positions against the buffer text the

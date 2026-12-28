@@ -568,8 +568,8 @@ fn provider_parsing_and_system_prompt_invariants() {
     );
 
     for needle in [
-        "<<<NOTE <file>:<row>>>>",
-        "<<<NOTE demo.txt:4>>>",
+        "«NOTE <file>:<row>»",
+        "«NOTE demo.txt:4»",
         "COMMENT-ONLY",
         "- A reply turn answers one of your notes",
         "N|",
@@ -750,9 +750,9 @@ fn the_navigator_claude_cannot_reach_past_the_workspace() {
 #[test]
 fn fence_streaming_parses_edit_and_note_across_arbitrary_splits() {
     let edit_input = "I will fix the loop.\n\
-                      <<<EDIT src/f.rs:3:0-5:10>>>\n\
+                      «EDIT src/f.rs:3:0-5:10»\n\
                       for x in xs {\n    go(x);\n}\n\
-                      <<<END>>>\n\
+                      «END»\n\
                       Done.\n";
     for chunk in [1, 2, 3, 7, edit_input.len()] {
         let events = run_chunks(edit_input, chunk);
@@ -786,7 +786,7 @@ fn fence_streaming_parses_edit_and_note_across_arbitrary_splits() {
             commentary.contains("I will fix the loop.") && commentary.contains("Done."),
             "chunk {chunk}"
         );
-        assert!(!commentary.contains("<<<EDIT"), "chunk {chunk}");
+        assert!(!commentary.contains("«EDIT"), "chunk {chunk}");
     }
     let single_char_bodies = run_chunks(edit_input, 1)
         .iter()
@@ -798,9 +798,9 @@ fn fence_streaming_parses_edit_and_note_across_arbitrary_splits() {
     );
 
     let note_input = "Look at this.\n\
-                      <<<NOTE src/f.rs:12>>>\n\
+                      «NOTE src/f.rs:12»\n\
                       the caller in cli.rs:88\nstill expects Config\n\
-                      <<<END>>>\n\
+                      «END»\n\
                       trailing\n";
     for chunk in [1, 3, 7, note_input.len()] {
         let events = run_chunks(note_input, chunk);
@@ -830,13 +830,13 @@ fn fence_streaming_parses_edit_and_note_across_arbitrary_splits() {
             commentary.contains("Look at this.") && commentary.contains("trailing"),
             "chunk {chunk}"
         );
-        assert!(!commentary.contains("<<<NOTE"), "chunk {chunk}");
+        assert!(!commentary.contains("«NOTE"), "chunk {chunk}");
     }
 
     // Multiple EDIT fences in one turn with commentary between them.
-    let multi = "<<<EDIT a:0:0-0:0>>>\nfirst\n<<<END>>>\n\
+    let multi = "«EDIT a:0:0-0:0»\nfirst\n«END»\n\
                  between\n\
-                 <<<EDIT b:1:2-3:4>>>\nsecond\n<<<END>>>\n";
+                 «EDIT b:1:2-3:4»\nsecond\n«END»\n";
     let events = run_chunks(multi, 2);
     let starts: Vec<&str> = events
         .iter()
@@ -857,8 +857,8 @@ fn fence_streaming_parses_edit_and_note_across_arbitrary_splits() {
     assert!(commentary_of(&events).contains("between"));
 
     // Coexisting EDIT and NOTE fences in one turn.
-    let mixed = "<<<EDIT a.rs:0:0-0:0>>>\nnew\n<<<END>>>\n\
-                 <<<NOTE b.rs:4>>>\nremark\n<<<END>>>\n";
+    let mixed = "«EDIT a.rs:0:0-0:0»\nnew\n«END»\n\
+                 «NOTE b.rs:4»\nremark\n«END»\n";
     let events = run_chunks(mixed, 2);
     assert_eq!(body_of(&events), "new");
     assert_eq!(note_body_of(&events), "remark");
@@ -884,7 +884,7 @@ fn fence_streaming_parses_edit_and_note_across_arbitrary_splits() {
 /// header tails never leak protocol residue into commentary.
 #[test]
 fn fence_headers_whole_line_ranges_and_malformed_degradation() {
-    match parse_header("<<<EDIT demo.txt:3-5>>>") {
+    match parse_header("«EDIT demo.txt:3-5»") {
         Some(FenceEvent::EditStart { file, start, end }) => {
             assert_eq!(file, "demo.txt");
             assert_eq!(start, (3, 0));
@@ -892,19 +892,19 @@ fn fence_headers_whole_line_ranges_and_malformed_degradation() {
         }
         other => panic!("expected whole-line EditStart, got {other:?}"),
     }
-    match parse_header("<<<EDIT a-b:c.rs:10:2-11:0>>>") {
+    match parse_header("«EDIT a-b:c.rs:10:2-11:0»") {
         Some(FenceEvent::EditStart { file, start, end }) => {
             assert_eq!(file, "a-b:c.rs");
             assert_eq!((start, end), ((10, 2), (11, 0)));
         }
         other => panic!("expected colon/dash EditStart, got {other:?}"),
     }
-    assert!(parse_header("<<<EDIT src/f.rs:3:0-5>>>").is_none());
+    assert!(parse_header("«EDIT src/f.rs:3:0-5»").is_none());
 
     // Whole-line replacement on the spike buffer replaces the entire row.
     let buffer = "def greet(name):\n    return \"hi \" + name\n";
     let events = run_chunks(
-        "<<<EDIT greet.py:1-1>>>\n    return f\"Hello, {name}!\"\n<<<END>>>\n",
+        "«EDIT greet.py:1-1»\n    return f\"Hello, {name}!\"\n«END»\n",
         3,
     );
     let (start, end) = events
@@ -923,10 +923,10 @@ fn fence_headers_whole_line_ranges_and_malformed_degradation() {
 
     // Malformed EDIT headers stay commentary.
     for bad in [
-        "<<<EDIT src/f.rs:3:0-5>>>\nbody\n<<<END>>>\n",
-        "<<<EDIT src/f.rs>>>\nbody\n<<<END>>>\n",
-        "<<<EDIT src/f.rs:a:0-5:10>>>\nbody\n<<<END>>>\n",
-        "<<<EDIT>>>\nbody\n<<<END>>>\n",
+        "«EDIT src/f.rs:3:0-5»\nbody\n«END»\n",
+        "«EDIT src/f.rs»\nbody\n«END»\n",
+        "«EDIT src/f.rs:a:0-5:10»\nbody\n«END»\n",
+        "«EDIT»\nbody\n«END»\n",
     ] {
         let events = run_chunks(bad, 5);
         assert!(
@@ -943,10 +943,10 @@ fn fence_headers_whole_line_ranges_and_malformed_degradation() {
 
     // Malformed NOTE headers stay commentary.
     for bad in [
-        "<<<NOTE src/f.rs>>>\nbody\n<<<END>>>\n",
-        "<<<NOTE src/f.rs:x>>>\nbody\n<<<END>>>\n",
-        "<<<NOTE :3>>>\nbody\n<<<END>>>\n",
-        "<<<NOTE>>>\nbody\n<<<END>>>\n",
+        "«NOTE src/f.rs»\nbody\n«END»\n",
+        "«NOTE src/f.rs:x»\nbody\n«END»\n",
+        "«NOTE :3»\nbody\n«END»\n",
+        "«NOTE»\nbody\n«END»\n",
     ] {
         let events = run_chunks(bad, 5);
         assert!(
@@ -959,18 +959,18 @@ fn fence_headers_whole_line_ranges_and_malformed_degradation() {
 
     // Valid unterminated header tails are dropped; malformed tails stay commentary.
     let mut m = FenceMachine::new();
-    let mut events = m.push("thinking\n<<<NOTE src/f.rs:12>>>");
+    let mut events = m.push("thinking\n«NOTE src/f.rs:12»");
     events.extend(m.finish());
     let commentary = commentary_of(&events);
-    assert!(commentary.contains("thinking") && !commentary.contains("<<<NOTE"));
+    assert!(commentary.contains("thinking") && !commentary.contains("«NOTE"));
 
-    let mut events = m.push("<<<EDIT src/f.rs:0:0-0:5>>>");
+    let mut events = m.push("«EDIT src/f.rs:0:0-0:5»");
     events.extend(m.finish());
-    assert!(!commentary_of(&events).contains("<<<EDIT"));
+    assert!(!commentary_of(&events).contains("«EDIT"));
 
-    let mut events = m.push("<<<EDIT garbage");
+    let mut events = m.push("«EDIT garbage");
     events.extend(m.finish());
-    assert!(commentary_of(&events).contains("<<<EDIT garbage"));
+    assert!(commentary_of(&events).contains("«EDIT garbage"));
 }
 
 /// Fence termination and abort boundaries: END strips exactly one separating
@@ -978,7 +978,7 @@ fn fence_headers_whole_line_ranges_and_malformed_degradation() {
 /// trailing newline, and aborts unterminated EDIT/NOTE fences cleanly.
 #[test]
 fn fence_end_markers_and_unterminated_aborts() {
-    let trailing_blank = "<<<EDIT f:0:0-0:0>>>\nabc\n\n<<<END>>>\n";
+    let trailing_blank = "«EDIT f:0:0-0:0»\nabc\n\n«END»\n";
     for chunk in [1, 4, trailing_blank.len()] {
         assert_eq!(
             body_of(&run_chunks(trailing_blank, chunk)),
@@ -987,23 +987,23 @@ fn fence_end_markers_and_unterminated_aborts() {
         );
     }
 
-    let suffixed_end = "<<<EDIT f:0:0-0:0>>>\nkeep <<<END>>>ish\n<<<END>>>\n";
+    let suffixed_end = "«EDIT f:0:0-0:0»\nkeep «END»ish\n«END»\n";
     for chunk in [1, 3, suffixed_end.len()] {
         assert_eq!(
             body_of(&run_chunks(suffixed_end, chunk)),
-            "keep <<<END>>>ish",
+            "keep «END»ish",
             "chunk {chunk}"
         );
     }
 
     let mut m = FenceMachine::new();
-    let mut events = m.push("<<<EDIT f:0:0-0:0>>>\nbody\n<<<END>>>");
+    let mut events = m.push("«EDIT f:0:0-0:0»\nbody\n«END»");
     events.extend(m.finish());
     assert!(events.iter().any(|e| matches!(e, FenceEvent::EditEnd)));
     assert_eq!(body_of(&events), "body");
 
     // Unterminated EDIT aborts at finish and leaves machine reusable.
-    let mut events = m.push("<<<EDIT f:0:0-0:0>>>\npartial body");
+    let mut events = m.push("«EDIT f:0:0-0:0»\npartial body");
     events.extend(m.finish());
     assert!(events.iter().any(|e| matches!(e, FenceEvent::EditAbort)));
     let mut next = m.push("plain text\n");
@@ -1011,8 +1011,48 @@ fn fence_end_markers_and_unterminated_aborts() {
     assert!(commentary_of(&next).contains("plain text"));
 
     // Unterminated NOTE aborts at finish without ending.
-    let mut events = m.push("<<<NOTE f.rs:3>>>\nhalf a thought");
+    let mut events = m.push("«NOTE f.rs:3»\nhalf a thought");
     events.extend(m.finish());
+    assert!(events.iter().any(|e| matches!(e, FenceEvent::NoteAbort)));
+    assert!(!events.iter().any(|e| matches!(e, FenceEvent::NoteEnd)));
+}
+
+/// A line that looks like a marker but is not well-formed is reported, and a
+/// closer with a slip (`«END` without its `»`) leaves the fence unclosed.
+/// Ordinary prose with guillemets is not a marker.
+#[test]
+fn a_marker_that_is_not_well_formed_is_reported() {
+    let malformed = |events: &[FenceEvent]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::Malformed(_)))
+            .count()
+    };
+    for bad in [
+        "«NOTE src/f.rs:3\nbody\n«END»\n",
+        "«EDIT src/f.rs:0-0\nbody\n«END»\n",
+        "<<<NOTE src/f.rs:3>>>\nbody\n<<<END>>>\n",
+        "«END\n",
+    ] {
+        let events = run_chunks(bad, 4);
+        assert!(malformed(&events) >= 1, "{bad:?} must be reported");
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                FenceEvent::EditStart { .. } | FenceEvent::NoteStart { .. }
+            )),
+            "{bad:?} must not open a fence"
+        );
+    }
+    for prose in [
+        "She said «yes» and left.\n",
+        "«quoted» at the start of a line\n",
+        "an « END » in the middle\n",
+    ] {
+        assert_eq!(malformed(&run_chunks(prose, 4)), 0, "{prose:?} is prose");
+    }
+    // A closer with a slip never closes: the note aborts, nothing anchors.
+    let events = run_chunks("«NOTE f.rs:1»\nbody\n«END\n", 4);
     assert!(events.iter().any(|e| matches!(e, FenceEvent::NoteAbort)));
     assert!(!events.iter().any(|e| matches!(e, FenceEvent::NoteEnd)));
 }
@@ -1213,11 +1253,11 @@ fn stream_turn_applies_a_fenced_edit_and_orders_stream_state() {
     let (state, stop, pump) = pumped_state(&harness);
     let (base_url, server) = serve_sse_once(&[
         "Let me fix that.\n",
-        "<<<EDIT demo.txt:0:6-0:11>",
-        ">>\n",
+        "«EDIT demo.txt:0:6-0:11",
+        "»\n",
         "streamed",
         " edit",
-        "\n<<<END>>>\nDone.\n",
+        "\n«END»\nDone.\n",
     ]);
 
     let (turn_tx, turn_rx) = std::sync::mpsc::channel();
@@ -1282,7 +1322,7 @@ fn stream_turn_applies_a_fenced_edit_and_orders_stream_state() {
         messages[1]["content"]
             .as_str()
             .unwrap()
-            .contains("<<<EDIT demo.txt:0:6-0:11>>>"),
+            .contains("«EDIT demo.txt:0:6-0:11»"),
         "conversation history carries the fence verbatim"
     );
     assert!(!state.lock().unwrap().turn_active());
@@ -1520,12 +1560,7 @@ fn an_openai_only_endpoint_is_reached_through_chat_completions() {
     let harness = OwnerHarness::start("hello world");
     let (state, stop, pump) = pumped_state(&harness);
     let (base_url, paths, server) = serve_openai_only(
-        &[
-            "<<<EDIT demo.txt:0:6-0:11>",
-            ">>\n",
-            "openai",
-            "\n<<<END>>>\n",
-        ],
+        &["«EDIT demo.txt:0:6-0:11", "»\n", "openai", "\n«END»\n"],
         3,
     );
     let (turn_tx, turn_rx) = std::sync::mpsc::channel();
@@ -1576,11 +1611,11 @@ fn seat_local_drives_a_turn_end_to_end() {
     let harness = OwnerHarness::start("hello world");
     let (base_url, server) = serve_sse_once(&[
         "Let me fix that.\n",
-        "<<<EDIT demo.txt:0:6-0:11>",
-        ">>\n",
+        "«EDIT demo.txt:0:6-0:11",
+        "»\n",
         "streamed",
         " edit",
-        "\n<<<END>>>\nDone.\n",
+        "\n«END»\nDone.\n",
     ]);
     let pilot = seat_local(
         &harness.socket,
@@ -1644,11 +1679,8 @@ fn pair_host_spawns_local_backend_without_a_child() {
         "the refusal must hint at --model: {err}"
     );
 
-    let (base_url, server) = serve_sse_once(&[
-        "<<<EDIT demo.txt:0-0>",
-        ">>\nhello streamed edit\n",
-        "<<<END>>>\n",
-    ]);
+    let (base_url, server) =
+        serve_sse_once(&["«EDIT demo.txt:0-0", "»\nhello streamed edit\n", "«END»\n"]);
     let mut host = crate::pair_host::PairHost::spawn(PairConfig {
         socket: harness.socket.clone(),
         workspace: harness._dir.path().to_path_buf(),

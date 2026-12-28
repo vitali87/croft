@@ -156,6 +156,17 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
                 return;
             }
             revert_region(&mut st);
+            drop(st);
+            say(
+                state,
+                "\n[navigator] an edit was not closed with «END»: reverted\n",
+            );
+        }
+        FenceEvent::Malformed(line) => {
+            say(
+                state,
+                &format!("\n[navigator] malformed fence line ignored: {line}\n"),
+            );
         }
         FenceEvent::NoteStart { file, row } => {
             let mut st = state.lock().unwrap();
@@ -246,7 +257,17 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
             }
         }
         FenceEvent::NoteAbort => {
-            state.lock().unwrap().note_in_flight = None;
+            let dropped = {
+                let mut st = state.lock().unwrap();
+                let dropped = st.note_in_flight.take().is_some() && !st.cancelled;
+                dropped
+            };
+            if dropped {
+                say(
+                    state,
+                    "\n[navigator] a note was not closed with «END»: dropped\n",
+                );
+            }
         }
     }
 }
