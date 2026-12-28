@@ -252,8 +252,8 @@ impl App {
     }
 
     /// The databases "Delete Unused Databases" removes: copies in croft's
-    /// cache that no query history entry ran on, never the current one or
-    /// one being upgraded. A database the user pointed at elsewhere is
+    /// cache that no query history entry ran on, never the current one, one
+    /// being upgraded or one that a waiting query is for. A database the user pointed at elsewhere is
     /// theirs and never listed.
     pub(in crate::app) fn unused_codeql_databases(&self) -> Vec<PathBuf> {
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
@@ -264,6 +264,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|&(i, d)| store.current != Some(i) && Some(&d.path) != upgrading)
+            .filter(|(_, d)| !self.codeql_jobs.waits_for(&d.path))
             .filter(|(_, d)| Self::codeql_cached_copy(&d.path).is_some())
             .filter(|(_, d)| {
                 let mut names = vec![d.name.as_str()];
