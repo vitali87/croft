@@ -1235,16 +1235,7 @@ impl App {
                     finder.select_next();
                 }
             }
-            (KeyCode::Left, _) => finder.move_cursor_left(),
-            (KeyCode::Right, _) => finder.move_cursor_right(),
-            (KeyCode::Home, _) => finder.move_cursor_home(),
-            (KeyCode::End, _) => finder.move_cursor_end(),
-            (KeyCode::Backspace, _) => finder.pop_char(),
-            (KeyCode::Delete, _) => finder.delete_char(),
-            (KeyCode::Char(c), m) if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER) => {
-                finder.push_char(c);
-            }
-            _ => {}
+            _ => finder.edit_key(key),
         }
         self.follow_quick_open_prefix();
     }

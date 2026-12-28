@@ -4,6 +4,7 @@ pub use paths::{PathAction, PathLoader, path_loader};
 use crate::file_index::FileEntry;
 use crate::widgets::picker_colours;
 use crate::widgets::picker_query;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -74,6 +75,8 @@ pub enum FileFinderMode {
 pub struct FileFinder {
     pub query: String,
     pub cursor: usize,
+    /// Where the query's selection started; it runs to `cursor` (#3283).
+    pub anchor: Option<usize>,
     pub entries: Arc<Vec<FileEntry>>,
     pub results: Vec<ScoredResult>,
     pub selected: usize,
@@ -281,6 +284,7 @@ impl FileFinder {
         let mut me = Self {
             query: String::new(),
             cursor: 0,
+            anchor: None,
             entries,
             results: Vec::new(),
             selected: 0,
@@ -427,6 +431,7 @@ impl FileFinder {
         }
         self.query = q.to_string();
         self.cursor = self.query.chars().count();
+        self.anchor = None;
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;
@@ -443,18 +448,12 @@ impl FileFinder {
         }
     }
 
-    pub fn push_char(&mut self, c: char) {
-        picker_query::insert(&mut self.query, &mut self.cursor, c);
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
     /// Insert a pasted string at the caret and refresh results once.
     pub fn push_str(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
+        picker_query::delete_selection(&mut self.query, &mut self.cursor, &mut self.anchor);
         for c in text.chars() {
             picker_query::insert(&mut self.query, &mut self.cursor, c);
         }
@@ -463,38 +462,21 @@ impl FileFinder {
         self.scroll = 0;
     }
 
-    pub fn pop_char(&mut self) {
-        if !picker_query::backspace(&mut self.query, &mut self.cursor) {
+    /// Type `c` at the caret, over the selection if there is one.
+    pub fn push_char(&mut self, c: char) {
+        self.edit_key(KeyEvent::from(KeyCode::Char(c)));
+    }
+
+    /// Give a key to the query field ([`picker_query::edit_key`]): the
+    /// results are ranked again, from the top, only when its text changed.
+    pub fn edit_key(&mut self, key: KeyEvent) {
+        let edit = picker_query::edit_key(key, &mut self.query, &mut self.cursor, &mut self.anchor);
+        if edit != picker_query::Edit::Changed {
             return;
         }
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;
-    }
-
-    pub fn delete_char(&mut self) {
-        if !picker_query::delete(&mut self.query, self.cursor) {
-            return;
-        }
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    pub fn move_cursor_left(&mut self) {
-        picker_query::left(&mut self.cursor);
-    }
-
-    pub fn move_cursor_right(&mut self) {
-        picker_query::right(&self.query, &mut self.cursor);
-    }
-
-    pub fn move_cursor_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_cursor_end(&mut self) {
-        picker_query::end(&self.query, &mut self.cursor);
     }
 
     pub fn select_next(&mut self) {
@@ -1803,17 +1785,20 @@ pub fn render_file_finder(
         .fg(theme.ui(picker_colours::BODY))
         .bg(theme.ui(picker_colours::TEXT))
         .add_modifier(Modifier::SLOW_BLINK);
-    let cursor = finder.cursor.min(finder.query.chars().count());
-    let before: String = finder.query.chars().take(cursor).collect();
-    let at: String = finder.query.chars().skip(cursor).take(1).collect();
-    let after: String = finder.query.chars().skip(cursor + 1).collect();
-    let caret_glyph = if at.is_empty() { String::from(" ") } else { at };
-    let prompt_line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(theme.ui(picker_colours::PROMPT))),
-        Span::styled(before, query_style),
-        Span::styled(caret_glyph, caret_style),
-        Span::styled(after, query_style),
-    ]);
+    let selected_style = query_style.bg(theme.ui(picker_colours::SELECTION));
+    let mut prompt = vec![Span::styled(
+        "> ",
+        Style::default().fg(theme.ui(picker_colours::PROMPT)),
+    )];
+    prompt.extend(picker_query::spans(
+        &finder.query,
+        finder.cursor,
+        finder.anchor,
+        query_style,
+        selected_style,
+        caret_style,
+    ));
+    let prompt_line = Line::from(prompt);
     let prompt_rect = Rect {
         x: inner.x,
         y: inner.y,
@@ -2004,6 +1989,7 @@ fn render_finder_card(
             glyph: "\u{203a}",
             query: &finder.query,
             cursor: finder.cursor,
+            anchor: finder.anchor,
             placeholder,
             count: &count,
             verb,
@@ -2366,19 +2352,19 @@ mod tests {
             f.push_char(c);
         }
         assert_eq!((f.query.as_str(), f.cursor), ("abc", 3));
-        f.move_cursor_left();
-        f.move_cursor_left();
+        f.edit_key(KeyCode::Left.into());
+        f.edit_key(KeyCode::Left.into());
         assert_eq!(f.cursor, 1);
         f.push_char('X');
         assert_eq!((f.query.as_str(), f.cursor), ("aXbc", 2));
-        f.pop_char();
+        f.edit_key(KeyCode::Backspace.into());
         assert_eq!((f.query.as_str(), f.cursor), ("abc", 1));
-        f.delete_char();
+        f.edit_key(KeyCode::Delete.into());
         assert_eq!((f.query.as_str(), f.cursor), ("ac", 1));
-        f.move_cursor_home();
+        f.edit_key(KeyCode::Home.into());
         assert_eq!(f.cursor, 0);
-        f.move_cursor_end();
-        f.move_cursor_right();
+        f.edit_key(KeyCode::End.into());
+        f.edit_key(KeyCode::Right.into());
         assert_eq!(f.cursor, 2, "cursor clamps at end");
 
         // Selection bounds and reset when query shrinks results.

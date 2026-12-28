@@ -645,6 +645,7 @@ fn render_picker_card(
             glyph: "\u{203a}",
             query: &picker.query,
             cursor: picker.cursor,
+            anchor: None,
             placeholder: &picker.title,
             count: &count,
             verb: "select",

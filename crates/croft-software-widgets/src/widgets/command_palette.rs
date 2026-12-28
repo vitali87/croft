@@ -4,6 +4,7 @@
 //! second way to reach the ones that do. The widget owns only the query and
 //! selection; `App::run_command` performs the side effects.
 
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -64,6 +65,8 @@ impl PaletteItem {
 pub struct CommandPalette {
     pub query: String,
     pub cursor: usize,
+    /// Where the query's selection started; it runs to `cursor` (#3283).
+    pub anchor: Option<usize>,
     pub results: Vec<PaletteItem>,
     /// Extension-contributed commands injected by the app (empty until set), kept
     /// separate from the built-in registry and merged into `results` on each
@@ -95,6 +98,7 @@ impl CommandPalette {
         let mut me = Self {
             query: String::new(),
             cursor: 0,
+            anchor: None,
             results: Vec::new(),
             extensions: Vec::new(),
             hidden: Vec::new(),
@@ -157,50 +161,27 @@ impl CommandPalette {
     pub fn set_query(&mut self, q: &str) {
         self.query = q.to_string();
         self.cursor = self.query.chars().count();
+        self.anchor = None;
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;
     }
 
+    /// Type `c` at the caret, over the selection if there is one.
     pub fn push_char(&mut self, c: char) {
-        picker_query::insert(&mut self.query, &mut self.cursor, c);
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
+        self.edit_key(KeyEvent::from(KeyCode::Char(c)));
     }
 
-    pub fn pop_char(&mut self) {
-        if !picker_query::backspace(&mut self.query, &mut self.cursor) {
+    /// Give a key to the query field ([`picker_query::edit_key`]): the
+    /// results are ranked again, from the top, only when its text changed.
+    pub fn edit_key(&mut self, key: KeyEvent) {
+        let edit = picker_query::edit_key(key, &mut self.query, &mut self.cursor, &mut self.anchor);
+        if edit != picker_query::Edit::Changed {
             return;
         }
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;
-    }
-
-    pub fn delete_char(&mut self) {
-        if !picker_query::delete(&mut self.query, self.cursor) {
-            return;
-        }
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    pub fn move_cursor_left(&mut self) {
-        picker_query::left(&mut self.cursor);
-    }
-
-    pub fn move_cursor_right(&mut self) {
-        picker_query::right(&self.query, &mut self.cursor);
-    }
-
-    pub fn move_cursor_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_cursor_end(&mut self) {
-        picker_query::end(&self.query, &mut self.cursor);
     }
 
     pub fn select_next(&mut self) {
@@ -374,17 +355,20 @@ pub fn render_command_palette(
         .fg(theme.ui(picker_colours::BODY))
         .bg(theme.ui(picker_colours::TEXT))
         .add_modifier(Modifier::SLOW_BLINK);
-    let cursor = palette.cursor.min(palette.query.chars().count());
-    let before: String = palette.query.chars().take(cursor).collect();
-    let at: String = palette.query.chars().skip(cursor).take(1).collect();
-    let after: String = palette.query.chars().skip(cursor + 1).collect();
-    let caret_glyph = if at.is_empty() { String::from(" ") } else { at };
-    let prompt_line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(theme.ui(picker_colours::PROMPT))),
-        Span::styled(before, query_style),
-        Span::styled(caret_glyph, caret_style),
-        Span::styled(after, query_style),
-    ]);
+    let selected_style = query_style.bg(theme.ui(picker_colours::SELECTION));
+    let mut prompt = vec![Span::styled(
+        "> ",
+        Style::default().fg(theme.ui(picker_colours::PROMPT)),
+    )];
+    prompt.extend(picker_query::spans(
+        &palette.query,
+        palette.cursor,
+        palette.anchor,
+        query_style,
+        selected_style,
+        caret_style,
+    ));
+    let prompt_line = Line::from(prompt);
     let prompt_rect = Rect {
         x: inner.x,
         y: inner.y,
@@ -513,6 +497,7 @@ fn render_palette_card(
             glyph: ">",
             query: &palette.query,
             cursor: palette.cursor,
+            anchor: palette.anchor,
             placeholder: "Type a command",
             count: &count,
             verb: "run",

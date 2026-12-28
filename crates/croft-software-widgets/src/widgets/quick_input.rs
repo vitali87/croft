@@ -115,6 +115,8 @@ pub struct Input<'a> {
     pub query: &'a str,
     /// The caret, in chars into `query`.
     pub cursor: usize,
+    /// Where the query's selection started; it runs to `cursor`.
+    pub anchor: Option<usize>,
     /// Shown, muted and italic, while the query is empty.
     pub placeholder: &'a str,
     /// Right-aligned in muted ink: how many results there are.
@@ -283,6 +285,21 @@ fn paint_input_row(
             usize::from(end_q.saturating_sub(x)),
             Style::default().fg(t.text()),
         );
+        if let Some(sel) =
+            crate::widgets::picker_query::selection(input.query, cursor, input.anchor)
+        {
+            // Only the part that is scrolled into the field is marked.
+            let cells = |chars: usize| -> u16 {
+                let upto: String = visible.chars().take(chars.saturating_sub(skip)).collect();
+                x.saturating_add(u16::try_from(upto.width()).unwrap_or(u16::MAX))
+                    .min(after_x)
+            };
+            let (from, to) = (cells(sel.start), cells(sel.end));
+            buf.set_style(
+                Rect::new(from, y, to - from, 1),
+                Style::default().bg(t.band()),
+            );
+        }
         (
             usize::from(after_x - x0),
             caret_x.min(end_q.max(x0 + 1) - 1),
@@ -542,6 +559,7 @@ mod tests {
             glyph: ">",
             query,
             cursor: query.chars().count(),
+            anchor: None,
             placeholder: "Type a command",
             count: "3 matches",
             verb: "run",
