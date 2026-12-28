@@ -16,16 +16,21 @@ impl App {
                 return;
             }
         };
-        if self.editor.dirty {
-            let name = query
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            self.status = format!("Save {name} before running it: CodeQL reads it from disk");
+        if self.codeql_query_unsaved(&query) {
             return;
         }
         let source = self.editor.lines.join("\n");
         self.run_codeql_file(query, &source);
+    }
+
+    /// Whether the open `query` has unsaved edits, which a run would miss;
+    /// the status line then asks to save it.
+    pub(in crate::app) fn codeql_query_unsaved(&mut self, query: &Path) -> bool {
+        if self.editor.dirty {
+            let name = query.file_name().unwrap_or_default().to_string_lossy();
+            self.status = format!("Save {name} before running it: CodeQL reads it from disk");
+        }
+        self.editor.dirty
     }
 
     /// Run `query`, whose text is `source`, on the current database (#578):

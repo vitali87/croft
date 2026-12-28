@@ -792,7 +792,7 @@ impl Widget for &mut Editor {
         // A pane squeezed narrower than the gutter has no cell for text, and
         // line numbers cut to their first digits would read as other lines.
         // Nor does a click there land on what an earlier, wider frame showed.
-        if inner.width <= gutter_width {
+        if self.too_narrow_for_text() {
             self.last_wrap_rows.clear();
             self.sticky_click_rows.clear();
             self.last_hscrollbar = Rect::default();

@@ -47,9 +47,9 @@ pub(super) struct CodeqlJobs {
     pub(super) run_name: String,
     /// Queries "Run Queries in Pack" has yet to start, in order (#578).
     pub(super) run_queue: std::collections::VecDeque<crate::codeql_query::QueuedRun>,
-    /// "Run Query on Multiple Databases" being set up (#578): the query,
-    /// its text, and the databases checked so far.
-    pub(super) multi_db: Option<(PathBuf, String, Vec<PathBuf>)>,
+    /// "Run Query on Multiple Databases" being set up (#578): the query and
+    /// the databases checked so far.
+    pub(super) multi_db: Option<(PathBuf, Vec<PathBuf>)>,
     /// How many queries the pack run holds and how many have failed so
     /// far, for the status line; the total is 0 when no pack run is on.
     pub(super) batch: (usize, usize),
