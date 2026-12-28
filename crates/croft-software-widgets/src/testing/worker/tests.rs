@@ -1,6 +1,7 @@
 //! The test runner's own tests, moved out of worker.rs (#2062).
 
 use super::*;
+use crate::widgets::testing::TestingPanel;
 
 // ---------------------------------------------------------------------------
 // Shared fixture and execution helpers

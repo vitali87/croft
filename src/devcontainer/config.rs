@@ -57,7 +57,7 @@ pub(super) fn push(root: &Path, dc: &DevContainer, container: &str) -> bool {
         && !prefs
             .config_sync_excluded_files
             .iter()
-            .any(|f| f == crate::config_layers::SYNCED_CONFIG_NAME)
+            .any(|f| f == crate::layer_file::SYNCED_CONFIG_NAME)
 }
 
 fn send(dc: &DevContainer, container: &str, files: &BTreeMap<&str, String>) -> Result<()> {
@@ -158,14 +158,14 @@ fn install_into(
             base_dir
         };
         let path = target_dir.join(name);
-        if name == crate::config_layers::SYNCED_CONFIG_NAME {
+        if name == crate::layer_file::SYNCED_CONFIG_NAME {
             // The raw host config is never a valid payload, even if a
             // sender accidentally puts it under the projected filename.
             let projection =
                 serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text);
-            if !projection.is_ok_and(|doc| {
-                crate::config_layers::synced_projection(&doc).as_ref() == Some(&doc)
-            }) {
+            if !projection
+                .is_ok_and(|doc| crate::layer_file::synced_projection(&doc).as_ref() == Some(&doc))
+            {
                 step("skipping invalid config.synced.json");
                 continue;
             }

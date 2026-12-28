@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::lsp::manifest::{self, ExtensionSummary};
+use crate::ext_manifest::{self as manifest, ExtensionSummary};
 
 /// Where the signed index and the manifests are published.
 const INDEX_BASE_URL: &str = "https://extensions.croft.software";

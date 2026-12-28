@@ -4098,7 +4098,7 @@ impl App {
         let installed_extensions = if cfg!(test) {
             crate::mcp::catalog::bundled_ids()
         } else {
-            crate::mcp::catalog::installed_ids(&crate::lsp::manifest::user_extensions_dir())
+            crate::mcp::catalog::installed_ids(&crate::ext_manifest::user_extensions_dir())
         };
         let (history_done_tx, history_done_rx) = std::sync::mpsc::channel();
         let (project_hint_tx, project_hint_rx) = std::sync::mpsc::channel();

@@ -1,7 +1,9 @@
 //! Reading and editing one settings layer file as text, so its comments and
 //! layout survive. `prefs` and `settings_editor` both write through here.
 
-use serde_json::Value;
+use std::path::Path;
+
+use serde_json::{Map, Value};
 
 pub const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
 
@@ -63,6 +65,107 @@ fn drop_list_item(map: &mut serde_json::Map<String, Value>, key: &str, item: &st
     let before = list.len();
     list.retain(|v| v.as_str() != Some(item));
     list.len() != before
+}
+
+/// Largest layer file croft will read: layers are hand-written settings, so
+/// anything past this is a mistake (or a hostile `extends` target such as
+/// `/dev/zero`) and refusing beats an unbounded read.
+pub(crate) const LAYER_FILE_MAX: u64 = 1024 * 1024;
+
+/// Read a layer file's text, refusing non-regular files (a FIFO would block
+/// startup, a device file would read forever) and oversized ones, both with
+/// a warning. A missing file stays silent — absent layers are normal.
+pub fn read_layer_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return None;
+        }
+        // A file croft cannot even stat (a parent it may not search, a
+        // symlink loop) is as unreadable as one it cannot open.
+        Err(e) => {
+            warnings.push(format!(
+                "{}: could not be read ({e}) — layer ignored",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    if !meta.is_file() {
+        warnings.push(format!(
+            "{}: not a regular file — layer ignored",
+            path.display()
+        ));
+        return None;
+    }
+    if meta.len() > LAYER_FILE_MAX {
+        warnings.push(format!(
+            "{}: larger than {LAYER_FILE_MAX} bytes — layer ignored",
+            path.display()
+        ));
+        return None;
+    }
+    // Unreadable (permissions, not UTF-8) is as broken as unparsable, and
+    // was just as silent.
+    std::fs::read_to_string(path)
+        .map_err(|e| {
+            warnings.push(format!(
+                "{}: could not be read ({e}) — layer ignored",
+                path.display()
+            ));
+        })
+        .ok()
+}
+
+/// Deep-merge `over` into `base`: objects merge key-wise, everything else
+/// (arrays included) replaces. The documented rule — arrays replace so a
+/// workspace can *narrow* a list rather than only ever append.
+pub(crate) fn deep_merge(base: &mut Value, over: &Value) {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                deep_merge(b.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (slot, v) => *slot = v.clone(),
+    }
+}
+
+/// The platform key active on this build, matching the scope-block names.
+pub fn current_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else {
+        "linux"
+    }
+}
+
+/// The synced layer's file name (#262). Config sync pushes the projection
+/// of the connecting machine's `config.json` here: a file of its own, so
+/// the push can never overwrite consent or fingerprints the remote keeps in
+/// its own `config.json`, and above that `config.json` in the merge, so the
+/// theme follows the user. `config.local.json` still wins on the box.
+pub const SYNCED_CONFIG_NAME: &str = "config.synced.json";
+
+/// The keys of a `config.json` document that may travel to another machine
+/// (#262): the appearance and editor toggles a workspace may also set
+/// ([`crate::settings_table::Scope::Workspace`]), read from the flat top
+/// level. `None` when the document has none of them, so a machine with
+/// nothing to share pushes nothing.
+pub fn synced_projection(doc: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let out: Map<String, Value> = doc
+        .iter()
+        .filter(|(k, _)| crate::settings_table::workspace_may_set(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]

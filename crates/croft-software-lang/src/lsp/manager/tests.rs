@@ -226,19 +226,19 @@ fn an_associated_file_gets_its_associations_server() {
     crate::highlight::set_file_associations(tmp.path(), &map);
     assert_eq!(
         path_to_language(&tmp.path().join("card.tpl")),
-        crate::lsp::languages::resolve("html")
+        crate::ext_manifest::languages::resolve("html")
     );
-    assert!(crate::lsp::languages::resolve("html").is_some());
+    assert!(crate::ext_manifest::languages::resolve("html").is_some());
     assert_eq!(path_to_language(&tmp.path().join("main.rs")), None);
     assert_eq!(
         path_to_language(&tmp.path().join("lib.py")),
-        crate::lsp::languages::resolve("python"),
+        crate::ext_manifest::languages::resolve("python"),
         "an unknown association id keeps its extension's server"
     );
-    assert!(crate::lsp::languages::resolve("python").is_some());
+    assert!(crate::ext_manifest::languages::resolve("python").is_some());
     assert_eq!(
         path_to_language(&tmp.path().join("main.go")),
-        crate::lsp::languages::resolve("go"),
+        crate::ext_manifest::languages::resolve("go"),
         "an unassociated file keeps its extension's server"
     );
 }
@@ -442,14 +442,14 @@ fn project_root_suffix_markers_respect_the_owning_workspace() {
     let lang = Language("csharp");
     let file = src.join("Page.cs");
     std::fs::write(root.join("App.sln"), "").unwrap();
-    assert!(crate::lsp::languages::languages_evident_in(root).contains(&lang));
-    assert!(!crate::lsp::languages::languages_evident_in(&src).contains(&lang));
+    assert!(crate::ext_manifest::languages::languages_evident_in(root).contains(&lang));
+    assert!(!crate::ext_manifest::languages::languages_evident_in(&src).contains(&lang));
     assert_eq!(project_root_within(&file, lang, root), root);
     assert_eq!(project_root_within(&file, lang, &service), service);
     for marker in ["Web.csproj", "Web.slnx"] {
         let manifest = service.join(marker);
         std::fs::write(&manifest, "").unwrap();
-        assert!(crate::lsp::languages::languages_evident_in(&service).contains(&lang));
+        assert!(crate::ext_manifest::languages::languages_evident_in(&service).contains(&lang));
         assert_eq!(project_root_within(&file, lang, root), service);
         std::fs::remove_file(manifest).unwrap();
     }
@@ -4790,7 +4790,7 @@ fn a_file_an_added_extension_claims_leaves_its_old_servers() {
     handle.block_on(state.open_doc(script.clone(), String::from("#!/usr/bin/env python3\n")));
 
     // The worker runs on this thread here, so it reads this table.
-    crate::lsp::languages::reload_with_user_sources(&[
+    crate::ext_manifest::languages::reload_with_user_sources(&[
         "id = \"snake\"\nname = \"Snake\"\napi_version = 1\n\n[[languages]]\nid = \"snake\"\nextensions = [\"py\"]\n",
     ]);
     let registry = same(&state);
@@ -6810,17 +6810,17 @@ fn additive_server_merges_completion_resolve_hover_definition_colors_and_trigger
             (
                 "fake-primary",
                 "primary",
-                crate::lsp::manifest::ServerActivation::default(),
+                crate::ext_manifest::ServerActivation::default(),
             ),
             (
                 "fake-fallback",
                 "fallback",
-                crate::lsp::manifest::ServerActivation::default(),
+                crate::ext_manifest::ServerActivation::default(),
             ),
             (
                 "fake-additive",
                 "additive",
-                crate::lsp::manifest::ServerActivation {
+                crate::ext_manifest::ServerActivation {
                     additive: true,
                     workspace_markers: vec!["tailwind.config.ts".into()],
                     package_deps: Vec::new(),

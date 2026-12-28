@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::lsp::manifest::{self, ExtensionSummary};
+use crate::ext_manifest::{self as manifest, ExtensionSummary};
 
 /// Every catalog entry's identity (id/name/description), unfiltered.
 fn catalog_summaries() -> Vec<ExtensionSummary> {

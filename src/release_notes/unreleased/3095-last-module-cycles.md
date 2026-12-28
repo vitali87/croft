@@ -1,0 +1,1 @@
+refactor: Took apart the last circles in which croft's modules depended on each other, in the language and widget crates, so parts of either can move to crates of their own (#3095). Nothing changes in use.

@@ -73,7 +73,7 @@ impl LspManager {
         user_sources: &[&str],
         disabled: &std::collections::BTreeSet<String>,
     ) -> Vec<&'static str> {
-        crate::lsp::languages::reload_with_user_sources(user_sources);
+        crate::ext_manifest::languages::reload_with_user_sources(user_sources);
         let registry = ServerRegistry::with_user_extensions_filtered(user_sources, disabled);
         let registered = registered_servers_of(&registry);
         let server_languages = registry.server_languages();
@@ -687,7 +687,7 @@ impl WorkerState {
                 // An extension can claim an existing filename or shebang.
                 // Only a manual choice takes priority over new associations.
                 let current = if doc.language_by_hand {
-                    crate::lsp::languages::resolve(doc.language.lsp_id())
+                    crate::ext_manifest::languages::resolve(doc.language.lsp_id())
                 } else {
                     path_and_first_line_to_language(path, Some(&doc.last_text))
                 };
@@ -1304,7 +1304,7 @@ impl WorkerState {
     /// per root (#1061).
     pub(super) async fn prewarm_root(&mut self, root: PathBuf) {
         let mut seen = HashSet::new();
-        for lang in crate::lsp::languages::languages_evident_in(&root) {
+        for lang in crate::ext_manifest::languages::languages_evident_in(&root) {
             let server_lang = self.registry.server_language(lang);
             if !seen.insert(server_lang) {
                 continue;

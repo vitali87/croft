@@ -488,7 +488,7 @@ fn codeql_sidebar_opens_from_activity_bar_and_add_database_picker() {
 fn codeql_is_added_from_the_index_and_uninstalled_back_to_it() {
     use crate::widgets::command_palette::Command;
     with_codeql_env(|_home, tmp| {
-        let summaries = crate::lsp::manifest::summaries(crate::lsp::manifest::BUNDLED_MANIFESTS);
+        let summaries = crate::ext_manifest::summaries(crate::ext_manifest::BUNDLED_MANIFESTS);
         assert!(!summaries.iter().any(|s| s.id == "codeql"), "not built in");
         assert_eq!(Command::from_id("show_codeql"), Some(Command::ShowCodeQL));
         assert_eq!(Command::ShowCodeQL.title(), "View: Show CodeQL");

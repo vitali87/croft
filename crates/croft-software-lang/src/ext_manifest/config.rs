@@ -3,7 +3,7 @@
 /// extension can contribute a brand-new language (e.g. Zig) with no Rust
 /// change. The per-language data the enum used to hardcode — file extensions,
 /// project-root markers, the server family — lives in the language table built
-/// from extension manifests (see [`crate::lsp::languages`]); the constants
+/// from extension manifests (see [`crate::ext_manifest::languages`]); the constants
 /// below name the first-party languages for tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Language(pub &'static str);
@@ -43,7 +43,7 @@ impl Language {
     /// [`Language::from_path`], which also honours file-name patterns.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn from_extension(ext: &str) -> Option<Self> {
-        crate::lsp::languages::from_extension(ext)
+        crate::ext_manifest::languages::from_extension(ext)
     }
 
     /// The language a file maps to by its name, then its extension (#1084).
@@ -51,9 +51,9 @@ impl Language {
     /// and trailing commas, so a JSON file under its config directory is
     /// JSON with comments.
     pub fn from_path(path: &std::path::Path) -> Option<Self> {
-        let lang = crate::lsp::languages::from_path(path)?;
+        let lang = crate::ext_manifest::languages::from_path(path)?;
         if lang.lsp_id() == "json" && path.starts_with(crate::paths::config_dir()) {
-            return crate::lsp::languages::resolve("jsonc").or(Some(lang));
+            return crate::ext_manifest::languages::resolve("jsonc").or(Some(lang));
         }
         Some(lang)
     }
@@ -65,7 +65,7 @@ impl Language {
         first_line: Option<&str>,
     ) -> Option<Self> {
         Self::from_path(path)
-            .or_else(|| first_line.and_then(crate::lsp::languages::from_first_line))
+            .or_else(|| first_line.and_then(crate::ext_manifest::languages::from_first_line))
     }
 
     /// The LSP `languageId` sent in `initialize`/`didOpen`.
@@ -77,19 +77,19 @@ impl Language {
     /// loaded extension contributes it.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn from_lsp_id(id: &str) -> Option<Self> {
-        crate::lsp::languages::resolve(id)
+        crate::ext_manifest::languages::resolve(id)
     }
 
     /// Project-manifest filenames that anchor this language's server at the
     /// right sub-project root. Empty slice means "use the workspace root".
     pub fn root_markers(&self) -> &'static [&'static str] {
-        crate::lsp::languages::root_markers(*self)
+        crate::ext_manifest::languages::root_markers(*self)
     }
 
     /// The language this one shares a managed server with (e.g. `typescriptreact`
     /// -> `typescript`); itself when it is its own family.
     pub fn server_family(&self) -> Self {
-        crate::lsp::languages::server_family(*self)
+        crate::ext_manifest::languages::server_family(*self)
     }
 }
 
@@ -110,7 +110,7 @@ pub struct ServerConfig {
     /// user's PATH. `None` means PATH-only (croft never provisions it). When
     /// `Some`, [`crate::lsp::manager`]'s resolver dispatches to the matching
     /// backend and kicks off a lazy background install on first miss.
-    pub provision: Option<crate::lsp::install::Provision>,
+    pub provision: Option<crate::ext_manifest::provision::Provision>,
 }
 
 /// Extra arguments the user set per server (`lsp.<server>.args`), by server
@@ -205,7 +205,7 @@ impl ServerConfig {
             // Astral's type server is on PyPI; uv installs it (and pulls a
             // Python interpreter) with no node dependency. Latest, not pinned:
             // ty is fast-moving and a stale pin would just fail to install.
-            provision: Some(crate::lsp::install::Provision::Uv {
+            provision: Some(crate::ext_manifest::provision::Provision::Uv {
                 package: "ty",
                 version: None,
                 bin: "ty",
@@ -247,7 +247,7 @@ impl ServerConfig {
             language: Language::PYTHON,
             initialization_options: None,
             // Ruff's linter LSP, installed from PyPI via uv alongside `ty`.
-            provision: Some(crate::lsp::install::Provision::Uv {
+            provision: Some(crate::ext_manifest::provision::Provision::Uv {
                 package: "ruff",
                 version: None,
                 bin: "ruff",
@@ -265,7 +265,7 @@ impl ServerConfig {
             initialization_options: None,
             // croft owns an npm-installed copy pinned for local/remote parity;
             // a globally-installed `vtsls` is the fallback.
-            provision: Some(crate::lsp::install::Provision::Npm {
+            provision: Some(crate::ext_manifest::provision::Provision::Npm {
                 package: "@vtsls/language-server",
                 version: Some("0.3.0"),
                 bin: "vtsls",
@@ -296,10 +296,10 @@ impl ServerConfig {
             // toolchain lacks the component (#927) — which is what makes
             // "open a .rs → get LSP" hold on a fresh box. On Termux the linux-gnu build can't run on bionic
             // libc, so the install reroutes to `pkg install rust-analyzer`.
-            provision: Some(crate::lsp::install::Provision::Binary {
+            provision: Some(crate::ext_manifest::provision::Provision::Binary {
                 targets: RUST_ANALYZER_TARGETS,
                 bin: "rust-analyzer",
-                archive: crate::lsp::install::ArchiveKind::Gz,
+                archive: crate::ext_manifest::provision::ArchiveKind::Gz,
                 bin_path: None,
                 termux_pkg: Some("rust-analyzer"),
                 sha256: &[],
@@ -316,7 +316,7 @@ impl ServerConfig {
             initialization_options: None,
             // Built with the user's own `go install` when no gopls is on PATH
             // (#930), so it matches the toolchain it analyses.
-            provision: Some(crate::lsp::install::Provision::Go {
+            provision: Some(crate::ext_manifest::provision::Provision::Go {
                 package: "golang.org/x/tools/gopls",
                 version: Some("v0.23.0"),
                 bin: "gopls",
@@ -339,7 +339,7 @@ impl ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp::install::{ArchiveKind, Provision};
+    use crate::ext_manifest::provision::{ArchiveKind, Provision};
     use crate::prefs::LspServerPrefs;
 
     #[test]

@@ -45,12 +45,12 @@ pub struct Syncable {
 /// file, consent granted on the laptop would silently become consent on
 /// every box they connect to, and the push would clobber consent granted on
 /// the remote. What travels instead is its projection onto the keys a
-/// workspace layer may set ([`crate::config_layers::synced_projection`]),
+/// workspace layer may set ([`crate::layer_file::synced_projection`]),
 /// landing as the remote's `config.synced.json`, a layer of its own that
 /// the remote's loader filters by the same allowlist on the way in.
 pub const SYNCABLE: &[Syncable] = &[
     Syncable {
-        name: crate::config_layers::SYNCED_CONFIG_NAME,
+        name: crate::layer_file::SYNCED_CONFIG_NAME,
         source: "config.json",
         hot_reloads: true,
     },
@@ -462,7 +462,7 @@ pub fn local_source(s: &Syncable, dir: &std::path::Path, out: &std::path::Path) 
     let text = std::fs::read_to_string(&src).ok()?;
     let doc: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&crate::jsonc::strip_jsonc(&text)).ok()?;
-    let projected = crate::config_layers::synced_projection(&doc)?;
+    let projected = crate::layer_file::synced_projection(&doc)?;
     let json = serde_json::to_string_pretty(&projected).ok()? + "\n";
     std::fs::create_dir_all(out).ok()?;
     let path = out.join(s.name);
@@ -743,7 +743,7 @@ mod tests {
         assert!(
             !watched
                 .iter()
-                .any(|p| p.ends_with(crate::config_layers::SYNCED_CONFIG_NAME)),
+                .any(|p| p.ends_with(crate::layer_file::SYNCED_CONFIG_NAME)),
             "the synced layer is written by other machines, not watched for pushing"
         );
 
@@ -786,7 +786,7 @@ mod tests {
         let projected = repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path());
         assert_eq!(projected.len(), 1);
         let (s, path) = &projected[0];
-        assert_eq!(s.name, crate::config_layers::SYNCED_CONFIG_NAME);
+        assert_eq!(s.name, crate::layer_file::SYNCED_CONFIG_NAME);
         assert_ne!(path, &config, "config.json itself never travels");
         let sent: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -839,7 +839,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                crate::config_layers::SYNCED_CONFIG_NAME,
+                crate::layer_file::SYNCED_CONFIG_NAME,
                 "keybindings.json",
                 "triggers.json"
             ]

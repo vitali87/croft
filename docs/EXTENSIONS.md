@@ -54,7 +54,7 @@ What the table shows:
 ## What an extension is today
 
 An extension is an `extension.toml` manifest, data only (see
-`src/lsp/manifest.rs`).
+`crates/croft-software-lang/src/ext_manifest.rs`).
 
 * **Some manifests point at a program croft runs:** a language server, a debug
   adapter, an MCP server, a terminal viewer such as csvlens.

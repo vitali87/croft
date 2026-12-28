@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::manifest::{self, ServerActivation};
+use crate::ext_manifest::config::{Language, ServerConfig};
+use crate::ext_manifest::{self as manifest, ServerActivation};
 
 pub struct ServerRegistry {
     by_language: HashMap<Language, Vec<ServerConfig>>,

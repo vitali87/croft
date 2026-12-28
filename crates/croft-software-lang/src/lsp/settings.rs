@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config_layers::deep_merge as merge;
+use crate::layer_file::deep_merge as merge;
 use lsp_types::Url;
 use serde_json::{Map, Value, json};
 
@@ -352,7 +352,7 @@ mod tests {
         let root = tmp.path().join("repo");
         std::fs::create_dir_all(root.join(".vscode")).unwrap();
         std::fs::create_dir_all(root.join(".croft")).unwrap();
-        let (mapped, unmapped, _) = crate::import_vscode::map_settings(
+        let (mapped, unmapped, _) = crate::vscode_settings::map_settings(
             json!({
                 "rust-analyzer.check.command":"clippy",
                 "rust-analyzer.cargo.features":["dev"],

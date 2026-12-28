@@ -19,6 +19,8 @@ use std::sync::OnceLock;
 
 use ratatui::style::Color;
 
+use crate::prefs::{Prefs, config_path};
+
 mod tones;
 pub use tones::{Tones, tones};
 
@@ -396,7 +398,7 @@ impl Theme {
         static REGISTRY: OnceLock<Vec<Theme>> = OnceLock::new();
         REGISTRY.get_or_init(|| {
             let mut sources: Vec<std::borrow::Cow<'static, str>> =
-                crate::lsp::manifest::BUNDLED_MANIFESTS
+                crate::ext_manifest::BUNDLED_MANIFESTS
                     .iter()
                     .copied()
                     .map(std::borrow::Cow::Borrowed)
@@ -409,8 +411,8 @@ impl Theme {
                 std::collections::BTreeSet::new()
             } else {
                 sources.extend(
-                    crate::lsp::manifest::read_extension_sources(
-                        &crate::lsp::manifest::user_extensions_dir(),
+                    crate::ext_manifest::read_extension_sources(
+                        &crate::ext_manifest::user_extensions_dir(),
                     )
                     .into_iter()
                     .map(std::borrow::Cow::Owned),
@@ -419,7 +421,7 @@ impl Theme {
             };
             let mut themes: Vec<Theme> = Vec::new();
             for s in &sources {
-                let Ok(m) = crate::lsp::manifest::parse_shared(s) else {
+                let Ok(m) = crate::ext_manifest::parse_shared(s) else {
                     continue;
                 };
                 if disabled.contains(&m.id) {
@@ -442,7 +444,7 @@ impl Theme {
 
     /// Build a theme from a parsed manifest entry, interning its strings and
     /// parsing its `#rrggbb` colors (a bad color degrades to black, not a crash).
-    fn from_decl(d: &crate::lsp::manifest::ThemeDecl) -> Theme {
+    fn from_decl(d: &crate::ext_manifest::ThemeDecl) -> Theme {
         let accent = parse_hex(&d.accent);
         let selection = parse_hex(&d.selection);
         let search = parse_hex(&d.search);
@@ -1471,7 +1473,7 @@ fn cool_grey(c: (u8, u8, u8)) -> (u8, u8, u8) {
 /// chrome and raised step away from it the way VS Code 2026's side bar and
 /// widgets step away from its editor, the hairline a step further, and muted
 /// text halfway to the opposite extreme.
-fn surfaces_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> Surfaces {
+fn surfaces_from_decl(d: &crate::ext_manifest::ThemeDecl) -> Surfaces {
     let bg = parse_hex(&d.background);
     let lift = if luma(bg) > 128.0 {
         (0x00, 0x00, 0x00)
@@ -1488,7 +1490,7 @@ fn surfaces_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> Surfaces {
 
 /// An `ambient_glow` theme's corner glow peaks, defaulting any omitted corner
 /// to Croft's presentation teal and warm amber ([`AmbientGlow::DEFAULT`]).
-fn ambient_glow_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> AmbientGlow {
+fn ambient_glow_from_decl(d: &crate::ext_manifest::ThemeDecl) -> AmbientGlow {
     AmbientGlow {
         top_left: hex_or(&d.glow_top_left, AmbientGlow::DEFAULT.top_left),
         bottom_right: hex_or(&d.glow_bottom_right, AmbientGlow::DEFAULT.bottom_right),
@@ -1506,6 +1508,27 @@ fn hex_or(s: &str, default: (u8, u8, u8)) -> (u8, u8, u8) {
 /// loaded once). Same rationale as the LSP manifest interner.
 fn intern(s: &str) -> &'static str {
     Box::leak(s.to_string().into_boxed_str())
+}
+
+/// The colour theme setting: [`Prefs`] stores its id, this module knows the
+/// themes.
+impl Prefs {
+    pub fn theme(&self) -> Theme {
+        Theme::from_id(&self.theme)
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme.id().to_string();
+    }
+}
+
+/// Persist `theme` to the config file, preserving any other settings already
+/// stored. The caller says on the status line when it fails.
+pub fn save_theme(theme: Theme) -> anyhow::Result<()> {
+    let path = config_path();
+    let mut prefs = Prefs::load_for_update(&path)?;
+    prefs.set_theme(theme);
+    prefs.save(&path)
 }
 
 #[cfg(test)]
@@ -2233,7 +2256,7 @@ osk_key = "#e8e8e8"
 osk_special = "#d8d8d8"
 osk_armed = "#3366cc"
 "##;
-        let m = crate::lsp::manifest::parse(manifest).expect("parses");
+        let m = crate::ext_manifest::parse(manifest).expect("parses");
 
         assert_eq!(
             Theme::from_decl(&m.themes[0]).ambient_glow(),
