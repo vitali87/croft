@@ -360,12 +360,19 @@ pub fn all_it_runs_in_dir(config_dir: &Path, ext_id: &str, store: &Path) -> Vec<
     else {
         return Vec::new();
     };
-    let line = |command: &str, args: &[String]| {
-        (std::iter::once(command).chain(args.iter().map(String::as_str)))
+    let line = |command: &str, args: &[String], provision: Option<&Provision>| {
+        let line = (std::iter::once(command).chain(args.iter().map(String::as_str)))
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        match provision {
+            Some(p) => format!("{line} (runs {})", crate::lsp::install::origin(p)),
+            None => line,
+        }
     };
-    let servers = m.mcp_servers.iter().map(|s| line(&s.command, &s.args));
+    let servers = m.mcp_servers.iter().map(|s| {
+        let provision = s.provision.as_ref().map(|p| p.to_provision());
+        line(&s.command, &s.args, provision.as_ref())
+    });
     let viewers = viewers_in(&sources, &BTreeSet::new());
     let viewers = (viewers.iter().filter(|v| v.ext_id == ext_id)).map(|v| {
         let program = v.program_path(store).unwrap_or_else(|_| v.command.clone());
@@ -375,7 +382,7 @@ pub fn all_it_runs_in_dir(config_dir: &Path, ext_id: &str, store: &Path) -> Vec<
         } else {
             &v.args
         };
-        line(&program, args)
+        line(&program, args, v.provision.as_ref())
     });
     servers.chain(viewers).collect()
 }

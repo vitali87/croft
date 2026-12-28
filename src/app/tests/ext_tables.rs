@@ -241,6 +241,7 @@ fn the_question_names_everything_the_extension_runs() {
     let manifest = app.config_dir.join("extensions/lines/extension.toml");
     let source = std::fs::read_to_string(&manifest).unwrap()
         + "\n[[mcp_servers]]\nid = \"s\"\ncommand = \"serve\"\nargs = [\"--all\"]\n\
+           provision = { kind = \"uv\", package = \"tools\", version = \"1.2\", bin = \"other\" }\n\
            \n[[viewers]]\nid = \"v\"\nlabel = \"V\"\ncommand = \"sh\"\n\
            args = [\"-c\", \"less\"]\nextensions = [\"x\"]\n\
            \n[[commands]]\nid = \"lines.go\"\ntitle = \"Go\"\nserver = \"s\"\ntool = \"go\"\n";
@@ -257,7 +258,9 @@ fn the_question_names_everything_the_extension_runs() {
     app.run_extension_command("lines.go");
     let of_command = app.input_prompt.take().unwrap().details;
     assert_eq!(of_tables, of_command);
-    assert_eq!(of_tables[0], "serve --all");
+    // Also what croft installs for it, which the command does not say.
+    let served = "serve --all (runs other from the PyPI package tools 1.2)";
+    assert_eq!(of_tables[0], served);
     assert!(of_tables[1].ends_with("/run"), "{of_tables:?}");
     assert_eq!(of_tables[2..], ["sh -c less {file}"]);
 }

@@ -201,6 +201,10 @@ impl Program {
         // interpreter of a script opens it only once it runs.
         let _held = ext_payload::hold(&self.store, id).map_err(|e| e.to_string())?;
         let path = self.approved()?;
+        // An install can have held it for a while.
+        if unwanted.load(Ordering::Relaxed) {
+            return Err(String::from("stopped"));
+        }
         let here = path.parent().unwrap_or(Path::new("/"));
         let transport = McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment)
             .map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
@@ -408,6 +412,22 @@ mod tests {
         });
         let why = program.start(&WANTED).map(drop).unwrap_err();
         assert!(why.contains("was replaced"), "{why}");
+
+        // Let go while it waits for its turn: it does not start at all.
+        let (manifest, sha256) = install_script_for_test(store.path(), "slow", &script);
+        std::fs::remove_file(&up).unwrap();
+        let approval = ext_payload::approval(store.path(), "slow", &sha256);
+        let program = Programs::new(store.path().into()).of(&manifest, &sha256, approval);
+        let unwanted = AtomicBool::new(false);
+        let held = ext_payload::hold(store.path(), "slow").unwrap();
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| program.start(&unwanted).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            unwanted.store(true, Ordering::Relaxed);
+            drop(held);
+            assert_eq!(start.join().unwrap().unwrap_err(), "stopped");
+        });
+        assert!(!up.exists());
     }
 
     #[test]
