@@ -52,6 +52,7 @@ pub mod default_formatter;
 pub mod diff;
 pub mod editorconfig;
 pub mod exception_prefs;
+pub mod ext_proto;
 pub mod file_encoding;
 pub mod file_index;
 pub mod git;

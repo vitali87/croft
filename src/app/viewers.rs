@@ -1029,28 +1029,23 @@ impl App {
             }
             KeyCode::Left => data.cur_col = data.cur_col.saturating_sub(1),
             KeyCode::PageDown => {
-                // SQLite (#201 review): at the bottom of the loaded
+                // A database (#201 review): at the bottom of the loaded
                 // batch, fetch the NEXT page instead of stopping.
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
-                    && data.cur_row + visible.max(1) >= row_count
-                {
+                if sheet.kind.paged() && data.cur_row + visible.max(1) >= row_count {
                     self.sqlite_page_step(1);
                     return;
                 }
                 data.cur_row = (data.cur_row + visible).min(row_count.saturating_sub(1));
             }
             KeyCode::PageUp => {
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
-                    && data.cur_row == 0
-                    && data.scroll_row == 0
-                {
+                if sheet.kind.paged() && data.cur_row == 0 && data.scroll_row == 0 {
                     self.sqlite_page_step(-1);
                     return;
                 }
                 data.cur_row = data.cur_row.saturating_sub(visible);
             }
             KeyCode::Home | KeyCode::End
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
+                if sheet.kind.paged()
                     && (key.modifiers.contains(KeyModifiers::CONTROL)
                         || key.modifiers.contains(KeyModifiers::SUPER)) =>
             {
@@ -1456,7 +1451,11 @@ impl App {
         if delta > 0 {
             // Do not run past the end: only step when a further page can
             // exist per the loaded batch being full.
-            if view.sheets[idx].row_count() < crate::sqlite_view::ROW_CAP {
+            let full = view
+                .program
+                .as_ref()
+                .map_or(crate::sqlite_view::ROW_CAP, |p| p.page_rows);
+            if view.sheets[idx].row_count() < full {
                 self.status = String::from("Last page");
                 return;
             }
@@ -1479,6 +1478,10 @@ impl App {
         let Some((table, page)) = view.sqlite_pages.get(idx).cloned() else {
             return;
         };
+        if to_end && view.program.is_some() {
+            self.ask_last_table_page();
+            return;
+        }
         let target = if to_end {
             match crate::sqlite_view::last_page(&path, &table) {
                 Ok(last) => last,
@@ -1520,6 +1523,11 @@ impl App {
         let Some((table, _)) = view.sqlite_pages.get(idx).cloned() else {
             return;
         };
+        if view.program.is_some() {
+            use super::ext_tables::Land;
+            self.ask_table_page(next, if at_end { Land::Bottom } else { Land::Top });
+            return;
+        }
         match crate::sqlite_view::table_page(&path, &table, next) {
             Ok(page) if !page.rows.is_empty() || next == 0 => {
                 let mut data = page.into_sheet(&table, next);

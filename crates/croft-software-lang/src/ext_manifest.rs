@@ -157,10 +157,14 @@ pub struct ExtensionManifest {
 pub struct RuntimeDecl {
     /// The program's path inside the payload.
     pub program: String,
+    /// The lower-cased file extensions it opens as tables in croft's grid,
+    /// over [`crate::ext_proto`]'s `tables/` requests.
+    #[serde(default)]
+    pub tables: Vec<String>,
 }
 
 /// The first `api_version` whose manifests may name a program to run.
-pub const RUNTIME_API_VERSION: u32 = 2;
+pub const RUNTIME_API_VERSION: u32 = crate::ext_proto::VERSION;
 
 fn default_true() -> bool {
     true

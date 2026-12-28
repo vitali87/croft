@@ -367,6 +367,16 @@ impl App {
             format!("Added '{id}', but your settings have it disabled")
         } else if id == "codeql" {
             String::from("Added 'codeql' — open it from the QL icon in the activity bar")
+        } else if crate::mcp::registry::contributed_viewer_commands_in_dir(
+            &self.config_dir,
+            &self.disabled_extensions,
+        )
+        .iter()
+        .any(|c| c.ext_id == id)
+        {
+            format!(
+                "Added '{id}' — right-click a file it opens in the Explorer, or use the Command Palette"
+            )
         } else {
             format!(
                 "Added '{id}' — invoke it from the Command Palette (its server installs on first use)"
@@ -430,6 +440,7 @@ impl App {
         let seen = seen.as_ref().map(|(_, sha256)| sha256.as_str());
         match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id, seen) {
             Ok(()) => {
+                self.ext_programs.stop(id);
                 let mut saved =
                     crate::prefs::forget_mcp_tool_fingerprints_in(&self.config_dir, &command_ids);
                 // Drop any stale disabled-state for the removed id so a later
@@ -654,6 +665,7 @@ impl App {
             self.disabled_extensions.remove(id);
         } else {
             self.disabled_extensions.insert(id.to_string());
+            self.ext_programs.stop(id);
         }
         let mut saved = crate::prefs::set_extension_disabled_in(&self.config_dir, id, !enabled);
         // Turning an extension off forgets its tools' fingerprints, so
@@ -893,7 +905,14 @@ impl App {
         if !self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256) {
             self.ask_consent_afresh(&viewer.ext_id, &viewer.manifest_sha256);
             use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-            let spawn_line = std::iter::once(viewer.command.clone())
+            let program = match viewer.program_path(&self.ext_programs.store) {
+                Ok(program) => program,
+                Err(why) => {
+                    self.status = format!("{}: {why}", viewer.label);
+                    return;
+                }
+            };
+            let spawn_line = std::iter::once(program)
                 .chain(viewer.args.iter().map(|a| a.replace("{file}", &file)))
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -905,6 +924,10 @@ impl App {
                 format!("Allow {} to run:  {}", viewer.ext_id, spawn_line),
                 "Enter or Y to allow · Esc or N to cancel",
             ));
+            return;
+        }
+        if viewer.program.is_some() {
+            self.open_with_program(viewer, path);
             return;
         }
         let install_name = viewer.install_name();

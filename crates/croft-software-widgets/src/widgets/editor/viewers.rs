@@ -1084,10 +1084,10 @@ pub(super) fn render_sheet(
         .last()
         .map(|(c, _, _)| *c + 1)
         .unwrap_or(visible_col_first);
-    // A SQLite page names its rows by place in the table, with no total:
-    // nobody counted the table (#1222), and the sheet name says whether
-    // more rows follow.
-    let rows = if view.kind == crate::sheet::SheetKind::Sqlite {
+    // A page names its rows by place in the table, with no total: nobody
+    // counted the table (#1222), and the sheet name says whether more rows
+    // follow.
+    let rows = if view.kind.paged() {
         let base = sheet.row_base;
         format!("rows {}–{}", base + visible_first, base + visible_last)
     } else {
@@ -1600,10 +1600,7 @@ impl Editor {
     /// router (#174), which fetches the view by sniffed kind instead of
     /// by extension.
     pub(super) fn install_sheet_view(&mut self, path: &Path, view: crate::sheet::SheetView) {
-        self.become_viewer(
-            path,
-            Self::disk_stamp_with_wal(path, view.kind == crate::sheet::SheetKind::Sqlite),
-        );
+        self.become_viewer(path, Self::disk_stamp_with_wal(path, view.kind.paged()));
         self.write_protected =
             view.kind == crate::sheet::SheetKind::Xlsx && write_protection(path).is_some();
         self.overwrite_protected_armed = false;
@@ -2061,6 +2058,9 @@ impl Editor {
             crate::sheet::SheetKind::Xlsx => None,
             crate::sheet::SheetKind::Sqlite => {
                 anyhow::bail!("SQLite databases are read-only in the browser")
+            }
+            crate::sheet::SheetKind::Program => {
+                anyhow::bail!("An extension's tables are read-only")
             }
             _ => anyhow::bail!("This workbook format is read-only (xls/ods/xlsb)"),
         };
@@ -3416,20 +3416,19 @@ impl Editor {
         true
     }
 
-    /// True when this tab is a SQLite browser, whose stamp covers the log.
-    pub(super) fn is_sqlite_view(&self) -> bool {
-        self.sheet
-            .as_ref()
-            .is_some_and(|s| s.kind == crate::sheet::SheetKind::Sqlite)
+    /// True when this tab shows a database's tables, whose stamp covers the
+    /// write-ahead log.
+    pub(super) fn is_paged_view(&self) -> bool {
+        self.sheet.as_ref().is_some_and(|s| s.kind.paged())
     }
 
-    /// Where the reader is in a SQLite tab, for [`Self::reload_from_disk`]
-    /// to put back on the rebuilt view.
-    pub(super) fn sqlite_place(&self) -> Option<SqlitePlace> {
-        let view = self.sheet.as_ref().filter(|_| self.is_sqlite_view())?;
+    /// Where the reader is in a [`paged`](crate::sheet::SheetKind::paged)
+    /// tab.
+    pub(super) fn table_place(&self) -> Option<TablePlace> {
+        let view = self.sheet.as_ref().filter(|_| self.is_paged_view())?;
         let data = view.sheets.get(view.current_sheet)?;
         let (table, page) = view.sqlite_pages.get(view.current_sheet)?.clone();
-        Some(SqlitePlace {
+        Some(TablePlace {
             sheet: view.current_sheet,
             table,
             page,
@@ -3438,12 +3437,12 @@ impl Editor {
         })
     }
 
-    /// Put a reloaded SQLite view back where [`Self::sqlite_place`] found
+    /// Put a reloaded SQLite view back where [`Self::table_place`] found
     /// the reader: the same table (found by name, else the same position
     /// clamped), the same page while the table still reaches it (else its
     /// last), and the cell and scroll clamped to what that page now holds.
-    pub(super) fn restore_sqlite_place(&mut self, path: &Path, place: SqlitePlace) {
-        if !self.is_sqlite_view() {
+    pub(super) fn restore_sqlite_place(&mut self, path: &Path, place: TablePlace) {
+        if !self.is_paged_view() {
             return;
         }
         let Some(view) = self.sheet.as_mut() else {
@@ -3476,10 +3475,41 @@ impl Editor {
                 view.sqlite_pages[idx].1 = page;
             }
         }
-        if !same_table {
-            return;
+        if same_table {
+            Self::settle_place(&mut view.sheets[idx], &place);
         }
-        let data = &mut view.sheets[idx];
+    }
+
+    /// Put newly read tables where the old ones were (#3095), the reader kept
+    /// at the same table, page, cell and scroll. `page` is the page of `table`
+    /// they were on, unless that is its first.
+    pub fn refresh_tables(
+        &mut self,
+        mut view: crate::sheet::SheetView,
+        table: &str,
+        page: Option<(usize, crate::ext_proto::TablePage)>,
+    ) {
+        let Some(place) = self.table_place() else {
+            return;
+        };
+        let find = |name: &str| view.sqlite_pages.iter().position(|(t, _)| t == name);
+        let (paged, current) = (find(table), find(&place.table));
+        if let (Some(idx), Some((page, got)), Some(program)) = (paged, page, &view.program) {
+            view.sheets[idx] = crate::ext_table::sheet(program, idx, page, got);
+            view.sqlite_pages[idx].1 = page;
+        }
+        match current {
+            Some(idx) => {
+                view.current_sheet = idx;
+                Self::settle_place(&mut view.sheets[idx], &place);
+            }
+            None => view.current_sheet = place.sheet.min(view.sheets.len().saturating_sub(1)),
+        }
+        self.sheet = Some(view);
+    }
+
+    /// Put the cell cursor and scroll back, clamped to what `data` holds.
+    fn settle_place(data: &mut crate::sheet::SheetData, place: &TablePlace) {
         let rows = data.row_count().saturating_sub(1);
         let cols = data.col_count().saturating_sub(1);
         data.cur_row = place.cell.0.min(rows);
@@ -3892,7 +3922,7 @@ impl Editor {
 }
 
 /// A reader's place in a SQLite tab, carried across a reload (#1643).
-pub(super) struct SqlitePlace {
+pub(super) struct TablePlace {
     sheet: usize,
     table: String,
     page: usize,

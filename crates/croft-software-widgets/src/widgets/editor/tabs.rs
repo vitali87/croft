@@ -1589,10 +1589,20 @@ impl EditorTabs {
         self.open_pinned_with(path, Editor::open_new_file)
     }
 
+    /// Show the tables an extension's program read from `path` (#3095), in the
+    /// tab that has the file or a new one.
+    pub fn open_tables(&mut self, path: &Path, view: crate::sheet::SheetView) -> Result<()> {
+        // A tab that is there already is only selected, so the view goes in
+        // after either way.
+        self.open_pinned_with(path, |_, _| Ok(()))?;
+        self.editors[self.active].install_sheet_view(path, view);
+        Ok(())
+    }
+
     pub(super) fn open_pinned_with(
         &mut self,
         path: &Path,
-        open: fn(&mut Editor, &Path) -> Result<()>,
+        open: impl FnOnce(&mut Editor, &Path) -> Result<()>,
     ) -> Result<()> {
         // A diff tab can carry the working file's `path` yet is not an
         // editable view of it, so skip diffs here: Enter on a diff (or a

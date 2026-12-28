@@ -16,6 +16,7 @@ mod diff_merge;
 mod editing;
 mod editor_view;
 mod explorer;
+mod ext_tables;
 mod extensions;
 mod files;
 #[cfg(target_os = "linux")]

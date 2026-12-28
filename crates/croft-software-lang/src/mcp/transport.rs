@@ -199,6 +199,11 @@ impl McpTransport {
         }
     }
 
+    /// Whether the server's process is still there.
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Write an already-built JSON-RPC message to the server.
     pub fn send(&self, message: &Value) -> Result<()> {
         let bytes = encode(message);

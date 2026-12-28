@@ -53,10 +53,10 @@ pub fn store_dir() -> Result<PathBuf> {
     Ok(Path::new(&home).join(".croft").join("extensions"))
 }
 
-/// The folder of the program that came with the manifest whose text is `body`.
-fn payload_dir(store: &Path, id: &str, version: &str, body: &[u8]) -> PathBuf {
-    let sha256 = crate::net::sha256_hex(body);
-    store.join(id).join(format!("{version}-{}", &sha256[..16]))
+/// The folder of the program that came with the manifest with this `sha256`.
+fn payload_dir(store: &Path, id: &str, version: &str, sha256: &str) -> PathBuf {
+    let hash = sha256.get(..16).unwrap_or(sha256);
+    store.join(id).join(format!("{version}-{hash}"))
 }
 
 /// Check a download for `id` against the row the signed index has for it.
@@ -103,7 +103,7 @@ pub fn install(
     );
     crate::lsp::install::set_executable(&unpacked)?;
 
-    let dir = payload_dir(store, id, version, body);
+    let dir = payload_dir(store, id, version, &crate::net::sha256_hex(body));
     // The same manifest again is a repair: the old folder steps aside until the
     // install is done. A program running from it keeps its file.
     let aside = dir.exists().then(|| scratch_path(&home));
@@ -165,11 +165,11 @@ impl Drop for Placed {
     }
 }
 
-/// The program to run for `manifest`, whose text is `body`: the file it names
+/// The program to run for `manifest`, whose text has this `sha256`: the file it names
 /// among those that came with it, and nothing else. An error says what is missing.
-pub fn program(store: &Path, manifest: &ExtensionManifest, body: &[u8]) -> Result<PathBuf> {
+pub fn program(store: &Path, manifest: &ExtensionManifest, sha256: &str) -> Result<PathBuf> {
     let (version, program) = named_program(manifest)?;
-    let path = payload_dir(store, &manifest.id, version, body).join(program);
+    let path = payload_dir(store, &manifest.id, version, sha256).join(program);
     ensure!(
         is_regular_file(&path),
         "'{}' {version} is not fully installed: {path:?} is missing",
@@ -265,7 +265,7 @@ mod tests {
 
     fn program(store: &Path, source: &str) -> Result<PathBuf> {
         let manifest = crate::ext_manifest::parse(source).unwrap();
-        super::program(store, &manifest, source.as_bytes())
+        super::program(store, &manifest, &crate::net::sha256_hex(source.as_bytes()))
     }
 
     /// The name of the folder the program of `source` is in.

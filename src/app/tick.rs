@@ -100,7 +100,8 @@ fn tick_file_changes(app: &mut App) -> (bool, bool) {
 /// pull-request and code-scanning polls.
 #[inline(never)]
 fn tick_background_results(app: &mut App) -> bool {
-    let ext_index_changed = app.drain_ext_index_refresh() | app.drain_extension_adds();
+    let ext_index_changed =
+        app.drain_ext_index_refresh() | app.drain_extension_adds() | app.drain_table_asks();
     let codeql_changed = app.drain_codeql_run()
         | app.drain_codeql_ast()
         | app.drain_codeql_model()

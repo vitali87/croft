@@ -1086,7 +1086,7 @@ impl Editor {
     /// This tab's stamp of `path` now: [`Self::disk_stamp_with_wal`] for
     /// whatever view the tab is.
     pub(super) fn current_disk_stamp(&self, path: &Path) -> Option<(SystemTime, u64)> {
-        Self::disk_stamp_with_wal(path, self.is_sqlite_view())
+        Self::disk_stamp_with_wal(path, self.is_paged_view())
     }
 
     /// Record that this buffer is now in sync with disk. Called at open and
@@ -1184,6 +1184,14 @@ impl Editor {
         let Some(path) = self.path.as_ref().cloned() else {
             return Ok(());
         };
+        // An extension's tables come from its program, not from this file's
+        // bytes: the app asks for them again, and the tab shows the old ones
+        // until they land.
+        if let Some(program) = self.sheet.as_mut().and_then(|s| s.program.as_mut()) {
+            program.stale = true;
+            self.disk_stamp = self.current_disk_stamp(&path);
+            return Ok(());
+        }
         let prev_row = self.cursor_row;
         let prev_col = self.cursor_col;
         let prev_scroll = self.scroll;
@@ -1199,7 +1207,7 @@ impl Editor {
         let old_sarif = self.sarif.take();
         // A SQLite tab keeps its table, page, cell and scroll across a
         // reload, which a WAL-mode app's every commit now triggers (#1643).
-        let sqlite_place = self.sqlite_place();
+        let sqlite_place = self.table_place();
 
         // A rendered log keeps its place too, and one viewed at its end
         // follows it, since a log grows while it is read (#1538). A place
