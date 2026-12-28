@@ -30,9 +30,15 @@ impl Editor {
         self.extend_selection_to_cursor();
     }
 
+    /// The last frame's pane had no cell right of the gutter, so it painted
+    /// no line that a click could mean.
+    pub(super) fn too_narrow_for_text(&self) -> bool {
+        self.last_inner.width <= self.last_gutter_width
+    }
+
     /// Move the cursor to the screen coordinates (col, row). Used for mouse clicks.
     pub fn click(&mut self, col: u16, row: u16) {
-        if self.lines.is_empty() || self.last_inner.height == 0 {
+        if self.lines.is_empty() || self.last_inner.height == 0 || self.too_narrow_for_text() {
             return;
         }
         if row < self.last_inner.y || row >= self.last_inner.y + self.last_inner.height {

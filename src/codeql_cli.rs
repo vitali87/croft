@@ -302,11 +302,11 @@ pub fn download_and_install(
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     // One croft installs a version at a time: another waits here, then finds
-    // it installed. A file system without locks goes ahead without waiting.
-    let lock = std::fs::File::create(root.join(format!("{version}.lock"))).ok();
-    if let Some(lock) = &lock {
-        let _ = lock.lock();
-    }
+    // it installed. Without the lock the two would write the same files, so
+    // nothing is installed then.
+    let lock_path = root.join(format!("{version}.lock"));
+    let lock = std::fs::File::create(&lock_path).and_then(|f| f.lock().map(|()| f));
+    let _lock = lock.map_err(|e| format!("could not lock {}: {e}", lock_path.display()))?;
     let program = managed_program(root, version);
     if program.is_file() {
         return Ok(program);
@@ -530,6 +530,12 @@ mod tests {
                 });
             }
         });
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+        // Without the lock nothing is downloaded.
+        std::fs::create_dir_all(root.join("2.21.0.lock")).unwrap();
+        let why = download_and_install(&net, &root, "2.21.0", "a.zip", &|_| {}).unwrap_err();
+        assert!(why.starts_with("could not lock "), "{why}");
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
     }
 }

@@ -377,18 +377,23 @@ fn a_tab_wider_than_the_strip_is_cut_instead_of_left_out() {
     }
 }
 
-/// A pane too narrow for text keeps no click map of the wider frame before
-/// it: its rows may name lines that are gone.
+/// A pane too narrow for text shows no line, so a click there means none:
+/// not one of the wider frame before it, which may be gone, nor one that a
+/// wider frame would show.
 #[test]
-fn a_click_in_a_pane_too_narrow_for_text_does_not_use_the_wider_frames_rows() {
+fn a_click_in_a_pane_too_narrow_for_text_does_nothing() {
     let mut editor = Editor::new();
     editor.lines = vec!["one".into(), "two".into(), "three".into()];
     let mut buf = Buffer::empty(Rect::new(0, 0, 60, 20));
     (&mut editor).render(Rect::new(0, 0, 60, 20), &mut buf);
-    editor.lines.truncate(1);
-    (&mut editor).render(Rect::new(0, 0, 5, 20), &mut buf);
-    for row in 0..20 {
-        editor.click(4, row);
-        assert_eq!(editor.cursor_row, 0);
+    for left in [3, 1] {
+        editor.lines.truncate(left);
+        (&mut editor).render(Rect::new(0, 0, 5, 20), &mut buf);
+        for (col, row) in (0..5).flat_map(|col| (0..20).map(move |row| (col, row))) {
+            editor.click(col, row);
+            assert_eq!((editor.cursor_row, editor.cursor_col), (0, 0));
+            assert_eq!(editor.gutter_line_at(col, row), None);
+            assert_eq!(editor.buffer_pos_at(col, row), None);
+        }
     }
 }

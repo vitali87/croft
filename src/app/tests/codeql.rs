@@ -2933,8 +2933,9 @@ fn codeql_pack_and_batch_query_queue() {
 }
 
 /// #578: "Run Query on Multiple Databases" lets the user check databases in a
-/// picker, refuses running with none checked, runs the edited buffer on each
-/// checked database in order, and skips a database removed before its turn.
+/// picker, refuses an unsaved query and running with none checked, runs the
+/// query on each checked database in order, records its text as it was at each
+/// start, and skips a database removed before its turn.
 #[cfg(unix)]
 #[test]
 fn a_codeql_query_runs_on_each_database_checked_in_the_list() {
@@ -2957,7 +2958,14 @@ fn a_codeql_query_runs_on_each_database_checked_in_the_list() {
             });
         }
         store.save(&App::codeql_db_store_path()).unwrap();
-        app.editor.lines[0] = String::from("select 2");
+        app.editor.dirty = true;
+        app.run_command(Command::CodeqlRunQueryOnDatabases);
+        assert!(app.list_picker.is_none());
+        assert_eq!(
+            app.status,
+            "Save q.ql before running it: CodeQL reads it from disk"
+        );
+        app.editor.dirty = false;
 
         app.run_command(Command::CodeqlRunQueryOnDatabases);
         let labels = |app: &App| -> Vec<String> {
@@ -3006,6 +3014,7 @@ fn a_codeql_query_runs_on_each_database_checked_in_the_list() {
         let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
         store.databases.retain(|db| db.name != "gone");
         store.save(&App::codeql_db_store_path()).unwrap();
+        std::fs::write(tmp.join("q.ql"), "select 2").unwrap();
         drain_one_codeql_run(&mut app);
         assert_eq!(
             app.status,
@@ -3027,7 +3036,12 @@ fn a_codeql_query_runs_on_each_database_checked_in_the_list() {
             let text =
                 std::fs::read_to_string(crate::codeql_query::query_text_path(&e.output, &e.query))
                     .unwrap();
-            assert_eq!(text, "select 2", "the buffer, not the file");
+            let ran = if e.database == "app" {
+                "select 1"
+            } else {
+                "select 2"
+            };
+            assert_eq!(text, ran, "on {}", e.database);
         }
     });
 }
