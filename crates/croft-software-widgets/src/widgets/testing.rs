@@ -1085,10 +1085,11 @@ impl TestingPanel {
         }
 
         // Title.
-        buf.set_string(
+        buf.set_stringn(
             inner.x + 1,
             inner.y,
             "TESTING",
+            usize::from(inner.width - 1),
             Style::default()
                 .fg(cx.theme.ui(COLOR_HEADER))
                 .add_modifier(Modifier::BOLD),

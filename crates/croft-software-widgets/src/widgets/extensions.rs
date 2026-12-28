@@ -631,10 +631,12 @@ impl ExtensionsPanel {
             // Refresh (⟳) icon at the far right of the row, always shown: a click
             // re-pulls the signed remote index without restarting croft.
             let refresh_x = box_right.saturating_sub(2);
-            buf.set_string(
+            put_clipped(
+                buf,
                 refresh_x,
                 search_y,
-                REFRESH_GLYPH.to_string(),
+                right,
+                &REFRESH_GLYPH.to_string(),
                 Style::default().fg(pal.accent).bg(pal.search_bg),
             );
             self.last_refresh_area = Rect {

@@ -2332,10 +2332,10 @@ impl App {
         if x >= right {
             return;
         }
-        let shown: String = rest.chars().take((right - x) as usize).collect();
+        let style = Style::default().fg(self.theme.ignored_fg());
         frame
             .buffer_mut()
-            .set_string(x, y, &shown, Style::default().fg(self.theme.ignored_fg()));
+            .set_stringn(x, y, &rest, usize::from(right - x), style);
         self.term_suggestion = Some((idx, typed, rest));
     }
 

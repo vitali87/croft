@@ -899,7 +899,13 @@ pub(super) fn render_diff(
             buf[(x, inner.y)].set_style(head_style);
             buf[(x, inner.y)].set_symbol(" ");
         }
-        buf.set_string(inner.x, inner.y, &header, head_style);
+        buf.set_stringn(
+            inner.x,
+            inner.y,
+            &header,
+            usize::from(inner.width),
+            head_style,
+        );
         paint_diff_nav_arrows(inner, head_bg, buf)
     };
 
@@ -1373,10 +1379,11 @@ pub(super) fn render_diff(
             " {visible_first}–{visible_last} of {total}  ·  ↑/↓ PgUp/PgDn  ·  ‹/› click arrows or F7 for next/prev change "
         )
     };
-    buf.set_string(
+    buf.set_stringn(
         inner.x,
         status_y,
         &status,
+        usize::from(inner.width),
         Style::default()
             .fg(theme.ui(Color::Gray))
             .bg(theme.ui(Color::Rgb(0x14, 0x18, 0x22))),
@@ -1658,7 +1665,13 @@ pub(super) fn render_unified_deletion(
             buf[(x, inner.y)].set_style(head_style);
             buf[(x, inner.y)].set_symbol(" ");
         }
-        buf.set_string(inner.x, inner.y, &header, head_style);
+        buf.set_stringn(
+            inner.x,
+            inner.y,
+            &header,
+            usize::from(inner.width),
+            head_style,
+        );
         paint_diff_nav_arrows(inner, theme.ui(Color::Rgb(0x6b, 0x1f, 0x1f)), buf)
     };
 
@@ -1779,10 +1792,11 @@ pub(super) fn render_unified_deletion(
     let status = format!(
         " {visible_first}\u{2013}{visible_last} of {total}  \u{00b7}  every line removed at HEAD  \u{00b7}  \u{2191}/\u{2193} PgUp/PgDn to scroll "
     );
-    buf.set_string(
+    buf.set_stringn(
         inner.x,
         status_y,
         &status,
+        usize::from(inner.width),
         Style::default()
             .fg(theme.ui(Color::Gray))
             .bg(theme.ui(Color::Rgb(0x14, 0x18, 0x22))),
