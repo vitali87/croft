@@ -266,7 +266,7 @@ fn cycles(graph: &Graph) -> Vec<Vec<String>> {
         let group: Vec<String> = to
             .iter()
             .filter(|m| reach[*m].contains(from))
-            .map(|m| m.to_string())
+            .map(|m| (*m).to_string())
             .collect();
         if !group.is_empty() {
             groups.insert(group);

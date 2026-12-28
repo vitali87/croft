@@ -2750,6 +2750,28 @@ fn a_running_codeql_query_shows_in_the_status_bar_and_a_click_cancels_it() {
         term.draw(|f| app.render(f)).unwrap();
         assert!(!screen_text(&term).contains("CodeQL q.ql"), "the chip goes");
         assert_eq!(app.status_hits.codeql, ratatui::layout::Rect::default());
+
+        // Cancelling a batch ends it without a sum of what ran, and leaves
+        // alone the newer run of another croft window in the same history.
+        let q = tmp.join("q.ql");
+        app.run_codeql_batch(vec![q.clone(), q], "none");
+        let mut history = crate::codeql_query::History::load(&App::codeql_history_path());
+        let mut theirs = history.entries[0].clone();
+        theirs.started += 60;
+        theirs.output = tmp.join("theirs.csv");
+        history.push(theirs.clone());
+        history.save(&App::codeql_history_path()).unwrap();
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "q.ql cancelled");
+        assert_eq!(app.codeql_jobs.batch, (0, 0));
+        let history = crate::codeql_query::History::load(&App::codeql_history_path());
+        let running: Vec<_> = history
+            .entries
+            .iter()
+            .filter(|e| e.status == crate::codeql_query::RunStatus::Running)
+            .collect();
+        assert_eq!(running, [&theirs]);
     });
 }
 

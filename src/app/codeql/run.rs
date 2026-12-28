@@ -186,6 +186,7 @@ impl App {
         // The workspace's model packs (#578), which customize the run.
         let models = crate::codeql_model::model_pack_args(self.workspace_root());
         let program = self.codeql_jobs.program.clone();
+        let output_path = output.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         // A fresh flag per run, so a late cancel never stops the next one.
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -236,6 +237,7 @@ impl App {
         });
         self.codeql_jobs.run = Some((rx, std::time::Instant::now()));
         self.codeql_jobs.run_name = name.clone();
+        self.codeql_jobs.run_output = output_path;
         self.status = format!("Running {name} on {}\u{2026}", db.name);
     }
 
@@ -444,8 +446,12 @@ impl App {
         let seconds = since.elapsed().as_secs();
         self.codeql_jobs.run = None;
         let failed = matches!(status, RunStatus::Failed(_));
+        let cancelled = status == RunStatus::Cancelled;
         self.record_codeql_run(status, seconds);
-        if self.codeql_jobs.batch.0 > 0 {
+        if cancelled {
+            // The rest of its batch went with it, so there is no sum to give.
+            self.codeql_jobs.batch = (0, 0);
+        } else if self.codeql_jobs.batch.0 > 0 {
             self.codeql_jobs.batch.1 += usize::from(failed);
             self.start_next_queued_codeql();
         }
@@ -461,14 +467,9 @@ impl App {
     ) {
         use crate::codeql_query::{History, RunStatus};
         let mut history = History::load(&Self::codeql_history_path());
-        // The newest run still marked running is this one; a sorted history
-        // need not have it on top, and it may have been removed meanwhile.
-        let Some(entry) = history
-            .entries
-            .iter_mut()
-            .filter(|e| e.status == RunStatus::Running)
-            .max_by_key(|e| e.started)
-        else {
+        // It may have been removed meanwhile.
+        let run = &self.codeql_jobs.run_output;
+        let Some(entry) = history.entries.iter_mut().find(|e| e.output == *run) else {
             return;
         };
         entry.status = status.clone();
