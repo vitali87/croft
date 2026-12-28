@@ -850,6 +850,16 @@ impl App {
         // nothing until the user allows it; allowing resumes this open.
         if !self.has_extension_consent(&viewer.ext_id) {
             self.ask_consent_afresh(&viewer.ext_id);
+            // Read again after its manifest was noted, so a manifest replaced
+            // in between does not match the note and is asked about in turn.
+            let Some(viewer) = crate::mcp::registry::viewer_by_id_in_dir(
+                &self.config_dir,
+                &self.disabled_extensions,
+                &viewer.key(),
+            ) else {
+                self.status = format!("{} is no longer available", viewer.key());
+                return;
+            };
             use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
             let spawn_line = std::iter::once(viewer.command.clone())
                 .chain(viewer.args.iter().map(|a| a.replace("{file}", &file)))
@@ -994,6 +1004,15 @@ impl App {
         // cannot disagree, whatever became of a prefs write.
         if !self.has_extension_consent(&resolved.ext_id) {
             self.ask_consent_afresh(&resolved.ext_id);
+            // Read again after its manifest was noted, as for a viewer.
+            let Some(resolved) = crate::mcp::registry::resolve_command_in_dir(
+                &self.config_dir,
+                &self.disabled_extensions,
+                command_id,
+            ) else {
+                self.status = format!("Extension command '{command_id}' is unavailable");
+                return;
+            };
             let spawn_line = std::iter::once(resolved.server.command.clone())
                 .chain(resolved.server.args.iter().cloned())
                 .collect::<Vec<_>>()

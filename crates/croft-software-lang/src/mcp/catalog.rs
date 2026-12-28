@@ -73,11 +73,26 @@ pub fn available() -> Vec<ExtensionSummary> {
 /// the target dir, for hermetic testing.
 fn write_into(dir: &Path, id: &str) -> Result<PathBuf> {
     let source = find_source(id).with_context(|| format!("no catalog entry '{id}'"))?;
-    let ext_dir = dir.join(id);
-    std::fs::create_dir_all(&ext_dir).with_context(|| format!("creating {ext_dir:?}"))?;
-    let path = ext_dir.join("extension.toml");
-    std::fs::write(&path, source).with_context(|| format!("writing {path:?}"))?;
-    Ok(path)
+    let _held = hold_now(dir)?;
+    holds_already(dir, id, source.as_bytes())?;
+    crate::mcp::registry_index::write_manifest(dir, id, source.as_bytes())
+}
+
+/// Whether `dir` has exactly `body` as the manifest of `id` already. An error
+/// when it has one croft may not replace: the user's own, or one that cannot be
+/// read to tell.
+pub(super) fn holds_already(dir: &Path, id: &str, body: &[u8]) -> Result<bool> {
+    let path = dir.join(id).join("extension.toml");
+    match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("reading {path:?}")),
+        Ok(there) if there == body => Ok(true),
+        Ok(_) if is_removable(dir, id) => Ok(false),
+        Ok(_) => anyhow::bail!(
+            "'{id}' is already there as an extension of your own; move {:?} away first",
+            dir.join(id)
+        ),
+    }
 }
 
 /// Add (install) an entry. A bundled catalog entry materializes from its
@@ -101,8 +116,7 @@ pub fn is_catalog_entry(id: &str) -> bool {
     find_source(id).is_some()
 }
 
-/// The file beside a manifest croft installed from the signed index that says
-/// so: the sha256 of each manifest croft put there, one per line. The index
+/// The file beside a manifest croft installed that says so: the sha256 of each manifest croft put there, one per line. The index
 /// can drop an entry, and a machine that installs from bundles never has one.
 const ADDED_BY_CROFT: &str = ".croft-added";
 
@@ -122,8 +136,7 @@ pub(super) fn note_added(ext_dir: &Path, sha256: &str) -> Result<()> {
 /// Whether croft may uninstall the `id` in the extensions folder `dir`: croft
 /// wrote its manifest, so nothing of the user's is lost. That is what the note
 /// beside it says, for as long as the manifest is the one croft wrote. Without
-/// a note it was added from the bundled catalog, or before croft kept notes,
-/// and an entry in the catalog or the signed index counts. Any other manifest
+/// a note it was added before croft kept notes, and an entry in the catalog or the signed index counts. Any other manifest
 /// is the user's own file and never deleted; see the "never delete user files
 /// unilaterally" rule.
 pub fn is_removable(dir: &Path, id: &str) -> bool {
@@ -168,6 +181,11 @@ pub(super) fn hold(dir: &Path, wait: bool) -> Result<Option<std::fs::File>> {
     }
 }
 
+/// [`hold`] for the UI thread, which does not wait for another croft.
+fn hold_now(dir: &Path) -> Result<std::fs::File> {
+    hold(dir, false)?.context("another croft is changing the extensions; try again when it is done")
+}
+
 /// Remove an added entry's manifest under `dir`, for hermetic testing.
 /// Errors unless croft added `id` ([`is_removable`]): an index entry such as
 /// CodeQL (#1842) uninstalls too. Called on the UI thread, so it does not wait
@@ -178,8 +196,7 @@ fn remove_from(dir: &Path, store: &Path, id: &str) -> Result<()> {
             "'{id}' is not from the catalog or the extension index; croft only uninstalls what it added"
         );
     }
-    let _held = hold(dir, false)?
-        .context("another croft is installing an extension; try again when it is done")?;
+    let _held = hold_now(dir)?;
     // Only the manifest croft wrote: anything else in the dir is the user's,
     // so the dir goes only once it is empty.
     let ext_dir = dir.join(id);
@@ -313,6 +330,17 @@ mod tests {
             tmp.join("mcp-time/notes.md").is_file(),
             "the user's file stays"
         );
+        // Once edited it is the user's: neither removed nor replaced.
+        let path = write_into(&tmp, "mcp-time").unwrap();
+        std::fs::write(&path, "# mine").unwrap();
+        assert!(remove_from(&tmp, Path::new("/nonexistent"), "mcp-time").is_err());
+        assert!(write_into(&tmp, "mcp-time").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine");
+        // One that cannot be read is not taken for missing.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let why = write_into(&tmp, "mcp-time").unwrap_err().to_string();
+        assert!(why.contains("reading"), "{why}");
         // A user-dropped (non-catalog) extension is the user's file: refuse it,
         // and leave any such dir untouched.
         let user_dir = tmp.join("my-own-ext");

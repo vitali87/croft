@@ -102,17 +102,17 @@ pub fn install(
     let dir = version_dir(store, id, version);
     // The same version again is a repair: the old folder steps aside until the
     // install is done. A program running from it keeps its file.
-    let mut placed = Placed {
+    let aside = dir.exists().then(|| scratch_path(&home));
+    if let Some(aside) = &aside {
+        std::fs::rename(&dir, aside).with_context(|| format!("replacing {dir:?}"))?;
+    }
+    // From here on the folder that was there is out of the way, so dropping
+    // this deletes nothing but the new one.
+    let placed = Placed {
         program: dir.join(program),
-        aside: None,
+        aside,
         dir,
     };
-    if placed.dir.exists() {
-        let aside = Staged::new(&home);
-        std::fs::rename(&placed.dir, &aside.0)
-            .with_context(|| format!("replacing {:?}", placed.dir))?;
-        placed.aside = Some(aside);
-    }
     std::fs::rename(&staged.0, &placed.dir)
         .with_context(|| format!("moving '{id}' {version} into place"))?;
     Ok(placed)
@@ -125,14 +125,16 @@ pub fn install(
 pub struct Placed {
     dir: PathBuf,
     program: PathBuf,
-    /// The folder of the same version that stepped aside for this one.
-    aside: Option<Staged>,
+    /// Where the folder of the same version stepped aside to for this one.
+    aside: Option<PathBuf>,
 }
 
 impl Placed {
     /// Settle on the new version. Returns its program's path.
     pub fn keep(mut self) -> PathBuf {
-        drop(self.aside.take());
+        if let Some(aside) = self.aside.take() {
+            let _ = std::fs::remove_dir_all(aside);
+        }
         // Nothing is left for `drop` to undo.
         self.dir = PathBuf::new();
         std::mem::take(&mut self.program)
@@ -146,12 +148,9 @@ impl Drop for Placed {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
         match self.aside.take() {
-            // If it cannot go back, it stays where it stepped aside to rather
-            // than be deleted.
+            // If it cannot go back, it stays where it stepped aside to.
             Some(aside) => {
-                if std::fs::rename(&aside.0, &self.dir).is_err() {
-                    std::mem::forget(aside);
-                }
+                let _ = std::fs::rename(aside, &self.dir);
             }
             None => {
                 if let Some(home) = self.dir.parent() {
@@ -200,16 +199,21 @@ fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
-/// A scratch folder beside the versions, deleted when it is dropped. The dot
-/// keeps it apart from a version, whose name never starts with one.
+/// A new path beside the versions in `home`. The dot keeps it apart from a
+/// version, whose name never starts with one.
+fn scratch_path(home: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    home.join(format!(".unpack-{}-{n}", std::process::id()))
+}
+
+/// A scratch folder, deleted when it is dropped.
 #[derive(Debug)]
 struct Staged(PathBuf);
 
 impl Staged {
     fn new(home: &Path) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(home.join(format!(".unpack-{}-{n}", std::process::id())))
+        Self(scratch_path(home))
     }
 }
 

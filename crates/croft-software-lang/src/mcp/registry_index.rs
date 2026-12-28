@@ -315,23 +315,22 @@ pub(super) fn install_entry(
     // Held from here on, so an uninstall cannot take the program away before
     // the manifest that names it is there.
     let _held = catalog::hold(dir, true)?;
-    let installed = std::fs::read(dir.join(id).join("extension.toml")).ok();
-    let same = installed.as_deref() == Some(body);
-    ensure!(
-        installed.is_none() || same || catalog::is_removable(dir, id),
-        "'{id}' is already there as an extension of your own; move {:?} away first",
-        dir.join(id)
-    );
+    let same = catalog::holds_already(dir, id, body)?;
     let placed = program
         .map(|(payload, bytes)| ext_payload::install(store, &parsed, payload, &bytes))
         .transpose()?;
     let config_dir = dir.parent().context("no config folder")?;
     let was_disabled = settle_preferences(config_dir, id, same)?;
-    let path = write_manifest(dir, id, body).inspect_err(|_| {
+    let path = write_manifest(dir, id, body).map_err(|e| {
         // The one that is still there stays off, as the user had it.
-        if was_disabled {
-            let _ = crate::prefs::set_extension_disabled_in(config_dir, id, true);
+        if was_disabled
+            && let Err(also) = crate::prefs::set_extension_disabled_in(config_dir, id, true)
+        {
+            return e.context(format!(
+                "'{id}' was disabled and is enabled now, because the settings could not be written either ({also:#})"
+            ));
         }
+        e
     })?;
     if let Some(placed) = placed {
         placed.keep();
@@ -354,7 +353,7 @@ fn settle_preferences(config_dir: &Path, id: &str, same: bool) -> Result<bool> {
 }
 
 /// Put `body` at `dir/<id>/extension.toml`, whole or not at all.
-fn write_manifest(dir: &Path, id: &str, body: &[u8]) -> Result<PathBuf> {
+pub(super) fn write_manifest(dir: &Path, id: &str, body: &[u8]) -> Result<PathBuf> {
     let ext_dir = dir.join(id);
     std::fs::create_dir_all(&ext_dir).with_context(|| format!("creating {ext_dir:?}"))?;
     catalog::note_added(&ext_dir, &crate::net::sha256_hex(body))?;
