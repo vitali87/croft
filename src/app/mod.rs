@@ -59,6 +59,7 @@ mod review;
 mod right_click;
 mod runners;
 mod save_restore;
+mod saved_marks;
 mod scm;
 mod screencast;
 mod search;
@@ -2588,6 +2589,20 @@ pub struct App {
     /// saved lines: what the last tab holding them left when it closed
     /// (see [`Self::settle_bookmarks`]).
     closed_bookmarks: std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>,
+    /// The breakpoints of files no tab holds breakpoints for any more, on
+    /// their saved lines (#1049).
+    closed_breakpoints:
+        std::collections::HashMap<PathBuf, Vec<crate::session_state::SavedBreakpoint>>,
+    /// Coalesce rapid edits into one private workspace state write (#1049).
+    marks_save_due: Option<std::time::Instant>,
+    marks_writer: Option<crate::jobs::Job<anyhow::Result<()>>>,
+    /// Hangs up when the last write started is over: a read of the same file
+    /// waits for it.
+    marks_written: Option<std::sync::mpsc::Receiver<()>>,
+    marks_base: saved_marks::MarksBase,
+    early_clears: saved_marks::EarlyClears,
+    /// A debug launch asked for while the saved session was being read.
+    launch_after_marks: Option<saved_marks::ParkedLaunch>,
     /// The tasks backing the open Run Task picker; the picker row `id`
     /// indexes into this list.
     run_tasks: Vec<crate::tasks::Task>,
@@ -4540,6 +4555,13 @@ impl App {
             saved_folders: None,
             saved_session: None,
             closed_bookmarks: std::collections::HashMap::new(),
+            closed_breakpoints: std::collections::HashMap::new(),
+            marks_save_due: None,
+            marks_writer: None,
+            marks_written: None,
+            marks_base: Default::default(),
+            early_clears: Default::default(),
+            launch_after_marks: None,
             run_tasks: Vec::new(),
             last_task: None,
             last_task_root: PathBuf::new(),
@@ -6168,21 +6190,20 @@ pub fn run(
         if let Some((session_path, state)) = handoff {
             let left = app.apply_session_state(&state);
             let folders_saved = app.save_pending_folders();
-            if app.hold_unrestored_tabs(left) {
-                match folders_saved {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(session_path);
-                    }
-                    Err(e) => {
-                        // The tabs are back, so only the layout is still owed.
-                        let _ = state.without_unsaved_text().save(session_path);
-                        app.status = format!(
-                            "Could not save the open folders ({e:#}); the session is kept at {}",
-                            session_path.display()
-                        );
-                    }
+            let held = app.hold_unrestored_tabs(left);
+            let spent = held && folders_saved.is_ok();
+            app.adopt_handoff_marks(session_path.clone(), &state, !spent);
+            if let Err(e) = folders_saved {
+                if held {
+                    // The tabs are back, so only the layout is still owed.
+                    let _ = state.without_unsaved_text().save(session_path);
                 }
-            } else {
+                app.status = format!(
+                    "Could not save the open folders ({e:#}); the session is kept at {}",
+                    session_path.display()
+                );
+            }
+            if !held {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(
                     "Some unsaved xlsx cells could not be restored; the session is kept at {}",
@@ -6426,7 +6447,7 @@ pub fn run(
     // there is no reconnect - the user sees a redraw, not a dropped
     // session. No shell is involved; args are passed as an argv vector.
     if app.pending_reexec {
-        let state = app.capture_session_state();
+        let state = app.capture_handoff();
         let session_path = crate::session_state::handoff_path();
         // Saved once already when the relaunch was armed; this refresh is
         // best-effort, and a failure leaves that copy in place.
@@ -6564,6 +6585,12 @@ impl App {
         };
         if let Some(until) = self.redaction_reveal_until {
             cap(until);
+        }
+        if self.saved_session.is_none()
+            && self.marks_writer.is_none()
+            && let Some(due) = self.marks_save_due
+        {
+            cap(due);
         }
         if let Some(due) = self.next_hot_exit_deadline(now) {
             cap(due);

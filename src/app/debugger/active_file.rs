@@ -322,7 +322,8 @@ impl App {
             self.run_debug.feedback_is_error = true;
             return;
         }
-        self.launch_with_unsaved_saved(Self::run_active_file_now);
+        // No debugger, so it need not wait for the saved breakpoints.
+        self.run_with_unsaved_saved("the launch", Self::run_active_file_now);
     }
 
     pub(in crate::app) fn run_active_file_now(&mut self) {

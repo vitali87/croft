@@ -439,6 +439,10 @@ impl App {
         let mut shell_synced = true;
         let settings = ready.primary.map(|primary| {
             // A late startup session belongs only to the workspace being left.
+            let changed_root = primary.tree.path != self.workspace_root();
+            if changed_root {
+                self.leave_workspace_marks();
+            }
             self.saved_session = None;
             self.saved_folders = None;
             self.fs_watch.seed_folder(&primary.tree, true);
@@ -449,6 +453,9 @@ impl App {
                 &primary.python,
                 sync_terminals,
             );
+            if changed_root {
+                self.read_saved_session(false);
+            }
             // The worker used this exclusion set for the first listing.
             // Applying the settings must not trigger a second, blocking read.
             self.files_exclude

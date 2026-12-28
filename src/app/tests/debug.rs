@@ -364,7 +364,7 @@ fn toggle_inline_values_clears_trailers_on_disable() {
 
 /// A stand-in adapter that writes every request croft sends it to `log`
 /// and never answers, so a test reads exactly what a click asked for.
-fn recording_member(log: &std::path::Path) -> crate::dap::session::DapSession {
+pub(super) fn recording_member(log: &std::path::Path) -> crate::dap::session::DapSession {
     crate::dap::session::DapSession::launch_with(
         "sh",
         &[String::from("-c"), format!("cat > '{}'", log.display())],
@@ -2055,6 +2055,7 @@ fn debugging_a_test_breaks_at_its_last_failure_and_cleans_up_after() {
         Some(true),
         "the assertion's line carries a breakpoint the user never set"
     );
+    assert!(app.capture_session_state().breakpoints.is_empty());
     // The note rides on whichever launch message the user actually sees:
     // setting it as the status here would be overwritten moments later.
     assert!(
@@ -4738,7 +4739,10 @@ fn breakpoints_list_orders_jumps_removes_and_handles_burst_clicks() {
         app.editor.breakpoints[&a].contains(&1),
         "only that one goes"
     );
-    assert!(!app.editor.breakpoint_conditions[&a].contains_key(&3));
+    assert!(
+        !app.editor.breakpoint_conditions.contains_key(&a),
+        "removing the last condition also removes its empty map"
+    );
     assert_eq!(app.run_debug.breakpoints.len(), 2, "the list follows");
 
     // Two `✕` clicks in one burst remove the two drawn rows, not a shifted row.
@@ -5708,7 +5712,8 @@ fn f5_names_a_project_python_older_than_3_14() {
 }
 
 /// Run a minimal pytest module against the active file. Put the stop inside
-/// the user's test because debugpy can exclude site-packages under justMyCode.
+/// the user's test because debugpy can exclude site-packages under justMyCode. The
+/// breakpoint is restored from a closed tab (#1049).
 fn debug_pytest_prefix(select_external: bool) -> String {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
@@ -5726,24 +5731,33 @@ fn debug_pytest_prefix(select_external: bool) -> String {
     let pytest = site.join("pytest");
     std::fs::create_dir_all(&pytest).unwrap();
     std::fs::write(pytest.join("__init__.py"), "").unwrap();
+    let main = pytest.join("__main__.py");
+    // justMyCode skips the venv's site-packages. Stop in the user's
+    // project, exactly where a real test or one of its helpers lives.
     std::fs::write(
-        pytest.join("__main__.py"),
-        "import runpy\nrunpy.run_path('svc/test_app.py')['test_prefix']()\n",
+        &main,
+        "import runpy\nrunpy.run_path('svc/check_prefix.py')\n",
     )
     .unwrap();
+    let helper = svc.join("check_prefix.py");
+    std::fs::write(&helper, "import sys\nprefix = sys.prefix\nprint(prefix)\n").unwrap();
     let test = svc.join("test_app.py");
-    std::fs::write(
-        &test,
-        "def test_prefix():\n    import sys\n    prefix = sys.prefix\n    print(prefix)\n",
-    )
-    .unwrap();
+    std::fs::write(&test, "def test_prefix():\n    assert True\n").unwrap();
+    let mut initial = App::new(root.clone()).unwrap();
+    initial.editor.open_pinned(&helper).unwrap();
+    initial.debug_toggle_breakpoint_line(3);
+    initial.editor.close_tab(0);
+    initial.settle_bookmarks();
+    let state = initial.capture_session_state();
+    drop(initial);
     let mut app = App::new(root.clone()).unwrap();
     if select_external {
         crate::python_env::set_workspace_explicit(&root, Some(external.join("bin/python")));
     }
+    let _ = app.apply_session_state(&state);
     app.editor.open(&test).unwrap();
     app.editor.cursor_row = 1;
-    app.editor.breakpoints.entry(test).or_default().insert(4);
+    assert!(!app.editor.breakpoints.contains_key(&helper));
     app.debug_test_at_cursor();
     let prefix = debug_until_local(&mut app, "prefix", 90);
     let status = app.status.clone();

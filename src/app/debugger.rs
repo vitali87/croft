@@ -77,6 +77,8 @@ pub(super) struct DebugState {
     /// that silently left breakpoints behind would be worse than one that
     /// set none.
     pub(super) temp_breakpoint: Option<(PathBuf, usize)>,
+    /// The text that line is in, once a tab shows the file.
+    pub(super) temp_text: Option<Vec<String>>,
     /// Human-readable note about that breakpoint, folded into whichever
     /// launch message the user actually ends up seeing.
     pub(super) temp_note: Option<String>,
@@ -172,6 +174,7 @@ impl DebugState {
             pause_reason: None,
             revealed_stop: None,
             temp_breakpoint: None,
+            temp_text: None,
             temp_note: None,
             ending_terminals: Vec::new(),
             sessions: Default::default(),

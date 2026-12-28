@@ -252,8 +252,15 @@ impl App {
                     success,
                     variables_ref,
                 } if context == "watch" => {
-                    // A removed expression may still have a reply in flight.
-                    if !self.watch_exprs.contains(&expression) {
+                    // A removed expression may still have a reply in flight,
+                    // and so may one of the workspace this session is from.
+                    let root = self.roots.primary();
+                    let own = self
+                        .debug
+                        .sessions
+                        .focused()
+                        .is_some_and(|s| s.belongs_to(root));
+                    if !own || !self.watch_exprs.contains(&expression) {
                         continue;
                     }
                     // A keyboard preview can outlive its selection when the

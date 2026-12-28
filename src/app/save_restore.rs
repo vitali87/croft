@@ -2,6 +2,7 @@
 //! prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the
 //! launch file.
 
+use super::saved_marks::MarkWrite;
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, confirm_width, draw_confirm};
 
@@ -311,7 +312,9 @@ impl App {
     /// unsaved buffer, a merge editor's Result included, since the
     /// relaunch exits at once and the Result exists nowhere else.
     pub fn capture_session_state(&self) -> crate::session_state::SessionState {
-        self.capture_session_state_with(true)
+        let mut state = self.capture_session_state_with(true);
+        self.carry_marks_onto_handoff(&mut state);
+        state
     }
 
     /// `keep_merge_results` false leaves a merge editor's unsaved Result
@@ -477,24 +480,10 @@ impl App {
             active_tab = i;
         }
         crate::session_state::SessionState {
-            workspace_root: self.workspace_root().to_path_buf(),
             tabs,
             active_tab,
-            sidebar_view: sidebar_view_label(self.sidebar_view).to_string(),
-            sidebar_width: self.sidebar_width,
-            terminal_height: self.terminal_height,
-            focus_editor: self.focus == Pane::Editor,
             explorer: self.folders_to_save(),
-            // A path that is not UTF-8 cannot be a JSON key, and one such
-            // mark would fail the whole save.
-            bookmarks: self
-                .all_bookmarks()
-                .into_iter()
-                .filter(|(path, _)| path.to_str().is_some())
-                .collect(),
-            // Filled by the clean-exit save, the one a later launch may
-            // find the files changed since.
-            bookmark_text: std::collections::HashMap::new(),
+            ..self.capture_marks()
         }
     }
 
@@ -527,6 +516,7 @@ impl App {
         // Every tab is its own editor with its own marks: hand each the saved
         // set once its file is open, trimmed to the lines the file still has.
         self.restore_bookmarks_everywhere(&state.bookmarks);
+        self.restore_debug_marks(state);
         // A missing tab before the active one shifts its index. Prefer
         // the identity of the saved file when it is still present.
         let active = state
@@ -572,69 +562,51 @@ impl App {
         let Some(file) = self.saved_session_path() else {
             return Ok(());
         };
-        // A tab closed since the last tick still holds the only copy of
-        // its file's marks.
+        // Finish an earlier checkpoint first, so its older marks cannot
+        // overwrite the session after a quick edit and quit.
+        self.finish_marks_writer();
+        self.marks_save_due = None;
         self.settle_bookmarks();
-        let mut state = self
+        let state = self
             .capture_session_state_with(false)
             .without_unsaved_text();
-        // A clean exit throws unsaved edits away (the prompt asked first),
-        // and the next launch opens the file as it is on disk: a mark that
-        // moved with those edits goes back to its line there. Each mark on
-        // an open file also keeps what its line reads there, for a launch
-        // that finds the file changed since (see
-        // `SessionState::relocate_bookmarks_on_disk`).
-        for (path, set) in state.bookmarks.iter_mut() {
-            let Some(source) = self
-                .bookmark_source(path)
-                .filter(|s| s.path.as_deref() == Some(path.as_path()))
-            else {
-                continue;
-            };
-            let disk;
-            let lines: &[String] = if source.dirty {
-                let Ok(bytes) = std::fs::read(path) else {
-                    continue;
-                };
-                // Decoded as the tab decoded it, or a UTF-16 file matches no
-                // line of its buffer.
-                let (text, _, _) = source.encoding.decode(&bytes);
-                disk = crate::widgets::editor::split_into_lines(&text);
-                *set = crate::widgets::editor::carry_marks(set, &source.lines, &disk);
-                &disk
-            } else {
-                &source.lines
-            };
-            let text = set
-                .iter()
-                .filter_map(|&line| Some((line, lines.get(line.checked_sub(1)?)?.clone())))
-                .collect();
-            state.bookmark_text.insert(path.clone(), text);
-        }
-        state.bookmarks.retain(|_, set| !set.is_empty());
-        state
-            .bookmark_text
-            .retain(|path, _| state.bookmarks.contains_key(path));
-        state.save(&file)
+        // Quit before the saved tabs came back: they are still the ones to
+        // reopen, not the blank one shown meanwhile.
+        let unread = matches!(self.saved_session, Some((_, true)));
+        let how = if unread && self.editor.is_blank_initial() {
+            MarkWrite::Marks
+        } else {
+            MarkWrite::Session
+        };
+        self.mark_snapshot(state).save(&file, how)
     }
 
     /// Read the session the last clean exit saved on a thread of its own,
     /// once the first frame is up, for [`Self::poll_saved_session`] to
-    /// apply. `tabs` false brings back only its bookmarks (hot exit
+    /// apply. `tabs` false brings back only marks and watches (hot exit
     /// restored the tabs). A file saved for another workspace is ignored,
     /// and so is a missing one: the first launch has none. The file stays,
     /// so a crash before the next clean exit still has it.
     pub(super) fn read_saved_session(&mut self, tabs: bool) {
-        let Some(path) = self.saved_session_path() else {
+        let Some(dir) = self.session_dir.clone() else {
             return;
         };
         let root = self.workspace_root().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
+        // Back in a workspace just left, its marks may still be on their way
+        // to the file. A later read waits for this one, and so for them too.
+        let (over, wait_over) = std::sync::mpsc::channel::<()>();
+        let written = self.marks_written.replace(wait_over);
         crate::startup_gate::spawn_after_first_frame(move || {
+            if let Some(written) = written {
+                let _ = written.recv();
+            }
+            drop(over);
+            let path = crate::session_state::saved_path(&dir, &root);
             if let Ok(mut state) = crate::session_state::SessionState::load(&path)
                 && state.is_of(&root)
             {
-                state.relocate_bookmarks_on_disk();
+                state.relocate_marks_on_disk();
                 let _ = tx.send(state);
             }
         });
@@ -653,29 +625,45 @@ impl App {
         let Some((rx, tabs)) = self.saved_session.as_ref() else {
             return false;
         };
-        let state = match rx.try_recv() {
+        let mut state = match rx.try_recv() {
             Ok(state) => state,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.saved_session = None;
-                return false;
+                self.early_clears = Default::default();
+                return self.launch_with_marks_read();
             }
         };
         let tabs = *tabs;
         self.saved_session = None;
+        self.settle_marks_base(&mut state);
         let restore = tabs && self.editor.is_blank_initial();
+        let mut early = self.take_early_marks();
         if restore && !state.tabs.is_empty() {
             // No unsaved text, so nothing is left over to keep.
             let _ = self.apply_session_state(&state);
             self.sync_open_file_poll_mtime();
+            // The blank tab was replaced, and held none.
+            early.tabs.clear();
         } else {
             if restore {
                 // An Explorer-only session has no tabs to reopen.
                 self.queue_saved_folders(&state.explorer);
             }
             self.restore_bookmarks_everywhere(&state.bookmarks);
-            self.carry_saved_marks_onto_unsaved_tabs(&state.bookmarks);
+            self.restore_debug_marks(&state);
+            self.carry_saved_marks_onto_unsaved_tabs(&state.bookmarks, &state.breakpoints);
         }
+        self.add_early_marks(early);
+        self.launch_with_marks_read();
+        true
+    }
+
+    fn launch_with_marks_read(&mut self) -> bool {
+        let Some(launch) = self.launch_after_marks.take() else {
+            return false;
+        };
+        launch(self);
         true
     }
 
@@ -706,12 +694,15 @@ impl App {
         let Some(path) = self.saved_session_path() else {
             return Ok(());
         };
+        // The marks go into the same file, from other crofts too.
+        let _turn = crate::session_state::hold_for_update(&path)?;
         let mut state = crate::session_state::SessionState::load(&path)
             .ok()
             .filter(|state| state.is_of(self.workspace_root()))
             .unwrap_or_else(|| {
                 self.capture_session_state_with(false)
                     .without_unsaved_text()
+                    .without_marks()
             });
         state.explorer = self.folders_to_save();
         state.save(&path)
@@ -783,6 +774,10 @@ impl App {
     pub(super) fn carry_saved_marks_onto_unsaved_tabs(
         &mut self,
         marks: &std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>,
+        breakpoints: &std::collections::HashMap<
+            PathBuf,
+            Vec<crate::session_state::SavedBreakpoint>,
+        >,
     ) {
         let in_splits = self
             .editor_layout
@@ -792,16 +787,24 @@ impl App {
             let Some(path) = ed.path.clone().filter(|_| ed.dirty) else {
                 continue;
             };
-            let Some(set) = marks.get(&path) else {
+            let set = marks.get(&path);
+            let bps = breakpoints.get(&path);
+            if set.is_none() && bps.is_none() {
                 continue;
-            };
-            let Ok(bytes) = std::fs::read(&path) else {
+            }
+            let Ok(bytes) = crate::widgets::editor::read_regular_text_bytes(&path) else {
                 continue;
             };
             let (text, _, _) = ed.encoding.decode(&bytes);
             let disk = crate::widgets::editor::split_into_lines(&text);
-            let carried = crate::widgets::editor::carry_marks(set, &disk, &ed.lines);
-            ed.adopt_bookmarks(&path, Some(&carried));
+            if let Some(set) = set {
+                let carried = crate::widgets::editor::carry_marks(set, &disk, &ed.lines);
+                ed.adopt_bookmarks(&path, Some(&carried));
+            }
+            if let Some(bps) = bps {
+                let carried = crate::widgets::editor::carry_breakpoints(bps, &disk, &ed.lines);
+                ed.adopt_breakpoints(&path, &carried);
+            }
         }
     }
 

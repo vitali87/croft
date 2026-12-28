@@ -347,6 +347,9 @@ pub struct DapSession {
     /// allocating the PTY and the program opening its standard streams.
     /// Dropping the debug session releases the lease, including on failure.
     pub terminal_slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
+    /// The primary root of the workspace it was started in. Marks and watch
+    /// expressions of any other never reach it (#1049).
+    pub workspace: Option<PathBuf>,
     /// Run Without Debugging (#1404): launched with DAP `noDebug: true`, so
     /// no line, function, data or exception breakpoints are pushed.
     pub no_debug: bool,

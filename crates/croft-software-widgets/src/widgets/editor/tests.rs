@@ -21729,3 +21729,24 @@ fn a_picked_language_outlasts_a_reload_and_save_as() {
     assert_eq!(e.language(), Some(LangKind::Python));
     assert!(!e.language_picked_by_hand());
 }
+
+/// #1049: unsaved text goes to disk line numbers, but never onto code the
+/// breakpoint was not set on.
+#[test]
+fn breakpoints_go_onto_the_disk_only_where_their_code_is() {
+    let lines = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+    let bp = |line| crate::session_state::SavedBreakpoint {
+        line,
+        ..Default::default()
+    };
+    let onto = |line: usize, buffer: &str, disk: &str| {
+        breakpoints_onto_disk(&[bp(line)], &lines(buffer), &lines(disk))
+            .first()
+            .map(|bp| bp.line)
+    };
+    assert_eq!(onto(2, "a edited c", "a b c"), Some(2), "edited in place");
+    assert_eq!(onto(3, "new a b c", "a b c"), Some(2), "moved");
+    assert_eq!(onto(1, "edited", "a"), Some(1), "the only line");
+    assert_eq!(onto(2, "x y z", "a b c"), None, "all of it is other code");
+    assert_eq!(onto(1, "x y z", "a b c"), None, "nor at an end of the file");
+}

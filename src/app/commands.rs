@@ -1472,6 +1472,8 @@ impl App {
             Cmd::DebugClearWatch => {
                 let n = self.watch_exprs.len();
                 self.watch_exprs.clear();
+                self.early_clears.watches = self.saved_session.is_some();
+                self.schedule_marks_save();
                 self.watch_vals.clear();
                 self.watch_refs.clear();
                 self.watch_expanded.clear();

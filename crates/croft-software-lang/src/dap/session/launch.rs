@@ -264,11 +264,17 @@ impl DapSession {
             child_polled: 0,
             child_gets_terminal: false,
             terminal_slave: None,
+            workspace: None,
             no_debug: false,
             skip_pytest_system_exit: false,
             pending_pytest_exception_stop: None,
             build_dir: None,
         }
+    }
+
+    /// Whether it was started in the workspace of `root`.
+    pub fn belongs_to(&self, root: &Path) -> bool {
+        self.workspace.as_deref().is_none_or(|own| own == root)
     }
 
     /// Ask the adapter to disconnect and terminate the debuggee. Sent to both the
