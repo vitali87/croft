@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::session_state::dirs_cache_croft;
+use crate::paths::dirs_cache_croft;
 
 /// Directory holding one `<hash>.sock` dtach control socket per persistent
 /// workspace, each with a `<hash>.json` sidecar recording which workspace it
@@ -152,7 +152,7 @@ fn publish_legacy_pair_record(legacy: &Path, path: &Path) {
     // Another window may save a new record (including --off) after the
     // initial existence check. Publish without replacement on every volume.
     if let Ok(bytes) = std::fs::read(legacy)
-        && crate::session_state::create_private_atomically(path, &bytes).is_ok()
+        && crate::private_file::create_private_atomically(path, &bytes).is_ok()
     {
         let _ = std::fs::remove_file(legacy);
     }
@@ -168,7 +168,7 @@ fn a_new_pair_record_wins_even_after_migration_started() {
     assert_eq!(std::fs::read(&path).unwrap(), b"enabled");
     assert!(!legacy.exists());
     std::fs::write(&legacy, b"enabled").unwrap();
-    crate::session_state::write_private_atomically(&path, b"disabled").unwrap();
+    crate::private_file::write_private_atomically(&path, b"disabled").unwrap();
     publish_legacy_pair_record(&legacy, &path);
     assert_eq!(std::fs::read(&path).unwrap(), b"disabled");
     assert_eq!(std::fs::read(&legacy).unwrap(), b"enabled");
@@ -348,7 +348,7 @@ pub fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> {
         (u64::from(std::process::id()) << 32)
             | (WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff_ffff),
     );
-    crate::session_state::write_private_atomically(path, v.to_string().as_bytes())
+    crate::private_file::write_private_atomically(path, v.to_string().as_bytes())
 }
 
 pub fn read_pair_record(path: &Path) -> Option<PairRecord> {

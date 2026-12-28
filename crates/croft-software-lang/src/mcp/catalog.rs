@@ -162,7 +162,7 @@ mod tests {
         assert!(!bundled_ids().contains("codeql"));
         assert!(!is_catalog_entry("codeql"));
         let cache = tempfile::tempdir().unwrap();
-        let _cache = crate::session_state::CacheDirForThisTestThread::set(cache.path());
+        let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
         crate::mcp::registry_index::cache_index_for_test(&[CODEQL_MANIFEST]);
         let dir = tempfile::tempdir().unwrap();
         let offered = |dir: &Path| {

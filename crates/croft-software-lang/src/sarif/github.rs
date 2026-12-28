@@ -77,20 +77,6 @@ fn with_ref(mut url: String, git_ref: Option<&str>) -> String {
     url
 }
 
-/// Whether croft loads GitHub code scanning results by itself (#577): the
-/// `code_scanning` setting. `On` loads the current branch's analyses, and
-/// again whenever the branch changes; `Prompt` says they are there and
-/// waits for "SARIF: Load Code Scanning Results"; `Off` (the default) never
-/// calls GitHub unasked.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CodeScanningMode {
-    #[default]
-    Off,
-    On,
-    Prompt,
-}
-
 /// The analyses to load for a checkout (#577): those at the nearest
 /// scanned commit, walking `history` (the local first-parent history, HEAD
 /// first), newest per tool and category. When none of the history was
@@ -349,11 +335,6 @@ mod tests {
                 .iter()
                 .all(|a| a.id != 5)
         );
-        assert_eq!(
-            serde_json::from_str::<CodeScanningMode>("\"prompt\"").unwrap(),
-            CodeScanningMode::Prompt
-        );
-        assert_eq!(CodeScanningMode::default(), CodeScanningMode::Off);
     }
 
     const ANALYSES: &str = r#"[

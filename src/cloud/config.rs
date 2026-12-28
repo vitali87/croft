@@ -188,7 +188,7 @@ fn daemon_lock_path_for(
 /// Path to the daemon single-instance lock file, scoped to the active cloud
 /// config profile so separate `CROFT_CLOUD_CONFIG` profiles do not collide.
 pub fn daemon_lock_path() -> PathBuf {
-    let dir = crate::session_state::dirs_cache_croft();
+    let dir = crate::paths::dirs_cache_croft();
     let custom = std::env::var_os("CROFT_CLOUD_CONFIG")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);

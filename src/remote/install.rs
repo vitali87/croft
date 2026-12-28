@@ -109,7 +109,7 @@ pub(super) fn try_prebuilt_install(
         return Ok(false);
     };
     let version = env!("CARGO_PKG_VERSION");
-    let cache = crate::session_state::dirs_cache_croft().join("prebuilt");
+    let cache = crate::paths::dirs_cache_croft().join("prebuilt");
     let binary = match crate::remote_prebuilt::prepare(
         version,
         triple,

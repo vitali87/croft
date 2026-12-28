@@ -81,7 +81,7 @@ pub(super) fn source_sync_tar_members(source: &Path) -> Vec<&'static str> {
 }
 
 pub(super) fn source_sync_rsync_command(
-    lane: &crate::remote_bulk::BulkLane,
+    lane: &crate::remote::bulk::BulkLane,
     interactive_socket: &Path,
     source_arg: &std::ffi::OsStr,
     dest: &str,

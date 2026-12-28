@@ -73,6 +73,7 @@ pub mod output;
 pub mod packed_lines;
 pub mod paths;
 pub mod permalink;
+pub mod private_file;
 pub mod proc;
 pub mod profiles;
 pub mod program_status;

@@ -115,6 +115,61 @@ pub fn croft_cache_dir() -> PathBuf {
     home.join(".cache").join("croft")
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// Where `dirs_cache_croft` points for the current test thread only.
+    pub static CACHE_DIR_FOR_THIS_TEST_THREAD: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Points `dirs_cache_croft` at a dir on this test thread until dropped.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct CacheDirForThisTestThread;
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl CacheDirForThisTestThread {
+    pub fn set(dir: &Path) -> Self {
+        CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
+        Self
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for CacheDirForThisTestThread {
+    fn drop(&mut self) {
+        CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| *d.borrow_mut() = None);
+    }
+}
+
+pub fn dirs_cache_croft() -> PathBuf {
+    // A test that redirects croft's cache must not reach the real one. The
+    // redirect is per thread so tests running alongside keep their own.
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(dir) = CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| d.borrow().clone()) {
+        return dir;
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".cache").join("croft")
+}
+
+pub fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The directory under `dir` holding the backups of the workspace at
+/// `root`: named for a digest of its canonical path, so the name is the
+/// same across runs and croft versions, and two workspaces never share one.
+pub fn workspace_dir(dir: &Path, root: &Path) -> PathBuf {
+    use sha2::Digest;
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(canonical(root).to_string_lossy().as_bytes())
+    );
+    dir.join(&digest[..16])
+}
+
 /// 128-bit CSPRNG hex nonce for unpredictable per-session scratch paths.
 pub fn random_hex_nonce() -> String {
     use ring::rand::{SecureRandom as _, SystemRandom};

@@ -428,7 +428,7 @@ impl Editor {
                     .or_else(|| {
                         crate::file_encoding::declared_for(
                             path,
-                            &crate::editorconfig::for_file(path),
+                            crate::editorconfig::for_file(path).charset,
                         )
                         .map(|c| c.encoding)
                     })
@@ -581,7 +581,7 @@ impl Editor {
         let editorconfig = crate::editorconfig::for_file(path);
         let declared = sniffed
             .is_none()
-            .then(|| crate::file_encoding::declared_for(path, &editorconfig))
+            .then(|| crate::file_encoding::declared_for(path, editorconfig.charset))
             .flatten();
         let enc = sniffed
             .map(|(e, _)| e)

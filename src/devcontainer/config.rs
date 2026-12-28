@@ -177,7 +177,7 @@ fn install_into(
         }
     }
     if state != before {
-        crate::session_state::write_private_atomically(cache, &serde_json::to_vec(&state)?)?;
+        crate::private_file::write_private_atomically(cache, &serde_json::to_vec(&state)?)?;
     }
     Ok(())
 }
@@ -239,7 +239,7 @@ fn install_one(
         Plan::Push => {
             if remote.is_none() {
                 if let Err(err) =
-                    crate::session_state::create_private_atomically(path, text.as_bytes())
+                    crate::private_file::create_private_atomically(path, text.as_bytes())
                 {
                     if err
                         .downcast_ref::<std::io::Error>()
@@ -250,7 +250,7 @@ fn install_one(
                     return Err(err);
                 }
             } else {
-                crate::session_state::write_private_atomically(path, text.as_bytes())?;
+                crate::private_file::write_private_atomically(path, text.as_bytes())?;
             }
             step(&format!("synced {}", path.display()));
         }

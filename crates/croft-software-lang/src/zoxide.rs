@@ -33,7 +33,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::lsp::log_file;
+use crate::log_file;
 
 mod installer;
 

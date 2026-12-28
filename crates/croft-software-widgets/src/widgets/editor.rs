@@ -57,10 +57,9 @@ mod undo;
 mod viewers;
 mod wrap;
 use crate::ansi_text::ansi_color_to_tui;
+pub use crate::editorconfig::read_text_for_listing;
 use crate::file_encoding::{MAX_FILE_BYTES, is_binary};
-pub use crate::file_encoding::{
-    read_regular_text_bytes, read_regular_text_file, read_text_for_listing,
-};
+pub use crate::file_encoding::{read_regular_text_bytes, read_regular_text_file};
 pub use crate::prefs::IndentPrefs;
 use crate::text_edit::{
     apply_char_span_edits, char_byte, char_span_edits, map_through_span_edits,

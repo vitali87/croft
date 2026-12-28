@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::paths::{canonical, workspace_dir};
 use crate::session_state::OpenTabState;
 
 /// One unsaved buffer: the tab as the update relaunch carries it (path,
@@ -46,7 +47,7 @@ impl Backup {
     /// the middle leaves the previous backup rather than half of this one.
     pub fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string(self).context("serializing the hot-exit backup")?;
-        crate::session_state::write_private_atomically(path, json.as_bytes())
+        crate::private_file::write_private_atomically(path, json.as_bytes())
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -60,22 +61,6 @@ impl Backup {
     pub fn is_of(&self, root: &Path) -> bool {
         canonical(&self.workspace_root) == canonical(root)
     }
-}
-
-pub fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// The directory under `dir` holding the backups of the workspace at
-/// `root`: named for a digest of its canonical path, so the name is the
-/// same across runs and croft versions, and two workspaces never share one.
-pub fn workspace_dir(dir: &Path, root: &Path) -> PathBuf {
-    use sha2::Digest;
-    let digest = format!(
-        "{:x}",
-        sha2::Sha256::digest(canonical(root).to_string_lossy().as_bytes())
-    );
-    dir.join(&digest[..16])
 }
 
 /// How long a backup that cannot be read is kept, reported at each launch
@@ -317,7 +302,7 @@ pub fn move_tree(old: &Path, new: &Path, stays: &dyn Fn(&Path) -> bool) {
 /// launch would take for the newer copy and delete the intact source for.
 fn copy_privately(from: &Path, to: &Path) -> bool {
     std::fs::read(from)
-        .is_ok_and(|bytes| crate::session_state::write_private_atomically(to, &bytes).is_ok())
+        .is_ok_and(|bytes| crate::private_file::write_private_atomically(to, &bytes).is_ok())
 }
 
 #[cfg(test)]
@@ -548,7 +533,7 @@ mod tests {
         let old = cache.path().join("hot-exit");
         let new = state.path().join("hot-exit");
         let file = old.join("0123456789abcdef").join("42-7.json");
-        crate::session_state::write_private_atomically(&file, b"{\"unsaved\":1}").unwrap();
+        crate::private_file::write_private_atomically(&file, b"{\"unsaved\":1}").unwrap();
 
         move_tree(&old, &new, &|_| false);
         let moved = new.join("0123456789abcdef").join("42-7.json");

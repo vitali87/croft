@@ -547,7 +547,7 @@ fn store_interpreter(
     if body.len() > LIMIT {
         return Err(std::io::Error::other("too many saved interpreters"));
     }
-    crate::session_state::write_private_atomically(store_path, &body)
+    crate::private_file::write_private_atomically(store_path, &body)
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 

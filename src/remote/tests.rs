@@ -163,7 +163,7 @@ fn an_install_inside_croft_places_the_prebuilt_off_the_terminal() {
         socket_dir: bin.path().to_path_buf(),
         socket_path: bin.path().join("ctl"),
     };
-    let lane = crate::remote_bulk::BulkLane::new(crate::remote_bulk::LaneMode::SharedMux, 0);
+    let lane = crate::remote::bulk::BulkLane::new(crate::remote::bulk::LaneMode::SharedMux, 0);
     // Each stand-in also says it ran: that line must reach the install log,
     // not croft's terminal.
     for name in ["ssh", "rsync"] {
@@ -1024,7 +1024,7 @@ fn lost_session_release_resets_every_takeover_mode_screen_and_colors() {
     assert!(release.ends_with("\x1b7\x1b[?1049l"), "{release:?}");
     assert!(kitty < release.len() - "\x1b7\x1b[?1049l".len());
     assert!(
-        release.contains(crate::app::reset_host_colors_seq()),
+        release.contains(crate::host_colors::reset_host_colors_seq()),
         "{release:?}"
     );
 
@@ -1266,8 +1266,8 @@ fn ship_file_rsync_respects_bulk_lane_throttling_and_excludes_config_json() {
             .expect("rsync must use an explicit -e remote shell")
     };
 
-    let dedicated = crate::remote_bulk::BulkLane::new(
-        crate::remote_bulk::LaneMode::Dedicated {
+    let dedicated = crate::remote::bulk::BulkLane::new(
+        crate::remote::bulk::LaneMode::Dedicated {
             socket_path: PathBuf::from("/tmp/bulk/ctl"),
         },
         512,
@@ -1300,7 +1300,7 @@ fn ship_file_rsync_respects_bulk_lane_throttling_and_excludes_config_json() {
         "the file must land in the remote's config dir, got {cfg_args:?}"
     );
 
-    let shared = crate::remote_bulk::BulkLane::new(crate::remote_bulk::LaneMode::SharedMux, 300);
+    let shared = crate::remote::bulk::BulkLane::new(crate::remote::bulk::LaneMode::SharedMux, 300);
     let shared_args = args_of(&ship_file_rsync_command(
         &shared,
         Path::new("/tmp/interactive/ctl"),
@@ -1331,8 +1331,8 @@ fn ship_file_rsync_respects_bulk_lane_throttling_and_excludes_config_json() {
 /// which runs rsync for real; this guarantees the allow-list reaches the command.
 #[test]
 fn source_sync_honors_the_bulk_lane_and_allow_lists_the_build_inputs() {
-    let lane = crate::remote_bulk::BulkLane::new(
-        crate::remote_bulk::LaneMode::Dedicated {
+    let lane = crate::remote::bulk::BulkLane::new(
+        crate::remote::bulk::LaneMode::Dedicated {
             socket_path: PathBuf::from("/tmp/bulk/ctl"),
         },
         700,

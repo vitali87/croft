@@ -528,7 +528,7 @@ fn codeql_is_added_from_the_index_and_uninstalled_back_to_it() {
         );
 
         let cache = tempfile::tempdir().unwrap();
-        let _cache = crate::session_state::CacheDirForThisTestThread::set(cache.path());
+        let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
         crate::mcp::registry_index::cache_index_for_test(&[
             crate::mcp::registry_index::CODEQL_MANIFEST,
         ]);

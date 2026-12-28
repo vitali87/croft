@@ -574,7 +574,7 @@ impl App {
         }
         self.drift_probe = Some(crate::update_watch::DriftProbe::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
-            String::from(crate::cli::git_hash_full()),
+            String::from(crate::build_commit::git_hash_full()),
         ));
     }
 
@@ -692,7 +692,7 @@ impl App {
         };
         self.status = format!(
             "This croft was built at {}, but its repo is now at {current} - press {UPDATE_CROFT_CHORD} to rebuild & reinstall in the background",
-            crate::cli::git_hash(),
+            crate::build_commit::git_hash(),
         );
         self.local_drift = Some(current);
         true
@@ -1629,12 +1629,6 @@ pub(super) fn set_session_bg_srgb_seq(rgb: (u8, u8, u8)) -> String {
     )
 }
 
-/// Revert the iTerm2 session bg to the user's profile default. Emitted on
-/// exit so the user's shell doesn't inherit croft's forced bg colour.
-pub(crate) fn reset_session_bg_seq() -> String {
-    String::from("\x1b]1337;SetColors=bg=default\x07")
-}
-
 /// Standard dynamic-color OSCs setting the HOST terminal's default
 /// background (OSC 11) and foreground (OSC 10) to the theme's. iTerm2 gets
 /// its proprietary sRGB variant on top, but this portable pair is what
@@ -1669,12 +1663,6 @@ pub(crate) fn reattach_reassert_seq(theme: crate::theme::Theme) -> Vec<u8> {
     let mut seq = mode_reassert_seq();
     seq.extend_from_slice(theme_host_colors_seq(theme).as_bytes());
     seq
-}
-
-/// Reset the host terminal's default foreground and background to its own
-/// configuration (OSC 110/111), undoing [`host_colors_seq`] on exit.
-pub(crate) fn reset_host_colors_seq() -> &'static str {
-    "\x1b]110\x07\x1b]111\x07"
 }
 
 pub(super) fn build_title(workspace: &std::path::Path) -> String {

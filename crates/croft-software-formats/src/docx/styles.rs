@@ -1,7 +1,8 @@
 //! Resolve Word and OpenDocument styles for the Markdown preview. Read the
 //! style tables once. A paragraph keeps only its resolved properties.
 
-use super::{NORMALIZE_XML_VERSION, md_escape};
+use super::NORMALIZE_XML_VERSION;
+use crate::doc_markdown::md_escape;
 use quick_xml::{
     Decoder, Reader,
     events::{BytesStart, Event},

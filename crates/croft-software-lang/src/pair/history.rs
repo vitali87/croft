@@ -89,7 +89,7 @@ fn import_legacy_history(legacy: &Path, current: &Path, server: &str, source: &s
     let mut bytes = Vec::new();
     if old.read_to_end(&mut bytes).is_ok()
         && serde_json::from_slice::<Vec<Value>>(&bytes).is_ok()
-        && crate::session_state::create_private_atomically(current, &bytes).is_ok()
+        && crate::private_file::create_private_atomically(current, &bytes).is_ok()
     {
         let _ = std::fs::remove_file(legacy);
     }
@@ -125,7 +125,7 @@ fn clear_local(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         private_dir(parent);
     }
-    crate::session_state::write_private_atomically(path, b"[]").map_err(std::io::Error::other)
+    crate::private_file::write_private_atomically(path, b"[]").map_err(std::io::Error::other)
 }
 
 #[test]

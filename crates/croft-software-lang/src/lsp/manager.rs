@@ -25,9 +25,9 @@ use lsp_types::{
 };
 use tokio::sync::{Mutex as TokioMutex, mpsc as tokio_mpsc, oneshot};
 
+use crate::log_file;
 use crate::lsp::client::LspClient;
 use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::log_file;
 use crate::lsp::registry::ServerRegistry;
 use crate::lsp::runtime::LspRuntime;
 use crate::text_edit::TextSpanEdit;

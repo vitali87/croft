@@ -229,7 +229,7 @@ pub(super) fn push_over_bulk_lane(
         return all_failed();
     };
     let mut state = crate::config_sync::SyncState::load(state_path);
-    let bulk = crate::remote_bulk::establish(host, socket, |_| {});
+    let bulk = crate::remote::bulk::establish(host, socket, |_| {});
     let mut result = PushResult::default();
     for (syncable, local) in files {
         let Ok(bytes) = std::fs::read(local) else {

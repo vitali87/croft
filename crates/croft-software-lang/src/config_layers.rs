@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::layer_file::PLATFORM_KEYS;
 use crate::prefs::Prefs;
 
 /// Which layer a value came from, for provenance display in the settings hub.
@@ -230,8 +231,6 @@ pub fn current_platform() -> &'static str {
         "linux"
     }
 }
-
-pub const PLATFORM_KEYS: &[&str] = &["macos", "linux", "android"];
 
 /// Testable core: explicit user config dir and platform, with the
 /// machine-local layer in the same dir, as when no profile is active.

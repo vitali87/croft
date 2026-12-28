@@ -85,7 +85,7 @@ fn uses(root: &Path) -> BTreeSet<(String, String)> {
 }
 
 /// Every `.rs` file under `dir`.
-fn rust_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -122,7 +122,7 @@ fn widget_paths(after_crate: &str) -> Vec<String> {
 /// The paths of the use tree at the start of `s`, and how many bytes it
 /// takes: a name (with its `as` alias, if any), a name followed by `::` and
 /// a tree, or a `{…}` group.
-fn use_tree(s: &str) -> (Vec<String>, usize) {
+pub(crate) fn use_tree(s: &str) -> (Vec<String>, usize) {
     let trimmed = s.trim_start();
     let lead = s.len() - trimmed.len();
     if let Some(group) = trimmed.strip_prefix('{') {

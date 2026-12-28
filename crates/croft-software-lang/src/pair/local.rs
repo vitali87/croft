@@ -398,6 +398,19 @@ pub fn session_id() -> &'static str {
     })
 }
 
+/// Strip userinfo, query, and fragment from `base_url` before naming the
+/// endpoint in a user-facing error message (#1045, #1927).
+pub fn safe_endpoint(base_url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(base_url) else {
+        return String::from("(invalid endpoint)");
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.as_str().trim_end_matches('/').to_string()
+}
+
 /// Whether the credential may travel to `base_url`: https anywhere, http
 /// only to a loopback host. A real URL parse, not a string scan - the
 /// authority's userinfo made `http://localhost:pass@evil.example` read as
@@ -532,7 +545,7 @@ fn stream_turn_with(
     }
     let configured = base_url;
     let base_url = plan.base_url.as_str();
-    let endpoint = crate::inline_complete::safe_endpoint(base_url);
+    let endpoint = crate::pair::local::safe_endpoint(base_url);
     // The chosen wire can have a different base from discovery. Select
     // the proxy for the actual endpoint, before sending credentials.
     // Keep the per-request turn deadline below and surface error bodies.
@@ -1191,13 +1204,26 @@ fn emit_thinking(
     }
     let sink = state.lock().unwrap().events.clone();
     if let Some(tx) = sink {
-        let _ = tx.send(crate::pair_host::PairEvent::Thinking(thinking.to_string()));
+        let _ = tx.send(crate::pair::PairEvent::Thinking(thinking.to_string()));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_endpoint_keeps_host_and_strips_credentials() {
+        assert_eq!(
+            safe_endpoint("http://localhost:11434/"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            safe_endpoint("https://user:secret@proxy.example.com:8443/v1?key=abc#frag"),
+            "https://proxy.example.com:8443/v1"
+        );
+        assert_eq!(safe_endpoint("not-a-url"), "(invalid endpoint)");
+    }
 
     #[test]
     fn a_model_route_must_not_downgrade_the_prompt_to_http() {
