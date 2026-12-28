@@ -250,10 +250,9 @@ fn a_file_changed_while_it_is_opened_is_read_again() {
     assert!(app.reload_open_file_after_external_change());
     app.drain_table_asks();
     app.table_asks[0].stamp = None;
-    let first = app.table_asks[0].id;
     crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "one more", || {
         app.drain_table_asks();
-        app.table_asks.first().is_none_or(|a| a.id != first)
+        app.table_asks.first().is_none_or(|a| a.stamp.is_some())
     });
     assert_eq!(app.table_asks.len(), 1, "asked once more");
     settle(&mut app);

@@ -20,7 +20,7 @@ use crate::widgets::editor::Editor;
 /// One question a program is answering.
 pub(super) struct TableAsk {
     /// What the tab that asked knows it by; opening a file has no tab yet.
-    pub(super) id: u64,
+    id: u64,
     path: PathBuf,
     /// The viewer asked, `<extension id>/<viewer id>`.
     key: String,
