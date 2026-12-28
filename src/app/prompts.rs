@@ -845,13 +845,12 @@ impl App {
                 // The session grant first, so the open passes the gate; the
                 // prefs write after, so a failure it reports is the status
                 // the user is left with rather than one the open overwrote.
-                self.consented_extensions.insert(viewer.ext_id.clone());
-                // Its manifest was replaced while the prompt was up: the open
-                // asks about the new one, and nothing is allowed yet.
-                let allowed = self.has_extension_consent(&viewer.ext_id, &viewer.manifest_sha256);
+                // When its manifest was replaced while the prompt was up, the
+                // open asks about the new one, and nothing is allowed yet.
+                let allowed = self.grant_asked_consent(&viewer.ext_id, &viewer.manifest_sha256);
                 self.open_in_viewer(&viewer, &path);
                 if allowed {
-                    self.persist_extension_consent(&viewer.ext_id);
+                    self.persist_extension_consent(&viewer.ext_id, &viewer.manifest_sha256);
                 }
             }
             InputPurpose::McpConsent { command_id } => {
@@ -869,14 +868,12 @@ impl App {
                     &self.disabled_extensions,
                     &command_id,
                 );
-                if let Some(resolved) = &resolved {
-                    let ext_id = &resolved.ext_id;
-                    self.consented_extensions.insert(ext_id.clone());
-                    // As for a viewer above: replaced meanwhile, the run
-                    // below asks again.
-                    if self.has_extension_consent(ext_id, &resolved.manifest_sha256) {
-                        self.persist_extension_consent(ext_id);
-                    }
+                // As for a viewer above: when the command is another one now, in
+                // this extension or a different one, the run below asks again.
+                if let Some(resolved) = &resolved
+                    && self.grant_asked_consent(&resolved.ext_id, &resolved.manifest_sha256)
+                {
+                    self.persist_extension_consent(&resolved.ext_id, &resolved.manifest_sha256);
                 }
                 self.run_extension_command(&command_id);
             }

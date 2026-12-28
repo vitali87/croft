@@ -67,6 +67,27 @@ fn a_replaced_manifest_asks_for_consent_again() {
     replace("/bin/second");
     app.submit_input_prompt();
     assert!(asks_for_consent(&app) && title(&app).contains("/bin/second"));
+
+    // The command is another extension's by the time of the answer, one the
+    // user was asked about before and did not allow.
+    let taker = croft.join("extensions/taker");
+    std::fs::create_dir_all(&taker).unwrap();
+    let old = croft.join("extensions/tconsent/extension.toml");
+    let theirs = CONSENT_EXT.replace("\"tconsent\"", "\"taker\"");
+    std::fs::write(taker.join("extension.toml"), theirs).unwrap();
+    let aside = croft.join("aside.toml");
+    std::fs::rename(&old, &aside).unwrap();
+    app.run_extension_command("tconsent.go");
+    assert!(asks_for_consent(&app) && title(&app).contains("taker"));
+    app.close_input_prompt();
+    std::fs::rename(&aside, &old).unwrap();
+    app.disabled_extensions.insert("taker".into());
+    app.run_extension_command("tconsent.go");
+    assert!(asks_for_consent(&app) && title(&app).contains("tconsent"));
+    app.disabled_extensions = std::iter::once("tconsent".to_string()).collect();
+    app.submit_input_prompt();
+    assert!(asks_for_consent(&app) && title(&app).contains("taker"));
+    assert!(!consent_on_disk(&croft).contains("taker"));
 }
 
 /// First-run MCP consent gate (#485 review) and settings-reload sync (#2920):

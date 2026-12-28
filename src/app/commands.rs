@@ -436,16 +436,18 @@ impl App {
     /// either way; a prefs write that fails is said in the status rather
     /// than swallowed, since the user would otherwise be asked again next
     /// launch with no idea why.
-    pub(super) fn persist_extension_consent(&mut self, ext_id: &str) {
-        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id) {
+    pub(super) fn persist_extension_consent(&mut self, ext_id: &str, sha256: &str) {
+        match crate::mcp::catalog::save_consent_in(&self.config_dir, ext_id, sha256) {
             // Noted as the file's value, so taking it out of the file again
             // revokes it on the reload (#2920): the settings watch may skip
             // croft's own write, and the reload compares with this snapshot.
-            Ok(()) => {
+            Ok(true) => {
                 self.applied_settings
                     .mcp_consented
                     .insert(ext_id.to_string());
             }
+            // Another croft has just replaced it: the next run asks again.
+            Ok(false) => {}
             Err(e) => {
                 self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
             }
@@ -474,13 +476,26 @@ impl App {
                 .is_none_or(|given_for| given_for == sha256)
     }
 
+    /// The user said yes to a consent prompt: allow `id` for this session if the
+    /// prompt was about it and the manifest with this `sha256`. Returns whether
+    /// it was.
+    pub(super) fn grant_asked_consent(&mut self, id: &str, sha256: &str) -> bool {
+        let asked = self.consent_asked.take();
+        if asked != Some((id.to_string(), sha256.to_string())) {
+            return false;
+        }
+        self.consented_extensions.insert(id.to_string());
+        self.consented_manifests
+            .insert(id.to_string(), sha256.to_string());
+        true
+    }
+
     /// Before a consent prompt for `id` opens: whatever was allowed before does
     /// not hold, also when the prompt is cancelled, and the answer is about the
     /// manifest the prompt was made from.
     fn ask_consent_afresh(&mut self, id: &str, sha256: &str) {
         self.consented_extensions.remove(id);
-        self.consented_manifests
-            .insert(id.to_string(), sha256.to_string());
+        self.consent_asked = Some((id.to_string(), sha256.to_string()));
     }
 
     /// The user's added extensions, under the app's config dir.

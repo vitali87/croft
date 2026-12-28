@@ -187,6 +187,22 @@ pub(super) fn hold(dir: &Path, wait: bool) -> Result<Option<std::fs::File>> {
     }
 }
 
+/// Save the consent given to the extension `id` for the manifest with this
+/// `sha256`. Settings keep it by id alone, so it is saved only while that
+/// manifest is still the one there, with installs held off: an install clears
+/// the consent of what it replaces, and one saved after that would be taken
+/// for the new manifest's. Returns whether it was saved.
+pub fn save_consent_in(config_dir: &Path, id: &str, sha256: &str) -> Result<bool> {
+    let _held = hold_now(&config_dir.join("extensions"))?;
+    let ids = BTreeSet::from([id.to_string()]);
+    let now = super::registry::manifest_sha256s_in_dir(config_dir, &ids);
+    let current = now.get(id).is_some_and(|there| there == sha256);
+    if current {
+        crate::prefs::save_mcp_consent_in(config_dir, id)?;
+    }
+    Ok(current)
+}
+
 /// [`hold`] for the UI thread, which does not wait for another croft to finish.
 /// It does try for a moment: a child process croft is just starting shares a
 /// lock already released here until it runs its own program.
@@ -380,9 +396,19 @@ mod tests {
             prefs.unwrap().mcp_consented.contains("mcp-time")
         };
         std::fs::create_dir_all(dir.join("mcp-time")).unwrap();
-        std::fs::write(dir.join("mcp-time/extension.toml"), "# older").unwrap();
-        crate::prefs::save_mcp_consent_in(config.path(), "mcp-time").unwrap();
+        let older = format!("{}\n# older\n", find_source("mcp-time").unwrap());
+        std::fs::write(dir.join("mcp-time/extension.toml"), &older).unwrap();
+        let sha256 = crate::net::sha256_hex(older.as_bytes());
+        assert!(save_consent_in(config.path(), "mcp-time", &sha256).unwrap());
+        assert!(consented());
+        let commands = crate::mcp::registry::command_ids_of_in_dir(config.path(), "mcp-time");
+        let trusted = |print| crate::prefs::trust_mcp_tool_in(config.path(), &commands[0], print);
+        assert!(trusted("older") && !trusted("newer"));
         write_into(&dir, "mcp-time").unwrap();
+        assert!(!consented());
+        assert!(trusted("newer"), "its tools are trusted afresh");
+        // An answer about the older one that comes too late is not saved.
+        assert!(!save_consent_in(config.path(), "mcp-time", &sha256).unwrap());
         assert!(!consented());
         crate::prefs::save_mcp_consent_in(config.path(), "mcp-time").unwrap();
         write_into(&dir, "mcp-time").unwrap();

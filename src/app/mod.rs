@@ -2672,8 +2672,11 @@ pub struct App {
     /// is granted here), so a viewer's gate is a set lookup rather than a
     /// prefs read per click, and a test can seed it without a prefs file.
     consented_extensions: std::collections::BTreeSet<String>,
-    /// The sha256 of the manifest each of those consents is about, or the one
-    /// a consent prompt is showing (`has_extension_consent`).
+    /// The extension an open consent prompt is about, and the sha256 of the
+    /// manifest it was made from (`grant_asked_consent`).
+    consent_asked: Option<(String, String)>,
+    /// The sha256 of the manifest each of those consents is about
+    /// (`has_extension_consent`).
     consented_manifests: std::collections::BTreeMap<String, String>,
     /// The config dir this app reads extensions and consent from. Carried
     /// rather than re-derived so a test can point one app at a scratch dir
@@ -4586,6 +4589,7 @@ impl App {
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
             consented_extensions: built.mcp_consented.clone(),
+            consent_asked: None,
             consented_manifests: crate::mcp::registry::manifest_sha256s_in_dir(
                 &crate::paths::config_dir(),
                 &built.mcp_consented,
