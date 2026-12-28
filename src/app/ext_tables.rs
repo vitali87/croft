@@ -20,7 +20,7 @@ use crate::widgets::editor::Editor;
 /// One question a program is answering.
 pub(super) struct TableAsk {
     /// What the tab that asked knows it by; opening a file has no tab yet.
-    id: u64,
+    pub(super) id: u64,
     path: PathBuf,
     /// The viewer asked, `<extension id>/<viewer id>`.
     key: String,
@@ -301,8 +301,10 @@ impl App {
             (Want::Again { table, land, .. }, Got::Tables(tables, page)) => {
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
                     let view = view_of(ask, tables)?;
-                    // It may have changed once more since this was asked.
-                    let stale = program_of(tab).is_some_and(|p| p.stale);
+                    // Written once more since this was asked: what was read may be of
+                    // both versions, so it is only shown until it is read again.
+                    let changed = Editor::disk_stamp_with_wal(path, true) != ask.stamp;
+                    let stale = changed || program_of(tab).is_some_and(|p| p.stale);
                     tab.refresh_tables(view, table, page)?;
                     if let Some(program) = program_of(tab) {
                         program.stale = stale;

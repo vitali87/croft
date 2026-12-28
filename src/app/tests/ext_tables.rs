@@ -226,7 +226,7 @@ fn the_question_names_everything_the_extension_runs() {
     let of_command = app.input_prompt.take().unwrap().details;
     assert_eq!(of_tables, of_command);
     assert_eq!(of_tables[0], "serve --all");
-    assert!(of_tables[1].ends_with("/run"), "{of_tables:?}");
+    assert!(of_tables[1].ends_with("/run {file}"), "{of_tables:?}");
 }
 
 /// Written while the program reads it: what it read is shown, then the new.
@@ -241,6 +241,20 @@ fn a_file_changed_while_it_is_opened_is_read_again() {
     assert_eq!(shown(&app).1, ["new"]);
     let program = app.editor.sheet.as_ref().unwrap().program.as_ref();
     assert!(program.unwrap().waiting.is_none() && !program.unwrap().behind);
+
+    // The same while it is read again, before the check of the disk notices.
+    std::fs::write(&file, "newer\n").unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    app.drain_table_asks();
+    app.table_asks[0].stamp = None;
+    let first = app.table_asks[0].id;
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "one more", || {
+        app.drain_table_asks();
+        app.table_asks.first().is_none_or(|a| a.id != first)
+    });
+    assert_eq!(app.table_asks.len(), 1, "asked once more");
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["newer"]);
 }
 
 #[test]

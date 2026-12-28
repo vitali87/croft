@@ -331,6 +331,9 @@ pub struct InputPrompt {
     /// What a confirm is about, in full, under its question: each goes on as
     /// many lines as it takes, where the question is cut to one.
     pub details: Vec<String>,
+    /// The last frame had no room for all of `details`. A yes to what was not
+    /// shown is no yes, so none is taken until it has.
+    details_cut: bool,
     /// Where the terminal's caret goes in the field, set by a `surfaces`
     /// theme's render (which draws no caret of its own); `None` on a boxed
     /// theme, whose caret is a painted block, and for a confirm.
@@ -356,6 +359,7 @@ impl InputPrompt {
             selected: false,
             confirm: false,
             details: Vec::new(),
+            details_cut: false,
             last_caret: None,
         }
     }
@@ -378,6 +382,19 @@ impl InputPrompt {
     pub fn with_details(mut self, details: Vec<String>) -> Self {
         self.details = details;
         self
+    }
+
+    /// The first `rows` of `lines`, the last saying so if there are more.
+    fn fit_details(&mut self, mut lines: Vec<String>, rows: u16) -> Vec<String> {
+        let rows = usize::from(rows);
+        self.details_cut = lines.len() > rows;
+        if self.details_cut {
+            lines.truncate(rows);
+            if let Some(last) = lines.last_mut() {
+                *last = String::from("There is more: make the window larger to allow it");
+            }
+        }
+        lines
     }
 
     /// The lines `details` takes when `room` cells wide.
@@ -571,6 +588,9 @@ impl InputPrompt {
     /// field is a no-op the caller treats as "keep waiting"). A confirm's
     /// answer is always the empty value.
     pub fn submit_value(&self) -> Option<String> {
+        if self.details_cut {
+            return None;
+        }
         // The kernel receives an exact line, including leading and trailing
         // spaces and an empty response.
         if matches!(self.purpose, InputPurpose::NotebookInput { .. }) {
@@ -611,6 +631,8 @@ pub fn render_input_prompt(
     buf: &mut Buffer,
     theme: crate::theme::Theme,
 ) {
+    // Until they are drawn below.
+    prompt.details_cut = !prompt.details.is_empty();
     if let Some(t) = crate::theme::tones(theme) {
         render_prompt_card(prompt, screen, buf, theme, t);
         return;
@@ -664,9 +686,10 @@ pub fn render_input_prompt(
     }
     if prompt.confirm {
         let style = Style::default().fg(theme.ui(Color::Rgb(0xec, 0xef, 0xf4)));
-        let hint = prompt.hint.as_deref().unwrap_or_default();
         // The keys keep their line on a screen too low for all of it.
         let last = inner.bottom() - 1;
+        let details = prompt.fit_details(details, last - inner.y);
+        let hint = prompt.hint.as_deref().unwrap_or_default();
         for (y, line) in (inner.y..last).zip(&details) {
             buf.set_stringn(inner.x, y, line, inner.width as usize, style);
         }
@@ -812,7 +835,9 @@ fn render_prompt_card(
         buf.set_line(x0, fy, &hint, end - x0);
     }
     if prompt.confirm {
-        for (y, line) in (rect.y + 2..rect.bottom() - 2).zip(&details) {
+        let (top, end) = (rect.y + 2, rect.bottom() - 2);
+        let details = prompt.fit_details(details, end.saturating_sub(top));
+        for (y, line) in (top..end).zip(&details) {
             buf.set_stringn(x0, y, line, room, Style::default().fg(t.text()));
         }
         return;
@@ -1127,6 +1152,23 @@ mod tests {
                 text.contains("serve --all") && text.contains("Enter or Y"),
                 "{text}"
             );
+        }
+
+        // A yes is taken only once all of them were.
+        for theme in [
+            crate::theme::Theme::BLACK,
+            crate::theme::Theme::from_id("loch"),
+        ] {
+            let mut p = trash_confirm().with_details(vec!["x".into(); 20]);
+            for (height, answer) in [(12, None), (40, Some(""))] {
+                let screen = Rect::new(0, 0, 80, height);
+                let mut buf = Buffer::empty(screen);
+                render_input_prompt(&mut p, screen, &mut buf, theme);
+                assert_eq!(p.submit_value().as_deref(), answer);
+                let r = p.last_rect;
+                let more = (r.y..r.bottom()).any(|y| line(&buf, r, y).contains("There is more"));
+                assert_eq!(more, answer.is_none());
+            }
         }
 
         // Croft Loch surface card confirm.

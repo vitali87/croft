@@ -360,15 +360,17 @@ pub fn all_it_runs_in_dir(config_dir: &Path, ext_id: &str, store: &Path) -> Vec<
     else {
         return Vec::new();
     };
-    let servers = m.mcp_servers.iter().map(|s| {
-        let line: Vec<&str> = (std::iter::once(&s.command).chain(&s.args))
-            .map(String::as_str)
-            .collect();
-        line.join(" ")
-    });
+    let line = |command: &str, args: &[String]| {
+        (std::iter::once(command).chain(args.iter().map(String::as_str)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let servers = m.mcp_servers.iter().map(|s| line(&s.command, &s.args));
     let viewers = viewers_in(&sources, &BTreeSet::new());
-    let viewers = (viewers.iter().filter(|v| v.ext_id == ext_id))
-        .map(|v| v.program_path(store).unwrap_or_else(|_| v.command.clone()));
+    let viewers = (viewers.iter().filter(|v| v.ext_id == ext_id)).map(|v| {
+        let program = v.program_path(store).unwrap_or_else(|_| v.command.clone());
+        line(&program, &v.args)
+    });
     servers.chain(viewers).collect()
 }
 
