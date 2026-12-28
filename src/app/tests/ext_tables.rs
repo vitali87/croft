@@ -258,6 +258,10 @@ fn the_question_names_everything_the_extension_runs() {
     app.run_extension_command("lines.go");
     let of_command = app.input_prompt.take().unwrap().details;
     assert_eq!(of_tables, of_command);
+    // Also while the program is out of its place.
+    crate::ext_payload::remove(&store, "lines").unwrap();
+    app.run_extension_command("lines.go");
+    assert_eq!(app.input_prompt.take().unwrap().details, of_tables);
     // Also what croft installs for it, which the command does not say.
     let served = "serve --all (runs other from the PyPI package tools 1.2)";
     assert_eq!(of_tables[0], served);

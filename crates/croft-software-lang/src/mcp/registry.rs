@@ -375,7 +375,11 @@ pub fn all_it_runs_in_dir(config_dir: &Path, ext_id: &str, store: &Path) -> Vec<
     });
     let viewers = viewers_in(&sources, &BTreeSet::new());
     let viewers = (viewers.iter().filter(|v| v.ext_id == ext_id)).map(|v| {
-        let program = v.program_path(store).unwrap_or_else(|_| v.command.clone());
+        // Its whole path also while an install has it out of its place: a yes
+        // is for it too.
+        let program = (v.program.as_ref())
+            .and_then(|m| crate::ext_payload::place(store, m, &v.manifest_sha256).ok())
+            .map_or_else(|| v.command.clone(), |p| crate::paths::abbreviate_home(&p));
         // Its own program is told the file later, not started with it.
         let args = if v.program.is_some() {
             &[][..]

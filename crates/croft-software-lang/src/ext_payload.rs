@@ -209,14 +209,20 @@ impl Drop for Placed {
 /// The program to run for `manifest`, whose text has this `sha256`: the file it names
 /// among those that came with it, and nothing else. An error says what is missing.
 pub fn program(store: &Path, manifest: &ExtensionManifest, sha256: &str) -> Result<PathBuf> {
-    let (version, program) = named_program(manifest)?;
-    let path = payload_dir(store, &manifest.id, version, sha256).join(program);
+    let path = place(store, manifest, sha256)?;
     ensure!(
         is_regular_file(&path),
-        "'{}' {version} is not fully installed: {path:?} is missing",
-        manifest.id
+        "'{}' {} is not fully installed: {path:?} is missing",
+        manifest.id,
+        manifest.version.as_deref().unwrap_or_default()
     );
     Ok(path)
+}
+
+/// Where [`program`] is once it is installed.
+pub fn place(store: &Path, manifest: &ExtensionManifest, sha256: &str) -> Result<PathBuf> {
+    let (version, program) = named_program(manifest)?;
+    Ok(payload_dir(store, &manifest.id, version, sha256).join(program))
 }
 
 /// Delete every version unpacked for `id`. Nothing there is not an error.
