@@ -192,11 +192,22 @@ pub fn pair_host_lock_path(workspace: &Path) -> PathBuf {
     sessions_dir().join(format!("{}.pair-host.lock", socket_name(workspace)))
 }
 
-/// Holds the workspace's pair-host lock; the flock releases when this (and its
-/// file) drop.
+/// Holds the workspace's pair-host lock until it drops.
 #[derive(Debug)]
 pub struct PairHostLock {
     _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for PairHostLock {
+    /// Unlock rather than only close the file. A child process that is just
+    /// starting holds a copy of every open file until it runs its program,
+    /// and closing ours leaves the lock with that copy, so this same window
+    /// could be told that another one is hosting.
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Why the single-host lock could not be taken. The two are kept apart
@@ -805,6 +816,14 @@ mod tests {
         assert!(
             try_acquire_pair_host_lock(&path).is_ok(),
             "the lock frees when the holder drops"
+        );
+        // A child process that is just starting still holds a copy of the file.
+        let holder = try_acquire_pair_host_lock(&path).expect("free again");
+        let _in_child = holder._file.try_clone().unwrap();
+        drop(holder);
+        assert!(
+            try_acquire_pair_host_lock(&path).is_ok(),
+            "a copy in a starting child must not keep a released lock"
         );
 
         let missing = dir.path().join("no-such-dir").join("x.pair-host.lock");
