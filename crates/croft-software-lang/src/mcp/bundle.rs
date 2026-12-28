@@ -168,12 +168,6 @@ fn install_parts(
                 None => bail!("this bundle is missing the extension's program"),
             },
         )?;
-    // croft removes only what the index lists, so a machine that never
-    // fetched one keeps this one. A cached index that has the entry stays: it
-    // may be newer.
-    if !index::is_index_entry(&entry.id) {
-        index::write_cache(&parts.index).context("remembering the extension index")?;
-    }
     Ok(entry.id)
 }
 
@@ -205,7 +199,8 @@ mod tests {
     }
 
     /// #3095: a machine with no network and no cached index installs from the
-    /// file alone, and croft can remove what it added.
+    /// file alone, and croft can remove what it added, and only that: the other
+    /// extensions in the bundle's index are not thereby croft's.
     #[test]
     fn a_bundle_installs_offline_and_counts_as_croft_s_own() {
         let tmp = tempfile::tempdir().unwrap();
@@ -213,7 +208,14 @@ mod tests {
         let (dir, store) = (tmp.path().join("ext"), tmp.path().join("store"));
         let sha = crate::net::sha256_hex(CODEQL_MANIFEST.as_bytes());
         let (bundle, pubkey) = signed_bundle(CODEQL_MANIFEST, &sha);
-        assert!(!crate::mcp::catalog::is_removable("codeql"));
+        let removable = |id| crate::mcp::catalog::is_removable(&dir, id);
+        assert!(!removable("codeql"));
+        let settings = tmp.path().join("config.json");
+        std::fs::write(
+            &settings,
+            r#"{"disabled_extensions":["codeql"],"mcp_consented":["codeql","other"]}"#,
+        )
+        .unwrap();
         let parts = Parts::read(bundle.as_slice()).unwrap();
         assert_eq!(
             install_parts(parts, &dir, &store, &pubkey).unwrap(),
@@ -221,7 +223,49 @@ mod tests {
         );
         let written = std::fs::read_to_string(dir.join("codeql/extension.toml")).unwrap();
         assert_eq!(written, CODEQL_MANIFEST);
-        assert!(crate::mcp::catalog::is_removable("codeql"));
+        assert!(removable("codeql"));
+        assert!(!index::is_index_entry("codeql"), "the cache is left alone");
+        let prefs = crate::prefs::Prefs::load(&settings).unwrap();
+        assert!(prefs.disabled_extensions.is_empty(), "added is enabled");
+        assert_eq!(
+            prefs.mcp_consented,
+            ["other".to_string()].into(),
+            "what an earlier codeql was allowed to run is forgotten"
+        );
+
+        // The same one again repairs it, and what was allowed stays allowed.
+        crate::prefs::save_mcp_consent_in(tmp.path(), "codeql").unwrap();
+        let again = || Parts::read(bundle.as_slice()).unwrap();
+        install_parts(again(), &dir, &store, &pubkey).unwrap();
+        let prefs = crate::prefs::Prefs::load(&settings).unwrap();
+        assert!(prefs.mcp_consented.contains("codeql"));
+
+        // Edited, it is the user's: neither removed nor replaced.
+        let mine = format!("{CODEQL_MANIFEST}\n# mine\n");
+        std::fs::write(dir.join("codeql/extension.toml"), &mine).unwrap();
+        assert!(!removable("codeql"));
+        let why = install_parts(again(), &dir, &store, &pubkey).unwrap_err();
+        assert!(why.to_string().contains("of your own"), "{why}");
+        let kept = std::fs::read_to_string(dir.join("codeql/extension.toml")).unwrap();
+        assert_eq!(kept, mine);
+    }
+
+    /// An install elsewhere is not cut in half by an uninstall here.
+    #[test]
+    fn an_uninstall_does_not_run_beside_an_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _cache = crate::paths::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
+        let (dir, store) = (tmp.path().join("ext"), tmp.path().join("store"));
+        let sha = crate::net::sha256_hex(CODEQL_MANIFEST.as_bytes());
+        let (bundle, pubkey) = signed_bundle(CODEQL_MANIFEST, &sha);
+        let parts = Parts::read(bundle.as_slice()).unwrap();
+        install_parts(parts, &dir, &store, &pubkey).unwrap();
+        let held = crate::mcp::catalog::hold(&dir, true).unwrap();
+        let why = crate::mcp::catalog::uninstall_in(&dir, "codeql").unwrap_err();
+        assert!(why.to_string().contains("another croft"), "{why}");
+        drop(held);
+        crate::mcp::catalog::uninstall_in(&dir, "codeql").unwrap();
+        assert!(!dir.join("codeql").exists(), "the note goes too");
     }
 
     #[test]

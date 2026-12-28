@@ -312,7 +312,7 @@ impl App {
             return Some("Clear the filter");
         }
         if self.extensions.click_uninstall(col, row) {
-            return Some("Uninstall this extension (returns to Available)");
+            return Some("Uninstall this extension");
         }
         if !self.extensions.click_action(col, row) {
             return None;

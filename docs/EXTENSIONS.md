@@ -137,7 +137,8 @@ Why a separate process, rather than loading code into croft:
 * **Index:** an entry's `payloads` maps a target triple to `url`, `size` and
   `sha256`. An entry with no payload for this machine is not offered.
 * **Install:** `src/ext_payload.rs` in `croft-software-lang` checks and unpacks
-  a payload; the manifest is written last.
+  a payload; the manifest is written last. A different manifest under an id
+  the user had approved asks for that approval again.
 * **Bundles:** `croft extension bundle` and `croft extension install`
   (docs/CLI.md).
 * **Not yet:** starting the program. Until croft can, it understands

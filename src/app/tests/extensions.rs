@@ -535,6 +535,15 @@ fn open_files_follow_the_grammars_of_extensions() {
     app.set_extension_enabled("lang-gleam", true);
     assert_eq!(label(&app), "Gleam");
 
+    // Added again while disabled, and already on disk when an earlier add
+    // refreshed the panel (#3298): it takes effect all the same.
+    app.set_extension_enabled("lang-gleam", false);
+    app.refresh_extensions();
+    let added = crate::jobs::Job::finished(Ok(()));
+    app.ext_adds.push((String::from("lang-gleam"), added));
+    assert!(app.drain_extension_adds());
+    assert_eq!(label(&app), "Gleam");
+
     app.set_editor_language("rust");
     app.set_extension_enabled("lang-gleam", false);
     app.set_extension_enabled("lang-gleam", true);

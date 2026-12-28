@@ -335,12 +335,26 @@ impl App {
         }
         // Adding is asking for it: a disabled state left from
         // when it was built in (CodeQL, #1842) must not hide it.
-        let saved = if self.disabled_extensions.remove(id) {
+        let was_disabled = self.disabled_extensions.remove(id);
+        let saved = if was_disabled {
             crate::prefs::save_disabled_extensions_in(&self.config_dir, &self.disabled_extensions)
         } else {
             Ok(())
         };
+        // An install forgets what an earlier one was allowed to run.
+        if !crate::mcp::catalog::is_catalog_entry(id) {
+            self.consented_extensions.remove(id);
+            self.applied_settings.mcp_consented.remove(id);
+        }
         self.refresh_extensions();
+        // One that was here all along, only disabled (another croft put it
+        // there), is no change the refresh sees.
+        if was_disabled {
+            self.reload_lsp_extensions();
+            if id == "codeql" {
+                self.codeql_availability_changed();
+            }
+        }
         self.status = if id == "codeql" {
             String::from("Added 'codeql' — open it from the QL icon in the activity bar")
         } else {
@@ -364,7 +378,7 @@ impl App {
         let Some(id) = self.extensions.selected_id().map(str::to_string) else {
             return;
         };
-        if !crate::mcp::catalog::is_removable(&id) {
+        if !crate::mcp::catalog::is_removable(&self.extensions_dir(), &id) {
             self.status =
                 format!("'{id}' is your own extension — croft won't delete it; disable it instead");
             return;
@@ -375,7 +389,11 @@ impl App {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
         self.open_input_prompt(InputPrompt::confirm(
             InputPurpose::ExtensionUninstall { id: id.clone() },
-            format!("Uninstall '{id}'?  It returns to Available."),
+            if crate::mcp::catalog::is_listed(&id) {
+                format!("Uninstall '{id}'?  It returns to Available.")
+            } else {
+                format!("Uninstall '{id}'?  Adding it again needs its bundle.")
+            },
             "Enter or Y to uninstall · Esc or N to keep",
         ));
     }
@@ -402,7 +420,11 @@ impl App {
                 // approved this time, so the first-run gate asks again.
                 saved = saved.and(self.forget_extension_consent(id));
                 self.refresh_extensions();
-                self.status = format!("Uninstalled '{id}' — it's back under AVAILABLE to re-add");
+                self.status = if crate::mcp::catalog::is_listed(id) {
+                    format!("Uninstalled '{id}' — it's back under AVAILABLE to re-add")
+                } else {
+                    format!("Uninstalled '{id}' — adding it again needs its bundle")
+                };
                 self.report_unsaved_setting(saved);
             }
             Err(e) => self.status = format!("Could not uninstall '{id}': {e}"),
@@ -2673,7 +2695,8 @@ pub(super) fn build_extension_items(
     vscode: &[crate::vscode_extensions::Comparison],
 ) -> Vec<crate::widgets::extensions::ExtensionItem> {
     use crate::ext_manifest as manifest;
-    let user = manifest::read_extension_sources(&manifest::user_extensions_dir());
+    let user_dir = manifest::user_extensions_dir();
+    let user = manifest::read_extension_sources(&user_dir);
     let mut sources: Vec<&str> = manifest::BUNDLED_MANIFESTS.to_vec();
     sources.extend(user.iter().map(String::as_str));
     let summaries = manifest::summaries(&sources);
@@ -2682,7 +2705,8 @@ pub(super) fn build_extension_items(
     // (so uninstall is reversible), while a hand-dropped user manifest is the
     // user's own file and is never deleted. Drives the per-row trash button.
     for it in &mut items {
-        it.removable = !it.builtin && !it.available && crate::mcp::catalog::is_removable(&it.id);
+        it.removable =
+            !it.builtin && !it.available && crate::mcp::catalog::is_removable(&user_dir, &it.id);
     }
     // Append the curated MCP catalog's not-yet-installed entries under AVAILABLE.
     items.extend(crate::widgets::extensions::items_from_available(

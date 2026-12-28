@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ext_manifest::{self as manifest, ExtensionManifest, ExtensionSummary};
 use crate::ext_payload::{self, Payload};
+use crate::mcp::catalog;
 
 /// Where the signed index and the manifests are published.
 const INDEX_BASE_URL: &str = "https://extensions.croft.software";
@@ -302,25 +303,59 @@ pub(super) fn install_entry(
     fetch: &dyn Fn(&Payload) -> Result<Vec<u8>>,
 ) -> Result<PathBuf> {
     let parsed = checked_manifest(entry, body)?;
-    let mut fresh = false;
-    if parsed.runtime.is_some() {
+    let id = &entry.id;
+    let program = if parsed.runtime.is_some() {
         let payload = entry
             .payload_for(ext_payload::host_triple())
-            .with_context(|| format!("'{}' has no program for this machine", entry.id))?;
+            .with_context(|| format!("'{id}' has no program for this machine"))?;
+        Some((payload, fetch(payload)?))
+    } else {
+        None
+    };
+    // Held from here on, so an uninstall cannot take the program away before
+    // the manifest that names it is there.
+    let _held = catalog::hold(dir, true)?;
+    let installed = std::fs::read(dir.join(id).join("extension.toml")).ok();
+    let same = installed.as_deref() == Some(body);
+    ensure!(
+        installed.is_none() || same || catalog::is_removable(dir, id),
+        "'{id}' is already there as an extension of your own; move {:?} away first",
+        dir.join(id)
+    );
+    let mut fresh = false;
+    if let Some((payload, bytes)) = program {
         fresh = ext_payload::program(store, &parsed).is_err();
-        ext_payload::install(store, &parsed, payload, &fetch(payload)?)?;
+        ext_payload::install(store, &parsed, payload, &bytes)?;
     }
-    write_manifest(dir, &entry.id, body).inspect_err(|_| {
-        if fresh {
-            ext_payload::remove_version(store, &parsed);
-        }
-    })
+    settle_preferences(dir, id, same)
+        .and_then(|()| write_manifest(dir, id, body))
+        .inspect_err(|_| {
+            if fresh {
+                ext_payload::remove_version(store, &parsed);
+            }
+        })
+}
+
+/// Ready the user's settings for `id`, before its manifest makes it installed
+/// so that an interruption leaves no step undone. Adding it is asking for it, so
+/// it is not disabled any more. Unless it is the `same` manifest again, what the
+/// user allowed the old one to run is forgotten: this one may run another
+/// program under the same id.
+fn settle_preferences(dir: &Path, id: &str, same: bool) -> Result<()> {
+    let config_dir = dir.parent().context("no config folder")?;
+    if !same {
+        let commands = super::registry::command_ids_of_in_dir(config_dir, id);
+        crate::prefs::forget_mcp_tool_fingerprints_in(config_dir, &commands)?;
+        crate::config_layers::forget_mcp_consent_in(config_dir, id)?;
+    }
+    crate::prefs::enable_extension_in(config_dir, id)
 }
 
 /// Put `body` at `dir/<id>/extension.toml`, whole or not at all.
 fn write_manifest(dir: &Path, id: &str, body: &[u8]) -> Result<PathBuf> {
     let ext_dir = dir.join(id);
     std::fs::create_dir_all(&ext_dir).with_context(|| format!("creating {ext_dir:?}"))?;
+    catalog::note_added(&ext_dir, &crate::net::sha256_hex(body))?;
     let path = ext_dir.join("extension.toml");
     let tmp = ext_dir.join(format!(".extension.toml.tmp{}", std::process::id()));
     std::fs::write(&tmp, body)

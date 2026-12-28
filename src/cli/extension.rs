@@ -25,8 +25,6 @@ pub(super) fn extension(action: ExtensionAction) -> Result<()> {
         ExtensionAction::Install { bundle } => {
             let dir = crate::ext_manifest::user_extensions_dir();
             let id = crate::mcp::bundle::install(&bundle, &dir)?;
-            let config_dir = dir.parent().context("no config folder")?;
-            crate::prefs::enable_extension_in(config_dir, &id)?;
             println!("Added '{id}'. A croft that is already open shows it after a restart.");
         }
     }

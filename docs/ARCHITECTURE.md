@@ -1427,7 +1427,9 @@ The curated MCP catalog, the AVAILABLE tier of the Extensions panel. Bundled `CA
 
 **Install and uninstall paths.** `install_in()` writes a bundled entry's manifest into the app's own extensions dir, or delegates a remote id to `registry_index::install_remote` (Available → Add → Installed). `uninstall_in()` removes it from that dir (Installed → Available), an index entry as well as a catalog one.
 
-**The provenance gate.** `is_removable()` is `is_catalog_entry() ‖ registry_index::is_index_entry()`, so croft removes only what it added — bundled or vetted-index — and never a hand-dropped user manifest.
+**The provenance gate.** An install from the signed index, online or from a bundle, leaves `.croft-added` beside the manifest with the sha256 croft wrote. `is_removable()` goes by it: a manifest that still matches is croft's, an edited one is the user's and is neither removed nor replaced. What the index lists does not matter then, so an entry that leaves the index, or a machine that only ever used bundles, can still uninstall. Without that file, as for a bundled catalog entry or an install from before croft kept it, `is_catalog_entry() ‖ registry_index::is_index_entry()` decides. A hand-dropped user manifest is never removed.
+
+**One install at a time.** An install from the signed index and an uninstall hold a lock on the extensions folder (`.lock` in it), because the program and the manifest that names it are two steps. An uninstall runs on the UI thread, so it says that another croft is busy instead of waiting. Before the manifest is written, `registry_index::settle_preferences` clears a disabled state left for the id and, unless the manifest is the one already there, forgets what the user allowed the old one to run.
 
 **Destructive actions need confirmation.** Add goes through the panel's +Add. Remove goes through the trash button or Delete, and both open a confirmation popup (`InputPurpose::ExtensionUninstall`, Enter uninstalls, Esc keeps), so a destructive action never fires from a single click or keypress.
 

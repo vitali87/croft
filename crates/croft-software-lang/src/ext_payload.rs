@@ -106,8 +106,10 @@ pub fn install(
         std::fs::rename(&dir, &aside.0).with_context(|| format!("replacing {dir:?}"))?;
     }
     if let Err(e) = std::fs::rename(&staged.0, &dir) {
-        if had_one {
-            let _ = std::fs::rename(&aside.0, &dir);
+        // If it cannot go back either, it stays where it stepped aside to
+        // rather than be deleted.
+        if had_one && std::fs::rename(&aside.0, &dir).is_err() {
+            std::mem::forget(aside);
         }
         return Err(e).with_context(|| format!("moving '{id}' {version} into place"));
     }

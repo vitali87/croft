@@ -101,41 +101,101 @@ pub fn is_catalog_entry(id: &str) -> bool {
     find_source(id).is_some()
 }
 
-/// Whether croft may uninstall `id`: it came from a curated source — the
-/// bundled catalog or the signed remote index — so croft wrote its manifest and
-/// can recreate it, making the uninstall reversible. A hand-dropped manifest
-/// matches neither and is the user's own file (never deleted; see the "never
-/// delete user files unilaterally" rule).
-pub fn is_removable(id: &str) -> bool {
+/// The file beside a manifest croft installed from the signed index that says
+/// so: the sha256 of each manifest croft put there, one per line. The index
+/// can drop an entry, and a machine that installs from bundles never has one.
+const ADDED_BY_CROFT: &str = ".croft-added";
+
+/// Note that croft is about to put a manifest with `sha256` into `ext_dir`.
+/// The earlier ones stay, since the manifest is replaced only after this.
+pub(super) fn note_added(ext_dir: &Path, sha256: &str) -> Result<()> {
+    let path = ext_dir.join(ADDED_BY_CROFT);
+    let mut known = std::fs::read_to_string(&path).unwrap_or_default();
+    if !known.lines().any(|line| line == sha256) {
+        known.push_str(sha256);
+        known.push('\n');
+        std::fs::write(&path, known).with_context(|| format!("writing {path:?}"))?;
+    }
+    Ok(())
+}
+
+/// Whether croft may uninstall the `id` in the extensions folder `dir`: croft
+/// wrote its manifest, so nothing of the user's is lost. That is what the note
+/// beside it says, for as long as the manifest is the one croft wrote. Without
+/// a note it was added from the bundled catalog, or before croft kept notes,
+/// and an entry in the catalog or the signed index counts. Any other manifest
+/// is the user's own file and never deleted; see the "never delete user files
+/// unilaterally" rule.
+pub fn is_removable(dir: &Path, id: &str) -> bool {
+    let ext_dir = dir.join(id);
+    match std::fs::read_to_string(ext_dir.join(ADDED_BY_CROFT)) {
+        Ok(known) => std::fs::read(ext_dir.join("extension.toml")).is_ok_and(|manifest| {
+            let sha256 = crate::net::sha256_hex(&manifest);
+            known.lines().any(|line| line == sha256)
+        }),
+        Err(_) => is_listed(id),
+    }
+}
+
+/// Whether AVAILABLE can list `id` once it is uninstalled. One that came from
+/// a bundle need not be in the index this machine has.
+pub fn is_listed(id: &str) -> bool {
     is_catalog_entry(id) || crate::mcp::registry_index::is_index_entry(id)
 }
 
+/// Keep other croft processes from installing or uninstalling in `dir` while
+/// the result is held: a program and the manifest that names it are two steps.
+/// `None` when another one is at it and `wait` is false.
+pub(super) fn hold(dir: &Path, wait: bool) -> Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {dir:?}"))?;
+    let path = dir.join(".lock");
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {path:?}"))?;
+    if wait {
+        file.lock().with_context(|| format!("locking {path:?}"))?;
+        return Ok(Some(file));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {path:?}")),
+    }
+}
+
 /// Remove an added entry's manifest under `dir`, for hermetic testing.
-/// Errors unless croft added `id`, from the catalog or the signed index
-/// ([`is_removable`]): an index entry such as CodeQL (#1842) uninstalls too.
+/// Errors unless croft added `id` ([`is_removable`]): an index entry such as
+/// CodeQL (#1842) uninstalls too. Called on the UI thread, so it does not wait
+/// for an install elsewhere to end.
 fn remove_from(dir: &Path, store: &Path, id: &str) -> Result<()> {
-    if !is_removable(id) {
+    if !is_removable(dir, id) {
         anyhow::bail!(
             "'{id}' is not from the catalog or the extension index; croft only uninstalls what it added"
         );
     }
+    let _held = hold(dir, false)?
+        .context("another croft is installing an extension; try again when it is done")?;
     // Only the manifest croft wrote: anything else in the dir is the user's,
     // so the dir goes only once it is empty.
     let ext_dir = dir.join(id);
     let manifest = ext_dir.join("extension.toml");
-    // Its program goes with it. Only croft writes there, so nothing of the
-    // user's is in it.
     let brings_program = std::fs::read_to_string(&manifest)
         .ok()
         .and_then(|src| crate::ext_manifest::parse(&src).ok())
         .is_some_and(|m| m.runtime.is_some());
-    if brings_program {
-        crate::ext_payload::remove(store, id)?;
-    }
     if manifest.exists() {
         std::fs::remove_file(&manifest).with_context(|| format!("removing {manifest:?}"))?;
     }
+    let _ = std::fs::remove_file(ext_dir.join(ADDED_BY_CROFT));
     let _ = std::fs::remove_dir(&ext_dir);
+    // Its program goes with it, after the manifest that names it. Only croft
+    // writes there, so nothing of the user's is in it.
+    if brings_program {
+        crate::ext_payload::remove(store, id)?;
+    }
     Ok(())
 }
 
