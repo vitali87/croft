@@ -2772,6 +2772,19 @@ fn a_running_codeql_query_shows_in_the_status_bar_and_a_click_cancels_it() {
             .filter(|e| e.status == crate::codeql_query::RunStatus::Running)
             .collect();
         assert_eq!(running, [&theirs]);
+
+        // The outcome shows even when another window saved the history
+        // without this run's entry, and theirs stays as it was.
+        app.run_command(Command::CodeqlRunQuery);
+        assert!(app.codeql_jobs.run.is_some(), "{}", app.status);
+        let mut history = crate::codeql_query::History::load(&App::codeql_history_path());
+        history.entries = vec![theirs.clone()];
+        history.save(&App::codeql_history_path()).unwrap();
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "q.ql cancelled");
+        let history = crate::codeql_query::History::load(&App::codeql_history_path());
+        assert_eq!(history.entries, [theirs]);
     });
 }
 
