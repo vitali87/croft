@@ -2035,6 +2035,9 @@ impl App {
         let dest_dir = self.paste_target_dir();
         let total = paths.len();
         let mut placed: Vec<PathBuf> = Vec::new();
+        // Items that landed under another name, as the one they had was
+        // taken: (old name, new name).
+        let mut renamed: Vec<(String, String)> = Vec::new();
         let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
@@ -2049,6 +2052,7 @@ impl App {
                     if &p != src {
                         moved_entries.push(pending.into_moved(p.clone()));
                     }
+                    renamed.extend(landed_as(src, &p));
                     placed.push(p);
                 }
                 Err(e) => errors.push(format!("{}: {e}", src.display())),
@@ -2089,6 +2093,7 @@ impl App {
                 self.status_path(&dest_dir)
             )
         };
+        self.status.push_str(&renamed_note(&renamed));
     }
 
     /// Open the zoxide jump popup and seed it with the full frecency list
@@ -3275,6 +3280,34 @@ impl App {
         ));
     }
 
+    /// The tabs of [`Self::rename_open_path_everywhere`], and the bookmarks
+    /// and breakpoints of every file under `old`, open or not (#3310).
+    fn rename_marks_everywhere(&mut self, old: &Path, new: &Path) {
+        use crate::widgets::editor::{path_moved, rekey_moved};
+        // Marks a closed tab just left are still under the old name.
+        self.settle_bookmarks();
+        let with_breakpoints: Vec<(PathBuf, PathBuf)> = self
+            .all_breakpoints()
+            .into_keys()
+            .filter_map(|p| path_moved(&p, old, new).map(|to| (p, to)))
+            .collect();
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            group.rename_open_path(old, new);
+        }
+        rekey_moved(&mut self.closed_bookmarks, old, new);
+        rekey_moved(&mut self.closed_breakpoints, old, new);
+        if let Some((path, _)) = &mut self.debug.temp_breakpoint
+            && let Some(moved) = path_moved(path, old, new)
+        {
+            *path = moved;
+        }
+        for (from, to) in with_breakpoints {
+            self.resend_breakpoints(&from);
+            self.resend_breakpoints(&to);
+        }
+        self.schedule_marks_save();
+    }
+
     /// Re-point the tabs of a renamed or moved path in every editor group,
     /// not just the focused one: a tab in the other split kept the old path,
     /// raised a disk conflict, and a save brought the old file back. When
@@ -3282,9 +3315,7 @@ impl App {
     /// and broadcasts the rename so guests retarget their tabs instead of
     /// dropping subsequent edits.
     pub(super) fn rename_open_path_everywhere(&mut self, old: &Path, new: &Path) {
-        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
-            group.rename_open_path(old, new);
-        }
+        self.rename_marks_everywhere(old, new);
         let root = self.tree.root.clone();
         if let (Some(from), Some(to)) = (collab_file_key(&root, old), collab_file_key(&root, new))
             && self
@@ -3650,6 +3681,7 @@ impl App {
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         affected.insert(dest_dir.to_path_buf());
         let mut placed: Vec<PathBuf> = Vec::new();
+        let mut renamed: Vec<(String, String)> = Vec::new();
         let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         for src in paths {
@@ -3680,6 +3712,7 @@ impl App {
                         self.rename_review_boxes_path(src, &p);
                         crate::history::move_path(&self.history_root, src, &p);
                     }
+                    renamed.extend(landed_as(src, &p));
                     placed.push(p);
                 }
                 Err(e) => errors.push(format!("{}: {e}", src.display())),
@@ -3724,7 +3757,33 @@ impl App {
                 self.status_path(dest_dir)
             );
         }
+        self.status.push_str(&renamed_note(&renamed));
         errors.is_empty()
+    }
+}
+
+/// The old and new name of an item that had to land under another one, as a
+/// name like its own was already there.
+fn landed_as(src: &Path, placed: &Path) -> Option<(String, String)> {
+    let name = |p: &Path| Some(p.file_name()?.to_string_lossy().into_owned());
+    let (from, to) = (name(src)?, name(placed)?);
+    (from != to).then_some((from, to))
+}
+
+/// What a name clash did, for the end of a move or copy's status line: the
+/// new name goes unnoticed otherwise (#3313).
+fn renamed_note(renamed: &[(String, String)]) -> String {
+    match renamed {
+        [] => String::new(),
+        [(from, to)] => format!("; {from} was already there, so it is now {to}"),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(_, to)| to.as_str()).collect();
+            format!(
+                "; {} names were already there, so those are now {}",
+                many.len(),
+                names.join(", ")
+            )
+        }
     }
 }
 

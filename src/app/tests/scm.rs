@@ -8813,3 +8813,94 @@ fn unstage_hunk_refuses_a_view_older_than_head() {
         "the staged Y stays"
     );
 }
+
+/// Opens the Source Control row of `seed.txt` in `section`, once it is there.
+fn open_seed_row(app: &mut App, section: crate::git::ChangeSection) {
+    let is_row = |e: &crate::git::ChangeEntry| e.path == "seed.txt" && e.kind.section() == section;
+    app.active_git_bypass_debounce();
+    app.refresh_git_status_debounced();
+    assert!(wait_for_changes(app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(is_row)));
+    let row = app.source_control.entries.iter().position(is_row).unwrap();
+    app.open_source_control_entry(row);
+}
+
+/// #3307: a Staged Changes row shows HEAD against what is staged, not the
+/// file, whose later edits the commit leaves out. A hunk can be unstaged
+/// from it, and it follows the index.
+#[test]
+fn a_staged_row_shows_the_staged_version() {
+    use crate::git::ChangeSection;
+    let (tmp, f) = repo_with_seed("one\ntwo\n");
+    std::fs::write(&f, "one\nTWO\n").unwrap();
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    std::fs::write(&f, "one\nTWO\nlater\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    open_seed_row(&mut app, ChangeSection::Staged);
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO"]);
+    assert_eq!(diff.right_name().as_deref(), Some("seed.txt (staged)"));
+    assert!(!diff.right_is_editable());
+    let screen = draw_screen(&mut app, 140, 30);
+    assert!(screen.contains("seed.txt (staged)"), "{screen}");
+
+    // The file's own row still shows the file.
+    open_seed_row(&mut app, ChangeSection::Changes);
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO", "later"]);
+    assert_eq!(diff.right_name().as_deref(), Some("seed.txt"));
+
+    // An index that moves on moves the open view with it.
+    open_seed_row(&mut app, ChangeSection::Staged);
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    assert!(app.refresh_open_diff_views(true, &[], &no_paths()));
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO", "later"]);
+
+    app.jump_diff_change(true);
+    app.request_revert_hunk_at_caret();
+    assert!(app.pending_revert_hunk.is_none());
+    assert!(app.status.contains("staged version"), "{}", app.status);
+    app.unstage_hunk_at_caret();
+    assert!(app.status.starts_with("Unstaged hunk"), "{}", app.status);
+    assert_eq!(
+        git_stdout_untrimmed(tmp.path(), &["show", ":seed.txt"]),
+        "one\ntwo\n"
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\nTWO\nlater\n");
+}
+
+/// #3308: with something staged, the unsaved-changes prompt says that the
+/// edits it saves stay out of the commit; without, it does not.
+#[test]
+fn the_unsaved_prompt_says_saved_edits_stay_unstaged() {
+    const NOTE: &str = "Saving does not stage";
+    let (tmp, mut app) = scm_with_unsaved_tab();
+    app.commit_source_control();
+    let screen = draw_screen(&mut app, 120, 40);
+    assert!(screen.contains("Save All & Commit"), "{screen}");
+    assert!(!screen.contains(NOTE), "nothing is staged: {screen}");
+    app.cancel_pending_unsaved_scm();
+
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    app.active_git_bypass_debounce();
+    app.refresh_git_status_debounced();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(|e| e.kind.section() == crate::git::ChangeSection::Staged)));
+    app.commit_source_control();
+    for (w, h) in [(120, 40), (70, 30)] {
+        let screen = draw_screen(&mut app, w, h);
+        assert!(screen.contains(NOTE), "{screen}");
+        assert!(screen.contains("[Esc]"), "the keys stay in view: {screen}");
+    }
+    app.cancel_pending_unsaved_scm();
+    app.commit_all_source_control();
+    assert!(!app.pending_unsaved_scm.as_ref().unwrap().staged_only);
+}

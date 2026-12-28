@@ -144,6 +144,21 @@ impl ScmWrite {
         )
     }
 
+    /// Whether this write takes the index as it is, so a file saved just
+    /// before it stays out (#3308). A plain commit with nothing staged takes
+    /// every tracked change instead.
+    pub(super) fn leaves_unstaged_out(self, any_staged: bool) -> bool {
+        match self {
+            Self::Commit | Self::CommitAndSync | Self::CommitAndPush => any_staged,
+            Self::CommitStaged | Self::Amend | Self::StashStaged => true,
+            Self::CommitAll
+            | Self::Stash
+            | Self::StashIncludeUntracked
+            | Self::StashAndSwitch
+            | Self::MigrateAndSwitch => false,
+        }
+    }
+
     /// The verb the prompt's buttons and status lines use.
     pub(super) fn verb(self) -> &'static str {
         if self.is_stash() { "Stash" } else { "Commit" }
@@ -1043,7 +1058,7 @@ impl App {
             title: &title,
             accent,
             title_fg: Color::Black,
-            height: 8,
+            height: if pending.staged_only { 10 } else { 8 },
             inset: Inset::Wide,
         };
         let verb = pending.op.verb();
@@ -1073,7 +1088,14 @@ impl App {
                     white,
                 )),
                 ratatui::text::Line::from(ratatui::text::Span::styled(
-                    format!("{verb} records the files on disk, without these edits."),
+                    if pending.staged_only {
+                        format!(
+                            "{verb} takes only what is staged. Saving does not stage: these edits \
+                             stay in Changes until you stage them."
+                        )
+                    } else {
+                        format!("{verb} records the files on disk, without these edits.")
+                    },
                     dim,
                 )),
                 ratatui::text::Line::from(""),
@@ -1835,6 +1857,40 @@ impl App {
         self.open_source_control_entry_in(&root, entry_idx);
     }
 
+    /// The diff a Staged Changes row opens (#3307): `rel` in HEAD against
+    /// its staged version. Returns whether it opened.
+    fn open_staged_diff(&mut self, root: &Path, rel: &str, abs: &Path) -> bool {
+        let enc = self.open_tab_encoding(abs);
+        let texts = match head_and_index_texts(root, rel, enc) {
+            Ok(texts) => texts,
+            Err(e) => {
+                let why = self.git_error_line("show staged", &e);
+                self.status = format!("Could not read the staged version: {why}");
+                return false;
+            }
+        };
+        let label = PathBuf::from(format!("{rel} (HEAD)"));
+        match self
+            .editor
+            .open_head_diff_with_texts(label, &texts.0, &texts.1, abs, false, false)
+        {
+            Ok(()) => {
+                self.tag_open_diff(crate::widgets::diff::DiffSource::HeadVsIndex {
+                    root: root.to_path_buf(),
+                    rel: rel.to_string(),
+                });
+                if let Some(diff) = self.editor.diff.as_mut() {
+                    diff.text_encoding = enc;
+                }
+                true
+            }
+            Err(e) => {
+                self.status = format!("Diff failed: {e}");
+                false
+            }
+        }
+    }
+
     /// [`Self::open_source_control_entry`] for the repository at
     /// `scm_root`.
     pub(super) fn open_source_control_entry_in(&mut self, scm_root: &Path, entry_idx: usize) {
@@ -1907,7 +1963,10 @@ impl App {
                     }
                 }
             }
-            ChangeKind::Modified | ChangeKind::StagedModified => {
+            // A staged row is what a commit takes: HEAD against the index, and
+            // not the file, which may hold later edits (#3307).
+            ChangeKind::StagedModified => self.open_staged_diff(scm_root, &entry.path, &abs),
+            ChangeKind::Modified => {
                 // Both sides decoded the way the file's open tab decodes it,
                 // so a windows-1252 or UTF-16 file diffs too (#1242).
                 let enc = self.open_tab_encoding(&abs);
@@ -2956,7 +3015,17 @@ impl App {
             return false;
         }
         let root = self.scm_root();
-        self.pending_unsaved_scm = Some(PendingUnsavedScm { op, root, files });
+        let any_staged = self
+            .source_control
+            .entries
+            .iter()
+            .any(|e| e.kind.section() == crate::git::ChangeSection::Staged);
+        self.pending_unsaved_scm = Some(PendingUnsavedScm {
+            staged_only: op.leaves_unstaged_out(any_staged),
+            op,
+            root,
+            files,
+        });
         true
     }
 
@@ -3909,6 +3978,10 @@ impl App {
     pub(super) fn diff_hunk_patch_at_caret(&mut self) -> Option<(String, String)> {
         let built = match self.editor.diff.as_ref() {
             None => self.editor_hunk_patch_at_caret().map_err(str::to_string),
+            Some(diff) if diff.right_is_index() => Err(
+                "This is the staged version: open the file under Changes to revert a hunk"
+                    .to_string(),
+            ),
             Some(diff) if !diff.left_is_git_head => {
                 Err("Hunk actions need a working-tree diff from Source Control".to_string())
             }
@@ -4065,7 +4138,7 @@ impl App {
         &self,
         diff: &crate::widgets::diff::DiffData,
     ) -> Result<HunkTarget, String> {
-        if !diff.left_is_git_head {
+        if !diff.left_is_git_head && !diff.right_is_index() {
             return Err("Hunk actions need a working-tree diff from Source Control".into());
         }
         if diff.right_is_unsaved {
@@ -4113,7 +4186,8 @@ impl App {
             .diff
             .as_ref()
             .and_then(|d| match &d.source {
-                crate::widgets::diff::DiffSource::HeadVsWorking { root, .. } => Some(root.clone()),
+                crate::widgets::diff::DiffSource::HeadVsWorking { root, .. }
+                | crate::widgets::diff::DiffSource::HeadVsIndex { root, .. } => Some(root.clone()),
                 _ => None,
             })
             .unwrap_or_else(|| self.scm_root());
@@ -5385,8 +5459,24 @@ struct HunkTarget {
     selected: bool,
 }
 
+/// `rel` in HEAD and in the index, decoded as `enc`.
+pub(super) fn head_and_index_texts(
+    root: &Path,
+    rel: &str,
+    enc: &'static encoding_rs::Encoding,
+) -> Result<(String, String), String> {
+    let head = crate::git::read_bytes_at_head(root, rel)?;
+    let index = crate::git::read_bytes_at_index(root, rel)?
+        .ok_or_else(|| format!("{rel} is not staged any more"))?;
+    let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, enc);
+    decode(&head)
+        .zip(decode(&index))
+        .ok_or_else(|| format!("{rel} is not {}", enc.name()))
+}
+
 /// HEAD's and the working tree's texts for `rel` as they are now, provided
-/// the open view `diff` still shows exactly them: a view drawn from older
+/// the open view `diff` still shows exactly them (the staged text in place of
+/// the working tree's when the view shows that): a view drawn from older
 /// text would put the reader's rows on other lines (#1090). Each comes back
 /// with its bytes as stored, byte-order mark included.
 fn current_view_texts(
@@ -5396,8 +5486,12 @@ fn current_view_texts(
 ) -> Result<(crate::git::FileLines, crate::git::FileLines), String> {
     let head = crate::git::read_bytes_at_head(root, rel)
         .map_err(|_| String::from("This file has no version in HEAD"))?;
-    let work =
-        std::fs::read(&diff.right_path).map_err(|_| String::from("Could not read the file"))?;
+    let work = if diff.right_is_index() {
+        crate::git::read_bytes_at_index(root, rel)?
+            .ok_or_else(|| String::from("This file has no staged version"))?
+    } else {
+        std::fs::read(&diff.right_path).map_err(|_| String::from("Could not read the file"))?
+    };
     let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, diff.text_encoding);
     let shown = match (decode(&head), decode(&work)) {
         (Some(h), Some(w)) => diff.shows(&h, &w),

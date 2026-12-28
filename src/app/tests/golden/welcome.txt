@@ -5,22 +5,22 @@ theme: loch
 colour depth: truecolor
 settled after: 1 frame
 caret: hidden
-mask: version rows 4..5 cols 36..120
+mask: version rows 3..4 cols 36..120
 mask: version rows 15..16 cols 36..120
 --- symbols
 00|    ▏ EXPLORER ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔ ⋯ ▕                                                                                 |
 01|▎  ▎  golden                ▕                                                                                    |
 02|    ▏     README.md               ▕                                                                                    |
-03|   ▏                              ▕                                                                                    |
-04|    ▏                              ▕░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░|
-05|   ▏                              ▕                                                                                    |
-06|    ▏                              ▕                 Lightweight. Blazingly fast. Built for developers.                 |
-07|   ▏                              ▕                                                                                    |
-08|    ▏                              ▕             Start                                                                  |
-09|   ▏                              ▕             New File            Ctrl + N                                           |
-10|    ▏                              ▕             Go to File          Ctrl + P                                           |
-11|   ▏                              ▕             Command Palette     Ctrl + Shift + P                                   |
-12|    ▏                              ▕             Take the Tour                                                          |
+03|   ▏                              ▕░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░|
+04|    ▏                              ▕                                                                                    |
+05|   ▏                              ▕                 Lightweight. Blazingly fast. Built for developers.                 |
+06|    ▏                              ▕                                                                                    |
+07|   ▏                              ▕             Start                                                                  |
+08|    ▏                              ▕             New File            Ctrl + N                                           |
+09|   ▏                              ▕             Go to File          Ctrl + P                                           |
+10|    ▏                              ▕             Command Palette     Ctrl + Shift + P                                   |
+11|   ▏                              ▕             Take the Tour                                                          |
+12|    ▏                              ▕             Your terminal may take a shortcut first. Press F1 for what to do.      |
 13|   ▏                              ▕                                                                                    |
 14|    ▏                              ▕           ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔           |
 15|    ▏                              ▕░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░|
@@ -133,40 +133,46 @@ r03 c003-003 fg=reset bg=#0e1011
 r03 c004-004 fg=#23282a bg=#0e1011
 r03 c005-034 fg=reset bg=#0e1011
 r03 c035-035 fg=#23282a bg=#0e1011
-r03 c036-119 fg=reset bg=#000000
+r03 c036-119 fg=reset bg=reset
 r04 c000-003 fg=reset bg=#0e1011
 r04 c004-004 fg=#23282a bg=#0e1011
 r04 c005-034 fg=reset bg=#0e1011
 r04 c035-035 fg=#23282a bg=#0e1011
-r04 c036-119 fg=reset bg=reset
+r04 c036-119 fg=reset bg=#000000
 r05 c000-001 fg=reset bg=#0e1011
 r05 c002-002 fg=#7d8786 bg=#0e1011
 r05 c003-003 fg=reset bg=#0e1011
 r05 c004-004 fg=#23282a bg=#0e1011
 r05 c005-034 fg=reset bg=#0e1011
 r05 c035-035 fg=#23282a bg=#0e1011
-r05 c036-119 fg=reset bg=#000000
+r05 c036-052 fg=reset bg=#000000
+r05 c053-102 fg=#7d8786 bg=#000000 mod=ITALIC
+r05 c103-119 fg=reset bg=#000000
 r06 c000-003 fg=reset bg=#0e1011
 r06 c004-004 fg=#23282a bg=#0e1011
 r06 c005-034 fg=reset bg=#0e1011
 r06 c035-035 fg=#23282a bg=#0e1011
-r06 c036-052 fg=reset bg=#000000
-r06 c053-102 fg=#7d8786 bg=#000000 mod=ITALIC
-r06 c103-119 fg=reset bg=#000000
+r06 c036-119 fg=reset bg=#000000
 r07 c000-001 fg=reset bg=#0e1011
 r07 c002-002 fg=#7d8786 bg=#0e1011
 r07 c003-003 fg=reset bg=#0e1011
 r07 c004-004 fg=#23282a bg=#0e1011
 r07 c005-034 fg=reset bg=#0e1011
 r07 c035-035 fg=#23282a bg=#0e1011
-r07 c036-119 fg=reset bg=#000000
+r07 c036-048 fg=reset bg=#000000
+r07 c049-053 fg=#f2f3f3 bg=#000000 mod=BOLD
+r07 c054-119 fg=reset bg=#000000
 r08 c000-003 fg=reset bg=#0e1011
 r08 c004-004 fg=#23282a bg=#0e1011
 r08 c005-034 fg=reset bg=#0e1011
 r08 c035-035 fg=#23282a bg=#0e1011
 r08 c036-048 fg=reset bg=#000000
-r08 c049-053 fg=#f2f3f3 bg=#000000 mod=BOLD
-r08 c054-119 fg=reset bg=#000000
+r08 c049-056 fg=#d8dbdb bg=#000000
+r08 c057-067 fg=reset bg=#000000
+r08 c068-073 fg=#7d8786 bg=#161616
+r08 c074-074 fg=#7d8786 bg=#000000
+r08 c075-077 fg=#7d8786 bg=#161616
+r08 c078-119 fg=reset bg=#000000
 r09 c000-001 fg=reset bg=#0e1011
 r09 c002-002 fg=#7d8786 bg=#0e1011
 r09 c003-003 fg=reset bg=#0e1011
@@ -174,8 +180,8 @@ r09 c004-004 fg=#23282a bg=#0e1011
 r09 c005-034 fg=reset bg=#0e1011
 r09 c035-035 fg=#23282a bg=#0e1011
 r09 c036-048 fg=reset bg=#000000
-r09 c049-056 fg=#d8dbdb bg=#000000
-r09 c057-067 fg=reset bg=#000000
+r09 c049-058 fg=#d8dbdb bg=#000000
+r09 c059-067 fg=reset bg=#000000
 r09 c068-073 fg=#7d8786 bg=#161616
 r09 c074-074 fg=#7d8786 bg=#000000
 r09 c075-077 fg=#7d8786 bg=#161616
@@ -185,12 +191,14 @@ r10 c004-004 fg=#23282a bg=#0e1011
 r10 c005-034 fg=reset bg=#0e1011
 r10 c035-035 fg=#23282a bg=#0e1011
 r10 c036-048 fg=reset bg=#000000
-r10 c049-058 fg=#d8dbdb bg=#000000
-r10 c059-067 fg=reset bg=#000000
+r10 c049-063 fg=#d8dbdb bg=#000000
+r10 c064-067 fg=reset bg=#000000
 r10 c068-073 fg=#7d8786 bg=#161616
 r10 c074-074 fg=#7d8786 bg=#000000
-r10 c075-077 fg=#7d8786 bg=#161616
-r10 c078-119 fg=reset bg=#000000
+r10 c075-081 fg=#7d8786 bg=#161616
+r10 c082-082 fg=#7d8786 bg=#000000
+r10 c083-085 fg=#7d8786 bg=#161616
+r10 c086-119 fg=reset bg=#000000
 r11 c000-001 fg=reset bg=#0e1011
 r11 c002-002 fg=#7d8786 bg=#0e1011
 r11 c003-003 fg=reset bg=#0e1011
@@ -198,21 +206,15 @@ r11 c004-004 fg=#23282a bg=#0e1011
 r11 c005-034 fg=reset bg=#0e1011
 r11 c035-035 fg=#23282a bg=#0e1011
 r11 c036-048 fg=reset bg=#000000
-r11 c049-063 fg=#d8dbdb bg=#000000
-r11 c064-067 fg=reset bg=#000000
-r11 c068-073 fg=#7d8786 bg=#161616
-r11 c074-074 fg=#7d8786 bg=#000000
-r11 c075-081 fg=#7d8786 bg=#161616
-r11 c082-082 fg=#7d8786 bg=#000000
-r11 c083-085 fg=#7d8786 bg=#161616
-r11 c086-119 fg=reset bg=#000000
+r11 c049-061 fg=#d8dbdb bg=#000000
+r11 c062-119 fg=reset bg=#000000
 r12 c000-003 fg=reset bg=#0e1011
 r12 c004-004 fg=#23282a bg=#0e1011
 r12 c005-034 fg=reset bg=#0e1011
 r12 c035-035 fg=#23282a bg=#0e1011
 r12 c036-048 fg=reset bg=#000000
-r12 c049-061 fg=#d8dbdb bg=#000000
-r12 c062-119 fg=reset bg=#000000
+r12 c049-113 fg=#7d8786 bg=#000000
+r12 c114-119 fg=reset bg=#000000
 r13 c000-001 fg=reset bg=#0e1011
 r13 c002-002 fg=#7d8786 bg=#0e1011
 r13 c003-003 fg=reset bg=#0e1011

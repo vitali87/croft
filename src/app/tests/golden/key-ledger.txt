@@ -26,6 +26,11 @@
 # not pressed | F1 Explorer | Alt-click / Ctrl-click | a mouse gesture
 # not pressed | F1 Explorer | Drag onto folder | a mouse gesture
 # not pressed | F1 Extensions sidebar | Type | typing, not a chord
+# not pressed | F1 If a shortcut does something else | Command Palette | what to do about a shortcut, not one
+# not pressed | F1 If a shortcut does something else | Other terminals | what to do about a shortcut, not one
+# not pressed | F1 If a shortcut does something else | Your terminal | what to do about a shortcut, not one
+# not pressed | F1 If a shortcut does something else | croft setup-ghostty | what to do about a shortcut, not one
+# not pressed | F1 If a shortcut does something else | croft setup-iterm2 | what to do about a shortcut, not one
 # not pressed | F1 Run & Debug | Click  in the gutter | a mouse gesture
 # not pressed | F1 Search sidebar | Click Aa / ab / .* | a mouse gesture
 # not pressed | F1 Search sidebar | Type | typing, not a chord
@@ -1917,7 +1922,7 @@ scm | d | scm="Ship itd"@8 +focus StagedModified:docs/notes.md Untracked:todo.tx
 scm | d d | scm="Ship itdd"@9 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | delete | -
 scm | down | scm="Ship it"@7 +focus +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
-scm | down enter | focus=editor tabs=main.rs,*notes.md (HEAD) ↔ notes.md text=0L#811c9dc5 caret=0:0 scm="Ship it"@7 +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
+scm | down enter | focus=editor tabs=main.rs,*notes.md (HEAD) ↔ notes.md (staged) text=0L#811c9dc5 caret=0:0 scm="Ship it"@7 +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
 scm | end | -
 scm | enter | status="Committed: [main <id>] Ship it" scm=""@0 +focus Untracked:todo.txt git=main,??:todo.txt +commit_feedback("[main <id>] Ship it")
 scm | esc | side=Explorer scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt

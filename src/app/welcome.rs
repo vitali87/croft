@@ -15,6 +15,8 @@ pub(super) struct CachedWelcomeNote {
 pub enum StartAction {
     Command(crate::widgets::command_palette::Command),
     CommandPalette,
+    /// The keyboard help (F1), from the note under the list (#3302).
+    Shortcuts,
 }
 
 /// Backing state for the welcome screen's "IN THIS RELEASE" panel. The

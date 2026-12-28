@@ -115,6 +115,34 @@ const YANK_LINES_ENTRY: ShortcutEntry = entry(
 );
 
 pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
+    // First, since a reader whose shortcut did something else came for this
+    // (#3302): croft cannot see a key its terminal keeps.
+    ShortcutGroup {
+        title: "If a shortcut does something else",
+        entries: &[
+            entry(
+                "Your terminal",
+                "May take a shortcut before croft sees it: Cmd+N opens a window in Ghostty by default, not croft's untitled file",
+                "",
+            ),
+            entry(
+                "croft setup-ghostty",
+                "Run this in a shell once and Ghostty passes them on to croft",
+                "",
+            ),
+            entry("croft setup-iterm2", "The same for iTerm2 on macOS", ""),
+            entry(
+                "Other terminals",
+                "See docs.croft.software/docs/KEYBINDINGS.html",
+                "",
+            ),
+            entry(
+                "Command Palette",
+                "Runs any command by name, whatever its shortcut does",
+                "",
+            ),
+        ],
+    },
     ShortcutGroup {
         title: "Global",
         entries: &[

@@ -1362,6 +1362,9 @@ struct PendingUnsavedScm {
     op: ScmWrite,
     root: PathBuf,
     files: Vec<PathBuf>,
+    /// The commit takes only what is staged, so edits saved from the prompt
+    /// stay out of it (#3308).
+    staged_only: bool,
 }
 
 /// A Drop Stash pick waiting on its confirm popup (#1128): a stash is

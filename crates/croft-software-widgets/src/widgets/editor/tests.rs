@@ -21750,3 +21750,114 @@ fn breakpoints_go_onto_the_disk_only_where_their_code_is() {
     assert_eq!(onto(2, "x y z", "a b c"), None, "all of it is other code");
     assert_eq!(onto(1, "x y z", "a b c"), None, "nor at an end of the file");
 }
+
+/// #3312: turning word wrap off with the caret far along a long line scrolls
+/// to it, by the toggle and by the setting alike.
+#[test]
+fn turning_wrap_off_keeps_the_caret_in_view() {
+    let long = "word ".repeat(80);
+    let mut e = editor_with_lines(1);
+    e.lines = vec![long];
+    e.last_inner = Rect::new(0, 0, 40, 10);
+    let shown = |e: &Editor| {
+        let w = e.visible_text_width();
+        assert!(w > 0 && w < 100, "the line does not fit: {w}");
+        (e.scroll_col..=e.scroll_col + w).contains(&e.cursor_col)
+    };
+    e.toggle_wrap();
+    assert!(e.wrap_enabled());
+    e.cursor_col = 300;
+    e.toggle_wrap();
+    assert!(!e.wrap_enabled());
+    assert!(shown(&e), "scrolled to {}", e.scroll_col);
+
+    e.scroll_col = 0;
+    e.set_wrap_default(crate::prefs::WordWrap::On);
+    e.set_wrap_default(crate::prefs::WordWrap::Off);
+    assert!(shown(&e), "scrolled to {}", e.scroll_col);
+}
+
+/// #3314, #3315: a line-ending switch is an undo step of its own, and going
+/// back to the saved text and line ending, by undo or by hand, leaves the
+/// file unmodified.
+#[test]
+fn a_line_ending_switch_undoes_and_clears_the_unsaved_mark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    let mut e = Editor::new();
+    e.open(&f).unwrap();
+    e.cursor_row = 0;
+    e.cursor_col = 3;
+    e.insert_str("!");
+    e.save_to_disk().unwrap();
+
+    e.set_line_ending(LineEnding::Crlf);
+    assert!(e.dirty);
+    assert!(e.undo());
+    assert_eq!((e.eol, e.dirty), (LineEnding::Lf, false));
+    assert_eq!(e.lines, ["one!"], "the text before it stays");
+    assert!(e.redo());
+    assert_eq!((e.eol, e.dirty), (LineEnding::Crlf, true));
+
+    // By hand instead, and past an undo and redo of the text (#3315).
+    assert!(e.undo() && e.undo());
+    assert_eq!(e.lines, ["one"]);
+    assert!(e.redo() && e.redo());
+    e.set_line_ending(LineEnding::Lf);
+    assert!(!e.dirty, "as saved again");
+    e.insert_str("?");
+    e.set_line_ending(LineEnding::Crlf);
+    e.set_line_ending(LineEnding::Lf);
+    assert!(e.dirty, "the text still differs");
+
+    // Undone after a save, the switch is a change to save again, and holds
+    // when the file's own line ending is worked out anew.
+    e.set_line_ending(LineEnding::Crlf);
+    e.save_to_disk().unwrap();
+    assert!(e.undo());
+    assert_eq!((e.eol, e.dirty), (LineEnding::Lf, true));
+    e.refresh_editorconfig();
+    assert_eq!(e.eol, LineEnding::Lf);
+    e.save_to_disk().unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), b"one!?\n");
+}
+
+/// #3316: a side-by-side diff names the side with no newline at its end,
+/// where the two last lines read the same, and neither when both lack one.
+#[test]
+fn a_diff_says_which_side_has_no_final_newline() {
+    let theme = crate::theme::Theme::BLACK;
+    let screen = |left: &str, right: &str| {
+        let lines = |t: &str| t.lines().map(str::to_string).collect::<Vec<_>>();
+        let mut d = crate::widgets::diff::DiffData::build_with_byte_check(
+            PathBuf::from("l"),
+            PathBuf::from("r"),
+            lines(left),
+            lines(right),
+            Some(left),
+            Some(right),
+        );
+        let area = Rect::new(0, 0, 120, 8);
+        let mut buf = Buffer::empty(area);
+        render_diff(&mut d, area, &mut buf, theme.editor_bg(), theme, None);
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    const NOTE: &str = "no newline at end of file";
+    let rows = screen("a\nend\n", "a\nend");
+    let row = rows.iter().find(|r| r.contains(NOTE)).expect("marked");
+    assert_eq!(row.matches(NOTE).count(), 1);
+    assert!(row.find(NOTE).unwrap() > row.rfind("end \u{2205}").unwrap());
+    let half: String = row.chars().take(60).collect();
+    assert!(!half.contains(NOTE), "the right side: {row}");
+    let long = "x".repeat(200);
+    let rows = screen(&long, &format!("{long}\n"));
+    assert!(rows.iter().any(|r| r.contains(NOTE)), "{rows:?}");
+    assert!(!screen("a\nb", "a\nc").concat().contains(NOTE));
+}

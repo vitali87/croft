@@ -127,6 +127,10 @@ pub enum DiffSource {
     /// `git show HEAD:<rel>` in `root`, the right side is `right_path` on
     /// disk. Both can move.
     HeadVsWorking { root: PathBuf, rel: String },
+    /// Source Control's view of a Staged Changes row (#3307): HEAD against
+    /// the index, the bytes a commit takes, whatever `right_path` holds on
+    /// disk since. Both sides move with git, neither with the file.
+    HeadVsIndex { root: PathBuf, rel: String },
     /// A fixed left text (a TIMELINE local snapshot) against `right_path` on
     /// disk. Only the right side can move.
     FixedLeft { left_text: String },
@@ -135,6 +139,22 @@ pub enum DiffSource {
     /// A raw `git diff` re-run in `root`; the whole view is rebuilt from
     /// the command's output.
     GitCommand { root: PathBuf, kind: GitDiffKind },
+}
+
+/// [`DiffData::right_name`] from its parts, for a tab title that keeps no
+/// more than those.
+pub fn right_side_name(path: &Path, is_index: bool) -> Option<String> {
+    if path.as_os_str().is_empty() || path == Path::new("/dev/null") {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+    Some(if is_index {
+        format!("{name} (staged)")
+    } else {
+        name.into_owned()
+    })
 }
 
 /// Which `git diff` a [`DiffSource::GitCommand`] view shows.
@@ -887,6 +907,29 @@ impl DiffData {
         }
     }
 
+    /// Whether the left line `left` and the right line `right` are their
+    /// side's last and end without a newline while the other side has one
+    /// (#3316). Neither is marked when both sides lack it: no difference.
+    pub fn no_final_newline_at(&self, left: Option<usize>, right: Option<usize>) -> (bool, bool) {
+        let last = |i: Option<usize>, lines: &[String]| i.is_some_and(|i| i + 1 == lines.len());
+        (
+            self.left_no_final_nl && !self.right_no_final_nl && last(left, &self.left_lines),
+            self.right_no_final_nl && !self.left_no_final_nl && last(right, &self.right_lines),
+        )
+    }
+
+    /// Whether the right side is what is staged, not the file (#3307).
+    pub fn right_is_index(&self) -> bool {
+        matches!(self.source, DiffSource::HeadVsIndex { .. })
+    }
+
+    /// The right side's name, for the header and the tab: the file's, and
+    /// that it is the staged version when it is. `None` when there is no
+    /// right file (a deletion, a raw `git diff`).
+    pub fn right_name(&self) -> Option<String> {
+        right_side_name(&self.right_path, self.right_is_index())
+    }
+
     /// A raw patch can mention many files. Only whole-file comparisons
     /// have a one-to-one mapping to a writable buffer (#1604).
     pub fn right_is_editable(&self) -> bool {
@@ -1573,7 +1616,7 @@ impl DiffData {
     pub fn stamp_sides(&mut self) {
         let right_is_file = !matches!(
             self.source,
-            DiffSource::Static | DiffSource::GitCommand { .. }
+            DiffSource::Static | DiffSource::GitCommand { .. } | DiffSource::HeadVsIndex { .. }
         );
         self.right_stamp = right_is_file
             .then(|| Self::stamp_of(&self.right_path))
@@ -1593,7 +1636,7 @@ impl DiffData {
     pub fn sides_moved_on_disk(&self) -> bool {
         let right_is_file = !matches!(
             self.source,
-            DiffSource::Static | DiffSource::GitCommand { .. }
+            DiffSource::Static | DiffSource::GitCommand { .. } | DiffSource::HeadVsIndex { .. }
         );
         let moved = |stamp: Option<(std::time::SystemTime, u64)>, path: &std::path::Path| {
             match Self::stamp_of(path) {

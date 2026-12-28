@@ -5726,3 +5726,36 @@ fn explorer_undo_reverts_lsp_reference_edits_refreshes_moved_stamps_and_reconcil
     );
     assert!(guarded.exists());
 }
+
+/// #3313: a move or copy that had to take another name says which.
+#[test]
+fn a_move_onto_a_taken_name_says_the_new_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let to = tmp.path().join("to");
+    std::fs::create_dir(&to).unwrap();
+    for name in ["item.txt", "other.txt", "free.txt"] {
+        std::fs::write(tmp.path().join(name), "mine").unwrap();
+    }
+    std::fs::write(to.join("item.txt"), "theirs").unwrap();
+    std::fs::write(to.join("other.txt"), "theirs").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let item = tmp.path().join("item.txt");
+
+    assert!(app.apply_paste_or_drop(&to, &[tmp.path().join("free.txt")], ExplorerClipMode::Cut));
+    assert_eq!(app.status, "Moved 1 item to to");
+    assert!(app.apply_paste_or_drop(&to, std::slice::from_ref(&item), ExplorerClipMode::Copy));
+    assert_eq!(
+        app.status,
+        "Copied 1 item to to; item.txt was already there, so it is now item copy.txt"
+    );
+    assert!(app.apply_paste_or_drop(
+        &to,
+        &[item, tmp.path().join("other.txt")],
+        ExplorerClipMode::Cut
+    ));
+    assert_eq!(
+        app.status,
+        "Moved 2 items to to; 2 names were already there, so those are now \
+         item copy 2.txt, other copy.txt"
+    );
+}

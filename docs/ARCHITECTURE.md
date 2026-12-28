@@ -1257,9 +1257,9 @@ The panel group's PROBLEMS tab: aggregated workspace diagnostics projected from 
 
 Side-by-side file diff renderer, used by the explorer's Compare action. It also derives hunk ranges from the row model and builds the single-hunk unified patches behind the diff pane's S / U / R stage / unstage / revert keys.
 
-**Staging is gated to the Source Control HEAD diff** via `left_is_git_head` — a Timeline snapshot diff never reaches the index. Patches restore each line's CRLF bytes and git's no-newline marker. The action row follows the newest click or hunk jump, never a stale caret.
+**Staging is gated to the Source Control HEAD diff** via `left_is_git_head` — a Timeline snapshot diff never reaches the index. A `HeadVsIndex` view can unstage (its right side is the index itself) but not revert. Patches restore each line's CRLF bytes and git's no-newline marker. The action row follows the newest click or hunk jump, never a stale caret.
 
-**Live refresh.** Every `DiffData` records a `DiffSource` plus `(mtime, len)` stamps of its file-backed sides. The sources are `HeadVsWorking {root, rel}` for the Source Control view, `FixedLeft` for a Timeline snapshot, `TwoFiles` for Compare, `GitCommand` for the staged, branch and previous-commit views, and `Static` for a deletion tombstone.
+**Live refresh.** Every `DiffData` records a `DiffSource` plus `(mtime, len)` stamps of its file-backed sides. The sources are `HeadVsWorking {root, rel}` for the Source Control view, `HeadVsIndex {root, rel}` for its Staged Changes rows (both sides read from git, so only a status drain rebuilds it, #3307), `FixedLeft` for a Timeline snapshot, `TwoFiles` for Compare, `GitCommand` for the staged, branch and previous-commit views, and `Static` for a deletion tombstone.
 
 **The sweep.** `App::refresh_open_diff_views` walks every split group's diff tabs and rebuilds through `rebuild_diff_view`: from disk when a side's stamp moved (called from `drain_fs_events` and the poll), and from HEAD or a re-run `git diff` when the git worker's status lands (called from `drain_git_responses`, so the cadence is the worker's debounce).
 

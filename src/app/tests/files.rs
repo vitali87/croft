@@ -5024,3 +5024,24 @@ fn open_recent_persists_across_launches_and_ctrl_r_respects_clashes() {
         "Vim Normal mode Ctrl+R must not open Open Recent"
     );
 }
+
+/// #3309: a Save As error is shown whole however long the path is.
+#[test]
+fn a_save_as_error_is_shown_whole_for_a_long_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_plan_whose_folder_was_removed(tmp.path());
+    let name = format!("{}.txt", "long-name-".repeat(12));
+    let target = tmp.path().join(&name);
+    std::fs::write(&target, "kept").unwrap();
+    save_as(&mut app, target.to_str().unwrap());
+    let screen = draw_screen(&mut app, 80, 30);
+    assert!(screen.contains("a file already exists at"), "{screen}");
+    assert!(screen.contains("-name-.txt"), "to the end: {screen}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+
+    std::fs::create_dir(tmp.path().join("dir")).unwrap();
+    app.prompt = None;
+    save_as(&mut app, "dir");
+    let error = app.prompt.as_ref().and_then(|p| p.error.clone()).unwrap();
+    assert_eq!(error, "a folder already exists at dir");
+}

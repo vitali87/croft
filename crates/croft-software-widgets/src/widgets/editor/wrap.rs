@@ -75,8 +75,10 @@ impl Editor {
     /// switching focus must leave the user's per-tab Alt+Z choice alone.
     pub fn set_wrap_default(&mut self, mode: crate::prefs::WordWrap) {
         if self.wrap_default != mode {
+            let wrapped = self.wrap_enabled();
             self.wrap_default = mode;
             self.wrap_override = None;
+            self.show_caret_after_wrap(wrapped);
         }
     }
 
@@ -777,6 +779,16 @@ impl Editor {
     pub fn toggle_wrap(&mut self) {
         let now = self.wrap_enabled();
         self.wrap_override = Some(!now);
+        self.show_caret_after_wrap(now);
+    }
+
+    /// Wrapped lines have no sideways scroll, so when wrapping has just gone
+    /// off (`wrapped` is how it was before), the view starts at column 0 and
+    /// a caret far along a long line would be out of sight (#3312).
+    fn show_caret_after_wrap(&mut self, wrapped: bool) {
+        if wrapped && !self.wrap_enabled() {
+            self.ensure_cursor_col_visible();
+        }
     }
 
     /// Start of the wrapped row above the one that starts at `row_start`

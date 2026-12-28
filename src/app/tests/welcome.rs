@@ -688,9 +688,14 @@ fn croft_loch_start_list_geometry_hover_and_click_actions() {
         1
     );
 
-    let painted_right = app
+    // The note under the list is as wide as its own text.
+    let actions: Vec<_> = app
         .welcome
         .start_rows()
+        .iter()
+        .filter(|(_, a)| *a != crate::app::welcome::StartAction::Shortcuts)
+        .collect();
+    let painted_right = actions
         .iter()
         .map(|(r, _)| {
             (x0..w)
@@ -706,7 +711,7 @@ fn croft_loch_start_list_geometry_hover_and_click_actions() {
         painted_right + 10 < card_version,
         "the list hugs its chords"
     );
-    let mut rects: Vec<Rect> = app.welcome.start_rows().iter().map(|(r, _)| *r).collect();
+    let mut rects: Vec<Rect> = actions.iter().map(|(r, _)| *r).collect();
     rects.push(app.welcome_tour_button);
     for r in &rects {
         assert_eq!(
@@ -878,9 +883,10 @@ fn croft_loch_release_card_shortens_and_fits_short_editor() {
     assert_eq!(tagline, mark + 2, "one blank row under the wordmark");
     assert_eq!(start, tagline + 2, "one blank row under the tagline");
     assert_eq!(tour, start + 4, "the tour is the list's last row");
+    assert_eq!(row_of("Your terminal may take a shortcut first"), tour + 1);
     assert_eq!(
         card,
-        tour + 3,
+        tour + 4,
         "one blank row between the list and the card"
     );
     let shown = FIVE_NOTE_ENDS
@@ -1744,4 +1750,47 @@ fn tour_does_not_replace_hidden_terminal_running_a_program() {
             "focus must leave the hidden terminal"
         );
     });
+}
+
+/// #3302: a row under the Start list says that the terminal may take a
+/// shortcut first, and opens the keyboard help, which says what to do. It is
+/// the first to go where the page is short.
+#[test]
+fn the_welcome_page_says_why_a_shortcut_may_not_work() {
+    use crate::app::welcome::StartAction;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.theme = crate::theme::Theme::LOCH;
+    let screen = draw_screen(&mut app, 160, 60);
+    assert!(
+        screen.contains("Your terminal may take a shortcut first. Press F1"),
+        "{screen}"
+    );
+    let note = |app: &App| {
+        app.welcome
+            .start_rows()
+            .iter()
+            .find(|(_, a)| *a == StartAction::Shortcuts)
+            .map(|(r, _)| *r)
+    };
+    let row = note(&app).expect("the note is a row");
+    left_click(&mut app, row.x + 2, row.y);
+    assert!(app.shortcuts_modal.is_some(), "a click opens the help");
+    let screen = draw_screen(&mut app, 160, 60);
+    assert!(screen.contains("croft setup-ghostty"), "{screen}");
+    app.close_all_modals_for_test();
+
+    // The rows a height leaves the list, and whether the note is with it.
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 60)).unwrap();
+    let mut at = |h: u16| {
+        term.draw(|f| app.render_welcome(f, Rect::new(0, 0, 120, h)))
+            .unwrap();
+        (app.welcome.start_rows().len(), note(&app).is_some())
+    };
+    let first = (1..60).find(|&h| at(h).0 > 0).unwrap();
+    assert!(
+        !at(first).1,
+        "a page with no row to spare keeps the list alone"
+    );
+    assert!(at(59).1);
 }
