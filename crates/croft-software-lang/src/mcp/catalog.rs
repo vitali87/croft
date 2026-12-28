@@ -75,12 +75,8 @@ fn write_into(dir: &Path, id: &str) -> Result<PathBuf> {
     let source = find_source(id).with_context(|| format!("no catalog entry '{id}'"))?;
     let _held = hold_now(dir)?;
     let body = source.as_bytes();
-    match holds_already(dir, id, body)? {
-        there @ Some(_) => crate::mcp::registry_index::put_manifest(dir, id, there, body, None),
-        // Nothing the user allowed or disabled is replaced, so settings that
-        // cannot be written do not keep a built-in entry from being added.
-        None => crate::mcp::registry_index::write_manifest(dir, id, body),
-    }
+    let there = holds_already(dir, id, body)?;
+    crate::mcp::registry_index::put_manifest(dir, id, there, body, None)
 }
 
 /// Whether the manifest of `id` in `dir` is exactly `body` already, and `None`
@@ -139,9 +135,32 @@ pub(super) fn note_added(ext_dir: &Path, sha256: &str) -> Result<()> {
     if !known.lines().any(|line| line == sha256) {
         known.push_str(sha256);
         known.push('\n');
-        std::fs::write(&path, known).with_context(|| format!("writing {path:?}"))?;
+        write_whole(&path, known.as_bytes())?;
     }
     Ok(())
+}
+
+/// Write `path`, whole or not at all.
+pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.trim_start_matches('.');
+    let tmp = path.with_file_name(format!(".{name}.tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("writing {path:?}"))
+}
+
+/// Whether croft has put another manifest over the one `id` had, or cannot
+/// tell. A consent that does not say which manifest it is for may be about the
+/// earlier one then.
+pub fn was_replaced(dir: &Path, id: &str) -> bool {
+    match std::fs::read_to_string(dir.join(id).join(ADDED_BY_CROFT)) {
+        Ok(known) => known.lines().count() > 1,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Whether croft may uninstall the `id` in the extensions folder `dir`: croft
@@ -190,22 +209,6 @@ pub(super) fn hold(dir: &Path, wait: bool) -> Result<Option<std::fs::File>> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {path:?}")),
     }
-}
-
-/// Save the consent given to the extension `id` for the manifest with this
-/// `sha256`. Settings keep it by id alone, so it is saved only while that
-/// manifest is still the one there, with installs held off: an install clears
-/// the consent of what it replaces, and one saved after that would be taken
-/// for the new manifest's. Returns whether it was saved.
-pub fn save_consent_in(config_dir: &Path, id: &str, sha256: &str) -> Result<bool> {
-    let _held = hold_now(&config_dir.join("extensions"))?;
-    let ids = BTreeSet::from([id.to_string()]);
-    let now = super::registry::manifest_sha256s_in_dir(config_dir, &ids);
-    let current = now.get(id).is_some_and(|there| there == sha256);
-    if current {
-        crate::prefs::save_mcp_consent_in(config_dir, id)?;
-    }
-    Ok(current)
 }
 
 /// [`hold`] for the UI thread, which does not wait for another croft to finish.
@@ -424,7 +427,8 @@ mod tests {
         let older = format!("{}\n# older\n", find_source("mcp-time").unwrap());
         std::fs::write(dir.join("mcp-time/extension.toml"), &older).unwrap();
         let sha256 = crate::net::sha256_hex(older.as_bytes());
-        assert!(save_consent_in(config.path(), "mcp-time", &sha256).unwrap());
+        crate::prefs::save_mcp_consent_in(config.path(), "mcp-time", &sha256).unwrap();
+        assert!(!was_replaced(&dir, "mcp-time"));
         assert!(consented());
         let commands = crate::mcp::registry::command_ids_of_in_dir(config.path(), "mcp-time");
         let trusted = |print| crate::prefs::trust_mcp_tool_in(config.path(), &commands[0], print);
@@ -435,13 +439,13 @@ mod tests {
         write_into(&dir, "mcp-time").unwrap_err();
         std::fs::remove_dir(dir.join(&blocked)).unwrap();
         assert!(is_removable(&dir, "mcp-time"));
+        crate::prefs::save_mcp_consent_in(config.path(), "mcp-time", &sha256).unwrap();
+        assert!(trusted("older") && !trusted("newer"));
         write_into(&dir, "mcp-time").unwrap();
         assert!(!consented());
         assert!(trusted("newer"), "its tools are trusted afresh");
-        // An answer about the older one that comes too late is not saved.
-        assert!(!save_consent_in(config.path(), "mcp-time", &sha256).unwrap());
-        assert!(!consented());
-        crate::prefs::save_mcp_consent_in(config.path(), "mcp-time").unwrap();
+        assert!(was_replaced(&dir, "mcp-time"));
+        crate::prefs::save_mcp_consent_in(config.path(), "mcp-time", "sum").unwrap();
         write_into(&dir, "mcp-time").unwrap();
         assert!(consented(), "the same manifest again keeps it");
     }

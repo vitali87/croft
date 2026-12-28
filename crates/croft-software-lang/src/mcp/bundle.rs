@@ -234,7 +234,7 @@ mod tests {
         );
 
         // The same one again repairs it, and what was allowed stays allowed.
-        crate::prefs::save_mcp_consent_in(tmp.path(), "codeql").unwrap();
+        crate::prefs::save_mcp_consent_in(tmp.path(), "codeql", &sha).unwrap();
         let again = || Parts::read(bundle.as_slice()).unwrap();
         install_parts(again(), &dir, &store, &pubkey).unwrap();
         let prefs = crate::prefs::Prefs::load(&settings).unwrap();

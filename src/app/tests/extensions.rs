@@ -90,6 +90,37 @@ fn a_replaced_manifest_asks_for_consent_again() {
     assert!(!consent_on_disk(&croft).contains("taker"));
 }
 
+/// #3298: a saved consent names the manifest it was given for, so at the next
+/// start, in this profile or another, it does not pass to a replacement. An id
+/// the user wrote into the file holds until croft installs over it.
+#[test]
+fn a_saved_consent_does_not_pass_to_a_replaced_manifest() {
+    let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let asks = |consents: &str| {
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.config_dir = croft.clone();
+        app.apply_merged_settings(&serde_json::from_str(consents).unwrap());
+        app.run_extension_command("tconsent.go");
+        asks_for_consent(&app)
+    };
+    let sha256 = crate::net::sha256_hex(CONSENT_EXT.as_bytes());
+    let given = format!(
+        r#"{{"mcp_consented":["tconsent"],"mcp_consented_manifests":{{"tconsent":"{sha256}"}}}}"#
+    );
+    let by_hand = r#"{"mcp_consented":["tconsent"]}"#;
+    assert!(!asks(&given) && !asks(by_hand) && asks("{}"));
+
+    let dir = croft.join("extensions/tconsent");
+    let next = CONSENT_EXT.replace("/bin/false", "/bin/next");
+    std::fs::write(dir.join("extension.toml"), &next).unwrap();
+    assert!(asks(&given), "another manifest");
+    assert!(!asks(by_hand), "the user's own edit");
+    let next = crate::net::sha256_hex(next.as_bytes());
+    std::fs::write(dir.join(".croft-added"), format!("{sha256}\n{next}\n")).unwrap();
+    assert!(asks(by_hand), "croft put it over the earlier one");
+}
+
 /// First-run MCP consent gate (#485 review) and settings-reload sync (#2920):
 /// a session grant skips re-prompting, an unwritable prefs file still holds the
 /// session grant while reporting the save error, removing a saved consent from
@@ -253,10 +284,10 @@ tool = "go"
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.config_dir = croft.clone();
     app.consented_extensions = consent_on_disk(&croft);
-    crate::prefs::save_mcp_consent_in(&croft, "mcp-time").unwrap();
+    crate::prefs::save_mcp_consent_in(&croft, "mcp-time", "sum").unwrap();
     app.consented_extensions.insert("mcp-time".into());
     app.disabled_extensions.insert("mcp-time".into());
-    crate::prefs::save_disabled_extensions_in(&croft, &app.disabled_extensions).unwrap();
+    crate::prefs::set_extension_disabled_in(&croft, "mcp-time", true).unwrap();
     assert!(crate::prefs::trust_mcp_tool_in(&croft, "time.now", "fp1"));
     assert!(crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o1"));
 
@@ -607,8 +638,8 @@ fn open_files_follow_the_grammars_of_extensions() {
     app.ext_adds.push((String::from("lang-gleam"), added));
     assert!(app.drain_extension_adds());
     assert_eq!(label(&app), "Gleam");
-    // Disabled in another window once the install was done: it stays off.
-    app.set_extension_enabled("lang-gleam", false);
+    // Disabled in another window once the install was done: it goes off here.
+    crate::prefs::set_extension_disabled_in(&croft, "lang-gleam", true).unwrap();
     let added = crate::jobs::Job::finished(Ok(()));
     app.ext_adds.push((String::from("lang-gleam"), added));
     assert!(app.drain_extension_adds());

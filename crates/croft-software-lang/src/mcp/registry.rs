@@ -313,28 +313,6 @@ pub fn command_ids_of_in_dir(config_dir: &Path, ext_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The sha256 of the manifest of each extension in `ids`, empty for one that
-/// is not there, read from under an explicit config dir.
-pub fn manifest_sha256s_in_dir(
-    config_dir: &Path,
-    ids: &BTreeSet<String>,
-) -> std::collections::BTreeMap<String, String> {
-    let mut found: std::collections::BTreeMap<String, String> =
-        ids.iter().map(|id| (id.clone(), String::new())).collect();
-    if ids.is_empty() {
-        return found;
-    }
-    for src in all_sources_in_dir(config_dir) {
-        if let Ok(m) = manifest::parse(&src)
-            && let Some(sha256) = found.get_mut(&m.id)
-            && sha256.is_empty()
-        {
-            *sha256 = crate::net::sha256_hex(src.as_bytes());
-        }
-    }
-    found
-}
-
 /// Resolve a palette command id to its server and tool, reading the
 /// extensions under an explicit config dir; `disabled` as for
 /// [`viewer_for_path_in_dir`].

@@ -335,32 +335,34 @@ impl App {
         }
         // Adding is asking for it: a disabled state left from
         // when it was built in (CodeQL, #1842) must not hide it. The install
-        // of one from the index has cleared that already, so one that is in
-        // the settings now was put there since, in another window.
-        let was_disabled = self.disabled_extensions.contains(id);
+        // has cleared that in the settings, so one that is there now was put
+        // there since, in another window, or could not be cleared.
+        let was_disabled = self.disabled_extensions.remove(id);
         let saved = if was_disabled && crate::mcp::catalog::is_catalog_entry(id) {
+            // Again, for the error to show: a first install goes on without.
             crate::prefs::set_extension_disabled_in(&self.config_dir, id, false)
         } else {
             Ok(())
         };
-        let enabled = was_disabled
-            && (saved.is_err() || !crate::prefs::is_extension_disabled_in(&self.config_dir, id));
-        if enabled {
-            self.disabled_extensions.remove(id);
+        let disabled = crate::config_layers::is_extension_disabled_in(&self.config_dir, id);
+        if disabled {
+            self.disabled_extensions.insert(id.to_string());
         }
         // An install forgets what an earlier one was allowed to run.
         self.consented_extensions.remove(id);
         self.applied_settings.mcp_consented.remove(id);
         self.refresh_extensions();
-        // One that was here all along, only disabled (another croft put it
-        // there), is no change the refresh sees.
-        if enabled {
+        // One that was here all along, and only switched on or off, is no
+        // change the refresh sees.
+        if was_disabled != disabled {
             self.reload_lsp_extensions();
             if id == "codeql" {
                 self.codeql_availability_changed();
             }
         }
-        self.status = if id == "codeql" {
+        self.status = if disabled {
+            format!("Added '{id}', but your settings have it disabled")
+        } else if id == "codeql" {
             String::from("Added 'codeql' — open it from the QL icon in the activity bar")
         } else {
             format!(
@@ -388,8 +390,13 @@ impl App {
                 format!("'{id}' is your own extension — croft won't delete it; disable it instead");
             return;
         }
-        self.prompted_manifest = crate::mcp::catalog::manifest_sha256(&self.extensions_dir(), &id)
-            .map(|sha256| (id.clone(), sha256));
+        // What the confirmation is about, so another installed meanwhile stays.
+        let Some(sha256) = crate::mcp::catalog::manifest_sha256(&self.extensions_dir(), &id) else {
+            self.status = format!("'{id}' is not installed any more");
+            self.refresh_extensions();
+            return;
+        };
+        self.prompted_manifest = Some((id.clone(), sha256));
         // Confirm before removing: uninstall is destructive and must never fire
         // from a single Delete keypress (or trash click) without asking. Enter in
         // the popup performs it; Esc keeps the extension.
@@ -425,9 +432,10 @@ impl App {
                 // Drop any stale disabled-state for the removed id so a later
                 // re-add starts enabled, matching a fresh install.
                 if self.disabled_extensions.remove(id) {
-                    saved = saved.and(crate::prefs::save_disabled_extensions_in(
+                    saved = saved.and(crate::prefs::set_extension_disabled_in(
                         &self.config_dir,
-                        &self.disabled_extensions,
+                        id,
+                        false,
                     ));
                 }
                 // And its consent: a re-add is a program the user has not
@@ -453,17 +461,17 @@ impl App {
     /// than swallowed, since the user would otherwise be asked again next
     /// launch with no idea why.
     pub(super) fn persist_extension_consent(&mut self, ext_id: &str, sha256: &str) {
-        match crate::mcp::catalog::save_consent_in(&self.config_dir, ext_id, sha256) {
+        match crate::prefs::save_mcp_consent_in(&self.config_dir, ext_id, sha256) {
             // Noted as the file's value, so taking it out of the file again
             // revokes it on the reload (#2920): the settings watch may skip
             // croft's own write, and the reload compares with this snapshot.
-            Ok(true) => {
-                self.applied_settings
-                    .mcp_consented
-                    .insert(ext_id.to_string());
+            Ok(()) => {
+                let applied = &mut self.applied_settings;
+                applied.mcp_consented.insert(ext_id.to_string());
+                applied
+                    .mcp_consented_manifests
+                    .insert(ext_id.to_string(), sha256.to_string());
             }
-            // Another croft has just replaced it: the next run asks again.
-            Ok(false) => {}
             Err(e) => {
                 self.status = format!("Allowed {ext_id}, but the consent could not be saved: {e}");
             }
@@ -480,16 +488,15 @@ impl App {
     }
 
     /// Whether the user allowed the extension `id` to run what its manifest
-    /// with this `sha256` says. Another croft can replace the manifest, and
-    /// this window may not have read the settings since, so the id alone does
-    /// not say. The caller passes the sha256 that came with the command it is
-    /// about to run, so both are from one reading.
+    /// with this `sha256` says. Another croft can replace the manifest, so the
+    /// id alone does not say. The caller passes the sha256 that came with the
+    /// command it is about to run, so both are from one reading.
     pub(super) fn has_extension_consent(&self, id: &str, sha256: &str) -> bool {
         self.consented_extensions.contains(id)
-            && self
-                .consented_manifests
-                .get(id)
-                .is_none_or(|given_for| given_for == sha256)
+            && match self.consented_manifests.get(id) {
+                Some(given_for) => given_for == sha256,
+                None => !crate::mcp::catalog::was_replaced(&self.extensions_dir(), id),
+            }
     }
 
     /// The user said yes to a consent prompt: allow `id` for this session if the
@@ -645,8 +652,7 @@ impl App {
         } else {
             self.disabled_extensions.insert(id.to_string());
         }
-        let mut saved =
-            crate::prefs::save_disabled_extensions_in(&self.config_dir, &self.disabled_extensions);
+        let mut saved = crate::prefs::set_extension_disabled_in(&self.config_dir, id, !enabled);
         // Turning an extension off forgets its tools' fingerprints, so
         // turning it back on re-approves a tool whose definition changed.
         if !enabled {

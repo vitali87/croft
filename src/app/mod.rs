@@ -2677,7 +2677,7 @@ pub struct App {
     /// one alone (`prompt_was_about`).
     prompted_manifest: Option<(String, String)>,
     /// The sha256 of the manifest each of those consents is about
-    /// (`has_extension_consent`).
+    /// (`has_extension_consent`); none for an id the user put in the file.
     consented_manifests: std::collections::BTreeMap<String, String>,
     /// The config dir this app reads extensions and consent from. Carried
     /// rather than re-derived so a test can point one app at a scratch dir
@@ -4591,10 +4591,7 @@ impl App {
             // `config.local.json` and cost a second read before the first frame.
             consented_extensions: built.mcp_consented.clone(),
             prompted_manifest: None,
-            consented_manifests: crate::mcp::registry::manifest_sha256s_in_dir(
-                &crate::paths::config_dir(),
-                &built.mcp_consented,
-            ),
+            consented_manifests: built.mcp_consented_manifests.clone(),
             config_dir: crate::paths::config_dir(),
             settings_profile: if cfg!(test) {
                 None

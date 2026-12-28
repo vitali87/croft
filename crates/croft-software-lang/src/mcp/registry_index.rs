@@ -348,37 +348,47 @@ pub(super) fn put_manifest(
     placed: Option<ext_payload::Placed>,
 ) -> Result<PathBuf> {
     let config_dir = dir.parent().context("no config folder")?;
-    if there != Some(true) {
+    let enable = || crate::prefs::set_extension_disabled_in(config_dir, id, false);
+    let forget = || {
         let commands = super::registry::command_ids_of_in_dir(config_dir, id);
         crate::prefs::forget_mcp_tool_fingerprints_in(config_dir, &commands)?;
-        crate::config_layers::forget_mcp_consent_in(config_dir, id)?;
-    }
-    if there.is_none() {
-        crate::prefs::set_extension_disabled_in(config_dir, id, false)?;
-    }
-    let path = write_manifest(dir, id, body)?;
+        crate::config_layers::forget_mcp_consent_in(config_dir, id)
+    };
+    let path = match there {
+        // The same bytes stay as they are, and so does whose they are.
+        Some(true) => dir.join(id).join("extension.toml"),
+        Some(false) => {
+            forget()?;
+            write_manifest(dir, id, body)?
+        }
+        // Settings that cannot be read or written are no reason to refuse a
+        // first install: nothing the user allowed is replaced by it, and one
+        // that is still disabled says so where it is added.
+        None => {
+            let _ = forget().and(enable());
+            write_manifest(dir, id, body)?
+        }
+    };
     if let Some(placed) = placed {
         placed.keep();
     }
-    crate::prefs::set_extension_disabled_in(config_dir, id, false).with_context(|| {
-        format!("'{id}' is installed, but the settings that say whether it is disabled could not be changed")
-    })?;
+    if there.is_some() {
+        enable().with_context(|| {
+            format!(
+                "'{id}' is installed, but the settings that say whether it is disabled could not be changed"
+            )
+        })?;
+    }
     Ok(path)
 }
 
 /// Put `body` at `dir/<id>/extension.toml`, whole or not at all.
-pub(super) fn write_manifest(dir: &Path, id: &str, body: &[u8]) -> Result<PathBuf> {
+fn write_manifest(dir: &Path, id: &str, body: &[u8]) -> Result<PathBuf> {
     let ext_dir = dir.join(id);
     std::fs::create_dir_all(&ext_dir).with_context(|| format!("creating {ext_dir:?}"))?;
     catalog::note_added(&ext_dir, &crate::net::sha256_hex(body))?;
     let path = ext_dir.join("extension.toml");
-    let tmp = ext_dir.join(format!(".extension.toml.tmp{}", std::process::id()));
-    std::fs::write(&tmp, body)
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-        .with_context(|| format!("writing {path:?}"))?;
+    catalog::write_whole(&path, body)?;
     Ok(path)
 }
 

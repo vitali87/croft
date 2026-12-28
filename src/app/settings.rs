@@ -2061,23 +2061,21 @@ impl App {
             self.consented_extensions.remove(revoked);
             self.consented_manifests.remove(revoked);
         }
-        let granted: std::collections::BTreeSet<String> = p
-            .mcp_consented
-            .difference(&old.mcp_consented)
-            .cloned()
-            .collect();
-        // At start they are all known already, so no manifest is read again.
-        let unknown = granted
-            .iter()
-            .filter(|id| !self.consented_manifests.contains_key(*id))
-            .cloned()
-            .collect();
-        self.consented_manifests
-            .extend(crate::mcp::registry::manifest_sha256s_in_dir(
-                &self.config_dir,
-                &unknown,
-            ));
-        self.consented_extensions.extend(granted);
+        for granted in &p.mcp_consented {
+            let given_for = p.mcp_consented_manifests.get(granted);
+            if old.mcp_consented.contains(granted)
+                && old.mcp_consented_manifests.get(granted) == given_for
+            {
+                continue;
+            }
+            self.consented_extensions.insert(granted.clone());
+            match given_for {
+                Some(sha256) => self
+                    .consented_manifests
+                    .insert(granted.clone(), sha256.clone()),
+                None => self.consented_manifests.remove(granted),
+            };
+        }
     }
 }
 

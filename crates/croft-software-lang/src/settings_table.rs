@@ -127,6 +127,7 @@ pub static SETTINGS: &[Setting] = &[
     user("tour_done").applies(Applies::NextStart),
     user("disable_editor_restore").applies(Applies::NextStart),
     user("mcp_consented"),
+    user("mcp_consented_manifests"),
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),
     workspace("format_on_save"),

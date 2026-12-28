@@ -430,6 +430,13 @@ pub struct Prefs {
     /// id is in this set.
     #[serde(default)]
     pub mcp_consented: BTreeSet<String>,
+    /// The sha256 of the extension manifest each consent croft recorded was
+    /// given for. Every profile shares the installed manifests, so a consent
+    /// without the version it is about would pass to whatever replaces it. An
+    /// id in `mcp_consented` alone (a hand edit, or from an older croft) has
+    /// none.
+    #[serde(default)]
+    pub mcp_consented_manifests: BTreeMap<String, String>,
     /// Trust-on-first-use tool fingerprints, keyed by command id. Recorded the
     /// first time a command's tool is called; a later mismatch (a silent tool
     /// rug-pull) makes croft refuse the call. See
@@ -930,7 +937,8 @@ impl Prefs {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let doc = self.document()?;
+        let _writing = writing();
+        let doc = self.document(path)?;
         // The file is edited in place, so its comments and layout survive a
         // setting changed from inside croft (#1129). Plain JSON only when
         // there is no file yet or it cannot be edited that way.
@@ -965,22 +973,41 @@ impl Prefs {
     /// What [`Prefs::save`] writes: the loaded file with only the settings
     /// that changed since it was read replaced, so keys this struct does not
     /// model survive. A value is compared against the file's own typed view,
-    /// so an untouched setting is left exactly as the user wrote it.
+    /// so an untouched setting is left exactly as the user wrote it. The file
+    /// is read again for this, so a different setting that another thread (an
+    /// extension being installed) saved in between stays.
     ///
     /// With no file read, the file is an empty object, whose typed view is
     /// every default: the first save writes only the settings that differ
     /// from them (#1617). Writing them all pinned every default as a user
     /// setting, over an `extends` base and over any default a later release
     /// changes.
-    fn document(&self) -> Result<serde_json::Value> {
+    fn document(&self, path: &Path) -> Result<serde_json::Value> {
         let current = serde_json::to_value(self).context("serializing prefs")?;
-        let mut doc = self.source.0.clone().unwrap_or_default();
-        let loaded: Self = serde_json::from_value(serde_json::Value::Object(doc.clone()))
+        let source = self.source.0.clone().unwrap_or_default();
+        let now = Self::load(path).ok().and_then(|now| now.source.0);
+        let mut doc = now.unwrap_or_else(|| source.clone());
+        let loaded: Self = serde_json::from_value(serde_json::Value::Object(source))
             .context("re-reading prefs")?;
         let loaded = serde_json::to_value(&loaded).context("serializing prefs")?;
         merge_changed(&mut doc, &loaded, &current);
         Ok(serde_json::Value::Object(doc))
     }
+}
+
+/// Held while a settings file is read, changed and written back, so two
+/// threads of this croft do not write over each other.
+pub(crate) fn writing() -> std::sync::MutexGuard<'static, ()> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held around a change to one member of a list setting (a disabled or an
+/// allowed extension), from reading the list to saving it whole. Taken before
+/// [`writing`].
+pub(crate) fn editing_a_list() -> std::sync::MutexGuard<'static, ()> {
+    static EDITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    EDITING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Persist the on-screen keyboard split choice, preserving other settings.
@@ -1391,25 +1418,11 @@ pub(crate) fn prefs_file_in(config_dir: &Path) -> PathBuf {
     }
 }
 
-/// Persist the set of disabled extension ids, preserving other settings.
-/// The caller says on the status line when it fails.
-pub fn save_disabled_extensions_in(config_dir: &Path, disabled: &BTreeSet<String>) -> Result<()> {
-    let path = prefs_file_in(config_dir);
-    let mut prefs = Prefs::load_for_update(&path)?;
-    prefs.disabled_extensions = disabled.clone();
-    prefs.save(&path)
-}
-
-/// Whether `config.json` has the extension `id` disabled.
-pub fn is_extension_disabled_in(config_dir: &Path, id: &str) -> bool {
-    Prefs::load(&prefs_file_in(config_dir))
-        .is_ok_and(|prefs| prefs.disabled_extensions.contains(id))
-}
-
 /// Set whether the one extension `id` is disabled.
 /// Nothing is written when nothing changes: a machine croft has never run on
 /// has no settings yet, and enabling there needs none.
 pub fn set_extension_disabled_in(config_dir: &Path, id: &str, disabled: bool) -> Result<()> {
+    let _editing = editing_a_list();
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
     if prefs.disabled_extensions.contains(id) != disabled {
@@ -1437,10 +1450,16 @@ pub fn save_tour_done_in(config_dir: &Path) -> Result<()> {
 /// Record a first-run consent for `ext_id` under an explicit config dir: the app carries the
 /// dir it was built with, so a test can point it at a scratch dir instead
 /// of mutating the process-wide environment (which races sibling tests).
-pub fn save_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
+///
+/// `manifest_sha256` is the sha256 of the manifest the user approved.
+pub fn save_mcp_consent_in(config_dir: &Path, ext_id: &str, manifest_sha256: &str) -> Result<()> {
+    let _editing = editing_a_list();
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
     prefs.mcp_consented.insert(ext_id.to_string());
+    prefs
+        .mcp_consented_manifests
+        .insert(ext_id.to_string(), manifest_sha256.to_string());
     prefs.save(&path)
 }
 
@@ -1880,7 +1899,7 @@ mod tests {
         )
         .unwrap();
         assert!(Prefs::load(&jsonc_path).unwrap().osk_split);
-        save_mcp_consent_in(jsonc_dir.path(), "ext").unwrap();
+        save_mcp_consent_in(jsonc_dir.path(), "ext", "sum").unwrap();
         set_disable_secret_redaction(&jsonc_path, true).unwrap();
         let text = std::fs::read_to_string(&jsonc_path).unwrap();
         assert!(text.contains("// shared base"), "{text}");
@@ -1945,7 +1964,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        save_mcp_consent_in(dir.path(), "ext").unwrap();
+        save_mcp_consent_in(dir.path(), "ext", "sum").unwrap();
         assert!(
             Prefs::load_for_update(&path)
                 .unwrap()
@@ -2023,7 +2042,7 @@ mod tests {
     fn mcp_tool_trust_on_first_use_and_forgetting_fingerprints() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        save_mcp_consent_in(dir, "ext").unwrap();
+        save_mcp_consent_in(dir, "ext", "sum").unwrap();
         assert!(trust_mcp_tool_in(dir, "ext.cmd", "fp1"));
         assert!(trust_mcp_tool_in(dir, "ext.cmd", "fp1"));
         assert!(!trust_mcp_tool_in(dir, "ext.cmd", "fp2"));
@@ -2222,5 +2241,29 @@ mod tests {
 
         std::fs::write(&settings, "{ not json").unwrap();
         assert!(set_extension_disabled_in(croft.path(), "codeql", false).is_err());
+    }
+
+    /// #3298: an extension is installed off the UI thread, and both change the
+    /// settings: neither loses the other's change.
+    #[test]
+    fn threads_saving_different_settings_keep_each_other_s() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    for n in 0..10 {
+                        let id = format!("ext-{worker}-{n}");
+                        set_extension_disabled_in(dir, &id, true).unwrap();
+                        save_mcp_consent_in(dir, &id, "sum").unwrap();
+                    }
+                });
+            }
+            scope.spawn(|| save_tour_done_in(dir.path()).unwrap());
+        });
+        let prefs = Prefs::load(&dir.path().join("config.json")).unwrap();
+        assert_eq!(prefs.disabled_extensions.len(), 40);
+        assert_eq!(prefs.mcp_consented.len(), 40);
+        assert!(prefs.tour_done);
     }
 }
