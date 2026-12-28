@@ -207,6 +207,8 @@ pub(super) enum CodeqlRunMode {
 pub(super) struct CodeqlHeldRun {
     pub(super) query: PathBuf,
     pub(super) source: String,
+    /// The query's file as it was then, to tell whether it has changed.
+    pub(super) on_disk: Option<String>,
     pub(super) mode: CodeqlRunMode,
     pub(super) database: PathBuf,
 }

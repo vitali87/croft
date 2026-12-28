@@ -69,6 +69,9 @@ impl App {
         let in_va = self.codeql.selected_section() == Some(Section::VariantAnalysis);
         let in_db = self.codeql.selected_section() == Some(Section::Databases);
         match key.code {
+            // A batch that waits for the CLI has started nothing yet: all of
+            // it goes, not only what is behind its first query.
+            KeyCode::Esc if self.codeql_jobs.cli_wait.is_some() => self.cancel_codeql_run(),
             KeyCode::Esc if !self.codeql_jobs.run_queue.is_empty() => self.cancel_codeql_queue(),
             KeyCode::Esc if self.codeql_jobs.run_pending() => self.cancel_codeql_run(),
             KeyCode::Esc => self.set_sidebar_view(SidebarView::Explorer),

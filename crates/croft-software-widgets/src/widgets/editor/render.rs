@@ -791,7 +791,11 @@ impl Widget for &mut Editor {
         self.last_gutter_width = gutter_width;
         // A pane squeezed narrower than the gutter has no cell for text, and
         // line numbers cut to their first digits would read as other lines.
+        // Nor does a click there land on what an earlier, wider frame showed.
         if inner.width <= gutter_width {
+            self.last_wrap_rows.clear();
+            self.sticky_click_rows.clear();
+            self.last_hscrollbar = Rect::default();
             return;
         }
         // Rebuild the git-gutter marks if the buffer moved since last frame

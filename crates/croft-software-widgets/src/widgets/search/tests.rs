@@ -630,6 +630,27 @@ fn rows_hold_still_while_aimed_at_and_sort_in_afterwards() {
     assert_eq!(panel.selected, 0, "the selection followed its hit");
     assert!(!panel.settle_hits());
 
+    // Two matches of one line that waited: the second stays chosen.
+    let on_one_line = |column: usize| {
+        let mut h = at("z");
+        h.multiline = Some(Box::new(crate::search::MultilineSpan {
+            column,
+            end_line: 1,
+            preview: 0..1,
+            clipped: false,
+        }));
+        h
+    };
+    panel.begin_run();
+    panel.add_hits(vec![at("m")]);
+    panel.pointer_moved(Some((col, row)));
+    panel.add_hits(vec![on_one_line(0), on_one_line(2)]);
+    panel.selected = 2;
+    panel.pointer_moved(None);
+    assert!(panel.settle_hits());
+    let chosen = panel.hits[panel.selected].multiline.as_ref().unwrap();
+    assert_eq!(chosen.column, 2);
+
     // The arrow keys hold the rows until the scan ends.
     panel.begin_run();
     panel.add_hits(vec![at("m"), at("p")]);

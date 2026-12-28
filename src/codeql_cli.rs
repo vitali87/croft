@@ -300,11 +300,17 @@ pub fn download_and_install(
     asset: &str,
     send: &dyn Fn(JobUpdate),
 ) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    // One croft installs a version at a time: another waits here, then finds
+    // it installed. A file system without locks goes ahead without waiting.
+    let lock = std::fs::File::create(root.join(format!("{version}.lock"))).ok();
+    if let Some(lock) = &lock {
+        let _ = lock.lock();
+    }
     let program = managed_program(root, version);
     if program.is_file() {
         return Ok(program);
     }
-    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let zip = root.join(format!("{version}.download.zip"));
     let url = download_url(version, asset);
     let mut last_mb = u64::MAX;
@@ -493,5 +499,37 @@ mod tests {
         assert!(install_from_zip(&bad, &root, "2.21.0").is_err());
         assert!(!root.join("2.21.0").exists());
         assert!(!root.join("2.21.0.partial").exists());
+    }
+
+    /// Two crofts that install one version at once: one downloads it, the
+    /// other waits and uses that.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_two_ask_for_at_once_is_downloaded_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("release.zip");
+        write_test_archive(&zip, "#!/bin/sh\n");
+        let root = tmp.path().join("cli");
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&downloads);
+        let net = Net {
+            latest: Arc::new(|| Err(String::from("offline"))),
+            download: Arc::new(move |_, dest, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::fs::copy(&zip, dest).map_err(|e| e.to_string())?;
+                Ok(())
+            }),
+        };
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let program = download_and_install(&net, &root, "2.20.0", "a.zip", &|_| {});
+                    assert_eq!(program, Ok(managed_program(&root, "2.20.0")));
+                });
+            }
+        });
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
     }
 }

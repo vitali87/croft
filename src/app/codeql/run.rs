@@ -104,6 +104,7 @@ impl App {
                     name.unwrap_or_default()
                 );
                 self.codeql_jobs.cli_wait = Some(CodeqlHeldRun {
+                    on_disk: std::fs::read_to_string(&query).ok(),
                     query,
                     source: source.to_string(),
                     mode,

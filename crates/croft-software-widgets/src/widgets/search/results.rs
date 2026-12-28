@@ -142,17 +142,19 @@ impl SearchPanel {
         let in_view = (self.scroll..self.scroll + viewport).contains(&self.selected);
         // One that waited is found again by where it is; the merge follows
         // the ones that were already sorted.
+        // A multi-line search can list several matches of one line.
+        let column = |h: &SearchHit| h.multiline.as_ref().map(|m| m.column);
         let find = |i: usize| {
             i.checked_sub(from)
                 .and_then(|i| waiting.get(i))
-                .map(|h| (h.path.clone(), h.line_no))
+                .map(|h| (h.path.clone(), h.line_no, column(h)))
         };
         let (selected, top) = (find(self.selected), find(self.scroll));
         self.merge_hits(waiting);
-        let place = |(path, line): (PathBuf, usize)| {
+        let place = |(path, line, col): (PathBuf, usize, Option<usize>)| {
             self.hits
                 .iter()
-                .position(|h| h.path == path && h.line_no == line)
+                .position(|h| h.path == path && h.line_no == line && column(h) == col)
         };
         let (selected, top) = (selected.and_then(place), top.and_then(place));
         self.selected = selected.unwrap_or(self.selected);

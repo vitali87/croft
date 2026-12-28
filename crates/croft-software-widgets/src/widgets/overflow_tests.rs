@@ -376,3 +376,19 @@ fn a_tab_wider_than_the_strip_is_cut_instead_of_left_out() {
         );
     }
 }
+
+/// A pane too narrow for text keeps no click map of the wider frame before
+/// it: its rows may name lines that are gone.
+#[test]
+fn a_click_in_a_pane_too_narrow_for_text_does_not_use_the_wider_frames_rows() {
+    let mut editor = Editor::new();
+    editor.lines = vec!["one".into(), "two".into(), "three".into()];
+    let mut buf = Buffer::empty(Rect::new(0, 0, 60, 20));
+    (&mut editor).render(Rect::new(0, 0, 60, 20), &mut buf);
+    editor.lines.truncate(1);
+    (&mut editor).render(Rect::new(0, 0, 5, 20), &mut buf);
+    for row in 0..20 {
+        editor.click(4, row);
+        assert_eq!(editor.cursor_row, 0);
+    }
+}
