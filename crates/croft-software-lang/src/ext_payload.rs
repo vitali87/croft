@@ -38,7 +38,9 @@ pub fn host_triple() -> Option<&'static str> {
     triple_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
-fn triple_for(os: &str, arch: &str) -> Option<&'static str> {
+/// The target triple of the payloads for a machine, named as in
+/// [`std::env::consts`].
+pub fn triple_for(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
         ("linux", "x86_64") => Some("x86_64-unknown-linux-musl"),
         ("linux", "aarch64") => Some("aarch64-unknown-linux-musl"),

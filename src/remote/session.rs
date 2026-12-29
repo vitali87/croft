@@ -194,6 +194,7 @@ pub(super) fn run_croft_session(
     push_config_files(&ssh, &SyncResolution::default(), &mut |msg| {
         println!("{msg}")
     });
+    spawn_extension_push(&ssh);
     // A file edited on this machine while the session runs follows it
     // (#262); the remote croft applies it on arrival. Stops with the session.
     let repush = ConfigRepush::start(&ssh, repush_watch);

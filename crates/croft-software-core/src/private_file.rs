@@ -10,21 +10,27 @@ use anyhow::{Context, Result};
 /// backup) carry unsaved text, and a crash mid-write must not leave half.
 /// Creates `path`'s directory as needed.
 pub fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish_private(path, bytes, true, 0o600)
+    publish_private(path, bytes, true, 0o600, true)
 }
 
 /// Publish a complete private file only if nothing else won the name.
 pub fn create_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish_private(path, bytes, false, 0o600)
+    publish_private(path, bytes, false, 0o600, true)
 }
 
 /// Publish a verified executable with owner-only access, without ever
 /// replacing an existing file or following a destination symlink.
 pub fn create_executable_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish_private(path, bytes, false, 0o700)
+    publish_private(path, bytes, false, 0o700, true)
 }
 
-fn publish_private(path: &Path, bytes: &[u8], replace: bool, mode: u32) -> Result<()> {
+/// [`write_private_atomically`] for what may be lost: it does not wait until
+/// the disk has it, so after a power cut the file can be empty.
+pub fn write_private_cache(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_private(path, bytes, true, 0o600, false)
+}
+
+fn publish_private(path: &Path, bytes: &[u8], replace: bool, mode: u32, flush: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -45,7 +51,9 @@ fn publish_private(path: &Path, bytes: &[u8], replace: bool, mode: u32) -> Resul
         opts.mode(mode);
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if flush {
+            f.sync_all()?;
+        }
         if replace {
             std::fs::rename(&tmp, path)
         } else {

@@ -48,6 +48,15 @@ pub enum ExtensionAction {
     Install {
         /// The bundle file.
         bundle: PathBuf,
+        /// Leave it disabled if your settings have it so. Otherwise adding it
+        /// turns it on.
+        #[arg(long)]
+        keep_disabled: bool,
+        /// Which of a sender's bundles this is, as `sender:number`, for one
+        /// that may arrive late: it is left out when a later one was there
+        /// before it. `croft remote` numbers what it sends.
+        #[arg(long, value_name = "SENDER:NUMBER")]
+        in_order: Option<crate::mcp::bundle::Order>,
     },
 }
 
@@ -551,8 +560,8 @@ pub enum CliCommand {
         path: Option<PathBuf>,
     },
     // Issue #262.
-    /// Push your keybindings, snippets, triggers, matchers and macros to a
-    /// remote now, as connecting does. A file edited on the remote
+    /// Push your keybindings, snippets, triggers, matchers, macros and
+    /// extensions to a remote now, as connecting does. A file edited on the remote
     /// since the last push is left alone: --diff compares it, and
     /// --take-local or --keep-remote settles it.
     SyncConfig {

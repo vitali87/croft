@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -94,10 +95,15 @@ fn entry_for(index_bytes: &[u8], id: &str) -> Result<IndexEntry> {
 
 /// Download `id` and everything needed to install it offline on `triple` (this
 /// machine's when `None`), checked as an install would check it. Returns the
-/// bundle's bytes.
-pub fn download(id: &str, triple: Option<&str>) -> Result<Vec<u8>> {
+/// bundle's bytes. The index has one version of each; with `only`, any but the
+/// one whose manifest has that sha256 is refused.
+pub fn download(id: &str, triple: Option<&str>, only: Option<&str>) -> Result<Vec<u8>> {
     let (index_bytes, signature) = index::fetch_verified_index()?;
     let entry = entry_for(&index_bytes, id)?;
+    ensure!(
+        only.is_none_or(|sha256| entry.sha256.eq_ignore_ascii_case(sha256)),
+        "the extension index has another version of '{id}' than this machine"
+    );
     let manifest = index::http_get(&entry.manifest_url)?;
     let parsed = index::checked_manifest(&entry, &manifest)?;
     let payload = if parsed.runtime.is_some() {
@@ -127,8 +133,9 @@ pub fn download(id: &str, triple: Option<&str>) -> Result<Vec<u8>> {
 }
 
 /// Install the bundle at `path` into `extensions_dir` without touching the
-/// network. Returns the extension's id.
-pub fn install(path: &Path, extensions_dir: &Path) -> Result<String> {
+/// network. Unless `keep_disabled`, one the user has disabled is turned on.
+/// Returns the extension's id.
+pub fn install(path: &Path, extensions_dir: &Path, keep_disabled: bool) -> Result<String> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let parts = Parts::read(std::io::BufReader::new(file))
         .with_context(|| format!("{} is not an extension bundle", path.display()))?;
@@ -137,7 +144,67 @@ pub fn install(path: &Path, extensions_dir: &Path) -> Result<String> {
         extensions_dir,
         &ext_payload::store_dir()?,
         &index::INDEX_PUBLIC_KEY,
+        keep_disabled,
     )
+}
+
+/// How long an install waits for another one to end.
+pub const WAIT_LIMIT: Duration = Duration::from_secs(240);
+/// How long an install in order may take before it is ended.
+pub const INSTALL_LIMIT: Duration = Duration::from_secs(240);
+
+/// Which of a sender's bundles one is, written `sender:number`. A later one
+/// has a higher number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    sender: String,
+    number: u128,
+}
+
+impl std::str::FromStr for Order {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let (sender, number) = text.split_once(':').context("not sender:number")?;
+        ensure!(
+            !sender.is_empty() && sender.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "a sender is letters and digits"
+        );
+        Ok(Self {
+            sender: sender.to_string(),
+            number: number.parse()?,
+        })
+    }
+}
+
+/// Run `install` alone, one at a time on this machine, and only if no later
+/// bundle of the same sender was before it: a sender may have given up on an
+/// install that is still to come, and has sent the next one since. `dir` keeps
+/// the lock and the highest number of each sender.
+///
+/// The lock is the system's, held by this process: it is let go when the
+/// process ends, however that is, and never before.
+pub fn in_order<T>(
+    dir: &Path,
+    order: &Order,
+    wait: Duration,
+    install: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    std::fs::create_dir_all(dir)?;
+    let _alone = crate::config_sync::lock_file_within(&dir.join("extension-install"), wait)
+        .context("another install is still running")?;
+    let path = dir.join(format!("extension-install-{}.last", order.sender));
+    let last: Option<u128> = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text.trim().parse().context("reading the last number")?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("reading the last number"),
+    };
+    ensure!(
+        last.is_none_or(|last| last < order.number),
+        "a later one was sent since; left as it is"
+    );
+    crate::private_file::write_private_atomically(&path, order.number.to_string().as_bytes())?;
+    install()
 }
 
 fn install_parts(
@@ -145,6 +212,7 @@ fn install_parts(
     extensions_dir: &Path,
     store: &Path,
     pubkey: &[u8],
+    keep_disabled: bool,
 ) -> Result<String> {
     ensure!(
         index::verify_signature(&parts.index, &parts.signature, pubkey),
@@ -159,7 +227,7 @@ fn install_parts(
         store,
         &entry,
         &parts.manifest,
-        super::catalog::is_disabled(extensions_dir, &named.id),
+        !keep_disabled && super::catalog::is_disabled(extensions_dir, &named.id),
         &|_| match &parts.payload {
             Some((triple, body)) if Some(triple.as_str()) == ext_payload::host_triple() => {
                 Ok(body.clone())
@@ -176,6 +244,56 @@ mod tests {
     use super::*;
     use crate::mcp::registry_index::CODEQL_MANIFEST;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    /// An install that was given up on, and starts only after a later one,
+    /// leaves what that installed. Another sender has an order of its own.
+    #[test]
+    fn an_older_install_does_not_undo_a_later_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |order: &str| {
+            let order = order.parse().unwrap();
+            in_order(tmp.path(), &order, Duration::ZERO, || Ok(()))
+        };
+        run("me:7").unwrap();
+        let e = run("me:6").unwrap_err();
+        assert!(e.to_string().contains("a later one was sent"), "{e}");
+        assert!(run("me:7").is_err(), "nor the same one twice");
+        run("you:1").unwrap();
+        run("me:8").unwrap();
+        for wrong in ["me", ":1", "../me:1", "me:x"] {
+            assert!(wrong.parse::<Order>().is_err(), "{wrong}");
+        }
+    }
+
+    /// An install waits for the one that runs, and is given up on when that
+    /// does not end; one that fails lets the next go on.
+    #[test]
+    fn installs_run_one_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, long) = (tmp.path(), Duration::from_secs(20));
+        let order = |n: u32| format!("me:{n}").parse::<Order>().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        in_order(dir, &order(1), long, || {
+            let e = in_order(dir, &order(2), Duration::ZERO, || Ok(())).unwrap_err();
+            assert!(e.to_string().contains("still running"), "{e}");
+            let tell = tell.clone();
+            let (dir, order) = (dir.to_path_buf(), order(3));
+            std::thread::spawn(move || {
+                let done = in_order(&dir, &order, long, || {
+                    tell.send("second").unwrap();
+                    Ok(())
+                });
+                assert!(done.is_ok());
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(told.try_recv().is_err(), "it waits");
+            anyhow::Ok(())
+        })
+        .unwrap();
+        assert_eq!(told.recv_timeout(long), Ok("second"));
+        assert!(in_order(dir, &order(4), long, || bail!("no") as Result<()>).is_err());
+        in_order(dir, &order(5), long, || Ok(())).unwrap();
+    }
 
     fn signed_bundle(manifest: &str, sha256: &str) -> (Vec<u8>, Vec<u8>) {
         let rng = ring::rand::SystemRandom::new();
@@ -218,7 +336,7 @@ mod tests {
         .unwrap();
         let parts = Parts::read(bundle.as_slice()).unwrap();
         assert_eq!(
-            install_parts(parts, &dir, &store, &pubkey).unwrap(),
+            install_parts(parts, &dir, &store, &pubkey, false).unwrap(),
             "codeql"
         );
         let written = std::fs::read_to_string(dir.join("codeql/extension.toml")).unwrap();
@@ -233,10 +351,17 @@ mod tests {
             "what an earlier codeql was allowed to run is forgotten"
         );
 
+        // One that is only sent along stays off where the user has it so.
+        crate::prefs::set_extension_disabled_in(tmp.path(), "codeql", true).unwrap();
+        let sent = Parts::read(bundle.as_slice()).unwrap();
+        install_parts(sent, &dir, &store, &pubkey, true).unwrap();
+        let prefs = crate::prefs::Prefs::load(&settings).unwrap();
+        assert!(prefs.disabled_extensions.contains("codeql"));
+
         // The same one again repairs it, and what was allowed stays allowed.
         crate::prefs::save_mcp_consent_in(tmp.path(), "codeql", &sha).unwrap();
         let again = || Parts::read(bundle.as_slice()).unwrap();
-        install_parts(again(), &dir, &store, &pubkey).unwrap();
+        install_parts(again(), &dir, &store, &pubkey, false).unwrap();
         let prefs = crate::prefs::Prefs::load(&settings).unwrap();
         assert!(prefs.mcp_consented.contains("codeql"));
 
@@ -250,7 +375,7 @@ mod tests {
         let blocked = dir.join("codeql").join(blocked);
         std::fs::create_dir(&blocked).unwrap();
         let parts = Parts::read(upgrade.as_slice()).unwrap();
-        install_parts(parts, &dir, &store, &upgrade_key).unwrap_err();
+        install_parts(parts, &dir, &store, &upgrade_key, false).unwrap_err();
         std::fs::remove_dir(&blocked).unwrap();
         let prefs = crate::prefs::Prefs::load(&settings).unwrap();
         assert!(prefs.disabled_extensions.contains("codeql"));
@@ -260,7 +385,7 @@ mod tests {
         let mine = format!("{CODEQL_MANIFEST}\n# mine\n");
         std::fs::write(dir.join("codeql/extension.toml"), &mine).unwrap();
         assert!(!removable("codeql"));
-        let why = install_parts(again(), &dir, &store, &pubkey).unwrap_err();
+        let why = install_parts(again(), &dir, &store, &pubkey, false).unwrap_err();
         assert!(why.to_string().contains("of your own"), "{why}");
         let kept = std::fs::read_to_string(dir.join("codeql/extension.toml")).unwrap();
         assert_eq!(kept, mine);
@@ -283,7 +408,7 @@ mod tests {
         let sha = crate::net::sha256_hex(CODEQL_MANIFEST.as_bytes());
         let (bundle, pubkey) = signed_bundle(CODEQL_MANIFEST, &sha);
         let parts = Parts::read(bundle.as_slice()).unwrap();
-        install_parts(parts, &dir, &store, &pubkey).unwrap();
+        install_parts(parts, &dir, &store, &pubkey, false).unwrap();
         let held = crate::mcp::catalog::hold(&dir, true).unwrap();
         let why = crate::mcp::catalog::uninstall_in(&dir, "codeql", None).unwrap_err();
         assert!(why.to_string().contains("another croft"), "{why}");
@@ -300,7 +425,7 @@ mod tests {
         let sha = crate::net::sha256_hex(CODEQL_MANIFEST.as_bytes());
         let refuse = |bundle: &[u8], pubkey: &[u8], why: &str| {
             let parts = Parts::read(bundle).unwrap();
-            let e = install_parts(parts, &dir, &store, pubkey).unwrap_err();
+            let e = install_parts(parts, &dir, &store, pubkey, false).unwrap_err();
             assert!(e.to_string().contains(why), "{why}: {e}");
             assert!(!dir.exists(), "{why}");
         };
