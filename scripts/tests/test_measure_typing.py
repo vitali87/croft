@@ -42,17 +42,19 @@ class MeasureTyping(unittest.TestCase):
     def test_the_letter_and_the_colored_word_are_timed_apart(self) -> None:
         screen = self.screen(TYPED)
         self.assertEqual(screen.quiet(2.0), b"ready")
-        screen.send(b"n")
-        shown, colored = screen.time_until(b"n", b"return")
+        shown, colored = screen.time_key(b"n", b"n", b"return")
         self.assertLess(shown, colored)
         self.assertGreater(colored, 90)
 
     def test_a_word_that_is_never_colored_is_an_error(self) -> None:
         screen = self.screen(TYPED)
         screen.quiet(2.0)
-        screen.send(b"r")
         with self.assertRaisesRegex(SystemExit, "never drawn"):
-            screen.time_until(b"r", b"return", most=0.3)
+            screen.time_key(b"r", b"r", b"return", most=0.3)
+
+    def test_one_slow_letter_of_a_few_counts(self) -> None:
+        self.assertEqual(measure_typing.within_95([1.0, 90.0, 2.0]), 90.0)
+        self.assertEqual(measure_typing.within_95([1.0] * 19 + [90.0]), 1.0)
 
 
 if __name__ == "__main__":

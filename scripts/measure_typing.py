@@ -27,6 +27,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import pty
 import re
@@ -117,9 +118,10 @@ class Screen:
     def send(self, keys: bytes) -> None:
         os.write(self.fd, keys)
 
-    def time_until(self, *wanted: bytes, most: float = 5.0) -> list[float]:
-        """Milliseconds from now until each of `wanted` was drawn in one piece."""
+    def time_key(self, key: bytes, *wanted: bytes, most: float = 5.0) -> list[float]:
+        """Milliseconds from pressing `key` until each of `wanted` was drawn in one piece."""
         start, seen, times = time.perf_counter(), b"", {}
+        self.send(key)
         while len(times) < len(wanted):
             left = most - (time.perf_counter() - start)
             more = self.read(left) if left > 0 else b""
@@ -178,8 +180,7 @@ def measure(binary: Path, program: Path | None, lines: int, count: int) -> tuple
                 for letter in WORD[:-1]:
                     screen.send(bytes([letter]))
                     screen.quiet()
-                screen.send(WORD[-1:])
-                times = screen.time_until(WORD[-1:], WORD)
+                times = screen.time_key(WORD[-1:], WORD[-1:], WORD)
                 shown.append(times[0])
                 colored.append(times[1])
                 screen.quiet()
@@ -188,6 +189,11 @@ def measure(binary: Path, program: Path | None, lines: int, count: int) -> tuple
             return shown, colored
         finally:
             screen.close()
+
+
+def within_95(times: list[float]) -> float:
+    """What at least 95% of `times` stay within."""
+    return sorted(times)[math.ceil(0.95 * len(times)) - 1]
 
 
 def main() -> int:
@@ -203,7 +209,7 @@ def main() -> int:
     for lines in args.lines:
         row = []
         for times in measure(args.binary.resolve(), args.program and args.program.resolve(), lines, args.count):
-            row += [statistics.median(times), sorted(times)[int(0.95 * (len(times) - 1))]]
+            row += [statistics.median(times), within_95(times)]
         late |= row[1] > args.budget
         print(f"{lines:>7} {row[0]:>17.1f} {row[1]:>7.1f} {row[2]:>19.1f} {row[3]:>7.1f}", flush=True)
     return int(late)
