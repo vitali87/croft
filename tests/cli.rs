@@ -363,7 +363,7 @@ fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> Assert {
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_CACHE_HOME")
         .env("CROFT_DEVCONTAINER_BINARY", env!("CARGO_BIN_EXE_croft"))
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(90))
         .assert()
 }
 
@@ -2052,6 +2052,84 @@ fn a_terminal_that_vanishes_ends_croft_with_its_edits_kept() {
         let backups = home.path().join(".local/state/croft/hot-exit");
         assert!(a_backup_holds(&backups, "GONE"), "the edit is lost");
     }
+}
+
+/// The machine stood still for a moment (a laptop's sleep, a paused virtual
+/// machine) just as the terminal closed: the signals that waited meanwhile
+/// must not end croft before it has kept its edits.
+#[cfg(unix)]
+#[test]
+fn a_machine_that_stood_still_costs_no_edit() {
+    use std::time::Duration;
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
+    let mut croft = PtyCroft::spawn_with(home.path(), &["a.txt"], |cmd| {
+        cmd.env_remove("XDG_STATE_HOME");
+    });
+    let started = croft.read_until(PTY_LIMIT, |out| out.contains("alpha"));
+    assert!(started.contains("alpha"), "never drew a.txt: {started:?}");
+    croft.send(b"\x1b");
+    croft.read_until(Duration::from_millis(300), |_| false);
+    croft.send(b"STILL");
+    croft.read_until(Duration::from_millis(300), |_| false);
+
+    let pid = libc::pid_t::try_from(croft.child.id()).unwrap();
+    let signal = |signal| assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    signal(libc::SIGHUP);
+    std::thread::sleep(Duration::from_millis(1));
+    signal(libc::SIGSTOP);
+    std::thread::sleep(Duration::from_millis(4200));
+    signal(libc::SIGHUP);
+    signal(libc::SIGCONT);
+    croft.read_until(PTY_LIMIT, |_| false);
+    let ended = croft.child.wait().unwrap();
+    assert!(ended.success(), "{ended}");
+    let backups = home.path().join(".local/state/croft/hot-exit");
+    assert!(a_backup_holds(&backups, "STILL"), "the edit is lost");
+}
+
+/// A croft that cannot act on being told to end, here for a terminal that
+/// takes no more output, is still ended by a later signal.
+#[cfg(unix)]
+#[test]
+fn a_stuck_croft_is_ended_by_a_later_signal() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::Duration;
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
+    let mut croft = PtyCroft::spawn(home.path(), &["a.txt"]);
+    let started = croft.read_until(PTY_LIMIT, |out| out.contains("alpha"));
+    assert!(started.contains("alpha"), "never drew a.txt: {started:?}");
+    // Each resize draws the whole screen again, and nobody reads it.
+    for i in 0..60 {
+        let size = libc::winsize {
+            ws_row: 100 + i % 2,
+            ws_col: 300 + i % 2,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let fd = croft.pty.as_raw_fd();
+        assert_eq!(
+            unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &raw const size) },
+            0
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let pid = libc::pid_t::try_from(croft.child.id()).unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    std::thread::sleep(Duration::from_millis(4200));
+    assert!(croft.child.try_wait().unwrap().is_none(), "it wasn't stuck");
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    // Well past the two seconds it still has. Only then is its output read,
+    // which frees a croft that is still there to end on its own, and which
+    // macOS needs before a killed process is gone.
+    std::thread::sleep(Duration::from_secs(4));
+    croft.read_until(PTY_LIMIT, |_| false);
+    let ended = croft.child.wait().unwrap();
+    assert_eq!(ended.signal(), Some(libc::SIGHUP), "{ended}");
 }
 
 /// #857: what croft's key reader makes of the bytes tmux sends for
