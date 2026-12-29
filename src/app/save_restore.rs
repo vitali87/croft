@@ -1631,15 +1631,7 @@ impl App {
             match self.editor.hex_save(force) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
-                    // Local history captures the new bytes like every
-                    // other successful save path (#191 review).
-                    if let Some(path) = self.editor.path.clone() {
-                        let seats = self.editor.provenance_to_record();
-                        let described = self.editor.bytes_for_disk();
-                        self.record_history_snapshot_of(&path, seats, described);
-                        self.invalidate_blame_for(&path);
-                        self.refresh_dependencies_if_manifest(&path);
-                    }
+                    self.after_write();
                 }
                 Ok(SaveOutcome::DiskConflict) => {
                     self.force_save_armed = true;
@@ -1675,13 +1667,7 @@ impl App {
             match self.editor.sheet_save(force && direct_save, direct_save) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
-                    if let Some(path) = self.editor.path.clone() {
-                        let seats = self.editor.provenance_to_record();
-                        let described = self.editor.bytes_for_disk();
-                        self.record_history_snapshot_of(&path, seats, described);
-                        self.invalidate_blame_for(&path);
-                        self.refresh_dependencies_if_manifest(&path);
-                    }
+                    self.after_write();
                 }
                 Ok(SaveOutcome::DiskConflict) => {
                     self.force_save_armed = true;
@@ -2107,14 +2093,10 @@ impl App {
         self.save_with_encoding_inner(encoding_rs::UTF_8, force);
     }
 
-    /// Run the same post-write hooks for ordinary saves, explicit conflict
-    /// overrides and changes of encoding. Each has committed the active tab.
-    fn after_text_save(&mut self) {
-        self.status = self.editor.status.clone();
+    /// What every save does once the active tab's file is written, whatever
+    /// view it was saved from: local history, checks, blame, dependencies.
+    fn after_write(&mut self) {
         if let Some(path) = self.editor.path.clone() {
-            let active_buf = self.editor.tab_id;
-            self.auto_format_save_queue
-                .retain(|(id, _, _)| *id != active_buf);
             let seats = self.editor.provenance_to_record();
             let described = self.editor.bytes_for_disk();
             self.record_history_snapshot_of(&path, seats, described);
@@ -2122,6 +2104,18 @@ impl App {
             self.invalidate_blame_for(&path);
             self.refresh_dependencies_if_manifest(&path);
         }
+    }
+
+    /// Run the same post-write hooks for ordinary saves, explicit conflict
+    /// overrides and changes of encoding. Each has committed the active tab.
+    fn after_text_save(&mut self) {
+        self.status = self.editor.status.clone();
+        if self.editor.path.is_some() {
+            let active_buf = self.editor.tab_id;
+            self.auto_format_save_queue
+                .retain(|(id, _, _)| *id != active_buf);
+        }
+        self.after_write();
         self.lsp_notify_saved();
         self.reload_config_if_needed();
     }

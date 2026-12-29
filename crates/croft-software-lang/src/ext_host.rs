@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -41,6 +41,9 @@ const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// How often a waiting request looks whether it is still wanted.
 const WANTED_EVERY: Duration = Duration::from_millis(50);
+
+/// How often a request looks whether it is its turn.
+const TURN_EVERY: Duration = Duration::from_millis(5);
 
 /// How long a request whose program died waits for the rest of its stderr.
 const EXIT_REASON_WAIT: Duration = Duration::from_millis(500);
@@ -233,14 +236,7 @@ impl Program {
         params: impl Serialize,
         unwanted: &AtomicBool,
     ) -> Result<T, String> {
-        let mut slot = self
-            .slot
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if unwanted.load(Ordering::Relaxed) {
-            return Err(String::from("stopped"));
-        }
+        let mut slot = self.turn(unwanted)?;
         let path = self.approved()?;
         // After an upgrade the new version answers from here on.
         let mut running = match slot
@@ -269,6 +265,19 @@ impl Program {
             }),
             Err(Trouble::Refused(why) | Trouble::Lost(why)) => Err(why),
         }
+    }
+
+    /// Wait until no other request is using the program, for as long as this one
+    /// is wanted.
+    fn turn(&self, unwanted: &AtomicBool) -> Result<MutexGuard<'_, Option<Running>>, String> {
+        while !unwanted.load(Ordering::Relaxed) {
+            match self.slot.running.try_lock() {
+                Ok(slot) => return Ok(slot),
+                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(TURN_EVERY),
+            }
+        }
+        Err(String::from("stopped"))
     }
 
     /// Remember why the program was lost, or that it answers. One stopped
@@ -430,7 +439,7 @@ impl Running {
 
 /// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
 /// which opens `.tbl` files as tables, `.dtx` ones as documents and `.box` ones
-/// as trees, and checks `.chk` ones, and return the manifest it is installed with and the sha256 of its
+/// as trees, and checks `.chk` and `.tsv` ones, and return the manifest it is installed with and the sha256 of its
 /// text.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn install_script_for_test(
@@ -452,7 +461,7 @@ pub fn install_script_for_test(
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn script_manifest_for_test(id: &str) -> String {
     format!(
-        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\nproblems = [\"chk\"]\n"
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\nproblems = [\"chk\", \"tsv\"]\n"
     )
 }
 
@@ -572,12 +581,21 @@ mod tests {
         let (manifest, sha256) = install_script_for_test(store.path(), "hangs", &hangs);
         let approval = ext_payload::approval(store.path(), "hangs", &sha256);
         let program = programs.of(&manifest, &sha256, approval);
+        let let_go = AtomicBool::new(false);
         let unwanted = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let ask = scope.spawn(|| program.open_tables(Path::new("/f.tbl"), &unwanted));
             while !asked.exists() && !ask.is_finished() {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // One that waits for its turn ends at once when it is let go.
+            let waits = scope.spawn(|| program.check(Path::new("/f.chk"), &let_go).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waits.is_finished());
+            let_go.store(true, Ordering::Relaxed);
+            assert_eq!(waits.join().unwrap().unwrap_err(), "stopped");
+            assert!(!ask.is_finished());
+
             unwanted.store(true, Ordering::Relaxed);
             assert_eq!(ask.join().unwrap().unwrap_err(), "stopped");
         });

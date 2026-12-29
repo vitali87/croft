@@ -745,3 +745,43 @@ fn a_program_checks_a_file_for_problems() {
     app.stop_program("lines");
     assert_eq!(rows(&app), []);
 }
+
+/// A save from a grid or from the hex view is checked like any other.
+#[test]
+fn a_save_from_another_view_is_checked_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let found = |app: &App, file: &Path| -> usize {
+        let groups = app.problems.groups().iter().filter(|g| g.path == file);
+        groups.map(|g| g.items.len()).sum()
+    };
+    let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+
+    let sheet = tmp.path().join("a.tsv");
+    std::fs::write(&sheet, "name\tnote\nbad\t1\n").unwrap();
+    let hex = tmp.path().join("a.chk");
+    std::fs::write(&hex, "bad\n").unwrap();
+    for file in [&sheet, &hex] {
+        app.check_saved_file(file);
+        settle(&mut app);
+        assert_eq!(found(&app, file), 1);
+    }
+
+    app.open_at(&sheet, 0, 0).unwrap();
+    assert!(app.editor.sheet.is_some());
+    "good"
+        .chars()
+        .for_each(|c| press(&mut app, KeyCode::Char(c)));
+    app.save();
+    settle(&mut app);
+    let text = std::fs::read_to_string(&sheet).unwrap();
+    assert_eq!(text, "name\tnote\ngood\t1\n", "{}", app.status);
+    assert_eq!(found(&app, &sheet), 0);
+
+    app.editor.open_hex(&hex).unwrap();
+    "41".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+    app.save();
+    settle(&mut app);
+    assert_eq!(std::fs::read(&hex).unwrap(), b"Aad\n", "{}", app.status);
+    assert_eq!(found(&app, &hex), 0);
+}
