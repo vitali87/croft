@@ -2096,7 +2096,7 @@ fn a_machine_that_stood_still_costs_no_edit() {
 fn a_stuck_croft_is_ended_by_a_later_signal() {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::ExitStatusExt;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
@@ -2123,14 +2123,12 @@ fn a_stuck_croft_is_ended_by_a_later_signal() {
     std::thread::sleep(Duration::from_millis(4200));
     assert!(croft.child.try_wait().unwrap().is_none(), "it wasn't stuck");
     assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
-    let end = Instant::now() + PTY_LIMIT;
-    let ended = loop {
-        if let Some(ended) = croft.child.try_wait().unwrap() {
-            break ended;
-        }
-        assert!(Instant::now() < end, "a stuck croft cannot be ended");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    // Well past the two seconds it still has. Only then is its output read,
+    // which frees a croft that is still there to end on its own, and which
+    // macOS needs before a killed process is gone.
+    std::thread::sleep(Duration::from_secs(4));
+    croft.read_until(PTY_LIMIT, |_| false);
+    let ended = croft.child.wait().unwrap();
     assert_eq!(ended.signal(), Some(libc::SIGHUP), "{ended}");
 }
 
