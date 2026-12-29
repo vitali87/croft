@@ -87,6 +87,9 @@ impl TreeView {
             .unwrap_or(before.selected)
             .min(self.shown.len().saturating_sub(1));
         self.scroll = before.scroll;
+        // A reader who scrolled away from the selection stays there.
+        let on_screen = before.scroll..before.scroll + usize::from(before.rows_visible);
+        self.follow = before.follow || on_screen.contains(&before.selected);
         (self.rows_top, self.rows_visible) = (before.rows_top, before.rows_visible);
     }
 
@@ -325,6 +328,13 @@ mod tests {
         new.stay_at(&v);
         new.select(new.selected);
         assert_eq!(seen(&mut new), "a a1 [a2]", "a2x is hidden");
+
+        let mut away = view(NODES);
+        away.scroll_by(9);
+        assert_eq!(seen(&mut away), "a2 a2x b", "the selection is above");
+        let mut again = view(NODES);
+        again.stay_at(&away);
+        assert_eq!(seen(&mut again), "a2 a2x b");
 
         let mut gone = view(&[("z", 0)]);
         gone.stay_at(&v);

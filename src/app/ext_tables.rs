@@ -18,7 +18,7 @@ use crate::jobs::{Job, Poll, Start};
 use crate::markdown::ViewProgram;
 use crate::mcp::registry::{ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
 use crate::sheet::{SheetKind, SheetView, TableProgram};
-use crate::widgets::editor::Editor;
+use crate::widgets::editor::{Editor, EditorTabs};
 
 /// One question a program is answering.
 pub(super) struct TableAsk {
@@ -450,34 +450,33 @@ impl App {
         changed
     }
 
+    /// Open the answer to `ask` in a tab, as `open` does.
+    fn open_answer(
+        &mut self,
+        ask: &TableAsk,
+        open: impl FnOnce(&mut EditorTabs) -> anyhow::Result<()>,
+    ) -> Result<(), String> {
+        if self.has_unsaved_tab(&ask.path) {
+            return Err(String::from("it has unsaved changes now; save it first"));
+        }
+        open(&mut self.editor).map_err(|e| e.to_string())?;
+        note_change_since(ask, &mut self.editor);
+        self.status = format!("Opened {} ({})", self.status_path(&ask.path), ask.key);
+        self.editor.status.clone_from(&self.status);
+        Ok(())
+    }
+
     fn land_answer(&mut self, ask: &TableAsk, got: Got) -> Result<(), String> {
         let (path, key) = (ask.path.as_path(), ask.key.as_str());
         match (&ask.want, got) {
             (Want::Open, Got::Tables(tables, _)) => {
-                if self.has_unsaved_tab(path) {
-                    return Err(String::from("it has unsaved changes now; save it first"));
-                }
-                self.editor
-                    .open_tables(path, view_of(ask, tables)?)
-                    .map_err(|e| e.to_string())?;
-                // Written while it was read: read it once more.
-                let changed = self.editor.disk_stamp() != ask.stamp;
-                if let Some(program) = program_of(&mut self.editor) {
-                    program.stale = changed;
-                }
-                self.status = format!("Opened {} ({key})", self.status_path(path));
-                self.editor.status.clone_from(&self.status);
+                let view = view_of(ask, tables)?;
+                self.open_answer(ask, |tabs| tabs.open_tables(path, view))?;
             }
             (Want::Document { again: false }, Got::Document(markdown)) => {
-                if self.has_unsaved_tab(path) {
-                    return Err(String::from("it has unsaved changes now; save it first"));
-                }
-                self.editor
-                    .open_document(path, markdown, program_for(ask))
-                    .map_err(|e| e.to_string())?;
-                note_change_since(ask, &mut self.editor);
-                self.status = format!("Opened {} ({key})", self.status_path(path));
-                self.editor.status.clone_from(&self.status);
+                self.open_answer(ask, |tabs| {
+                    tabs.open_document(path, markdown, program_for(ask))
+                })?;
             }
             (Want::Document { again: true }, Got::Document(markdown)) => {
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
@@ -486,15 +485,8 @@ impl App {
                 }
             }
             (Want::Tree { again: false }, Got::Tree(tree)) => {
-                if self.has_unsaved_tab(path) {
-                    return Err(String::from("it has unsaved changes now; save it first"));
-                }
-                self.editor
-                    .open_tree(path, TreeView::new(program_for(ask), tree)?)
-                    .map_err(|e| e.to_string())?;
-                note_change_since(ask, &mut self.editor);
-                self.status = format!("Opened {} ({key})", self.status_path(path));
-                self.editor.status.clone_from(&self.status);
+                let view = TreeView::new(program_for(ask), tree)?;
+                self.open_answer(ask, |tabs| tabs.open_tree(path, view))?;
             }
             (Want::Tree { again: true }, Got::Tree(tree)) => {
                 let view = TreeView::new(program_for(ask), tree)?;
@@ -651,7 +643,9 @@ fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {
 /// write while it was laid out is in that stamp already.
 fn note_change_since(ask: &TableAsk, tab: &mut Editor) {
     let changed = tab.disk_stamp() != ask.stamp;
-    if let Some(program) = tab.view_program() {
+    if let Some(program) = program_of(tab) {
+        program.stale = changed;
+    } else if let Some(program) = tab.view_program() {
         program.stale = changed;
     }
 }
