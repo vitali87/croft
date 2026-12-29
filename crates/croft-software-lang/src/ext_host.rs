@@ -57,6 +57,9 @@ const TURN_EVERY: Duration = Duration::from_millis(5);
 /// How long a request whose program died waits for the rest of its stderr.
 const EXIT_REASON_WAIT: Duration = Duration::from_millis(500);
 
+/// Why a request got no answer while others used the program: no fault of its own.
+const BUSY: &str = "busy";
+
 /// How often and how long to wait for a program that is still being written.
 const BUSY_TRIES: usize = 50;
 const BUSY_WAIT: Duration = Duration::from_millis(20);
@@ -109,7 +112,7 @@ impl Programs {
             sha256: sha256.to_string(),
             approval,
             timeout: REQUEST_TIMEOUT,
-            timeouts: LONGEST_REQUEST,
+            brief: false,
             progress: Arc::default(),
         }
     }
@@ -144,8 +147,9 @@ pub struct Program {
     approval: String,
     /// How long it may say nothing.
     timeout: Duration,
-    /// How many of those a request may take in all.
-    timeouts: u32,
+    /// Whether `timeout` is also the longest a request may take, and the longest
+    /// it waits for others to be done with the program.
+    brief: bool,
     /// What it last said about how far it is, until someone takes it.
     progress: Arc<Mutex<Option<Progress>>>,
 }
@@ -232,7 +236,7 @@ impl Program {
     /// This program for coloring code: see [`Colorer`].
     pub fn for_coloring(mut self) -> Self {
         self.timeout = COLOR_TIMEOUT;
-        self.timeouts = 1;
+        self.brief = true;
         self
     }
 
@@ -264,7 +268,7 @@ impl Program {
         params: impl Serialize,
         unwanted: &AtomicBool,
     ) -> Result<T, String> {
-        let slot = self.turn(unwanted, None)?;
+        let slot = self.turn(unwanted)?;
         self.ask_in_turn(slot, method, params, unwanted)
     }
 
@@ -283,9 +287,10 @@ impl Program {
             .and_then(Running::if_alive)
         {
             Some(running) => running,
-            None => self
-                .start(unwanted)
-                .inspect_err(|why| self.note(Some(why), unwanted))?,
+            None => self.start(unwanted).inspect_err(|why| match why.as_str() {
+                BUSY => {}
+                _ => self.note(Some(why), unwanted),
+            })?,
         };
         let answer = running.call(method, &params, self, unwanted);
         if let Err(Trouble::Lost(why)) = &answer {
@@ -306,26 +311,27 @@ impl Program {
     }
 
     /// Wait until no other request is using the program, for as long as this one
-    /// is wanted, and no longer than `patience`.
-    fn turn(
-        &self,
-        unwanted: &AtomicBool,
-        patience: Option<Duration>,
-    ) -> Result<MutexGuard<'_, Option<Running>>, String> {
+    /// is wanted, and no longer than [`Self::patience`].
+    fn turn(&self, unwanted: &AtomicBool) -> Result<MutexGuard<'_, Option<Running>>, String> {
         let started = Instant::now();
         while !unwanted.load(Ordering::Relaxed) {
             match self.slot.running.try_lock() {
                 Ok(slot) => return Ok(slot),
                 Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
                 Err(TryLockError::WouldBlock)
-                    if patience.is_some_and(|p| started.elapsed() > p) =>
+                    if self.patience().is_some_and(|p| started.elapsed() > p) =>
                 {
-                    return Err(String::from("busy"));
+                    return Err(String::from(BUSY));
                 }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(TURN_EVERY),
             }
         }
         Err(String::from("stopped"))
+    }
+
+    /// The longest a request waits for others to be done with the program.
+    fn patience(&self) -> Option<Duration> {
+        self.brief.then_some(self.timeout)
     }
 
     /// Remember why the program was lost, or that it answers. One stopped
@@ -359,7 +365,11 @@ impl Program {
             .collect();
         // Held until it answers, so nothing takes its place after the check: the
         // interpreter of a script opens it only once it runs.
-        let _held = ext_payload::hold(&self.store, id).map_err(|e| e.to_string())?;
+        let held = ext_payload::hold(&self.store, id, self.patience());
+        let _held = held.map_err(|e| match is_timeout(&e) {
+            true => String::from(BUSY),
+            false => e.to_string(),
+        })?;
         let path = self.approved()?;
         // An install can have held it for a while.
         if unwanted.load(Ordering::Relaxed) {
@@ -437,7 +447,7 @@ impl Colorer for Program {
         // Never let go halfway: that would stop the program, and an edit follows
         // the last one within moments.
         let wanted = AtomicBool::new(false);
-        let slot = self.turn(&wanted, Some(self.timeout)).ok()?;
+        let slot = self.turn(&wanted).ok()?;
         let answer = self.ask_in_turn(slot, SYNTAX_HIGHLIGHT, ask, &wanted);
         if let Err(why) = &answer
             && in_trouble()
@@ -448,6 +458,12 @@ impl Colorer for Program {
         }
         answer.ok()
     }
+}
+
+/// Whether another croft held the program for too long.
+fn is_timeout(e: &anyhow::Error) -> bool {
+    (e.root_cause().downcast_ref::<std::io::Error>())
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
 }
 
 /// Whether a program could not start because its file is open for writing: one
@@ -490,6 +506,7 @@ impl Running {
         {
             return Err(Trouble::Lost(self.transport.exit_reason(EXIT_REASON_WAIT)));
         }
+        let longest = program.timeout * if program.brief { 1 } else { LONGEST_REQUEST };
         let started = Instant::now();
         let mut heard = started;
         loop {
@@ -518,7 +535,7 @@ impl Running {
                 return Err(Trouble::Lost(String::from("stopped")));
             }
             let silent = heard.elapsed() >= program.timeout;
-            if silent || started.elapsed() >= program.timeout * program.timeouts {
+            if silent || started.elapsed() >= longest {
                 return Err(Trouble::Lost(format!(
                     "no answer after {} s, so it was stopped",
                     started.elapsed().as_secs()
@@ -673,6 +690,11 @@ mod tests {
         let approval = ext_payload::approval(store.path(), "slow", &sha256);
         let mut program = programs.of(&manifest, &sha256, approval).for_coloring();
         program.timeout = Duration::from_millis(500);
+        // Another croft is starting it, or replacing it.
+        let held = ext_payload::hold(store.path(), "slow", None).unwrap();
+        assert_eq!(program.color("loud", "HEY", None), None);
+        assert_eq!(programs.troubles().count(), 0, "it did nothing wrong");
+        drop(held);
         assert_eq!(program.color("loud", "HEY", None), None);
         let (_, why) = programs.troubles().next().unwrap();
         assert!(why.contains("no answer after 0 s"), "{why}");
@@ -748,7 +770,7 @@ mod tests {
         let approval = ext_payload::approval(store.path(), "slow", &sha256);
         let program = Programs::new(store.path().into()).of(&manifest, &sha256, approval);
         let unwanted = AtomicBool::new(false);
-        let held = ext_payload::hold(store.path(), "slow").unwrap();
+        let held = ext_payload::hold(store.path(), "slow", None).unwrap();
         std::thread::scope(|scope| {
             let start = scope.spawn(|| program.start(&unwanted).map(drop));
             std::thread::sleep(Duration::from_millis(50));

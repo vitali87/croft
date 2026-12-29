@@ -346,7 +346,10 @@ impl App {
         for (language, of) in crate::highlight::languages_of_programs() {
             let (manifest, sha256) = &*of;
             let approval = self.approval(&manifest.id, sha256);
-            if self.has_program_consent(&manifest.id, &approval) {
+            // The grammars still have those of an extension just turned off.
+            if !self.disabled_extensions.contains(&manifest.id)
+                && self.has_program_consent(&manifest.id, &approval)
+            {
                 let program = self.ext_programs.of(manifest, sha256, approval);
                 let program: Arc<dyn Colorer> = Arc::new(program.for_coloring());
                 programs.insert(language, program);

@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -64,10 +65,15 @@ fn payload_dir(store: &Path, id: &str, version: &str, sha256: &str) -> PathBuf {
 
 /// Hold the programs of the extension `id`: while this lock lives, no croft puts
 /// one in another's place, so the one that was checked is the one that starts.
-pub fn hold(store: &Path, id: &str) -> Result<std::fs::File> {
+/// It waits for another that holds them, `patience` at the longest.
+pub fn hold(store: &Path, id: &str, patience: Option<Duration>) -> Result<std::fs::File> {
     // No id has a space in it, so this is no extension's folder.
     let path = store.join(format!("program {id}.toml"));
-    crate::config_sync::lock_file(&path).with_context(|| format!("locking {path:?}"))
+    let held = match patience {
+        Some(limit) => crate::config_sync::lock_file_within(&path, limit),
+        None => crate::config_sync::lock_file(&path),
+    };
+    held.with_context(|| format!("locking {path:?}"))
 }
 
 /// The file beside a program croft unpacked with the sha256 of the archive it is
@@ -146,7 +152,7 @@ pub fn install(
     );
     crate::lsp::install::set_executable(&unpacked)?;
 
-    let held = hold(store, id)?;
+    let held = hold(store, id, None)?;
     // Only a folder with a note is ever swept, and that is done under this lock.
     let note = staged.0.join(PAYLOAD_NOTE);
     std::fs::write(&note, &payload.sha256).with_context(|| format!("writing {note:?}"))?;
@@ -424,7 +430,7 @@ mod tests {
         let body = crate::ext_host::script_manifest_for_test("held");
         let m = crate::ext_manifest::parse(&body).unwrap();
         let (payload, bytes) = payload_for_test(&[("run", b"one")]);
-        let held = super::hold(store.path(), "held").unwrap();
+        let held = super::hold(store.path(), "held", None).unwrap();
         std::thread::scope(|scope| {
             let install = scope.spawn(|| {
                 super::install(store.path(), &m, body.as_bytes(), &payload, &bytes)
@@ -443,12 +449,12 @@ mod tests {
         let path = placed.program.clone();
         std::thread::scope(|scope| {
             let next = scope.spawn(|| {
-                drop(super::hold(store.path(), "held"));
+                drop(super::hold(store.path(), "held", None));
                 std::fs::read(&path).unwrap()
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert_eq!(std::fs::read(&path).unwrap(), b"two");
-            drop(super::hold(store.path(), "another").unwrap());
+            drop(super::hold(store.path(), "another", None).unwrap());
             drop(placed);
             assert_eq!(next.join().unwrap(), b"one");
         });

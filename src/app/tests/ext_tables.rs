@@ -874,6 +874,12 @@ fn a_program_colors_code() {
     app.run_viewer_command("lines/syntax");
     let program = crate::highlight::program_for(kind).unwrap();
     assert!(program.color("loud", "HEY yo rule", None).is_some());
+    app.disabled_extensions.insert("lines".into());
+    app.stop_program("lines");
+    assert!(crate::highlight::program_for(kind).is_none());
+    app.disabled_extensions.clear();
+    app.sync_coloring_programs();
+    assert!(crate::highlight::program_for(kind).is_some());
     app.consented_extensions.clear();
     app.stop_program("lines");
     assert!(crate::highlight::program_for(kind).is_none());
