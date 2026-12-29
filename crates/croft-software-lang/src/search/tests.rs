@@ -1990,3 +1990,28 @@ fn a_search_leaves_out_crofts_own_copies() {
     assert_eq!(found(tmp.path()), [tmp.path().join("mine.txt")]);
     assert_eq!(found(&store), [store.join("copy.txt")]);
 }
+
+/// #3305: files searched again get only the room the run's other hits leave
+/// under its limit.
+#[test]
+fn files_searched_again_share_the_runs_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "a\nb\na\nb\na\nb\n").unwrap();
+    let hits = |kept| {
+        let search = super::FileSearch {
+            roots: vec![tmp.path().to_path_buf()],
+            query: String::from("a\nb"),
+            opts: SearchOpts::default(),
+            filter: PathFilter::default(),
+            buffers: Vec::new(),
+            files: [file.clone()].into(),
+            kept,
+        };
+        let (hits, cut) = search.hits();
+        (hits.len(), cut)
+    };
+    assert_eq!(hits(0), (3, false));
+    assert_eq!(hits(MAX_MULTILINE_HITS - 2), (2, true));
+    assert_eq!(hits(MAX_MULTILINE_HITS), (0, true));
+}

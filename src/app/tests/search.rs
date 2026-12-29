@@ -3650,6 +3650,40 @@ fn search_results_follow_edits_and_files_on_disk() {
     assert_eq!(app.search.selected, 1);
 }
 
+/// #3305: unsaved text in a split without the focus counts as much as in the
+/// one with it, for a run and for keeping its hits up to date.
+#[test]
+fn search_results_keep_unsaved_hits_of_another_split() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a.txt"), tmp.path().join("b.txt"));
+    std::fs::write(&a, "old\n").unwrap();
+    std::fs::write(&b, "other\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&a).unwrap();
+    app.focus_pane(Pane::Editor);
+    "needle ".chars().for_each(|c| app.editor.insert_char(c));
+    app.split_editor();
+    app.editor.open(&b).unwrap();
+    assert!(!app.editor.dirty, "the split with b.txt has the focus");
+    let unsaved = app.unsaved_buffers_for_search();
+    assert_eq!(unsaved, [(a.clone(), String::from("needle old"))]);
+
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.restart_search_refresh();
+    app.focus_editor_group(true);
+    assert!(app.editor.dirty, "the split with a.txt has it");
+    app.poll_search_refresh();
+    assert_eq!(app.next_search_refresh(), None, "nothing was edited");
+    app.focus_editor_group(false);
+
+    app.search.progress = crate::widgets::search::SearchProgress::Finished;
+    app.search_files_changed([a.clone()].iter());
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 1
+    });
+}
+
 /// #3305: files that change while another side bar is shown are searched on
 /// coming back, and a hit about to be clicked does not move.
 #[test]

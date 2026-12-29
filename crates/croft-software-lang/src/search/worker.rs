@@ -285,17 +285,21 @@ pub struct FileSearch {
     /// The files with unsaved edits, with the text of those searched here.
     pub buffers: Vec<(PathBuf, Option<String>)>,
     pub files: HashSet<PathBuf>,
+    /// How many of the run's hits in other files count toward its limit.
+    pub kept: usize,
 }
 
 impl FileSearch {
     /// Every hit a run would find in the files now: none in one that is gone,
-    /// or that the workspace ignores.
-    pub fn hits(self) -> Vec<SearchHit> {
+    /// or that the workspace ignores. True when there are more than the run's
+    /// limit has room for.
+    pub fn hits(self) -> (Vec<SearchHit>, bool) {
         if self.roots.is_empty() || as_typed(&self.query).is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let filter = self.filter.only(self.files);
-        let budget = Arc::new(HitBudget::new(MAX_MULTILINE_HITS));
+        let room = MAX_MULTILINE_HITS.saturating_sub(self.kept);
+        let budget = Arc::new(HitBudget::new(room));
         let (skip, hits) = search_buffers(
             &self.roots,
             self.buffers.iter().map(|(p, text)| (p, text.as_ref())),
@@ -321,7 +325,7 @@ impl FileSearch {
             );
         }
         let mut hits = hits.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *hits)
+        (std::mem::take(&mut *hits), budget.is_truncated())
     }
 }
 

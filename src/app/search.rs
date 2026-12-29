@@ -62,11 +62,20 @@ impl App {
     /// and its own results turned up as hits under its `Search: …` label
     /// (#2074 review).
     pub(super) fn unsaved_buffers_for_search(&self) -> Vec<(PathBuf, String)> {
-        self.editor
-            .iter_tabs()
-            .filter(|t| t.dirty && !t.scratch)
-            .filter_map(|t| t.path.clone().map(|p| (p, t.lines.join("\n"))))
+        self.unsaved_file_tabs()
+            .map(|(path, tab)| (path.clone(), tab.lines.join("\n")))
             .collect()
+    }
+
+    /// Each file with unsaved edits once, in whichever split it is open.
+    pub(super) fn unsaved_file_tabs(&self) -> impl Iterator<Item = (&PathBuf, &Editor)> {
+        let mut seen = std::collections::HashSet::new();
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(EditorTabs::iter_tabs)
+            .filter(|t| t.dirty && !t.scratch)
+            .filter_map(|t| t.path.as_ref().map(|p| (p, t)))
+            .filter(move |(path, _)| seen.insert(*path))
     }
 
     /// Push the current search query string and toggle state onto the

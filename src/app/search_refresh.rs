@@ -18,6 +18,8 @@ const AT_MOST: Duration = Duration::from_secs(1);
 const MOST_HIDDEN: usize = 5_000;
 
 type Edited = HashSet<(PathBuf, u64)>;
+/// What a search of some files found, and whether it left some out.
+type Found = (Vec<SearchHit>, bool);
 
 #[derive(Default)]
 pub(super) struct SearchRefresh {
@@ -30,7 +32,7 @@ pub(super) struct SearchRefresh {
     stale: HashSet<PathBuf>,
     since: Option<(Instant, Instant)>,
     /// The search of some, for the run whose hits they are.
-    job: Option<(crate::jobs::Job<Vec<SearchHit>>, u64, HashSet<PathBuf>)>,
+    job: Option<(crate::jobs::Job<Found>, u64, HashSet<PathBuf>)>,
     started: Option<Instant>,
     /// No other starts before this, so big files written without end are not
     /// read without end.
@@ -45,24 +47,23 @@ impl SearchRefresh {
     }
 }
 
-fn unsaved(tabs: &EditorTabs) -> impl Iterator<Item = (&PathBuf, u64)> {
-    tabs.iter_tabs()
-        .filter(|t| t.dirty && !t.scratch)
-        .filter_map(|t| t.path.as_ref().map(|p| (p, t.edit_seq)))
-}
-
-fn hash_of(tabs: &EditorTabs) -> u64 {
-    let mut hasher = std::hash::DefaultHasher::new();
-    unsaved(tabs).for_each(|tab| tab.hash(&mut hasher));
-    hasher.finish()
-}
-
 impl App {
+    fn edited_files(&self) -> impl Iterator<Item = (&PathBuf, u64)> {
+        self.unsaved_file_tabs()
+            .map(|(path, tab)| (path, tab.edit_seq))
+    }
+
+    fn edited_hash(&self) -> u64 {
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.edited_files().for_each(|tab| tab.hash(&mut hasher));
+        hasher.finish()
+    }
+
     /// A run starts, which reads every file as it is now.
     pub(super) fn restart_search_refresh(&mut self) {
         self.search_refresh = SearchRefresh {
-            edited: unsaved(&self.editor).map(|(p, n)| (p.clone(), n)).collect(),
-            edited_hash: hash_of(&self.editor),
+            edited: self.edited_files().map(|(p, n)| (p.clone(), n)).collect(),
+            edited_hash: self.edited_hash(),
             ..SearchRefresh::default()
         };
     }
@@ -84,9 +85,9 @@ impl App {
         if crate::search::as_typed(&self.search.query).is_empty() {
             return false;
         }
-        let hash = hash_of(&self.editor);
+        let hash = self.edited_hash();
         if hash != self.search_refresh.edited_hash {
-            let edited: Edited = unsaved(&self.editor).map(|(p, n)| (p.clone(), n)).collect();
+            let edited: Edited = self.edited_files().map(|(p, n)| (p.clone(), n)).collect();
             let was = std::mem::replace(&mut self.search_refresh.edited, edited);
             self.search_refresh.edited_hash = hash;
             let now = &self.search_refresh.edited;
@@ -95,7 +96,10 @@ impl App {
                 .symmetric_difference(now)
                 .map(|(p, _)| p.clone())
                 .collect();
-            self.search_refresh.changed(moved);
+            // Only the order moved when the focus went to another split.
+            if !moved.is_empty() {
+                self.search_refresh.changed(moved);
+            }
         }
         if !self.search_shown() {
             if self.search_refresh.stale.len() > MOST_HIDDEN {
@@ -153,8 +157,11 @@ impl App {
         refresh.rest_until = Instant::now().checked_add(took * 5);
         let job = refresh.job.take();
         match (found, job) {
-            (Some(found), Some((_, run, files))) if run == self.search.run => {
-                self.search.replace_file_hits(&files, found)
+            (Some((found, cut)), Some((_, run, files))) if run == self.search.run => {
+                if cut {
+                    self.search.progress = SearchProgress::Truncated;
+                }
+                self.search.replace_file_hits(&files, found) || cut
             }
             _ => false,
         }
@@ -165,13 +172,10 @@ impl App {
         refresh.since = None;
         let files = std::mem::take(&mut refresh.stale);
         let buffers = self
-            .editor
-            .iter_tabs()
-            .filter(|t| t.dirty && !t.scratch)
-            .filter_map(|t| {
-                let path = t.path.clone()?;
-                let text = files.contains(&path).then(|| t.lines.join("\n"));
-                Some((path, text))
+            .unsaved_file_tabs()
+            .map(|(path, tab)| {
+                let text = files.contains(path).then(|| tab.lines.join("\n"));
+                (path.clone(), text)
             })
             .collect();
         let search = FileSearch {
@@ -181,6 +185,7 @@ impl App {
             filter: PathFilter::new(&self.search.include, &self.search.effective_exclude()),
             buffers,
             files: files.clone(),
+            kept: self.search.multiline_hits_outside(&files),
         };
         let job =
             crate::jobs::Job::spawn("search-refresh", crate::jobs::Start::Now, || search.hits());

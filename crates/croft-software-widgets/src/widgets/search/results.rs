@@ -26,6 +26,20 @@ impl SearchToggle {
     }
 }
 
+/// Whether a hit is in `files`, or under one that is a folder. Hits come file
+/// by file, so the last answer is kept.
+fn is_in(files: &HashSet<PathBuf>) -> impl FnMut(&SearchHit) -> bool {
+    let mut last: Option<(PathBuf, bool)> = None;
+    move |hit| match &last {
+        Some((path, is)) if *path == hit.path => *is,
+        _ => {
+            let is = hit.path.ancestors().any(|p| files.contains(p));
+            last = Some((hit.path.clone(), is));
+            is
+        }
+    }
+}
+
 impl SearchPanel {
     /// Clear the search like VS Code's "Clear Search Results": empty the query
     /// (and the replace text typed against it) and drop every hit, resetting
@@ -173,6 +187,14 @@ impl SearchPanel {
         true
     }
 
+    /// How many multi-line hits, which a run lists only so many of, are not in
+    /// `files` or under those that are folders.
+    pub fn multiline_hits_outside(&self, files: &HashSet<PathBuf>) -> usize {
+        let mut in_files = is_in(files);
+        let multiline = self.hits.iter().filter(|h| h.multiline.is_some());
+        multiline.filter(|h| !in_files(h)).count()
+    }
+
     /// Put `found` in the place of the hits listed in `files`, and in what is
     /// under those that are folders (#3305). The selection stays on its hit
     /// and a scrolled list on its top row, or on the next one left. True when
@@ -183,15 +205,7 @@ impl SearchPanel {
         mut found: Vec<SearchHit>,
     ) -> bool {
         self.settle_hits();
-        let mut last: Option<(PathBuf, bool)> = None;
-        let mut in_files = |hit: &SearchHit| match &last {
-            Some((path, is)) if *path == hit.path => *is,
-            _ => {
-                let is = hit.path.ancestors().any(|p| files.contains(p));
-                last = Some((hit.path.clone(), is));
-                is
-            }
-        };
+        let mut in_files = is_in(files);
         let (mut kept, mut old) = (Vec::with_capacity(self.hits.len()), Vec::new());
         let (mut selected, mut top) = (0, 0);
         for (i, hit) in std::mem::take(&mut self.hits).into_iter().enumerate() {
