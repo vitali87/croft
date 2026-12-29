@@ -314,6 +314,24 @@ typing path. The plan:
 * **Measure keystroke-to-paint latency before and after.** The move lands only
   if typing in an extension-highlighted file stays inside the frame budget.
 
+`scripts/measure_typing.py` does that measurement in the real croft. It types a
+word in a C++ file and times its last letter, which makes the word a keyword:
+first until the letter shows, then until the word has its new color. On a Linux
+machine with 4 cores, in milliseconds (median, and what 95% stay within):
+
+| Lines | Colored by | Letter shown | Word colored |
+|---|---|---|---|
+| 200 | croft | 3.8, 4.4 | 3.8, 4.4 |
+| 200 | an extension | 4.9, 5.3 | 4.9, 5.3 |
+| 2,000 | croft | 2.1, 10.5 | 20.4, 26.9 |
+| 2,000 | an extension | 1.9, 2.4 | 19.6, 23.3 |
+| 20,000 | croft | 4.8, 5.6 | 94.4, 125.3 |
+| 20,000 | an extension | 4.9, 5.9 | 97.4, 146.9 |
+
+A frame at 60 Hz is 16.7 ms, so the letter shows in time either way. The color
+takes about as long from an extension as from croft itself. Both were built for
+release, without the profile-guided steps of a published version.
+
 Largest grammar sources today: C# (29 MB of C), SQL and C++ (17 MB each), Ruby
 (15 MB), Bash (10 MB), TypeScript (9 MB), Rust (7 MB).
 
