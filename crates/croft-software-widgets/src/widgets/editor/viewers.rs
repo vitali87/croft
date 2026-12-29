@@ -1604,8 +1604,12 @@ impl Editor {
         let scroll = there
             .filter(|md| md.program.is_some() && md.doc_path.as_deref() == Some(path))
             .map_or(0, |md| md.scroll);
-        // Its text names no picture of ours: none is looked up.
-        self.show_document(path, markdown, None);
+        // The pictures of the reading before go with it.
+        let before = there.and_then(|md| md.program.as_ref()?.pictures.clone());
+        self.show_document(path, markdown, program.pictures.as_deref());
+        if let Some(before) = before {
+            let _ = std::fs::remove_dir_all(before);
+        }
         if let Some(md) = self.markdown_preview.as_mut() {
             md.program = Some(program);
             md.scroll = scroll;
@@ -3085,8 +3089,8 @@ impl Editor {
                 }
                 return;
             };
-            let scratch = if md.program.is_some() {
-                None
+            let scratch = if let Some(program) = &md.program {
+                program.pictures.clone()
             } else if is_media {
                 crate::paths::media_scratch_dir().ok()
             } else {

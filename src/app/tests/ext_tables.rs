@@ -17,6 +17,8 @@ while read -r ask; do
     *initialize*) answer='{"protocol":2}';;
     *tables/open*) answer="{\"page_rows\":2,\"tables\":[{\"name\":\"lines\",\"first\":$(shown 0)}]}";;
     *documents/open*) text=$(sed 's/$/\\n\\n/' "$file" | tr -d '\n')
+      pictures=$(echo "$ask" | sed 's/.*"pictures":"\([^"]*\)".*/\1/')
+      [ -e "$file.png" ] && cp "$file.png" "$pictures/a.png" && text="![a](a.png)\n\n$text"
       answer="{\"markdown\":\"**Notes**\n\n$text\"}";;
     *slow.box*) echo '{"method":"progress","params":{"message":"counting","percent":40}}'
       while [ ! -e "$file.go" ]; do sleep 0.02; done
@@ -550,6 +552,41 @@ fn a_program_opens_a_file_as_a_document() {
     });
     assert_eq!(text(&app), before);
     assert_ne!(style(&app), old, "in the new colours");
+}
+
+/// The program writes a document's pictures to a folder of the tab's own.
+#[test]
+fn a_document_has_its_pictures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let file = tmp.path().join("notes.dtx");
+    let picture = tmp.path().join("notes.dtx.png");
+    std::fs::write(&file, "one\n").unwrap();
+    image::RgbImage::new(8, 4).save(&picture).unwrap();
+    open(&mut app, &file);
+    settle(&mut app);
+    let shown = |app: &App| {
+        let md = app.editor.markdown_preview.as_ref().expect("a document");
+        let folder = md.program.as_ref().unwrap().pictures.clone();
+        let images: Vec<_> = md.images.iter().map(|i| i.path.clone()).collect();
+        (folder, images)
+    };
+    let (folder, images) = shown(&app);
+    let folder = folder.expect("a folder");
+    assert_eq!(images, [folder.join("a.png")]);
+    app.apply_theme(match app.theme {
+        crate::theme::Theme::BLACK => crate::theme::Theme::DARK_BLUE,
+        _ => crate::theme::Theme::BLACK,
+    });
+    assert_eq!(shown(&app).1, images, "laid out anew");
+
+    std::fs::remove_file(&picture).unwrap();
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    app.drain_table_asks();
+    settle(&mut app);
+    assert_eq!(shown(&app), (None, vec![]));
+    assert!(!folder.exists(), "the pictures of the reading before");
 }
 
 /// A program shows a file as a tree: branches fold, a node's file opens

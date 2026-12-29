@@ -67,17 +67,18 @@ jobs:
         run: |
           cargo ${{ matrix.cross && 'zigbuild' || 'build' }} --release --locked \
             --target ${{ matrix.target }} \
-            -p croft-software-formats --example sqlite_tables
+            -p croft-software-formats \
+            --example sqlite_tables \
+            --example archive_tree \
+            --example word_document \
+            --example spreadsheet_tables
 
       - name: Pack
         run: |
           set -euo pipefail
-          program="target/${{ matrix.target }}/release/examples/sqlite_tables"
-          kind="$(file "$program")"
-          echo "$kind"
-          # Only two of the programs can run below, so each has to say here that
-          # it is for its machine. As in release.yml, a target without a line of
-          # its own fails (#551).
+          # Only two of the machines' programs can run below, so each has to say
+          # here that it is for its machine. As in release.yml, a target without a
+          # line of its own fails (#551).
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)  want='ELF 64-bit LSB.*x86-64' ;;
             aarch64-unknown-linux-musl) want='ELF 64-bit LSB.*aarch64' ;;
@@ -85,24 +86,43 @@ jobs:
             aarch64-apple-darwin)       want='Mach-O 64-bit.*arm64e?' ;;
             *) echo "::error::no artifact-kind assertion for ${{ matrix.target }}"; exit 1 ;;
           esac
-          grep -qE "$want" <<< "${kind#*:}" \
-            || { echo "::error::not a program for ${{ matrix.target }}"; exit 1; }
-          python3 scripts/pack_extension.py extensions/sqlite "$program" \
-            ${{ matrix.target }} dist
+          pack() {
+            program="target/${{ matrix.target }}/release/examples/$2"
+            kind="$(file "$program")"
+            echo "$kind"
+            grep -qE "$want" <<< "${kind#*:}" \
+              || { echo "::error::$2 is not a program for ${{ matrix.target }}"; exit 1; }
+            python3 scripts/pack_extension.py "$1" "$program" ${{ matrix.target }} dist
+          }
+          pack extensions/sqlite sqlite_tables
+          pack extensions/archives archive_tree
+          pack extensions/documents word_document
+          pack extensions/spreadsheets spreadsheet_tables
 
       # Asked as croft asks it, where this machine can run it.
-      - name: The program answers
+      - name: The programs answer
         if: matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           set -euo pipefail
-          tar -xJf dist/ext-sqlite-*.tar.xz -C "$RUNNER_TEMP"
-          python3 -c 'import sqlite3, sys; d = sqlite3.connect(sys.argv[1]); d.execute("create table fruit(name)"); d.execute("insert into fruit values (?)", ("apple",)); d.commit()' "$RUNNER_TEMP/a.gpkg"
-          printf '%s\n' \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":2,"croft":"ci"}}' \
-            '{"jsonrpc":"2.0","id":2,"method":"tables/open","params":{"path":"'"$RUNNER_TEMP"'/a.gpkg"}}' \
-            | "$RUNNER_TEMP/bin/sqlite_tables" | tee said
-          grep -q '"protocol":2' said
-          grep -q '"rows":\[\["apple"\]\]' said
+          for archive in dist/ext-*.tar.xz; do
+            tar -xJf "$archive" -C "$RUNNER_TEMP"
+          done
+          cd "$RUNNER_TEMP"
+          python3 -c 'import sqlite3; d = sqlite3.connect("a.gpkg"); d.execute("create table fruit(name)"); d.execute("insert into fruit values (?)", ("apple",)); d.commit()'
+          python3 -c 'import zipfile; zipfile.ZipFile("a.cbz", "w").writestr("page.txt", "one")'
+          ask() {
+            printf '%s\n' \
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":2,"croft":"ci"}}' \
+              '{"jsonrpc":"2.0","id":2,"method":"'"$2"'","params":{"path":"'"$PWD/$3"'"}}' \
+              | "bin/$1" | tee said
+            grep -q '"protocol":2' said
+            grep -q "$4" said
+          }
+          ask sqlite_tables tables/open a.gpkg '"rows":\[\["apple"\]\]'
+          ask archive_tree trees/open a.cbz '"id":"page.txt"'
+          # Neither is a file of theirs; what they read is tested in the crate.
+          ask word_document documents/open a.cbz '"message":"this is not a Word'
+          ask spreadsheet_tables tables/open a.cbz '"message":"workbook open'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

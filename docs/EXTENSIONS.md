@@ -154,7 +154,7 @@ Why a separate process, rather than loading code into croft:
   those files in the Explorer's menu and the Command Palette, and croft shows
   what it reads in the grid that SQLite files use.
 * **Documents:** the same for the file extensions in `documents`, which croft
-  shows as formatted text, as it does a Word file.
+  shows as formatted text with its pictures, as it does a Word file.
 * **Trees:** the same for the file extensions in `trees`: what the file is made
   of, as branches that open and close. A node may hold a file, as an archive's
   members do. Enter opens it in a tab of its own, read-only, and E extracts it to
@@ -164,21 +164,21 @@ Why a separate process, rather than loading code into croft:
   starts.
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
-* **Built with each release:** the SQLite extension, for every target (below).
+* **Built with each release:** the extensions for SQLite files, archives, Word
+  and OpenDocument texts, and spreadsheets, for every target (below). While croft
+  still opens the usual names itself, they add others: `.dotx`, `.xltx`, `.ova`.
 * **Problems:** for the file extensions in `problems`, a program finds what is
   wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
   Palette runs it; once the user has allowed it, each save does too.
 * **Progress:** a program that takes long says how far it is, and croft shows it
   in the status bar.
-* **Not yet:** pictures in a document, and an extension in the index that brings
-  a program.
+* **Not yet:** an extension in the index that brings a program.
 
 ### Where extensions are built
 
 * Extension programs live in this repository, so they share CI, tests and review
-  with the core. Each has a folder in `extensions/` with its manifest. SQLite is
-  the first; its program is
-  `crates/croft-software-formats/examples/sqlite_tables.rs`. A program is an
+  with the core. Each has a folder in `extensions/` with its manifest. Their
+  programs are in `crates/croft-software-formats/examples/`: a program is an
   example of a crate because `cargo install --git` refuses a repository in which
   two packages have binaries.
 * `.github/workflows/extensions.yml` builds each one for every target and
@@ -217,7 +217,7 @@ program's whole `main`. In any language it is this:
 | `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label` and `error` |
 | `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more` |
 | `tables/last_page` | `path`, `table` | `page` |
-| `documents/open` | `path` | `markdown`, at most 4 MiB |
+| `documents/open` | `path`, and usually `pictures` | `markdown`, at most 4 MiB |
 | `trees/open` | `path` | `nodes`, each before what is under it: `id`, `label`, `depth` (0 at the top), and optionally `detail` (a few words, such as a size) and `file` |
 | `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
 | `problems/check` | `path` | `problems`, all of the file's: each `line` (from 1), `message`, and optionally `column` (from 1, in characters) and `severity` (`error`, `warning` or `info`) |
@@ -225,6 +225,11 @@ program's whole `main`. In any language it is this:
 croft asks `trees/save` only for a node with `file` set to true. `to` is a new
 file in a folder of croft's own; croft moves it to where the reader wants it,
 named after the last part of the `label`. A tree has at most 200,000 nodes.
+
+`pictures` is an empty folder of croft's own. A program writes the document's
+pictures there and names them in the Markdown by their file names:
+`![the logo](logo.png)`. croft shows PNG, JPEG, GIF, WebP and BMP files, each up
+to 25 MB, and deletes the folder when it is done with it.
 
 While it works on a request, a program may send `progress`, a message without an
 `id`: `message` (a few words) and optionally `percent` (0 to 100). A program that

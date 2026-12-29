@@ -182,10 +182,18 @@ impl Program {
             .map(|last: LastPage| last.page)
     }
 
-    /// The file at `path` as Markdown.
-    pub fn open_document(&self, path: &Path, unwanted: &AtomicBool) -> Result<String, String> {
-        let path = path.to_path_buf();
-        let got: Document = self.ask(DOCUMENTS_OPEN, OpenDocument { path }, unwanted)?;
+    /// The file at `path` as Markdown, its pictures written to `pictures`.
+    pub fn open_document(
+        &self,
+        path: &Path,
+        pictures: Option<&Path>,
+        unwanted: &AtomicBool,
+    ) -> Result<String, String> {
+        let ask = OpenDocument {
+            path: path.to_path_buf(),
+            pictures: pictures.map(Path::to_path_buf),
+        };
+        let got: Document = self.ask(DOCUMENTS_OPEN, ask, unwanted)?;
         if got.markdown.len() > MAX_DOCUMENT_BYTES {
             return Err(format!(
                 "it answered with {} MB of text, more than the {} MB croft shows",
@@ -529,7 +537,7 @@ mod tests {
         let first = pid(0);
         assert_eq!(pid(1), first, "the same process");
         assert_eq!(page(4).unwrap_err(), "no such page");
-        let why = program.open_document(Path::new("/f.dtx"), &WANTED);
+        let why = program.open_document(Path::new("/f.dtx"), None, &WANTED);
         assert!(why.unwrap_err().contains("cannot read"), "it is a page");
         assert_eq!(programs.troubles().count(), 0);
         assert_eq!(pid(2), first, "an error is only an answer");

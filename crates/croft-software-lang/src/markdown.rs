@@ -42,6 +42,8 @@ pub struct ViewProgram {
     pub stale: bool,
     /// The number of the request this view is waiting for.
     pub waiting: Option<u64>,
+    /// The folder with a document's pictures, this view's own.
+    pub pictures: Option<std::path::PathBuf>,
 }
 
 /// The editor-held preview state: the built lines, the vertical scroll, and
