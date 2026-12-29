@@ -108,10 +108,16 @@ struct Ink {
     flags: u16,
 }
 
+/// The computer's fonts and the icons. Looking them all up takes a while, so
+/// it is done on a thread while the window opens.
+pub fn load_fonts() -> FontSystem {
+    let mut fonts = FontSystem::new();
+    fonts.db_mut().load_font_data(SYMBOLS.to_vec());
+    fonts
+}
+
 impl Painter {
-    pub fn new(family: Option<String>, size: f32, scale: f32) -> Self {
-        let mut fonts = FontSystem::new();
-        fonts.db_mut().load_font_data(SYMBOLS.to_vec());
+    pub fn new(mut fonts: FontSystem, family: Option<String>, size: f32, scale: f32) -> Self {
         let family = family
             .filter(|name| has_family(&fonts, name))
             .or_else(|| {
@@ -632,7 +638,7 @@ mod tests {
 
     impl Shown {
         fn new() -> Self {
-            let painter = Painter::new(None, 13.0, 1.0);
+            let painter = Painter::new(load_fonts(), None, 13.0, 1.0);
             let (w, h) = painter.corner_of(8, 3);
             let window = (w as u32 + 2, h as u32 + 2);
             let size = painter.grid_for(window.0, window.1);

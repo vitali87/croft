@@ -10,7 +10,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb, StdSyncHandler};
 use anyhow::{Context as _, Result};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::pictures::Pictures;
 use crate::start::Launch;
@@ -117,13 +117,17 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Bytes for croft to read, or none for the window's closing, which it is told
+/// of once it has everything before that.
+type ToCroft = Option<Vec<u8>>;
+
 /// Reads croft's output into the screen.
 struct Reader {
     screen: Arc<Mutex<Screen>>,
     asked: Asked,
     parser: Processor<StdSyncHandler>,
     splitter: Splitter,
-    answers: Sender<Vec<u8>>,
+    answers: Sender<ToCroft>,
     /// Since when a frame is being written; it is shown once it is whole.
     frame_since: Option<Instant>,
 }
@@ -194,15 +198,14 @@ impl Reader {
     }
 
     fn write(&self, text: String) {
-        let _ = self.answers.send(text.into_bytes());
+        let _ = self.answers.send(Some(text.into_bytes()));
     }
 }
 
 pub struct Session {
     pub screen: Arc<Mutex<Screen>>,
     master: Box<dyn MasterPty + Send>,
-    to_croft: Sender<Vec<u8>>,
-    child: Box<dyn ChildKiller + Send + Sync>,
+    to_croft: Sender<ToCroft>,
 }
 
 impl Session {
@@ -246,18 +249,23 @@ impl Session {
             .spawn_command(command)
             .with_context(|| format!("starting {}", launch.program.display()))?;
         drop(pair.slave);
-        let killer = child.clone_killer();
+        let mut hang_up = child.clone_killer();
         let mut output = pair.master.try_clone_reader().context("reading croft")?;
         let mut input = pair.master.take_writer().context("writing to croft")?;
 
-        let (to_croft, from_window) = channel::<Vec<u8>>();
+        let (to_croft, from_window) = channel::<ToCroft>();
         std::thread::spawn(move || {
             while let Ok(bytes) = from_window.recv() {
+                let Some(bytes) = bytes else {
+                    let _ = hang_up.kill();
+                    break;
+                };
                 if input
                     .write_all(&bytes)
                     .and_then(|()| input.flush())
                     .is_err()
                 {
+                    // Its terminal is gone, and it hears of that by itself.
                     break;
                 }
             }
@@ -294,13 +302,12 @@ impl Session {
             screen,
             master: pair.master,
             to_croft,
-            child: killer,
         })
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
-            let _ = self.to_croft.send(bytes);
+            let _ = self.to_croft.send(Some(bytes));
         }
     }
 
@@ -322,10 +329,10 @@ impl Session {
         self.write(pasted(text, self.mode()));
     }
 
-    /// The window is closed: croft is told as when a terminal's is, and keeps
-    /// what was not saved.
-    pub fn hang_up(&mut self) {
-        let _ = self.child.kill();
+    /// The window is closed: croft is told as when a terminal's is, after the
+    /// last key, and keeps what was not saved.
+    pub fn hang_up(&self) {
+        let _ = self.to_croft.send(None);
     }
 }
 
@@ -367,7 +374,7 @@ mod tests {
         cell_h: 20,
     };
 
-    fn reader() -> (Reader, Receiver<Vec<u8>>) {
+    fn reader() -> (Reader, Receiver<ToCroft>) {
         let (answers, said) = channel();
         let asked = Asked::default();
         let reader = Reader {
@@ -387,7 +394,7 @@ mod tests {
     fn questions_are_answered_in_their_order() {
         let (mut reader, said) = reader();
         reader.read(b"\x1b]11;#102030\x07\x1b[?u\x1b]11;?\x07\x1b[c");
-        let said: Vec<u8> = said.try_iter().flatten().collect();
+        let said: Vec<u8> = said.try_iter().flatten().flatten().collect();
         let said = String::from_utf8(said).unwrap();
         let keyboard = said.find("\x1b[?0u").expect("the keyboard protocol");
         let color = said.find("11;rgb:1010/2020/3030").expect("the color");
@@ -442,5 +449,39 @@ mod tests {
             shown.contains("4 20") && shown.contains("croft-app"),
             "{shown}"
         );
+    }
+
+    /// The keys typed before the window was closed are there for the program
+    /// to read by the time it is told of the closing.
+    #[test]
+    fn the_last_keys_come_before_the_end() {
+        let (tell, told) = channel();
+        // `dd` waits for nothing here: it takes what has come so far.
+        let script = "stty -icanon -echo min 0 time 0; \
+                      trap 'echo got:$(dd bs=100 count=9 2>/dev/null); exit 0' HUP; \
+                      echo ready; while :; do sleep 0.05; done";
+        let launch = Launch {
+            program: "/bin/sh".into(),
+            args: ["-c", script].map(Into::into).into(),
+            folder: None,
+        };
+        let session = Session::start(&launch, SIZE, move |t| {
+            let _ = tell.send(t);
+        })
+        .unwrap();
+        let shown = || -> String {
+            let screen = lock(&session.screen);
+            screen.term.grid().display_iter().map(|c| c.c).collect()
+        };
+        let limit = Duration::from_secs(20);
+        while !shown().contains("ready") {
+            told.recv_timeout(limit).unwrap();
+        }
+        for key in ["a", "b", "c"] {
+            session.write(key.into());
+        }
+        session.hang_up();
+        while !matches!(told.recv_timeout(limit).unwrap(), Told::Ended { .. }) {}
+        assert!(shown().contains("got:abc"), "{}", shown());
     }
 }

@@ -2843,9 +2843,10 @@ impl App {
     }
 
     /// Back up what is unsaved now, however fresh, as croft ends without
-    /// asking about it.
+    /// asking about it. A quit that was answered has kept or dropped every edit
+    /// as told, so nothing is left to keep.
     pub(super) fn keep_unsaved_for_next_launch(&mut self) {
-        if self.unsaved_stamp() != self.hot_exit_written {
+        if !self.quit && self.unsaved_stamp() != self.hot_exit_written {
             self.write_hot_exit();
         }
     }

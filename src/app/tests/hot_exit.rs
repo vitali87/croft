@@ -788,6 +788,25 @@ fn closing_the_terminal_keeps_the_last_edit() {
     assert!(text.starts_with("xalpha"), "{text}");
 }
 
+/// Edits the quit prompt was told to drop stay dropped when the terminal
+/// closes in the same moment.
+#[test]
+fn closing_the_terminal_after_a_discard_keeps_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let app = app_with_open_file(tmp.path(), "a.txt", "alpha\n");
+    let mut app = with_hot_exit(app, cache.path());
+    type_keys(&mut app, "x");
+    app.keep_unsaved_for_next_launch();
+    the_hot_exit_backup(cache.path(), tmp.path());
+
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.answer_unsaved(false);
+    assert!(app.quit);
+    app.keep_unsaved_for_next_launch();
+    assert!(hot_exit_files(cache.path(), tmp.path()).is_empty());
+}
+
 /// #862: a dropped croft's backup is isolated from other workspaces, restores
 /// unsaved text/cursor and immediately owns a backup in the workspace's next
 /// launch, and moves along when the workspace root changes.

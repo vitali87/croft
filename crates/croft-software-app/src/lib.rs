@@ -17,10 +17,12 @@ mod stream;
 
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::TermMode;
 use anyhow::{Context as _, Result};
+use cosmic_text::FontSystem;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
@@ -50,6 +52,7 @@ const END_LIMIT: Duration = Duration::from_secs(5);
 /// Open the window, with croft in it run with `args`, until croft ends.
 pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let launch = start::launch(args)?;
+    let fonts = std::thread::spawn(draw::load_fonts);
     let mut builder = EventLoop::<Told>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -61,6 +64,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let mut app = App {
         launch,
         settings: Settings::load(),
+        fonts: Some(fonts),
         tell: events.create_proxy(),
         open: None,
         failed: None,
@@ -75,6 +79,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 struct App {
     launch: start::Launch,
     settings: Settings,
+    fonts: Option<JoinHandle<FontSystem>>,
     tell: EventLoopProxy<Told>,
     open: Option<Open>,
     failed: Option<anyhow::Error>,
@@ -112,7 +117,14 @@ impl ApplicationHandler<Told> for App {
         if self.open.is_some() {
             return;
         }
-        match Open::new(events, &self.launch, &self.settings, self.tell.clone()) {
+        let fonts = self.fonts.take();
+        match Open::new(
+            events,
+            &self.launch,
+            &self.settings,
+            fonts,
+            self.tell.clone(),
+        ) {
             Ok(open) => self.open = Some(open),
             Err(e) => {
                 self.failed = Some(e);
@@ -202,6 +214,7 @@ impl Open {
         events: &ActiveEventLoop,
         launch: &start::Launch,
         settings: &Settings,
+        fonts: Option<JoinHandle<FontSystem>>,
         tell: EventLoopProxy<Told>,
     ) -> Result<Self> {
         let attributes = Window::default_attributes()
@@ -231,7 +244,9 @@ impl Open {
         let drawing = |e: softbuffer::SoftBufferError| anyhow::anyhow!("drawing in it: {e}");
         let context = Context::new(window.clone()).map_err(drawing)?;
         let surface = Surface::new(&context, window.clone()).map_err(drawing)?;
+        let fonts = fonts.and_then(|loading| loading.join().ok());
         let painter = Painter::new(
+            fonts.unwrap_or_else(draw::load_fonts),
             settings.font.clone(),
             settings.font_size,
             window.scale_factor() as f32,
