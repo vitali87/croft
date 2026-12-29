@@ -542,24 +542,30 @@ impl Painter {
 
     /// The part of a picture that is over `row`.
     fn picture(&mut self, p: &Picture, row: usize, top: usize) {
-        let w = (p.cols * self.cell_w) as u32;
-        let h = (p.rows * self.cell_h) as u32;
-        let image = self
-            .scaled
-            .entry((p.stamp, w, h))
-            .or_insert_with(|| {
-                if p.image.dimensions() == (w, h) {
-                    return p.image.clone();
-                }
-                let filter = image::imageops::FilterType::Triangle;
-                Arc::new(image::imageops::resize(&*p.image, w, h, filter))
-            })
-            .clone();
+        let (w, h) = (p.cols * self.cell_w, p.rows * self.cell_h);
+        // A program may ask for any size. No copy is made of one larger than
+        // the window, only the pixels that show are looked up.
+        let fits = w <= self.width && h <= self.height;
+        let image = if fits && p.image.dimensions() != (w as u32, h as u32) {
+            self.scaled
+                .entry((p.stamp, w as u32, h as u32))
+                .or_insert_with(|| {
+                    let filter = image::imageops::FilterType::Triangle;
+                    let scaled = image::imageops::resize(&*p.image, w as u32, h as u32, filter);
+                    Arc::new(scaled)
+                })
+                .clone()
+        } else {
+            p.image.clone()
+        };
+        let (from_w, from_h) = (image.width() as usize, image.height() as usize);
         let left = self.margin() + p.col * self.cell_w;
         let from = (row - p.row) * self.cell_h;
         for y in 0..self.cell_h {
-            for x in 0..w as usize {
-                let [r, g, b, a] = image.get_pixel(x as u32, (from + y) as u32).0;
+            let from_y = (from + y) * from_h / h;
+            for x in 0..w.min(self.width) {
+                let from_x = x * from_w / w;
+                let [r, g, b, a] = image.get_pixel(from_x as u32, from_y as u32).0;
                 if a > 0 {
                     let color = pack(Rgb { r, g, b });
                     self.dot((left + x) as i64, (top + y) as i64, top, color, a);
@@ -735,6 +741,30 @@ mod tests {
         shown.screen.pictures.command(b"Ga=d,d=i,i=1", (0, 0));
         let pixels = shown.paint();
         assert_ne!(shown.colors(&pixels, 1, 1), [0x090807]);
+    }
+
+    /// However large a program wants its picture, no copy of it is larger
+    /// than the window.
+    #[test]
+    fn a_picture_of_any_size_is_cut_at_the_window() {
+        use base64::Engine as _;
+        let mut png = std::io::Cursor::new(Vec::new());
+        RgbaImage::from_fn(2, 1, |x, _| image::Rgba([9, 8, 7 + x as u8, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let mut shown = Shown::new();
+        for (cols, rows) in [(65535, 65535), (12, 1)] {
+            let put = format!("Ga=T,f=100,i=1,p=1,c={cols},r={rows};{png}");
+            shown.screen.pictures.command(put.as_bytes(), (0, 0));
+            let pixels = shown.paint();
+            assert_eq!(shown.colors(&pixels, 0, 0), [0x090807]);
+        }
+        // The second one's right half starts at its seventh cell.
+        let pixels = shown.paint();
+        assert_eq!(shown.colors(&pixels, 5, 0), [0x090807]);
+        assert_eq!(shown.colors(&pixels, 6, 0), [0x090808]);
+        assert!(shown.painter.scaled.is_empty());
     }
 
     /// Half a frame is never drawn.

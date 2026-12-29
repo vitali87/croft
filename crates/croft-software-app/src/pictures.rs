@@ -11,6 +11,9 @@ use image::RgbaImage;
 /// zero only below text. As the protocol has it.
 const BELOW_BACKGROUNDS: i32 = i32::MIN / 2;
 
+/// A picture whose data is longer than this many bytes is not taken.
+const LARGEST: usize = 64 << 20;
+
 #[derive(Clone)]
 pub struct Picture {
     id: u32,
@@ -84,6 +87,9 @@ impl Pictures {
             }
             _ => (keys, data.to_vec()),
         };
+        if data.len() > LARGEST {
+            return;
+        }
         if keys.more {
             self.coming = Some((keys, data));
             return;
@@ -112,8 +118,8 @@ impl Pictures {
             z: keys.z,
             row,
             col,
-            rows: keys.rows.max(1),
-            cols: keys.cols.max(1),
+            rows: keys.rows.max(1).into(),
+            cols: keys.cols.max(1).into(),
             image: Arc::new(image.into_rgba8()),
             stamp: self.stamps,
         };
@@ -131,8 +137,8 @@ struct Keys {
     delete: Option<u8>,
     id: u32,
     placement: u32,
-    cols: usize,
-    rows: usize,
+    cols: u16,
+    rows: u16,
     z: i32,
     more: bool,
 }
