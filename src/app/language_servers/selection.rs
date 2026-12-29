@@ -35,14 +35,15 @@ impl App {
         {
             let seq = self.editor.edit_seq;
             let positions = self.editor.cursor_positions_utf16();
+            let selections = self.editor.selections_in_bytes();
             if let Some(lsp) = self.lsp.manager.as_mut() {
-                let id = lsp.request_selection_ranges(path.clone(), positions.clone());
+                let id = lsp.request_selection_ranges(path.clone(), positions);
                 self.selection_range_request = Some(PendingSelectionRanges {
                     id,
                     path,
                     seq,
                     presses: 1,
-                    positions,
+                    selections,
                     program: None,
                 });
             }
@@ -68,7 +69,8 @@ impl App {
         };
         let lines = self.editor.lines.clone();
         let selections = self.editor.selections_in_bytes();
-        let ask = move || program.parts_around(language, &lines.join("\n"), &selections);
+        let asked = selections.clone();
+        let ask = move || program.parts_around(language, &lines.join("\n"), &asked);
         let job = crate::jobs::Job::spawn("expand-selection", crate::jobs::Start::Now, ask);
         let Ok(job) = job else {
             return false;
@@ -78,19 +80,19 @@ impl App {
             path,
             seq: self.editor.edit_seq,
             presses,
-            positions: self.editor.cursor_positions_utf16(),
+            selections,
             program: Some(job),
         });
         true
     }
 
     /// Whether `pending` was asked for what the editor still shows. A click leaves
-    /// `edit_seq` unchanged, but ranges for the OLD caret must not apply at the new
-    /// one.
+    /// `edit_seq` unchanged, but ranges for the old selection must not apply to the
+    /// new one, also when only its anchor changed.
     fn still_expanding(&self, pending: &PendingSelectionRanges) -> bool {
         self.editor.path.as_deref() == Some(pending.path.as_path())
             && self.editor.edit_seq == pending.seq
-            && self.editor.cursor_positions_utf16() == pending.positions
+            && self.editor.selections_in_bytes() == pending.selections
     }
 
     /// Grow the selections by what the program answered. Without an answer, and

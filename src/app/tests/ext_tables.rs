@@ -955,4 +955,14 @@ fn a_program_knows_the_parts_of_code() {
     app.expand_selection();
     app.editor.cursor_col = 0;
     assert_eq!(expand(&mut app, 0), "");
+    // The caret stayed, but what was selected up to it was dropped.
+    app.editor.cursor_col = 5;
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 4),
+        head: (0, 5),
+    });
+    app.expand_selection();
+    app.editor.clear_selection();
+    assert_eq!(app.editor.cursor_col, 5);
+    assert_eq!(expand(&mut app, 0), "");
 }
