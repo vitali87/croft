@@ -35,7 +35,7 @@ pub(super) fn push_extensions_now(host: &str, socket: &Path, log: &mut dyn FnMut
     push_extensions(
         host,
         socket,
-        &sendable(&crate::ext_manifest::user_extensions_dir()),
+        &|| sendable(&crate::ext_manifest::user_extensions_dir()),
         &SyncState::path().with_file_name("extension-sync.json"),
         &|id, triple, only| crate::mcp::bundle::download(id, Some(triple), only),
         log,
@@ -63,14 +63,23 @@ fn sendable(dir: &Path) -> Vec<(String, String)> {
 /// Send each of `extensions` that `host` was not sent before. What was sent is
 /// kept at `state_path`: an extension the user removes on the remote stays
 /// removed, until this machine has another version of it.
+///
+/// One send to a host at a time, from this croft or another: were two to
+/// overlap, the last to install could be the first to note what it sent, and
+/// the newer version would never go there again.
 fn push_extensions(
     host: &str,
     socket: &Path,
-    extensions: &[(String, String)],
+    extensions: &dyn Fn() -> Vec<(String, String)>,
     state_path: &Path,
     bundle: Bundle,
     log: &mut dyn FnMut(String),
 ) {
+    let _one_at_a_time = match lock_host(state_path, host) {
+        Ok(lock) => lock,
+        Err(e) => return log(format!("Extensions: nothing sent to {host}: {e}")),
+    };
+    let extensions = extensions();
     let state = SyncState::load(state_path);
     let new: Vec<_> = extensions
         .iter()
@@ -125,6 +134,17 @@ fn push_extensions(
             Err(e) => log(format!("Extensions: could not add '{id}' on {host}: {e:#}")),
         }
     }
+}
+
+/// Wait for any other send to `host` to end. Let go of when dropped.
+fn lock_host(state_path: &Path, host: &str) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = state_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A host's name can hold what a file's cannot.
+    let host = host.to_ascii_lowercase();
+    let name = &crate::net::sha256_hex(host.as_bytes())[..16];
+    crate::config_sync::lock_file(&state_path.with_file_name(format!("extension-sync-{name}")))
 }
 
 /// What a remote says before anything is sent to it.
@@ -340,7 +360,7 @@ mod tests {
             push_extensions(
                 "box",
                 &tmp.path().join("ctl"),
-                &extensions,
+                &|| extensions.clone(),
                 &state,
                 &|id, triple, only| {
                     anyhow::ensure!(id != "gone", "the extension index has no 'gone'");
@@ -408,6 +428,37 @@ mod tests {
         assert!(installed().ends_with("lite;big;"), "{}", installed());
         let left = home.join(".cache/croft").read_dir().unwrap().count();
         assert_eq!(left, 0, "nothing stays behind");
+    }
+
+    /// A second send to a host waits for the first to install and be noted; one
+    /// to another host does not.
+    #[test]
+    fn sends_to_one_host_do_not_overlap() {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("sync/state.json");
+        let first = lock_host(&state, "box").unwrap();
+        thread::scope(|scope| {
+            let (tell, told) = std::sync::mpsc::channel();
+            for host in ["box", "other"] {
+                let (tell, state) = (tell.clone(), &state);
+                scope.spawn(move || {
+                    let extensions = || {
+                        tell.send(host).unwrap();
+                        Vec::new()
+                    };
+                    let bundle: Bundle = &|_, _, _| anyhow::bail!("nothing to send");
+                    push_extensions(host, Path::new(""), &extensions, state, bundle, &mut |_| {});
+                });
+            }
+            let long = Duration::from_secs(20);
+            assert_eq!(told.recv_timeout(long), Ok("other"));
+            let waited = told.recv_timeout(Duration::from_millis(200));
+            assert_eq!(waited, Err(RecvTimeoutError::Timeout));
+            drop(first);
+            assert_eq!(told.recv_timeout(long), Ok("box"));
+        });
     }
 
     /// Only what croft added from the index and the user has on is sent.
