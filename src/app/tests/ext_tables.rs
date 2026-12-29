@@ -513,6 +513,19 @@ fn a_program_opens_a_file_as_a_document() {
     assert!(has(&app, "line 49"));
     assert_eq!(app.editor.markdown_preview.as_ref().unwrap().scroll, 7);
 
+    // Written between the question and the answer: read once more.
+    std::fs::write(&file, lines(45)).unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    app.drain_table_asks();
+    app.table_asks[0].stamp = None;
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "one more", || {
+        app.drain_table_asks();
+        app.table_asks.first().is_none_or(|a| a.stamp.is_some())
+    });
+    assert_eq!(app.table_asks.len(), 1, "asked once more");
+    settle(&mut app);
+    assert!(has(&app, "line 44") && !has(&app, "line 49"));
+
     let before = text(&app);
     let style = |app: &App| app.editor.markdown_preview.as_ref().unwrap().lines[0].clone();
     let old = style(&app);

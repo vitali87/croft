@@ -328,12 +328,14 @@ impl App {
                 self.editor
                     .open_document(path, markdown, document_of(ask))
                     .map_err(|e| e.to_string())?;
+                note_change_since(ask, &mut self.editor);
                 self.status = format!("Opened {} ({key})", self.status_path(path));
                 self.editor.status.clone_from(&self.status);
             }
             (Want::Document { again: true }, Got::Document(markdown)) => {
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
                     tab.show_program_document(path, markdown, document_of(ask));
+                    note_change_since(ask, tab);
                 }
             }
             (Want::Again { table, land, .. }, Got::Tables(tables, page)) => {
@@ -460,13 +462,22 @@ fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {
     tab.sheet.as_mut()?.program.as_mut()
 }
 
-/// What the tab with the answer to `ask` keeps about it. Written while it was
-/// read, the file is read once more.
+/// Have the file read once more if it was written after `ask` was asked. Called
+/// once `tab` shows the answer, whose stamp is what later writes are told by: a
+/// write while the document was laid out is in that stamp already.
+fn note_change_since(ask: &TableAsk, tab: &mut Editor) {
+    let changed = tab.disk_stamp() != ask.stamp;
+    if let Some(program) = (tab.markdown_preview.as_mut()).and_then(|md| md.program.as_mut()) {
+        program.stale = changed;
+    }
+}
+
+/// What the tab with the answer to `ask` keeps about it.
 fn document_of(ask: &TableAsk) -> DocumentProgram {
     DocumentProgram {
         key: ask.key.clone(),
         approval: ask.approval.clone(),
-        stale: ask.want.stamp(&ask.path) != ask.stamp,
+        stale: false,
         waiting: None,
     }
 }
