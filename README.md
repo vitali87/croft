@@ -52,6 +52,7 @@ See **[LAYOUT.md](docs/LAYOUT.md)** for the pane-by-pane reference.
 | Requirement | Why |
 |-------------|-----|
 | macOS, Linux, or Android (Termux) | The PTY layer is POSIX. On Windows, run the Linux build inside WSL2; see [WINDOWS.md](docs/WINDOWS.md). |
+| A terminal, or [croft's own window](docs/APP.md) on macOS and Linux | The window needs neither a Nerd Font nor any setup; the two rows below are for a terminal. |
 | A Nerd Font as your terminal font | File and activity-bar icons are Nerd Font glyphs; without one they render as `[?]` boxes. |
 | A 256 color or truecolor terminal | Terminal.app, iTerm2, Alacritty, kitty, WezTerm, and Ghostty all qualify. |
 
@@ -76,6 +77,9 @@ it on a Linux server over SSH, installing itself there on first connect, and `cr
 runs it inside a folder's dev container.
 
 See **[CLI.md](docs/CLI.md)** for the commands you will reach for most; `croft --help` lists them all.
+
+Prefer an app to a terminal? croft also comes in a window of its own, where every shortcut is
+croft's. See **[APP.md](docs/APP.md)** for how to build it on macOS and Linux.
 
 ## Collaboration
 

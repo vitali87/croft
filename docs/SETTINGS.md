@@ -23,6 +23,9 @@ key by key:
    croft writes `config.local.json` into `.croft/.gitignore` before it ever
    creates the file.
 
+The font and text size of [croft's own window](APP.md#font-and-size) are in a file
+of their own, `~/.config/croft/window.toml`; in a terminal, the terminal sets them.
+
 ### Opening and reloading layers
 
 - Open any layer from **Preferences: Open Settings** (the hub lists all four

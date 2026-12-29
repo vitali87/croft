@@ -2842,6 +2842,15 @@ impl App {
         Some(crate::hot_exit::own_path(dir, self.workspace_root()))
     }
 
+    /// Back up what is unsaved now, however fresh, as croft ends without
+    /// asking about it. A quit that was answered has kept or dropped every edit
+    /// as told, so nothing is left to keep.
+    pub(super) fn keep_unsaved_for_next_launch(&mut self) {
+        if !self.quit && self.unsaved_stamp() != self.hot_exit_written {
+            self.write_hot_exit();
+        }
+    }
+
     /// Write the hot-exit backup now (#862): every unsaved text buffer of
     /// every editor group, or no backup at all once there is none. Once it
     /// lands, the backups this croft restored from go (never its own file,

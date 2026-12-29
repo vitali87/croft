@@ -1793,4 +1793,8 @@ fn the_welcome_page_says_why_a_shortcut_may_not_work() {
         "a page with no row to spare keeps the list alone"
     );
     assert!(at(59).1);
+    // croft's own window takes no shortcut first.
+    app.welcome.in_a_terminal = false;
+    let screen = draw_screen(&mut app, 160, 60);
+    assert!(!screen.contains("Press F1 for what to do"), "{screen}");
 }

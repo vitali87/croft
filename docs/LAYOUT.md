@@ -335,7 +335,7 @@ What is backed up, and where:
 * **Contents:** each unsaved buffer's path, text and cursor, untitled ones included.
 * **Location:** `~/.local/state/croft/hot-exit/<workspace digest>/` (`$XDG_STATE_HOME/croft` when set).
   * It is not the cache directory, which cleaners delete. A backup an older croft left under `~/.cache/croft` moves there at launch.
-* **Timing:** five seconds after the last edit, and only when the buffers changed.
+* **Timing:** five seconds after the last edit, and only when the buffers changed. When the terminal is closed or croft is told to terminate, at once.
 * **A failed write** is reported and retried every five seconds. Until one lands, a crash leaves the last backup written.
 * **A tab closed without saving** is taken out of the backup at once.
 * **A clean quit**, or answering the quit prompt with save or discard, removes the backup.
@@ -343,7 +343,7 @@ What is backed up, and where:
 
 Restoring:
 
-* A kill or crash (an OOM kill, a closed terminal) leaves the backup.
+* A closed terminal, a kill or a crash leaves the backup.
 * The next launch of the workspace restores each buffer as an unsaved tab without writing its file.
 * Auto save, when on, then treats it as any other unsaved edit.
 * **A file changed on disk since** is named in the status line, and its first save asks before overwriting that change.

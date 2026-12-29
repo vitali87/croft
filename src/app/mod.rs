@@ -6381,7 +6381,21 @@ pub fn run(
     );
     crate::startup_trace::mark("screen set up");
 
-    let result = main_loop(&mut app, &mut terminal, launch);
+    let mut result = main_loop(&mut app, &mut terminal, launch);
+    if crate::idle_wait::ending() {
+        // First what there is, in case the terminal gives trouble.
+        app.keep_unsaved_for_next_launch();
+        take_last_input(&mut app);
+    }
+    if crate::idle_wait::ending() || result.is_err() {
+        // The window was closed, or croft was told to end: nobody is there to
+        // be asked, so what is unsaved is kept for the next launch.
+        app.keep_unsaved_for_next_launch();
+    }
+    if crate::idle_wait::ending() {
+        // Reading a terminal that is gone fails, too.
+        result = Ok(());
+    }
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
     drop(app.collab.session.take());
@@ -6796,6 +6810,44 @@ fn finish_deferred_launch(app: &mut App, open: impl FnOnce(&mut App)) {
     app.last_focus_signature = None;
 }
 
+/// Take in what was typed before croft was told to end: those keys may arrive
+/// in the same moment, and the signal overtakes the ones the kernel is still
+/// passing on, hence the short waits. Nothing is drawn, and a terminal that
+/// keeps sending holds croft up for half a second at most.
+fn take_last_input(app: &mut App) {
+    use std::io::Write;
+
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    let mut asked = false;
+    while !app.quit && std::time::Instant::now() < until {
+        let wait = Duration::from_millis(if asked { 100 } else { 25 });
+        match event::poll(wait) {
+            Ok(true) => {}
+            Ok(false) if !asked && crate::idle_wait::input_is_waiting() => {
+                // A resize in the same moment has crossterm leave keys unread
+                // until more input comes (crossterm-rs/crossterm#1126). The
+                // answer to a question is more input.
+                asked = true;
+                let mut out = std::io::stdout();
+                let _ = out.write_all(b"\x1b[c").and_then(|()| out.flush());
+                continue;
+            }
+            _ => return,
+        }
+        match event::read() {
+            Ok(Event::Key(key)) => {
+                if app.handle_key(key).is_err() {
+                    return;
+                }
+            }
+            Ok(Event::Mouse(m)) => app.handle_mouse(m),
+            Ok(Event::Paste(s)) => app.handle_paste(&s),
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
 fn main_loop(
     app: &mut App,
     terminal: &mut CroftTerminal,
@@ -6804,6 +6856,7 @@ fn main_loop(
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
+    crate::idle_wait::watch_for_the_end();
     let mut signing_requests: Option<std::sync::mpsc::Receiver<crate::git::signing::Request>> =
         None;
     // Force the very first frame to render so the user sees the UI even
@@ -6850,7 +6903,7 @@ fn main_loop(
     let mut input_driven = false;
     let mut last_term_input: Option<std::time::Instant> = None;
 
-    while !app.quit {
+    while !app.quit && !crate::idle_wait::ending() {
         iters_in_window += 1;
         if fps_window_start.elapsed() >= Duration::from_secs(1) {
             app.perf.record_window(

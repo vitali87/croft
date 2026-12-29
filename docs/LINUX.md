@@ -4,6 +4,8 @@ Setup notes for running croft on Linux, locally and as the remote target of `cro
 
 Linux is a first-class target: a session on a Linux box over SSH behaves exactly like a local Mac one. There is no second-class remote mode. The Linux-specific parts are getting croft onto the box and the keyboard modifier.
 
+In [croft's own window](APP.md) every shortcut reaches croft, icons and pictures included, so the terminal notes below don't apply.
+
 ## The command modifier
 
 croft follows VS Code's Linux convention: the command modifier is `Ctrl`.
