@@ -116,6 +116,10 @@ pub struct TablePage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenDocument {
     pub path: PathBuf,
+    /// An empty folder of croft's for the document's pictures, which the
+    /// Markdown then names by their file names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<PathBuf>,
 }
 
 /// A file as text to read, formatted with Markdown.
@@ -231,7 +235,8 @@ pub trait FileSource {
         Err(String::from(NO_TABLES))
     }
 
-    fn document(&mut self, _path: &Path) -> Result<Document, String> {
+    /// `pictures` is where the document's pictures go, if croft has a place.
+    fn document(&mut self, _path: &Path, _pictures: Option<&Path>) -> Result<Document, String> {
         Err(String::from("this extension shows no documents"))
     }
 
@@ -321,7 +326,11 @@ fn answer(
         }
         DOCUMENTS_OPEN => {
             let ask: OpenDocument = read(params)?;
-            json!(source.document(&ask.path).map_err(failed)?)
+            json!(
+                source
+                    .document(&ask.path, ask.pictures.as_deref())
+                    .map_err(failed)?
+            )
         }
         TREES_OPEN => {
             let ask: OpenTree = read(params)?;
@@ -414,7 +423,11 @@ mod tests {
     fn a_document_is_its_markdown() {
         struct Notes;
         impl FileSource for Notes {
-            fn document(&mut self, path: &Path) -> Result<Document, String> {
+            fn document(
+                &mut self,
+                path: &Path,
+                _pictures: Option<&Path>,
+            ) -> Result<Document, String> {
                 let markdown = format!("# {}", path.display());
                 Ok(Document { markdown })
             }

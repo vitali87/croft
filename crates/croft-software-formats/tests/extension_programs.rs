@@ -26,11 +26,16 @@ fn ask(source: &mut impl FileSource, method: &str, params: Value) -> Value {
 }
 
 fn zip_file(path: &Path, members: &[(&str, &str)]) {
+    let members: Vec<_> = members.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+    zip_bytes(path, &members);
+}
+
+fn zip_bytes(path: &Path, members: &[(&str, &[u8])]) {
     let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
     for (name, text) in members {
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file(*name, options).unwrap();
-        zip.write_all(text.as_bytes()).unwrap();
+        zip.write_all(text).unwrap();
     }
     zip.finish().unwrap();
 }
@@ -143,6 +148,40 @@ fn a_word_template_is_a_document() {
     let got = ask(program, "documents/open", json!({ "path": path }));
     let why = got["error"]["message"].as_str().unwrap();
     assert!(why.starts_with("this is not a Word"), "{why}");
+}
+
+#[test]
+fn a_word_file_has_its_pictures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, folder) = (tmp.path().join("logo.docm"), tmp.path().join("pictures"));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(2, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let xml = format!(
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+         xmlns:r=\"{rels}\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+         <w:body><w:p><w:r><w:drawing><a:blip r:embed=\"r1\"/></w:drawing></w:r></w:p></w:body>\
+         </w:document>"
+    );
+    let parts = format!(
+        "<Relationships><Relationship Id=\"r1\" Type=\"{rels}/image\" Target=\"media/a.png\"/>\
+         </Relationships>"
+    );
+    let members: [(&str, &[u8]); 3] = [
+        ("word/document.xml", xml.as_bytes()),
+        ("word/_rels/document.xml.rels", parts.as_bytes()),
+        ("word/media/a.png", png.get_ref()),
+    ];
+    zip_bytes(&path, &members);
+    std::fs::create_dir(&folder).unwrap();
+    let params = json!({ "path": path, "pictures": folder });
+    let got = ask(&mut word_document::Text, "documents/open", params);
+    let mut pictures = std::fs::read_dir(&folder).unwrap();
+    let picture = pictures.next().expect("a picture").unwrap().path();
+    let markdown = got["result"]["markdown"].as_str().unwrap();
+    assert!(markdown.contains(picture.to_str().unwrap()), "{markdown}");
 }
 
 #[test]

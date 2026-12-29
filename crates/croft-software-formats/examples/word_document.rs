@@ -9,11 +9,10 @@ use croft_software_formats::ext_proto::{Document, FileSource, serve};
 pub struct Text;
 
 impl FileSource for Text {
-    fn document(&mut self, path: &Path) -> Result<Document, String> {
+    fn document(&mut self, path: &Path, pictures: Option<&Path>) -> Result<Document, String> {
         // For a better reason than "not a document" when it can't be read.
         std::fs::File::open(path).map_err(|e| e.to_string())?;
-        // No folder for pictures: an answer has no place for them yet.
-        docx::to_markdown_lazy(path, &mut || None)
+        docx::to_markdown_lazy(path, &mut || pictures.map(Path::to_path_buf))
             .map(|(markdown, _)| Document { markdown })
             .ok_or_else(|| {
                 String::from("this is not a Word or OpenDocument text, or it is too large")

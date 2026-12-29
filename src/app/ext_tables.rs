@@ -102,8 +102,8 @@ pub(super) enum Got {
     /// The file, and the page a reload asked for beside it.
     Tables(Tables, Option<(usize, TablePage)>),
     Page(usize, TablePage),
-    /// Its Markdown.
-    Document(String),
+    /// Its Markdown, and the folder with its pictures if it has any.
+    Document(String, Option<PathBuf>),
     Tree(Tree),
     Problems(Vec<Problem>),
     /// A node's file, written here.
@@ -140,7 +140,24 @@ impl Want {
             Want::Open => program
                 .open_tables(path, unwanted)
                 .map(|tables| Got::Tables(tables, None)),
-            Want::Document { .. } => program.open_document(path, unwanted).map(Got::Document),
+            Want::Document { .. } => {
+                // Without a folder there are no pictures, and the text still is.
+                let pictures = crate::paths::doc_images_scratch_dir().ok().and_then(|of| {
+                    let folder = of.join(crate::paths::random_hex_nonce());
+                    std::fs::create_dir(&folder).ok()?;
+                    Some(folder)
+                });
+                let got = program.open_document(path, pictures.as_deref(), unwanted);
+                let pictures = pictures.filter(|folder| match &got {
+                    // This only removes an empty one.
+                    Ok(_) => std::fs::remove_dir(folder).is_err(),
+                    Err(_) => {
+                        let _ = std::fs::remove_dir_all(folder);
+                        false
+                    }
+                });
+                got.map(|markdown| Got::Document(markdown, pictures))
+            }
             Want::Check { .. } => {
                 let found = program.check(path, unwanted)?;
                 Ok(Got::Problems(found.problems))
@@ -547,14 +564,20 @@ impl App {
                 let view = view_of(ask, tables)?;
                 self.open_answer(ask, |tabs| tabs.open_tables(path, view))?;
             }
-            (Want::Document { again: false }, Got::Document(markdown)) => {
-                self.open_answer(ask, |tabs| {
-                    tabs.open_document(path, markdown, program_for(ask))
-                })?;
+            (Want::Document { again: false }, Got::Document(markdown, pictures)) => {
+                let program = ViewProgram {
+                    pictures,
+                    ..program_for(ask)
+                };
+                self.open_answer(ask, |tabs| tabs.open_document(path, markdown, program))?;
             }
-            (Want::Document { again: true }, Got::Document(markdown)) => {
+            (Want::Document { again: true }, Got::Document(markdown, pictures)) => {
+                let program = ViewProgram {
+                    pictures,
+                    ..program_for(ask)
+                };
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
-                    tab.show_program_document(path, markdown, program_for(ask));
+                    tab.show_program_document(path, markdown, program);
                     note_change_since(ask, tab);
                 }
             }
@@ -773,6 +796,7 @@ fn program_for(ask: &TableAsk) -> ViewProgram {
         approval: ask.approval.clone(),
         stale: false,
         waiting: None,
+        pictures: None,
     }
 }
 
