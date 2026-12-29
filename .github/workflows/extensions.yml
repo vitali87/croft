@@ -1,0 +1,98 @@
+# The programs of the extensions in extensions/, built for every target croft is
+# released for and packed as croft unpacks them (#3095). release.yml calls this
+# and attaches the archives to the release, with `extensions.json`: what the
+# signed index of croft-extensions needs to list them. On a pull request that
+# touches them it only builds, which is how a change here is tried.
+name: extensions
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - extensions/**
+      - scripts/pack_extension.py
+      - .github/workflows/extensions.yml
+      - crates/croft-software-core/src/ext_proto.rs
+      - crates/croft-software-formats/examples/**
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: extension programs (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: extensions-${{ matrix.target }}
+
+      - name: Install zig and cargo-zigbuild
+        if: matrix.cross
+        run: |
+          python3 -m pip install --break-system-packages ziglang \
+            || python3 -m pip install ziglang
+          cargo install cargo-zigbuild --locked
+
+      - name: Build
+        run: |
+          cargo ${{ matrix.cross && 'zigbuild' || 'build' }} --release --locked \
+            --target ${{ matrix.target }} \
+            -p croft-software-formats --example sqlite_tables
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          built="target/${{ matrix.target }}/release/examples"
+          file "$built/sqlite_tables"
+          python3 scripts/pack_extension.py extensions/sqlite "$built/sqlite_tables" \
+            ${{ matrix.target }} dist
+
+      # Asked as croft asks it, where this machine can run it.
+      - name: The program answers
+        if: matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          tar -xJf dist/ext-sqlite-*.tar.xz -C "$RUNNER_TEMP"
+          python3 -c 'import sqlite3, sys; d = sqlite3.connect(sys.argv[1]); d.execute("create table fruit(name)"); d.execute("insert into fruit values (?)", ("apple",)); d.commit()' "$RUNNER_TEMP/a.gpkg"
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":2,"croft":"ci"}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tables/open","params":{"path":"'"$RUNNER_TEMP"'/a.gpkg"}}' \
+            | "$RUNNER_TEMP/bin/sqlite_tables" | tee said
+          grep -q '"protocol":2' said
+          grep -q '"rows":\[\["apple"\]\]' said
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extensions-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error

@@ -666,6 +666,8 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             ├── view_cx.rs        `ViewCx`, what a side-bar or panel view draws with this frame (the theme, whether it has the keyboard, the cell under the pointer), built by the app when it draws and passed to the view's `draw`, so no view keeps a copy that can go stale; the Explorer's sections (OPEN EDITORS, OUTLINE, TIMELINE, DEPENDENCIES, the agent lane) the panel's PROBLEMS, OUTPUT, PORTS and CAPTURES, and the side bar's Remote, Extensions, Testing and COMMITS take it so far, and the secondary side bar draws its Outline with one that says unfocused
             └── zoxide_jump.rs   Cmd+Z zoxide jump popup: fuzzy directory jumper that re-roots + cd's the terminal, showing the pinned release, destination, shell-hook offer and last failure
 tests/cli.rs             integration tests for the CLI surface
+extensions/              the extensions whose programs are built here, a folder with a manifest each (docs/EXTENSIONS.md, #3095)
+scripts/pack_extension.py  packs such a program for a target, and lists the archives for the signed index
 scripts/build_app.sh     builds and packs croft's own window: `Croft.app` on macOS, a tarball for `~/.local` on Linux
 ```
 
