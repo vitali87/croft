@@ -2,7 +2,7 @@
 //! permutations, never full sheet snapshots.
 
 use super::{SavedFormula, SheetData, SheetKind, SheetView};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 pub enum StructureEdit {
     InsertRow,
@@ -236,6 +236,14 @@ impl SheetView {
             {
                 step.pending = true;
             }
+        }
+    }
+
+    /// `cells` hold something else in the file now, also those edited once more
+    /// while they were saved: no step leads back to what was there.
+    pub(super) fn forget_clean_points(&mut self, cells: &HashSet<(usize, usize, usize)>) {
+        for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
+            step.pending |= cells.contains(&(step.sheet, step.before.0, step.before.1));
         }
     }
 

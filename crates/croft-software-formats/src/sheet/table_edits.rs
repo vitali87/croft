@@ -86,10 +86,12 @@ impl SheetView {
     pub fn note_saved_cells(&mut self, saved: &[EditedCell]) {
         let edits = std::mem::take(&mut self.cell_edits);
         let known: HashSet<_> = edits.iter().copied().collect();
-        let undone = (saved.iter())
+        let written: HashSet<_> = (saved.iter())
             .filter_map(|cell| self.place_of_cell(cell))
-            .filter(|cell| !known.contains(cell));
-        let edits: Vec<_> = undone.chain(edits.iter().copied()).collect();
+            .collect();
+        let edits: Vec<_> = (written.difference(&known).copied())
+            .chain(edits.iter().copied())
+            .collect();
         let saved: HashSet<&EditedCell> = saved.iter().collect();
         let still = |&cell: &(usize, usize, usize)| {
             (self.edited_cell(cell)).is_some_and(|edited| !saved.contains(&edited))
@@ -99,6 +101,7 @@ impl SheetView {
             program.kept.retain(|cell| !saved.contains(cell));
             program.confirm = None;
         }
+        self.forget_clean_points(&written);
         self.saved_grid();
     }
 

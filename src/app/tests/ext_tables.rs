@@ -1155,6 +1155,31 @@ fn an_edit_undone_or_reverted_during_a_save_stays_so() {
     assert_eq!(there, 1, "what was not used is gone");
 }
 
+/// A cell edited once more while it is saved: undoing both edits, before the
+/// tables are read again, leaves a value that is not in the file.
+#[test]
+fn undo_past_a_save_with_a_later_edit_is_unsaved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "ONE");
+    app.save();
+    select_row(&mut app, 0);
+    type_cell(&mut app, "1");
+    let ask = &mut app.table_asks[0];
+    ask.job = Job::finished(ask.job.wait().expect("an answer"));
+    app.drain_table_asks();
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(saved, "ONE\ntwo\nthree\nfour\nfive\n");
+    assert!(app.editor.undo());
+    assert!(app.editor.undo());
+    assert!(app.editor.dirty);
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    assert!(app.editor.dirty);
+}
+
 /// A file that changes while a cell is typed into: what is typed is not put in
 /// whatever cell is there now.
 #[test]
