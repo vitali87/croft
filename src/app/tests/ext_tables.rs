@@ -717,6 +717,31 @@ fn a_program_checks_a_file_for_problems() {
     settle(&mut app);
     assert_eq!(rows(&app), [row(0), row(1), row(2)]);
 
+    // A check of the workspace before says nothing about the new one.
+    app.check_saved_file(&file);
+    assert_eq!(app.table_asks.len(), 1);
+    app.forget_build_problems();
+    settle(&mut app);
+    assert_eq!(rows(&app), []);
+
+    // However its manifest is written.
+    let manifest = app.config_dir.join("extensions/lines/extension.toml");
+    let source = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, source.replace("[runtime]", "[ runtime ]")).unwrap();
+    let checkers = |app: &App| {
+        crate::mcp::registry::checkers_for_path_in_dir(
+            &app.config_dir,
+            &app.disabled_extensions,
+            &file,
+        )
+        .len()
+    };
+    assert_eq!(checkers(&app), 1);
+    std::fs::write(&manifest, source).unwrap();
+
+    app.check_saved_file(&file);
+    settle(&mut app);
+    assert_eq!(rows(&app).len(), 3);
     app.stop_program("lines");
     assert_eq!(rows(&app), []);
 }

@@ -335,7 +335,7 @@ pub fn checkers_for_path_in_dir(
     };
     let ext = ext.to_string_lossy().to_lowercase();
     let mut sources = all_sources_in_dir(config_dir);
-    sources.retain(|s| s.contains("[runtime]") && s.contains(CHECKER));
+    sources.retain(|s| s.contains(CHECKER));
     let mut found = viewers_in(&sources, disabled);
     found.retain(|v| v.program.is_some() && v.id == CHECKER && v.extensions.contains(&ext));
     found

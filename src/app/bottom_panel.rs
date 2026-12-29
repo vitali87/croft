@@ -1315,6 +1315,7 @@ impl App {
     /// Servers, instead of keeping the old workspace's rows until a new
     /// server reports (#2896).
     pub(super) fn forget_build_problems(&mut self) {
+        self.forget_checks();
         self.problems.workspace_reported = false;
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();

@@ -295,6 +295,13 @@ impl App {
         self.ask_program(checker, path, Want::Check { by_hand }, next_id(), None);
     }
 
+    /// Let go of the checks still running: PROBLEMS is about another workspace
+    /// now.
+    pub(super) fn forget_checks(&mut self) {
+        self.table_asks
+            .retain(|a| !matches!(a.want, Want::Check { .. }));
+    }
+
     fn has_unsaved_tab(&self, path: &Path) -> bool {
         self.editor_layout
             .all_groups(&self.editor)
