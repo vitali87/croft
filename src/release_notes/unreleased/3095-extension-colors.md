@@ -1,0 +1,1 @@
+feature: An extension's program can color the code of a language: choose "Color code with" its name once, and every file of that language is colored (#3095). docs/EXTENSIONS.md has the request it answers.

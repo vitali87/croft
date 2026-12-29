@@ -16,10 +16,11 @@ use crate::build_matchers::{BuildDiag, ColumnUnit, DEFAULT_TABSTOP};
 use crate::ext_host::Program;
 use crate::ext_proto::{Problem, Progress, Severity, TablePage, Tables, Tree};
 use crate::ext_tree::{TreeView, file_name};
+use crate::highlight::Colorer;
 use crate::jobs::{Job, Poll, Start};
 use crate::lsp::manager::DiagnosticSeverity;
 use crate::markdown::ViewProgram;
-use crate::mcp::registry::{CHECKER, ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
+use crate::mcp::registry::{CHECKER, COLORER, ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
 use crate::sheet::{SheetKind, SheetView, TableProgram};
 use crate::widgets::editor::{Editor, EditorTabs};
 
@@ -251,6 +252,10 @@ fn next_id() -> u64 {
 impl App {
     /// Open `path` with the program `viewer` stands for.
     pub(super) fn open_with_program(&mut self, viewer: &ContributedViewer, path: &Path) {
+        if viewer.id == COLORER {
+            self.color_with_program(viewer, path);
+            return;
+        }
         if self.has_unsaved_tab(path) {
             self.status = format!("{}: save {} first", viewer.label, self.status_path(path));
             return;
@@ -312,6 +317,61 @@ impl App {
         self.ask_program(checker, path, Want::Check { by_hand }, next_id(), None);
     }
 
+    /// Color the code of `path`, and of every other file in the languages
+    /// `colorer` stands for, with its program from here on.
+    fn color_with_program(&mut self, colorer: &ContributedViewer, path: &Path) {
+        // One that crashed or hung starts afresh.
+        self.stop_program(&colorer.ext_id);
+        if self.editor.path.as_deref() != Some(path)
+            && let Err(e) = self.open_at(path, 0, 0)
+        {
+            self.status = format!("{}: {e}", self.status_path(path));
+            return;
+        }
+        let kinds: Vec<String> = (colorer.extensions.iter())
+            .map(|e| format!(".{e}"))
+            .collect();
+        self.status = format!("{}: on for {} files", colorer.label, kinds.join(", "));
+    }
+
+    /// Hand the editors the programs that may color code now: those of the
+    /// enabled extensions whose user allowed them. Nothing starts here, only
+    /// once such a file is shown.
+    pub(super) fn sync_coloring_programs(&mut self) {
+        self.coloring_due = crate::startup_gate::first_frame_pending();
+        if self.coloring_due {
+            return;
+        }
+        let mut programs = std::collections::HashMap::new();
+        for (language, of) in crate::highlight::languages_of_programs() {
+            let (manifest, sha256) = &*of;
+            let approval = self.approval(&manifest.id, sha256);
+            // The grammars still have those of an extension just turned off.
+            if !self.disabled_extensions.contains(&manifest.id)
+                && self.has_program_consent(&manifest.id, &approval)
+            {
+                let program = self.ext_programs.of(manifest, sha256, approval);
+                let program: Arc<dyn Colorer> = Arc::new(program.for_coloring());
+                programs.insert(language, program);
+            }
+        }
+        let changed = crate::highlight::color_with_programs(programs);
+        if changed.is_empty() {
+            return;
+        }
+        for tab in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|group| group.editors.iter_mut())
+        {
+            if let Some(crate::highlight::LangKind::Custom(id)) = tab.language()
+                && changed.contains(&id)
+            {
+                tab.restart_highlighting();
+            }
+        }
+    }
+
     /// Let go of the checks still running: PROBLEMS is about another workspace
     /// now.
     pub(super) fn forget_checks(&mut self) {
@@ -331,6 +391,7 @@ impl App {
             .retain(|a| a.key.split_once('/').is_none_or(|(of, _)| of != id));
         self.ext_programs.stop(id);
         self.drop_found_by(id);
+        self.sync_coloring_programs();
         self.show_extension_states();
     }
 
@@ -510,6 +571,9 @@ impl App {
     /// Put the answers that have come in on screen, and ask again about the
     /// files that changed on disk. True when something changed.
     pub(super) fn drain_table_asks(&mut self) -> bool {
+        if self.coloring_due {
+            self.sync_coloring_programs();
+        }
         let mut answers = Vec::new();
         let mut pending = Vec::new();
         for ask in std::mem::take(&mut self.table_asks) {

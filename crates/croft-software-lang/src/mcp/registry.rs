@@ -163,7 +163,8 @@ pub struct ContributedViewer {
     /// Set when it is the extension's own program (#3095), which opens the
     /// file in croft instead of running in a pane: as a document or a tree if
     /// `id` is [`DOCUMENT_VIEWER`] or [`TREE_VIEWER`], and as tables otherwise.
-    /// The one with [`CHECKER`] opens nothing: it reports a file's problems.
+    /// The ones with [`CHECKER`] and [`COLORER`] open nothing: they report a
+    /// file's problems, and color its code.
     pub program: Option<ExtensionManifest>,
     /// As in [`ResolvedCommand`].
     pub manifest_sha256: String,
@@ -174,21 +175,27 @@ const TABLE_VIEWER: &str = "tables";
 pub const DOCUMENT_VIEWER: &str = "documents";
 pub const TREE_VIEWER: &str = "trees";
 pub const CHECKER: &str = "problems";
+pub const COLORER: &str = "syntax";
 
 /// The viewers `m`'s own program is, `sha256` being its manifest's: one for the
 /// files it opens as tables, one for documents and one for trees,
-/// and the checker of those it finds problems in.
+/// the checker of those it finds problems in, and the colorer of those written
+/// in its languages.
 fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer> {
     let Some(runtime) = &m.runtime else {
         return Vec::new();
     };
+    let colored = (m.grammars.iter()).filter(|g| runtime.syntax.contains(&g.id));
+    let code: Vec<String> = colored.flat_map(|g| g.extensions.clone()).collect();
     let kinds = [
         (TABLE_VIEWER, &runtime.tables),
         (DOCUMENT_VIEWER, &runtime.documents),
         (TREE_VIEWER, &runtime.trees),
         (CHECKER, &runtime.problems),
+        (COLORER, &code),
     ];
-    let opens_some = |(id, opens): &&(&str, &Vec<String>)| *id != CHECKER && !opens.is_empty();
+    let opens_some =
+        |(id, opens): &&(&str, &Vec<String>)| ![CHECKER, COLORER].contains(id) && !opens.is_empty();
     let several = kinds.iter().filter(opens_some).count() > 1;
     let opened = kinds.into_iter().filter(|(_, opens)| !opens.is_empty());
     let viewer = |(id, opens): (&str, &Vec<String>)| ContributedViewer {
@@ -198,6 +205,7 @@ fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer
         label: match id {
             DOCUMENT_VIEWER if several => format!("Open with {} as a document", m.name),
             CHECKER => format!("Check with {}", m.name),
+            COLORER => format!("Color code with {}", m.name),
             TREE_VIEWER if several => format!("Open with {} as a tree", m.name),
             _ => format!("Open with {}", m.name),
         },

@@ -21,7 +21,8 @@ use super::{
     HiSpan, LangKind, SyntaxPalette, comment_keyword_spans, palette_is_light,
     palette_style_for_name, project_range,
 };
-use crate::ext_manifest::{self as manifest, GrammarDecl};
+use crate::ext_manifest::{self as manifest, ExtensionManifest, GrammarDecl};
+use crate::ext_proto::Highlights;
 
 /// Pure-data specification for a declarative syntax grammar (used both for the
 /// 12 built-in non-tree-sitter languages and for `[[grammars]]` declared in
@@ -860,6 +861,8 @@ struct CustomGrammarEntry {
     block_comment: Option<(&'static str, &'static str)>,
     query: Option<QuerySpec>,
     declarative: Option<Arc<DeclarativeGrammar>>,
+    /// The extension whose program colors it, with its manifest's sha256.
+    program: Option<Arc<(ExtensionManifest, String)>>,
 }
 
 struct QuerySpec {
@@ -995,6 +998,9 @@ fn build_custom_table(
         if disabled.contains(&m.id) {
             continue;
         }
+        let program = (m.runtime.as_ref())
+            .filter(|r| !r.syntax.is_empty())
+            .map(|_| Arc::new(((*m).clone(), crate::net::sha256_hex(src.as_bytes()))));
         for g in &m.grammars {
             let id = manifest::intern(&g.id.trim().to_ascii_lowercase());
             // One owner per language: were a second one to replace it, the
@@ -1030,7 +1036,10 @@ fn build_custom_table(
             let rules = DeclarativeGrammar::from_decl(g);
             let declarative =
                 (rules.has_rules() || !g.string_delimiters.is_empty()).then(|| Arc::new(rules));
-            if query.is_none() && declarative.is_none() {
+            let runtime = m.runtime.as_ref();
+            let program =
+                (program.clone()).filter(|_| runtime.is_some_and(|r| r.syntax.contains(&g.id)));
+            if query.is_none() && declarative.is_none() && program.is_none() {
                 continue;
             }
             for ext in &g.extensions {
@@ -1049,11 +1058,93 @@ fn build_custom_table(
                     block_comment,
                     query,
                     declarative,
+                    program,
                 },
             );
         }
     }
     table
+}
+
+/// The languages that an extension's program colors, each with that extension's
+/// manifest and the manifest's sha256.
+pub fn languages_of_programs() -> Vec<(&'static str, Arc<(ExtensionManifest, String)>)> {
+    let table = custom_table();
+    let programs = table.by_id.values();
+    programs
+        .filter_map(|e| Some((e.id, e.program.clone()?)))
+        .collect()
+}
+
+/// An extension's program that colors code ([`crate::ext_host`] has them).
+pub trait Colorer: Send + Sync {
+    /// The same for as long as nothing about its answers changes.
+    fn key(&self) -> String;
+    /// What the parts of `text` are, which is written in `language`, or `None` if
+    /// it cannot say. Outside the bytes `within`, only strings and comments count.
+    fn color(
+        &self,
+        language: &str,
+        text: &str,
+        within: Option<(usize, usize)>,
+    ) -> Option<Highlights>;
+}
+
+type LanguagePrograms = HashMap<&'static str, Arc<dyn Colorer>>;
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+static PROGRAMS: RwLock<Option<Arc<LanguagePrograms>>> = RwLock::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static TEST_PROGRAMS: std::cell::RefCell<Option<Arc<LanguagePrograms>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn programs() -> Option<Arc<LanguagePrograms>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    return TEST_PROGRAMS.with(|cell| cell.borrow().clone());
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    PROGRAMS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Color each of these languages with its program, and every other one without.
+/// Returns those this changes; their old programs are let go. Under test, for this thread's editors only.
+pub fn color_with_programs(new: LanguagePrograms) -> Vec<&'static str> {
+    let old = programs().unwrap_or_default();
+    let same = |id: &&'static str| match (old.get(id), new.get(id)) {
+        (Some(old), Some(new)) => old.key() == new.key(),
+        (old, new) => old.is_none() && new.is_none(),
+    };
+    let mut changed: Vec<_> = old.keys().chain(new.keys()).copied().collect();
+    changed.sort_unstable();
+    changed.dedup();
+    changed.retain(|id| !same(id));
+    let new = (!new.is_empty()).then(|| Arc::new(new));
+    #[cfg(any(test, feature = "test-hooks"))]
+    TEST_PROGRAMS.with(|cell| *cell.borrow_mut() = new);
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        *PROGRAMS.write().unwrap_or_else(PoisonError::into_inner) = new;
+    }
+    if !changed.is_empty() {
+        // The last to let go of a program waits for it to leave, so not here.
+        let _ = std::thread::Builder::new()
+            .name(String::from("ext-stop"))
+            .spawn(move || drop(old));
+    }
+    changed
+}
+
+/// The program that colors `kind`, if the user allowed one to.
+pub fn program_for(kind: LangKind) -> Option<Arc<dyn Colorer>> {
+    let LangKind::Custom(id) = kind else {
+        return None;
+    };
+    programs()?.get(id).cloned()
 }
 
 /// Resolve a file extension to a custom extension grammar, if any.

@@ -170,6 +170,11 @@ pub struct RuntimeDecl {
     /// The ones it checks for problems, over `problems/check`.
     #[serde(default)]
     pub problems: Vec<String>,
+    /// The ids of the extension's own [`grammars`](ExtensionManifest::grammars)
+    /// whose code it colors, over `syntax/highlight`. The rules of such a
+    /// grammar, if it has any, color it while the program cannot.
+    #[serde(default)]
+    pub syntax: Vec<String>,
 }
 
 /// The first `api_version` whose manifests may name a program to run.

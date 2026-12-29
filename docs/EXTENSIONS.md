@@ -167,18 +167,22 @@ Why a separate process, rather than loading code into croft:
 * **Built with each release:** the extensions for SQLite files, archives, Word
   and OpenDocument texts, and spreadsheets, for every target (below). While croft
   still opens the usual names itself, they add others: `.dotx`, `.xltx`, `.ova`.
+  Arduino, CUDA, Cake and HiveQL code is colored by one more.
 * **Problems:** for the file extensions in `problems`, a program finds what is
   wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
   Palette runs it; once the user has allowed it, each save does too.
 * **Progress:** a program that takes long says how far it is, and croft shows it
   in the status bar.
+* **Colors:** a program colors the code of the languages in `syntax` ("Adding a
+  syntax grammar" below).
 * **Not yet:** an extension in the index that brings a program.
 
 ### Where extensions are built
 
 * Extension programs live in this repository, so they share CI, tests and review
   with the core. Each has a folder in `extensions/` with its manifest. Their
-  programs are in `crates/croft-software-formats/examples/`: a program is an
+  programs are in `crates/croft-software-formats/examples/`, and the one that
+  colors code in `crates/croft-software-lang/examples/`: a program is an
   example of a crate because `cargo install --git` refuses a repository in which
   two packages have binaries.
 * `.github/workflows/extensions.yml` builds each one for every target and
@@ -221,6 +225,7 @@ program's whole `main`. In any language it is this:
 | `trees/open` | `path` | `nodes`, each before what is under it: `id`, `label`, `depth` (0 at the top), and optionally `detail` (a few words, such as a size) and `file` |
 | `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
 | `problems/check` | `path` | `problems`, all of the file's: each `line` (from 1), `message`, and optionally `column` (from 1, in characters) and `severity` (`error`, `warning` or `info`) |
+| `syntax/highlight` | `language` (a `[[grammars]]` id), `text`, and in a long text `within`: `[start, end]`, the bytes in view | `spans`, in order and none over another: each `[start, end, name]`, in bytes of the text |
 
 croft asks `trees/save` only for a node with `file` set to true. `to` is a new
 file in a folder of croft's own; croft moves it to where the reader wants it,
@@ -333,8 +338,35 @@ Save `(number) @keyword` in `colors.scm` beside the manifest. Numbers in an
 inside the extension directory, including through symlinks. When a query
 is missing or invalid, Croft can use token rules in the same block.
 
-This interface accepts data only. It works on static Linux builds and does
-not load native libraries. The token grammars provide highlighting, comments
+A program (above) can color a language instead: name the grammar in the
+manifest's `syntax`, and answer `syntax/highlight`.
+
+```toml
+[runtime]
+program = "bin/colors"
+syntax = ["gleam"]
+```
+
+* croft asks once **Color code with** the extension's name was chosen and
+  allowed, from the Command Palette or the Explorer's menu. From then on it
+  does so for every file of the language.
+* A span's name is a Tree-sitter capture such as `keyword`, `string`, `comment`,
+  `type`, `function` or `number`. The theme has the colors.
+* From 4,000 lines or 256 KB on, croft asks about the part in view, and again as
+  the reader scrolls. An answer may leave out what lies outside `within`, except
+  strings and comments: croft matches brackets with those.
+* croft asks again after each edit, with the whole text. It does so off the
+  keyboard's path: typing never waits longer than for a built-in language, 8 ms.
+* The rules in the grammar's block color the code until the program is allowed,
+  for files over 1 MB, and after the program crashed or took over 5 seconds.
+  Choosing **Color code with** again starts it afresh.
+
+`crates/croft-software-lang/examples/syntax_colors.rs` is such a program. It
+keeps the parse tree of the last text, so an edit costs it a small part of the
+first reading.
+
+The rules and queries of a grammar are data only. They work on static Linux
+builds and do not load native libraries. The token grammars provide highlighting, comments
 and string boundaries. Structural parser features require a compatible
 bundled parser.
 

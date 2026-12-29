@@ -21,11 +21,12 @@ use serde_json::json;
 use crate::ext_manifest::ExtensionManifest;
 use crate::ext_payload;
 use crate::ext_proto::{
-    self, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize,
-    Initialized, LastPage, OpenDocument, OpenTables, OpenTree, PROBLEMS_CHECK, PROGRESS, Problems,
-    Progress, SaveNode, Saved, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE,
-    TablePage, Tables, Tree,
+    self, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, HighlightText, Highlights,
+    INITIALIZE, Initialize, Initialized, LastPage, OpenDocument, OpenTables, OpenTree,
+    PROBLEMS_CHECK, PROGRESS, Problems, Progress, SYNTAX_HIGHLIGHT, SaveNode, Saved,
+    TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE, TablePage, Tables, Tree,
 };
+use crate::highlight::Colorer;
 use crate::mcp::client::{request, response_result};
 use crate::mcp::transport::McpTransport;
 
@@ -35,6 +36,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many of those one that keeps saying how far it is gets for a request.
 const LONGEST_REQUEST: u32 = 30;
+
+/// How long a program gets to color a text, whatever it says about how far it is.
+/// The threads that color code are few,
+/// and they wait for it.
+const COLOR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The longest text a program is asked to color.
+const MAX_COLORED_BYTES: usize = 1024 * 1024;
 
 /// The longest document croft lays out: that happens on the UI thread.
 const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
@@ -47,6 +56,9 @@ const TURN_EVERY: Duration = Duration::from_millis(5);
 
 /// How long a request whose program died waits for the rest of its stderr.
 const EXIT_REASON_WAIT: Duration = Duration::from_millis(500);
+
+/// Why a request got no answer while others used the program: no fault of its own.
+const BUSY: &str = "busy";
 
 /// How often and how long to wait for a program that is still being written.
 const BUSY_TRIES: usize = 50;
@@ -100,6 +112,7 @@ impl Programs {
             sha256: sha256.to_string(),
             approval,
             timeout: REQUEST_TIMEOUT,
+            brief: false,
             progress: Arc::default(),
         }
     }
@@ -132,7 +145,11 @@ pub struct Program {
     manifest: ExtensionManifest,
     sha256: String,
     approval: String,
+    /// How long it may say nothing.
     timeout: Duration,
+    /// Whether `timeout` is also the longest a request may take, and the longest
+    /// it waits for others to be done with the program.
+    brief: bool,
     /// What it last said about how far it is, until someone takes it.
     progress: Arc<Mutex<Option<Progress>>>,
 }
@@ -216,6 +233,13 @@ impl Program {
         self.ask(PROBLEMS_CHECK, CheckFile { path }, unwanted)
     }
 
+    /// This program for coloring code: see [`Colorer`].
+    pub fn for_coloring(mut self) -> Self {
+        self.timeout = COLOR_TIMEOUT;
+        self.brief = true;
+        self
+    }
+
     /// Have the file that `node` of the tree at `path` holds written to `to`,
     /// which is not there yet.
     pub fn save_node(
@@ -244,7 +268,17 @@ impl Program {
         params: impl Serialize,
         unwanted: &AtomicBool,
     ) -> Result<T, String> {
-        let mut slot = self.turn(unwanted)?;
+        let slot = self.turn(unwanted)?;
+        self.ask_in_turn(slot, method, params, unwanted)
+    }
+
+    fn ask_in_turn<T: DeserializeOwned>(
+        &self,
+        mut slot: MutexGuard<'_, Option<Running>>,
+        method: &str,
+        params: impl Serialize,
+        unwanted: &AtomicBool,
+    ) -> Result<T, String> {
         let path = self.approved()?;
         // After an upgrade the new version answers from here on.
         let mut running = match slot
@@ -253,9 +287,10 @@ impl Program {
             .and_then(Running::if_alive)
         {
             Some(running) => running,
-            None => self
-                .start(unwanted)
-                .inspect_err(|why| self.note(Some(why), unwanted))?,
+            None => self.start(unwanted).inspect_err(|why| match why.as_str() {
+                BUSY => {}
+                _ => self.note(Some(why), unwanted),
+            })?,
         };
         let answer = running.call(method, &params, self, unwanted);
         if let Err(Trouble::Lost(why)) = &answer {
@@ -276,16 +311,27 @@ impl Program {
     }
 
     /// Wait until no other request is using the program, for as long as this one
-    /// is wanted.
+    /// is wanted, and no longer than [`Self::patience`].
     fn turn(&self, unwanted: &AtomicBool) -> Result<MutexGuard<'_, Option<Running>>, String> {
+        let started = Instant::now();
         while !unwanted.load(Ordering::Relaxed) {
             match self.slot.running.try_lock() {
                 Ok(slot) => return Ok(slot),
                 Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock)
+                    if self.patience().is_some_and(|p| started.elapsed() > p) =>
+                {
+                    return Err(String::from(BUSY));
+                }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(TURN_EVERY),
             }
         }
         Err(String::from("stopped"))
+    }
+
+    /// The longest a request waits for others to be done with the program.
+    fn patience(&self) -> Option<Duration> {
+        self.brief.then_some(self.timeout)
     }
 
     /// Remember why the program was lost, or that it answers. One stopped
@@ -319,7 +365,11 @@ impl Program {
             .collect();
         // Held until it answers, so nothing takes its place after the check: the
         // interpreter of a script opens it only once it runs.
-        let _held = ext_payload::hold(&self.store, id).map_err(|e| e.to_string())?;
+        let held = ext_payload::hold(&self.store, id, self.patience());
+        let _held = held.map_err(|e| match is_timeout(&e) {
+            true => String::from(BUSY),
+            false => e.to_string(),
+        })?;
         let path = self.approved()?;
         // An install can have held it for a while.
         if unwanted.load(Ordering::Relaxed) {
@@ -367,6 +417,55 @@ impl Program {
     }
 }
 
+impl Colorer for Program {
+    /// One slot is one run of the program, and one approval one consent.
+    fn key(&self) -> String {
+        format!("{:p} {}", Arc::as_ptr(&self.slot), self.approval)
+    }
+
+    /// What the parts of `text` are, which is written in `language`, or `None` if
+    /// it cannot say. One that crashed or hung is not asked again, on each key
+    /// typed, until something else gets an answer from it or it is let go.
+    fn color(
+        &self,
+        language: &str,
+        text: &str,
+        within: Option<(usize, usize)>,
+    ) -> Option<Highlights> {
+        let in_trouble = || {
+            let trouble = self.slot.trouble.lock();
+            trouble.unwrap_or_else(PoisonError::into_inner).is_some()
+        };
+        if text.len() > MAX_COLORED_BYTES || in_trouble() {
+            return None;
+        }
+        let ask = HighlightText {
+            language: language.to_string(),
+            text: text.to_string(),
+            within,
+        };
+        // Never let go halfway: that would stop the program, and an edit follows
+        // the last one within moments.
+        let wanted = AtomicBool::new(false);
+        let slot = self.turn(&wanted).ok()?;
+        let answer = self.ask_in_turn(slot, SYNTAX_HIGHLIGHT, ask, &wanted);
+        if let Err(why) = &answer
+            && in_trouble()
+        {
+            let id = &self.manifest.id;
+            let what = format!("{id} colors no more {language}: {why}");
+            crate::output::push("Extensions", crate::output::OutputLevel::Error, &what);
+        }
+        answer.ok()
+    }
+}
+
+/// Whether another croft held the program for too long.
+fn is_timeout(e: &anyhow::Error) -> bool {
+    (e.root_cause().downcast_ref::<std::io::Error>())
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+}
+
 /// Whether a program could not start because its file is open for writing: one
 /// just unpacked is, for a moment, in any process another thread started then.
 fn is_still_written(e: &anyhow::Error) -> bool {
@@ -407,6 +506,7 @@ impl Running {
         {
             return Err(Trouble::Lost(self.transport.exit_reason(EXIT_REASON_WAIT)));
         }
+        let longest = program.timeout * if program.brief { 1 } else { LONGEST_REQUEST };
         let started = Instant::now();
         let mut heard = started;
         loop {
@@ -435,7 +535,7 @@ impl Running {
                 return Err(Trouble::Lost(String::from("stopped")));
             }
             let silent = heard.elapsed() >= program.timeout;
-            if silent || started.elapsed() >= program.timeout * LONGEST_REQUEST {
+            if silent || started.elapsed() >= longest {
                 return Err(Trouble::Lost(format!(
                     "no answer after {} s, so it was stopped",
                     started.elapsed().as_secs()
@@ -447,7 +547,7 @@ impl Running {
 
 /// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
 /// which opens `.tbl` files as tables, `.dtx` ones as documents and `.box` ones
-/// as trees, and checks `.chk` and `.tsv` ones, and return the manifest it is installed with and the sha256 of its
+/// as trees, and checks `.chk` and `.tsv` ones, colors `.loud` ones, and return the manifest it is installed with and the sha256 of its
 /// text.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn install_script_for_test(
@@ -469,7 +569,7 @@ pub fn install_script_for_test(
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn script_manifest_for_test(id: &str) -> String {
     format!(
-        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\nproblems = [\"chk\", \"tsv\"]\n"
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\nproblems = [\"chk\", \"tsv\"]\nsyntax = [\"loud\"]\n\n[[grammars]]\nid = \"loud\"\nname = \"Loud\"\nextensions = [\"loud\"]\nkeywords = [\"rule\"]\n"
     )
 }
 
@@ -578,6 +678,28 @@ mod tests {
         assert_eq!(why.unwrap_err(), "stopped");
     }
 
+    /// The threads that color code cannot wait for one that only says it is at work.
+    #[test]
+    fn coloring_ends_in_time_whatever_the_program_says() {
+        let store = tempfile::tempdir().unwrap();
+        let mut programs = Programs::new(store.path().into());
+        let script = answering(
+            r#"while sleep 0.05; do echo '{"method":"progress","params":{"message":"soon"}}'; done"#,
+        );
+        let (manifest, sha256) = install_script_for_test(store.path(), "slow", &script);
+        let approval = ext_payload::approval(store.path(), "slow", &sha256);
+        let mut program = programs.of(&manifest, &sha256, approval).for_coloring();
+        program.timeout = Duration::from_millis(500);
+        // Another croft is starting it, or replacing it.
+        let held = ext_payload::hold(store.path(), "slow", None).unwrap();
+        assert_eq!(program.color("loud", "HEY", None), None);
+        assert_eq!(programs.troubles().count(), 0, "it did nothing wrong");
+        drop(held);
+        assert_eq!(program.color("loud", "HEY", None), None);
+        let (_, why) = programs.troubles().next().unwrap();
+        assert!(why.contains("no answer after 0 s"), "{why}");
+    }
+
     /// One let go in the middle of a request was not in trouble; one that does
     /// not start is.
     #[test]
@@ -648,7 +770,7 @@ mod tests {
         let approval = ext_payload::approval(store.path(), "slow", &sha256);
         let program = Programs::new(store.path().into()).of(&manifest, &sha256, approval);
         let unwanted = AtomicBool::new(false);
-        let held = ext_payload::hold(store.path(), "slow").unwrap();
+        let held = ext_payload::hold(store.path(), "slow", None).unwrap();
         std::thread::scope(|scope| {
             let start = scope.spawn(|| program.start(&unwanted).map(drop));
             std::thread::sleep(Duration::from_millis(50));
