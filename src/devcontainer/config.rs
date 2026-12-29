@@ -12,8 +12,9 @@ use std::time::Duration;
 
 const HOST: &str = "devcontainer";
 /// Bound the config-sync helper so a wedged container receiver never stalls
-/// interactive attach indefinitely (#1209).
-const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+/// interactive attach indefinitely (#1209). A busy disk alone can hold up the
+/// receiver for ten seconds: it writes each file through to the disk.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DISMISS_ENV: &str = "CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING";
 
 /// Read only host preferences for the selected profile. A project cannot opt
