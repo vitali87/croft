@@ -324,6 +324,9 @@ pub struct ExtensionsPanel {
     /// (section headers are not selectable and do not count).
     selected: usize,
     scroll: usize,
+    /// Scroll the selection into view with the next frame. The wheel alone may
+    /// leave it out of view.
+    follow: bool,
     /// Per-rendered-row hit map: `(top y of the row, visible-list index)`, so a
     /// click maps to an item even though section headers interrupt the rows.
     row_hits: Vec<(u16, usize)>,
@@ -357,6 +360,7 @@ impl ExtensionsPanel {
             filter_caret: None,
             selected: 0,
             scroll: 0,
+            follow: false,
             row_hits: Vec::new(),
             last_switch_left: u16::MAX,
             last_uninstall_left: u16::MAX,
@@ -482,6 +486,7 @@ impl ExtensionsPanel {
     }
 
     pub fn move_up(&mut self) {
+        self.follow = true;
         self.selected = self.selected.saturating_sub(1);
         if self.selected < self.scroll {
             self.scroll = self.selected;
@@ -489,17 +494,40 @@ impl ExtensionsPanel {
     }
 
     pub fn move_down(&mut self) {
+        self.follow = true;
         if self.selected + 1 < self.visible_len() {
             self.selected += 1;
         }
     }
 
+    /// Select the extension `id` and bring its row into view.
+    pub fn reveal(&mut self, id: &str) {
+        let visible = self.visible_indices();
+        if let Some(at) = visible.iter().position(|&i| self.items[i].id == id) {
+            (self.selected, self.follow) = (at, true);
+        }
+    }
+
+    /// How many rows fit into `height` cells from row `from` on, with the
+    /// headers between them.
+    fn rows_that_fit(&self, visible: &[usize], from: usize, height: u16) -> usize {
+        let (mut used, mut group) = (0, None);
+        let rows = visible.iter().skip(from).take_while(|&&i| {
+            let its = Some(self.items[i].group_rank());
+            used += ROW_H + u16::from(std::mem::replace(&mut group, its) != its);
+            used <= height
+        });
+        rows.count()
+    }
+
     pub fn scroll_down(&mut self, n: usize) {
+        self.follow = false;
         let max = self.visible_len().saturating_sub(1);
         self.scroll = (self.scroll + n).min(max);
     }
 
     pub fn scroll_up(&mut self, n: usize) {
+        self.follow = false;
         self.scroll = self.scroll.saturating_sub(n);
     }
 
@@ -762,6 +790,15 @@ impl ExtensionsPanel {
         self.last_update_left = update_x;
 
         let visible = self.visible_indices();
+        if std::mem::take(&mut self.follow) {
+            self.scroll = self.scroll.min(self.selected);
+            while self.scroll < self.selected
+                && self.scroll + self.rows_that_fit(&visible, self.scroll, bottom - y)
+                    <= self.selected
+            {
+                self.scroll += 1;
+            }
+        }
         let tones = crate::theme::tones(cx.theme);
         let mut prev_group: Option<u8> = None;
         for (vis_idx, &item_idx) in visible.iter().enumerate().skip(self.scroll) {
@@ -1131,6 +1168,34 @@ mod tests {
         );
         panel.set_states(BTreeMap::new());
         assert!(shown(&mut panel).contains("+Add"));
+    }
+
+    /// The arrow keys keep the selected row in view, headers and all; the wheel
+    /// may leave it behind.
+    #[test]
+    fn the_arrow_keys_scroll_the_selection_into_view() {
+        let mut panel = ExtensionsPanel::new();
+        let mut its: Vec<_> = (0..12).map(|_| items().remove(0)).collect();
+        for (n, item) in its.iter_mut().enumerate() {
+            (item.id, item.builtin) = (format!("ext-{n}"), n < 6);
+        }
+        panel.set_items(its);
+        let shown = |panel: &mut ExtensionsPanel| {
+            render(panel, &ViewCx::default(), 40, 12);
+            panel.row_hits.iter().any(|&(_, at)| at == panel.selected)
+        };
+        for _ in 0..12 {
+            assert!(shown(&mut panel), "{}", panel.selected);
+            panel.move_down();
+        }
+        panel.scroll_up(12);
+        assert!(!shown(&mut panel));
+        for _ in 0..12 {
+            panel.move_up();
+            assert!(shown(&mut panel), "{}", panel.selected);
+        }
+        panel.reveal("ext-11");
+        assert!(shown(&mut panel) && panel.selected == 11);
     }
 
     /// #3095: a row with a newer version on offer has an Update button left of

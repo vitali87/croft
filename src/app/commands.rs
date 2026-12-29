@@ -396,6 +396,9 @@ impl App {
         if ids.is_empty() {
             self.status = String::from("Every extension croft installed is up to date");
         }
+        if let Some(first) = ids.first() {
+            self.extensions.reveal(first);
+        }
         for id in ids {
             self.add_extension(id, true);
         }
