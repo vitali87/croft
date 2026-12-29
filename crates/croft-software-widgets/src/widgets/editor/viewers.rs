@@ -3067,6 +3067,11 @@ impl Editor {
     /// Markdown: Toggle Preview (Cmd/Ctrl+Shift+V). Returns false when the
     /// active tab is not a Markdown text buffer (the caller reports why).
     pub fn toggle_markdown_preview(&mut self) -> bool {
+        // A Word, media or extension document has an empty stub for its text:
+        // shown as the source, a save would write that over the file.
+        if (self.markdown_preview.as_ref()).is_some_and(|md| md.doc_path.is_some()) {
+            return false;
+        }
         self.commit_notebook_edit();
         if let Some(md) = self.markdown_preview.take() {
             // Back to the source where the preview was (#619).

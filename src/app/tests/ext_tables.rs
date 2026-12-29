@@ -499,6 +499,8 @@ fn a_program_opens_a_file_as_a_document() {
         text(&app)
     );
     assert!(!has(&app, "**Notes**"), "rendered, not its source");
+    app.toggle_markdown_preview();
+    assert!(has(&app, "Notes"), "its text is a stub, never shown");
     assert!(app.editor.has_non_text_view(), "read-only");
 
     app.editor.markdown_preview.as_mut().unwrap().scroll = 7;
