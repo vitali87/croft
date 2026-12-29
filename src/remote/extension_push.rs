@@ -201,9 +201,10 @@ const LOCK_LIMIT: Duration = Duration::from_secs(120);
 const LOOK_LIMIT: Duration = Duration::from_secs(60);
 /// How long the remote may take to install a bundle, which it checks against
 /// the signed index over its own network. It stops itself at
-/// [`REMOTE_INSTALL_SECS`], before ssh is given up on here: an install that
-/// went on without anyone waiting could overlap the next.
-const INSTALL_LIMIT: Duration = Duration::from_secs(REMOTE_INSTALL_SECS + 30);
+/// [`REMOTE_INSTALL_SECS`], after waiting for another one for as long as
+/// [`REMOTE_WAIT_SECS`], before ssh is given up on here.
+const INSTALL_LIMIT: Duration = Duration::from_secs(REMOTE_WAIT_SECS + REMOTE_INSTALL_SECS + 30);
+const REMOTE_WAIT_SECS: u64 = 250;
 const REMOTE_INSTALL_SECS: u64 = 240;
 
 /// How long `bytes` may take on `lane`: four times what its limit allows for,
@@ -301,7 +302,7 @@ fn ship_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]) -
     // The scratch file's name is its own, so two sends at once, from this croft
     // or another, never write the same file there.
     let own = local.file_name().unwrap_or_default().to_string_lossy();
-    let name = format!(".cache/croft/{own}.croft-extension");
+    let name = format!(".cache/croft/{}{own}.croft-extension", sender());
     let mut ship = ship_file_rsync_command(lane, socket, &local, &format!("{host}:{name}"));
     let limit = transfer_limit(lane, bundle.len());
     let shipped = run_quietly(&mut ship, limit).or_else(|rsync| {
@@ -329,6 +330,49 @@ impl NotInstalled {
     }
 }
 
+/// What the names of the bundles this machine ships start with.
+fn sender() -> String {
+    let own = (
+        crate::session_host::client_name(),
+        crate::paths::croft_cache_dir(),
+    );
+    let own = crate::net::sha256_hex(format!("{own:?}").as_bytes());
+    format!("from-{}-", &own[..16])
+}
+
+/// What the remote runs to install the bundle shipped there as `name`.
+///
+/// Its ssh may have been given up on: before it started, or while it ran. So
+/// that it can't undo a later one, each install first removes what `sender`
+/// shipped before, without which an earlier one that starts only now ends at
+/// once, and then waits for one that is running.
+fn install_script(sender: &str, name: &str) -> String {
+    format!(
+        r#"{REMOTE_CROFT}cd "$HOME" || exit 1
+mine={name} lock=.cache/croft/extension-install.lock
+for f in .cache/croft/{sender}*.croft-extension; do [ "$f" = "$mine" ] || rm -f "$f"; done
+n=0
+until mkdir "$lock" 2>/dev/null; do
+  n=$((n + 1))
+  if [ $n -gt {REMOTE_WAIT_SECS} ]; then
+    rm -f "$mine"; echo 'another install is still running there' >&2; exit 1
+  fi
+  p=$(cat "$lock/pid" 2>/dev/null)
+  if [ $n -gt 3 ] && ! kill -0 "${{p:-none}}" 2>/dev/null; then rm -rf "$lock"; fi
+  sleep 1
+done
+echo $$ > "$lock/pid"
+if [ -f "$mine" ]; then
+  croft extension install --keep-disabled "$HOME/$mine" & c=$!
+  (sleep {REMOTE_INSTALL_SECS}; kill -9 $c) </dev/null >/dev/null 2>&1 & w=$!
+  wait $c; got=$?; kill $w 2>/dev/null
+else
+  got=1; echo 'a later send took its place' >&2
+fi
+rm -rf "$mine" "$lock"; exit $got"#
+    )
+}
+
 /// Have the croft on `host` install the bundle shipped there as `name`.
 fn install_there(
     lane: &bulk::BulkLane,
@@ -337,11 +381,7 @@ fn install_there(
     name: &str,
 ) -> std::result::Result<(), NotInstalled> {
     let mut install = lane.ssh_command(socket);
-    install.arg(host).arg(format!(
-        r#"{REMOTE_CROFT}croft extension install --keep-disabled "$HOME/{name}" & c=$!
-(sleep {REMOTE_INSTALL_SECS}; kill -9 $c) </dev/null >/dev/null 2>&1 & w=$!
-wait $c; got=$?; kill $w 2>/dev/null; rm -f "$HOME/{name}"; exit $got"#
-    ));
+    install.arg(host).arg(install_script(&sender(), name));
     let ran = bounded(crate::proc::Keep::Nothing, INSTALL_LIMIT)
         .run(&mut install)
         .map_err(|e| NotInstalled::Unseen(not_run(e, INSTALL_LIMIT)))?;
@@ -469,6 +509,53 @@ mod tests {
         let _other = lock_host(&state, "box", short).unwrap();
         let e = lock_host(&state, "BOX", short).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// An install whose ssh was given up on cannot undo a later one: not when
+    /// it still runs, nor when it starts only after.
+    #[test]
+    fn a_later_install_has_the_last_word() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".cargo/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(home.path().join(".cache/croft")).unwrap();
+        crate::proc::stand_in_script(
+            &bin,
+            "croft",
+            "read -r what < \"$4\"\n[ \"$what\" = slow ] && sleep 2\necho \"$what\" >> \"$HOME/installed\"\n",
+        );
+        let ship = |name: &str, what: &str| {
+            let name = format!(".cache/croft/from-me-{name}.croft-extension");
+            std::fs::write(home.path().join(&name), format!("{what}\n")).unwrap();
+            let mut run = crate::proc::command("sh");
+            run.arg("-c").arg(install_script("from-me-", &name));
+            run.env("HOME", home.path()).stderr(Stdio::null());
+            run
+        };
+        let installed = || std::fs::read_to_string(home.path().join("installed")).unwrap();
+
+        let mut running = ship("1", "slow").spawn().unwrap();
+        let started = home.path().join(".cache/croft/extension-install.lock/pid");
+        while !started.exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // It has to have opened its bundle, too, which the next one removes.
+        thread::sleep(Duration::from_millis(500));
+        assert!(ship("2", "next").status().unwrap().success());
+        assert!(running.wait().unwrap().success());
+        assert_eq!(installed(), "slow\nnext\n");
+
+        let mut late = ship("3", "late");
+        assert!(ship("4", "last").status().unwrap().success());
+        assert!(!late.status().unwrap().success());
+        assert_eq!(installed(), "slow\nnext\nlast\n");
+
+        // A lock left by an install that was cut off is not waited for.
+        std::fs::create_dir(home.path().join(".cache/croft/extension-install.lock")).unwrap();
+        assert!(ship("5", "again").status().unwrap().success());
+        assert!(installed().ends_with("again\n"));
+        let left = home.path().join(".cache/croft").read_dir().unwrap().count();
+        assert_eq!(left, 0);
     }
 
     #[test]
