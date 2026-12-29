@@ -32,8 +32,8 @@ pub enum Told {
     /// croft copied this.
     Copied(String),
     Bell,
-    /// The computer's fonts are found.
-    Fonts(Box<crate::fonts::Fonts>),
+    /// There is a font to draw with, and later all of the computer's.
+    Painter(Box<crate::draw::Painter>),
     /// croft ended: well, or with an error it may have written.
     Ended {
         well: bool,

@@ -64,19 +64,21 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     // The window opens and croft starts meanwhile, without a look at the disk
     // for a font: the one of the last time comes first, then all there are.
     let tell = events.create_proxy();
-    let wanted = settings.font.clone();
+    let (wanted, size) = (settings.font.clone(), settings.font_size);
     std::thread::spawn(move || {
         if let Some(fonts) = Fonts::of_last_time(wanted.as_deref()) {
-            let _ = tell.send_event(Told::Fonts(Box::new(fonts)));
+            let painter = Painter::new(fonts, size, 1.0);
+            let _ = tell.send_event(Told::Painter(Box::new(painter)));
         }
         let fonts = Fonts::all(wanted.as_deref());
         fonts.remember(wanted.as_deref());
-        let _ = tell.send_event(Told::Fonts(Box::new(fonts)));
+        let painter = Painter::new(fonts, size, 1.0);
+        let _ = tell.send_event(Told::Painter(Box::new(painter)));
     });
     let mut app = App {
         launch,
         settings,
-        fonts: None,
+        painter: None,
         tell: events.create_proxy(),
         open: None,
         failed: None,
@@ -91,8 +93,8 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 struct App {
     launch: start::Launch,
     settings: Settings,
-    /// Found before the window was open.
-    fonts: Option<Box<Fonts>>,
+    /// Ready before the window was open.
+    painter: Option<Box<Painter>>,
     tell: EventLoopProxy<Told>,
     open: Option<Open>,
     failed: Option<anyhow::Error>,
@@ -105,7 +107,7 @@ struct Open {
     // The surface is drawn through it.
     _context: Context,
     /// None until there is a font: the window is empty until then.
-    painter: Option<Painter>,
+    painter: Option<Box<Painter>>,
     session: Session,
     size: Size,
     clipboard: Option<arboard::Clipboard>,
@@ -131,8 +133,8 @@ impl ApplicationHandler<Told> for App {
         if self.open.is_some() {
             return;
         }
-        let (size, fonts) = (self.settings.font_size, self.fonts.take());
-        match Open::new(events, &self.launch, size, fonts, self.tell.clone()) {
+        let (size, painter) = (self.settings.font_size, self.painter.take());
+        match Open::new(events, &self.launch, size, painter, self.tell.clone()) {
             Ok(open) => self.open = Some(open),
             Err(e) => {
                 self.failed = Some(e);
@@ -152,13 +154,13 @@ impl ApplicationHandler<Told> for App {
 
     fn user_event(&mut self, events: &ActiveEventLoop, told: Told) {
         let Some(open) = &mut self.open else {
-            if let Told::Fonts(fonts) = told {
-                self.fonts = Some(fonts);
+            if let Told::Painter(painter) = told {
+                self.painter = Some(painter);
             }
             return;
         };
         match told {
-            Told::Fonts(fonts) => open.take_fonts(*fonts, self.settings.font_size),
+            Told::Painter(painter) => open.take_painter(painter),
             Told::Changed => open.window.request_redraw(),
             Told::Title(title) => open.window.set_title(&title_of(title.as_deref())),
             Told::Copied(text) => {
@@ -226,7 +228,7 @@ impl Open {
         events: &ActiveEventLoop,
         launch: &start::Launch,
         font_size: f32,
-        fonts: Option<Box<Fonts>>,
+        mut painter: Option<Box<Painter>>,
         tell: EventLoopProxy<Told>,
     ) -> Result<Self> {
         let attributes = Window::default_attributes()
@@ -258,7 +260,9 @@ impl Open {
         let surface = Surface::new(&context, window.clone()).map_err(drawing)?;
         let inner = window.inner_size();
         let scale = window.scale_factor() as f32;
-        let painter = fonts.map(|fonts| Painter::new(*fonts, font_size, scale));
+        if let Some(painter) = &mut painter {
+            painter.set_size(font_size, scale);
+        }
         let size = match &painter {
             Some(painter) => painter.grid_for(inner.width, inner.height),
             None => draw::likely_grid(font_size, scale, inner.width, inner.height),
@@ -286,11 +290,11 @@ impl Open {
         })
     }
 
-    fn take_fonts(&mut self, fonts: Fonts, size: f32) {
-        // It may have been changed since the window opened.
-        let size = self.painter.as_ref().map_or(size, Painter::size);
-        let scale = self.window.scale_factor() as f32;
-        self.painter = Some(Painter::new(fonts, size, scale));
+    fn take_painter(&mut self, mut painter: Box<Painter>) {
+        // The size may have been changed since the window opened.
+        let size = self.painter.as_ref().map_or(painter.size(), |p| p.size());
+        painter.set_size(size, self.window.scale_factor() as f32);
+        self.painter = Some(painter);
         self.fit(self.window.inner_size());
     }
 

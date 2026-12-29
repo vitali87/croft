@@ -68,6 +68,12 @@ pub struct Painter {
     painted: Vec<u64>,
 }
 
+impl std::fmt::Debug for Painter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Painter({:?})", self.family)
+    }
+}
+
 /// The cursor as the window wants it shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CursorLook {
@@ -137,6 +143,9 @@ pub fn likely_grid(size: f32, scale: f32, width: u32, height: u32) -> Size {
 }
 
 impl Painter {
+    /// A painter with the font matched for every look text has. That opens
+    /// font files, any of the computer's, so it is not for the window's
+    /// thread; [`Self::set_size`] is, and has none to open.
     pub fn new(fonts: Fonts, size: f32, scale: f32) -> Self {
         let mut painter = Self {
             fonts: fonts.system,
@@ -155,6 +164,11 @@ impl Painter {
             height: 0,
             painted: Vec::new(),
         };
+        for (bold, italic) in [(true, false), (false, true), (true, true)] {
+            painter.shape("M", bold, italic, size);
+        }
+        // An icon is of a family of its own.
+        painter.shape("\u{e0b0}", false, false, size);
         painter.measure();
         painter
     }
