@@ -724,6 +724,10 @@ impl Widget for &mut Editor {
             render_archive(view, self.path.as_deref(), inner, buf, cbg, self.theme);
             return;
         }
+        if let Some(view) = self.tree.as_mut() {
+            render_tree(view, self.path.as_deref(), inner, buf, cbg, self.theme);
+            return;
+        }
         if let Some(view) = self.pr_review.as_mut() {
             crate::widgets::pr_review::render(view, inner, buf, cbg, self.theme);
             return;

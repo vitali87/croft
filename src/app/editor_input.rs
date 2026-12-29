@@ -1039,6 +1039,10 @@ impl App {
             self.handle_archive_key(key);
             return;
         }
+        if self.editor.tree.is_some() {
+            self.handle_tree_view_key(key);
+            return;
+        }
         if self.editor.pr_review.is_some() {
             self.handle_pr_review_key(key);
             return;

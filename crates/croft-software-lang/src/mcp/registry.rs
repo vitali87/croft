@@ -161,8 +161,8 @@ pub struct ContributedViewer {
     pub extensions: Vec<String>,
     pub provision: Option<crate::lsp::install::Provision>,
     /// Set when it is the extension's own program (#3095), which opens the
-    /// file in croft instead of running in a pane: as a document if `id` is
-    /// [`DOCUMENT_VIEWER`], and as tables otherwise.
+    /// file in croft instead of running in a pane: as a document or a tree if
+    /// `id` is [`DOCUMENT_VIEWER`] or [`TREE_VIEWER`], and as tables otherwise.
     pub program: Option<ExtensionManifest>,
     /// As in [`ResolvedCommand`].
     pub manifest_sha256: String,
@@ -171,9 +171,10 @@ pub struct ContributedViewer {
 /// The ids of the viewers an extension's program is, beside its `[[viewers]]`.
 const TABLE_VIEWER: &str = "tables";
 pub const DOCUMENT_VIEWER: &str = "documents";
+pub const TREE_VIEWER: &str = "trees";
 
 /// The viewers `m`'s own program is, `sha256` being its manifest's: one for the
-/// files it opens as tables and one for those it opens as documents.
+/// files it opens as tables, one for documents and one for trees.
 fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer> {
     let Some(runtime) = &m.runtime else {
         return Vec::new();
@@ -181,15 +182,17 @@ fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer
     let kinds = [
         (TABLE_VIEWER, &runtime.tables),
         (DOCUMENT_VIEWER, &runtime.documents),
+        (TREE_VIEWER, &runtime.trees),
     ];
-    let both = kinds.iter().all(|(_, opens)| !opens.is_empty());
+    let several = (kinds.iter().filter(|(_, opens)| !opens.is_empty())).count() > 1;
     let opened = kinds.into_iter().filter(|(_, opens)| !opens.is_empty());
     let viewer = |(id, opens): (&str, &Vec<String>)| ContributedViewer {
         ext_id: m.id.clone(),
         id: String::from(id),
-        // The palette lists both.
+        // The palette lists each.
         label: match id {
-            DOCUMENT_VIEWER if both => format!("Open with {} as a document", m.name),
+            DOCUMENT_VIEWER if several => format!("Open with {} as a document", m.name),
+            TREE_VIEWER if several => format!("Open with {} as a tree", m.name),
             _ => format!("Open with {}", m.name),
         },
         command: runtime.program.clone(),
@@ -409,7 +412,7 @@ pub fn all_it_runs_in_dir(config_dir: &Path, sha256: &str, store: &Path) -> Vec<
         line(&program, args, v.provision.as_ref())
     });
     let mut all: Vec<String> = servers.chain(viewers).collect();
-    // A program that opens files as tables and as documents is one program.
+    // A program that shows files in several ways is one program.
     all.dedup();
     all
 }
@@ -670,6 +673,12 @@ tool = "t"
         assert_eq!(v.program.unwrap().id, "lite");
         let v = viewer_for_path_in(std::slice::from_ref(&toml), &none, Path::new("/tmp/a.dtx"));
         assert_eq!(v.unwrap().key(), "lite/documents");
+        let v = viewer_for_path_in(std::slice::from_ref(&toml), &none, Path::new("/tmp/a.box"));
+        let v = v.unwrap();
+        assert_eq!(
+            (v.key().as_str(), v.label.as_str()),
+            ("lite/trees", "Open with Tables as a tree")
+        );
         let silent = toml.replace("tables = [\"tbl\"]\n", "");
         assert!(viewer_for_path_in(&[silent], &none, Path::new("/tmp/a.tbl")).is_none());
     }

@@ -41,6 +41,12 @@ pub enum InputPurpose {
     ArchiveExtract {
         member: String,
     },
+    /// Write the file a node of an extension's tree holds (#3095) to a folder,
+    /// the typed value, as `name`.
+    ExtractNode {
+        node: String,
+        name: String,
+    },
     /// Answer a Jupyter notebook kernel `input_request` (`input()`,
     /// `getpass()`, `pdb`, #972).
     NotebookInput {

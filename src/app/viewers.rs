@@ -1172,6 +1172,49 @@ impl App {
         }
     }
 
+    /// Keys of the tree an extension's program shows of a file (#3095), as in
+    /// the Explorer; E prompts for a folder to extract a file to.
+    pub(super) fn handle_tree_view_key(&mut self, key: KeyEvent) {
+        let Some(tree) = self.editor.tree.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Down => tree.step(1),
+            KeyCode::Up => tree.step(-1),
+            KeyCode::PageDown => tree.step(tree.page()),
+            KeyCode::PageUp => tree.step(-tree.page()),
+            KeyCode::Home => tree.select(0),
+            KeyCode::End => tree.select(usize::MAX),
+            KeyCode::Left => tree.left(),
+            KeyCode::Right => tree.right(),
+            KeyCode::Enter => self.open_selected_node(),
+            KeyCode::Char('e' | 'E') => self.open_extract_node_prompt(),
+            _ => {}
+        }
+    }
+
+    fn open_extract_node_prompt(&mut self) {
+        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+        let selected = (self.editor.tree.as_ref()).and_then(|t| t.selected_node());
+        let Some(node) = selected.filter(|n| n.file) else {
+            self.status = String::from("No file to extract here");
+            return;
+        };
+        let purpose = InputPurpose::ExtractNode {
+            node: node.id.clone(),
+            name: crate::ext_tree::file_name(&node.label),
+        };
+        let suggestion = self.workspace_root().display().to_string();
+        self.open_input_prompt(
+            InputPrompt::new(
+                purpose,
+                String::from("Extract File To"),
+                "destination folder",
+            )
+            .with_value(&suggestion),
+        );
+    }
+
     /// Per-archive scratch extraction folder: keyed by the archive's canonical
     /// path, size and mtime under the process temp dir, with the archive's
     /// file name as the leaf directory so two archives containing the same

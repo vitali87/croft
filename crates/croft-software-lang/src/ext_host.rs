@@ -22,8 +22,8 @@ use crate::ext_manifest::ExtensionManifest;
 use crate::ext_payload;
 use crate::ext_proto::{
     self, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize, Initialized,
-    LastPage, OpenDocument, OpenTables, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TablePage,
-    Tables,
+    LastPage, OpenDocument, OpenTables, OpenTree, SaveNode, Saved, TABLES_LAST_PAGE, TABLES_OPEN,
+    TABLES_PAGE, TREES_OPEN, TREES_SAVE, TablePage, Tables, Tree,
 };
 use crate::mcp::client::{request, response_result};
 use crate::mcp::transport::McpTransport;
@@ -173,6 +173,34 @@ impl Program {
             ));
         }
         Ok(got.markdown)
+    }
+
+    /// What the file at `path` is made of.
+    pub fn open_tree(&self, path: &Path, unwanted: &AtomicBool) -> Result<Tree, String> {
+        let path = path.to_path_buf();
+        self.ask(TREES_OPEN, OpenTree { path }, unwanted)
+    }
+
+    /// Have the file that `node` of the tree at `path` holds written to `to`,
+    /// which is not there yet.
+    pub fn save_node(
+        &self,
+        path: &Path,
+        node: &str,
+        to: &Path,
+        unwanted: &AtomicBool,
+    ) -> Result<(), String> {
+        let ask = SaveNode {
+            path: path.to_path_buf(),
+            node: node.to_string(),
+            to: to.to_path_buf(),
+        };
+        let Saved {} = self.ask(TREES_SAVE, ask, unwanted)?;
+        // Not a link either: it would be followed to whatever it names.
+        match std::fs::symlink_metadata(to) {
+            Ok(meta) if meta.is_file() => Ok(()),
+            _ => Err(String::from("it says it wrote the file, but there is none")),
+        }
     }
 
     fn ask<T: DeserializeOwned>(
@@ -351,8 +379,9 @@ impl Running {
 }
 
 /// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
-/// which opens `.tbl` files as tables and `.dtx` ones as documents, and return the manifest it is installed with and
-/// the sha256 of its text.
+/// which opens `.tbl` files as tables, `.dtx` ones as documents and `.box` ones
+/// as trees, and return the manifest it is installed with and the sha256 of its
+/// text.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn install_script_for_test(
     store: &Path,
@@ -373,7 +402,7 @@ pub fn install_script_for_test(
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn script_manifest_for_test(id: &str) -> String {
     format!(
-        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\n"
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\n"
     )
 }
 

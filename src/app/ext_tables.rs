@@ -1,6 +1,6 @@
-//! Files an extension's program shows as tables or documents (#3095): asking it
-//! for them off the main loop, and putting its answers in the grid or the
-//! document view.
+//! Files an extension's program shows as tables, documents or trees (#3095):
+//! asking it for them off the main loop, and putting its answers in the grid,
+//! the document view or the tree view.
 //!
 //! Each tab has at most one question out. Asking another lets the earlier one
 //! go, which stops the program if it was busy with it.
@@ -12,10 +12,11 @@ use std::time::SystemTime;
 use crate::app::App;
 use crate::app::viewers::{sheet_follow_cursor, sheet_visible_rows};
 use crate::ext_host::Program;
-use crate::ext_proto::{TablePage, Tables};
+use crate::ext_proto::{TablePage, Tables, Tree};
+use crate::ext_tree::{TreeView, file_name};
 use crate::jobs::{Job, Poll, Start};
-use crate::markdown::DocumentProgram;
-use crate::mcp::registry::{ContributedViewer, DOCUMENT_VIEWER};
+use crate::markdown::ViewProgram;
+use crate::mcp::registry::{ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
 use crate::sheet::{SheetKind, SheetView, TableProgram};
 use crate::widgets::editor::Editor;
 
@@ -41,6 +42,14 @@ enum Want {
     /// Show the file as a document: in a tab of its own, or `again` in the one
     /// that shows it, because the file changed.
     Document { again: bool },
+    /// The same as a tree.
+    Tree { again: bool },
+    /// Write out the file that `node` of the tree holds, to open it.
+    Node {
+        node: String,
+        name: String,
+        to: NodeTo,
+    },
     /// The file changed: read it again, `table` at `page` too. The cursor stays
     /// unless the reader asked to `land` elsewhere.
     Again {
@@ -53,6 +62,15 @@ enum Want {
         page: Target,
         land: Land,
     },
+}
+
+/// Where the file of a tree's node goes.
+#[derive(Clone, PartialEq, Eq)]
+enum NodeTo {
+    /// A tab, from this folder of croft's own.
+    Tab(PathBuf),
+    /// The folder the reader named.
+    Folder(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,12 +94,16 @@ pub(super) enum Got {
     Page(usize, TablePage),
     /// Its Markdown.
     Document(String),
+    Tree(Tree),
+    /// A node's file, written here.
+    File(PathBuf),
 }
 
 impl Want {
     /// The file's stamp, as a tab that shows it this way takes it.
     fn stamp(&self, path: &Path) -> Option<(SystemTime, u64)> {
-        Editor::disk_stamp_with_wal(path, !matches!(self, Want::Document { .. }))
+        let database = matches!(self, Want::Open | Want::Again { .. } | Want::Page { .. });
+        Editor::disk_stamp_with_wal(path, database)
     }
 
     /// Ask `program`, on a job's thread.
@@ -95,6 +117,23 @@ impl Want {
                 .open_tables(path, unwanted)
                 .map(|tables| Got::Tables(tables, None)),
             Want::Document { .. } => program.open_document(path, unwanted).map(Got::Document),
+            Want::Tree { .. } => program.open_tree(path, unwanted).map(Got::Tree),
+            Want::Node { node, name, to } => {
+                // The program only ever writes in croft's own folder.
+                let scratch = match to {
+                    NodeTo::Tab(folder) => folder.clone(),
+                    NodeTo::Folder(_) => {
+                        crate::paths::archive_scratch_dir().map_err(|e| e.to_string())?
+                    }
+                };
+                std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+                let part = scratch.join(format!(".part-{}", crate::paths::random_hex_nonce()));
+                let put = program
+                    .save_node(path, node, &part, unwanted)
+                    .and_then(|()| to.put(&part, name));
+                let _ = std::fs::remove_file(&part);
+                put.map(Got::File)
+            }
             Want::Again { table, page, .. } => {
                 let tables = program.open_tables(path, unwanted)?;
                 if *page == Target::At(0) || !tables.tables.iter().any(|t| t.name == *table) {
@@ -121,6 +160,44 @@ impl Want {
     }
 }
 
+impl NodeTo {
+    /// Give the file the program wrote at `part` its place and its `name`.
+    fn put(&self, part: &Path, name: &str) -> Result<PathBuf, String> {
+        match self {
+            NodeTo::Tab(folder) => {
+                let to = folder.join(name);
+                // A copy, so an edit of it would be lost: read-only, and no
+                // other user's to read.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let own = std::fs::Permissions::from_mode(0o400);
+                    std::fs::set_permissions(part, own).map_err(|e| e.to_string())?;
+                }
+                std::fs::rename(part, &to).map_err(|e| e.to_string())?;
+                Ok(to)
+            }
+            NodeTo::Folder(folder) => {
+                let to = folder.join(name);
+                let failed = |e: std::io::Error| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => {
+                        format!("{} is there already", to.display())
+                    }
+                    _ => format!("{}: {e}", to.display()),
+                };
+                std::fs::create_dir_all(folder).map_err(failed)?;
+                let mut from = std::fs::File::open(part).map_err(failed)?;
+                let mut new = std::fs::File::create_new(&to).map_err(failed)?;
+                if let Err(e) = std::io::copy(&mut from, &mut new) {
+                    let _ = std::fs::remove_file(&to);
+                    return Err(failed(e));
+                }
+                Ok(to)
+            }
+        }
+    }
+}
+
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -136,9 +213,16 @@ impl App {
         let key = viewer.key();
         let want = match viewer.id.as_str() {
             DOCUMENT_VIEWER => Want::Document { again: false },
+            TREE_VIEWER => Want::Tree { again: false },
             _ => Want::Open,
         };
-        let opens = |w: &Want| matches!(w, Want::Open | Want::Document { again: false });
+        let opens = |w: &Want| {
+            let again = matches!(
+                w,
+                Want::Document { again: true } | Want::Tree { again: true }
+            );
+            !again && matches!(w, Want::Open | Want::Document { .. } | Want::Tree { .. })
+        };
         let is_open = |a: &TableAsk| opens(&a.want) && a.path == path;
         // The same choice made again while it is being answered.
         if self.table_asks.iter().any(|a| is_open(a) && a.key == key) {
@@ -207,6 +291,69 @@ impl App {
         let (key, approval) = (program.key.clone(), program.approval.clone());
         self.table_asks.retain(|a| Some(a.id) != before);
         self.ask_viewer(&key, &path, want, id, &approval);
+    }
+
+    /// Open the file that the selected node of the active tab's tree holds, or
+    /// open or close the branch it is.
+    pub(super) fn open_selected_node(&mut self) {
+        let (Some(path), Some(tree)) = (self.editor.path.clone(), self.editor.tree.as_mut()) else {
+            return;
+        };
+        if tree.toggle() {
+            return;
+        }
+        let Some(node) = tree.selected_node().filter(|n| n.file) else {
+            return;
+        };
+        let (node, name) = (node.id.clone(), file_name(&node.label));
+        // Beside each other, so two nodes with the same name do not meet, and
+        // named after the file they come from, which tells their tabs apart.
+        let folder = Self::archive_extract_dir(&path).map(|of_file| {
+            let of_node = crate::net::sha256_hex(node.as_bytes());
+            let name = of_file.file_name().unwrap_or_default();
+            of_file.with_file_name(&of_node[..16]).join(name)
+        });
+        match folder {
+            Ok(folder) => self.ask_node(&path, node, name, NodeTo::Tab(folder)),
+            Err(e) => self.status = format!("{name}: {e}"),
+        }
+    }
+
+    /// Write the file of `node`, a node of the active tab's tree, to `folder`.
+    pub(super) fn extract_node(&mut self, node: String, name: String, folder: PathBuf) {
+        if let Some(path) = self.editor.path.clone() {
+            self.ask_node(&path, node, name, NodeTo::Folder(folder));
+        }
+    }
+
+    fn ask_node(&mut self, path: &Path, node: String, name: String, to: NodeTo) {
+        let Some(program) = self.editor.tree.as_ref().map(|t| t.program.clone()) else {
+            return;
+        };
+        self.status = format!("{}: reading {name}\u{2026}", self.status_path(path));
+        let want = Want::Node { node, name, to };
+        let same = |a: &TableAsk| a.path == path && a.key == program.key && a.want == want;
+        // The same key pressed again while it is being answered.
+        if self.table_asks.iter().any(same) {
+            return;
+        }
+        // Only the file asked for last is wanted in a tab.
+        self.table_asks.retain(|a| {
+            !matches!(
+                &a.want,
+                Want::Node {
+                    to: NodeTo::Tab(_),
+                    ..
+                }
+            ) || matches!(
+                &want,
+                Want::Node {
+                    to: NodeTo::Folder(_),
+                    ..
+                }
+            )
+        });
+        self.ask_viewer(&program.key, path, want, next_id(), &program.approval);
     }
 
     /// Ask for a tab that the viewer `key` opened, `approval` being what was
@@ -296,7 +443,7 @@ impl App {
             }
         }
         self.ask_about_changed_files();
-        self.ask_about_changed_documents();
+        self.ask_about_changed_views();
         if changed {
             self.show_extension_states();
         }
@@ -326,7 +473,7 @@ impl App {
                     return Err(String::from("it has unsaved changes now; save it first"));
                 }
                 self.editor
-                    .open_document(path, markdown, document_of(ask))
+                    .open_document(path, markdown, program_for(ask))
                     .map_err(|e| e.to_string())?;
                 note_change_since(ask, &mut self.editor);
                 self.status = format!("Opened {} ({key})", self.status_path(path));
@@ -334,9 +481,39 @@ impl App {
             }
             (Want::Document { again: true }, Got::Document(markdown)) => {
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
-                    tab.show_program_document(path, markdown, document_of(ask));
+                    tab.show_program_document(path, markdown, program_for(ask));
                     note_change_since(ask, tab);
                 }
+            }
+            (Want::Tree { again: false }, Got::Tree(tree)) => {
+                if self.has_unsaved_tab(path) {
+                    return Err(String::from("it has unsaved changes now; save it first"));
+                }
+                self.editor
+                    .open_tree(path, TreeView::new(program_for(ask), tree)?)
+                    .map_err(|e| e.to_string())?;
+                note_change_since(ask, &mut self.editor);
+                self.status = format!("Opened {} ({key})", self.status_path(path));
+                self.editor.status.clone_from(&self.status);
+            }
+            (Want::Tree { again: true }, Got::Tree(tree)) => {
+                let view = TreeView::new(program_for(ask), tree)?;
+                if let Some(tab) = self.tab_waiting_for(ask.id) {
+                    tab.show_program_tree(path, view);
+                    note_change_since(ask, tab);
+                }
+            }
+            (Want::Node { name, to, .. }, Got::File(file)) => {
+                self.status = match to {
+                    NodeTo::Folder(_) => format!("Extracted to {}", self.status_path(&file)),
+                    NodeTo::Tab(_) => {
+                        self.open_at(&file, 0, 0).map_err(|e| e.to_string())?;
+                        // Pinned, so the next one opens beside it.
+                        self.editor.pin_active();
+                        let from = self.status_path(path);
+                        format!("Opened {name} from {from} (read-only copy)")
+                    }
+                };
             }
             (Want::Again { table, land, .. }, Got::Tables(tables, page)) => {
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
@@ -382,32 +559,39 @@ impl App {
         self.editor_layout
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
-            .find(|e| {
+            .find_map(|e| {
                 let tables = e.sheet.as_ref().and_then(|s| s.program.as_ref());
-                let document = (e.markdown_preview.as_ref()).and_then(|md| md.program.as_ref());
-                let waiting = (tables.map(|p| p.waiting)).or(document.map(|p| p.waiting));
-                waiting == Some(Some(id))
+                let waiting = match tables {
+                    Some(tables) => tables.waiting,
+                    None => e.view_program().and_then(|p| p.waiting),
+                };
+                (waiting == Some(id)).then_some(e)
             })
     }
 
-    /// Ask again for the document of every tab whose file changed on disk.
-    fn ask_about_changed_documents(&mut self) {
+    /// Ask again for the document or tree of every tab whose file changed on
+    /// disk.
+    fn ask_about_changed_views(&mut self) {
         let tabs = (self.editor_layout.all_groups_mut(&mut self.editor))
             .flat_map(|g| g.editors.iter_mut());
         let changed: Vec<_> = tabs
             .filter_map(|tab| {
-                let program = tab.markdown_preview.as_mut()?.program.as_mut()?;
-                let path = tab.path.as_ref()?;
-                std::mem::take(&mut program.stale).then(|| {
-                    let id = next_id();
-                    let before = program.waiting.replace(id);
-                    (path.clone(), program.clone(), id, before)
-                })
+                let want = match tab.tree {
+                    Some(_) => Want::Tree { again: true },
+                    None => Want::Document { again: true },
+                };
+                let program = tab.view_program()?;
+                if !std::mem::take(&mut program.stale) {
+                    return None;
+                }
+                let id = next_id();
+                let before = program.waiting.replace(id);
+                let program = program.clone();
+                Some((tab.path.clone()?, program, want, id, before))
             })
             .collect();
-        for (path, program, id, before) in changed {
+        for (path, program, want, id, before) in changed {
             self.table_asks.retain(|a| Some(a.id) != before);
-            let want = Want::Document { again: true };
             self.ask_viewer(&program.key, &path, want, id, &program.approval);
         }
     }
@@ -464,17 +648,17 @@ fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {
 
 /// Have the file read once more if it was written after `ask` was asked. Called
 /// once `tab` shows the answer, whose stamp is what later writes are told by: a
-/// write while the document was laid out is in that stamp already.
+/// write while it was laid out is in that stamp already.
 fn note_change_since(ask: &TableAsk, tab: &mut Editor) {
     let changed = tab.disk_stamp() != ask.stamp;
-    if let Some(program) = (tab.markdown_preview.as_mut()).and_then(|md| md.program.as_mut()) {
+    if let Some(program) = tab.view_program() {
         program.stale = changed;
     }
 }
 
 /// What the tab with the answer to `ask` keeps about it.
-fn document_of(ask: &TableAsk) -> DocumentProgram {
-    DocumentProgram {
+fn program_for(ask: &TableAsk) -> ViewProgram {
+    ViewProgram {
         key: ask.key.clone(),
         approval: ask.approval.clone(),
         stale: false,

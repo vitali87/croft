@@ -36,6 +36,7 @@ pub mod dap;
 pub mod ext_host;
 pub mod ext_manifest;
 pub mod ext_payload;
+pub mod ext_tree;
 pub mod find;
 pub mod guarded_replace;
 pub mod highlight;

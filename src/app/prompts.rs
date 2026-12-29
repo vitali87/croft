@@ -494,6 +494,10 @@ impl App {
                     Err(e) => self.status = format!("Extract failed: {e}"),
                 }
             }
+            InputPurpose::ExtractNode { node, name } => {
+                self.close_input_prompt();
+                self.extract_node(node, name, PathBuf::from(value.trim()));
+            }
             InputPurpose::NewWorktreeLane => {
                 self.close_input_prompt();
                 self.create_worktree_lane(&value);

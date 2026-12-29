@@ -18,6 +18,14 @@ while read -r ask; do
     *tables/open*) answer="{\"page_rows\":2,\"tables\":[{\"name\":\"lines\",\"first\":$(shown 0)}]}";;
     *documents/open*) text=$(sed 's/$/\\n\\n/' "$file" | tr -d '\n')
       answer="{\"markdown\":\"**Notes**\n\n$text\"}";;
+    *trees/open*) nodes=$(sed 's/ *$//; s/^\( *\)\(.*\)$/\1|\2/' "$file" | while IFS='|' read -r pad name; do
+        case "$name" in *.*) is=true;; *) is=false;; esac
+        printf '{"id":"%s","label":"%s","detail":"note","depth":%s,"file":%s},' "$name" "$name" "${#pad}" "$is"; done)
+      answer="{\"nodes\":[${nodes%,}]}";;
+    *trees/save*) node=$(echo "$ask" | sed 's/.*"node":"\([^"]*\)".*/\1/')
+      to=$(echo "$ask" | sed 's/.*"to":"\([^"]*\)".*/\1/')
+      [ "$node" = gone.txt ] || echo "text of $node" > "$to"
+      answer='{}';;
     *tables/last_page*) answer="{\"page\":$((($(count) - 1) / 2))}";;
     *) answer=$(shown "$n");;
   esac
@@ -537,4 +545,80 @@ fn a_program_opens_a_file_as_a_document() {
     });
     assert_eq!(text(&app), before);
     assert_ne!(style(&app), old, "in the new colours");
+}
+
+/// A program shows a file as a tree: branches fold, a node's file opens
+/// read-only in a tab of its own or is extracted to a folder, and a changed
+/// file is read again with the reader kept in place.
+#[test]
+fn a_program_opens_a_file_as_a_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let file = tmp.path().join("things.box");
+    std::fs::write(&file, "docs\n a.txt\n b.txt\ngone.txt\n").unwrap();
+    open(&mut app, &file);
+    settle(&mut app);
+    let press = |app: &mut App, code| {
+        app.handle_editor_key(key(code, KeyModifiers::NONE));
+        settle(app);
+    };
+    let screen = |app: &mut App| draw_screen(app, 120, 40);
+    let seen = screen(&mut app);
+    for text in ["4 items", "▾ docs", "  b.txt", "note", "Enter: open"] {
+        assert!(seen.contains(text), "{text}: {seen}");
+    }
+    assert!(app.editor.has_non_text_view(), "read-only");
+    let at = |app: &App| {
+        let tree = app.editor.tree.as_ref().expect("a tree tab");
+        tree.selected_node().unwrap().id.clone()
+    };
+
+    press(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app).contains("▸ docs"));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(at(&app), "gone.txt");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.status.contains("there is none"), "{}", app.status);
+    assert_eq!(app.editor.path.as_ref(), Some(&file), "no tab for it");
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    assert_eq!(at(&app), "a.txt");
+
+    // Read again in place.
+    std::fs::write(&file, "new.txt\ndocs\n a.txt\n b.txt\n").unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    assert_eq!(at(&app), "a.txt", "the old one until the new one is here");
+    app.drain_table_asks();
+    settle(&mut app);
+    assert!(screen(&mut app).contains("new.txt"));
+    assert_eq!(at(&app), "a.txt");
+
+    // Extract, and not over a file that is there.
+    let to = tmp.path().join("out");
+    for said in ["Extracted to", "is there already"] {
+        press(&mut app, KeyCode::Char('e'));
+        let prompt = app.input_prompt.take().expect("asks where to");
+        app.input_prompt = Some(prompt.with_value(to.display().to_string()));
+        app.submit_input_prompt();
+        settle(&mut app);
+        assert!(app.status.contains(said), "{}", app.status);
+        std::fs::write(to.join("a.txt"), "mine\n").unwrap();
+    }
+
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor.lines, ["text of a.txt"], "{}", app.status);
+    let copy = app.editor.path.clone().unwrap();
+    assert!(copy.ends_with("things.box/a.txt"), "{}", copy.display());
+    let meta = std::fs::metadata(&copy).unwrap();
+    assert!(meta.permissions().readonly());
+    let beside: Vec<_> = std::fs::read_dir(copy.parent().unwrap()).unwrap().collect();
+    assert_eq!(beside.len(), 1, "nothing half written: {beside:?}");
+
+    // The same file again is the same tab.
+    let tabs = app.editor.editors.len();
+    app.editor.open_pinned(&file).unwrap();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor.path.as_ref(), Some(&copy));
+    assert_eq!(app.editor.editors.len(), tabs);
 }
