@@ -154,18 +154,28 @@ Why a separate process, rather than loading code into croft:
   starts.
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
+* **Built with each release:** the SQLite extension, for every target (below).
 * **Not yet:** the other views, and an extension in the index that brings a
   program.
 
 ### Where extensions are built
 
-* Extension programs live in this repository as workspace members marked
-  `publish = false`, so they share CI, tests and review with the core.
-* The release workflow builds each one for every target and attaches them to the
-  GitHub release.
+* Extension programs live in this repository, so they share CI, tests and review
+  with the core. Each has a folder in `extensions/` with its manifest. SQLite is
+  the first; its program is
+  `crates/croft-software-formats/examples/sqlite_tables.rs`. A program is an
+  example of a crate because `cargo install --git` refuses a repository in which
+  two packages have binaries.
+* `.github/workflows/extensions.yml` builds each one for every target and
+  `scripts/pack_extension.py` packs it. The release workflow attaches the archives
+  to the GitHub release, with an `extensions.json` that has each one's URL, size
+  and sha256. The signed `SHA256SUMS` has the sums of the archives and of that
+  file.
 * The index build in
-  [croft-extensions](https://codeberg.org/vitali87/croft-extensions) reads their
-  URLs and hashes and signs them with the rest of the index.
+  [croft-extensions](https://codeberg.org/vitali87/croft-extensions) signs what
+  that file says with the rest of the index. It has to check the signature of
+  `SHA256SUMS` first (docs/INSTALL.md has the command), and the sum of
+  `extensions.json` in it.
 
 ### The protocol
 

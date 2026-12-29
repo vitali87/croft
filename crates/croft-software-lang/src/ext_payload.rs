@@ -383,6 +383,39 @@ mod tests {
         names
     }
 
+    /// What `scripts/pack_extension.py` packs for a release is what `install`
+    /// unpacks, for every extension this repository has the program of.
+    #[test]
+    fn a_packed_extension_installs() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let built = tmp.path().join("built");
+        std::fs::write(&built, "the program").unwrap();
+        let folders = std::fs::read_dir(repo.join("extensions")).unwrap();
+        for folder in folders.map(|f| f.unwrap().path()) {
+            let packed = crate::proc::command("python3")
+                .arg(repo.join("scripts/pack_extension.py"))
+                .args([&folder, &built])
+                .arg("x86_64-unknown-linux-musl")
+                .arg(tmp.path())
+                .output()
+                .unwrap();
+            assert!(packed.status.success(), "{packed:?}");
+            let archive = String::from_utf8(packed.stdout).unwrap();
+            let bytes = std::fs::read(archive.trim()).unwrap();
+            let payload = Payload {
+                url: String::new(),
+                size: bytes.len() as u64,
+                sha256: crate::net::sha256_hex(&bytes),
+            };
+            let source = std::fs::read_to_string(folder.join("extension.toml")).unwrap();
+            let store = tmp.path().join("store");
+            install(&store, &source, &payload, &bytes).unwrap().keep();
+            let program = program(&store, &source).unwrap();
+            assert_eq!(std::fs::read(program).unwrap(), b"the program");
+        }
+    }
+
     /// A program is checked and started under this lock, so none can take its
     /// place in between.
     #[test]

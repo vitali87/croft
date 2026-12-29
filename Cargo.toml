@@ -11,7 +11,7 @@ homepage = "https://croft.software"
 # `include_bytes!` reach into docs/*.md and src/ only; assets live in the
 # subcrates that embed them).
 # The screen goldens are test data that only `cargo test` reads, from disk.
-exclude = ["/docs/images/", "/.github/", "/scripts/", "/sonar-project.properties", "/greptile.json", "/.coderabbit.yaml", "/src/app/tests/golden/"]
+exclude = ["/docs/images/", "/extensions/", "/.github/", "/scripts/", "/sonar-project.properties", "/greptile.json", "/.coderabbit.yaml", "/src/app/tests/golden/"]
 
 # Prebuilt binaries for `cargo binstall croft-software` (#376). The release
 # workflow publishes one tar.gz per target holding a single `croft` at the
