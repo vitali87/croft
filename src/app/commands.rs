@@ -166,9 +166,7 @@ impl App {
             }
         }
         if self.editor.language() != shown {
-            self.outline_synced = None;
-            self.outline_parsed_for = None;
-            self.outline_parse = None;
+            self.forget_outline();
             self.outline.clear();
         }
     }
