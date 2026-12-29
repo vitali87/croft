@@ -22,7 +22,7 @@ use super::{
     palette_style_for_name, project_range,
 };
 use crate::ext_manifest::{self as manifest, ExtensionManifest, GrammarDecl};
-use crate::ext_proto::Highlights;
+use crate::ext_proto::{Around, Highlights, Outline};
 
 /// Pure-data specification for a declarative syntax grammar (used both for the
 /// 12 built-in non-tree-sitter languages and for `[[grammars]]` declared in
@@ -1076,8 +1076,8 @@ pub fn languages_of_programs() -> Vec<(&'static str, Arc<(ExtensionManifest, Str
         .collect()
 }
 
-/// An extension's program that colors code ([`crate::ext_host`] has them).
-pub trait Colorer: Send + Sync {
+/// An extension's program that reads code ([`crate::ext_host`] has them).
+pub trait CodeReader: Send + Sync {
     /// The same for as long as nothing about its answers changes.
     fn key(&self) -> String;
     /// What the parts of `text` are, which is written in `language`, or `None` if
@@ -1088,9 +1088,24 @@ pub trait Colorer: Send + Sync {
         text: &str,
         within: Option<(usize, usize)>,
     ) -> Option<Highlights>;
+
+    /// What `text` defines, or `None` if it cannot say.
+    fn outline(&self, _language: &str, _text: &str) -> Option<Outline> {
+        None
+    }
+
+    /// The parts of `text` that hold each selection, or `None` if it cannot say.
+    fn parts_around(
+        &self,
+        _language: &str,
+        _text: &str,
+        _selections: &[(usize, usize)],
+    ) -> Option<Around> {
+        None
+    }
 }
 
-type LanguagePrograms = HashMap<&'static str, Arc<dyn Colorer>>;
+type LanguagePrograms = HashMap<&'static str, Arc<dyn CodeReader>>;
 
 #[cfg(not(any(test, feature = "test-hooks")))]
 static PROGRAMS: RwLock<Option<Arc<LanguagePrograms>>> = RwLock::new(None);
@@ -1140,7 +1155,7 @@ pub fn color_with_programs(new: LanguagePrograms) -> Vec<&'static str> {
 }
 
 /// The program that colors `kind`, if the user allowed one to.
-pub fn program_for(kind: LangKind) -> Option<Arc<dyn Colorer>> {
+pub fn program_for(kind: LangKind) -> Option<Arc<dyn CodeReader>> {
     let LangKind::Custom(id) = kind else {
         return None;
     };

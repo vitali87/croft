@@ -173,8 +173,8 @@ Why a separate process, rather than loading code into croft:
   Palette runs it; once the user has allowed it, each save does too.
 * **Progress:** a program that takes long says how far it is, and croft shows it
   in the status bar.
-* **Colors:** a program colors the code of the languages in `syntax` ("Adding a
-  syntax grammar" below).
+* **Colors:** a program colors the code of the languages in `syntax`, outlines it
+  and knows its parts for Expand Selection ("Adding a syntax grammar" below).
 * **Not yet:** an extension in the index that brings a program.
 
 ### Where extensions are built
@@ -226,6 +226,8 @@ program's whole `main`. In any language it is this:
 | `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
 | `problems/check` | `path` | `problems`, all of the file's: each `line` (from 1), `message`, and optionally `column` (from 1, in characters) and `severity` (`error`, `warning` or `info`) |
 | `syntax/highlight` | `language` (a `[[grammars]]` id), `text`, and in a long text `within`: `[start, end]`, the bytes in view | `spans`, in order and none over another: each `[start, end, name]`, in bytes of the text |
+| `syntax/outline` | `language`, `text` | `symbols`, each before those it holds: `name`, `kind`, `at` (`[start, end]`, the bytes of its name), `range` (the bytes of all of it) and `depth` (how many symbols it is in) |
+| `syntax/selection_ranges` | `language`, `text`, `selections`: each `[start, end]`, in bytes, the same number twice for a caret | `ranges`: for each selection the parts of the code that hold it and more, each `[start, end]`, the smallest first |
 
 croft asks `trees/save` only for a node with `file` set to true. `to` is a new
 file in a folder of croft's own; croft moves it to where the reader wants it,
@@ -357,6 +359,14 @@ syntax = ["gleam"]
   strings and comments: croft matches brackets with those.
 * croft asks again after each edit, with the whole text. It does so off the
   keyboard's path: typing never waits longer than for a built-in language, 8 ms.
+* For OUTLINE and the breadcrumbs croft asks `syntax/outline`, also after each
+  edit. A `kind` is `function`, `method`, `constructor`, `class`, `struct`,
+  `interface`, `enum`, `enum_member`, `field`, `property`, `variable`, `constant`,
+  `key`, `module` or `namespace`.
+* For **Expand Selection** it asks `syntax/selection_ranges`. A language server, if
+  there is one for the language, is asked first in both cases.
+* A program may answer these two with an error. The outline is then empty, and
+  Expand Selection selects the line and then the whole text.
 * The rules in the grammar's block color the code until the program is allowed,
   for files over 1 MB, and after the program crashed or took over 5 seconds.
   Choosing **Color code with** again starts it afresh.

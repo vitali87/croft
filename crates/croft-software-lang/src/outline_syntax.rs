@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Parser, Point, Query, QueryCursor};
 
-use crate::highlight::LangKind;
+use crate::ext_proto::{Outline, Symbol};
+use crate::highlight::{CodeReader, LangKind, compute_line_starts};
 use crate::lsp::manager::{OutlineKind, OutlineSymbol};
 use crate::ts_pack::*;
 
@@ -35,7 +36,81 @@ pub fn symbols_for_lines(path: &std::path::Path, lines: &[String]) -> Vec<Outlin
     else {
         return Vec::new();
     };
-    symbols_for(kind, lines.join("\n").as_bytes())
+    symbols_with_program(
+        kind,
+        crate::highlight::program_for(kind).as_deref(),
+        &lines.join("\n"),
+    )
+}
+
+/// The outline of `text` as `program`, an extension's, gives it, and else croft's
+/// own. Not for the UI thread: a program can take its time.
+pub fn symbols_with_program(
+    kind: LangKind,
+    program: Option<&dyn CodeReader>,
+    text: &str,
+) -> Vec<OutlineSymbol> {
+    if let (LangKind::Custom(language), Some(program)) = (kind, program)
+        && let Some(outline) = program.outline(language, text)
+    {
+        return symbols_of(outline, text);
+    }
+    symbols_for(kind, text.as_bytes())
+}
+
+/// What a program said `text` defines, by line and UTF-16 column.
+fn symbols_of(outline: Outline, text: &str) -> Vec<OutlineSymbol> {
+    let starts = compute_line_starts(text.as_bytes());
+    let place = |byte: usize| {
+        let line = starts.partition_point(|&start| start <= byte).max(1) - 1;
+        let before = text.get(starts[line]..byte)?;
+        Some((line as u32, before.encode_utf16().count() as u32))
+    };
+    let symbols = outline.symbols.into_iter();
+    // A program can say anything; what lies outside the text is left out.
+    let symbols = symbols.filter_map(|s| {
+        let (line, character) = place(s.at.0)?;
+        let (range_start_line, range_start_character) = place(s.range.0)?;
+        let (range_end_line, range_end_character) = place(s.range.1)?;
+        Some(OutlineSymbol {
+            name: s.name,
+            detail: None,
+            kind: kind_from_suffix(&s.kind),
+            depth: s.depth,
+            line,
+            character,
+            range_start_line,
+            range_end_line,
+            range_start_character,
+            range_end_character,
+        })
+    });
+    symbols.collect()
+}
+
+/// What `text` defines, for an extension program (#3095) that reads code with one
+/// of croft's own grammars; `tree` is the text's.
+pub fn outline_of(kind: LangKind, tree: &tree_sitter::Tree, text: &str) -> Outline {
+    let starts = compute_line_starts(text.as_bytes());
+    // Of a tree, a column is counted in bytes.
+    let byte = |line: u32, column: u32| starts[line as usize] + column as usize;
+    let symbols = symbols_for_tree(kind, tree, text.as_bytes()).into_iter();
+    let symbols = symbols.map(|s| {
+        let at = byte(s.line, s.character);
+        Symbol {
+            at: (at, at + s.name.len()),
+            range: (
+                byte(s.range_start_line, s.range_start_character),
+                byte(s.range_end_line, s.range_end_character),
+            ),
+            name: s.name,
+            kind: suffix_of(s.kind).into(),
+            depth: s.depth,
+        }
+    });
+    Outline {
+        symbols: symbols.collect(),
+    }
 }
 
 /// Extract the outline for `source` in `kind`'s grammar. Returns an empty vec
@@ -207,6 +282,8 @@ fn lang_and_query(kind: LangKind) -> Option<(Language, &'static str)> {
         LangKind::Tsx => (tree_sitter_typescript::LANGUAGE_TSX.into(), TS_QUERY),
         LangKind::Go => (tree_sitter_go::LANGUAGE.into(), GO_QUERY),
         LangKind::Lua => (tree_sitter_lua::LANGUAGE.into(), LUA_QUERY),
+        LangKind::C => (tree_sitter_c::LANGUAGE.into(), C_QUERY),
+        LangKind::Cpp => (tree_sitter_cpp::LANGUAGE.into(), CPP_QUERY),
         LangKind::Ql => (tree_sitter_ql::LANGUAGE.into(), QL_QUERY),
         // Highlighted since #1226 but with no bundled language server, so
         // this query is their only outline (#1651).
@@ -486,24 +563,77 @@ fn extract_r_function(trimmed: &str) -> Option<(String, OutlineKind, usize)> {
     Some((name.to_string(), OutlineKind::Function, 0))
 }
 
+/// The kinds a query, or an extension's program, can name.
+const KINDS: [(&str, OutlineKind); 15] = [
+    ("function", OutlineKind::Function),
+    ("method", OutlineKind::Method),
+    ("struct", OutlineKind::Struct),
+    ("enum", OutlineKind::Enum),
+    ("enum_member", OutlineKind::EnumMember),
+    ("interface", OutlineKind::Interface),
+    ("class", OutlineKind::Class),
+    ("constant", OutlineKind::Constant),
+    ("field", OutlineKind::Field),
+    ("module", OutlineKind::Module),
+    ("namespace", OutlineKind::Namespace),
+    ("constructor", OutlineKind::Constructor),
+    ("property", OutlineKind::Property),
+    ("variable", OutlineKind::Variable),
+    ("key", OutlineKind::Key),
+];
+
 fn kind_from_suffix(suffix: &str) -> OutlineKind {
-    match suffix {
-        "function" => OutlineKind::Function,
-        "method" => OutlineKind::Method,
-        "struct" => OutlineKind::Struct,
-        "enum" => OutlineKind::Enum,
-        "enum_member" => OutlineKind::EnumMember,
-        "interface" => OutlineKind::Interface,
-        "class" => OutlineKind::Class,
-        "constant" => OutlineKind::Constant,
-        "field" => OutlineKind::Field,
-        "module" => OutlineKind::Module,
-        "constructor" => OutlineKind::Constructor,
-        "property" => OutlineKind::Property,
-        "variable" => OutlineKind::Variable,
-        _ => OutlineKind::Field,
-    }
+    let known = KINDS.iter().find(|(name, _)| *name == suffix);
+    known.map_or(OutlineKind::Field, |(_, kind)| *kind)
 }
+
+fn suffix_of(kind: OutlineKind) -> &'static str {
+    let known = KINDS.iter().find(|(_, of)| *of == kind);
+    known.map_or("field", |(name, _)| name)
+}
+
+const C_QUERY: &str = r#"
+(function_definition declarator: (function_declarator declarator: (identifier) @name.function)) @item
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (function_declarator declarator: (identifier) @name.function))) @item
+(struct_specifier name: (type_identifier) @name.struct body: (_)) @item
+(union_specifier name: (type_identifier) @name.struct body: (_)) @item
+(enum_specifier name: (type_identifier) @name.enum body: (_)) @item
+(enumerator name: (identifier) @name.enum_member) @item
+(field_declaration declarator: (field_identifier) @name.field) @item
+(type_definition declarator: (type_identifier) @name.interface) @item
+(preproc_function_def name: (identifier) @name.function) @item
+"#;
+
+const CPP_QUERY: &str = r#"
+(function_definition declarator: (function_declarator declarator: (identifier) @name.function)) @item
+(function_definition
+  declarator: (function_declarator
+    declarator: [
+      (field_identifier) (qualified_identifier) (destructor_name) (operator_name)
+    ] @name.method)) @item
+(function_definition
+  declarator: (pointer_declarator
+    declarator: (function_declarator
+      declarator: [(identifier) (field_identifier) (qualified_identifier)] @name.function))) @item
+(function_definition
+  declarator: (reference_declarator
+    (function_declarator
+      declarator: [
+        (identifier) (field_identifier) (qualified_identifier) (operator_name)
+      ] @name.function))) @item
+(namespace_definition name: (_) @name.namespace) @item
+(class_specifier name: (type_identifier) @name.class body: (_)) @item
+(struct_specifier name: (type_identifier) @name.struct body: (_)) @item
+(union_specifier name: (type_identifier) @name.struct body: (_)) @item
+(enum_specifier name: (type_identifier) @name.enum body: (_)) @item
+(enumerator name: (identifier) @name.enum_member) @item
+(field_declaration declarator: (field_identifier) @name.field) @item
+(alias_declaration name: (type_identifier) @name.interface) @item
+(type_definition declarator: (type_identifier) @name.interface) @item
+(preproc_function_def name: (identifier) @name.function) @item
+"#;
 
 const RUST_QUERY: &str = r#"
 (function_item name: (identifier) @name.function) @item
@@ -802,6 +932,49 @@ mod tests {
                     ("Size", OutlineKind::Enum, 1),
                     ("Small", OutlineKind::EnumMember, 2),
                     ("Large", OutlineKind::EnumMember, 2),
+                ],
+            },
+        ]);
+    }
+
+    #[test]
+    fn extracts_c_and_cpp_outlines() {
+        use OutlineKind::*;
+        check_cases(&[
+            OutlineCase {
+                label: "c",
+                lang: LangKind::C,
+                src: b"#define TWICE(x) ((x) * 2)\ntypedef struct { int a; } pair_t;\nstruct node { struct node *next; int value; };\nenum color { RED, BLUE };\nstatic int add(int a) { return a; }\nchar *name(void) { return 0; }\nint declared(int a);\n",
+                exact: true,
+                expected: &[
+                    ("TWICE", Function, 0),
+                    ("pair_t", Interface, 0),
+                    ("a", Field, 1),
+                    ("node", Struct, 0),
+                    ("value", Field, 1),
+                    ("color", Enum, 0),
+                    ("RED", EnumMember, 1),
+                    ("BLUE", EnumMember, 1),
+                    ("add", Function, 0),
+                    ("name", Function, 0),
+                ],
+            },
+            OutlineCase {
+                label: "cpp",
+                lang: LangKind::Cpp,
+                src: b"namespace app {\nclass Led {\npublic:\n  Led() {}\n  ~Led() {}\n  bool operator==(const Led &o) { return true; }\n  Led &self() { return *this; }\n  int pin;\n};\n}\nusing Id = int;\ntemplate <typename T> T twice(T a) { return a + a; }\nvoid app::Led::blink() {}\nclass Later;\n",
+                exact: true,
+                expected: &[
+                    ("app", Namespace, 0),
+                    ("Led", Class, 1),
+                    ("Led", Function, 2),
+                    ("~Led", Method, 2),
+                    ("operator==", Method, 2),
+                    ("self", Function, 2),
+                    ("pin", Field, 2),
+                    ("Id", Interface, 0),
+                    ("twice", Function, 0),
+                    ("app::Led::blink", Method, 0),
                 ],
             },
         ]);

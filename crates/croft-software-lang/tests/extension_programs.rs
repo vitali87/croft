@@ -12,8 +12,11 @@ fn ask(source: &mut impl FileSource, language: &str, text: &str) -> Value {
 }
 
 fn ask_with(source: &mut impl FileSource, params: Value) -> Value {
-    let request =
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "syntax/highlight", "params": params });
+    request(source, "syntax/highlight", params)
+}
+
+fn request(source: &mut impl FileSource, method: &str, params: Value) -> Value {
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let mut said = Vec::new();
     serve(format!("{request}\n").as_bytes(), &mut said, source).unwrap();
     serde_json::from_slice(&said).unwrap()
@@ -93,4 +96,52 @@ fn a_part_of_a_text_is_colored() {
         .filter(|p| !p.starts_with("variable") && !p.starts_with("punctuation"))
         .collect();
     assert_eq!(named, expected);
+}
+
+#[test]
+fn a_text_is_outlined_and_its_parts_are_known() {
+    let text =
+        "// é\nclass Led {\n  int pin;\n  void on() { go(pin); }\n};\nint *é() { return 0; }\n";
+    let program = &mut syntax_colors::Colors::default();
+    let params = json!({ "language": "arduino", "text": text });
+    let answer = request(program, "syntax/outline", params);
+    let part = |bytes: &Value| {
+        let at = |i: usize| bytes[i].as_u64().unwrap() as usize;
+        &text[at(0)..at(1)]
+    };
+    let symbols = answer["result"]["symbols"].as_array().unwrap().iter();
+    let symbols: Vec<_> = symbols
+        .map(|s| {
+            assert_eq!(s["name"], part(&s["at"]));
+            let first = part(&s["range"]).lines().next().unwrap();
+            format!("{} {}: {first}", s["depth"], s["kind"].as_str().unwrap())
+        })
+        .collect();
+    let expected = [
+        "0 class: class Led {",
+        "1 field: int pin;",
+        "1 method: void on() { go(pin); }",
+        "0 function: int *é() { return 0; }",
+    ];
+    assert_eq!(symbols, expected);
+
+    let pin = text.find("pin)").unwrap();
+    let selections = [[pin + 1, pin + 1], [0, text.len()]];
+    let params = json!({ "language": "arduino", "text": text, "selections": selections });
+    let answer = request(program, "syntax/selection_ranges", params);
+    let ranges = &answer["result"]["ranges"];
+    let around: Vec<_> = ranges[0].as_array().unwrap().iter().map(part).collect();
+    assert_eq!(
+        around[..6],
+        [
+            "pin",
+            "(pin)",
+            "go(pin)",
+            "go(pin);",
+            "{ go(pin); }",
+            "void on() { go(pin); }"
+        ]
+    );
+    assert_eq!(around.last(), Some(&text));
+    assert_eq!(ranges[1], json!([]), "nothing is larger than all of it");
 }

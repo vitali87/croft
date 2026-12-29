@@ -803,7 +803,7 @@ enum HighlightInput {
             std::sync::Arc<PackedLines>,
         )>,
         /// The extension's program that colors this language (#3095).
-        program: Option<std::sync::Arc<dyn crate::highlight::Colorer>>,
+        program: Option<std::sync::Arc<dyn crate::highlight::CodeReader>>,
     },
     Restyle {
         tree: std::sync::Arc<tree_sitter::Tree>,
@@ -1029,7 +1029,7 @@ pub(super) fn run_highlight_pass_cancel(
         std::sync::Arc<tree_sitter::Tree>,
         std::sync::Arc<PackedLines>,
     )>,
-    program: Option<&dyn crate::highlight::Colorer>,
+    program: Option<&dyn crate::highlight::CodeReader>,
     window: Option<(usize, usize)>,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightPass> {

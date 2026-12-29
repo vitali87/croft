@@ -351,7 +351,7 @@ impl Editor {
 
     /// Every cursor's current selection, primary first — a zero-area
     /// selection at the caret when nothing is selected.
-    pub(super) fn cursor_selections(&self) -> Vec<EditorSelection> {
+    pub fn cursor_selections(&self) -> Vec<EditorSelection> {
         let primary = self
             .selection
             .unwrap_or_else(|| EditorSelection::new(self.cursor_row, self.cursor_col));
@@ -468,10 +468,80 @@ impl Editor {
                     .collect()
             })
             .collect();
+        self.push_expand_steps(converted);
+    }
+
+    /// [`Self::install_selection_chains`] for chains of byte ranges in the
+    /// `\n`-joined text, as an extension's program gives them (#3095).
+    pub fn install_selection_ranges(&mut self, chains: &[Vec<(usize, usize)>]) {
+        self.validate_expand_stacks();
+        let starts = self.line_starts();
+        // In their order in the text, so that a line is read once however many
+        // ends of ranges it holds.
+        let ends = chains
+            .iter()
+            .flatten()
+            .flat_map(|&(start, end)| [start, end]);
+        let mut ends: Vec<usize> = ends.collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let mut places: Vec<(usize, (usize, usize))> = Vec::with_capacity(ends.len());
+        for byte in ends {
+            let row = starts.partition_point(|&s| s <= byte).max(1) - 1;
+            let last = places.last().filter(|(_, (last_row, _))| *last_row == row);
+            let (from, col) = last.map_or((starts[row], 0), |&(from, (_, col))| (from, col));
+            let more = self.lines.get(row);
+            let more = more.and_then(|line| line.get(from - starts[row]..byte - starts[row]));
+            if let Some(more) = more {
+                places.push((byte, (row, col + more.chars().count())));
+            }
+        }
+        let place = |byte: usize| {
+            let at = places.binary_search_by_key(&byte, |&(byte, _)| byte).ok()?;
+            Some(places[at].1)
+        };
+        let select = |&(start, end): &(usize, usize)| {
+            Some(EditorSelection {
+                anchor: place(start)?,
+                head: place(end)?,
+            })
+        };
+        let steps = chains.iter();
+        let steps = steps.map(|chain| chain.iter().filter_map(select).collect());
+        let steps = steps.collect();
+        self.push_expand_steps(steps);
+    }
+
+    /// What every cursor has selected, as bytes of the `\n`-joined text.
+    pub fn selections_in_bytes(&self) -> Vec<(usize, usize)> {
+        let starts = self.line_starts();
+        let place = |(row, col): (usize, usize)| match self.lines.get(row) {
+            Some(line) => starts[row] + char_byte(line, col.min(line.chars().count())),
+            None => starts[self.lines.len()].saturating_sub(1),
+        };
+        let selections = self.cursor_selections().into_iter();
+        let bytes = selections.map(|s| {
+            let (start, end) = s.normalised();
+            (place(start), place(end))
+        });
+        bytes.collect()
+    }
+
+    /// Where each line starts in the `\n`-joined text, and where one after the
+    /// last would.
+    fn line_starts(&self) -> Vec<usize> {
+        let mut starts = vec![0];
+        for line in &self.lines {
+            starts.push(starts[starts.len() - 1] + line.len() + 1);
+        }
+        starts
+    }
+
+    fn push_expand_steps(&mut self, chains: Vec<Vec<EditorSelection>>) {
         let Some(se) = self.select_expand.as_mut() else {
             return;
         };
-        for (st, chain) in se.stacks.iter_mut().zip(converted) {
+        for (st, chain) in se.stacks.iter_mut().zip(chains) {
             let cur = st.steps[st.pos].normalised();
             st.steps.truncate(st.pos + 1);
             let mut last = cur;
