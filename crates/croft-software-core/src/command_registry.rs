@@ -1483,6 +1483,11 @@ commands! {
         title: "Extensions: Compare with VS Code",
         hint: "",
     }
+    UpdateExtensions {
+        id: "update_extensions",
+        title: "Extensions: Update All",
+        hint: "",
+    }
     ShowTesting {
         id: "show_testing",
         title: "View: Show Testing",

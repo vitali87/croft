@@ -638,13 +638,13 @@ fn open_files_follow_the_grammars_of_extensions() {
     app.refresh_extensions();
     crate::prefs::set_extension_disabled_in(&croft, "lang-gleam", false).unwrap();
     let added = crate::jobs::Job::finished(Ok(()));
-    app.ext_adds.push((String::from("lang-gleam"), added));
+    app.ext_adds.push(extension_add("lang-gleam", false, added));
     assert!(app.drain_extension_adds());
     assert_eq!(label(&app), "Gleam");
     // Disabled in another window once the install was done: it goes off here.
     crate::prefs::set_extension_disabled_in(&croft, "lang-gleam", true).unwrap();
     let added = crate::jobs::Job::finished(Ok(()));
-    app.ext_adds.push((String::from("lang-gleam"), added));
+    app.ext_adds.push(extension_add("lang-gleam", false, added));
     assert!(app.drain_extension_adds());
     assert_eq!(label(&app), plain);
     app.set_extension_enabled("lang-gleam", true);
@@ -668,7 +668,7 @@ fn an_extension_downloads_in_the_background_and_settles_on_a_tick() {
     assert!(!app.drain_extension_adds(), "nothing is being added");
 
     let failed = Job::finished(Err(String::from("no network")));
-    app.ext_adds.push((String::from("codeql"), failed));
+    app.ext_adds.push(extension_add("codeql", false, failed));
     assert!(app.drain_extension_adds());
     assert_eq!(app.status, "Could not add 'codeql': no network");
     assert!(app.ext_adds.is_empty() && !app.is_extension_enabled("codeql"));
@@ -682,8 +682,78 @@ fn an_extension_downloads_in_the_background_and_settles_on_a_tick() {
     )
     .unwrap();
     app.ext_adds
-        .push((String::from("codeql"), Job::finished(Ok(()))));
+        .push(extension_add("codeql", false, Job::finished(Ok(()))));
     assert!(app.drain_extension_adds());
     assert!(app.status.starts_with("Added 'codeql'"), "{}", app.status);
     assert!(app.is_extension_enabled("codeql"));
+}
+
+/// #3095: a newer version in the index is offered on the row, a failed update
+/// says why there, and a successful one keeps the extension disabled if it was
+/// and asks again before it runs anything.
+#[test]
+fn an_installed_extension_updates_from_its_row() {
+    use crate::jobs::Job;
+    let versioned = |version: &str| {
+        crate::mcp::registry_index::CODEQL_MANIFEST.replacen(
+            "name =",
+            &format!("version = \"{version}\"\nname ="),
+            1,
+        )
+    };
+    let cache = tempfile::tempdir().unwrap();
+    let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
+    crate::mcp::registry_index::cache_index_for_test(&[&versioned("1.0.0")]);
+    let old = versioned("0.9.0");
+    let (_scratch, croft) = scratch_config(&[("codeql", &old)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    crate::prefs::set_extension_disabled_in(&croft, "codeql", true).unwrap();
+    app.disabled_extensions.insert("codeql".into());
+    app.refresh_extensions();
+    let line = |app: &App| app.ext_updates.get("codeql").cloned();
+    assert_eq!(line(&app).as_deref(), Some("Update 0.9.0 to 1.0.0"));
+
+    let failed = Job::finished(Err(String::from("no network")));
+    app.ext_adds.push(extension_add("codeql", true, failed));
+    assert!(app.drain_extension_adds());
+    assert_eq!(app.status, "Could not update 'codeql': no network");
+    assert_eq!(app.ext_failures["codeql"], "Could not update: no network");
+    assert!(line(&app).is_some(), "it can be tried again");
+
+    app.consented_extensions.insert("codeql".into());
+    std::fs::write(
+        croft.join("extensions/codeql/extension.toml"),
+        versioned("1.0.0"),
+    )
+    .unwrap();
+    app.ext_adds
+        .push(extension_add("codeql", true, Job::finished(Ok(()))));
+    assert!(app.drain_extension_adds());
+    assert_eq!(app.status, "Updated 'codeql'");
+    assert!(line(&app).is_none() && app.ext_failures.is_empty());
+    assert!(!app.is_extension_enabled("codeql"), "still disabled");
+    assert!(!app.consented_extensions.contains("codeql"));
+
+    // One that is newer than the index's, as from a bundle, is left alone.
+    std::fs::write(
+        croft.join("extensions/codeql/extension.toml"),
+        versioned("1.1.0"),
+    )
+    .unwrap();
+    app.run_command(crate::widgets::command_palette::Command::UpdateExtensions);
+    assert_eq!(app.status, "Every extension croft installed is up to date");
+}
+
+fn extension_add(
+    id: &str,
+    update: bool,
+    job: crate::jobs::Job<Result<(), String>>,
+) -> crate::app::commands::ExtensionAdd {
+    crate::app::commands::ExtensionAdd {
+        id: id.to_string(),
+        update,
+        job,
+    }
 }

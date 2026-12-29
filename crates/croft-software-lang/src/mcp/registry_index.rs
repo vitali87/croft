@@ -232,6 +232,12 @@ pub fn is_index_entry(id: &str) -> bool {
     cached_entries().iter().any(|e| e.id == id)
 }
 
+/// The manifest the cached index lists for `id`: its sha256 and its version.
+pub(super) fn listed_manifest(id: &str) -> Option<(String, String)> {
+    let entry = cached_entries().into_iter().find(|e| e.id == id)?;
+    Some((entry.sha256, entry.version))
+}
+
 /// Remote entries as panel summaries, excluding ids already covered by the
 /// bundled catalog (bundled wins on collision — both ship the same manifest)
 /// and ids already installed.

@@ -189,6 +189,47 @@ pub fn is_removable(dir: &Path, id: &str) -> bool {
     }
 }
 
+/// An installed extension that the catalog or the index lists with a manifest
+/// other than the one that is there.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Relisted {
+    pub id: String,
+    /// The versions the two manifests give, if they give one.
+    pub installed: Option<String>,
+    pub listed: Option<String>,
+    /// Whether the listed one was installed before and then replaced, as by an
+    /// offline bundle.
+    pub had_before: bool,
+}
+
+/// The extensions in `dir` that croft installed ([`is_removable`]) and that are
+/// [`Relisted`] now. The user's own are never among them.
+pub fn relisted(dir: &Path) -> Vec<Relisted> {
+    let sources = manifest::read_extension_sources(dir);
+    let installed = sources.iter().filter_map(|src| {
+        let there = manifest::parse(src).ok()?;
+        let (sha256, listed) = match find_source(&there.id) {
+            Some(src) => (
+                crate::net::sha256_hex(src.as_bytes()),
+                manifest::parse(src).ok()?.version,
+            ),
+            None => crate::mcp::registry_index::listed_manifest(&there.id)
+                .map(|(sha256, version)| (sha256, Some(version)))?,
+        };
+        if manifest_sha256(dir, &there.id)? == sha256 || !is_removable(dir, &there.id) {
+            return None;
+        }
+        let known = std::fs::read_to_string(dir.join(&there.id).join(ADDED_BY_CROFT));
+        Some(Relisted {
+            had_before: known.is_ok_and(|known| known.lines().any(|line| line == sha256)),
+            id: there.id,
+            installed: there.version,
+            listed,
+        })
+    });
+    installed.collect()
+}
+
 /// Whether AVAILABLE can list `id` once it is uninstalled. One that came from
 /// a bundle need not be in the index this machine has.
 pub fn is_listed(id: &str) -> bool {
@@ -324,6 +365,38 @@ mod tests {
         uninstall_in(dir.path(), "codeql", None).expect("an index entry uninstalls");
         assert!(!added.exists());
         assert!(offered(dir.path()), "and is back under AVAILABLE");
+    }
+
+    /// #3095: what croft installed and the catalog or the index now lists with
+    /// another manifest is on offer again; the user's own never is.
+    #[test]
+    fn a_replaced_listing_is_seen_and_the_users_own_is_left_out() {
+        use crate::mcp::registry_index::{CODEQL_MANIFEST, cache_index_for_test};
+        let cache = tempfile::tempdir().unwrap();
+        let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
+        cache_index_for_test(&[CODEQL_MANIFEST]);
+        let dir = tempfile::tempdir().unwrap();
+        let put = |id: &str, body: &str, noted: bool| {
+            let ext = dir.path().join(id);
+            std::fs::create_dir_all(&ext).unwrap();
+            if noted {
+                note_added(&ext, &crate::net::sha256_hex(body.as_bytes())).unwrap();
+            }
+            std::fs::write(ext.join("extension.toml"), body).unwrap();
+        };
+        let time = find_source("mcp-time").unwrap();
+        put("codeql", CODEQL_MANIFEST, true);
+        put("mcp-time", time, true);
+        assert_eq!(relisted(dir.path()), [], "both are what is listed");
+
+        let older = format!("{CODEQL_MANIFEST}# older\n");
+        put("codeql", &older, true);
+        put("mcp-time", &format!("{time}# mine\n"), false);
+        let there = relisted(dir.path());
+        assert_eq!(there.len(), 1, "{there:?}");
+        assert_eq!(there[0].id, "codeql");
+        assert_eq!(there[0].listed.as_deref(), Some("1.0.0"));
+        assert!(there[0].had_before, "the listed one was here first");
     }
 
     #[test]

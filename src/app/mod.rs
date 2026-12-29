@@ -2279,9 +2279,13 @@ pub struct App {
     /// so its completion reports a status line; the silent startup refresh
     /// doesn't, to avoid clobbering more useful startup messages.
     ext_index_manual_refresh: bool,
-    /// Extensions being added from the signed index: a download each, off the
+    /// Extensions being added or updated from the signed index: a download each, off the
     /// main loop (#3095).
-    ext_adds: Vec<(String, crate::jobs::Job<Result<(), String>>)>,
+    ext_adds: Vec<commands::ExtensionAdd>,
+    /// Why the last add or update of an extension failed, and the ones with a
+    /// newer version on offer: the lines their rows show.
+    ext_failures: std::collections::BTreeMap<String, String>,
+    ext_updates: std::collections::BTreeMap<String, String>,
     /// The extension programs that are running, and what they are being asked
     /// (#3095).
     ext_programs: crate::ext_host::Programs,
@@ -4476,6 +4480,8 @@ impl App {
             ext_index_refresh,
             ext_index_manual_refresh: false,
             ext_adds: Vec::new(),
+            ext_failures: Default::default(),
+            ext_updates: Default::default(),
             ext_programs: crate::ext_host::Programs::new(
                 crate::ext_payload::store_dir().unwrap_or_default(),
             ),

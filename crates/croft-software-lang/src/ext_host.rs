@@ -47,10 +47,14 @@ pub struct Programs {
     slots: HashMap<String, Arc<Slot>>,
 }
 
-/// One extension's program. The lock is held for a whole request, so requests
-/// take turns.
+/// One extension's program.
 #[derive(Default)]
-struct Slot(Mutex<Option<Running>>);
+struct Slot {
+    /// Held for a whole request, so requests take turns.
+    running: Mutex<Option<Running>>,
+    /// Why the last request lost the program, until a later one is answered.
+    trouble: Mutex<Option<String>>,
+}
 
 struct Running {
     path: PathBuf,
@@ -81,6 +85,15 @@ impl Programs {
             approval,
             timeout: REQUEST_TIMEOUT,
         }
+    }
+
+    /// Why each program that did not start, crashed or hung is not running. The
+    /// next request starts it again, and its answer takes it off this list.
+    pub fn troubles(&self) -> impl Iterator<Item = (&str, String)> {
+        self.slots.iter().filter_map(|(id, slot)| {
+            let why = slot.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+            Some((id.as_str(), why.clone()?))
+        })
     }
 
     /// Let `id`'s program go, once what it is doing has ended: its extension
@@ -150,7 +163,11 @@ impl Program {
         params: impl Serialize,
         unwanted: &AtomicBool,
     ) -> Result<T, String> {
-        let mut slot = self.slot.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = self
+            .slot
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if unwanted.load(Ordering::Relaxed) {
             return Err(String::from("stopped"));
         }
@@ -162,10 +179,15 @@ impl Program {
             .and_then(Running::if_alive)
         {
             Some(running) => running,
-            None => self.start(unwanted)?,
+            None => self
+                .start(unwanted)
+                .inspect_err(|why| self.note(Some(why), unwanted))?,
         };
         let answer = running.call(method, &params, self.timeout, unwanted);
-        if !matches!(answer, Err(Trouble::Lost(_))) {
+        if let Err(Trouble::Lost(why)) = &answer {
+            self.note(Some(why), unwanted);
+        } else {
+            self.note(None, unwanted);
             *slot = Some(running);
         }
         match answer {
@@ -176,6 +198,15 @@ impl Program {
                 )
             }),
             Err(Trouble::Refused(why) | Trouble::Lost(why)) => Err(why),
+        }
+    }
+
+    /// Remember why the program was lost, or that it answers. One stopped
+    /// because nobody wanted its answer any more is in no trouble.
+    fn note(&self, why: Option<&String>, unwanted: &AtomicBool) {
+        if why.is_none() || !unwanted.load(Ordering::Relaxed) {
+            let mut trouble = (self.slot.trouble.lock()).unwrap_or_else(PoisonError::into_inner);
+            *trouble = why.cloned();
         }
     }
 
@@ -368,11 +399,15 @@ mod tests {
         let first = pid(0);
         assert_eq!(pid(1), first, "the same process");
         assert_eq!(page(4).unwrap_err(), "no such page");
+        assert_eq!(programs.troubles().count(), 0);
         assert_eq!(pid(2), first, "an error is only an answer");
         let why = page(13).unwrap_err();
         assert!(why.contains("out of luck"), "{why}");
+        let troubles: Vec<_> = programs.troubles().collect();
+        assert_eq!(troubles, [("lite", why)], "until it answers again");
         let second = pid(3);
         assert_ne!(second, first, "started again after a crash");
+        assert_eq!(programs.troubles().count(), 0);
         let why = page(99).unwrap_err();
         assert!(why.contains("no answer"), "{why}");
         assert_ne!(pid(5), second, "started again after it hung");
@@ -396,6 +431,38 @@ mod tests {
         let unwanted = AtomicBool::new(true);
         let why = program.table_page(Path::new("/f.tbl"), "t", 0, &unwanted);
         assert_eq!(why.unwrap_err(), "stopped");
+    }
+
+    /// One let go in the middle of a request was not in trouble; one that does
+    /// not start is.
+    #[test]
+    fn only_a_failure_counts_as_trouble() {
+        let store = tempfile::tempdir().unwrap();
+        let mut programs = Programs::new(store.path().into());
+        let asked = store.path().join("asked");
+        let hangs = answering(&format!("touch {asked:?}"));
+        let (manifest, sha256) = install_script_for_test(store.path(), "hangs", &hangs);
+        let approval = ext_payload::approval(store.path(), "hangs", &sha256);
+        let program = programs.of(&manifest, &sha256, approval);
+        let unwanted = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let ask = scope.spawn(|| program.open_tables(Path::new("/f.tbl"), &unwanted));
+            while !asked.exists() && !ask.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            unwanted.store(true, Ordering::Relaxed);
+            assert_eq!(ask.join().unwrap().unwrap_err(), "stopped");
+        });
+        assert_eq!(programs.troubles().count(), 0);
+
+        let (manifest, sha256) = install_script_for_test(store.path(), "dead", "exit 9\n");
+        let approval = ext_payload::approval(store.path(), "dead", &sha256);
+        let program = programs.of(&manifest, &sha256, approval);
+        assert!(program.open_tables(Path::new("/f.tbl"), &WANTED).is_err());
+        let (id, why) = programs.troubles().next().unwrap();
+        assert!(id == "dead" && why.contains("did not start"), "{why}");
+        programs.stop("dead");
+        assert_eq!(programs.troubles().count(), 0);
     }
 
     #[test]

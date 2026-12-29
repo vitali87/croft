@@ -15,7 +15,7 @@
 
 use crate::widgets::surface::put_clipped;
 use crate::widgets::view_cx::ViewCx;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratatui::{
     buffer::Buffer,
@@ -29,6 +29,8 @@ use crate::theme::Theme;
 const SECTION_HEADER: Color = Color::Rgb(0xcc, 0xcc, 0xcc); // caption / group headers
 const NAME_FG: Color = Color::Rgb(0xff, 0xff, 0xff); // extension display name
 const DESC_FG: Color = Color::Rgb(0x79, 0x82, 0x90); // blurb / dim text
+
+const TROUBLE_FG: Color = Color::Rgb(0xf1, 0x4c, 0x4c); // what went wrong
 
 /// The toggle switch is a rounded pill: Powerline half-circle caps frame a
 /// coloured track, with a round knob slid to the lit (right) or dark (left)
@@ -61,6 +63,11 @@ const UNINSTALL_ZONE: u16 = 2;
 /// affordance so a mouse user has a visible control, not just the Delete key
 /// (which on a Mac keyboard is Fn+Delete and easy to miss).
 const TRASH_GLYPH: char = '\u{ea81}';
+/// Cells reserved left of the trash button for a row's Update button, drawn only
+/// while a newer version is on offer: the glyph plus a 1-cell gap.
+const UPDATE_ZONE: u16 = 2;
+/// Codicon `cloud_download`.
+const UPDATE_GLYPH: char = '\u{eac2}';
 
 /// The theme-driven colours the panel paints. Resolved once per render from the
 /// active [`Theme`] so the Black theme wears the brand teal where the Dark-Blue
@@ -290,11 +297,23 @@ pub fn items_from_vscode(rows: &[crate::vscode_extensions::Comparison]) -> Vec<E
         .collect()
 }
 
+/// What is going on with an extension beyond installed or not (#3095). Each
+/// text is a whole line, shown in place of the row's blurb.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowState {
+    /// It is being downloaded, to add or to update it.
+    pub downloading: bool,
+    /// A newer version is on offer; its row gets an Update button.
+    pub update: Option<String>,
+    /// What went wrong: an add, an update, or its program.
+    pub trouble: Option<String>,
+}
+
 pub struct ExtensionsPanel {
     pub last_area: Rect,
     items: Vec<ExtensionItem>,
-    /// Ids of the extensions being downloaded, whose Add shows as under way.
-    adding: std::collections::BTreeSet<String>,
+    /// The state of the extensions that have one, by croft id.
+    states: BTreeMap<String, RowState>,
     /// Local filter query. Narrows the visible list by case-insensitive match on
     /// name / description / id; never searches a remote marketplace (there is
     /// none).
@@ -315,6 +334,8 @@ pub struct ExtensionsPanel {
     /// the switch. A click in `[last_uninstall_left, last_switch_left)` on a
     /// removable row uninstalls it.
     last_uninstall_left: u16,
+    /// Left column of the per-row Update button zone, just left of the trash.
+    last_update_left: u16,
     /// The filter input row and its trailing clear (✕) cell, for click routing.
     last_search_area: Rect,
     last_clear_area: Rect,
@@ -331,7 +352,7 @@ impl ExtensionsPanel {
         Self {
             last_area: Rect::default(),
             items: Vec::new(),
-            adding: Default::default(),
+            states: BTreeMap::new(),
             filter: String::new(),
             filter_caret: None,
             selected: 0,
@@ -339,6 +360,7 @@ impl ExtensionsPanel {
             row_hits: Vec::new(),
             last_switch_left: u16::MAX,
             last_uninstall_left: u16::MAX,
+            last_update_left: u16::MAX,
             last_search_area: Rect::default(),
             last_clear_area: Rect::default(),
             last_refresh_area: Rect::default(),
@@ -562,9 +584,24 @@ impl ExtensionsPanel {
         removable && x >= self.last_uninstall_left && x < self.last_switch_left
     }
 
-    /// Show `ids` as being added.
-    pub fn set_adding(&mut self, ids: std::collections::BTreeSet<String>) {
-        self.adding = ids;
+    /// Whether the click landed on a row's Update button.
+    pub fn click_update(&self, x: u16, y: u16) -> bool {
+        let state = (self.row_at(y))
+            .and_then(|idx| self.item_at(idx))
+            .and_then(|item| self.state_of(item));
+        state.is_some_and(|s| s.update.is_some() && !s.downloading)
+            && (self.last_update_left..self.last_uninstall_left).contains(&x)
+    }
+
+    /// Show the extensions in `states` as being in them, and no other in any.
+    pub fn set_states(&mut self, states: BTreeMap<String, RowState>) {
+        self.states = states;
+    }
+
+    /// The state of `item`'s extension: for a FROM VS CODE row, of the one its
+    /// Add installs.
+    pub fn state_of(&self, item: &ExtensionItem) -> Option<&RowState> {
+        self.states.get(item.install.as_deref().unwrap_or(&item.id))
     }
 
     /// Whether the click landed on the filter's clear (✕) button.
@@ -721,6 +758,8 @@ impl ExtensionsPanel {
         // switch on its right.
         let uninstall_x = sw_x.saturating_sub(UNINSTALL_ZONE);
         self.last_uninstall_left = uninstall_x;
+        let update_x = uninstall_x.saturating_sub(UPDATE_ZONE);
+        self.last_update_left = update_x;
 
         let visible = self.visible_indices();
         let tones = crate::theme::tones(cx.theme);
@@ -797,7 +836,10 @@ impl ExtensionsPanel {
             // Line 1: coloured language/file mark + name, clipped before the
             // toggle (or before the trash button on a removable row), then the
             // right-aligned controls.
-            let name_right = if item.removable {
+            let state = self.state_of(item).cloned().unwrap_or_default();
+            let name_right = if state.update.is_some() {
+                update_x.saturating_sub(1)
+            } else if item.removable {
                 uninstall_x.saturating_sub(1)
             } else {
                 sw_x.saturating_sub(1)
@@ -821,10 +863,7 @@ impl ExtensionsPanel {
             // Installed rows get an enable/disable switch; AVAILABLE catalog
             // rows get a "+ Add" affordance in the same hit zone (toggling it
             // installs the entry rather than enabling it).
-            if self
-                .adding
-                .contains(item.install.as_deref().unwrap_or(&item.id))
-            {
+            if state.downloading && item.available {
                 let wait_style = Style::default()
                     .fg(DESC_FG)
                     .bg(row_bg.unwrap_or(Color::Reset));
@@ -834,7 +873,11 @@ impl ExtensionsPanel {
                     .fg(pal.accent)
                     .bg(row_bg.unwrap_or(Color::Reset))
                     .add_modifier(Modifier::BOLD);
-                put_clipped(buf, sw_x, y, right, "+Add", add_style);
+                let add = match state.trouble {
+                    Some(_) => "Retry",
+                    None => "+Add",
+                };
+                put_clipped(buf, sw_x, y, right, add, add_style);
             } else if !item.vscode {
                 draw_switch(buf, sw_x, y, item.enabled, row_bg, &pal);
             }
@@ -853,16 +896,24 @@ impl ExtensionsPanel {
                 buf.set_string(uninstall_x, y, TRASH_GLYPH.to_string(), trash_style);
             }
 
-            // Line 2: the blurb.
+            if state.update.is_some() {
+                let (mark, fg) = match state.downloading {
+                    true => ('\u{2026}', DESC_FG),
+                    false => (UPDATE_GLYPH, pal.accent),
+                };
+                let style = Style::default().fg(fg).bg(row_bg.unwrap_or(Color::Reset));
+                buf.set_string(update_x, y, mark.to_string(), style);
+            }
+
+            // Line 2: what is going on with it, or the blurb.
             let line2_y = y + 1;
-            put_clipped(
-                buf,
-                area.x + 3,
-                line2_y,
-                right,
-                &item.description,
-                desc_style,
-            );
+            let (line2, desc_style) = match (&state.trouble, &state.update) {
+                _ if state.downloading => ("Downloading\u{2026}", desc_style),
+                (Some(why), _) => (why.as_str(), desc_style.fg(TROUBLE_FG)),
+                (None, Some(update)) => (update.as_str(), desc_style.fg(pal.accent)),
+                (None, None) => (item.description.as_str(), desc_style),
+            };
+            put_clipped(buf, area.x + 3, line2_y, right, line2, desc_style);
 
             self.row_hits.push((y, vis_idx));
             y += ROW_H;
@@ -1059,14 +1110,59 @@ mod tests {
         panel.set_items(items_from_available(vec![summary]));
         let shown = |panel: &mut ExtensionsPanel| render(panel, &ViewCx::default(), 40, 10).1;
         assert!(shown(&mut panel).contains("+Add"));
-        panel.set_adding(["codeql".to_string()].into());
+        let state = |state: RowState| BTreeMap::from([("codeql".to_string(), state)]);
+        panel.set_states(state(RowState {
+            downloading: true,
+            ..Default::default()
+        }));
         let adding = shown(&mut panel);
         assert!(
-            !adding.contains("+Add") && adding.contains('\u{2026}'),
+            !adding.contains("+Add") && adding.contains("Downloading\u{2026}"),
             "{adding}"
         );
-        panel.set_adding(Default::default());
+        panel.set_states(state(RowState {
+            trouble: Some("Could not add: no network".into()),
+            ..Default::default()
+        }));
+        let failed = shown(&mut panel);
+        assert!(
+            failed.contains("Retry") && failed.contains("Could not add: no network"),
+            "{failed}"
+        );
+        panel.set_states(BTreeMap::new());
         assert!(shown(&mut panel).contains("+Add"));
+    }
+
+    /// #3095: a row with a newer version on offer has an Update button left of
+    /// the trash, which gives way to an ellipsis while it downloads. A failed
+    /// update says so and can be tried again.
+    #[test]
+    fn a_newer_version_shows_an_update_button() {
+        let mut panel = ExtensionsPanel::new();
+        let mut item = items().remove(0);
+        (item.id, item.builtin, item.removable) = ("sqlite".into(), false, true);
+        panel.set_items(vec![item]);
+        let mut state = RowState {
+            update: Some("Update to 0.2.0".into()),
+            ..Default::default()
+        };
+        let mut show = |state: &RowState| {
+            panel.set_states([("sqlite".to_string(), state.clone())].into());
+            let shown = render(&mut panel, &ViewCx::default(), 40, 10).1;
+            let y = panel.row_hits[0].0;
+            let hits: Vec<u16> = (0..40).filter(|&x| panel.click_update(x, y)).collect();
+            (shown, hits, panel.click_uninstall(32, y))
+        };
+        let (shown, hits, trash) = show(&state);
+        assert!(shown.contains(UPDATE_GLYPH) && shown.contains("Update to 0.2.0"));
+        assert_eq!((hits, trash), (vec![30, 31], true));
+        state.trouble = Some("Could not update: no network".into());
+        let (shown, hits, _) = show(&state);
+        assert!(shown.contains("Could not update: no network") && !hits.is_empty());
+        state.downloading = true;
+        let (shown, hits, _) = show(&state);
+        assert!(shown.contains("Downloading\u{2026}") && !shown.contains(UPDATE_GLYPH));
+        assert!(hits.is_empty(), "nothing to press while it downloads");
     }
 
     /// Pointer hit-testing covers row mapping below section headers, switch
