@@ -146,6 +146,7 @@ impl App {
         self.table_asks
             .retain(|a| a.key.split_once('/').is_none_or(|(of, _)| of != id));
         self.ext_programs.stop(id);
+        self.show_extension_states();
     }
 
     /// Turn the active tab's table to page `page`.
@@ -277,6 +278,9 @@ impl App {
             }
         }
         self.ask_about_changed_files();
+        if changed {
+            self.show_extension_states();
+        }
         changed
     }
 

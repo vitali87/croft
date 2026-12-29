@@ -1182,6 +1182,10 @@ Jump here with `Cmd+Shift+X` (or the activity-bar icon, or the Command Palette's
 
 To uninstall an INSTALLED catalog extension, click its **trash button** (🗑) or select the row and press `Delete`; `Enter` on the confirmation popup removes it, `Esc` keeps it. A manifest you added by hand has no trash button and is never deleted; disable it instead.
 
+When a newer version of an INSTALLED extension is on offer, its row says so and shows an **Update button** (a cloud with an arrow) left of the trash button. `Cmd+K` `Cmd+Shift+X` (*Extensions: Update All* in the Command Palette) updates every one. An update leaves a disabled extension disabled, and croft asks again before the new version runs anything.
+
+A row also says when its extension is **downloading**, why an add or update **failed** (`+Add` then reads `Retry`), and when its program **stopped** by itself; croft starts it again the next time it is used. Hover the row for the whole message.
+
 **MCP sidecar extensions** contribute commands to the Command Palette (`Cmd+Shift+P`). Adding **Web Fetch** gives *"Web: Fetch URL as Markdown"*: it prompts for a URL, fetches it via the `mcp-server-fetch` sidecar and opens the result in a Markdown scratch buffer.
 
 The first time you run a sidecar command, a one-time consent popup shows the exact command croft will run. A tool whose definition has changed since is refused; turning the extension off and on, or uninstalling and re-adding it, approves the new definition.
@@ -1201,9 +1205,11 @@ A filter box at the top narrows all three sections by name, blurb, or id.
 | `Up` / `Down` | Move the selection |
 | `Space` / `Enter` | Flip the selected extension's toggle (on AVAILABLE rows, add it) |
 | `Delete` | Uninstall the selected INSTALLED catalog extension (back to AVAILABLE) |
+| `Cmd+K` `Cmd+Shift+X` | Update every extension that has a newer version |
 | `Esc` | Clear the filter, or leave the view when it's already empty |
 | Click a row | Select it |
 | Click the toggle switch | Flip that extension on/off |
+| Click the Update button | Update that extension |
 | Click the `✕` in the filter box | Clear the filter |
 | Hover any row | Tooltip explaining the toggle / `+Add` / how to uninstall |
 

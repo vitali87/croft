@@ -145,7 +145,11 @@ Why a separate process, rather than loading code into croft:
   (docs/CLI.md).
 * **Running:** `src/ext_host.rs` in `croft-software-lang` starts a program the
   first time it is asked something, and again if it crashed, hung or was
-  upgraded.
+  upgraded. Until it answers again, its row in the Extensions view says why it
+  stopped.
+* **Updates:** the Extensions view offers a newer version that the index lists,
+  and shows downloads and failures on the row. It offers none for a manifest
+  that croft did not install.
 * **Tables:** a program that names file extensions in `tables` is offered for
   those files in the Explorer's menu and the Command Palette, and croft shows
   what it reads in the grid that SQLite files use.
@@ -341,7 +345,7 @@ leaves first. Needs the crates.io setup above.
 * Payload download and verification.
 * The index's `payloads` table (a change in croft-extensions too).
 * Install from a file, and remote install.
-* Extensions view states for downloading and failed installs.
+* Extensions view states for downloads, updates, failures and crashes.
 
 ### Phase 4: File viewers out
 

@@ -5,6 +5,14 @@ use super::*;
 use crate::widgets::picker_query::QueryField;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
+/// An extension on its way from the signed index.
+pub(super) struct ExtensionAdd {
+    pub(super) id: String,
+    /// Whether it replaces the one that is installed.
+    pub(super) update: bool,
+    pub(super) job: crate::jobs::Job<Result<(), String>>,
+}
+
 impl App {
     /// Pull the one-shot remote-extension-index refresh if it has finished.
     /// Rebuilds the Extensions panel exactly once, when the verified cache
@@ -70,6 +78,12 @@ impl App {
         let installed = crate::mcp::catalog::installed_ids(&self.extensions_dir());
         let changed = installed != self.installed_extensions;
         self.installed_extensions = installed;
+        self.ext_updates = self.extension_updates();
+        // One that got here some other way, as from a bundle, failed no more.
+        self.ext_failures.retain(|id, _| {
+            !self.installed_extensions.contains(id) || self.ext_updates.contains_key(id)
+        });
+        self.show_extension_states();
         if self.installed_extensions.contains("codeql") != had_codeql {
             self.codeql_availability_changed();
         }
@@ -255,7 +269,7 @@ impl App {
                 .selected_install_target()
                 .map(str::to_string)
                 .unwrap_or(id);
-            self.add_extension(id);
+            self.add_extension(id, false);
             return;
         }
         let now_enabled = self.disabled_extensions.contains(&id);
@@ -268,34 +282,37 @@ impl App {
 
     /// Add the extension `id`. A bundled one is only a file to write; one from
     /// the signed index is downloaded, its program included, so it is added off
-    /// the main loop and its row says so meanwhile (#3095).
-    fn add_extension(&mut self, id: String) {
+    /// the main loop and its row says so meanwhile (#3095). An `update`
+    /// leaves a disabled one disabled; an add turns it on.
+    fn add_extension(&mut self, id: String, update: bool) {
         let dir = self.extensions_dir();
         // Now, not once the download is under way: one that is disabled in
         // another window from here on stays so.
-        let was_disabled = crate::mcp::catalog::is_disabled(&dir, &id);
+        let turn_on = !update && crate::mcp::catalog::is_disabled(&dir, &id);
         let add = {
             let id = id.clone();
             move || {
-                crate::mcp::catalog::install_in(&dir, &id, was_disabled)
+                crate::mcp::catalog::install_in(&dir, &id, turn_on)
                     .map(|_| ())
                     .map_err(|e| format!("{e:#}"))
             }
         };
         if crate::mcp::catalog::is_catalog_entry(&id) {
-            self.finish_extension_add(&id, add());
+            self.finish_extension_add(&id, update, add());
             return;
         }
-        if self.ext_adds.iter().any(|(adding, _)| *adding == id) {
+        if self.ext_adds.iter().any(|add| add.id == id) {
             return;
         }
         match crate::jobs::Job::spawn("extension add", crate::jobs::Start::Now, add) {
             Ok(job) => {
-                self.status = format!("Adding '{id}'\u{2026}");
-                self.ext_adds.push((id, job));
-                self.show_extension_adds();
+                let doing = if update { "Updating" } else { "Adding" };
+                self.status = format!("{doing} '{id}'\u{2026}");
+                self.ext_failures.remove(&id);
+                self.ext_adds.push(ExtensionAdd { id, update, job });
+                self.show_extension_states();
             }
-            Err(e) => self.finish_extension_add(&id, Err(e.to_string())),
+            Err(e) => self.finish_extension_add(&id, update, Err(e.to_string())),
         }
     }
 
@@ -303,37 +320,102 @@ impl App {
     pub fn drain_extension_adds(&mut self) -> bool {
         use crate::jobs::Poll;
         let mut ended = Vec::new();
-        self.ext_adds.retain(|(id, job)| match job.poll() {
+        self.ext_adds.retain(|add| match add.job.poll() {
             Poll::Pending => true,
             Poll::Done(outcome) => {
-                ended.push((id.clone(), outcome));
+                ended.push((add.id.clone(), add.update, outcome));
                 false
             }
             Poll::Died => {
-                ended.push((id.clone(), Err(String::from("it stopped unexpectedly"))));
+                let died = Err(String::from("it stopped unexpectedly"));
+                ended.push((add.id.clone(), add.update, died));
                 false
             }
         });
         if ended.is_empty() {
             return false;
         }
-        self.show_extension_adds();
-        for (id, outcome) in ended {
-            self.finish_extension_add(&id, outcome);
+        for (id, update, outcome) in ended {
+            self.finish_extension_add(&id, update, outcome);
         }
         true
     }
 
-    /// Mark the rows of the extensions being added.
-    fn show_extension_adds(&mut self) {
-        self.extensions
-            .set_adding(self.ext_adds.iter().map(|(id, _)| id.clone()).collect());
+    /// The installed extensions with a newer version on offer, and the line
+    /// that says so. Without versions to compare, another manifest is newer
+    /// unless it was here before the one that is.
+    fn extension_updates(&self) -> std::collections::BTreeMap<String, String> {
+        crate::mcp::catalog::relisted(&self.extensions_dir())
+            .into_iter()
+            .filter_map(|r| match (r.installed, r.listed) {
+                (Some(installed), Some(listed)) => {
+                    crate::update_check::is_newer(&listed, &installed)
+                        .then(|| (r.id, format!("Update {installed} to {listed}")))
+                }
+                (_, Some(listed)) if !r.had_before => Some((r.id, format!("Update to {listed}"))),
+                (_, None) if !r.had_before => Some((r.id, String::from("Update available"))),
+                _ => None,
+            })
+            .collect()
     }
 
-    /// Say how adding `id` went, and take it in when it is there.
-    fn finish_extension_add(&mut self, id: &str, outcome: Result<(), String>) {
+    /// Show on the rows what is being downloaded, what has an update, and what
+    /// went wrong (#3095).
+    pub(super) fn show_extension_states(&mut self) {
+        use crate::widgets::extensions::RowState;
+        let mut states = std::collections::BTreeMap::<String, RowState>::new();
+        for add in &self.ext_adds {
+            states.entry(add.id.clone()).or_default().downloading = true;
+        }
+        for (id, line) in &self.ext_updates {
+            states.entry(id.clone()).or_default().update = Some(line.clone());
+        }
+        for (id, why) in self.ext_programs.troubles() {
+            states.entry(id.to_string()).or_default().trouble =
+                Some(format!("Stopped: {why}. It starts again when used"));
+        }
+        // Later than a program's trouble: it is what the user did last.
+        for (id, line) in &self.ext_failures {
+            states.entry(id.clone()).or_default().trouble = Some(line.clone());
+        }
+        self.extensions.set_states(states);
+    }
+
+    /// Update the selected extension (its row's Update button).
+    pub(super) fn update_selected_extension(&mut self) {
+        if let Some(id) = self.extensions.selected_id().map(str::to_string) {
+            self.add_extension(id, true);
+        }
+    }
+
+    /// Extensions: Update All.
+    pub(super) fn update_extensions(&mut self) {
+        self.refresh_extensions();
+        let ids: Vec<String> = self.ext_updates.keys().cloned().collect();
+        self.set_sidebar_view(SidebarView::Extensions);
+        if ids.is_empty() {
+            self.status = String::from("Every extension croft installed is up to date");
+        }
+        if let Some(first) = ids.first() {
+            self.extensions.reveal(first);
+        }
+        for id in ids {
+            self.add_extension(id, true);
+        }
+    }
+
+    /// Say how adding or updating `id` went, and take it in when it is there.
+    fn finish_extension_add(&mut self, id: &str, update: bool, outcome: Result<(), String>) {
         if let Err(why) = outcome {
-            self.status = format!("Could not add '{id}': {why}");
+            let doing = if update { "update" } else { "add" };
+            self.status = format!("Could not {doing} '{id}': {why}");
+            (self.ext_failures).insert(id.to_string(), format!("Could not {doing}: {why}"));
+            self.show_extension_states();
+            return;
+        }
+        self.ext_failures.remove(id);
+        if update {
+            self.finish_extension_update(id);
             return;
         }
         // Adding is asking for it: a disabled state left from
@@ -386,6 +468,18 @@ impl App {
         self.report_unsaved_setting(saved);
     }
 
+    /// Take in the new version of `id`. Whether it is disabled stays as it is,
+    /// and what the old one was allowed to run is forgotten.
+    fn finish_extension_update(&mut self, id: &str) {
+        self.consented_extensions.remove(id);
+        self.applied_settings.mcp_consented.remove(id);
+        self.stop_program(id);
+        self.refresh_extensions();
+        // The ids are the same, so the refresh sees no change.
+        self.reload_lsp_extensions();
+        self.status = format!("Updated '{id}'");
+    }
+
     /// Uninstall the selected INSTALLED extension: delete its manifest from the
     /// user extensions dir so it drops back to AVAILABLE on refresh. Restricted
     /// to catalog-sourced ids — croft only removes what it added, never a
@@ -430,6 +524,11 @@ impl App {
     /// Perform the confirmed uninstall (the popup's Enter path). Removes the
     /// catalog/index-installed manifest and refreshes the panel.
     pub(super) fn perform_extension_uninstall(&mut self, id: &str) {
+        // An update that lands afterwards would bring it back.
+        if self.ext_adds.iter().any(|add| add.id == id) {
+            self.status = format!("'{id}' is being updated; uninstall it when that is done");
+            return;
+        }
         // Read before the manifest goes: a re-add of a newer version must
         // approve its tools afresh, like its consent below.
         let command_ids = crate::mcp::registry::command_ids_of_in_dir(&self.config_dir, id);
@@ -440,6 +539,7 @@ impl App {
         let seen = seen.as_ref().map(|(_, sha256)| sha256.as_str());
         match crate::mcp::catalog::uninstall_in(&self.extensions_dir(), id, seen) {
             Ok(()) => {
+                self.ext_failures.remove(id);
                 self.stop_program(id);
                 let mut saved =
                     crate::prefs::forget_mcp_tool_fingerprints_in(&self.config_dir, &command_ids);
@@ -2228,6 +2328,7 @@ impl App {
             Cmd::ShowRemote => self.set_sidebar_view(SidebarView::Remote),
             Cmd::ShowExtensions => self.set_sidebar_view(SidebarView::Extensions),
             Cmd::CompareExtensionsWithVscode => self.compare_extensions_with_vscode(),
+            Cmd::UpdateExtensions => self.update_extensions(),
             Cmd::ShowTesting => self.open_testing_view(),
             Cmd::CodeqlRunQuery => self.run_codeql_query(),
             Cmd::CodeqlRemoveDatabase => {

@@ -277,6 +277,12 @@ impl App {
                 self.drop_to_local_if_remote();
                 true
             }
+            // Cmd+K Cmd+Shift+X: Extensions: Update All, beside Cmd+Shift+X for
+            // the Extensions view. Must precede the Shift+X arm below.
+            KeyCode::Char(c) if shifted && plain && cmd_held && c.eq_ignore_ascii_case(&'x') => {
+                self.update_extensions();
+                true
+            }
             // Cmd+K Shift+X: close the other tabs of the focused group, as the
             // tab menu's Close Others and View: Close Other Editors in Group
             // do (#2072). The menu's old ⌥⌘T hint was iTerm2's New Tab and a
