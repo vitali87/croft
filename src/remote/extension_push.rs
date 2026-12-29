@@ -144,7 +144,9 @@ fn push_extensions(
         } else {
             bundle(id, &there.triple, only).and_then(|bytes| {
                 let lane = lane.get_or_insert_with(|| bulk::establish(host, socket, |_| {}));
-                let name = ship_there(&lane.lane, host, socket, &bytes)?;
+                let number = next_number(state_path, host, since_epoch())
+                    .context("not sent, as that could not be noted here")?;
+                let name = ship_there(&lane.lane, host, socket, &bytes, number)?;
                 note(state_path, host, id, |file| {
                     file.sending = Some(sha256.clone());
                 })
@@ -220,11 +222,38 @@ fn lock_host(state_path: &Path, host: &str, limit: Duration) -> std::io::Result<
     if let Some(dir) = state_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // A host's name can hold what a file's cannot.
+    crate::config_sync::lock_file_within(&host_file(state_path, host), limit)
+}
+
+/// The lock of `host`, whose name can hold what a file's cannot.
+fn host_file(state_path: &Path, host: &str) -> PathBuf {
     let host = host.to_ascii_lowercase();
     let name = &crate::net::sha256_hex(host.as_bytes())[..16];
-    let path = state_path.with_file_name(format!("extension-sync-{name}"));
-    crate::config_sync::lock_file_within(&path, limit)
+    state_path.with_file_name(format!("extension-sync-{name}"))
+}
+
+/// The number of the next bundle for `host`, higher than any before it: `now`,
+/// or the one after the last when the clock was set back. Kept before it is
+/// used. Its host's lock is held.
+fn next_number(state_path: &Path, host: &str, now: u128) -> std::io::Result<u128> {
+    let path = host_file(state_path, host).with_extension("last");
+    let last: Option<u128> = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text.trim().parse().map_err(std::io::Error::other)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let next = last.map_or(now, |last| now.max(last + 1));
+    crate::private_file::write_private_atomically(&path, next.to_string().as_bytes())
+        .map_err(std::io::Error::other)?;
+    Ok(next)
+}
+
+/// Microseconds, to number bundles by.
+fn since_epoch() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
 }
 
 /// What a remote says before anything is sent to it.
@@ -297,10 +326,15 @@ fn parse_remote(said: &str) -> Option<Remote> {
 }
 
 /// Ship `bundle` over `lane`, and say what it is called in the remote's home.
-fn ship_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]) -> Result<String> {
+fn ship_there(
+    lane: &bulk::BulkLane,
+    host: &str,
+    socket: &Path,
+    bundle: &[u8],
+    number: u128,
+) -> Result<String> {
     let local = scratch_file("extension", bundle)?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let name = bundle_name(&sender(), now.unwrap_or_default().as_micros());
+    let name = bundle_name(&sender(), number);
     let mut ship = ship_file_rsync_command(lane, socket, &local, &format!("{host}:{name}"));
     let limit = transfer_limit(lane, bundle.len());
     let shipped = run_quietly(&mut ship, limit).or_else(|rsync| {
@@ -338,10 +372,9 @@ fn sender() -> String {
     format!("from-{}-", &own[..16])
 }
 
-/// What the `at`th bundle from `sender` is called in the remote's home. It
-/// sends to a host one at a time, so the time is a number that only grows.
-fn bundle_name(sender: &str, at: u128) -> String {
-    format!(".cache/croft/{sender}{at}.croft-extension")
+/// What `sender` calls the bundle of this number in the remote's home.
+fn bundle_name(sender: &str, number: u128) -> String {
+    format!(".cache/croft/{sender}{number}.croft-extension")
 }
 
 /// What the remote runs to install the bundle shipped there as `name`.
@@ -558,6 +591,16 @@ mod tests {
         assert!(ship(4, "last").status().unwrap().success());
         assert!(!late.status().unwrap().success());
         assert_eq!(installed(), "slow\nnext\nlast\n");
+
+        // Nor does a clock that was set back in between change which is later.
+        let state = home.path().join("sync/state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        let older = next_number(&state, "box", 2_000_000).unwrap();
+        let newer = next_number(&state, "BOX", 1_000_000).unwrap();
+        let mut late = ship(older, "from the future");
+        assert!(ship(newer, "from the past").status().unwrap().success());
+        assert!(!late.status().unwrap().success());
+        assert!(installed().ends_with("last\nfrom the past\n"));
 
         // One that starts late, when the later bundle is there but its install
         // has yet to start, leaves that bundle be.
