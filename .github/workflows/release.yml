@@ -205,6 +205,9 @@ jobs:
 
   publish:
     name: publish the release
+    # On purpose: an extension that fails to build holds the whole release
+    # back, as one of croft's own targets does. One that lacks an archive would
+    # leave the index with nothing to list for that machine until the next.
     needs: [build, extensions]
     runs-on: ubuntu-latest
     permissions:
@@ -263,6 +266,9 @@ jobs:
           # The per-target .sha256 files are the only independent evidence,
           # so they are the input.
           cat ../staged/*/croft-*.sha256 ../staged/*/ext-*.sha256 > SHA256SUMS
+          # Written here, so its sum is made here too: the signature then covers
+          # the list, and nobody can swap it for one with other sums.
+          sha256sum extensions.json >> SHA256SUMS
           cat SHA256SUMS
           # `sha256sum -c` verifies the lines that ARE there; it cannot report
           # one that is missing. A leg whose .sha256 never arrived would ship
@@ -272,7 +278,7 @@ jobs:
           # duplicated sum plus one missing sum still counts right.
           fail=0
           files=0
-          for a in croft-*.tar.gz croft-*.cdx.json ext-*.tar.xz; do
+          for a in croft-*.tar.gz croft-*.cdx.json ext-*.tar.xz extensions.json; do
             files=$((files + 1))
             n=$(awk -v f="$a" '$2 == f || $2 == "*" f' SHA256SUMS | wc -l | tr -d ' ')
             if [ "$n" -ne 1 ]; then

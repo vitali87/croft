@@ -72,9 +72,22 @@ jobs:
       - name: Pack
         run: |
           set -euo pipefail
-          built="target/${{ matrix.target }}/release/examples"
-          file "$built/sqlite_tables"
-          python3 scripts/pack_extension.py extensions/sqlite "$built/sqlite_tables" \
+          program="target/${{ matrix.target }}/release/examples/sqlite_tables"
+          kind="$(file "$program")"
+          echo "$kind"
+          # Only two of the programs can run below, so each has to say here that
+          # it is for its machine. As in release.yml, a target without a line of
+          # its own fails (#551).
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl)  want='ELF 64-bit LSB.*x86-64' ;;
+            aarch64-unknown-linux-musl) want='ELF 64-bit LSB.*aarch64' ;;
+            x86_64-apple-darwin)        want='Mach-O 64-bit.*(x86_64|x86-64)' ;;
+            aarch64-apple-darwin)       want='Mach-O 64-bit.*arm64e?' ;;
+            *) echo "::error::no artifact-kind assertion for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          grep -qE "$want" <<< "${kind#*:}" \
+            || { echo "::error::not a program for ${{ matrix.target }}"; exit 1; }
+          python3 scripts/pack_extension.py extensions/sqlite "$program" \
             ${{ matrix.target }} dist
 
       # Asked as croft asks it, where this machine can run it.

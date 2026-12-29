@@ -168,11 +168,14 @@ Why a separate process, rather than loading code into croft:
   two packages have binaries.
 * `.github/workflows/extensions.yml` builds each one for every target and
   `scripts/pack_extension.py` packs it. The release workflow attaches the archives
-  to the GitHub release, their sums in the signed `SHA256SUMS`, with an
-  `extensions.json` that has each one's URL, size and sha256.
+  to the GitHub release, with an `extensions.json` that has each one's URL, size
+  and sha256. The signed `SHA256SUMS` has the sums of the archives and of that
+  file.
 * The index build in
-  [croft-extensions](https://codeberg.org/vitali87/croft-extensions) reads that
-  file and signs it with the rest of the index.
+  [croft-extensions](https://codeberg.org/vitali87/croft-extensions) signs what
+  that file says with the rest of the index. It has to check the signature of
+  `SHA256SUMS` first (docs/INSTALL.md has the command), and the sum of
+  `extensions.json` in it.
 
 ### The protocol
 
