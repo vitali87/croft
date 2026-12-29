@@ -524,6 +524,11 @@ impl App {
     /// Perform the confirmed uninstall (the popup's Enter path). Removes the
     /// catalog/index-installed manifest and refreshes the panel.
     pub(super) fn perform_extension_uninstall(&mut self, id: &str) {
+        // An update that lands afterwards would bring it back.
+        if self.ext_adds.iter().any(|add| add.id == id) {
+            self.status = format!("'{id}' is being updated; uninstall it when that is done");
+            return;
+        }
         // Read before the manifest goes: a re-add of a newer version must
         // approve its tools afresh, like its consent below.
         let command_ids = crate::mcp::registry::command_ids_of_in_dir(&self.config_dir, id);

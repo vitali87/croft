@@ -723,6 +723,13 @@ fn an_installed_extension_updates_from_its_row() {
     assert!(line(&app).is_some(), "it can be tried again");
 
     app.consented_extensions.insert("codeql".into());
+    let manifest = croft.join("extensions/codeql/extension.toml");
+    let under_way = Job::finished(Ok(()));
+    app.ext_adds.push(extension_add("codeql", true, under_way));
+    app.perform_extension_uninstall("codeql");
+    assert!(app.status.contains("is being updated"), "{}", app.status);
+    assert!(manifest.is_file());
+    app.ext_adds.clear();
     std::fs::write(
         croft.join("extensions/codeql/extension.toml"),
         versioned("1.0.0"),
