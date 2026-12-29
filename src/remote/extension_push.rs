@@ -299,10 +299,8 @@ fn parse_remote(said: &str) -> Option<Remote> {
 /// Ship `bundle` over `lane`, and say what it is called in the remote's home.
 fn ship_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]) -> Result<String> {
     let local = scratch_file("extension", bundle)?;
-    // The scratch file's name is its own, so two sends at once, from this croft
-    // or another, never write the same file there.
-    let own = local.file_name().unwrap_or_default().to_string_lossy();
-    let name = format!(".cache/croft/{}{own}.croft-extension", sender());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let name = bundle_name(&sender(), now.unwrap_or_default().as_micros());
     let mut ship = ship_file_rsync_command(lane, socket, &local, &format!("{host}:{name}"));
     let limit = transfer_limit(lane, bundle.len());
     let shipped = run_quietly(&mut ship, limit).or_else(|rsync| {
@@ -340,30 +338,41 @@ fn sender() -> String {
     format!("from-{}-", &own[..16])
 }
 
+/// What the `at`th bundle from `sender` is called in the remote's home. It
+/// sends to a host one at a time, so the time is a number that only grows.
+fn bundle_name(sender: &str, at: u128) -> String {
+    format!(".cache/croft/{sender}{at}.croft-extension")
+}
+
 /// What the remote runs to install the bundle shipped there as `name`.
 ///
 /// Its ssh may have been given up on: before it started, or while it ran. So
 /// that it can't undo a later one, each install first removes what `sender`
-/// shipped before, without which an earlier one that starts only now ends at
-/// once, and then waits for one that is running.
+/// shipped before it, without which an earlier one that starts only now ends
+/// at once, and then waits for one that is running. The lock names whoever
+/// runs, the installer itself too: it may go on when its shell is gone.
 fn install_script(sender: &str, name: &str) -> String {
     format!(
         r#"{REMOTE_CROFT}cd "$HOME" || exit 1
 mine={name} lock=.cache/croft/extension-install.lock
-for f in .cache/croft/{sender}*.croft-extension; do [ "$f" = "$mine" ] || rm -f "$f"; done
+at() {{ a=${{1#.cache/croft/{sender}}}; echo "${{a%.croft-extension}}"; }}
+for f in .cache/croft/{sender}*.croft-extension; do
+  [ "$(at "$f")" -lt "$(at "$mine")" ] 2>/dev/null && rm -f "$f"
+done
 n=0
 until mkdir "$lock" 2>/dev/null; do
   n=$((n + 1))
   if [ $n -gt {REMOTE_WAIT_SECS} ]; then
     rm -f "$mine"; echo 'another install is still running there' >&2; exit 1
   fi
-  p=$(cat "$lock/pid" 2>/dev/null)
-  if [ $n -gt 3 ] && ! kill -0 "${{p:-none}}" 2>/dev/null; then rm -rf "$lock"; fi
+  runs=
+  for p in $(cat "$lock/pid" 2>/dev/null); do kill -0 "$p" 2>/dev/null && runs=1; done
+  if [ $n -gt 3 ] && [ -z "$runs" ]; then rm -rf "$lock"; fi
   sleep 1
 done
 echo $$ > "$lock/pid"
 if [ -f "$mine" ]; then
-  croft extension install --keep-disabled "$HOME/$mine" & c=$!
+  sh -c 'echo $$ >> "$1"; exec croft extension install --keep-disabled "$2"' sh "$lock/pid" "$HOME/$mine" & c=$!
   (sleep {REMOTE_INSTALL_SECS}; kill -9 $c) </dev/null >/dev/null 2>&1 & w=$!
   wait $c; got=$?; kill $w 2>/dev/null
 else
@@ -524,8 +533,8 @@ mod tests {
             "croft",
             "read -r what < \"$4\"\n[ \"$what\" = slow ] && sleep 2\necho \"$what\" >> \"$HOME/installed\"\n",
         );
-        let ship = |name: &str, what: &str| {
-            let name = format!(".cache/croft/from-me-{name}.croft-extension");
+        let ship = |at: u128, what: &str| {
+            let name = bundle_name("from-me-", at);
             std::fs::write(home.path().join(&name), format!("{what}\n")).unwrap();
             let mut run = crate::proc::command("sh");
             run.arg("-c").arg(install_script("from-me-", &name));
@@ -534,25 +543,43 @@ mod tests {
         };
         let installed = || std::fs::read_to_string(home.path().join("installed")).unwrap();
 
-        let mut running = ship("1", "slow").spawn().unwrap();
+        let mut running = ship(1, "slow").spawn().unwrap();
         let started = home.path().join(".cache/croft/extension-install.lock/pid");
         while !started.exists() {
             thread::sleep(Duration::from_millis(10));
         }
         // It has to have opened its bundle, too, which the next one removes.
         thread::sleep(Duration::from_millis(500));
-        assert!(ship("2", "next").status().unwrap().success());
+        assert!(ship(2, "next").status().unwrap().success());
         assert!(running.wait().unwrap().success());
         assert_eq!(installed(), "slow\nnext\n");
 
-        let mut late = ship("3", "late");
-        assert!(ship("4", "last").status().unwrap().success());
+        let mut late = ship(3, "late");
+        assert!(ship(4, "last").status().unwrap().success());
         assert!(!late.status().unwrap().success());
         assert_eq!(installed(), "slow\nnext\nlast\n");
 
-        // A lock left by an install that was cut off is not waited for.
-        std::fs::create_dir(home.path().join(".cache/croft/extension-install.lock")).unwrap();
-        assert!(ship("5", "again").status().unwrap().success());
+        // One that starts late, when the later bundle is there but its install
+        // has yet to start, leaves that bundle be.
+        let mut late = ship(5, "early");
+        let mut last = ship(6, "last of all");
+        assert!(late.status().unwrap().success());
+        assert!(last.status().unwrap().success());
+        assert!(installed().ends_with("early\nlast of all\n"));
+
+        // An installer whose shell is gone is waited for until it ends; a lock
+        // nobody holds any more is not.
+        let lock = home.path().join(".cache/croft/extension-install.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let mut gone = crate::proc::command("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let mut installer = crate::proc::command("sleep").arg("5").spawn().unwrap();
+        let pids = format!("{}\n{}\n", gone.id(), installer.id());
+        std::fs::write(lock.join("pid"), pids).unwrap();
+        let mut next = ship(7, "again").spawn().unwrap();
+        installer.wait().unwrap();
+        assert!(installed().ends_with("last of all\n"), "it waited");
+        assert!(next.wait().unwrap().success());
         assert!(installed().ends_with("again\n"));
         let left = home.path().join(".cache/croft").read_dir().unwrap().count();
         assert_eq!(left, 0);
