@@ -21,14 +21,18 @@ use serde_json::json;
 use crate::ext_manifest::ExtensionManifest;
 use crate::ext_payload;
 use crate::ext_proto::{
-    self, GetLastPage, GetPage, INITIALIZE, Initialize, Initialized, LastPage, OpenTables,
-    TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TablePage, Tables,
+    self, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize, Initialized,
+    LastPage, OpenDocument, OpenTables, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TablePage,
+    Tables,
 };
 use crate::mcp::client::{request, response_result};
 use crate::mcp::transport::McpTransport;
 
 /// How long one request may take before the program is stopped.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest document croft lays out: that happens on the UI thread.
+const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// How often a waiting request looks whether it is still wanted.
 const WANTED_EVERY: Duration = Duration::from_millis(50);
@@ -155,6 +159,20 @@ impl Program {
         };
         self.ask(TABLES_LAST_PAGE, ask, unwanted)
             .map(|last: LastPage| last.page)
+    }
+
+    /// The file at `path` as Markdown.
+    pub fn open_document(&self, path: &Path, unwanted: &AtomicBool) -> Result<String, String> {
+        let path = path.to_path_buf();
+        let got: Document = self.ask(DOCUMENTS_OPEN, OpenDocument { path }, unwanted)?;
+        if got.markdown.len() > MAX_DOCUMENT_BYTES {
+            return Err(format!(
+                "it answered with {} MB of text, more than the {} MB croft shows",
+                got.markdown.len() / (1024 * 1024),
+                MAX_DOCUMENT_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(got.markdown)
     }
 
     fn ask<T: DeserializeOwned>(
@@ -333,7 +351,7 @@ impl Running {
 }
 
 /// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
-/// which opens `.tbl` files, and return the manifest it is installed with and
+/// which opens `.tbl` files as tables and `.dtx` ones as documents, and return the manifest it is installed with and
 /// the sha256 of its text.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn install_script_for_test(
@@ -355,7 +373,7 @@ pub fn install_script_for_test(
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn script_manifest_for_test(id: &str) -> String {
     format!(
-        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\n"
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\n"
     )
 }
 
@@ -399,6 +417,8 @@ mod tests {
         let first = pid(0);
         assert_eq!(pid(1), first, "the same process");
         assert_eq!(page(4).unwrap_err(), "no such page");
+        let why = program.open_document(Path::new("/f.dtx"), &WANTED);
+        assert!(why.unwrap_err().contains("cannot read"), "it is a page");
         assert_eq!(programs.troubles().count(), 0);
         assert_eq!(pid(2), first, "an error is only an answer");
         let why = page(13).unwrap_err();

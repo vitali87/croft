@@ -1196,11 +1196,14 @@ impl Editor {
         let Some(path) = self.path.as_ref().cloned() else {
             return Ok(());
         };
-        // An extension's tables come from its program, not from this file's
-        // bytes: the app asks for them again, and the tab shows the old ones
-        // until they land.
-        if let Some(program) = self.sheet.as_mut().and_then(|s| s.program.as_mut()) {
-            program.stale = true;
+        // An extension's tables and documents come from its program, not from
+        // this file's bytes: the app asks for them again, and the tab shows the
+        // old ones until they land.
+        let tables = self.sheet.as_mut().and_then(|s| s.program.as_mut());
+        let document = (self.markdown_preview.as_mut()).and_then(|md| md.program.as_mut());
+        let stale = (tables.map(|p| &mut p.stale)).or(document.map(|p| &mut p.stale));
+        if let Some(stale) = stale {
+            *stale = true;
             self.disk_stamp = self.current_disk_stamp(&path);
             return Ok(());
         }

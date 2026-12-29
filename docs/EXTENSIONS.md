@@ -153,13 +153,16 @@ Why a separate process, rather than loading code into croft:
 * **Tables:** a program that names file extensions in `tables` is offered for
   those files in the Explorer's menu and the Command Palette, and croft shows
   what it reads in the grid that SQLite files use.
+* **Documents:** the same for the file extensions in `documents`, which croft
+  shows as formatted text, as it does a Word file.
 * **Old versions:** an upgrade deletes the folder of the version it replaced. If
   a croft still runs a program from it, it goes the next time the new version
   starts.
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the SQLite extension, for every target (below).
-* **Not yet:** the other views, and an extension in the index that brings a
+* **Not yet:** trees, diagnostics, status lines and progress, pictures in a
+  document, and an extension in the index that brings a
   program.
 
 ### Where extensions are built
@@ -206,13 +209,14 @@ program's whole `main`. In any language it is this:
 | `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label` and `error` |
 | `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more` |
 | `tables/last_page` | `path`, `table` | `page` |
+| `documents/open` | `path` | `markdown`, at most 4 MiB |
 
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
 
 **An extension describes what to show; croft owns how it looks,** so themes,
-shortcuts and accessibility stay consistent (tenets 5 and 6). Trees, documents,
-diagnostics, status lines and progress will be added the same way.
+shortcuts and accessibility stay consistent (tenets 5 and 6). Trees, diagnostics,
+status lines and progress will be added the same way.
 
 ### Try a program of your own
 

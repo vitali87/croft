@@ -1394,6 +1394,7 @@ impl Editor {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
+            program: None,
             media: true,
             source_map: Vec::new(),
             row_of_line: Vec::new(),
@@ -1493,6 +1494,32 @@ impl Editor {
             crate::paths::doc_images_scratch_dir().ok()
         })
         .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
+        self.show_document(path, md, scratch.as_deref());
+        Ok(())
+    }
+
+    /// Show what an extension's `program` read from `path` (#3095). In a tab
+    /// that shows it already, the reader stays where they are.
+    pub fn show_program_document(
+        &mut self,
+        path: &Path,
+        markdown: String,
+        program: crate::markdown::DocumentProgram,
+    ) {
+        let there = self.markdown_preview.as_ref();
+        let scroll = there
+            .filter(|md| md.program.is_some() && md.doc_path.as_deref() == Some(path))
+            .map_or(0, |md| md.scroll);
+        // Its text names no picture of ours: none is looked up.
+        self.show_document(path, markdown, None);
+        if let Some(md) = self.markdown_preview.as_mut() {
+            md.program = Some(program);
+            md.scroll = scroll;
+        }
+    }
+
+    /// Show `md` as the document at `path`, its pictures being under `pictures`.
+    fn show_document(&mut self, path: &Path, md: String, pictures: Option<&Path>) {
         let width = self.preview_table_width();
         let allow_inline_images = !self.cell_images;
         let (lines, images, _, _, links, has_tables) =
@@ -1500,7 +1527,7 @@ impl Editor {
                 &md,
                 self.theme,
                 &mut self.registry,
-                scratch.as_deref().filter(|_| allow_inline_images),
+                pictures.filter(|_| allow_inline_images),
                 crate::markdown::BlockOutputs::new(),
                 width.map(usize::from),
             );
@@ -1525,6 +1552,7 @@ impl Editor {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
+            program: None,
             media: false,
             source_map: Vec::new(),
             row_of_line: Vec::new(),
@@ -1537,7 +1565,6 @@ impl Editor {
             built_inline_images: allow_inline_images,
         });
         self.status = format!("Opened document {}", path.display());
-        Ok(())
     }
 
     /// Archive browser (#179): list the members read-only; Enter
@@ -2925,7 +2952,7 @@ impl Editor {
 
     /// Re-render a preview when table fit width or inline-image capability
     /// changes (#1056, #970), keeping side-preview and docx/media sources intact.
-    fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
+    pub(super) fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
         let Some(md) = self.markdown_preview.as_ref() else {
             return;
         };
@@ -2939,7 +2966,9 @@ impl Editor {
                 }
                 return;
             };
-            let scratch = if is_media {
+            let scratch = if md.program.is_some() {
+                None
+            } else if is_media {
                 crate::paths::media_scratch_dir().ok()
             } else {
                 crate::paths::doc_images_scratch_dir().ok()
@@ -3038,6 +3067,11 @@ impl Editor {
     /// Markdown: Toggle Preview (Cmd/Ctrl+Shift+V). Returns false when the
     /// active tab is not a Markdown text buffer (the caller reports why).
     pub fn toggle_markdown_preview(&mut self) -> bool {
+        // A Word, media or extension document has an empty stub for its text:
+        // shown as the source, a save would write that over the file.
+        if (self.markdown_preview.as_ref()).is_some_and(|md| md.doc_path.is_some()) {
+            return false;
+        }
         self.commit_notebook_edit();
         if let Some(md) = self.markdown_preview.take() {
             // Back to the source where the preview was (#619).
@@ -3101,6 +3135,7 @@ impl Editor {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: None,
+            program: None,
             media: false,
             source_map,
             row_of_line: Vec::new(),
@@ -3362,6 +3397,7 @@ impl Editor {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: None,
+            program: None,
             media: false,
             source_map: Vec::new(),
             row_of_line: Vec::new(),

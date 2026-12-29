@@ -161,29 +161,45 @@ pub struct ContributedViewer {
     pub extensions: Vec<String>,
     pub provision: Option<crate::lsp::install::Provision>,
     /// Set when it is the extension's own program (#3095), which opens the
-    /// file as tables in croft's grid instead of running in a pane.
+    /// file in croft instead of running in a pane: as a document if `id` is
+    /// [`DOCUMENT_VIEWER`], and as tables otherwise.
     pub program: Option<ExtensionManifest>,
     /// As in [`ResolvedCommand`].
     pub manifest_sha256: String,
 }
 
-/// The id of the viewer an extension's program is, beside its `[[viewers]]`.
-const PROGRAM_VIEWER: &str = "tables";
+/// The ids of the viewers an extension's program is, beside its `[[viewers]]`.
+const TABLE_VIEWER: &str = "tables";
+pub const DOCUMENT_VIEWER: &str = "documents";
 
-/// The viewer `m`'s own program is, `sha256` being its manifest's, if it opens files as tables.
-fn program_viewer(m: &ExtensionManifest, sha256: &str) -> Option<ContributedViewer> {
-    let runtime = m.runtime.as_ref().filter(|r| !r.tables.is_empty())?;
-    Some(ContributedViewer {
+/// The viewers `m`'s own program is, `sha256` being its manifest's: one for the
+/// files it opens as tables and one for those it opens as documents.
+fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer> {
+    let Some(runtime) = &m.runtime else {
+        return Vec::new();
+    };
+    let kinds = [
+        (TABLE_VIEWER, &runtime.tables),
+        (DOCUMENT_VIEWER, &runtime.documents),
+    ];
+    let both = kinds.iter().all(|(_, opens)| !opens.is_empty());
+    let opened = kinds.into_iter().filter(|(_, opens)| !opens.is_empty());
+    let viewer = |(id, opens): (&str, &Vec<String>)| ContributedViewer {
         ext_id: m.id.clone(),
-        id: String::from(PROGRAM_VIEWER),
-        label: format!("Open with {}", m.name),
+        id: String::from(id),
+        // The palette lists both.
+        label: match id {
+            DOCUMENT_VIEWER if both => format!("Open with {} as a document", m.name),
+            _ => format!("Open with {}", m.name),
+        },
         command: runtime.program.clone(),
         args: vec![String::from("{file}")],
-        extensions: runtime.tables.iter().map(|e| e.to_lowercase()).collect(),
+        extensions: opens.iter().map(|e| e.to_lowercase()).collect(),
         provision: None,
         program: Some(m.clone()),
         manifest_sha256: sha256.to_string(),
-    })
+    };
+    opened.map(viewer).collect()
 }
 
 impl ContributedViewer {
@@ -231,7 +247,7 @@ fn viewers_in(sources: &[String], disabled: &BTreeSet<String>) -> Vec<Contribute
         .filter(|(_, m)| !m.viewers.is_empty() || m.runtime.is_some())
         .flat_map(|(s, m)| {
             let sha256 = crate::net::sha256_hex(s.as_bytes());
-            let program = program_viewer(&m, &sha256);
+            let program = program_viewers(&m, &sha256);
             let ext_id = m.id;
             let panes = m.viewers.into_iter().map(move |v| ContributedViewer {
                 ext_id: ext_id.clone(),
@@ -392,7 +408,10 @@ pub fn all_it_runs_in_dir(config_dir: &Path, sha256: &str, store: &Path) -> Vec<
         };
         line(&program, args, v.provision.as_ref())
     });
-    servers.chain(viewers).collect()
+    let mut all: Vec<String> = servers.chain(viewers).collect();
+    // A program that opens files as tables and as documents is one program.
+    all.dedup();
+    all
 }
 
 /// Resolve a palette command id to its server and tool, reading the
@@ -637,7 +656,7 @@ tool = "t"
     }
 
     /// #3095: an extension's program is offered for the files it reads, and
-    /// one that opens no tables is not a viewer.
+    /// one that opens none is not a viewer.
     #[test]
     fn an_extensions_program_is_a_viewer_of_its_files() {
         let toml = crate::ext_host::script_manifest_for_test("lite");
@@ -649,6 +668,8 @@ tool = "t"
             ("lite/tables", "Open with Tables")
         );
         assert_eq!(v.program.unwrap().id, "lite");
+        let v = viewer_for_path_in(std::slice::from_ref(&toml), &none, Path::new("/tmp/a.dtx"));
+        assert_eq!(v.unwrap().key(), "lite/documents");
         let silent = toml.replace("tables = [\"tbl\"]\n", "");
         assert!(viewer_for_path_in(&[silent], &none, Path::new("/tmp/a.tbl")).is_none());
     }

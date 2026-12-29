@@ -3,12 +3,12 @@
 
 use std::path::Path;
 
-use croft_software_formats::ext_proto::{Table, TablePage, TableSource, Tables, serve};
+use croft_software_formats::ext_proto::{FileSource, Table, TablePage, Tables, serve};
 use croft_software_formats::sqlite_view::{self, ROW_CAP};
 
 struct Sqlite;
 
-impl TableSource for Sqlite {
+impl FileSource for Sqlite {
     fn open(&mut self, path: &Path) -> Result<Tables, String> {
         let view = sqlite_view::open_database(path)?;
         let tables = view
