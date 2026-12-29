@@ -1,5 +1,6 @@
-//! Files an extension's program shows as tables (#3095): asking it for them
-//! off the main loop, and putting its answers in the grid.
+//! Files an extension's program shows as tables or documents (#3095): asking it
+//! for them off the main loop, and putting its answers in the grid or the
+//! document view.
 //!
 //! Each tab has at most one question out. Asking another lets the earlier one
 //! go, which stops the program if it was busy with it.
@@ -13,7 +14,8 @@ use crate::app::viewers::{sheet_follow_cursor, sheet_visible_rows};
 use crate::ext_host::Program;
 use crate::ext_proto::{TablePage, Tables};
 use crate::jobs::{Job, Poll, Start};
-use crate::mcp::registry::ContributedViewer;
+use crate::markdown::DocumentProgram;
+use crate::mcp::registry::{ContributedViewer, DOCUMENT_VIEWER};
 use crate::sheet::{SheetKind, SheetView, TableProgram};
 use crate::widgets::editor::Editor;
 
@@ -34,8 +36,11 @@ pub(super) struct TableAsk {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Want {
-    /// Show the file, in a tab of its own.
+    /// Show the file's tables, in a tab of its own.
     Open,
+    /// Show the file as a document: in a tab of its own, or `again` in the one
+    /// that shows it, because the file changed.
+    Document { again: bool },
     /// The file changed: read it again, `table` at `page` too. The cursor stays
     /// unless the reader asked to `land` elsewhere.
     Again {
@@ -69,9 +74,16 @@ pub(super) enum Got {
     /// The file, and the page a reload asked for beside it.
     Tables(Tables, Option<(usize, TablePage)>),
     Page(usize, TablePage),
+    /// Its Markdown.
+    Document(String),
 }
 
 impl Want {
+    /// The file's stamp, as a tab that shows it this way takes it.
+    fn stamp(&self, path: &Path) -> Option<(SystemTime, u64)> {
+        Editor::disk_stamp_with_wal(path, !matches!(self, Want::Document { .. }))
+    }
+
     /// Ask `program`, on a job's thread.
     fn ask(&self, program: &Program, path: &Path, unwanted: &AtomicBool) -> Result<Got, String> {
         let last = |table: &str| {
@@ -82,6 +94,7 @@ impl Want {
             Want::Open => program
                 .open_tables(path, unwanted)
                 .map(|tables| Got::Tables(tables, None)),
+            Want::Document { .. } => program.open_document(path, unwanted).map(Got::Document),
             Want::Again { table, page, .. } => {
                 let tables = program.open_tables(path, unwanted)?;
                 if *page == Target::At(0) || !tables.tables.iter().any(|t| t.name == *table) {
@@ -121,7 +134,12 @@ impl App {
             return;
         }
         let key = viewer.key();
-        let is_open = |a: &TableAsk| a.want == Want::Open && a.path == path;
+        let want = match viewer.id.as_str() {
+            DOCUMENT_VIEWER => Want::Document { again: false },
+            _ => Want::Open,
+        };
+        let opens = |w: &Want| matches!(w, Want::Open | Want::Document { again: false });
+        let is_open = |a: &TableAsk| opens(&a.want) && a.path == path;
         // The same choice made again while it is being answered.
         if self.table_asks.iter().any(|a| is_open(a) && a.key == key) {
             return;
@@ -132,7 +150,7 @@ impl App {
             viewer.label,
             self.status_path(path)
         );
-        self.ask_program(viewer, path, Want::Open, next_id(), None);
+        self.ask_program(viewer, path, want, next_id(), None);
     }
 
     fn has_unsaved_tab(&self, path: &Path) -> bool {
@@ -239,7 +257,7 @@ impl App {
         let program = self
             .ext_programs
             .of(manifest, &viewer.manifest_sha256, approval.clone());
-        let stamp = Editor::disk_stamp_with_wal(path, true);
+        let stamp = want.stamp(path);
         let (file, asked) = (path.to_path_buf(), want.clone());
         let job = Job::spawn_stoppable("ext-tables", Start::Now, move |unwanted| {
             asked.ask(&program, &file, unwanted)
@@ -278,6 +296,7 @@ impl App {
             }
         }
         self.ask_about_changed_files();
+        self.ask_about_changed_documents();
         if changed {
             self.show_extension_states();
         }
@@ -301,6 +320,21 @@ impl App {
                 }
                 self.status = format!("Opened {} ({key})", self.status_path(path));
                 self.editor.status.clone_from(&self.status);
+            }
+            (Want::Document { again: false }, Got::Document(markdown)) => {
+                if self.has_unsaved_tab(path) {
+                    return Err(String::from("it has unsaved changes now; save it first"));
+                }
+                self.editor
+                    .open_document(path, markdown, document_of(ask))
+                    .map_err(|e| e.to_string())?;
+                self.status = format!("Opened {} ({key})", self.status_path(path));
+                self.editor.status.clone_from(&self.status);
+            }
+            (Want::Document { again: true }, Got::Document(markdown)) => {
+                if let Some(tab) = self.tab_waiting_for(ask.id) {
+                    tab.show_program_document(path, markdown, document_of(ask));
+                }
             }
             (Want::Again { table, land, .. }, Got::Tables(tables, page)) => {
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
@@ -347,9 +381,33 @@ impl App {
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
             .find(|e| {
-                let program = e.sheet.as_ref().and_then(|s| s.program.as_ref());
-                program.is_some_and(|p| p.waiting == Some(id))
+                let tables = e.sheet.as_ref().and_then(|s| s.program.as_ref());
+                let document = (e.markdown_preview.as_ref()).and_then(|md| md.program.as_ref());
+                let waiting = (tables.map(|p| p.waiting)).or(document.map(|p| p.waiting));
+                waiting == Some(Some(id))
             })
+    }
+
+    /// Ask again for the document of every tab whose file changed on disk.
+    fn ask_about_changed_documents(&mut self) {
+        let tabs = (self.editor_layout.all_groups_mut(&mut self.editor))
+            .flat_map(|g| g.editors.iter_mut());
+        let changed: Vec<_> = tabs
+            .filter_map(|tab| {
+                let path = tab.path.clone()?;
+                let program = tab.markdown_preview.as_mut()?.program.as_mut()?;
+                std::mem::take(&mut program.stale).then(|| {
+                    let id = next_id();
+                    let before = program.waiting.replace(id);
+                    (path, program.clone(), id, before)
+                })
+            })
+            .collect();
+        for (path, program, id, before) in changed {
+            self.table_asks.retain(|a| Some(a.id) != before);
+            let want = Want::Document { again: true };
+            self.ask_viewer(&program.key, &path, want, id, &program.approval);
+        }
     }
 
     /// Ask again for the tables of every tab whose file changed on disk.
@@ -400,6 +458,17 @@ impl App {
 
 fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {
     tab.sheet.as_mut()?.program.as_mut()
+}
+
+/// What the tab with the answer to `ask` keeps about it. Written while it was
+/// read, the file is read once more.
+fn document_of(ask: &TableAsk) -> DocumentProgram {
+    DocumentProgram {
+        key: ask.key.clone(),
+        approval: ask.approval.clone(),
+        stale: ask.want.stamp(&ask.path) != ask.stamp,
+        waiting: None,
+    }
 }
 
 /// The answer to `ask` as a view.

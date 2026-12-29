@@ -1597,6 +1597,18 @@ impl EditorTabs {
         Ok(())
     }
 
+    /// [`Self::open_tables`] for a document (#3095).
+    pub fn open_document(
+        &mut self,
+        path: &Path,
+        markdown: String,
+        program: crate::markdown::DocumentProgram,
+    ) -> Result<()> {
+        self.open_pinned_with(path, |_, _| Ok(()))?;
+        self.editors[self.active].show_program_document(path, markdown, program);
+        Ok(())
+    }
+
     pub(super) fn open_pinned_with(
         &mut self,
         path: &Path,

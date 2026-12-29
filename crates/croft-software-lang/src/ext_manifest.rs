@@ -161,6 +161,9 @@ pub struct RuntimeDecl {
     /// over [`crate::ext_proto`]'s `tables/` requests.
     #[serde(default)]
     pub tables: Vec<String>,
+    /// The ones it opens as formatted text, over `documents/open`.
+    #[serde(default)]
+    pub documents: Vec<String>,
 }
 
 /// The first `api_version` whose manifests may name a program to run.

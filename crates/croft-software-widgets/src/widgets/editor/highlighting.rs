@@ -39,6 +39,7 @@ impl Editor {
         if let Some(doc) = self
             .markdown_preview
             .as_ref()
+            .filter(|md| md.program.is_none())
             .and_then(|md| md.doc_path.clone())
         {
             let is_media = self.markdown_preview.as_ref().is_some_and(|md| md.media);
@@ -56,6 +57,8 @@ impl Editor {
             if rebuilt && let Some(md) = self.markdown_preview.as_mut() {
                 md.scroll = scroll;
             }
+        } else if let Some(md) = (self.markdown_preview.as_ref()).filter(|m| m.program.is_some()) {
+            self.refit_markdown_preview_layout(md.built_width);
         } else if self.markdown_preview.as_ref().is_some_and(|md| md.notebook) {
             self.rebuild_notebook_preview();
         } else if self.markdown_preview.is_some() {

@@ -11,8 +11,8 @@
 //! request is cancelled.
 //!
 //! A program says what to show and croft draws it, with the user's theme and
-//! shortcuts. So far it can show tables: it implements [`TableSource`] and
-//! hands it to [`serve`]. docs/EXTENSIONS.md has the messages for programs not
+//! shortcuts. So far it can show tables and documents: it implements
+//! [`FileSource`] and hands it to [`serve`]. docs/EXTENSIONS.md has the messages for programs not
 //! written in Rust.
 
 use std::io::{BufRead, Write};
@@ -29,6 +29,7 @@ pub const INITIALIZE: &str = "initialize";
 pub const TABLES_OPEN: &str = "tables/open";
 pub const TABLES_PAGE: &str = "tables/page";
 pub const TABLES_LAST_PAGE: &str = "tables/last_page";
+pub const DOCUMENTS_OPEN: &str = "documents/open";
 
 /// The params of [`INITIALIZE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,20 +105,46 @@ pub struct TablePage {
     pub more: bool,
 }
 
-/// A program that shows files as tables. An error is the message the reader
-/// gets.
-pub trait TableSource {
-    fn open(&mut self, path: &Path) -> Result<Tables, String>;
-    fn page(&mut self, path: &Path, table: &str, page: usize) -> Result<TablePage, String>;
-    fn last_page(&mut self, path: &Path, table: &str) -> Result<usize, String>;
+/// The params of [`DOCUMENTS_OPEN`], answered with a [`Document`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDocument {
+    pub path: PathBuf,
 }
+
+/// A file as text to read, formatted with Markdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Document {
+    pub markdown: String,
+}
+
+/// What a program can show files as; it has the methods for what its manifest
+/// says. An error is the message the reader gets.
+pub trait FileSource {
+    fn open(&mut self, _path: &Path) -> Result<Tables, String> {
+        Err(String::from(NO_TABLES))
+    }
+
+    fn page(&mut self, _path: &Path, _table: &str, _page: usize) -> Result<TablePage, String> {
+        Err(String::from(NO_TABLES))
+    }
+
+    fn last_page(&mut self, _path: &Path, _table: &str) -> Result<usize, String> {
+        Err(String::from(NO_TABLES))
+    }
+
+    fn document(&mut self, _path: &Path) -> Result<Document, String> {
+        Err(String::from("this extension shows no documents"))
+    }
+}
+
+const NO_TABLES: &str = "this extension shows no tables";
 
 /// Answer croft's requests until it closes `input`: a program's whole `main`,
 /// with its stdin and stdout.
 pub fn serve(
     input: impl BufRead,
     mut output: impl Write,
-    source: &mut impl TableSource,
+    source: &mut impl FileSource,
 ) -> std::io::Result<()> {
     for line in input.lines() {
         let line = line?;
@@ -149,7 +176,7 @@ const FAILED: i64 = -32000;
 fn answer(
     method: &str,
     params: &Value,
-    source: &mut impl TableSource,
+    source: &mut impl FileSource,
 ) -> Result<Value, (i64, String)> {
     let failed = |why| (FAILED, why);
     let result = match method {
@@ -171,6 +198,10 @@ fn answer(
             let page = source.last_page(&ask.path, &ask.table).map_err(failed)?;
             json!(LastPage { page })
         }
+        DOCUMENTS_OPEN => {
+            let ask: OpenDocument = read(params)?;
+            json!(source.document(&ask.path).map_err(failed)?)
+        }
         _ => return Err((METHOD_NOT_FOUND, format!("unknown request {method:?}"))),
     };
     Ok(result)
@@ -186,7 +217,7 @@ mod tests {
 
     struct OneTable;
 
-    impl TableSource for OneTable {
+    impl FileSource for OneTable {
         fn open(&mut self, path: &Path) -> Result<Tables, String> {
             if path != Path::new("/data/a.tbl") {
                 return Err(String::from("not a table"));
@@ -215,6 +246,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_document_is_its_markdown() {
+        struct Notes;
+        impl FileSource for Notes {
+            fn document(&mut self, path: &Path) -> Result<Document, String> {
+                let markdown = format!("# {}", path.display());
+                Ok(Document { markdown })
+            }
+        }
+        let asked =
+            r#"{"jsonrpc":"2.0","id":1,"method":"documents/open","params":{"path":"/data/a"}}"#;
+        let mut out = Vec::new();
+        serve(asked.as_bytes(), &mut out, &mut Notes).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"], json!({ "markdown": "# /data/a" }));
+    }
+
     /// The wire format is what programs in other languages are written
     /// against, so the exact JSON is asserted.
     #[test]
@@ -229,6 +277,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":5,"method":"tables/last_page","params":{"path":"/data/a.tbl","table":"fruit"}}"#,
             r#"{"jsonrpc":"2.0","id":6,"method":"tables/page","params":{}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"trees/open","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"documents/open","params":{"path":"/data/a.txt"}}"#,
         ]
         .join("\n");
         let mut out = Vec::new();
@@ -238,7 +287,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(replies.len(), 7, "{replies:#?}");
+        assert_eq!(replies.len(), 8, "{replies:#?}");
         assert_eq!(replies[0]["result"], json!({ "protocol": 2 }));
         assert_eq!(
             replies[1]["result"],
@@ -254,6 +303,8 @@ mod tests {
         assert_eq!(replies[4]["result"], json!({ "page": 1 }));
         assert_eq!(replies[5]["error"]["code"], INVALID_PARAMS);
         assert_eq!(replies[6]["error"]["code"], METHOD_NOT_FOUND);
+        let why = &replies[7]["error"]["message"];
+        assert_eq!(*why, "this extension shows no documents");
         for (i, reply) in replies.iter().enumerate() {
             assert_eq!(reply["id"], i + 1);
         }

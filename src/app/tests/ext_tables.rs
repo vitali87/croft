@@ -16,10 +16,12 @@ while read -r ask; do
   case "$ask" in
     *initialize*) answer='{"protocol":2}';;
     *tables/open*) answer="{\"page_rows\":2,\"tables\":[{\"name\":\"lines\",\"first\":$(shown 0)}]}";;
+    *documents/open*) text=$(sed 's/$/\\n\\n/' "$file" | tr -d '\n')
+      answer="{\"markdown\":\"**Notes**\n\n$text\"}";;
     *tables/last_page*) answer="{\"page\":$((($(count) - 1) / 2))}";;
     *) answer=$(shown "$n");;
   esac
-  echo "{\"id\":$id,\"result\":$answer}"
+  printf '%s\n' "{\"id\":$id,\"result\":$answer}"
 done
 "#;
 
@@ -471,4 +473,53 @@ fn a_program_that_cannot_answer_leaves_the_tabs_alone() {
     open(&mut app, &file);
     assert!(app.status.contains("not fully installed"), "{}", app.status);
     assert!(app.input_prompt.is_none(), "nothing to allow");
+}
+
+/// A program shows a file as a document too: rendered, read-only, read again in
+/// place when the file changes, and laid out again from its text, not the
+/// file, when the theme does.
+#[test]
+fn a_program_opens_a_file_as_a_document() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let file = tmp.path().join("notes.dtx");
+    let lines = |n: usize| (0..n).map(|i| format!("line {i}\n")).collect::<String>();
+    std::fs::write(&file, lines(40)).unwrap();
+    open(&mut app, &file);
+    settle(&mut app);
+    let text = |app: &App| -> Vec<String> {
+        let md = app.editor.markdown_preview.as_ref().expect("a document");
+        md.lines.iter().map(|l| l.to_string()).collect()
+    };
+    let has = |app: &App, line: &str| text(app).iter().any(|l| l.trim() == line);
+    assert_eq!(app.editor.path.as_ref(), Some(&file));
+    assert!(
+        has(&app, "Notes") && has(&app, "line 39"),
+        "{:?}",
+        text(&app)
+    );
+    assert!(!has(&app, "**Notes**"), "rendered, not its source");
+    assert!(app.editor.has_non_text_view(), "read-only");
+
+    app.editor.markdown_preview.as_mut().unwrap().scroll = 7;
+    std::fs::write(&file, lines(50)).unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    assert!(
+        has(&app, "line 39"),
+        "the old one until the new one is here"
+    );
+    app.drain_table_asks();
+    settle(&mut app);
+    assert!(has(&app, "line 49"));
+    assert_eq!(app.editor.markdown_preview.as_ref().unwrap().scroll, 7);
+
+    let before = text(&app);
+    let style = |app: &App| app.editor.markdown_preview.as_ref().unwrap().lines[0].clone();
+    let old = style(&app);
+    app.apply_theme(match app.theme {
+        crate::theme::Theme::BLACK => crate::theme::Theme::DARK_BLUE,
+        _ => crate::theme::Theme::BLACK,
+    });
+    assert_eq!(text(&app), before);
+    assert_ne!(style(&app), old, "in the new colours");
 }
