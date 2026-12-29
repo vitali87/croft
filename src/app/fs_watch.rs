@@ -370,6 +370,11 @@ impl FsWatch {
         }
     }
 
+    #[cfg(test)]
+    pub fn watcher_installed(&self) -> bool {
+        self._watcher.is_some()
+    }
+
     pub fn try_install_watcher(&mut self) -> bool {
         let Some(rx) = self.init_rx.as_ref() else {
             return false;

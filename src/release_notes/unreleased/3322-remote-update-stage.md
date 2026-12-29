@@ -1,0 +1,1 @@
+fix: While a remote updates in the background, its status bar says what the update is doing and for how many minutes. The note about an old client says when it is your own window, and goes away once nobody runs one (#3322).

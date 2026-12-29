@@ -44,6 +44,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.drain_codeql_variant_export",
     "app.drain_codeql_queries",
     "app.drain_search_results",
+    "app.poll_search_refresh",
     "app.poll_log_index",
     "app.refresh_remote_if_config_changed",
     "app.drain_remote_pulls",

@@ -122,7 +122,7 @@ fn tick_background_results(app: &mut App) -> bool {
         | app.drain_codeql_variant_results()
         | app.drain_codeql_variant_export()
         | app.drain_codeql_queries();
-    let search_changed = app.drain_search_results();
+    let search_changed = app.drain_search_results() | app.poll_search_refresh();
     let log_index_changed = app.poll_log_index();
     let remote_changed = app.refresh_remote_if_config_changed();
     let pulls_changed = app.drain_remote_pulls() | app.drain_relay_copies();

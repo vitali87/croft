@@ -46,6 +46,7 @@ pub use walk::path_in_vcs_store;
 pub use walk::search_workspace;
 pub use walk::search_workspace_streaming_filtered;
 use walk::*;
+pub use worker::FileSearch;
 pub use worker::SearchEvent;
 pub use worker::SearchRequest;
 pub use worker::search_worker_loop;

@@ -677,6 +677,29 @@ impl App {
             || self.staged_status == UpdateStatus::InProgress
     }
 
+    /// What a remote's own update is doing and for how long, for the pill:
+    /// `: sending it (3 min)`. A build on the machine it comes from takes
+    /// minutes, which looked like nothing at all (#3322).
+    pub(super) fn update_stage_label(&self) -> String {
+        if self.update_status != UpdateStatus::InProgress {
+            return String::new();
+        }
+        let Some(watch) = self.update_watch.as_ref() else {
+            return String::new();
+        };
+        let stage = match watch.stage() {
+            stage if stage.is_empty() => stage,
+            stage => format!(": {stage}"),
+        };
+        let minutes = self
+            .update_spinner_start
+            .map_or(0, |start| start.elapsed().as_secs() / 60);
+        match minutes {
+            0 => stage,
+            _ => format!("{stage} ({minutes} min)"),
+        }
+    }
+
     /// Arm the rebuild hint when the drift probe's verdict lands. The probe
     /// is dropped either way — it only ever answers once.
     pub(super) fn poll_drift_probe(&mut self) -> bool {

@@ -221,6 +221,8 @@ fn linux_keys(hint: &str) -> Vec<Result<Vec<KeyEvent>, String>> {
 fn unpressed_f1_row(group: &str, hint: &str) -> Option<&'static str> {
     if group.starts_with("Editor: vim mode") {
         Some("vim mode's keys (a capital means Shift there); the ledger has no vim context")
+    } else if group == "If a shortcut does something else" {
+        Some("what to do about a shortcut, not one")
     } else if hint.contains("lick") || hint.contains("Drag") {
         Some("a mouse gesture")
     } else if matches!(hint, "Type" | "Any key") {

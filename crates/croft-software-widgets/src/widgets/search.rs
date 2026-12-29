@@ -49,6 +49,8 @@ pub struct SearchPanel {
     pub(super) unsorted_from: Option<usize>,
     /// The pointer moved onto the results during this run and is still there.
     pub(super) pointed: bool,
+    /// When it last moved there.
+    pub(super) pointed_at: Option<std::time::Instant>,
     /// An arrow key chose a row during this run.
     pub(super) picked: bool,
     pub selected: usize,
@@ -230,6 +232,7 @@ impl SearchPanel {
             hits: Vec::new(),
             unsorted_from: None,
             pointed: false,
+            pointed_at: None,
             picked: false,
             selected: 0,
             scroll: 0,

@@ -154,6 +154,14 @@ pub fn dirs_cache_croft() -> PathBuf {
     home.join(".cache").join("croft")
 }
 
+/// Where croft keeps copies of the user's files and what it downloads: the
+/// local history and the cache. A search or Quick Open over a folder they are
+/// in, as the home folder, leaves them out, or an old version of a file would
+/// be found as if it were one (#3322). Opened by themselves they are searched.
+pub fn own_stores() -> [PathBuf; 2] {
+    [config_dir().join("history"), dirs_cache_croft()]
+}
+
 pub fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
