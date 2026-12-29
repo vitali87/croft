@@ -877,11 +877,13 @@ impl App {
             loch_welcome_plan(area.height, text_logo, rows, tour_offered, heights_slice)
         };
         // A row under the list says why a chord on it may do something else
-        // (#3302). It is the first thing to go where rows are short.
+        // (#3302). Where rows are short it goes before a release note does,
+        // but a card with plenty of them spares it a row.
         let list_rows = start_rows.len() as u16;
         let with_note = plan_for(list_rows + 1);
         let without = plan_for(list_rows);
-        let note_fits = with_note.start_y.is_some() && with_note.notes == without.notes;
+        let note_fits = with_note.start_y.is_some()
+            && (with_note.notes == without.notes || with_note.notes >= 3);
         let plan = if note_fits { with_note } else { without };
 
         // The logo: the wordmark and the version pill as one group centred
