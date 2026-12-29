@@ -1,24 +1,30 @@
-//! Files an extension's program shows as tables, documents or trees (#3095):
-//! asking it for them off the main loop, and putting its answers in the grid,
-//! the document view or the tree view.
+//! Files an extension's program shows as tables, documents or trees, or checks
+//! for problems (#3095): asking it off the main loop, and putting its answers in
+//! the grid, the document view, the tree view or PROBLEMS.
 //!
 //! Each tab has at most one question out. Asking another lets the earlier one
 //! go, which stops the program if it was busy with it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::app::App;
 use crate::app::viewers::{sheet_follow_cursor, sheet_visible_rows};
+use crate::build_matchers::{BuildDiag, ColumnUnit, DEFAULT_TABSTOP};
 use crate::ext_host::Program;
-use crate::ext_proto::{TablePage, Tables, Tree};
+use crate::ext_proto::{Problem, Progress, Severity, TablePage, Tables, Tree};
 use crate::ext_tree::{TreeView, file_name};
 use crate::jobs::{Job, Poll, Start};
+use crate::lsp::manager::DiagnosticSeverity;
 use crate::markdown::ViewProgram;
-use crate::mcp::registry::{ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
+use crate::mcp::registry::{CHECKER, ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
 use crate::sheet::{SheetKind, SheetView, TableProgram};
 use crate::widgets::editor::{Editor, EditorTabs};
+
+/// The most problems of one file that croft lists.
+const MAX_PROBLEMS: usize = 10_000;
 
 /// One question a program is answering.
 pub(super) struct TableAsk {
@@ -33,6 +39,8 @@ pub(super) struct TableAsk {
     /// The file as it was when this was asked.
     pub(super) stamp: Option<(SystemTime, u64)>,
     pub(super) job: Job<Result<Got, String>>,
+    /// What the program says about how far it is, until it is shown.
+    progress: Arc<Mutex<Option<Progress>>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -44,6 +52,8 @@ enum Want {
     Document { again: bool },
     /// The same as a tree.
     Tree { again: bool },
+    /// Look for problems in the file, `by_hand` if the reader asked for it.
+    Check { by_hand: bool },
     /// Write out the file that `node` of the tree holds, to open it.
     Node {
         node: String,
@@ -95,6 +105,7 @@ pub(super) enum Got {
     /// Its Markdown.
     Document(String),
     Tree(Tree),
+    Problems(Vec<Problem>),
     /// A node's file, written here.
     File(PathBuf),
 }
@@ -104,6 +115,19 @@ impl Want {
     fn stamp(&self, path: &Path) -> Option<(SystemTime, u64)> {
         let database = matches!(self, Want::Open | Want::Again { .. } | Want::Page { .. });
         Editor::disk_stamp_with_wal(path, database)
+    }
+
+    /// Whether the status bar tells how this ends. What is said there about how
+    /// far a program is would stay after any other.
+    fn says_how_it_ends(&self) -> bool {
+        matches!(
+            self,
+            Want::Open
+                | Want::Document { again: false }
+                | Want::Tree { again: false }
+                | Want::Check { by_hand: true }
+                | Want::Node { .. }
+        )
     }
 
     /// Ask `program`, on a job's thread.
@@ -117,6 +141,10 @@ impl Want {
                 .open_tables(path, unwanted)
                 .map(|tables| Got::Tables(tables, None)),
             Want::Document { .. } => program.open_document(path, unwanted).map(Got::Document),
+            Want::Check { .. } => {
+                let found = program.check(path, unwanted)?;
+                Ok(Got::Problems(found.problems))
+            }
             Want::Tree { .. } => program.open_tree(path, unwanted).map(Got::Tree),
             Want::Node { node, name, to } => {
                 // The program only ever writes in croft's own folder.
@@ -210,6 +238,11 @@ impl App {
             self.status = format!("{}: save {} first", viewer.label, self.status_path(path));
             return;
         }
+        if viewer.id == CHECKER {
+            self.status = format!("{}: {}\u{2026}", viewer.label, self.status_path(path));
+            self.check_with_program(viewer, path, true);
+            return;
+        }
         let key = viewer.key();
         let want = match viewer.id.as_str() {
             DOCUMENT_VIEWER => Want::Document { again: false },
@@ -237,6 +270,38 @@ impl App {
         self.ask_program(viewer, path, want, next_id(), None);
     }
 
+    /// Check `path`, which was just saved, with every program that checks such
+    /// files and that the user has allowed. None is asked about here: a save is
+    /// no moment for a question.
+    pub(super) fn check_with_allowed_programs(&mut self, path: &Path) {
+        let checkers = crate::mcp::registry::checkers_for_path_in_dir(
+            &self.config_dir,
+            &self.disabled_extensions,
+            path,
+        );
+        for checker in checkers {
+            let approval = self.approval(&checker.ext_id, &checker.manifest_sha256);
+            if self.has_program_consent(&checker.ext_id, &approval) {
+                self.check_with_program(&checker, path, false);
+            }
+        }
+    }
+
+    fn check_with_program(&mut self, checker: &ContributedViewer, path: &Path, by_hand: bool) {
+        let key = checker.key();
+        // An answer about the file as it was is of no use now.
+        self.table_asks
+            .retain(|a| !(matches!(a.want, Want::Check { .. }) && a.key == key && a.path == path));
+        self.ask_program(checker, path, Want::Check { by_hand }, next_id(), None);
+    }
+
+    /// Let go of the checks still running: PROBLEMS is about another workspace
+    /// now.
+    pub(super) fn forget_checks(&mut self) {
+        self.table_asks
+            .retain(|a| !matches!(a.want, Want::Check { .. }));
+    }
+
     fn has_unsaved_tab(&self, path: &Path) -> bool {
         self.editor_layout
             .all_groups(&self.editor)
@@ -248,6 +313,7 @@ impl App {
         self.table_asks
             .retain(|a| a.key.split_once('/').is_none_or(|(of, _)| of != id));
         self.ext_programs.stop(id);
+        self.drop_found_by(id);
         self.show_extension_states();
     }
 
@@ -403,6 +469,7 @@ impl App {
         let program = self
             .ext_programs
             .of(manifest, &viewer.manifest_sha256, approval.clone());
+        let progress = program.progress();
         let stamp = want.stamp(path);
         let (file, asked) = (path.to_path_buf(), want.clone());
         let job = Job::spawn_stoppable("ext-tables", Start::Now, move |unwanted| {
@@ -417,6 +484,7 @@ impl App {
                 approval,
                 stamp,
                 job,
+                progress,
             }),
             Err(e) => self.status = format!("{}: {e}", viewer.label),
         }
@@ -435,7 +503,14 @@ impl App {
             }
         }
         self.table_asks = pending;
-        let changed = !answers.is_empty();
+        let news = (self.table_asks.iter())
+            .filter(|ask| ask.want.says_how_it_ends())
+            .find_map(|ask| Some((ask, ask.progress.lock().ok()?.take()?)));
+        let changed = !answers.is_empty() || news.is_some();
+        if let Some((ask, news)) = news {
+            self.status = format!("{}: {}", self.status_path(&ask.path), in_words(&news));
+        }
+        let answered = !answers.is_empty();
         for (ask, answer) in answers {
             if let Err(why) = answer.and_then(|got| self.land_answer(&ask, got)) {
                 self.status = format!("{}: {why}", self.status_path(&ask.path));
@@ -443,7 +518,7 @@ impl App {
         }
         self.ask_about_changed_files();
         self.ask_about_changed_views();
-        if changed {
+        if answered {
             self.show_extension_states();
         }
         changed
@@ -492,6 +567,20 @@ impl App {
                 if let Some(tab) = self.tab_waiting_for(ask.id) {
                     tab.show_program_tree(path, view);
                     note_change_since(ask, tab);
+                }
+            }
+            (Want::Check { by_hand }, Got::Problems(found)) => {
+                let by = key.split_once('/').map_or(key, |(id, _)| id);
+                let shown = found.len().min(MAX_PROBLEMS);
+                let rows = found.into_iter().take(MAX_PROBLEMS);
+                let rows = rows.map(|p| problem_row(by, path, p)).collect();
+                let owner = Self::checker_id(key, path);
+                self.install_build_diags(owner, None, rows, DEFAULT_TABSTOP);
+                self.refresh_problems_badge();
+                if *by_hand {
+                    let plural = if shown == 1 { "" } else { "s" };
+                    let file = self.status_path(path);
+                    self.status = format!("{by}: {shown} problem{plural} in {file}");
                 }
             }
             (Want::Node { name, to, .. }, Got::File(file)) => {
@@ -635,6 +724,34 @@ impl App {
 
 fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {
     tab.sheet.as_mut()?.program.as_mut()
+}
+
+/// `problem` in `path` as a row of PROBLEMS, found by the extension `by`.
+fn problem_row(by: &str, path: &Path, problem: Problem) -> BuildDiag {
+    BuildDiag {
+        file: path.to_string_lossy().into_owned(),
+        line: problem.line.saturating_sub(1),
+        col: problem.column.saturating_sub(1),
+        column_unit: Some(ColumnUnit::Char),
+        severity: match problem.severity {
+            Severity::Error => DiagnosticSeverity::Error,
+            Severity::Warning => DiagnosticSeverity::Warning,
+            Severity::Info => DiagnosticSeverity::Information,
+        },
+        message: problem.message,
+        source: by.to_string(),
+        needs_file: false,
+    }
+}
+
+/// What a program says about how far it is, for the status bar.
+fn in_words(news: &Progress) -> String {
+    let shown = |c: &char| !c.is_control();
+    let mut words: String = (news.message.chars()).filter(shown).take(100).collect();
+    if let Some(percent) = news.percent {
+        words.push_str(&format!(" ({}%)", percent.min(100)));
+    }
+    words
 }
 
 /// Have the file read once more if it was written after `ask` was asked. Called

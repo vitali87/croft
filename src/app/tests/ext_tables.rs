@@ -18,6 +18,11 @@ while read -r ask; do
     *tables/open*) answer="{\"page_rows\":2,\"tables\":[{\"name\":\"lines\",\"first\":$(shown 0)}]}";;
     *documents/open*) text=$(sed 's/$/\\n\\n/' "$file" | tr -d '\n')
       answer="{\"markdown\":\"**Notes**\n\n$text\"}";;
+    *slow.box*) echo '{"method":"progress","params":{"message":"counting","percent":40}}'
+      while [ ! -e "$file.go" ]; do sleep 0.02; done
+      answer='{"nodes":[]}';;
+    *problems/check*) found=$(grep -n 'bad' "$file" | sed 's/:.*//; s/.*/{"line":&,"column":2,"severity":"warning","message":"bad line"}/' | paste -sd, -)
+      answer="{\"problems\":[$found]}";;
     *trees/open*) nodes=$(sed 's/ *$//; s/^\( *\)\(.*\)$/\1|\2/' "$file" | while IFS='|' read -r pad name; do
         case "$name" in *.*) is=true;; *) is=false;; esac
         printf '{"id":"%s","label":"%s","detail":"note","depth":%s,"file":%s},' "$name" "$name" "${#pad}" "$is"; done)
@@ -656,4 +661,127 @@ fn a_view_drops_the_carets_of_the_text_before_it() {
     assert!(app.editor.tree.is_some());
     app.handle_editor_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
     assert!(!app.editor.has_multi_cursor() && !app.editor.dirty);
+}
+
+/// How far a program is shows in the status bar while the file opens.
+#[test]
+fn a_program_says_how_far_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let file = tmp.path().join("slow.box");
+    std::fs::write(&file, "").unwrap();
+    open(&mut app, &file);
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "its news", || {
+        app.drain_table_asks() && app.status.ends_with("slow.box: counting (40%)")
+    });
+    assert!(!app.drain_table_asks(), "nothing new to draw");
+    std::fs::write(tmp.path().join("slow.box.go"), "").unwrap();
+    settle(&mut app);
+    assert!(app.status.starts_with("Opened"), "{}", app.status);
+    assert!(app.editor.tree.as_ref().unwrap().is_empty());
+}
+
+/// A program reports a file's problems when asked, and again at each save once
+/// it is allowed; turned off, it takes them along.
+#[test]
+fn a_program_checks_a_file_for_problems() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let file = tmp.path().join("a.chk");
+    std::fs::write(&file, "good\nbad\nbad\n").unwrap();
+    app.open_at(&file, 0, 0).unwrap();
+    let rows = |app: &App| -> Vec<(u32, u32, String)> {
+        let groups = app.problems.groups().iter().filter(|g| g.path == file);
+        let items = groups.flat_map(|g| &g.items);
+        items
+            .map(|i| (i.line, i.col, format!("{}: {}", i.source, i.message)))
+            .collect()
+    };
+
+    // Not allowed yet: a save neither runs it nor asks.
+    app.consented_extensions.clear();
+    app.check_saved_file(&file);
+    assert!(app.table_asks.is_empty() && app.input_prompt.is_none());
+
+    open(&mut app, &file);
+    say_yes(&mut app);
+    settle(&mut app);
+    assert_eq!(app.status, "lines: 2 problems in a.chk");
+    let row = |line| (line, 1, String::from("lines: bad line"));
+    assert_eq!(rows(&app), [row(1), row(2)]);
+    assert_eq!(app.editor.lines[0], "good", "the tab still shows its text");
+
+    app.editor.insert_str("bad ");
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .unwrap();
+    settle(&mut app);
+    assert_eq!(rows(&app), [row(0), row(1), row(2)]);
+
+    // A check of the workspace before says nothing about the new one.
+    app.check_saved_file(&file);
+    assert_eq!(app.table_asks.len(), 1);
+    app.forget_build_problems();
+    settle(&mut app);
+    assert_eq!(rows(&app), []);
+
+    // However its manifest is written.
+    let manifest = app.config_dir.join("extensions/lines/extension.toml");
+    let source = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, source.replace("[runtime]", "[ runtime ]")).unwrap();
+    let checkers = |app: &App| {
+        crate::mcp::registry::checkers_for_path_in_dir(
+            &app.config_dir,
+            &app.disabled_extensions,
+            &file,
+        )
+        .len()
+    };
+    assert_eq!(checkers(&app), 1);
+    std::fs::write(&manifest, source).unwrap();
+
+    app.check_saved_file(&file);
+    settle(&mut app);
+    assert_eq!(rows(&app).len(), 3);
+    app.stop_program("lines");
+    assert_eq!(rows(&app), []);
+}
+
+/// A save from a grid or from the hex view is checked like any other.
+#[test]
+fn a_save_from_another_view_is_checked_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let found = |app: &App, file: &Path| -> usize {
+        let groups = app.problems.groups().iter().filter(|g| g.path == file);
+        groups.map(|g| g.items.len()).sum()
+    };
+    let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+
+    let sheet = tmp.path().join("a.tsv");
+    std::fs::write(&sheet, "name\tnote\nbad\t1\n").unwrap();
+    let hex = tmp.path().join("a.chk");
+    std::fs::write(&hex, "bad\n").unwrap();
+    for file in [&sheet, &hex] {
+        app.check_saved_file(file);
+        settle(&mut app);
+        assert_eq!(found(&app, file), 1);
+    }
+
+    app.open_at(&sheet, 0, 0).unwrap();
+    assert!(app.editor.sheet.is_some());
+    "good"
+        .chars()
+        .for_each(|c| press(&mut app, KeyCode::Char(c)));
+    app.save();
+    settle(&mut app);
+    let text = std::fs::read_to_string(&sheet).unwrap();
+    assert_eq!(text, "name\tnote\ngood\t1\n", "{}", app.status);
+    assert_eq!(found(&app, &sheet), 0);
+
+    app.editor.open_hex(&hex).unwrap();
+    "41".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+    app.save();
+    settle(&mut app);
+    assert_eq!(std::fs::read(&hex).unwrap(), b"Aad\n", "{}", app.status);
+    assert_eq!(found(&app, &hex), 0);
 }

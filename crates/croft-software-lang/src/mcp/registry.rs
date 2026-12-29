@@ -163,6 +163,7 @@ pub struct ContributedViewer {
     /// Set when it is the extension's own program (#3095), which opens the
     /// file in croft instead of running in a pane: as a document or a tree if
     /// `id` is [`DOCUMENT_VIEWER`] or [`TREE_VIEWER`], and as tables otherwise.
+    /// The one with [`CHECKER`] opens nothing: it reports a file's problems.
     pub program: Option<ExtensionManifest>,
     /// As in [`ResolvedCommand`].
     pub manifest_sha256: String,
@@ -172,9 +173,11 @@ pub struct ContributedViewer {
 const TABLE_VIEWER: &str = "tables";
 pub const DOCUMENT_VIEWER: &str = "documents";
 pub const TREE_VIEWER: &str = "trees";
+pub const CHECKER: &str = "problems";
 
 /// The viewers `m`'s own program is, `sha256` being its manifest's: one for the
-/// files it opens as tables, one for documents and one for trees.
+/// files it opens as tables, one for documents and one for trees,
+/// and the checker of those it finds problems in.
 fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer> {
     let Some(runtime) = &m.runtime else {
         return Vec::new();
@@ -183,8 +186,10 @@ fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer
         (TABLE_VIEWER, &runtime.tables),
         (DOCUMENT_VIEWER, &runtime.documents),
         (TREE_VIEWER, &runtime.trees),
+        (CHECKER, &runtime.problems),
     ];
-    let several = (kinds.iter().filter(|(_, opens)| !opens.is_empty())).count() > 1;
+    let opens_some = |(id, opens): &&(&str, &Vec<String>)| *id != CHECKER && !opens.is_empty();
+    let several = kinds.iter().filter(opens_some).count() > 1;
     let opened = kinds.into_iter().filter(|(_, opens)| !opens.is_empty());
     let viewer = |(id, opens): (&str, &Vec<String>)| ContributedViewer {
         ext_id: m.id.clone(),
@@ -192,6 +197,7 @@ fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer
         // The palette lists each.
         label: match id {
             DOCUMENT_VIEWER if several => format!("Open with {} as a document", m.name),
+            CHECKER => format!("Check with {}", m.name),
             TREE_VIEWER if several => format!("Open with {} as a tree", m.name),
             _ => format!("Open with {}", m.name),
         },
@@ -314,6 +320,25 @@ pub fn viewer_for_path_in_dir(
     path: &Path,
 ) -> Option<ContributedViewer> {
     viewer_for_path_in(&all_sources_in_dir(config_dir), disabled, path)
+}
+
+/// The enabled programs that check `path` for problems; `disabled` as for
+/// [`viewer_for_path_in_dir`]. Asked at each save, so only the manifests that
+/// name the word are read as TOML.
+pub fn checkers_for_path_in_dir(
+    config_dir: &Path,
+    disabled: &BTreeSet<String>,
+    path: &Path,
+) -> Vec<ContributedViewer> {
+    let Some(ext) = path.extension() else {
+        return Vec::new();
+    };
+    let ext = ext.to_string_lossy().to_lowercase();
+    let mut sources = all_sources_in_dir(config_dir);
+    sources.retain(|s| s.contains(CHECKER));
+    let mut found = viewers_in(&sources, disabled);
+    found.retain(|v| v.program.is_some() && v.id == CHECKER && v.extensions.contains(&ext));
+    found
 }
 
 /// Pure: the enabled viewer whose [`ContributedViewer::key`] is `key`.
@@ -678,6 +703,12 @@ tool = "t"
         assert_eq!(
             (v.key().as_str(), v.label.as_str()),
             ("lite/trees", "Open with Tables as a tree")
+        );
+        let v = viewer_for_path_in(std::slice::from_ref(&toml), &none, Path::new("/tmp/a.chk"));
+        let v = v.unwrap();
+        assert_eq!(
+            (v.key().as_str(), v.label.as_str()),
+            ("lite/problems", "Check with Tables")
         );
         let silent = toml.replace("tables = [\"tbl\"]\n", "");
         assert!(viewer_for_path_in(&[silent], &none, Path::new("/tmp/a.tbl")).is_none());

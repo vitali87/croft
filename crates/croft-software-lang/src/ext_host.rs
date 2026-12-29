@@ -11,31 +11,39 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::ext_manifest::ExtensionManifest;
 use crate::ext_payload;
 use crate::ext_proto::{
-    self, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize, Initialized,
-    LastPage, OpenDocument, OpenTables, OpenTree, SaveNode, Saved, TABLES_LAST_PAGE, TABLES_OPEN,
-    TABLES_PAGE, TREES_OPEN, TREES_SAVE, TablePage, Tables, Tree,
+    self, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize,
+    Initialized, LastPage, OpenDocument, OpenTables, OpenTree, PROBLEMS_CHECK, PROGRESS, Problems,
+    Progress, SaveNode, Saved, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE,
+    TablePage, Tables, Tree,
 };
 use crate::mcp::client::{request, response_result};
 use crate::mcp::transport::McpTransport;
 
-/// How long one request may take before the program is stopped.
+/// How long a program may say nothing about a request before it is stopped: no
+/// answer, and no word on how far it is.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many of those one that keeps saying how far it is gets for a request.
+const LONGEST_REQUEST: u32 = 30;
 
 /// The longest document croft lays out: that happens on the UI thread.
 const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// How often a waiting request looks whether it is still wanted.
 const WANTED_EVERY: Duration = Duration::from_millis(50);
+
+/// How often a request looks whether it is its turn.
+const TURN_EVERY: Duration = Duration::from_millis(5);
 
 /// How long a request whose program died waits for the rest of its stderr.
 const EXIT_REASON_WAIT: Duration = Duration::from_millis(500);
@@ -92,6 +100,7 @@ impl Programs {
             sha256: sha256.to_string(),
             approval,
             timeout: REQUEST_TIMEOUT,
+            progress: Arc::default(),
         }
     }
 
@@ -124,9 +133,17 @@ pub struct Program {
     sha256: String,
     approval: String,
     timeout: Duration,
+    /// What it last said about how far it is, until someone takes it.
+    progress: Arc<Mutex<Option<Progress>>>,
 }
 
 impl Program {
+    /// Where to look, while a request runs on another thread, for what the
+    /// program says about how far it is.
+    pub fn progress(&self) -> Arc<Mutex<Option<Progress>>> {
+        Arc::clone(&self.progress)
+    }
+
     /// The tables in the file at `path`. `unwanted` stops this and every
     /// other request here once it is set.
     pub fn open_tables(&self, path: &Path, unwanted: &AtomicBool) -> Result<Tables, String> {
@@ -185,6 +202,12 @@ impl Program {
         self.ask(TREES_OPEN, OpenTree { path }, unwanted)
     }
 
+    /// What is wrong in the file at `path`.
+    pub fn check(&self, path: &Path, unwanted: &AtomicBool) -> Result<Problems, String> {
+        let path = path.to_path_buf();
+        self.ask(PROBLEMS_CHECK, CheckFile { path }, unwanted)
+    }
+
     /// Have the file that `node` of the tree at `path` holds written to `to`,
     /// which is not there yet.
     pub fn save_node(
@@ -213,14 +236,7 @@ impl Program {
         params: impl Serialize,
         unwanted: &AtomicBool,
     ) -> Result<T, String> {
-        let mut slot = self
-            .slot
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if unwanted.load(Ordering::Relaxed) {
-            return Err(String::from("stopped"));
-        }
+        let mut slot = self.turn(unwanted)?;
         let path = self.approved()?;
         // After an upgrade the new version answers from here on.
         let mut running = match slot
@@ -233,7 +249,7 @@ impl Program {
                 .start(unwanted)
                 .inspect_err(|why| self.note(Some(why), unwanted))?,
         };
-        let answer = running.call(method, &params, self.timeout, unwanted);
+        let answer = running.call(method, &params, self, unwanted);
         if let Err(Trouble::Lost(why)) = &answer {
             self.note(Some(why), unwanted);
         } else {
@@ -249,6 +265,19 @@ impl Program {
             }),
             Err(Trouble::Refused(why) | Trouble::Lost(why)) => Err(why),
         }
+    }
+
+    /// Wait until no other request is using the program, for as long as this one
+    /// is wanted.
+    fn turn(&self, unwanted: &AtomicBool) -> Result<MutexGuard<'_, Option<Running>>, String> {
+        while !unwanted.load(Ordering::Relaxed) {
+            match self.slot.running.try_lock() {
+                Ok(slot) => return Ok(slot),
+                Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(TURN_EVERY),
+            }
+        }
+        Err(String::from("stopped"))
     }
 
     /// Remember why the program was lost, or that it answers. One stopped
@@ -314,7 +343,7 @@ impl Program {
             protocol: ext_proto::VERSION,
             croft: env!("CARGO_PKG_VERSION").to_string(),
         };
-        let answer = match running.call(INITIALIZE, &hello, self.timeout, unwanted) {
+        let answer = match running.call(INITIALIZE, &hello, self, unwanted) {
             Ok(answer) => answer,
             Err(Trouble::Refused(why) | Trouble::Lost(why)) => {
                 return Err(format!("'{id}' did not start: {why}"));
@@ -355,7 +384,7 @@ impl Running {
         &mut self,
         method: &str,
         params: &impl Serialize,
-        timeout: Duration,
+        program: &Program,
         unwanted: &AtomicBool,
     ) -> Result<serde_json::Value, Trouble> {
         if unwanted.load(Ordering::Relaxed) {
@@ -370,7 +399,8 @@ impl Running {
         {
             return Err(Trouble::Lost(self.transport.exit_reason(EXIT_REASON_WAIT)));
         }
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let mut heard = started;
         loop {
             match self.transport.incoming.recv_timeout(WANTED_EVERY) {
                 Ok(message) if message["id"] == id && message.get("method").is_none() => {
@@ -378,6 +408,14 @@ impl Running {
                         return Err(Trouble::Refused(why.to_string()));
                     }
                     return response_result(&message).map_err(|e| Trouble::Refused(e.to_string()));
+                }
+                Ok(message) if message["method"] == PROGRESS => {
+                    if let Ok(news) = Progress::deserialize(&message["params"]) {
+                        heard = Instant::now();
+                        let mut last =
+                            (program.progress.lock()).unwrap_or_else(PoisonError::into_inner);
+                        *last = Some(news);
+                    }
                 }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -388,10 +426,11 @@ impl Running {
             if unwanted.load(Ordering::Relaxed) {
                 return Err(Trouble::Lost(String::from("stopped")));
             }
-            if Instant::now() >= deadline {
+            let silent = heard.elapsed() >= program.timeout;
+            if silent || started.elapsed() >= program.timeout * LONGEST_REQUEST {
                 return Err(Trouble::Lost(format!(
                     "no answer after {} s, so it was stopped",
-                    timeout.as_secs()
+                    started.elapsed().as_secs()
                 )));
             }
         }
@@ -400,7 +439,7 @@ impl Running {
 
 /// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
 /// which opens `.tbl` files as tables, `.dtx` ones as documents and `.box` ones
-/// as trees, and return the manifest it is installed with and the sha256 of its
+/// as trees, and checks `.chk` and `.tsv` ones, and return the manifest it is installed with and the sha256 of its
 /// text.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn install_script_for_test(
@@ -422,7 +461,7 @@ pub fn install_script_for_test(
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn script_manifest_for_test(id: &str) -> String {
     format!(
-        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\n"
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\nproblems = [\"chk\", \"tsv\"]\n"
     )
 }
 
@@ -472,6 +511,10 @@ mod tests {
               *'"page":13'*) echo "out of luck" >&2; exit 3;;
               *'"page":99'*) ;;
               *'"page":98'*) echo "{\"id\":$n,\"result\":{\"columns\":[\"$$\"],\"rows\":[],\"more\":false}}"; exec sleep 30;;
+              *'"page":97'*) for percent in 1 2 3 4; do
+                  echo "{\"method\":\"progress\",\"params\":{\"message\":\"step\",\"percent\":$percent}}"
+                  sleep 0.2; done
+                echo "{\"id\":$n,\"result\":{\"columns\":[\"$$\"],\"rows\":[],\"more\":false}}";;
               *'"page":4'*) echo "{\"id\":$n,\"error\":{\"code\":-32000,\"message\":\"no such page\"}}";;
               *) echo "{\"id\":$n,\"result\":{\"columns\":[\"$$\"],\"rows\":[],\"more\":false}}";;
             esac"#,
@@ -500,6 +543,11 @@ mod tests {
         let why = page(99).unwrap_err();
         assert!(why.contains("no answer"), "{why}");
         assert_ne!(pid(5), second, "started again after it hung");
+
+        // Longer than the wait for an answer, but it says it is at work.
+        page(97).unwrap();
+        let said = program.progress().lock().unwrap().take().unwrap();
+        assert_eq!((said.message.as_str(), said.percent), ("step", Some(4)));
 
         // It stops reading: the request that does not fit the pipe ends too.
         page(98).unwrap();
@@ -533,12 +581,21 @@ mod tests {
         let (manifest, sha256) = install_script_for_test(store.path(), "hangs", &hangs);
         let approval = ext_payload::approval(store.path(), "hangs", &sha256);
         let program = programs.of(&manifest, &sha256, approval);
+        let let_go = AtomicBool::new(false);
         let unwanted = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let ask = scope.spawn(|| program.open_tables(Path::new("/f.tbl"), &unwanted));
             while !asked.exists() && !ask.is_finished() {
                 std::thread::sleep(Duration::from_millis(5));
             }
+            // One that waits for its turn ends at once when it is let go.
+            let waits = scope.spawn(|| program.check(Path::new("/f.chk"), &let_go).map(drop));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waits.is_finished());
+            let_go.store(true, Ordering::Relaxed);
+            assert_eq!(waits.join().unwrap().unwrap_err(), "stopped");
+            assert!(!ask.is_finished());
+
             unwanted.store(true, Ordering::Relaxed);
             assert_eq!(ask.join().unwrap().unwrap_err(), "stopped");
         });

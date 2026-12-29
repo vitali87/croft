@@ -1494,7 +1494,7 @@ impl App {
         // saved in a background tab or an inactive split.
         for (path, ..) in &saved_paths {
             self.reload_config_for_path(path);
-            self.note_saved_file_for_project_check(path);
+            self.check_saved_file(path);
             self.invalidate_blame_for(path);
             self.refresh_dependencies_if_manifest(path);
         }
@@ -1631,15 +1631,7 @@ impl App {
             match self.editor.hex_save(force) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
-                    // Local history captures the new bytes like every
-                    // other successful save path (#191 review).
-                    if let Some(path) = self.editor.path.clone() {
-                        let seats = self.editor.provenance_to_record();
-                        let described = self.editor.bytes_for_disk();
-                        self.record_history_snapshot_of(&path, seats, described);
-                        self.invalidate_blame_for(&path);
-                        self.refresh_dependencies_if_manifest(&path);
-                    }
+                    self.after_write();
                 }
                 Ok(SaveOutcome::DiskConflict) => {
                     self.force_save_armed = true;
@@ -1675,13 +1667,7 @@ impl App {
             match self.editor.sheet_save(force && direct_save, direct_save) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
-                    if let Some(path) = self.editor.path.clone() {
-                        let seats = self.editor.provenance_to_record();
-                        let described = self.editor.bytes_for_disk();
-                        self.record_history_snapshot_of(&path, seats, described);
-                        self.invalidate_blame_for(&path);
-                        self.refresh_dependencies_if_manifest(&path);
-                    }
+                    self.after_write();
                 }
                 Ok(SaveOutcome::DiskConflict) => {
                     self.force_save_armed = true;
@@ -1928,7 +1914,7 @@ impl App {
                     lsp.save_doc(path.to_path_buf(), text);
                 }
                 self.reload_config_for_path(path);
-                self.note_saved_file_for_project_check(path);
+                self.check_saved_file(path);
                 self.invalidate_blame_for(path);
                 self.refresh_dependencies_if_manifest(path);
             }
@@ -2107,21 +2093,29 @@ impl App {
         self.save_with_encoding_inner(encoding_rs::UTF_8, force);
     }
 
+    /// What every save does once the active tab's file is written, whatever
+    /// view it was saved from: local history, checks, blame, dependencies.
+    fn after_write(&mut self) {
+        if let Some(path) = self.editor.path.clone() {
+            let seats = self.editor.provenance_to_record();
+            let described = self.editor.bytes_for_disk();
+            self.record_history_snapshot_of(&path, seats, described);
+            self.check_saved_file(&path);
+            self.invalidate_blame_for(&path);
+            self.refresh_dependencies_if_manifest(&path);
+        }
+    }
+
     /// Run the same post-write hooks for ordinary saves, explicit conflict
     /// overrides and changes of encoding. Each has committed the active tab.
     fn after_text_save(&mut self) {
         self.status = self.editor.status.clone();
-        if let Some(path) = self.editor.path.clone() {
+        if self.editor.path.is_some() {
             let active_buf = self.editor.tab_id;
             self.auto_format_save_queue
                 .retain(|(id, _, _)| *id != active_buf);
-            let seats = self.editor.provenance_to_record();
-            let described = self.editor.bytes_for_disk();
-            self.record_history_snapshot_of(&path, seats, described);
-            self.note_saved_file_for_project_check(&path);
-            self.invalidate_blame_for(&path);
-            self.refresh_dependencies_if_manifest(&path);
         }
+        self.after_write();
         self.lsp_notify_saved();
         self.reload_config_if_needed();
     }
@@ -2393,7 +2387,7 @@ impl App {
         // The same follow-ups as every other save path.
         for (path, seats, described, text) in saved {
             self.reload_config_for_path(&path);
-            self.note_saved_file_for_project_check(&path);
+            self.check_saved_file(&path);
             self.approve_saved_edit(&path);
             if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.save_doc(path.clone(), text);
@@ -3363,7 +3357,7 @@ impl App {
         // The same follow-ups as every other save path.
         for (path, ..) in &saved {
             self.reload_config_for_path(path);
-            self.note_saved_file_for_project_check(path);
+            self.check_saved_file(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved.iter().zip(saved_texts) {
@@ -3499,7 +3493,7 @@ impl App {
                 let seats = self.editor.provenance_to_record();
                 let described = self.editor.bytes_for_disk();
                 self.record_history_snapshot_of(path, seats, described);
-                self.note_saved_file_for_project_check(path);
+                self.check_saved_file(path);
                 self.sync_open_file_poll_mtime();
                 if let Some(idx) = path.parent().and_then(|d| self.tree.index_of_dir(d)) {
                     self.tree.refresh_children(idx);
