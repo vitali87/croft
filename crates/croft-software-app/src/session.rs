@@ -33,7 +33,7 @@ pub enum Told {
     Copied(String),
     Bell,
     /// The computer's fonts are found.
-    Fonts(Box<cosmic_text::FontSystem>),
+    Fonts(Box<crate::fonts::Fonts>),
     /// croft ended: well, or with an error it may have written.
     Ended {
         well: bool,

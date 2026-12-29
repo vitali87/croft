@@ -19,7 +19,11 @@ cosmic-text = { version = "0.19", default-features = false, features = ["std", "
 image = { workspace = true }
 portable-pty = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 # The window's pixels, drawn by the CPU: no graphics driver to be missing.
 softbuffer = "0.4"
 toml = { workspace = true }
 winit = "0.30"
+
+[dev-dependencies]
+tempfile = { workspace = true }

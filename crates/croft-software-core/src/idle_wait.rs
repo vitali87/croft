@@ -1,8 +1,8 @@
 //! Wait for input, UI notifications, socket traffic, or the next timer.
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
@@ -42,8 +42,9 @@ static ENDING_SINCE: AtomicU64 = AtomicU64::new(0);
 /// After this many seconds one more signal ends a croft that did not manage to.
 const END_IN: u64 = 3;
 
-/// A file that never has anything to read and never ends.
-static SILENCE: AtomicI32 = AtomicI32::new(-1);
+/// The first never has anything to read, and never ends, for the second is
+/// open as long as croft runs.
+static SILENCE: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
 
 /// Everything called here is allowed in a signal handler.
 extern "C" fn on_ending(signal: libc::c_int) {
@@ -60,10 +61,12 @@ extern "C" fn on_ending(signal: libc::c_int) {
             libc::raise(signal);
         }
     }
-    if terminal_is_gone() {
+    if let Some((silence, _)) = SILENCE.get()
+        && terminal_is_gone()
+    {
         // crossterm 0.29 reads on for ever at the end of its terminal, with no
         // way out. Reading this, it finds nothing and returns.
-        unsafe { libc::dup2(SILENCE.load(Ordering::Relaxed), libc::STDIN_FILENO) };
+        unsafe { libc::dup2(silence.as_raw_fd(), libc::STDIN_FILENO) };
     }
     ENDING.store(true, Ordering::Relaxed);
     notify();
@@ -90,15 +93,13 @@ pub fn watch_for_the_end() {
     if !io::stdin().is_terminal() {
         return;
     }
-    let Ok((silence, other_end)) = UnixStream::pair() else {
+    let Ok(silence) = UnixStream::pair() else {
         return;
     };
-    if silence.set_nonblocking(true).is_err() {
+    if silence.0.set_nonblocking(true).is_err() {
         return;
     }
-    SILENCE.store(silence.into_raw_fd(), Ordering::Relaxed);
-    // Open as long as croft runs, or the silence would end.
-    std::mem::forget(other_end);
+    let _ = SILENCE.set(silence);
     for signal in [libc::SIGHUP, libc::SIGTERM] {
         // Zeroes are a valid `sigaction`, with an empty mask.
         unsafe {

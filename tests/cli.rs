@@ -1897,7 +1897,7 @@ fn a_backup_holds(dir: &std::path::Path, text: &str) -> bool {
     workspaces
         .flatten()
         .filter_map(|ws| std::fs::read_dir(ws.path()).ok())
-        .flat_map(|files| files.flatten())
+        .flat_map(|files| files.map_while(Result::ok))
         .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
         .any(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(text)))
 }

@@ -7,6 +7,7 @@
 
 mod boxes;
 mod draw;
+mod fonts;
 mod keys;
 mod palette;
 mod pictures;
@@ -21,7 +22,6 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::TermMode;
 use anyhow::{Context as _, Result};
-use cosmic_text::FontSystem;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
@@ -33,6 +33,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
 use winit::window::{CursorIcon, Window, WindowId};
 
 use draw::{CursorLook, Painter};
+use fonts::Fonts;
 use keys::{Pointer, Press, Wheel};
 use session::{Session, Size, Told, lock};
 use settings::Settings;
@@ -59,14 +60,18 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         builder.with_default_menu(false);
     }
     let events = builder.build().context("opening a window")?;
-    // croft starts meanwhile, and is drawn once they are found.
+    let settings = Settings::load();
+    // croft starts meanwhile, drawn with the font of the last time.
     let tell = events.create_proxy();
+    let wanted = settings.font.clone();
     std::thread::spawn(move || {
-        let _ = tell.send_event(Told::Fonts(Box::new(draw::load_fonts())));
+        let fonts = Fonts::all(wanted.as_deref());
+        fonts.remember(wanted.as_deref());
+        let _ = tell.send_event(Told::Fonts(Box::new(fonts)));
     });
     let mut app = App {
         launch,
-        settings: Settings::load(),
+        settings,
         fonts: None,
         tell: events.create_proxy(),
         open: None,
@@ -83,7 +88,7 @@ struct App {
     launch: start::Launch,
     settings: Settings,
     /// Found before the window was open.
-    fonts: Option<Box<FontSystem>>,
+    fonts: Option<Box<Fonts>>,
     tell: EventLoopProxy<Told>,
     open: Option<Open>,
     failed: Option<anyhow::Error>,
@@ -95,7 +100,8 @@ struct Open {
     surface: Surface,
     // The surface is drawn through it.
     _context: Context,
-    /// None until the fonts are found, and then nothing is drawn yet.
+    /// None until the fonts are found, if the last time left no note of one:
+    /// the window is empty until then.
     painter: Option<Painter>,
     session: Session,
     size: Size,
@@ -125,7 +131,7 @@ impl ApplicationHandler<Told> for App {
         match Open::new(events, &self.launch, &self.settings, self.tell.clone()) {
             Ok(mut open) => {
                 if let Some(fonts) = self.fonts.take() {
-                    open.take_fonts(*fonts, &self.settings);
+                    open.take_fonts(*fonts, self.settings.font_size);
                 }
                 self.open = Some(open);
             }
@@ -153,7 +159,7 @@ impl ApplicationHandler<Told> for App {
             return;
         };
         match told {
-            Told::Fonts(fonts) => open.take_fonts(*fonts, &self.settings),
+            Told::Fonts(fonts) => open.take_fonts(*fonts, self.settings.font_size),
             Told::Changed => open.window.request_redraw(),
             Told::Title(title) => open.window.set_title(&title_of(title.as_deref())),
             Told::Copied(text) => {
@@ -252,7 +258,12 @@ impl Open {
         let surface = Surface::new(&context, window.clone()).map_err(drawing)?;
         let inner = window.inner_size();
         let scale = window.scale_factor() as f32;
-        let size = draw::likely_grid(settings.font_size, scale, inner.width, inner.height);
+        let painter = Fonts::of_last_time(settings.font.as_deref())
+            .map(|fonts| Painter::new(fonts, settings.font_size, scale));
+        let size = match &painter {
+            Some(painter) => painter.grid_for(inner.width, inner.height),
+            None => draw::likely_grid(settings.font_size, scale, inner.width, inner.height),
+        };
         let session = Session::start(launch, size, move |told| {
             let _ = tell.send_event(told);
         })?;
@@ -260,7 +271,7 @@ impl Open {
             window,
             surface,
             _context: context,
-            painter: None,
+            painter,
             session,
             size,
             clipboard: arboard::Clipboard::new().ok(),
@@ -276,13 +287,11 @@ impl Open {
         })
     }
 
-    fn take_fonts(&mut self, fonts: FontSystem, settings: &Settings) {
-        self.painter = Some(Painter::new(
-            fonts,
-            settings.font.clone(),
-            settings.font_size,
-            self.window.scale_factor() as f32,
-        ));
+    fn take_fonts(&mut self, fonts: Fonts, size: f32) {
+        // It may have been changed since the window opened.
+        let size = self.painter.as_ref().map_or(size, Painter::size);
+        let scale = self.window.scale_factor() as f32;
+        self.painter = Some(Painter::new(fonts, size, scale));
         self.fit(self.window.inner_size());
     }
 
@@ -433,13 +442,22 @@ impl Open {
 
     fn draw(&mut self) {
         let blinks = self.blinks();
-        let Some(painter) = &mut self.painter else {
-            return;
-        };
         let size = self.window.inner_size();
         let (Some(width), Some(height)) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
         else {
+            return;
+        };
+        if self.surface.resize(width, height).is_err() {
+            return;
+        }
+        let Some(painter) = &mut self.painter else {
+            let empty = draw::background(&lock(&self.session.screen));
+            if let Ok(mut buffer) = self.surface.buffer_mut() {
+                buffer.fill(empty);
+                self.window.pre_present_notify();
+                let _ = buffer.present();
+            }
             return;
         };
         let look = CursorLook {
@@ -458,9 +476,6 @@ impl Open {
             );
             painter.paint(&screen, size.width, size.height, look)
         };
-        if self.surface.resize(width, height).is_err() {
-            return;
-        }
         if let Ok(mut buffer) = self.surface.buffer_mut() {
             buffer.copy_from_slice(pixels);
             self.window.pre_present_notify();

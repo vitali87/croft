@@ -776,7 +776,9 @@ dependencies = [
  "image",
  "portable-pty",
  "serde",
+ "serde_json",
  "softbuffer",
+ "tempfile",
  "toml",
  "winit",
 ]

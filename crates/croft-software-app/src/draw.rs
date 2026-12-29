@@ -16,12 +16,9 @@ use cosmic_text::{
 use image::RgbaImage;
 
 use crate::boxes;
+use crate::fonts::{Fonts, SYMBOLS_FAMILY};
 use crate::pictures::{Layer, Picture};
 use crate::session::{Screen, Size};
-
-/// The icons croft and many a shell prompt show, for a font that lacks them.
-const SYMBOLS: &[u8] = include_bytes!("../assets/SymbolsNerdFontMono-Regular.ttf");
-const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
 
 /// The space around the cells, in points.
 const MARGIN: f32 = 2.0;
@@ -55,6 +52,8 @@ pub struct Painter {
     fonts: FontSystem,
     swash: SwashCache,
     family: String,
+    /// See [`Fonts::partial`].
+    partial: bool,
     size: f32,
     scale: f32,
     pub cell_w: usize,
@@ -97,6 +96,11 @@ fn blend(under: u32, over: u32, alpha: u8) -> u32 {
     }
 }
 
+/// The color of a window with nothing in it yet.
+pub fn background(screen: &Screen) -> u32 {
+    pack(screen.color(NamedColor::Background as usize))
+}
+
 /// Where a cell of a row is, and what it is painted from.
 #[derive(Hash)]
 struct Ink {
@@ -106,14 +110,6 @@ struct Ink {
     own_bg: bool,
     line: u32,
     flags: u16,
-}
-
-/// The computer's fonts and the icons. Looking them all up takes a while, so
-/// it is done on a thread while croft starts.
-pub fn load_fonts() -> FontSystem {
-    let mut fonts = FontSystem::new();
-    fonts.db_mut().load_font_data(SYMBOLS.to_vec());
-    fonts
 }
 
 fn margin(scale: f32) -> usize {
@@ -131,8 +127,8 @@ fn grid(margin: usize, (cell_w, cell_h): (usize, usize), width: u32, height: u32
 }
 
 /// The grid most fonts give, whose letters are 0.6 as wide as they are high:
-/// croft starts with it, before the font is found, and hears of another only
-/// if the font turns out to need it.
+/// croft starts with it when the font is not known yet, and hears of another
+/// only if the font turns out to need it.
 pub fn likely_grid(size: f32, scale: f32, width: u32, height: u32) -> Size {
     let size = (size * scale).round().max(4.0);
     let cell = |n: f32| (n.round() as usize).max(1);
@@ -141,23 +137,12 @@ pub fn likely_grid(size: f32, scale: f32, width: u32, height: u32) -> Size {
 }
 
 impl Painter {
-    pub fn new(mut fonts: FontSystem, family: Option<String>, size: f32, scale: f32) -> Self {
-        let family = family
-            .filter(|name| has_family(&fonts, name))
-            .or_else(|| {
-                PREFERRED
-                    .iter()
-                    .find(|name| has_family(&fonts, name))
-                    .map(|name| (*name).to_string())
-            })
-            .unwrap_or_default();
-        if !family.is_empty() {
-            fonts.db_mut().set_monospace_family(family.clone());
-        }
+    pub fn new(fonts: Fonts, size: f32, scale: f32) -> Self {
         let mut painter = Self {
-            fonts,
+            fonts: fonts.system,
             swash: SwashCache::new(),
-            family,
+            family: fonts.family,
+            partial: fonts.partial,
             size,
             scale,
             cell_w: 1,
@@ -248,6 +233,10 @@ impl Painter {
                 left
             };
             for glyph in run.glyphs {
+                // A box would only flash: the font that has it is on its way.
+                if self.partial && glyph.glyph_id == 0 {
+                    continue;
+                }
                 let at = glyph.physical((left, 0.0), 1.0);
                 let Some(image) = self.swash.get_image(&mut self.fonts, at.cache_key) else {
                     continue;
@@ -313,7 +302,7 @@ impl Painter {
         if screen.half && self.canvas.len() == width * height && self.width == width {
             return &self.canvas;
         }
-        let base = pack(screen.color(NamedColor::Background as usize));
+        let base = background(screen);
         let margin = self.margin();
         let mut whole = DefaultHasher::new();
         (width, height, base, screen.term.columns(), self.cell_w).hash(&mut whole);
@@ -580,32 +569,9 @@ impl Painter {
     }
 }
 
-/// The fonts looked for, best first, when none is asked for: with the icons
-/// croft shows, then each system's own.
-const PREFERRED: [&str; 10] = [
-    "JetBrainsMono Nerd Font Mono",
-    "JetBrainsMono Nerd Font",
-    "JetBrains Mono",
-    "SF Mono",
-    "Menlo",
-    "Ubuntu Mono",
-    "DejaVu Sans Mono",
-    "Noto Sans Mono",
-    "Liberation Mono",
-    "FreeMono",
-];
-
 /// Whether a character has no meaning but what an icon font gives it.
 pub fn is_icon(c: char) -> bool {
     ('\u{e000}'..='\u{f8ff}').contains(&c) || c >= '\u{f0000}'
-}
-
-fn has_family(fonts: &FontSystem, name: &str) -> bool {
-    fonts.db().faces().any(|face| {
-        face.families
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case(name))
-    })
 }
 
 fn rgb_of(screen: &Screen, color: Color) -> Rgb {
@@ -656,7 +622,7 @@ mod tests {
 
     impl Shown {
         fn new() -> Self {
-            let painter = Painter::new(load_fonts(), None, 13.0, 1.0);
+            let painter = Painter::new(Fonts::all(None), 13.0, 1.0);
             let (w, h) = painter.corner_of(8, 3);
             let window = (w as u32 + 2, h as u32 + 2);
             let size = painter.grid_for(window.0, window.1);
