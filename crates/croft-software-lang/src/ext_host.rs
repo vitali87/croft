@@ -37,7 +37,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many of those one that keeps saying how far it is gets for a request.
 const LONGEST_REQUEST: u32 = 30;
 
-/// How long a program gets to color a text. The threads that color code are few,
+/// How long a program gets to color a text, whatever it says about how far it is.
+/// The threads that color code are few,
 /// and they wait for it.
 const COLOR_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -108,6 +109,7 @@ impl Programs {
             sha256: sha256.to_string(),
             approval,
             timeout: REQUEST_TIMEOUT,
+            timeouts: LONGEST_REQUEST,
             progress: Arc::default(),
         }
     }
@@ -140,7 +142,10 @@ pub struct Program {
     manifest: ExtensionManifest,
     sha256: String,
     approval: String,
+    /// How long it may say nothing.
     timeout: Duration,
+    /// How many of those a request may take in all.
+    timeouts: u32,
     /// What it last said about how far it is, until someone takes it.
     progress: Arc<Mutex<Option<Progress>>>,
 }
@@ -227,6 +232,7 @@ impl Program {
     /// This program for coloring code: see [`Colorer`].
     pub fn for_coloring(mut self) -> Self {
         self.timeout = COLOR_TIMEOUT;
+        self.timeouts = 1;
         self
     }
 
@@ -512,7 +518,7 @@ impl Running {
                 return Err(Trouble::Lost(String::from("stopped")));
             }
             let silent = heard.elapsed() >= program.timeout;
-            if silent || started.elapsed() >= program.timeout * LONGEST_REQUEST {
+            if silent || started.elapsed() >= program.timeout * program.timeouts {
                 return Err(Trouble::Lost(format!(
                     "no answer after {} s, so it was stopped",
                     started.elapsed().as_secs()
@@ -653,6 +659,23 @@ mod tests {
         let unwanted = AtomicBool::new(true);
         let why = program.table_page(Path::new("/f.tbl"), "t", 0, &unwanted);
         assert_eq!(why.unwrap_err(), "stopped");
+    }
+
+    /// The threads that color code cannot wait for one that only says it is at work.
+    #[test]
+    fn coloring_ends_in_time_whatever_the_program_says() {
+        let store = tempfile::tempdir().unwrap();
+        let mut programs = Programs::new(store.path().into());
+        let script = answering(
+            r#"while sleep 0.05; do echo '{"method":"progress","params":{"message":"soon"}}'; done"#,
+        );
+        let (manifest, sha256) = install_script_for_test(store.path(), "slow", &script);
+        let approval = ext_payload::approval(store.path(), "slow", &sha256);
+        let mut program = programs.of(&manifest, &sha256, approval).for_coloring();
+        program.timeout = Duration::from_millis(500);
+        assert_eq!(program.color("loud", "HEY", None), None);
+        let (_, why) = programs.troubles().next().unwrap();
+        assert!(why.contains("no answer after 0 s"), "{why}");
     }
 
     /// One let go in the middle of a request was not in trouble; one that does

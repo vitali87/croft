@@ -1112,7 +1112,7 @@ fn programs() -> Option<Arc<LanguagePrograms>> {
 }
 
 /// Color each of these languages with its program, and every other one without.
-/// Returns those this changes. Under test, for this thread's editors only.
+/// Returns those this changes; their old programs are let go. Under test, for this thread's editors only.
 pub fn color_with_programs(new: LanguagePrograms) -> Vec<&'static str> {
     let old = programs().unwrap_or_default();
     let same = |id: &&'static str| match (old.get(id), new.get(id)) {
@@ -1129,6 +1129,12 @@ pub fn color_with_programs(new: LanguagePrograms) -> Vec<&'static str> {
     #[cfg(not(any(test, feature = "test-hooks")))]
     {
         *PROGRAMS.write().unwrap_or_else(PoisonError::into_inner) = new;
+    }
+    if !changed.is_empty() {
+        // The last to let go of a program waits for it to leave, so not here.
+        let _ = std::thread::Builder::new()
+            .name(String::from("ext-stop"))
+            .spawn(move || drop(old));
     }
     changed
 }

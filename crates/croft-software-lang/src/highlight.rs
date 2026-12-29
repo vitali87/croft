@@ -3458,6 +3458,37 @@ pub fn compute_line_starts(text: &[u8]) -> Vec<usize> {
 mod tests {
     use super::*;
 
+    /// Letting go of an extension's program waits for it to leave (#3095), so
+    /// the UI thread, which takes it from the editors, is not the one to do it.
+    #[test]
+    fn a_program_no_longer_used_is_let_go_elsewhere() {
+        struct Leaves(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Colorer for Leaves {
+            fn key(&self) -> String {
+                String::new()
+            }
+            fn color(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<(usize, usize)>,
+            ) -> Option<crate::ext_proto::Highlights> {
+                None
+            }
+        }
+        impl Drop for Leaves {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (left, leaves) = std::sync::mpsc::channel();
+        let program: std::sync::Arc<dyn Colorer> = std::sync::Arc::new(Leaves(left));
+        assert_eq!(color_with_programs([("loud", program)].into()), ["loud"]);
+        assert_eq!(color_with_programs(HashMap::new()), ["loud"]);
+        let by = leaves.recv_timeout(std::time::Duration::from_secs(10));
+        assert_ne!(by.unwrap(), std::thread::current().id());
+    }
+
     /// #1574: `files_associations` for a workspace that exists only for
     /// one test, so no other test's paths are under it.
     fn associated(map: &[(&str, &str)]) -> (tempfile::TempDir, std::path::PathBuf) {
