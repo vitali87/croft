@@ -27,7 +27,7 @@ use winit::event::{
     ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersKeyState, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -91,6 +91,8 @@ struct Open {
     size: Size,
     clipboard: Option<arboard::Clipboard>,
     mods: ModifiersState,
+    /// On a Mac, the right `Option` key is held and the left one is not.
+    option_types: bool,
     /// The pointer's cell, and the button held there.
     at: (usize, usize),
     held: Option<MouseButton>,
@@ -248,6 +250,7 @@ impl Open {
             size,
             clipboard: arboard::Clipboard::new().ok(),
             mods: ModifiersState::empty(),
+            option_types: false,
             at: (0, 0),
             held: None,
             scrolled: (0.0, 0.0),
@@ -267,7 +270,12 @@ impl Open {
                     .set_size(self.painter.size(), scale_factor as f32);
                 self.fit(self.window.inner_size());
             }
-            WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
+            WindowEvent::ModifiersChanged(mods) => {
+                self.mods = mods.state();
+                self.option_types = cfg!(target_os = "macos")
+                    && mods.ralt_state() == ModifiersKeyState::Pressed
+                    && mods.lalt_state() != ModifiersKeyState::Pressed;
+            }
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
                 self.lit = Instant::now();
@@ -315,6 +323,7 @@ impl Open {
             base: &base,
             text: event.text.as_deref(),
             mods: self.mods,
+            option_types: self.option_types,
             state: event.state,
             repeat: event.repeat,
         };

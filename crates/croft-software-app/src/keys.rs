@@ -15,6 +15,8 @@ pub struct Press<'a> {
     /// The text it types, if any.
     pub text: Option<&'a str>,
     pub mods: ModifiersState,
+    /// The `Option` key held is the one that types, so it makes no shortcut.
+    pub option_types: bool,
     pub state: ElementState,
     pub repeat: bool,
 }
@@ -53,6 +55,12 @@ pub fn encode(press: &Press, mode: TermMode) -> Vec<u8> {
     };
     let Some(named) = named else {
         let text = press.text.unwrap_or_default();
+        // Together with Ctrl or Cmd it is a shortcut all the same.
+        let bits = if press.option_types && bits & !0b11 == 0 {
+            bits & 1
+        } else {
+            bits
+        };
         let shortcut = bits & !1 != 0;
         if !shortcut && !all {
             return plain(text.as_bytes());
@@ -303,6 +311,7 @@ mod tests {
             base: &base,
             text: text.as_deref(),
             mods,
+            option_types: false,
             state,
             repeat,
         };
@@ -348,6 +357,32 @@ mod tests {
             let key = Key::Named(key);
             assert_eq!(sent(key.clone(), key.clone(), mods, CROFT), want, "{key:?}");
         }
+    }
+
+    /// The right `Option` key on a Mac types the character it has on the
+    /// keyboard, `@` on a German one; the left one makes a shortcut of it.
+    #[test]
+    fn the_option_key_that_types_sends_text() {
+        let (key, base) = (chr("@"), chr("l"));
+        let sent = |mods, option_types, mode| {
+            let press = Press {
+                key: &key,
+                base: &base,
+                text: Some("@"),
+                mods,
+                option_types,
+                state: ElementState::Pressed,
+                repeat: false,
+            };
+            String::from_utf8(encode(&press, mode)).unwrap()
+        };
+        let alt = ModifiersState::ALT;
+        assert_eq!(sent(alt, true, CROFT), "@");
+        assert_eq!(sent(alt | ModifiersState::SHIFT, true, CROFT), "@");
+        assert_eq!(sent(alt, true, TermMode::empty()), "@");
+        assert_eq!(sent(alt, false, CROFT), "\x1b[108;3u");
+        let with_ctrl = alt | ModifiersState::CONTROL;
+        assert_eq!(sent(with_ctrl, true, CROFT), "\x1b[108;7u");
     }
 
     #[test]
