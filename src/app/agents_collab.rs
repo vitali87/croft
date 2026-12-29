@@ -1219,7 +1219,13 @@ impl App {
             &roster,
             reference,
         );
-        self.session_stale_notice = crate::session_host::stale_client_notice(&roster, reference);
+        let notice = crate::session_host::stale_client_notice(&roster, reference);
+        // Once no client is old, the line that says one is goes too (#3322).
+        if notice.is_none() && self.session_stale_notice.as_ref() == Some(&self.status) {
+            self.status.clear();
+            host_stale_raised = true;
+        }
+        self.session_stale_notice = notice;
         if roster == self.session_participants {
             // Unchanged roster: redraw only for a newly raised notice.
             let Some(notice) = stale else {

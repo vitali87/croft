@@ -56,7 +56,7 @@ A `⋯` "Views and More Actions" button on the EXPLORER title line toggles which
 * **Replace All.**
 * **Invalid regex:** a regex that won't compile, such as an unclosed `(` or a look-ahead, shows its error (`Invalid regex: unclosed group`) where the result count would be.
 * **Open a hit:** click it to open the file at that line.
-* **Dotfiles** and dot-directories such as `.env` and `.github/workflows` are searched unless gitignored. The `.git` store never is.
+* **Dotfiles** and dot-directories such as `.env` and `.github/workflows` are searched unless gitignored. The `.git` store never is. Nor are croft's own copies of your files (local history and cache), unless you open their folder.
 
 ### Activity bar
 

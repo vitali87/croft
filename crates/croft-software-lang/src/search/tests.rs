@@ -1970,3 +1970,23 @@ fn multiline_braced_hex_escapes_boundary_newlines_and_hit_budget() {
         "worker must emit Truncated instead of Done when multiline matching errors"
     );
 }
+
+/// A search over the home folder leaves out the copies croft keeps of files
+/// there (#3322); opened by itself the folder they are in is searched.
+#[test]
+fn a_search_leaves_out_crofts_own_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join(".cache/croft");
+    let _cache = crate::paths::CacheDirForThisTestThread::set(&store);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("copy.txt"), "probe").unwrap();
+    std::fs::write(tmp.path().join("mine.txt"), "probe").unwrap();
+    let found = |root: &Path| -> Vec<PathBuf> {
+        search_workspace(root, "probe", SearchOpts::default())
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect()
+    };
+    assert_eq!(found(tmp.path()), [tmp.path().join("mine.txt")]);
+    assert_eq!(found(&store), [store.join("copy.txt")]);
+}

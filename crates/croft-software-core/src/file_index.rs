@@ -526,6 +526,7 @@ fn build_file_index_with_blocked(
         .collect();
     let link_root = root.to_path_buf();
     let link_budget = LinkedDirBudget::new();
+    let own_stores = crate::paths::own_stores();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         .require_git(false)
@@ -545,7 +546,7 @@ fn build_file_index_with_blocked(
             if only.as_ref().is_some_and(|only| !only.contains(entry.path())) {
                 return false;
             }
-            if is_noise_dir(entry.file_name()) {
+            if is_noise_dir(entry.file_name()) || own_stores.iter().any(|s| s == entry.path()) {
                 return false;
             }
             if NOISE_PATH_RUNS
