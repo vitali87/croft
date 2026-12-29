@@ -394,12 +394,12 @@ impl App {
             .flat_map(|g| g.editors.iter_mut());
         let changed: Vec<_> = tabs
             .filter_map(|tab| {
-                let path = tab.path.clone()?;
                 let program = tab.markdown_preview.as_mut()?.program.as_mut()?;
+                let path = tab.path.as_ref()?;
                 std::mem::take(&mut program.stale).then(|| {
                     let id = next_id();
                     let before = program.waiting.replace(id);
-                    (path, program.clone(), id, before)
+                    (path.clone(), program.clone(), id, before)
                 })
             })
             .collect();
