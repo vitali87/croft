@@ -18,7 +18,7 @@ impl App {
             && self.scrub.outline_key.is_none()
             && let Some(path) = self.editor.path.as_ref()
         {
-            let seq = self.lsp.last_seen.get(path).copied();
+            let seq = self.outline_seq(path);
             if self
                 .outline_synced
                 .as_ref()
@@ -85,22 +85,21 @@ impl App {
         if self.scrub.outline_key.take().is_some() {
             self.outline_synced = None;
         }
-        // `lsp_last_seen` carries the edit seq the manager last saw for an open
-        // doc; absent means no language server tracks this file.
-        let seq = self.lsp.last_seen.get(&path).copied();
+        let seq = self.outline_seq(&path);
         let key = (path.clone(), seq);
         if self.outline_synced.as_ref() != Some(&key) {
             self.outline_synced = Some(key);
             // Tree-sitter paints the outline instantly from the buffer's own
             // syntax tree, before any language server replies. The LSP request
             // below refines it with richer kinds/detail when (and if) it lands.
-            let lsp_pending = seq.is_some();
-            if outline_parses_inline(&self.editor.lines) {
+            let lsp_pending = matches!(seq, OutlineSeq::Server(_));
+            if self.outline_is_inline() {
                 let syntax = self.compute_syntax_outline(&path);
                 self.outline
                     .set_syntax_symbols(path.clone(), syntax, lsp_pending);
             } else if self.outline.path.as_ref() != Some(&path) {
-                // A large buffer is parsed off the UI thread (#1150); until
+                // A large buffer is parsed off the UI thread (#1150), and so is
+                // one an extension's program reads (#3095); until
                 // that lands, another file's outline must never stand in.
                 self.outline
                     .set_syntax_symbols(path.clone(), Vec::new(), true);
@@ -110,7 +109,7 @@ impl App {
                 // parse's key unchanged and left it on "Loading" (#2586).
                 self.outline_parsed_for = None;
             }
-            if lsp_pending && let (Some(lsp), Some(seq)) = (self.lsp.manager.as_ref(), seq) {
+            if let (Some(lsp), OutlineSeq::Server(seq)) = (self.lsp.manager.as_ref(), seq) {
                 lsp.request_document_symbols(path, seq);
             }
         }
@@ -119,6 +118,31 @@ impl App {
         // Follow-cursor every tick; cheap (O(symbols)) and only repaints when
         // the enclosing symbol actually changes.
         self.outline.follow_caret(self.editor.cursor_row as u32) | landed
+    }
+
+    /// Which text of the active file, `path`, there is to outline: the one the
+    /// language server last saw, or without one the buffer as it is.
+    fn outline_seq(&self, path: &Path) -> OutlineSeq {
+        let seen = self.lsp.last_seen.get(path);
+        seen.map_or(OutlineSeq::Buffer(self.editor.edit_seq), |&seq| {
+            OutlineSeq::Server(seq)
+        })
+    }
+
+    /// Whether the outline of the active buffer is computed on the UI thread: not
+    /// a large one, and not by an extension's program.
+    fn outline_is_inline(&self) -> bool {
+        outline_parses_inline(&self.editor.lines)
+            && (self.editor.language())
+                .and_then(crate::highlight::program_for)
+                .is_none()
+    }
+
+    /// Have the outline made anew: something other than the text has changed.
+    pub(in crate::app) fn forget_outline(&mut self) {
+        self.outline_synced = None;
+        self.outline_parsed_for = None;
+        self.outline_parse = None;
     }
 
     /// Parse a large buffer's syntax outline on a worker (#1150): inline, a
@@ -133,7 +157,7 @@ impl App {
         let Some(key) = self.outline_synced.clone() else {
             return;
         };
-        if self.editor.path.as_ref() != Some(&key.0) || outline_parses_inline(&self.editor.lines) {
+        if self.editor.path.as_ref() != Some(&key.0) || self.outline_is_inline() {
             return;
         }
         let mode = self.editor.language();
@@ -147,8 +171,13 @@ impl App {
             })
         } else {
             let lines = self.editor.lines.clone();
+            let program = mode.and_then(crate::highlight::program_for);
             crate::jobs::Job::spawn("outline-parse", crate::jobs::Start::Now, move || {
-                syntax_outline_for(mode, &lines)
+                let Some(kind) = mode else {
+                    return Vec::new();
+                };
+                let text = lines.join("\n");
+                crate::outline_syntax::symbols_with_program(kind, program.as_deref(), &text)
             })
         };
         self.outline_parsed_for = Some(key.clone());
@@ -189,11 +218,14 @@ impl App {
             return false;
         };
         let (path, seq) = key;
-        if seq.is_some_and(|seq| self.outline_lsp_landed == Some((path.clone(), seq))) {
-            return false;
+        let mut lsp_pending = false;
+        if let OutlineSeq::Server(seq) = seq {
+            if self.outline_lsp_landed == Some((path.clone(), seq)) {
+                return false;
+            }
+            lsp_pending = true;
         }
-        self.outline
-            .set_syntax_symbols(path, symbols, seq.is_some());
+        self.outline.set_syntax_symbols(path, symbols, lsp_pending);
         true
     }
 
@@ -220,7 +252,7 @@ impl App {
         // tree-sitter and the late reply take turns owning the outline). Only
         // enforced when a request seq is tracked for this file; an untracked
         // file has no newer request to be stale against.
-        if let Some((p, Some(newest))) = self.outline_synced.as_ref()
+        if let Some((p, OutlineSeq::Server(newest))) = self.outline_synced.as_ref()
             && *p == path
             && seq != *newest
         {

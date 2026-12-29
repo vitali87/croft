@@ -769,7 +769,7 @@ fn outline_sync_settlement_tree_sitter_and_staleness_guards() {
     // Replies match exact outstanding request seq, not the larger seq from a prior group.
     let mut seq_app = app_with_open_file(tmp.path(), "seq.rs", "fn a() {}\n");
     let seq_active = seq_app.editor.path.clone().unwrap();
-    seq_app.outline_synced = Some((seq_active.clone(), Some(1)));
+    seq_app.outline_synced = Some((seq_active.clone(), OutlineSeq::Server(1)));
     let stale_group = vec![outline_sym(
         "from_the_old_group",
         OutlineKind::Function,

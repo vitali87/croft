@@ -16,7 +16,7 @@ use crate::build_matchers::{BuildDiag, ColumnUnit, DEFAULT_TABSTOP};
 use crate::ext_host::Program;
 use crate::ext_proto::{Problem, Progress, Severity, TablePage, Tables, Tree};
 use crate::ext_tree::{TreeView, file_name};
-use crate::highlight::Colorer;
+use crate::highlight::CodeReader;
 use crate::jobs::{Job, Poll, Start};
 use crate::lsp::manager::DiagnosticSeverity;
 use crate::markdown::ViewProgram;
@@ -351,7 +351,7 @@ impl App {
                 && self.has_program_consent(&manifest.id, &approval)
             {
                 let program = self.ext_programs.of(manifest, sha256, approval);
-                let program: Arc<dyn Colorer> = Arc::new(program.for_coloring());
+                let program: Arc<dyn CodeReader> = Arc::new(program.for_code());
                 programs.insert(language, program);
             }
         }
@@ -359,6 +359,7 @@ impl App {
         if changed.is_empty() {
             return;
         }
+        self.forget_outline();
         for tab in self
             .editor_layout
             .all_groups_mut(&mut self.editor)

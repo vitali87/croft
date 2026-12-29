@@ -35,6 +35,8 @@ while read -r ask; do
       answer='{}';;
     *syntax/highlight*) case "$ask" in *crash*) exit 9;; esac
       answer='{"spans":[[0,3,"keyword"],[2,4,"type"],[4,6,"string"],[6,900,"type"]]}';;
+    *syntax/outline*) answer='{"symbols":[{"name":"HEY","kind":"class","at":[0,3],"range":[0,11]},{"name":"yo","kind":"function","at":[4,6],"range":[4,6],"depth":1},{"name":"gone","kind":"class","at":[900,904],"range":[900,904]}]}';;
+    *syntax/selection_ranges*) answer='{"ranges":[[[4,6],[0,6],[900,901]]]}';;
     *tables/last_page*) answer="{\"page\":$((($(count) - 1) / 2))}";;
     *) answer=$(shown "$n");;
   esac
@@ -883,4 +885,74 @@ fn a_program_colors_code() {
     app.consented_extensions.clear();
     app.stop_program("lines");
     assert!(crate::highlight::program_for(kind).is_none());
+}
+
+/// The outline and Expand Selection of a language whose program reads it (#3095).
+#[test]
+fn a_program_knows_the_parts_of_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let sources = crate::ext_manifest::read_extension_sources_with_dirs(&app.extensions_dir());
+    crate::highlight::reload_enabled_grammars(&sources, &app.disabled_extensions);
+    let file = tmp.path().join("a.loud");
+    std::fs::write(&file, "HEY yo rule").unwrap();
+    app.open_at(&file, 0, 0).unwrap();
+    app.sync_outline();
+    assert!(app.outline.symbols().is_empty());
+
+    app.sync_coloring_programs();
+    let outlined = |app: &mut App| {
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the program's outline",
+            || {
+                app.sync_outline();
+                app.outline_parse.is_none() && app.outline_parsed_for == app.outline_synced
+            },
+        );
+        let symbols = app.outline.symbols().iter();
+        symbols
+            .map(|s| (s.name.clone(), s.line, s.character, s.depth))
+            .collect::<Vec<_>>()
+    };
+    let found = [
+        (String::from("HEY"), 0, 0, 0),
+        (String::from("yo"), 0, 4, 1),
+    ];
+    assert_eq!(outlined(&mut app), found);
+    // Asked again after an edit, though no language server counts them.
+    app.editor.insert_str("é ");
+    assert_eq!(outlined(&mut app)[1], (String::from("yo"), 0, 3, 1));
+    app.editor.undo();
+
+    let expand = |app: &mut App, presses: usize| {
+        for _ in 0..presses {
+            app.expand_selection();
+        }
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the program's ranges",
+            || {
+                app.drain_lsp_selection_ranges();
+                app.selection_range_request.is_none()
+            },
+        );
+        app.editor.selection_text()
+    };
+    app.editor.cursor_col = 5;
+    assert_eq!(expand(&mut app, 1), "yo");
+    app.editor.clear_selection();
+    app.editor.cursor_col = 5;
+    assert_eq!(expand(&mut app, 2), "HEY yo");
+    // Past the largest part it knows: the line.
+    assert_eq!(expand(&mut app, 1), "HEY yo rule");
+    expand(&mut app, 1);
+    assert_eq!(app.status, "No larger range to select");
+
+    // The caret moved on before the answer.
+    app.editor.clear_selection();
+    app.editor.cursor_col = 5;
+    app.expand_selection();
+    app.editor.cursor_col = 0;
+    assert_eq!(expand(&mut app, 0), "");
 }

@@ -188,6 +188,9 @@ struct PendingSelectionRanges {
     seq: u64,
     presses: usize,
     positions: Vec<(u32, u32)>,
+    /// Where the answer comes from when it is an extension's program that was
+    /// asked (#3095) and not a language server.
+    program: Option<crate::jobs::Job<Option<crate::ext_proto::Around>>>,
 }
 
 /// Where a row of Bookmarks: View Bookmarks points: the tab holding the
@@ -2984,17 +2987,16 @@ pub struct App {
     references_want_peek: bool,
     declaration_request_id: Option<u64>,
     type_definition_request_id: Option<u64>,
-    /// The `(active file, last-seen LSP edit seq)` the OUTLINE was last synced
-    /// to, so `sync_outline` re-requests symbols exactly once per tab switch or
-    /// edit batch. `None` seq means the file has no language server.
-    outline_synced: Option<(PathBuf, Option<u64>)>,
+    /// What the OUTLINE was last synced to, so `sync_outline` re-requests symbols
+    /// exactly once per tab switch or edit batch.
+    outline_synced: Option<OutlineKey>,
     /// A large buffer's syntax outline being parsed off the UI thread
     /// (#1150): the `outline_synced` key its snapshot was taken at, and
     /// where the symbols land. One at a time; typing meanwhile coalesces
     /// into one fresh parse when it lands.
     outline_parse: Option<(OutlineKey, OutlineParse)>,
     /// The `outline_synced` key the last off-thread parse was started for.
-    outline_parsed_for: Option<(PathBuf, Option<u64>)>,
+    outline_parsed_for: Option<OutlineKey>,
     /// The file and edit seq whose language-server outline last landed: a
     /// syntax parse of that same buffer finishing later must not replace
     /// the richer symbols.

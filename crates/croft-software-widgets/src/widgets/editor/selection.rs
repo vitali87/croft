@@ -468,10 +468,49 @@ impl Editor {
                     .collect()
             })
             .collect();
+        self.push_expand_steps(converted);
+    }
+
+    /// [`Self::install_selection_chains`] for chains of byte ranges in the
+    /// `\n`-joined text, as an extension's program gives them (#3095).
+    pub fn install_selection_ranges(&mut self, chains: &[Vec<(usize, usize)>]) {
+        self.validate_expand_stacks();
+        let mut starts = vec![0];
+        for line in &self.lines {
+            starts.push(starts[starts.len() - 1] + line.len() + 1);
+        }
+        let place = |byte: usize| {
+            let row = starts.partition_point(|&s| s <= byte).max(1) - 1;
+            let before = self.lines.get(row)?.get(..byte - starts[row])?;
+            Some((row, before.chars().count()))
+        };
+        let select = |&(start, end): &(usize, usize)| {
+            Some(EditorSelection {
+                anchor: place(start)?,
+                head: place(end)?,
+            })
+        };
+        let steps = chains.iter();
+        let steps = steps.map(|chain| chain.iter().filter_map(select).collect());
+        let steps = steps.collect();
+        self.push_expand_steps(steps);
+    }
+
+    /// What every cursor has selected, as bytes of the `\n`-joined text.
+    pub fn selections_in_bytes(&self) -> Vec<(usize, usize)> {
+        let selections = self.cursor_selections().into_iter();
+        let bytes = selections.map(|s| {
+            let (start, end) = s.normalised();
+            (self.char_pos_to_byte(start), self.char_pos_to_byte(end))
+        });
+        bytes.collect()
+    }
+
+    fn push_expand_steps(&mut self, chains: Vec<Vec<EditorSelection>>) {
         let Some(se) = self.select_expand.as_mut() else {
             return;
         };
-        for (st, chain) in se.stacks.iter_mut().zip(converted) {
+        for (st, chain) in se.stacks.iter_mut().zip(chains) {
             let cur = st.steps[st.pos].normalised();
             st.steps.truncate(st.pos + 1);
             let mut last = cur;

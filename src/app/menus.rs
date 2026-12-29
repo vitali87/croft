@@ -1833,9 +1833,7 @@ impl App {
         if old_mode != self.editor.language() || prev_lsp != next_lsp {
             // The outline key normally changes on an edit. A switch of
             // language can leave both the path and edit sequence unchanged.
-            self.outline_synced = None;
-            self.outline_parsed_for = None;
-            self.outline_parse = None;
+            self.forget_outline();
             self.outline.clear();
         }
         if prev_lsp == next_lsp {

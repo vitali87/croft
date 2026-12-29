@@ -12,7 +12,8 @@
 //!
 //! A program says what to show and croft draws it, with the user's theme and
 //! shortcuts. It can show tables, documents and trees, report the problems in a
-//! file, and color the code of a language: it implements [`FileSource`] and hands it to [`serve`].
+//! file, and read the code of a language: its colors, its outline and its parts.
+//! It implements [`FileSource`] and hands it to [`serve`].
 //! docs/EXTENSIONS.md has the messages for programs not written in Rust.
 
 use std::io::{BufRead, Write};
@@ -34,6 +35,8 @@ pub const TREES_OPEN: &str = "trees/open";
 pub const TREES_SAVE: &str = "trees/save";
 pub const PROBLEMS_CHECK: &str = "problems/check";
 pub const SYNTAX_HIGHLIGHT: &str = "syntax/highlight";
+pub const SYNTAX_OUTLINE: &str = "syntax/outline";
+pub const SYNTAX_SELECTION_RANGES: &str = "syntax/selection_ranges";
 
 /// The one message a program sends unasked, with [`Progress`] as its params and
 /// no id: how far it is with the request it is answering.
@@ -213,6 +216,53 @@ pub struct Highlights {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Highlight(pub usize, pub usize, pub std::borrow::Cow<'static, str>);
 
+/// The params of [`SYNTAX_OUTLINE`], answered with an [`Outline`]: a buffer as it
+/// is now, as in [`HighlightText`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineText {
+    pub language: String,
+    pub text: String,
+}
+
+/// What a text defines: its functions, types and the like.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outline {
+    /// Every symbol, each before those it holds.
+    pub symbols: Vec<Symbol>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Symbol {
+    pub name: String,
+    /// `function`, `method`, `class` and so on: what docs/EXTENSIONS.md lists.
+    pub kind: std::borrow::Cow<'static, str>,
+    /// The bytes of its name, where the reader is taken.
+    pub at: (usize, usize),
+    /// The bytes of all of it. The caret is in the symbol while it is in them.
+    pub range: (usize, usize),
+    /// How many symbols it is in.
+    #[serde(default)]
+    pub depth: u16,
+}
+
+/// The params of [`SYNTAX_SELECTION_RANGES`], answered with [`Around`]: what
+/// Expand Selection selects next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartsAround {
+    pub language: String,
+    pub text: String,
+    /// The bytes of each selection. A caret has none: its two numbers are the
+    /// same.
+    pub selections: Vec<(usize, usize)>,
+}
+
+/// For each selection, in their order, the parts of the code that hold it and
+/// more: their bytes, the smallest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Around {
+    pub ranges: Vec<Vec<(usize, usize)>>,
+}
+
 /// How far a program is with what it was asked: croft shows it in the status
 /// bar, and waits longer for a program that says it is still at work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +330,16 @@ pub trait FileSource {
     /// What the parts of the text are.
     fn highlight(&mut self, _ask: &HighlightText) -> Result<Highlights, String> {
         Err(String::from("this extension colors no code"))
+    }
+
+    /// What the text defines.
+    fn outline(&mut self, _ask: &OutlineText) -> Result<Outline, String> {
+        Err(String::from("this extension outlines no code"))
+    }
+
+    /// The parts of the text that hold each selection.
+    fn parts_around(&mut self, _ask: &PartsAround) -> Result<Around, String> {
+        Err(String::from("this extension knows no parts of code"))
     }
 
     /// Write the file that `node` holds to `to`.
@@ -382,6 +442,14 @@ fn answer(
         SYNTAX_HIGHLIGHT => {
             let ask: HighlightText = read(params)?;
             json!(source.highlight(&ask).map_err(failed)?)
+        }
+        SYNTAX_OUTLINE => {
+            let ask: OutlineText = read(params)?;
+            json!(source.outline(&ask).map_err(failed)?)
+        }
+        SYNTAX_SELECTION_RANGES => {
+            let ask: PartsAround = read(params)?;
+            json!(source.parts_around(&ask).map_err(failed)?)
         }
         _ => return Err((METHOD_NOT_FOUND, format!("unknown request {method:?}"))),
     };

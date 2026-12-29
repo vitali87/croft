@@ -11,8 +11,8 @@ mod grammars;
 #[cfg(test)]
 use grammars::reload_user_grammars;
 pub use grammars::{
-    Colorer, color_with_programs, languages_of_programs, load_enabled_grammars_once, program_for,
-    reload_enabled_grammars,
+    CodeReader, color_with_programs, languages_of_programs, load_enabled_grammars_once,
+    program_for, reload_enabled_grammars,
 };
 pub use grammars::{custom_block_comment, custom_line_comment};
 
@@ -3135,7 +3135,7 @@ impl<'a> Painter<'a> {
 /// language's own rules have to do. With `within`, only the lines of those bytes
 /// are colored; the strings and comments are the whole text's.
 pub fn highlight_with_program(
-    program: &dyn Colorer,
+    program: &dyn CodeReader,
     kind: LangKind,
     text: &str,
     line_starts: &[usize],
@@ -3212,6 +3212,22 @@ pub fn capture_names(
     )?;
     spans.extend(outside(last, text.len()));
     Some((spans, tree))
+}
+
+/// The parts of a text that hold the bytes `selection` and more, the smallest
+/// first, by its syntax tree.
+pub fn nodes_around(tree: &tree_sitter::Tree, selection: (usize, usize)) -> Vec<(usize, usize)> {
+    let mut node = (tree.root_node()).descendant_for_byte_range(selection.0, selection.1);
+    let (mut around, mut last) = (Vec::new(), selection);
+    while let Some(at) = node {
+        let (start, end) = (at.start_byte(), at.end_byte());
+        if start <= last.0 && end >= last.1 && (start, end) != last {
+            last = (start, end);
+            around.push(last);
+        }
+        node = at.parent();
+    }
+    around
 }
 
 fn project_range(
@@ -3463,7 +3479,7 @@ mod tests {
     #[test]
     fn a_program_no_longer_used_is_let_go_elsewhere() {
         struct Leaves(std::sync::mpsc::Sender<std::thread::ThreadId>);
-        impl Colorer for Leaves {
+        impl CodeReader for Leaves {
             fn key(&self) -> String {
                 String::new()
             }
@@ -3482,7 +3498,7 @@ mod tests {
             }
         }
         let (left, leaves) = std::sync::mpsc::channel();
-        let program: std::sync::Arc<dyn Colorer> = std::sync::Arc::new(Leaves(left));
+        let program: std::sync::Arc<dyn CodeReader> = std::sync::Arc::new(Leaves(left));
         assert_eq!(color_with_programs([("loud", program)].into()), ["loud"]);
         assert_eq!(color_with_programs(HashMap::new()), ["loud"]);
         let by = leaves.recv_timeout(std::time::Duration::from_secs(10));

@@ -17001,9 +17001,9 @@ fn windowed_brackets_keep_offscreen_protection_and_nesting_on_scroll() {
 }
 
 /// An extension's program (#3095) that reads its language as croft reads Rust.
-struct RustColorer(std::sync::Mutex<Vec<Option<(usize, usize)>>>);
+struct RustReader(std::sync::Mutex<Vec<Option<(usize, usize)>>>);
 
-impl crate::highlight::Colorer for RustColorer {
+impl crate::highlight::CodeReader for RustReader {
     fn key(&self) -> String {
         String::from("rust")
     }
@@ -17029,7 +17029,7 @@ fn a_program_colors_the_part_in_view() {
         "fn main() {{ /* {{ */\n{blank}    let text = \"}}\"; // }} TODO\n{blank}    if true {{}}\n}}"
     );
     let kind = LangKind::Custom("rusty");
-    let program = std::sync::Arc::new(RustColorer(Default::default()));
+    let program = std::sync::Arc::new(RustReader(Default::default()));
     let run = |kind, program, window| {
         run_highlight_pass_cancel(kind, text.clone(), None, None, program, window, None).unwrap()
     };
