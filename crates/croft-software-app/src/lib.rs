@@ -17,7 +17,6 @@ mod stream;
 
 use std::num::NonZeroU32;
 use std::rc::Rc;
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::term::TermMode;
@@ -52,7 +51,6 @@ const END_LIMIT: Duration = Duration::from_secs(5);
 /// Open the window, with croft in it run with `args`, until croft ends.
 pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     let launch = start::launch(args)?;
-    let fonts = std::thread::spawn(draw::load_fonts);
     let mut builder = EventLoop::<Told>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -61,10 +59,15 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         builder.with_default_menu(false);
     }
     let events = builder.build().context("opening a window")?;
+    // croft starts meanwhile, and is drawn once they are found.
+    let tell = events.create_proxy();
+    std::thread::spawn(move || {
+        let _ = tell.send_event(Told::Fonts(Box::new(draw::load_fonts())));
+    });
     let mut app = App {
         launch,
         settings: Settings::load(),
-        fonts: Some(fonts),
+        fonts: None,
         tell: events.create_proxy(),
         open: None,
         failed: None,
@@ -79,7 +82,8 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
 struct App {
     launch: start::Launch,
     settings: Settings,
-    fonts: Option<JoinHandle<FontSystem>>,
+    /// Found before the window was open.
+    fonts: Option<Box<FontSystem>>,
     tell: EventLoopProxy<Told>,
     open: Option<Open>,
     failed: Option<anyhow::Error>,
@@ -91,7 +95,8 @@ struct Open {
     surface: Surface,
     // The surface is drawn through it.
     _context: Context,
-    painter: Painter,
+    /// None until the fonts are found, and then nothing is drawn yet.
+    painter: Option<Painter>,
     session: Session,
     size: Size,
     clipboard: Option<arboard::Clipboard>,
@@ -117,15 +122,13 @@ impl ApplicationHandler<Told> for App {
         if self.open.is_some() {
             return;
         }
-        let fonts = self.fonts.take();
-        match Open::new(
-            events,
-            &self.launch,
-            &self.settings,
-            fonts,
-            self.tell.clone(),
-        ) {
-            Ok(open) => self.open = Some(open),
+        match Open::new(events, &self.launch, &self.settings, self.tell.clone()) {
+            Ok(mut open) => {
+                if let Some(fonts) = self.fonts.take() {
+                    open.take_fonts(*fonts, &self.settings);
+                }
+                self.open = Some(open);
+            }
             Err(e) => {
                 self.failed = Some(e);
                 events.exit();
@@ -144,9 +147,13 @@ impl ApplicationHandler<Told> for App {
 
     fn user_event(&mut self, events: &ActiveEventLoop, told: Told) {
         let Some(open) = &mut self.open else {
+            if let Told::Fonts(fonts) = told {
+                self.fonts = Some(fonts);
+            }
             return;
         };
         match told {
+            Told::Fonts(fonts) => open.take_fonts(*fonts, &self.settings),
             Told::Changed => open.window.request_redraw(),
             Told::Title(title) => open.window.set_title(&title_of(title.as_deref())),
             Told::Copied(text) => {
@@ -214,7 +221,6 @@ impl Open {
         events: &ActiveEventLoop,
         launch: &start::Launch,
         settings: &Settings,
-        fonts: Option<JoinHandle<FontSystem>>,
         tell: EventLoopProxy<Told>,
     ) -> Result<Self> {
         let attributes = Window::default_attributes()
@@ -244,15 +250,9 @@ impl Open {
         let drawing = |e: softbuffer::SoftBufferError| anyhow::anyhow!("drawing in it: {e}");
         let context = Context::new(window.clone()).map_err(drawing)?;
         let surface = Surface::new(&context, window.clone()).map_err(drawing)?;
-        let fonts = fonts.and_then(|loading| loading.join().ok());
-        let painter = Painter::new(
-            fonts.unwrap_or_else(draw::load_fonts),
-            settings.font.clone(),
-            settings.font_size,
-            window.scale_factor() as f32,
-        );
         let inner = window.inner_size();
-        let size = painter.grid_for(inner.width, inner.height);
+        let scale = window.scale_factor() as f32;
+        let size = draw::likely_grid(settings.font_size, scale, inner.width, inner.height);
         let session = Session::start(launch, size, move |told| {
             let _ = tell.send_event(told);
         })?;
@@ -260,7 +260,7 @@ impl Open {
             window,
             surface,
             _context: context,
-            painter,
+            painter: None,
             session,
             size,
             clipboard: arboard::Clipboard::new().ok(),
@@ -276,13 +276,24 @@ impl Open {
         })
     }
 
+    fn take_fonts(&mut self, fonts: FontSystem, settings: &Settings) {
+        self.painter = Some(Painter::new(
+            fonts,
+            settings.font.clone(),
+            settings.font_size,
+            self.window.scale_factor() as f32,
+        ));
+        self.fit(self.window.inner_size());
+    }
+
     fn window_event(&mut self, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(size) => self.fit(size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.painter
-                    .set_size(self.painter.size(), scale_factor as f32);
+                if let Some(painter) = &mut self.painter {
+                    painter.set_size(painter.size(), scale_factor as f32);
+                }
                 self.fit(self.window.inner_size());
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -318,10 +329,10 @@ impl Open {
         let base = event.key_without_modifiers();
         let pressed = event.state == ElementState::Pressed;
         if let Some(larger) = zoom(&base, self.mods) {
-            if pressed {
+            if let (true, Some(painter)) = (pressed, &mut self.painter) {
                 let step = if larger { 1.0 } else { -1.0 };
                 let scale = self.window.scale_factor() as f32;
-                self.painter.set_size(self.painter.size() + step, scale);
+                painter.set_size(painter.size() + step, scale);
                 self.fit(self.window.inner_size());
             }
             return;
@@ -356,7 +367,10 @@ impl Open {
     }
 
     fn moved(&mut self, to: PhysicalPosition<f64>) {
-        let at = self.painter.cell_at(to.x, to.y, self.size);
+        let Some(painter) = &self.painter else {
+            return;
+        };
+        let at = painter.cell_at(to.x, to.y, self.size);
         if at != self.at {
             self.at = at;
             self.pointer(Pointer::Moved(self.held));
@@ -367,8 +381,8 @@ impl Open {
         let (x, y) = match delta {
             MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
             MouseScrollDelta::PixelDelta(by) => (
-                by.x / self.painter.cell_w as f64,
-                by.y / self.painter.cell_h as f64,
+                by.x / self.size.cell_w as f64,
+                by.y / self.size.cell_h as f64,
             ),
         };
         let whole = |sum: &mut f64, by: f64| {
@@ -394,7 +408,10 @@ impl Open {
     }
 
     fn fit(&mut self, window: PhysicalSize<u32>) {
-        let size = self.painter.grid_for(window.width, window.height);
+        let Some(painter) = &self.painter else {
+            return;
+        };
+        let size = painter.grid_for(window.width, window.height);
         if size != self.size {
             self.size = size;
             self.session.resize(size);
@@ -415,6 +432,10 @@ impl Open {
     }
 
     fn draw(&mut self) {
+        let blinks = self.blinks();
+        let Some(painter) = &mut self.painter else {
+            return;
+        };
         let size = self.window.inner_size();
         let (Some(width), Some(height)) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
@@ -423,20 +444,19 @@ impl Open {
         };
         let look = CursorLook {
             focused: self.focused,
-            blinked_off: self.blinks()
-                && self.lit.elapsed().as_millis() / BLINK.as_millis() % 2 == 1,
+            blinked_off: blinks && self.lit.elapsed().as_millis() / BLINK.as_millis() % 2 == 1,
         };
         let pixels = {
             let screen = lock(&self.session.screen);
             let at = screen.term.grid().cursor.point;
             let row = usize::try_from(at.line.0).unwrap_or_default();
-            let (x, y) = self.painter.corner_of(at.column.0, row);
+            let (x, y) = painter.corner_of(at.column.0, row);
             // Where a list of candidates opens for Chinese or Japanese.
             self.window.set_ime_cursor_area(
                 PhysicalPosition::new(x as u32, y as u32),
-                PhysicalSize::new(self.painter.cell_w as u32, self.painter.cell_h as u32),
+                PhysicalSize::new(painter.cell_w as u32, painter.cell_h as u32),
             );
-            self.painter.paint(&screen, size.width, size.height, look)
+            painter.paint(&screen, size.width, size.height, look)
         };
         if self.surface.resize(width, height).is_err() {
             return;

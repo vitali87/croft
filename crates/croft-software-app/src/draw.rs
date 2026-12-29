@@ -109,11 +109,35 @@ struct Ink {
 }
 
 /// The computer's fonts and the icons. Looking them all up takes a while, so
-/// it is done on a thread while the window opens.
+/// it is done on a thread while croft starts.
 pub fn load_fonts() -> FontSystem {
     let mut fonts = FontSystem::new();
     fonts.db_mut().load_font_data(SYMBOLS.to_vec());
     fonts
+}
+
+fn margin(scale: f32) -> usize {
+    (MARGIN * scale).round() as usize
+}
+
+fn grid(margin: usize, (cell_w, cell_h): (usize, usize), width: u32, height: u32) -> Size {
+    let room = |n: u32| (n as usize).saturating_sub(2 * margin);
+    Size {
+        cols: (room(width) / cell_w).max(2),
+        rows: (room(height) / cell_h).max(1),
+        cell_w,
+        cell_h,
+    }
+}
+
+/// The grid most fonts give, whose letters are 0.6 as wide as they are high:
+/// croft starts with it, before the font is found, and hears of another only
+/// if the font turns out to need it.
+pub fn likely_grid(size: f32, scale: f32, width: u32, height: u32) -> Size {
+    let size = (size * scale).round().max(4.0);
+    let cell = |n: f32| (n.round() as usize).max(1);
+    let cells = (cell(size * 0.6), cell(size * LINE_HEIGHT));
+    grid(margin(scale), cells, width, height)
 }
 
 impl Painter {
@@ -169,7 +193,7 @@ impl Painter {
     }
 
     fn margin(&self) -> usize {
-        (MARGIN * self.scale).round() as usize
+        margin(self.scale)
     }
 
     /// Learn how large a cell is from the font.
@@ -255,13 +279,7 @@ impl Painter {
 
     /// The cells that fit in a window of `width` by `height` pixels.
     pub fn grid_for(&self, width: u32, height: u32) -> Size {
-        let room = |n: u32| (n as usize).saturating_sub(2 * self.margin());
-        Size {
-            cols: (room(width) / self.cell_w).max(2),
-            rows: (room(height) / self.cell_h).max(1),
-            cell_w: self.cell_w,
-            cell_h: self.cell_h,
-        }
+        grid(self.margin(), (self.cell_w, self.cell_h), width, height)
     }
 
     /// The window's pixel at which a cell starts.
@@ -676,6 +694,13 @@ mod tests {
             colors.sort_by_key(|&(color, n)| (std::cmp::Reverse(n), color));
             colors.into_iter().map(|(color, _)| color).collect()
         }
+    }
+
+    #[test]
+    fn the_grid_is_known_before_the_font() {
+        let cells = |size: Size| (size.cols, size.rows, size.cell_w, size.cell_h);
+        assert_eq!(cells(likely_grid(13.0, 1.0, 804, 484)), (100, 30, 8, 16));
+        assert_eq!(cells(likely_grid(13.0, 2.0, 1608, 938)), (100, 30, 16, 31));
     }
 
     #[test]

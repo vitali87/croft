@@ -23,7 +23,7 @@ const TERM_PROGRAM: &str = "croft-app";
 /// How long a frame may stay unfinished before what there is of it is shown.
 const FRAME_LIMIT: Duration = Duration::from_millis(150);
 
-/// What the session tells the window.
+/// What the window is told by the session, and by the search for fonts.
 #[derive(Debug)]
 pub enum Told {
     /// The screen changed.
@@ -32,6 +32,8 @@ pub enum Told {
     /// croft copied this.
     Copied(String),
     Bell,
+    /// The computer's fonts are found.
+    Fonts(Box<cosmic_text::FontSystem>),
     /// croft ended: well, or with an error it may have written.
     Ended {
         well: bool,
@@ -257,8 +259,9 @@ impl Session {
         std::thread::spawn(move || {
             while let Ok(bytes) = from_window.recv() {
                 let Some(bytes) = bytes else {
+                    // It may still ask something, so the answers go on.
                     let _ = hang_up.kill();
-                    break;
+                    continue;
                 };
                 if input
                     .write_all(&bytes)

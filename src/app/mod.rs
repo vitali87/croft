@@ -6383,6 +6383,8 @@ pub fn run(
 
     let mut result = main_loop(&mut app, &mut terminal, launch);
     if crate::idle_wait::ending() {
+        // First what there is, in case the terminal gives trouble.
+        app.keep_unsaved_for_next_launch();
         take_last_input(&mut app);
     }
     if crate::idle_wait::ending() || result.is_err() {
@@ -6808,15 +6810,30 @@ fn finish_deferred_launch(app: &mut App, open: impl FnOnce(&mut App)) {
     app.last_focus_signature = None;
 }
 
-/// Take in what was typed before croft was told to end: those keys may have
-/// arrived in the same moment. Nothing is drawn, and a terminal that keeps
-/// sending holds croft up for half a second at most.
+/// Take in what was typed before croft was told to end: those keys may arrive
+/// in the same moment, and the signal overtakes the ones the kernel is still
+/// passing on, hence the short waits. Nothing is drawn, and a terminal that
+/// keeps sending holds croft up for half a second at most.
 fn take_last_input(app: &mut App) {
+    use std::io::Write;
+
     let until = std::time::Instant::now() + Duration::from_millis(500);
-    while !app.quit
-        && std::time::Instant::now() < until
-        && matches!(event::poll(Duration::ZERO), Ok(true))
-    {
+    let mut asked = false;
+    while !app.quit && std::time::Instant::now() < until {
+        let wait = Duration::from_millis(if asked { 100 } else { 25 });
+        match event::poll(wait) {
+            Ok(true) => {}
+            Ok(false) if !asked && crate::idle_wait::input_is_waiting() => {
+                // A resize in the same moment has crossterm leave keys unread
+                // until more input comes (crossterm-rs/crossterm#1126). The
+                // answer to a question is more input.
+                asked = true;
+                let mut out = std::io::stdout();
+                let _ = out.write_all(b"\x1b[c").and_then(|()| out.flush());
+                continue;
+            }
+            _ => return,
+        }
         match event::read() {
             Ok(Event::Key(key)) => {
                 if app.handle_key(key).is_err() {
