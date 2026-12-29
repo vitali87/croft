@@ -284,6 +284,33 @@ pub fn is_syncable_config_path(path: &std::path::Path) -> bool {
 /// `workspace::update_json_store`) to coordinate writes to `path` between
 /// running editors and `croft devcontainer --receive-config` (#1209).
 pub fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let lock = open_lock_file(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// [`lock_file`], or a `TimedOut` error when another holds it for longer than
+/// `limit`.
+pub fn lock_file_within(
+    path: &std::path::Path,
+    limit: std::time::Duration,
+) -> std::io::Result<std::fs::File> {
+    let lock = open_lock_file(path)?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn open_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let lock_path = path.with_extension("lock");
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(false).write(true);
@@ -299,7 +326,6 @@ pub fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
             format!("{} is not a regular file", lock_path.display()),
         ));
     }
-    lock.lock()?;
     Ok(lock)
 }
 

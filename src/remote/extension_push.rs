@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::config_sync::SyncState;
+use std::time::Duration;
 
 /// Fetches the bundle of an extension for a target triple: of the version whose
 /// manifest has the given sha256, or without one, of the index's.
@@ -75,8 +76,13 @@ fn push_extensions(
     bundle: Bundle,
     log: &mut dyn FnMut(String),
 ) {
-    let _one_at_a_time = match lock_host(state_path, host) {
+    let _one_at_a_time = match lock_host(state_path, host, LOCK_LIMIT) {
         Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return log(format!(
+                "Extensions: another croft is still sending to {host}; the next connect, or `croft sync-config {host}`, sends what is left"
+            ));
+        }
         Err(e) => return log(format!("Extensions: nothing sent to {host}: {e}")),
     };
     let extensions = extensions();
@@ -124,11 +130,13 @@ fn push_extensions(
         };
         match sent {
             Ok(()) => {
-                let _ = SyncState::update(state_path, |state| {
-                    state.file_mut(host, id).pushed = Some(sha256.clone());
-                });
-                if !same {
-                    log(format!("Extensions: added '{id}' on {host}"));
+                let noted = note_sent(state_path, host, id, sha256);
+                match noted {
+                    Ok(()) if same => {}
+                    Ok(()) => log(format!("Extensions: added '{id}' on {host}")),
+                    Err(e) => log(format!(
+                        "Extensions: '{id}' is on {host}, but that could not be noted here ({e}), so it is sent again if you remove it there"
+                    )),
                 }
             }
             Err(e) => log(format!("Extensions: could not add '{id}' on {host}: {e:#}")),
@@ -136,15 +144,54 @@ fn push_extensions(
     }
 }
 
-/// Wait for any other send to `host` to end. Let go of when dropped.
-fn lock_host(state_path: &Path, host: &str) -> std::io::Result<std::fs::File> {
+/// Keep that `host` was sent `id` as of `sha256`. Tried a few times: what is
+/// not kept is sent again.
+fn note_sent(state_path: &Path, host: &str, id: &str, sha256: &str) -> std::io::Result<()> {
+    let note = || {
+        SyncState::update(state_path, |state| {
+            state.file_mut(host, id).pushed = Some(sha256.to_string());
+        })
+    };
+    note()
+        .or_else(|_| {
+            thread::sleep(Duration::from_millis(200));
+            note()
+        })
+        .or_else(|_| {
+            thread::sleep(Duration::from_secs(1));
+            note()
+        })
+}
+
+/// How long a send waits for another one to the same host.
+const LOCK_LIMIT: Duration = Duration::from_secs(120);
+/// How long the remote may take to say what it has.
+const LOOK_LIMIT: Duration = Duration::from_secs(60);
+/// How long the remote may take to install a bundle, which it checks against
+/// the signed index over its own network. It stops itself at
+/// [`REMOTE_INSTALL_SECS`], before ssh is given up on here: an install that
+/// went on without anyone waiting could overlap the next.
+const INSTALL_LIMIT: Duration = Duration::from_secs(REMOTE_INSTALL_SECS + 30);
+const REMOTE_INSTALL_SECS: u64 = 240;
+
+/// How long `bytes` may take on `lane`: four times what its limit allows for,
+/// and a minute to get going.
+fn transfer_limit(lane: &bulk::BulkLane, bytes: usize) -> Duration {
+    let secs = bytes as u64 / 1024 / u64::from(lane.bwlimit_kbps().max(1));
+    Duration::from_secs(60 + 4 * secs)
+}
+
+/// Wait for any other send to `host` to end, but no longer than `limit`. Let
+/// go of when dropped.
+fn lock_host(state_path: &Path, host: &str, limit: Duration) -> std::io::Result<std::fs::File> {
     if let Some(dir) = state_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     // A host's name can hold what a file's cannot.
     let host = host.to_ascii_lowercase();
     let name = &crate::net::sha256_hex(host.as_bytes())[..16];
-    crate::config_sync::lock_file(&state_path.with_file_name(format!("extension-sync-{name}")))
+    let path = state_path.with_file_name(format!("extension-sync-{name}"));
+    crate::config_sync::lock_file_within(&path, limit)
 }
 
 /// What a remote says before anything is sent to it.
@@ -177,13 +224,12 @@ fi
     }
     script.push_str("exit 0\n");
     let mut command = ssh_socket_read(socket, host, &script);
-    let out = crate::proc::spawn_retrying_busy(&mut command)
-        .and_then(Child::wait_with_output)
-        .ok()?;
+    let keep = crate::proc::Keep::All { cap: 1024 * 1024 };
+    let out = bounded(keep, LOOK_LIMIT).run(&mut command).ok()?;
     if !out.status.success() {
         return None;
     }
-    parse_remote(&String::from_utf8_lossy(&out.stdout))
+    parse_remote(&out.stdout.text())
 }
 
 /// Puts croft on the `PATH` of a remote command, as the session's launch does.
@@ -225,7 +271,8 @@ fn install_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]
     let own = local.file_name().unwrap_or_default().to_string_lossy();
     let name = format!(".cache/croft/{own}.croft-extension");
     let mut ship = ship_file_rsync_command(lane, socket, &local, &format!("{host}:{name}"));
-    let shipped = run_quietly(&mut ship).or_else(|rsync| {
+    let limit = transfer_limit(lane, bundle.len());
+    let shipped = run_quietly(&mut ship, limit).or_else(|rsync| {
         // Either side may have no rsync, as for the config files (#960).
         stream_there(lane, host, socket, &name, bundle)
             .with_context(|| format!("sending it (rsync: {rsync:#})"))
@@ -234,9 +281,11 @@ fn install_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]
     shipped?;
     let mut install = lane.ssh_command(socket);
     install.arg(host).arg(format!(
-        "{REMOTE_CROFT}croft extension install --keep-disabled \"$HOME/{name}\"; got=$?; rm -f \"$HOME/{name}\"; exit $got"
+        r#"{REMOTE_CROFT}croft extension install --keep-disabled "$HOME/{name}" & c=$!
+(sleep {REMOTE_INSTALL_SECS}; kill -9 $c) </dev/null >/dev/null 2>&1 & w=$!
+wait $c; got=$?; kill $w 2>/dev/null; rm -f "$HOME/{name}"; exit $got"#
     ));
-    run_quietly(&mut install)
+    run_quietly(&mut install, INSTALL_LIMIT)
 }
 
 /// Pipe `bundle` through ssh into `name` in the remote's home, no faster than
@@ -259,50 +308,112 @@ fn stream_there(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = crate::proc::spawn_retrying_busy(&mut command)?;
-    let pause =
-        std::time::Duration::from_secs_f64(CHUNK_KB as f64 / f64::from(lane.bwlimit_kbps().max(1)));
-    let mut written = Ok(());
-    if let Some(mut stdin) = child.stdin.take() {
+    let child = crate::proc::spawn_retrying_busy(&mut command)?;
+    let pause = Duration::from_secs_f64(CHUNK_KB as f64 / f64::from(lane.bwlimit_kbps().max(1)));
+    let limit = transfer_limit(lane, bundle.len());
+    let mut whole = false;
+    let out = bulk::feed_within(child, limit, |mut stdin| {
         for (i, chunk) in bundle.chunks(CHUNK_KB * 1024).enumerate() {
             if i > 0 {
                 thread::sleep(pause);
             }
-            written = stdin.write_all(chunk);
-            if written.is_err() {
-                break;
-            }
+            stdin.write_all(chunk)?;
         }
-    }
-    // What the remote said tells more than the broken pipe it left.
-    succeeded(child.wait_with_output()?)?;
-    Ok(written?)
+        whole = true;
+        Ok(())
+    })
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => took_too_long(limit),
+        _ => e.into(),
+    })?;
+    // What the remote said tells more than that it stopped reading.
+    succeeded(out.status, &String::from_utf8_lossy(&out.stderr))?;
+    anyhow::ensure!(whole, "the connection closed before all of it was sent");
+    Ok(())
 }
 
-/// Run `command` off the terminal, with the last thing it said as the error.
-fn run_quietly(command: &mut Command) -> Result<()> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    succeeded(crate::proc::spawn_retrying_busy(command).and_then(Child::wait_with_output)?)
+/// How the commands of a send run: off the terminal, and killed with what they
+/// started at `limit`. The send holds its host's lock meanwhile, so one that
+/// never ended would keep every later send away.
+fn bounded(stdout: crate::proc::Keep, limit: Duration) -> crate::proc::Bounded {
+    crate::proc::Bounded {
+        stdout,
+        stderr: crate::proc::Keep::Tail(4096),
+        apart: crate::proc::Apart::Session,
+        limit,
+        retry_busy: true,
+    }
+}
+
+/// Run `command`, with the last thing it said as the error.
+fn run_quietly(command: &mut Command, limit: Duration) -> Result<()> {
+    match bounded(crate::proc::Keep::Nothing, limit).run(command) {
+        Ok(ran) => succeeded(ran.status, &ran.stderr.text()),
+        Err(crate::proc::RunError::TimedOut) => Err(took_too_long(limit)),
+        Err(e) => anyhow::bail!("it could not be run: {e:?}"),
+    }
+}
+
+fn took_too_long(limit: Duration) -> anyhow::Error {
+    anyhow::anyhow!("stopped after {} seconds without an end", limit.as_secs())
 }
 
 /// The last thing a command that failed said, as the error.
-fn succeeded(out: std::process::Output) -> Result<()> {
-    if out.status.success() {
+fn succeeded(status: std::process::ExitStatus, stderr: &str) -> Result<()> {
+    if status.success() {
         return Ok(());
     }
-    let said = String::from_utf8_lossy(&out.stderr);
-    match said.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+    match stderr.lines().map(str::trim).rfind(|line| !line.is_empty()) {
         Some(line) => anyhow::bail!("{line}"),
-        None => anyhow::bail!("it exited with {}", out.status),
+        None => anyhow::bail!("it exited with {status}"),
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A command that never ends is stopped at the limit, one that is fed too,
+    /// so a stuck send lets go of its host.
+    #[test]
+    fn a_stuck_send_is_stopped() {
+        let short = Duration::from_millis(300);
+        let mut stuck = crate::proc::command("sh");
+        stuck.args(["-c", "sleep 60"]);
+        let e = run_quietly(&mut stuck, short).unwrap_err();
+        assert!(e.to_string().contains("stopped after"), "{e}");
+
+        let mut stuck = crate::proc::command("sleep");
+        let child = stuck.arg("60").stdin(Stdio::piped()).spawn().unwrap();
+        let e = bulk::feed_within(child, short, |mut stdin| {
+            use std::io::Write as _;
+            // More than a pipe holds, so the write itself is stuck.
+            stdin.write_all(&vec![0; 4 << 20])
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state.json");
+        let _other = lock_host(&state, "box", short).unwrap();
+        let e = lock_host(&state, "BOX", short).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// What was sent but cannot be noted is told of, not called done.
+    #[test]
+    fn a_send_that_cannot_be_noted_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder in its place: the state can never be written.
+        let state = tmp.path().join("state.json");
+        std::fs::create_dir_all(state.join("full")).unwrap();
+        assert!(note_sent(&state, "box", "lite", "1").is_err());
+        std::fs::remove_dir_all(&state).unwrap();
+        note_sent(&state, "box", "lite", "1").unwrap();
+        let kept = SyncState::load(&state);
+        let kept = kept.file("box", "lite").unwrap().pushed.as_deref();
+        assert_eq!(kept, Some("1"));
+    }
 
     #[test]
     fn a_remote_is_taken_for_what_it_says_it_is() {
@@ -435,10 +546,9 @@ mod tests {
     #[test]
     fn sends_to_one_host_do_not_overlap() {
         use std::sync::mpsc::RecvTimeoutError;
-        use std::time::Duration;
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("sync/state.json");
-        let first = lock_host(&state, "box").unwrap();
+        let first = lock_host(&state, "box", Duration::ZERO).unwrap();
         thread::scope(|scope| {
             let (tell, told) = std::sync::mpsc::channel();
             for host in ["box", "other"] {

@@ -238,23 +238,52 @@ fn measure_throughput(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let started = Instant::now();
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let chunk = vec![0u8; 64 * 1024];
+    let child = cmd.spawn().ok()?;
     let mut sent: u64 = 0;
-    while sent < THROUGHPUT_PROBE_BYTES {
-        if stdin.write_all(&chunk).is_err() {
-            let _ = child.wait();
-            return None;
+    let out = feed_within(child, PROBE_LIMIT, |mut stdin| {
+        let chunk = vec![0u8; 64 * 1024];
+        while sent < THROUGHPUT_PROBE_BYTES {
+            stdin.write_all(&chunk)?;
+            sent += chunk.len() as u64;
         }
-        sent += chunk.len() as u64;
-    }
-    drop(stdin);
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-    Some((sent, started.elapsed()))
+        Ok(())
+    })
+    .ok()?;
+    (out.status.success() && sent >= THROUGHPUT_PROBE_BYTES).then(|| (sent, started.elapsed()))
+}
+
+/// How long the link probe may take: a link slower than this gets the floor.
+const PROBE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Have `feed` write `child`'s stdin and wait for it to exit, for no longer
+/// than `limit`: at that it is killed, which ends a write it was not taking,
+/// and the error is `TimedOut`. A write that failed for another reason is told
+/// by how `child` ended.
+pub(super) fn feed_within(
+    mut child: std::process::Child,
+    limit: Duration,
+    feed: impl FnOnce(std::process::ChildStdin) -> std::io::Result<()> + Send,
+) -> std::io::Result<std::process::Output> {
+    let deadline = Instant::now() + limit;
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        scope.spawn(move || stdin.map(feed));
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return child.wait_with_output(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                ended => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ended
+                        .err()
+                        .unwrap_or_else(|| std::io::ErrorKind::TimedOut.into()));
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]
