@@ -36,6 +36,15 @@ impl SheetView {
         })
     }
 
+    /// Where `cell` is in the grid, if its row is on a page shown.
+    fn place_of_cell(&self, cell: &EditedCell) -> Option<(usize, usize, usize)> {
+        let idx = (self.sqlite_pages.iter()).position(|(table, _)| *table == cell.table)?;
+        let data = self.sheets.get(idx)?;
+        let row = cell.row.checked_sub(data.row_base)?;
+        let there = data.rows.get(row)?.len() > cell.column;
+        there.then_some((idx, row, cell.column))
+    }
+
     /// Show `data`, page `page` of the table at `idx`, with what is unsaved on
     /// it. The steps to undo were about the page before it.
     pub fn show_page(&mut self, idx: usize, page: usize, mut data: SheetData) {
@@ -72,14 +81,20 @@ impl SheetView {
         self.put_edits_back();
     }
 
-    /// `saved` is in the file now. A cell edited once more since then is not.
+    /// `saved` is in the file now. A cell edited once more since then is not, nor
+    /// one whose edit was undone.
     pub fn note_saved_cells(&mut self, saved: &[EditedCell]) {
+        let edits = std::mem::take(&mut self.cell_edits);
+        let known: HashSet<_> = edits.iter().copied().collect();
+        let undone = (saved.iter())
+            .filter_map(|cell| self.place_of_cell(cell))
+            .filter(|cell| !known.contains(cell));
+        let edits: Vec<_> = undone.chain(edits.iter().copied()).collect();
         let saved: HashSet<&EditedCell> = saved.iter().collect();
-        let unsaved = std::mem::take(&mut self.cell_edits);
         let still = |&cell: &(usize, usize, usize)| {
             (self.edited_cell(cell)).is_some_and(|edited| !saved.contains(&edited))
         };
-        self.cell_edits = unsaved.into_iter().filter(still).collect();
+        self.cell_edits = edits.into_iter().filter(still).collect();
         if let Some(program) = &mut self.program {
             program.kept.retain(|cell| !saved.contains(cell));
             program.confirm = None;
@@ -87,7 +102,8 @@ impl SheetView {
         self.saved_grid();
     }
 
-    /// Forget what is unsaved. The cells show it until the file is read again.
+    /// Forget what is unsaved, and what the program was asked: a save under way is
+    /// not wanted either. The cells show it until the file is read again.
     pub fn drop_table_edits(&mut self) {
         self.editing = None;
         self.cell_edits.clear();
@@ -95,6 +111,7 @@ impl SheetView {
         if let Some(program) = &mut self.program {
             program.kept.clear();
             program.confirm = None;
+            program.waiting = None;
         }
         self.dirty = false;
     }
@@ -116,21 +133,18 @@ impl SheetView {
         };
         let mut on_page = vec![Vec::new(); self.sheets.len()];
         let kept = std::mem::take(&mut program.kept);
+        let mut elsewhere = Vec::new();
         for cell in kept {
-            let place = (self.sqlite_pages.iter().zip(&self.sheets).enumerate())
-                .find(|(_, ((table, _), _))| *table == cell.table)
-                .and_then(|(idx, (_, data))| {
-                    let row = cell.row.checked_sub(data.row_base)?;
-                    let there = data.rows.get(row)?.len() > cell.column;
-                    there.then_some((idx, row))
-                });
-            match place {
-                Some((idx, row)) => {
-                    self.cell_edits.push((idx, row, cell.column));
-                    on_page[idx].push((Some(row), cell.column, cell.value));
+            match self.place_of_cell(&cell) {
+                Some((idx, row, column)) => {
+                    self.cell_edits.push((idx, row, column));
+                    on_page[idx].push((Some(row), column, cell.value));
                 }
-                None => program.kept.push(cell),
+                None => elsewhere.push(cell),
             }
+        }
+        if let Some(program) = &mut self.program {
+            program.kept = elsewhere;
         }
         for (data, cells) in self.sheets.iter_mut().zip(on_page) {
             data.set_cells(cells);

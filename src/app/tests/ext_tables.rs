@@ -1121,6 +1121,40 @@ fn an_edit_during_a_save_is_kept() {
     assert!(!app.editor.dirty);
 }
 
+/// Undoing an edit while it is saved leaves the old value to save, and reverting
+/// then leaves the file alone.
+#[test]
+fn an_edit_undone_or_reverted_during_a_save_stays_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    let text = || std::fs::read_to_string(&file).unwrap();
+    type_cell(&mut app, "ONE");
+    app.save();
+    assert!(app.editor.undo());
+    assert!(!app.editor.dirty);
+    settle(&mut app);
+    assert_eq!(text(), "ONE\ntwo\nthree\nfour\nfive\n");
+    assert!(app.editor.dirty);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    app.save();
+    settle(&mut app);
+    assert_eq!(text(), "one\ntwo\nthree\nfour\nfive\n");
+    assert!(!app.editor.dirty);
+
+    type_cell(&mut app, "ONE");
+    app.save();
+    let ask = &mut app.table_asks[0];
+    ask.job = Job::finished(ask.job.wait().expect("an answer"));
+    app.revert_file();
+    settle(&mut app);
+    assert_eq!(text(), "one\ntwo\nthree\nfour\nfive\n");
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    let there = std::fs::read_dir(tmp.path()).unwrap().count();
+    assert_eq!(there, 1, "what was not used is gone");
+}
+
 /// A file that something else wrote is not overwritten without asking, whether it
 /// changed before the save or during it.
 #[test]
