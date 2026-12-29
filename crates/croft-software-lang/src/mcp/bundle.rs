@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -147,6 +148,65 @@ pub fn install(path: &Path, extensions_dir: &Path, keep_disabled: bool) -> Resul
     )
 }
 
+/// How long an install waits for another one to end.
+pub const WAIT_LIMIT: Duration = Duration::from_secs(240);
+/// How long an install in order may take before it is ended.
+pub const INSTALL_LIMIT: Duration = Duration::from_secs(240);
+
+/// Which of a sender's bundles one is, written `sender:number`. A later one
+/// has a higher number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order {
+    sender: String,
+    number: u128,
+}
+
+impl std::str::FromStr for Order {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let (sender, number) = text.split_once(':').context("not sender:number")?;
+        ensure!(
+            !sender.is_empty() && sender.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "a sender is letters and digits"
+        );
+        Ok(Self {
+            sender: sender.to_string(),
+            number: number.parse()?,
+        })
+    }
+}
+
+/// Run `install` alone, one at a time on this machine, and only if no later
+/// bundle of the same sender was before it: a sender may have given up on an
+/// install that is still to come, and has sent the next one since. `dir` keeps
+/// the lock and the highest number of each sender.
+///
+/// The lock is the system's, held by this process: it is let go when the
+/// process ends, however that is, and never before.
+pub fn in_order<T>(
+    dir: &Path,
+    order: &Order,
+    wait: Duration,
+    install: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    std::fs::create_dir_all(dir)?;
+    let _alone = crate::config_sync::lock_file_within(&dir.join("extension-install"), wait)
+        .context("another install is still running")?;
+    let path = dir.join(format!("extension-install-{}.last", order.sender));
+    let last: Option<u128> = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text.trim().parse().context("reading the last number")?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("reading the last number"),
+    };
+    ensure!(
+        last.is_none_or(|last| last < order.number),
+        "a later one was sent since; left as it is"
+    );
+    crate::private_file::write_private_atomically(&path, order.number.to_string().as_bytes())?;
+    install()
+}
+
 fn install_parts(
     parts: Parts,
     extensions_dir: &Path,
@@ -184,6 +244,56 @@ mod tests {
     use super::*;
     use crate::mcp::registry_index::CODEQL_MANIFEST;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    /// An install that was given up on, and starts only after a later one,
+    /// leaves what that installed. Another sender has an order of its own.
+    #[test]
+    fn an_older_install_does_not_undo_a_later_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |order: &str| {
+            let order = order.parse().unwrap();
+            in_order(tmp.path(), &order, Duration::ZERO, || Ok(()))
+        };
+        run("me:7").unwrap();
+        let e = run("me:6").unwrap_err();
+        assert!(e.to_string().contains("a later one was sent"), "{e}");
+        assert!(run("me:7").is_err(), "nor the same one twice");
+        run("you:1").unwrap();
+        run("me:8").unwrap();
+        for wrong in ["me", ":1", "../me:1", "me:x"] {
+            assert!(wrong.parse::<Order>().is_err(), "{wrong}");
+        }
+    }
+
+    /// An install waits for the one that runs, and is given up on when that
+    /// does not end; one that fails lets the next go on.
+    #[test]
+    fn installs_run_one_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, long) = (tmp.path(), Duration::from_secs(20));
+        let order = |n: u32| format!("me:{n}").parse::<Order>().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        in_order(dir, &order(1), long, || {
+            let e = in_order(dir, &order(2), Duration::ZERO, || Ok(())).unwrap_err();
+            assert!(e.to_string().contains("still running"), "{e}");
+            let tell = tell.clone();
+            let (dir, order) = (dir.to_path_buf(), order(3));
+            std::thread::spawn(move || {
+                let done = in_order(&dir, &order, long, || {
+                    tell.send("second").unwrap();
+                    Ok(())
+                });
+                assert!(done.is_ok());
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(told.try_recv().is_err(), "it waits");
+            anyhow::Ok(())
+        })
+        .unwrap();
+        assert_eq!(told.recv_timeout(long), Ok("second"));
+        assert!(in_order(dir, &order(4), long, || bail!("no") as Result<()>).is_err());
+        in_order(dir, &order(5), long, || Ok(())).unwrap();
+    }
 
     fn signed_bundle(manifest: &str, sha256: &str) -> (Vec<u8>, Vec<u8>) {
         let rng = ring::rand::SystemRandom::new();

@@ -671,16 +671,20 @@ impl SyncState {
             .unwrap_or_default()
     }
 
+    /// Not flushed to the disk: a session waits for this before it opens.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         // Renamed in whole: a read meanwhile must not find half of it, which
         // is empty state.
-        crate::private_file::write_private_atomically(path, text.as_bytes())
+        crate::private_file::write_private_cache(path, &self.to_bytes()?)
             .map_err(std::io::Error::other)
     }
 
+    fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).map_err(std::io::Error::other)
+    }
+
     /// Change what is kept at `path`, one croft and thread at a time, so
-    /// neither of two that write at once loses the other's change.
+    /// neither of two that write at once loses the other's change. Flushed.
     pub fn update(
         path: &std::path::Path,
         change: impl FnOnce(&mut SyncState),
@@ -697,7 +701,8 @@ impl SyncState {
         lock.lock()?;
         let mut state = SyncState::load(path);
         change(&mut state);
-        state.save(path)
+        crate::private_file::write_private_atomically(path, &state.to_bytes()?)
+            .map_err(std::io::Error::other)
     }
 
     pub fn file(&self, host: &str, name: &str) -> Option<&FileState> {

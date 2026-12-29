@@ -110,16 +110,17 @@ fn push_extensions(
         return;
     }
     let ids: Vec<&str> = new.iter().map(|(id, _)| id.as_str()).collect();
-    let Some(there) = look_at_remote(host, socket, &ids) else {
-        // No croft there yet, or one from before `croft extension`: the next
-        // connect tries again.
-        log(format!(
-            "Extensions: the croft on {host} cannot add {} yet",
-            ids.join(", ")
-        ));
-        return;
+    let there = match look_at_remote(host, socket, &ids) {
+        Ok(there) => there,
+        // The next connect tries again.
+        Err(why) => {
+            return log(format!(
+                "Extensions: could not add {} on {host}: {why:#}",
+                ids.join(", ")
+            ));
+        }
     };
-    let mut lane = None;
+    let (sender, mut lane) = (sender(), None);
     for (id, sha256) in new {
         let has = there.extensions.get(id);
         if has.is_some_and(Option::is_none) {
@@ -146,12 +147,16 @@ fn push_extensions(
                 let lane = lane.get_or_insert_with(|| bulk::establish(host, socket, |_| {}));
                 let number = next_number(state_path, host, since_epoch())
                     .context("not sent, as that could not be noted here")?;
-                let name = ship_there(&lane.lane, host, socket, &bytes, number)?;
+                let nth = Nth {
+                    sender: &sender,
+                    number,
+                };
+                ship_there(&lane.lane, host, socket, &bytes, &nth.name())?;
                 note(state_path, host, id, |file| {
                     file.sending = Some(sha256.clone());
                 })
                 .context("not installed, as that could not be noted here")?;
-                let installed = install_there(&lane.lane, host, socket, &name);
+                let installed = install_there(&lane.lane, host, socket, nth);
                 if matches!(installed, Err(NotInstalled::Refused(_))) {
                     // Should this fail, it is taken for one cut short.
                     let _ = note(state_path, host, id, |file| file.sending = None);
@@ -201,13 +206,11 @@ fn note(
 const LOCK_LIMIT: Duration = Duration::from_secs(120);
 /// How long the remote may take to say what it has.
 const LOOK_LIMIT: Duration = Duration::from_secs(60);
-/// How long the remote may take to install a bundle, which it checks against
-/// the signed index over its own network. It stops itself at
-/// [`REMOTE_INSTALL_SECS`], after waiting for another one for as long as
-/// [`REMOTE_WAIT_SECS`], before ssh is given up on here.
-const INSTALL_LIMIT: Duration = Duration::from_secs(REMOTE_WAIT_SECS + REMOTE_INSTALL_SECS + 30);
-const REMOTE_WAIT_SECS: u64 = 250;
-const REMOTE_INSTALL_SECS: u64 = 240;
+/// How long the remote may take to install a bundle. It gives up by itself
+/// before that.
+const INSTALL_LIMIT: Duration = Duration::from_secs(
+    crate::mcp::bundle::WAIT_LIMIT.as_secs() + crate::mcp::bundle::INSTALL_LIMIT.as_secs() + 30,
+);
 
 /// How long `bytes` may take on `lane`: four times what its limit allows for,
 /// and a minute to get going.
@@ -267,11 +270,11 @@ struct Remote {
     extensions: std::collections::BTreeMap<String, Option<String>>,
 }
 
-/// Look at the remote's machine and extensions. `None` when its croft cannot
-/// install a bundle, or it cannot be asked.
-fn look_at_remote(host: &str, socket: &Path, ids: &[&str]) -> Option<Remote> {
+/// Look at the remote's machine and extensions. An error says why nothing can
+/// be sent there.
+fn look_at_remote(host: &str, socket: &Path, ids: &[&str]) -> Result<Remote> {
     let mut script = format!(
-        "{REMOTE_CROFT}croft extension install --help 2>/dev/null | grep -q keep-disabled || exit 1\nmkdir -p \"$HOME/.cache/croft\"\nuname -sm\nuname -o 2>/dev/null || echo\n"
+        "{REMOTE_CROFT}croft extension install --help 2>/dev/null | grep -q -e --in-order || exit {TOO_OLD}\nmkdir -p \"$HOME/.cache/croft\"\nuname -sm\nuname -o 2>/dev/null || echo\n"
     );
     for id in ids {
         let id = shell_quote(id);
@@ -287,12 +290,20 @@ fi
     script.push_str("exit 0\n");
     let mut command = ssh_socket_read(socket, host, &script);
     let keep = crate::proc::Keep::All { cap: 1024 * 1024 };
-    let out = bounded(keep, LOOK_LIMIT).run(&mut command).ok()?;
-    if !out.status.success() {
-        return None;
+    let out = bounded(keep, LOOK_LIMIT)
+        .run(&mut command)
+        .map_err(|e| not_run(e, LOOK_LIMIT))?;
+    if out.status.code() == Some(TOO_OLD) {
+        anyhow::bail!(
+            "its croft is missing or too old for this. Connecting with `croft remote {host}` updates it"
+        );
     }
-    parse_remote(&out.stdout.text())
+    succeeded(out.status, &out.stderr.text())?;
+    parse_remote(&out.stdout.text()).context("it did not say what machine it is")
 }
+
+/// The exit code for a croft that has no `croft extension install --in-order`.
+const TOO_OLD: i32 = 9;
 
 /// Puts croft on the `PATH` of a remote command, as the session's launch does.
 const REMOTE_CROFT: &str = "export PATH=\"$HOME/.cargo/bin:$PATH\"\n";
@@ -325,25 +336,24 @@ fn parse_remote(said: &str) -> Option<Remote> {
     })
 }
 
-/// Ship `bundle` over `lane`, and say what it is called in the remote's home.
+/// Ship `bundle` over `lane` into `name` in the remote's home.
 fn ship_there(
     lane: &bulk::BulkLane,
     host: &str,
     socket: &Path,
     bundle: &[u8],
-    number: u128,
-) -> Result<String> {
+    name: &str,
+) -> Result<()> {
     let local = scratch_file("extension", bundle)?;
-    let name = bundle_name(&sender(), number);
     let mut ship = ship_file_rsync_command(lane, socket, &local, &format!("{host}:{name}"));
     let limit = transfer_limit(lane, bundle.len());
     let shipped = run_quietly(&mut ship, limit).or_else(|rsync| {
         // Either side may have no rsync, as for the config files (#960).
-        stream_there(lane, host, socket, &name, bundle)
+        stream_there(lane, host, socket, name, bundle)
             .with_context(|| format!("sending it (rsync: {rsync:#})"))
     });
     let _ = std::fs::remove_file(&local);
-    shipped.map(|()| name)
+    shipped
 }
 
 /// Why an extension is not known to be installed.
@@ -362,68 +372,58 @@ impl NotInstalled {
     }
 }
 
-/// What the names of the bundles this machine ships start with.
+/// Which bundle this is: whose, and the how manieth of theirs.
+#[derive(Clone, Copy)]
+struct Nth<'a> {
+    sender: &'a str,
+    number: u128,
+}
+
+impl Nth<'_> {
+    /// What it is called in the remote's home.
+    fn name(self) -> String {
+        format!(
+            ".cache/croft/from-{}-{}.croft-extension",
+            self.sender, self.number
+        )
+    }
+
+    /// What the remote runs to install it.
+    ///
+    /// Its ssh may have been given up on, before it started or while it runs.
+    /// The croft there keeps such an install from undoing a later one, and
+    /// ends it in time (`crate::mcp::bundle::in_order`). One whose install
+    /// never started left its bundle, which goes after an hour.
+    fn install(self) -> String {
+        let Self { sender, number } = self;
+        let name = self.name();
+        format!(
+            r#"{REMOTE_CROFT}croft extension install --keep-disabled --in-order {sender}:{number} "$HOME/{name}"
+got=$?; rm -f "$HOME/{name}"
+find "$HOME/.cache/croft" -name 'from-{sender}-*.croft-extension' -mmin +60 -exec rm -f {{}} + 2>/dev/null
+exit $got"#
+        )
+    }
+}
+
+/// This machine and user, as the remote tells its senders apart.
 fn sender() -> String {
     let own = (
         crate::session_host::client_name(),
         crate::paths::croft_cache_dir(),
     );
-    let own = crate::net::sha256_hex(format!("{own:?}").as_bytes());
-    format!("from-{}-", &own[..16])
+    crate::net::sha256_hex(format!("{own:?}").as_bytes())[..16].to_string()
 }
 
-/// What `sender` calls the bundle of this number in the remote's home.
-fn bundle_name(sender: &str, number: u128) -> String {
-    format!(".cache/croft/{sender}{number}.croft-extension")
-}
-
-/// What the remote runs to install the bundle shipped there as `name`.
-///
-/// Its ssh may have been given up on: before it started, or while it ran. So
-/// that it can't undo a later one, each install first removes what `sender`
-/// shipped before it, without which an earlier one that starts only now ends
-/// at once, and then waits for one that is running. The lock names whoever
-/// runs, the installer itself too: it may go on when its shell is gone.
-fn install_script(sender: &str, name: &str) -> String {
-    format!(
-        r#"{REMOTE_CROFT}cd "$HOME" || exit 1
-mine={name} lock=.cache/croft/extension-install.lock
-at() {{ a=${{1#.cache/croft/{sender}}}; echo "${{a%.croft-extension}}"; }}
-for f in .cache/croft/{sender}*.croft-extension; do
-  [ "$(at "$f")" -lt "$(at "$mine")" ] 2>/dev/null && rm -f "$f"
-done
-n=0
-until mkdir "$lock" 2>/dev/null; do
-  n=$((n + 1))
-  if [ $n -gt {REMOTE_WAIT_SECS} ]; then
-    rm -f "$mine"; echo 'another install is still running there' >&2; exit 1
-  fi
-  runs=
-  for p in $(cat "$lock/pid" 2>/dev/null); do kill -0 "$p" 2>/dev/null && runs=1; done
-  if [ $n -gt 3 ] && [ -z "$runs" ]; then rm -rf "$lock"; fi
-  sleep 1
-done
-echo $$ > "$lock/pid"
-if [ -f "$mine" ]; then
-  sh -c 'echo $$ >> "$1"; exec croft extension install --keep-disabled "$2"' sh "$lock/pid" "$HOME/$mine" & c=$!
-  (sleep {REMOTE_INSTALL_SECS}; kill -9 $c) </dev/null >/dev/null 2>&1 & w=$!
-  wait $c; got=$?; kill $w 2>/dev/null
-else
-  got=1; echo 'a later send took its place' >&2
-fi
-rm -rf "$mine" "$lock"; exit $got"#
-    )
-}
-
-/// Have the croft on `host` install the bundle shipped there as `name`.
+/// Have the croft on `host` install the bundle shipped there.
 fn install_there(
     lane: &bulk::BulkLane,
     host: &str,
     socket: &Path,
-    name: &str,
+    bundle: Nth,
 ) -> std::result::Result<(), NotInstalled> {
     let mut install = lane.ssh_command(socket);
-    install.arg(host).arg(install_script(&sender(), name));
+    install.arg(host).arg(bundle.install());
     let ran = bounded(crate::proc::Keep::Nothing, INSTALL_LIMIT)
         .run(&mut install)
         .map_err(|e| NotInstalled::Unseen(not_run(e, INSTALL_LIMIT)))?;
@@ -553,79 +553,16 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
     }
 
-    /// An install whose ssh was given up on cannot undo a later one: not when
-    /// it still runs, nor when it starts only after.
+    /// A later bundle has the higher number, whatever the clock does.
     #[test]
-    fn a_later_install_has_the_last_word() {
-        let home = tempfile::tempdir().unwrap();
-        let bin = home.path().join(".cargo/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(home.path().join(".cache/croft")).unwrap();
-        crate::proc::stand_in_script(
-            &bin,
-            "croft",
-            "read -r what < \"$4\"\n[ \"$what\" = slow ] && sleep 2\necho \"$what\" >> \"$HOME/installed\"\n",
-        );
-        let ship = |at: u128, what: &str| {
-            let name = bundle_name("from-me-", at);
-            std::fs::write(home.path().join(&name), format!("{what}\n")).unwrap();
-            let mut run = crate::proc::command("sh");
-            run.arg("-c").arg(install_script("from-me-", &name));
-            run.env("HOME", home.path()).stderr(Stdio::null());
-            run
-        };
-        let installed = || std::fs::read_to_string(home.path().join("installed")).unwrap();
-
-        let mut running = ship(1, "slow").spawn().unwrap();
-        let started = home.path().join(".cache/croft/extension-install.lock/pid");
-        while !started.exists() {
-            thread::sleep(Duration::from_millis(10));
-        }
-        // It has to have opened its bundle, too, which the next one removes.
-        thread::sleep(Duration::from_millis(500));
-        assert!(ship(2, "next").status().unwrap().success());
-        assert!(running.wait().unwrap().success());
-        assert_eq!(installed(), "slow\nnext\n");
-
-        let mut late = ship(3, "late");
-        assert!(ship(4, "last").status().unwrap().success());
-        assert!(!late.status().unwrap().success());
-        assert_eq!(installed(), "slow\nnext\nlast\n");
-
-        // Nor does a clock that was set back in between change which is later.
-        let state = home.path().join("sync/state.json");
-        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
-        let older = next_number(&state, "box", 2_000_000).unwrap();
-        let newer = next_number(&state, "BOX", 1_000_000).unwrap();
-        let mut late = ship(older, "from the future");
-        assert!(ship(newer, "from the past").status().unwrap().success());
-        assert!(!late.status().unwrap().success());
-        assert!(installed().ends_with("last\nfrom the past\n"));
-
-        // One that starts late, when the later bundle is there but its install
-        // has yet to start, leaves that bundle be.
-        let mut late = ship(5, "early");
-        let mut last = ship(6, "last of all");
-        assert!(late.status().unwrap().success());
-        assert!(last.status().unwrap().success());
-        assert!(installed().ends_with("early\nlast of all\n"));
-
-        // An installer whose shell is gone is waited for until it ends; a lock
-        // nobody holds any more is not.
-        let lock = home.path().join(".cache/croft/extension-install.lock");
-        std::fs::create_dir(&lock).unwrap();
-        let mut gone = crate::proc::command("true").spawn().unwrap();
-        gone.wait().unwrap();
-        let mut installer = crate::proc::command("sleep").arg("5").spawn().unwrap();
-        let pids = format!("{}\n{}\n", gone.id(), installer.id());
-        std::fs::write(lock.join("pid"), pids).unwrap();
-        let mut next = ship(7, "again").spawn().unwrap();
-        installer.wait().unwrap();
-        assert!(installed().ends_with("last of all\n"), "it waited");
-        assert!(next.wait().unwrap().success());
-        assert!(installed().ends_with("again\n"));
-        let left = home.path().join(".cache/croft").read_dir().unwrap().count();
-        assert_eq!(left, 0);
+    fn bundles_are_numbered_in_their_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state.json");
+        let next = |host, now| next_number(&state, host, now).unwrap();
+        assert_eq!(next("box", 2_000), 2_000);
+        assert_eq!(next("BOX", 1_000), 2_001, "set back");
+        assert_eq!(next("box", 3_000), 3_000);
+        assert_eq!(next("other", 1_000), 1_000);
     }
 
     #[test]
@@ -667,8 +604,8 @@ mod tests {
         );
         // The remote's croft: `extension install FILE` notes what is in it.
         let croft = remote_bin.join("croft");
-        let help = "#!/bin/sh\n[ \"$3\" = --help ] && exec echo ' --keep-disabled'\n";
-        let works = format!("{help}cat \"$4\" >> \"$HOME/installed\"\n");
+        let help = "#!/bin/sh\n[ \"$3\" = --help ] && exec echo ' --in-order'\n";
+        let works = format!("{help}cat \"$6\" >> \"$HOME/installed\"\n");
         let write_croft = |script: &str| {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::write(&croft, script).unwrap();
@@ -701,7 +638,13 @@ mod tests {
         let installed = || std::fs::read_to_string(home.join("installed")).unwrap_or_default();
 
         let said = send(&[("lite", "1")]);
-        assert!(said.contains("cannot add lite yet"), "no croft: {said}");
+        assert!(
+            said.contains("could not add lite on box: its croft is missing or too old"),
+            "{said}"
+        );
+        // One from before the option.
+        write_croft("#!/bin/sh\necho ' --keep-disabled'\n");
+        assert_eq!(send(&[("lite", "1")]), said);
         write_croft(&format!("{help}echo 'needs a newer croft' >&2\nexit 1\n"));
         let said = send(&[("lite", "1")]);
         assert!(

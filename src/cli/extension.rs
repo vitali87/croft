@@ -7,6 +7,10 @@ use anyhow::{Context, Result};
 
 use super::ExtensionAction;
 
+/// The exit code of an install that was ended: as of a program that was
+/// killed, since what it did by then is not known.
+const TOO_LONG: i32 = 137;
+
 /// `croft extension bundle|install`. Each says where the result is.
 pub(super) fn extension(action: ExtensionAction) -> Result<()> {
     match action {
@@ -25,9 +29,25 @@ pub(super) fn extension(action: ExtensionAction) -> Result<()> {
         ExtensionAction::Install {
             bundle,
             keep_disabled,
+            in_order,
         } => {
             let dir = crate::ext_manifest::user_extensions_dir();
-            let id = crate::mcp::bundle::install(&bundle, &dir, keep_disabled)?;
+            let install = || crate::mcp::bundle::install(&bundle, &dir, keep_disabled);
+            let id = match in_order {
+                None => install()?,
+                Some(order) => {
+                    use crate::mcp::bundle::{INSTALL_LIMIT, WAIT_LIMIT, in_order};
+                    in_order(&crate::paths::croft_cache_dir(), &order, WAIT_LIMIT, || {
+                        // Whoever sent it is not waiting any more by then.
+                        std::thread::spawn(|| {
+                            std::thread::sleep(INSTALL_LIMIT);
+                            eprintln!("croft: it took too long");
+                            std::process::exit(TOO_LONG);
+                        });
+                        install()
+                    })?
+                }
+            };
             if crate::mcp::catalog::is_disabled(&dir, &id) {
                 println!("Added '{id}', but your settings have it disabled.");
             } else {

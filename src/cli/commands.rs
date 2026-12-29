@@ -52,6 +52,11 @@ pub enum ExtensionAction {
         /// turns it on.
         #[arg(long)]
         keep_disabled: bool,
+        /// Which of a sender's bundles this is, as `sender:number`, for one
+        /// that may arrive late: it is left out when a later one was there
+        /// before it. `croft remote` numbers what it sends.
+        #[arg(long, value_name = "SENDER:NUMBER")]
+        in_order: Option<crate::mcp::bundle::Order>,
     },
 }
 
