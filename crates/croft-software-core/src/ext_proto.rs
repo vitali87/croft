@@ -193,6 +193,11 @@ pub struct HighlightText {
     /// The id of the `[[grammars]]` entry it is written in.
     pub language: String,
     pub text: String,
+    /// The bytes that are in view, when the text is long: of what is outside
+    /// them, croft uses only the strings and comments, so the rest can be left
+    /// out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<(usize, usize)>,
 }
 
 /// What the parts of a text are.
@@ -272,8 +277,8 @@ pub trait FileSource {
         Err(String::from("this extension checks no files"))
     }
 
-    /// What the parts of `text` are, which is written in `language`.
-    fn highlight(&mut self, _language: &str, _text: &str) -> Result<Highlights, String> {
+    /// What the parts of the text are.
+    fn highlight(&mut self, _ask: &HighlightText) -> Result<Highlights, String> {
         Err(String::from("this extension colors no code"))
     }
 
@@ -376,7 +381,7 @@ fn answer(
         }
         SYNTAX_HIGHLIGHT => {
             let ask: HighlightText = read(params)?;
-            json!(source.highlight(&ask.language, &ask.text).map_err(failed)?)
+            json!(source.highlight(&ask).map_err(failed)?)
         }
         _ => return Err((METHOD_NOT_FOUND, format!("unknown request {method:?}"))),
     };
@@ -436,18 +441,23 @@ mod tests {
     fn a_text_is_colored_in_spans() {
         struct Shouts;
         impl FileSource for Shouts {
-            fn highlight(&mut self, language: &str, text: &str) -> Result<Highlights, String> {
-                let what = format!("{language}.word").into();
+            fn highlight(&mut self, ask: &HighlightText) -> Result<Highlights, String> {
+                let what = format!("{}.word", ask.language).into();
+                let (start, end) = ask.within.unwrap_or((0, ask.text.len()));
                 Ok(Highlights {
-                    spans: vec![Highlight(0, text.len(), what)],
+                    spans: vec![Highlight(start, end, what)],
                 })
             }
         }
         let asked = r#"{"jsonrpc":"2.0","id":1,"method":"syntax/highlight","params":{"language":"loud","text":"HEY"}}"#;
-        let mut out = Vec::new();
-        serve(asked.as_bytes(), &mut out, &mut Shouts).unwrap();
-        let reply: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(reply["result"], json!({ "spans": [[0, 3, "loud.word"]] }));
+        let part = asked.replace(r#""HEY""#, r#""HEY","within":[1,2]"#);
+        for (asked, start, end) in [(asked, 0, 3), (&part, 1, 2)] {
+            let mut out = Vec::new();
+            serve(asked.as_bytes(), &mut out, &mut Shouts).unwrap();
+            let reply: Value = serde_json::from_slice(&out).unwrap();
+            let spans = json!({ "spans": [[start, end, "loud.word"]] });
+            assert_eq!(reply["result"], spans);
+        }
     }
 
     #[test]

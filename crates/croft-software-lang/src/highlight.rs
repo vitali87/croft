@@ -3059,6 +3059,7 @@ fn highlight_config_with_palette(
                     Some(idx) => HIGHLIGHT_NAMES.get(*idx).copied().unwrap_or(""),
                     None => "",
                 };
+                painter.protect(start, end, name);
                 painter.paint(start, end, name);
             }
             Err(tree_sitter_highlight::Error::Cancelled) => return None,
@@ -3095,11 +3096,8 @@ impl<'a> Painter<'a> {
     /// The bytes `start..end`, after all painted before, are a `name`; an empty
     /// one is uncaptured source, which takes the palette's default fg.
     fn paint(&mut self, start: usize, end: usize, name: &str) {
-        if name.starts_with("string") || name.starts_with("comment") {
-            match self.protected.last_mut() {
-                Some(last) if last.1 >= start => last.1 = last.1.max(end),
-                _ => self.protected.push((start, end)),
-            }
+        if start >= end {
+            return;
         }
         let style = palette_style_for_name(self.palette, name);
         // Recolor TODO/FIXME/NOTE/HACK/XXX/BUG tags inside the comment body (the
@@ -3116,6 +3114,17 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Note the bytes `start..end`, after all noted before, if a `name` is a
+    /// string or a comment.
+    fn protect(&mut self, start: usize, end: usize, name: &str) {
+        if name.starts_with("string") || name.starts_with("comment") {
+            match self.protected.last_mut() {
+                Some(last) if last.1 >= start => last.1 = last.1.max(end),
+                _ => self.protected.push((start, end)),
+            }
+        }
+    }
+
     fn put(&mut self, start: usize, end: usize, style: Style) {
         let (starts, cursor) = (self.line_starts, &mut self.cursor_line);
         project_range(start, end, style, starts, cursor, &mut self.per_line);
@@ -3123,42 +3132,48 @@ impl<'a> Painter<'a> {
 }
 
 /// Color `text` as `program`, an extension's, says. `None` if it cannot, and the
-/// language's own rules have to do.
+/// language's own rules have to do. With `within`, only the lines of those bytes
+/// are colored; the strings and comments are the whole text's.
 pub fn highlight_with_program(
     program: &dyn Colorer,
     kind: LangKind,
     text: &str,
     line_starts: &[usize],
+    within: Option<(usize, usize)>,
 ) -> Option<HighlightWithProtected> {
     let LangKind::Custom(language) = kind else {
         return None;
     };
-    let found = program.color(language, text)?;
+    let found = program.color(language, text, within)?;
     let palette = *SYNTAX.read().unwrap();
     #[cfg(any(test, feature = "test-hooks"))]
     let palette = thread_syntax_palette().unwrap_or(palette);
     let mut painter = Painter::new(text.as_bytes(), line_starts, &palette);
+    let (first, last) = within.unwrap_or((0, text.len()));
     let mut at = 0;
     for Highlight(start, end, name) in found.spans {
         // A program can say anything; half a character cannot be drawn.
         if start < at || start >= end || text.get(start..end).is_none() {
             continue;
         }
-        painter.paint(at, start, "");
-        painter.paint(start, end, &name);
+        painter.paint(at.max(first), start.min(last), "");
+        painter.protect(start, end, &name);
+        painter.paint(start.max(first), end.min(last), &name);
         at = end;
     }
-    painter.paint(at, text.len(), "");
+    painter.paint(at.max(first), last, "");
     Some((painter.per_line, painter.protected))
 }
 
 /// What the parts of `text` are, for an extension program (#3095) that colors
 /// code with one of croft's own grammars, and the text's tree: handed back as
 /// `before` with its text, it makes the next answer, after an edit, a fast one.
-/// `None` for a language that croft does not read as one tree.
+/// `None` for a language that croft does not read as one tree. Outside the bytes
+/// `within`, it names only strings and comments, and all of them `string`.
 pub fn capture_names(
     kind: LangKind,
     text: &str,
+    within: Option<(usize, usize)>,
     before: Option<(&tree_sitter::Tree, &str)>,
 ) -> Option<(Vec<Highlight>, tree_sitter::Tree)> {
     if !supports_incremental(kind) {
@@ -3167,11 +3182,23 @@ pub fn capture_names(
     let before = before.map(|(tree, text)| (tree, text.as_bytes()));
     let tree = parse_tree_incremental(kind, text.as_bytes(), before, None)?;
     let mut spans: Vec<Highlight> = Vec::new();
+    let window = within.map(|(start, end)| HighlightWindow::Viewport(start..end));
+    let outside = match within {
+        Some(_) => protected_ranges_for_tree(kind, &tree, text.as_bytes(), None)?,
+        None => Vec::new(),
+    };
+    let (first, last) = within.unwrap_or((0, text.len()));
+    let outside = |from: usize, to: usize| {
+        let clipped = (outside.iter()).map(move |&(s, e)| (s.max(from), e.min(to)));
+        let some = clipped.filter(|(s, e)| s < e);
+        some.map(|(s, e)| Highlight(s, e, "string".into()))
+    };
+    spans.extend(outside(0, first));
     walk_tree(
         kind,
         &tree,
         text.as_bytes(),
-        None,
+        window,
         None,
         |start, end, hi| {
             let Some(name) = HIGHLIGHT_NAMES.get(hi as usize) else {
@@ -3183,6 +3210,7 @@ pub fn capture_names(
             }
         },
     )?;
+    spans.extend(outside(last, text.len()));
     Some((spans, tree))
 }
 

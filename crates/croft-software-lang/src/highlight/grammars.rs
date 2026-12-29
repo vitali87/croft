@@ -1081,8 +1081,13 @@ pub trait Colorer: Send + Sync {
     /// The same for as long as nothing about its answers changes.
     fn key(&self) -> String;
     /// What the parts of `text` are, which is written in `language`, or `None` if
-    /// it cannot say.
-    fn color(&self, language: &str, text: &str) -> Option<Highlights>;
+    /// it cannot say. Outside the bytes `within`, only strings and comments count.
+    fn color(
+        &self,
+        language: &str,
+        text: &str,
+        within: Option<(usize, usize)>,
+    ) -> Option<Highlights>;
 }
 
 type LanguagePrograms = HashMap<&'static str, Arc<dyn Colorer>>;

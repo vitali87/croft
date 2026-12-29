@@ -410,7 +410,12 @@ impl Colorer for Program {
     /// What the parts of `text` are, which is written in `language`, or `None` if
     /// it cannot say. One that crashed or hung is not asked again, on each key
     /// typed, until something else gets an answer from it or it is let go.
-    fn color(&self, language: &str, text: &str) -> Option<Highlights> {
+    fn color(
+        &self,
+        language: &str,
+        text: &str,
+        within: Option<(usize, usize)>,
+    ) -> Option<Highlights> {
         let in_trouble = || {
             let trouble = self.slot.trouble.lock();
             trouble.unwrap_or_else(PoisonError::into_inner).is_some()
@@ -421,6 +426,7 @@ impl Colorer for Program {
         let ask = HighlightText {
             language: language.to_string(),
             text: text.to_string(),
+            within,
         };
         // Never let go halfway: that would stop the program, and an edit follows
         // the last one within moments.

@@ -866,14 +866,14 @@ fn a_program_colors_code() {
     app.editor.insert_str("crash ");
     assert_ne!(spans(&app).first(), Some(&(0, 3, true)));
     let program = crate::highlight::program_for(kind).unwrap();
-    assert!(program.color("loud", "HEY yo rule").is_none());
+    assert!(program.color("loud", "HEY yo rule", None).is_none());
     assert_eq!(app.ext_programs.troubles().count(), 1);
 
     // Asked for by hand, it starts afresh; turned off, it is let go.
     app.editor.undo();
     app.run_viewer_command("lines/syntax");
     let program = crate::highlight::program_for(kind).unwrap();
-    assert!(program.color("loud", "HEY yo rule").is_some());
+    assert!(program.color("loud", "HEY yo rule", None).is_some());
     app.consented_extensions.clear();
     app.stop_program("lines");
     assert!(crate::highlight::program_for(kind).is_none());

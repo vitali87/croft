@@ -225,7 +225,7 @@ program's whole `main`. In any language it is this:
 | `trees/open` | `path` | `nodes`, each before what is under it: `id`, `label`, `depth` (0 at the top), and optionally `detail` (a few words, such as a size) and `file` |
 | `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
 | `problems/check` | `path` | `problems`, all of the file's: each `line` (from 1), `message`, and optionally `column` (from 1, in characters) and `severity` (`error`, `warning` or `info`) |
-| `syntax/highlight` | `language` (a `[[grammars]]` id), `text` | `spans`, in order and none over another: each `[start, end, name]`, in bytes of the text |
+| `syntax/highlight` | `language` (a `[[grammars]]` id), `text`, and in a long text `within`: `[start, end]`, the bytes in view | `spans`, in order and none over another: each `[start, end, name]`, in bytes of the text |
 
 croft asks `trees/save` only for a node with `file` set to true. `to` is a new
 file in a folder of croft's own; croft moves it to where the reader wants it,
@@ -352,6 +352,9 @@ syntax = ["gleam"]
   does so for every file of the language.
 * A span's name is a Tree-sitter capture such as `keyword`, `string`, `comment`,
   `type`, `function` or `number`. The theme has the colors.
+* From 4,000 lines or 256 KB on, croft asks about the part in view, and again as
+  the reader scrolls. An answer may leave out what lies outside `within`, except
+  strings and comments: croft matches brackets with those.
 * croft asks again after each edit, with the whole text. It does so off the
   keyboard's path: typing never waits longer than for a built-in language, 8 ms.
 * The rules in the grammar's block color the code until the program is allowed,

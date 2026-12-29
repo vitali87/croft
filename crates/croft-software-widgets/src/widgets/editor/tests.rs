@@ -17000,6 +17000,64 @@ fn windowed_brackets_keep_offscreen_protection_and_nesting_on_scroll() {
     assert_eq!(e.bracket_match_pair(), pair);
 }
 
+/// An extension's program (#3095) that reads its language as croft reads Rust.
+struct RustColorer(std::sync::Mutex<Vec<Option<(usize, usize)>>>);
+
+impl crate::highlight::Colorer for RustColorer {
+    fn key(&self) -> String {
+        String::from("rust")
+    }
+
+    fn color(
+        &self,
+        _language: &str,
+        text: &str,
+        within: Option<(usize, usize)>,
+    ) -> Option<crate::ext_proto::Highlights> {
+        self.0.lock().unwrap().push(within);
+        let (spans, _) = crate::highlight::capture_names(LangKind::Rust, text, within, None)?;
+        Some(crate::ext_proto::Highlights { spans })
+    }
+}
+
+/// A program is asked about the part of a long file that is in view, and what it
+/// says about it looks the same as croft's own reading.
+#[test]
+fn a_program_colors_the_part_in_view() {
+    let blank = "\n".repeat(600);
+    let text = format!(
+        "fn main() {{ /* {{ */\n{blank}    let text = \"}}\"; // }} TODO\n{blank}    if true {{}}\n}}"
+    );
+    let kind = LangKind::Custom("rusty");
+    let program = std::sync::Arc::new(RustColorer(Default::default()));
+    let run = |kind, program, window| {
+        run_highlight_pass_cancel(kind, text.clone(), None, None, program, window, None).unwrap()
+    };
+    for window in [None, Some((0, 20)), Some((590, 610)), Some((1190, 9999))] {
+        let own = run(LangKind::Rust, None, window);
+        let by_program = run(kind, Some(&*program), window);
+        assert_eq!(by_program.window, own.window);
+        assert_eq!(by_program.spans, own.spans, "{window:?}");
+        assert_eq!(by_program.brackets, own.brackets, "{window:?}");
+        assert_eq!(by_program.protected, own.protected, "{window:?}");
+    }
+
+    let mut e = editor_with(&text);
+    let programs = [("rusty", program.clone() as std::sync::Arc<_>)];
+    crate::highlight::color_with_programs(programs.into());
+    e.lang = Some(kind);
+    assert!(e.land_highlight_pass(run(kind, Some(&*program), Some((0, 200))), 0));
+    program.0.lock().unwrap().clear();
+    e.ensure_highlight_window(10);
+    assert!(!e.highlight_pending(), "still in view");
+    e.scroll = e.lines.len() - 10;
+    e.ensure_highlight_window(10);
+    e.await_highlight_pass(None);
+    assert_eq!(program.0.lock().unwrap().len(), 1, "asked once more");
+    assert!(!e.highlights[e.lines.len() - 2].is_empty());
+    crate::highlight::color_with_programs(Default::default());
+}
+
 /// #1634: bracket matching, Go to Bracket, and Select to Bracket ignore
 /// brackets inside strings/comments in highlighted code, jump from inside a
 /// string to the enclosing code pair, and match plain-text brackets as before.

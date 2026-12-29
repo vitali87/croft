@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 mod syntax_colors;
 
 fn ask(source: &mut impl FileSource, language: &str, text: &str) -> Value {
-    let params = json!({ "language": language, "text": text });
+    ask_with(source, json!({ "language": language, "text": text }))
+}
+
+fn ask_with(source: &mut impl FileSource, params: Value) -> Value {
     let request =
         json!({ "jsonrpc": "2.0", "id": 1, "method": "syntax/highlight", "params": params });
     let mut said = Vec::new();
@@ -70,4 +73,24 @@ fn an_edit_is_colored_as_the_whole_text_is() {
         ask(&mut program, "hiveql", "SELECT 1");
         ask(&mut program, "arduino", &text);
     }
+}
+
+/// Of what is not in view, the answer names the strings and comments only.
+#[test]
+fn a_part_of_a_text_is_colored() {
+    let text = "/* a */ int b;\nint c; // d\nchar *e = \"f\";\n";
+    let view = [text.find("int c").unwrap(), text.find("char").unwrap()];
+    let params = json!({ "language": "arduino", "text": text, "within": view });
+    let answer = ask_with(&mut syntax_colors::Colors::default(), params);
+    let named = parts(&answer, text);
+    let expected = [
+        "string: /* a */",
+        "type: int",
+        "comment: // d",
+        "string: \"f\"",
+    ];
+    let named: Vec<_> = (named.iter().map(String::as_str))
+        .filter(|p| !p.starts_with("variable") && !p.starts_with("punctuation"))
+        .collect();
+    assert_eq!(named, expected);
 }
