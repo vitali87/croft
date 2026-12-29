@@ -479,10 +479,29 @@ impl Editor {
         for line in &self.lines {
             starts.push(starts[starts.len() - 1] + line.len() + 1);
         }
-        let place = |byte: usize| {
+        // In their order in the text, so that a line is read once however many
+        // ends of ranges it holds.
+        let ends = chains
+            .iter()
+            .flatten()
+            .flat_map(|&(start, end)| [start, end]);
+        let mut ends: Vec<usize> = ends.collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let mut places: Vec<(usize, (usize, usize))> = Vec::with_capacity(ends.len());
+        for byte in ends {
             let row = starts.partition_point(|&s| s <= byte).max(1) - 1;
-            let before = self.lines.get(row)?.get(..byte - starts[row])?;
-            Some((row, before.chars().count()))
+            let last = places.last().filter(|(_, (last_row, _))| *last_row == row);
+            let (from, col) = last.map_or((starts[row], 0), |&(from, (_, col))| (from, col));
+            let more = self.lines.get(row);
+            let more = more.and_then(|line| line.get(from - starts[row]..byte - starts[row]));
+            if let Some(more) = more {
+                places.push((byte, (row, col + more.chars().count())));
+            }
+        }
+        let place = |byte: usize| {
+            let at = places.binary_search_by_key(&byte, |&(byte, _)| byte).ok()?;
+            Some(places[at].1)
         };
         let select = |&(start, end): &(usize, usize)| {
             Some(EditorSelection {

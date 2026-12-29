@@ -16591,6 +16591,45 @@ fn expand_selection_lsp_chains_and_textual_fallback() {
     assert!(!plain.expand_selection_syntax());
 }
 
+/// Ranges in bytes (#3095) become steps in characters, whatever their order,
+/// and the ones that fit no character are left out.
+#[test]
+fn expand_selection_by_ranges_in_bytes() {
+    let mut e = editor_with("é alpha βeta\ngamma");
+    e.cursor_col = 9;
+    e.validate_expand_stacks();
+    e.install_selection_ranges(&[vec![
+        (9, 14),
+        (10, 14),
+        (3, 14),
+        (1, 14),
+        (0, 14),
+        (0, 99),
+        (0, 20),
+    ]]);
+    for want in [
+        ((0, 8), (0, 12)),
+        ((0, 2), (0, 12)),
+        ((0, 0), (0, 12)),
+        ((0, 0), (1, 5)),
+    ] {
+        assert!(e.expand_selection_from_stack());
+        assert_eq!(e.selection.unwrap().normalised(), want);
+    }
+    assert!(!e.expand_selection_from_stack());
+
+    // As deep as a long line can nest.
+    let deep = 20_000;
+    let mut e = editor_with(&"é".repeat(2 * deep));
+    e.cursor_col = deep;
+    e.validate_expand_stacks();
+    let ranges = (1..=deep).map(|n| (2 * (deep - n), 2 * (deep + n)));
+    e.install_selection_ranges(&[ranges.collect()]);
+    assert!(e.expand_selection_from_stack());
+    let around = ((0, deep - 1), (0, deep + 1));
+    assert_eq!(e.selection.unwrap().normalised(), around);
+}
+
 #[test]
 fn document_colors_splice_a_swatch_cell_and_answer_color_at() {
     use crate::lsp::manager::ColorItem;
