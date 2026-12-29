@@ -3603,6 +3603,20 @@ impl App {
                         self.poke_cursor();
                         return;
                     }
+                    // An extension's tree (#3095), as in the Explorer: a click
+                    // opens or closes a branch, and a second one on a file
+                    // opens it.
+                    if let Some(tree) = self.editor.tree.as_mut() {
+                        if let Some(row) = tree.row_at(m.row) {
+                            let again = tree.is_selected(row);
+                            tree.select(row);
+                            if again || !tree.selected_node().is_some_and(|n| n.file) {
+                                self.open_selected_node();
+                            }
+                        }
+                        self.poke_cursor();
+                        return;
+                    }
                     // SARIF viewer (#577): click selects a row; a second
                     // click on the selected row opens it (a result) or
                     // folds it (a group).

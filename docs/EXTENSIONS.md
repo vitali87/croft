@@ -155,13 +155,17 @@ Why a separate process, rather than loading code into croft:
   what it reads in the grid that SQLite files use.
 * **Documents:** the same for the file extensions in `documents`, which croft
   shows as formatted text, as it does a Word file.
+* **Trees:** the same for the file extensions in `trees`: what the file is made
+  of, as branches that open and close. A node may hold a file, as an archive's
+  members do. Enter opens it in a tab of its own, read-only, and E extracts it to
+  a folder.
 * **Old versions:** an upgrade deletes the folder of the version it replaced. If
   a croft still runs a program from it, it goes the next time the new version
   starts.
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the SQLite extension, for every target (below).
-* **Not yet:** trees, diagnostics, status lines and progress, pictures in a
+* **Not yet:** diagnostics, status lines and progress, pictures in a
   document, and an extension in the index that brings a
   program.
 
@@ -210,13 +214,19 @@ program's whole `main`. In any language it is this:
 | `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more` |
 | `tables/last_page` | `path`, `table` | `page` |
 | `documents/open` | `path` | `markdown`, at most 4 MiB |
+| `trees/open` | `path` | `nodes`, each before what is under it: `id`, `label`, `depth` (0 at the top), and optionally `detail` (a few words, such as a size) and `file` |
+| `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
+
+croft asks `trees/save` only for a node with `file` set to true. `to` is a new
+file in a folder of croft's own; croft moves it to where the reader wants it,
+named after the last part of the `label`. A tree has at most 200,000 nodes.
 
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
 
 **An extension describes what to show; croft owns how it looks,** so themes,
-shortcuts and accessibility stay consistent (tenets 5 and 6). Trees, diagnostics,
-status lines and progress will be added the same way.
+shortcuts and accessibility stay consistent (tenets 5 and 6). Diagnostics, status
+lines and progress will be added the same way.
 
 ### Try a program of your own
 

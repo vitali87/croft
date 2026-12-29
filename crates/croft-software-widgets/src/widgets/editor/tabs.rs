@@ -1602,10 +1602,17 @@ impl EditorTabs {
         &mut self,
         path: &Path,
         markdown: String,
-        program: crate::markdown::DocumentProgram,
+        program: crate::markdown::ViewProgram,
     ) -> Result<()> {
         self.open_pinned_with(path, |_, _| Ok(()))?;
         self.editors[self.active].show_program_document(path, markdown, program);
+        Ok(())
+    }
+
+    /// [`Self::open_tables`] for a tree (#3095).
+    pub fn open_tree(&mut self, path: &Path, view: crate::ext_tree::TreeView) -> Result<()> {
+        self.open_pinned_with(path, |_, _| Ok(()))?;
+        self.editors[self.active].show_program_tree(path, view);
         Ok(())
     }
 

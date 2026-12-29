@@ -29,9 +29,10 @@ pub const CODE: Color = Color::Rgb(0xD0, 0x87, 0x70);
 const MATH_INDENT: &str = "    ";
 const RULE_COLS: usize = 60;
 
-/// What a document keeps about the extension program it comes from (#3095).
+/// What a document or a tree keeps about the extension program it comes from
+/// (#3095).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DocumentProgram {
+pub struct ViewProgram {
     /// The viewer that opened the file, `<extension id>/<viewer id>`.
     pub key: String,
     /// What was allowed to run when it did: a program that replaced it does not
@@ -99,7 +100,7 @@ pub struct MarkdownPreview {
     pub doc_path: Option<std::path::PathBuf>,
     /// Set when an extension's program made the document at `doc_path`: the
     /// rebuild paths lay `table_source` out again instead of reading the file.
-    pub program: Option<DocumentProgram>,
+    pub program: Option<ViewProgram>,
     /// True when `doc_path` names a MEDIA file (#183): the rebuild
     /// dispatch probes headers instead of walking document XML.
     pub media: bool,

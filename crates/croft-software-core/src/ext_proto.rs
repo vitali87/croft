@@ -11,9 +11,9 @@
 //! request is cancelled.
 //!
 //! A program says what to show and croft draws it, with the user's theme and
-//! shortcuts. So far it can show tables and documents: it implements
-//! [`FileSource`] and hands it to [`serve`]. docs/EXTENSIONS.md has the messages for programs not
-//! written in Rust.
+//! shortcuts. So far it can show tables, documents and trees: it implements
+//! [`FileSource`] and hands it to [`serve`]. docs/EXTENSIONS.md has the messages
+//! for programs not written in Rust.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,8 @@ pub const TABLES_OPEN: &str = "tables/open";
 pub const TABLES_PAGE: &str = "tables/page";
 pub const TABLES_LAST_PAGE: &str = "tables/last_page";
 pub const DOCUMENTS_OPEN: &str = "documents/open";
+pub const TREES_OPEN: &str = "trees/open";
+pub const TREES_SAVE: &str = "trees/save";
 
 /// The params of [`INITIALIZE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +119,50 @@ pub struct Document {
     pub markdown: String,
 }
 
+/// The params of [`TREES_OPEN`], answered with a [`Tree`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTree {
+    pub path: PathBuf,
+}
+
+/// The params of [`TREES_SAVE`]: write what the node `node` holds to `to`, a new
+/// file in a folder that exists. Answered with [`Saved`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveNode {
+    pub path: PathBuf,
+    /// The [`Node::id`].
+    pub node: String,
+    pub to: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {}
+
+/// What a file is made of, as branches and leaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tree {
+    /// Every node, each before what is under it.
+    pub nodes: Vec<Node>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    /// What later requests call it; no two have the same.
+    pub id: String,
+    pub label: String,
+    /// A few more words, shown at the right: a size, a type, a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// How many nodes it is under. It is under the last one before it with a
+    /// smaller number.
+    #[serde(default)]
+    pub depth: usize,
+    /// Whether it holds a file, which [`TREES_SAVE`] writes out for croft to
+    /// open. `label` ends with the file's name.
+    #[serde(default)]
+    pub file: bool,
+}
+
 /// What a program can show files as; it has the methods for what its manifest
 /// says. An error is the message the reader gets.
 pub trait FileSource {
@@ -135,9 +181,19 @@ pub trait FileSource {
     fn document(&mut self, _path: &Path) -> Result<Document, String> {
         Err(String::from("this extension shows no documents"))
     }
+
+    fn tree(&mut self, _path: &Path) -> Result<Tree, String> {
+        Err(String::from(NO_TREES))
+    }
+
+    /// Write the file that `node` holds to `to`.
+    fn save_node(&mut self, _path: &Path, _node: &str, _to: &Path) -> Result<(), String> {
+        Err(String::from(NO_TREES))
+    }
 }
 
 const NO_TABLES: &str = "this extension shows no tables";
+const NO_TREES: &str = "this extension shows no trees";
 
 /// Answer croft's requests until it closes `input`: a program's whole `main`,
 /// with its stdin and stdout.
@@ -202,6 +258,15 @@ fn answer(
             let ask: OpenDocument = read(params)?;
             json!(source.document(&ask.path).map_err(failed)?)
         }
+        TREES_OPEN => {
+            let ask: OpenTree = read(params)?;
+            json!(source.tree(&ask.path).map_err(failed)?)
+        }
+        TREES_SAVE => {
+            let ask: SaveNode = read(params)?;
+            (source.save_node(&ask.path, &ask.node, &ask.to)).map_err(failed)?;
+            json!(Saved {})
+        }
         _ => return Err((METHOD_NOT_FOUND, format!("unknown request {method:?}"))),
     };
     Ok(result)
@@ -263,6 +328,54 @@ mod tests {
         assert_eq!(reply["result"], json!({ "markdown": "# /data/a" }));
     }
 
+    #[test]
+    fn a_tree_is_its_nodes_and_a_node_is_saved_where_croft_says() {
+        struct Box;
+        impl FileSource for Box {
+            fn tree(&mut self, _: &Path) -> Result<Tree, String> {
+                let folder = Node {
+                    id: String::from("d"),
+                    label: String::from("docs"),
+                    ..Node::default()
+                };
+                let file = Node {
+                    id: String::from("d/a"),
+                    label: String::from("a.txt"),
+                    detail: Some(String::from("3 B")),
+                    depth: 1,
+                    file: true,
+                };
+                let nodes = vec![folder, file];
+                Ok(Tree { nodes })
+            }
+
+            fn save_node(&mut self, path: &Path, node: &str, to: &Path) -> Result<(), String> {
+                match (path.to_str(), node, to.to_str()) {
+                    (Some("/data/a"), "d/a", Some("/tmp/x")) => Ok(()),
+                    _ => Err(String::from("no such file")),
+                }
+            }
+        }
+        let asked = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"trees/open","params":{"path":"/data/a"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"trees/save","params":{"path":"/data/a","node":"d/a","to":"/tmp/x"}}"#,
+        ]
+        .join("\n");
+        let mut out = Vec::new();
+        serve(asked.as_bytes(), &mut out, &mut Box).unwrap();
+        let mut replies = out.split(|b| *b == b'\n');
+        let mut result =
+            || serde_json::from_slice::<Value>(replies.next().unwrap()).unwrap()["result"].take();
+        assert_eq!(
+            result(),
+            json!({ "nodes": [
+                { "id": "d", "label": "docs", "depth": 0, "file": false },
+                { "id": "d/a", "label": "a.txt", "detail": "3 B", "depth": 1, "file": true },
+            ]})
+        );
+        assert_eq!(result(), json!({}));
+    }
+
     /// The wire format is what programs in other languages are written
     /// against, so the exact JSON is asserted.
     #[test]
@@ -276,7 +389,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":4,"method":"tables/page","params":{"path":"/data/a.tbl","table":"fruit","page":1}}"#,
             r#"{"jsonrpc":"2.0","id":5,"method":"tables/last_page","params":{"path":"/data/a.tbl","table":"fruit"}}"#,
             r#"{"jsonrpc":"2.0","id":6,"method":"tables/page","params":{}}"#,
-            r#"{"jsonrpc":"2.0","id":7,"method":"trees/open","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"charts/open","params":{}}"#,
             r#"{"jsonrpc":"2.0","id":8,"method":"documents/open","params":{"path":"/data/a.txt"}}"#,
         ]
         .join("\n");

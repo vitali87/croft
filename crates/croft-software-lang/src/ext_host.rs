@@ -22,8 +22,8 @@ use crate::ext_manifest::ExtensionManifest;
 use crate::ext_payload;
 use crate::ext_proto::{
     self, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize, Initialized,
-    LastPage, OpenDocument, OpenTables, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TablePage,
-    Tables,
+    LastPage, OpenDocument, OpenTables, OpenTree, SaveNode, Saved, TABLES_LAST_PAGE, TABLES_OPEN,
+    TABLES_PAGE, TREES_OPEN, TREES_SAVE, TablePage, Tables, Tree,
 };
 use crate::mcp::client::{request, response_result};
 use crate::mcp::transport::McpTransport;
@@ -39,6 +39,10 @@ const WANTED_EVERY: Duration = Duration::from_millis(50);
 
 /// How long a request whose program died waits for the rest of its stderr.
 const EXIT_REASON_WAIT: Duration = Duration::from_millis(500);
+
+/// How often and how long to wait for a program that is still being written.
+const BUSY_TRIES: usize = 50;
+const BUSY_WAIT: Duration = Duration::from_millis(20);
 
 /// What croft passes on from its own environment. The rest, tokens included,
 /// is not the program's business.
@@ -175,6 +179,34 @@ impl Program {
         Ok(got.markdown)
     }
 
+    /// What the file at `path` is made of.
+    pub fn open_tree(&self, path: &Path, unwanted: &AtomicBool) -> Result<Tree, String> {
+        let path = path.to_path_buf();
+        self.ask(TREES_OPEN, OpenTree { path }, unwanted)
+    }
+
+    /// Have the file that `node` of the tree at `path` holds written to `to`,
+    /// which is not there yet.
+    pub fn save_node(
+        &self,
+        path: &Path,
+        node: &str,
+        to: &Path,
+        unwanted: &AtomicBool,
+    ) -> Result<(), String> {
+        let ask = SaveNode {
+            path: path.to_path_buf(),
+            node: node.to_string(),
+            to: to.to_path_buf(),
+        };
+        let Saved {} = self.ask(TREES_SAVE, ask, unwanted)?;
+        // Not a link either: it would be followed to whatever it names.
+        match std::fs::symlink_metadata(to) {
+            Ok(meta) if meta.is_file() => Ok(()),
+            _ => Err(String::from("it says it wrote the file, but there is none")),
+        }
+    }
+
     fn ask<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -260,8 +292,17 @@ impl Program {
         // deleted there but by an uninstall.
         let in_use = ext_payload::in_use(&self.store, &self.manifest, &self.sha256).ok();
         let here = path.parent().unwrap_or(Path::new("/"));
-        let transport = McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment)
-            .map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
+        let spawn = || McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment);
+        let mut started = spawn();
+        for _ in 0..BUSY_TRIES {
+            if !(started.as_ref()).is_err_and(is_still_written) {
+                break;
+            }
+            std::thread::sleep(BUSY_WAIT);
+            started = spawn();
+        }
+        let transport =
+            started.map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
         let mut running = Running {
             path,
             approval: self.approval.clone(),
@@ -287,6 +328,13 @@ impl Program {
             )),
         }
     }
+}
+
+/// Whether a program could not start because its file is open for writing: one
+/// just unpacked is, for a moment, in any process another thread started then.
+fn is_still_written(e: &anyhow::Error) -> bool {
+    (e.root_cause().downcast_ref::<std::io::Error>())
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy)
 }
 
 /// Why a request got no result.
@@ -351,8 +399,9 @@ impl Running {
 }
 
 /// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
-/// which opens `.tbl` files as tables and `.dtx` ones as documents, and return the manifest it is installed with and
-/// the sha256 of its text.
+/// which opens `.tbl` files as tables, `.dtx` ones as documents and `.box` ones
+/// as trees, and return the manifest it is installed with and the sha256 of its
+/// text.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn install_script_for_test(
     store: &Path,
@@ -373,7 +422,7 @@ pub fn install_script_for_test(
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn script_manifest_for_test(id: &str) -> String {
     format!(
-        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\n"
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\n"
     )
 }
 
@@ -389,6 +438,26 @@ mod tests {
     }
 
     static WANTED: AtomicBool = AtomicBool::new(false);
+
+    /// A program whose file something still has open for writing starts as soon
+    /// as it is closed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_still_being_written_is_waited_for() {
+        let store = tempfile::tempdir().unwrap();
+        let script = answering(r#"echo "{\"id\":$n,\"result\":{\"page\":7}}""#);
+        let (manifest, sha256) = install_script_for_test(store.path(), "lite", &script);
+        let path = ext_payload::program(store.path(), &manifest, &sha256).unwrap();
+        let writer = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(writer);
+        });
+        let approval = ext_payload::approval(store.path(), "lite", &sha256);
+        let program = Programs::new(store.path().into()).of(&manifest, &sha256, approval);
+        assert_eq!(program.last_page(Path::new("/f"), "t", &WANTED), Ok(7));
+        closes.join().unwrap();
+    }
 
     /// One process answers every request, and it is a new one after an
     /// upgrade, a crash, or a request that was stopped.

@@ -37,9 +37,21 @@ pub enum CodeqlDbSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
     /// Extract one archive member (#179): the typed value is the
-    /// destination folder.
+    /// destination folder. Another tab may be in front by then.
     ArchiveExtract {
+        archive: std::path::PathBuf,
+        kind: crate::archive::ArchiveKind,
         member: String,
+    },
+    /// Write the file a node of an extension's tree holds (#3095) to a folder,
+    /// the typed value, as `name`.
+    ExtractNode {
+        /// The tree's file and program: another tab may be in front by the
+        /// time this is answered.
+        from: std::path::PathBuf,
+        program: crate::markdown::ViewProgram,
+        node: String,
+        name: String,
     },
     /// Answer a Jupyter notebook kernel `input_request` (`input()`,
     /// `getpass()`, `pdb`, #972).

@@ -164,6 +164,9 @@ pub struct RuntimeDecl {
     /// The ones it opens as formatted text, over `documents/open`.
     #[serde(default)]
     pub documents: Vec<String>,
+    /// The ones it opens as a tree, over the `trees/` requests.
+    #[serde(default)]
+    pub trees: Vec<String>,
 }
 
 /// The first `api_version` whose manifests may name a program to run.
