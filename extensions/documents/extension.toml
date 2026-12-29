@@ -1,0 +1,12 @@
+# Texts from Word and OpenDocument. croft opens .docx, .doc and .odt itself for
+# now (#3095); until that leaves the core, this offers their templates and the
+# documents with macros, which croft shows as archives or bytes.
+id = "documents"
+name = "Documents"
+version = "0.1.0"
+description = "Read Word and OpenDocument templates, and Word files with macros"
+api_version = 2
+
+[runtime]
+program = "bin/word_document"
+documents = ["docm", "dot", "dotm", "dotx", "ott"]

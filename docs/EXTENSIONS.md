@@ -164,7 +164,9 @@ Why a separate process, rather than loading code into croft:
   starts.
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
-* **Built with each release:** the SQLite extension, for every target (below).
+* **Built with each release:** the extensions for SQLite files, archives, Word
+  and OpenDocument texts, and spreadsheets, for every target (below). While croft
+  still opens the usual names itself, they add others: `.dotx`, `.xltx`, `.ova`.
 * **Problems:** for the file extensions in `problems`, a program finds what is
   wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
   Palette runs it; once the user has allowed it, each save does too.
@@ -176,9 +178,8 @@ Why a separate process, rather than loading code into croft:
 ### Where extensions are built
 
 * Extension programs live in this repository, so they share CI, tests and review
-  with the core. Each has a folder in `extensions/` with its manifest. SQLite is
-  the first; its program is
-  `crates/croft-software-formats/examples/sqlite_tables.rs`. A program is an
+  with the core. Each has a folder in `extensions/` with its manifest. Their
+  programs are in `crates/croft-software-formats/examples/`: a program is an
   example of a crate because `cargo install --git` refuses a repository in which
   two packages have binaries.
 * `.github/workflows/extensions.yml` builds each one for every target and

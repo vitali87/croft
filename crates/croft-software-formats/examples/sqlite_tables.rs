@@ -6,7 +6,7 @@ use std::path::Path;
 use croft_software_formats::ext_proto::{FileSource, Table, TablePage, Tables, serve};
 use croft_software_formats::sqlite_view::{self, ROW_CAP};
 
-struct Sqlite;
+pub struct Sqlite;
 
 impl FileSource for Sqlite {
     fn open(&mut self, path: &Path) -> Result<Tables, String> {

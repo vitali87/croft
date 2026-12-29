@@ -1,5 +1,5 @@
 //! An extension program (#3095) that shows a zip or tar archive as a tree, with
-//! croft's own archive reader. docs/EXTENSIONS.md installs one like it.
+//! croft's own archive reader: the program of extensions/archives.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::path::Path;
 use croft_software_formats::archive::{self, ArchiveKind};
 use croft_software_formats::ext_proto::{FileSource, Node, Tree, serve};
 
-struct Archive;
+pub struct Archive;
 
 /// What is in one folder: the folders by name, and the files with their sizes.
 #[derive(Default)]
@@ -48,9 +48,17 @@ impl Folder {
     }
 }
 
-/// An extension's manifest gives this program files of any name.
+/// An extension's manifest gives this program files of any name. All but one of
+/// those are zip files; a virtual machine's `.ova` is a tar.
 fn kind(path: &Path) -> ArchiveKind {
-    archive::kind_from_ext(path).unwrap_or(ArchiveKind::Zip)
+    let ova = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ova"));
+    match archive::kind_from_ext(path) {
+        Some(kind) => kind,
+        None if ova => ArchiveKind::Tar,
+        None => ArchiveKind::Zip,
+    }
 }
 
 impl FileSource for Archive {
