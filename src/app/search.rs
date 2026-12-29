@@ -2442,13 +2442,15 @@ impl App {
                 false,
             );
         }
+        // After a match of zero width the same place can match again (the new
+        // end of the line for `$`): on to the next, or it would never end.
         if let Some(m) = self.editor_find_step(
             true,
             &needle,
             opts,
             self.editor.cursor_row,
             self.editor.cursor_col,
-            false,
+            len == 0,
         ) {
             self.jump_editor_to_match(m);
         }

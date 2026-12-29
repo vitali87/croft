@@ -2788,7 +2788,10 @@ pub(super) fn paint_search_highlight(
                 let is_active =
                     active_match_on_line.is_some_and(|(c, l)| c == abs_col && l == chunk_cols);
                 let style = restyle(is_active);
-                for c in 0..chunk_cols {
+                // The match the find bar is on shows even with no text in it
+                // (`^`, `$`): on the character it is before.
+                let shown = chunk_cols.max(usize::from(is_active));
+                for c in 0..shown {
                     let absolute = abs_col + c;
                     if absolute < row.start {
                         continue;

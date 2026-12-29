@@ -2844,6 +2844,29 @@ fn a_text_files_wal_named_sibling_is_not_part_of_its_stamp() {
 /// Save As pre-fills the tab's path, refuses existing files, blank answers, and
 /// unwritable paths while keeping the tab intact, and moves the tab to a valid
 /// new path so subsequent saves go there.
+/// A new file saved with nothing in it stays open as an empty file (#3321):
+/// the caret of a tab with no lines at all was looked up, and croft went down.
+#[test]
+fn a_new_file_can_be_saved_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "b.txt", "keep\n");
+    app.new_untitled_file();
+    assert_eq!(app.editor.lines, [""]);
+    save_as(&mut app, "empty.html");
+    let path = tmp.path().join("empty.html");
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(
+        app.editor
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("empty.html"))
+    );
+    assert_eq!(app.editor.cursor_position_utf16(), (0, 0));
+    draw(&mut app, 100, 30);
+    type_keys(&mut app, "hi");
+    assert_eq!(app.editor.lines, ["hi"]);
+}
+
 #[test]
 fn save_as_guards_existing_blank_and_unwritable_targets_before_moving_tab() {
     let tmp = tempfile::tempdir().unwrap();

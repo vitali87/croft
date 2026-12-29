@@ -18547,6 +18547,29 @@ fn select_to_bracket_on_pair_inside_and_multiline() {
     }
 }
 
+/// The selection covers all of what a case change wrote, longer or not, so the
+/// next change takes all of it (#3318).
+#[test]
+fn a_case_change_keeps_the_whole_text_selected() {
+    let mut e = editor_with("straße café");
+    e.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 11),
+    });
+    e.cursor_col = 11;
+    e.transform_selection_case(CaseTransform::Upper);
+    assert_eq!(e.lines, ["STRASSE CAFÉ"]);
+    assert_eq!(e.selection.unwrap().normalised(), ((0, 0), (0, 12)));
+    e.transform_selection_case(CaseTransform::Lower);
+    assert_eq!(e.lines, ["strasse café"]);
+
+    // A caret in the word stays before the letter it was before.
+    let mut e = editor_with("große");
+    e.cursor_col = 4;
+    e.transform_selection_case(CaseTransform::Upper);
+    assert_eq!((e.lines[0].as_str(), e.cursor_col), ("GROSSE", 5));
+}
+
 // ---- Transpose Characters (editor.action.transpose) ----
 
 /// Transpose swaps characters mid-line, advances at line start, crosses a line
@@ -18558,6 +18581,36 @@ fn transpose_chars_mid_line_start_line_break_and_eof() {
         ("mid-line", "abcd", 2, &["acbd"], (0, 3)),
         ("line start", "abcd", 0, &["abcd"], (0, 1)),
         ("across line break", "ab\ncd", 2, &["a", "bcd"], (1, 1)),
+        // A joined emoji and a letter with its own accent move whole (#3320).
+        (
+            "joined emoji",
+            "A👩\u{200d}💻B",
+            4,
+            &["AB👩\u{200d}💻"],
+            (0, 5),
+        ),
+        (
+            "before the emoji",
+            "A👩\u{200d}💻B",
+            1,
+            &["👩\u{200d}💻AB"],
+            (0, 4),
+        ),
+        (
+            "over an emoji",
+            "👩\u{200d}💻B",
+            0,
+            &["👩\u{200d}💻B"],
+            (0, 3),
+        ),
+        ("accent", "ae\u{301}b", 3, &["abe\u{301}"], (0, 4)),
+        (
+            "emoji across",
+            "a👩\u{200d}💻\ncd",
+            4,
+            &["a", "👩\u{200d}💻cd"],
+            (1, 3),
+        ),
         ("end of final line", "abc", 3, &["abc"], (0, 3)),
     ];
     for &(label, text, col, want_lines, want_pos) in cases {
@@ -18596,6 +18649,8 @@ fn bump_number_decimal_bases_padding_signs_and_search_rules() {
         ("nearest right wins", "a 1 b 2", 0, 1, true, "a 2 b 2"),
         ("zero pad keeps width", "v1.0.007", 6, 1, true, "v1.0.008"),
         ("zero pad widens", "099", 0, 1, true, "100"),
+        ("no pad gains none", "count = 10", 10, -1, true, "count = 9"),
+        ("nor does a negative", "x = -10", 5, 1, true, "x = -9"),
         ("hex lower", "mask = 0xff", 9, 1, true, "mask = 0x100"),
         ("hex upper", "mask = 0xFF", 9, 1, true, "mask = 0x100"),
         (

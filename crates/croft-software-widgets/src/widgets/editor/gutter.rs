@@ -1189,7 +1189,7 @@ impl Editor {
                                 .lines
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, line)| compiled.count_in_line(line, None) > 0)
+                                .filter(|(_, line)| compiled.highlights_line(line))
                                 .map(|(i, _)| i)
                                 .collect(),
                             None => Vec::new(),

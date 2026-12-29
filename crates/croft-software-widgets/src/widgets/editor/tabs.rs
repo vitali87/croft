@@ -1656,9 +1656,14 @@ impl EditorTabs {
             let active = self.active;
             self.editors[active].untitled = Some(n);
             self.editors[active].preview = false;
+            if self.editors[active].lines.is_empty() {
+                self.editors[active].lines.push(String::new());
+            }
             return;
         }
         let mut e = Editor::new();
+        // An empty text file has one empty line, as when it is read from disk.
+        e.lines.push(String::new());
         e.focused = self.editors[self.active].focused;
         e.untitled = Some(n);
         e.search_highlight = self.search_highlight_term.clone();

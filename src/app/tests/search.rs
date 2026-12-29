@@ -1434,6 +1434,36 @@ fn editor_replace_chord_toggles_and_replaces_single_or_all_with_undo() {
     );
 }
 
+/// A regex that matches between characters is found and replaced (#3319):
+/// `$` with `!` adds it to each line, one at a time or all at once.
+#[test]
+fn a_regex_anchor_is_found_and_replaced_on_each_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.txt", "alpha\nbeta\ngamma");
+    app.open_editor_replace();
+    let state = app.editor_find.as_mut().unwrap();
+    state.opts.use_regex = true;
+    state.replace = String::from("!");
+    app.editor_find_set_query(String::from("^"));
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 3);
+    app.editor_find_set_query(String::from("$"));
+    let state = app.editor_find.as_ref().unwrap();
+    assert_eq!((state.match_count, state.match_index), (3, Some(1)));
+    assert_eq!(app.editor.active_search_match, Some((0, 5, 0)));
+    draw(&mut app, 80, 20);
+
+    app.editor_find_replace_current();
+    assert_eq!(app.editor.lines, ["alpha!", "beta", "gamma"]);
+    assert_eq!(app.editor.active_search_match, Some((1, 4, 0)));
+    app.editor_find_replace_current();
+    app.editor_find_replace_current();
+    assert_eq!(app.editor.lines, ["alpha!", "beta!", "gamma!"]);
+
+    app.editor_find_replace_all();
+    assert_eq!(app.editor.lines, ["alpha!!", "beta!!", "gamma!!"]);
+    assert_eq!(app.status, "Replaced 3 occurrences");
+}
+
 /// #1577: Find in Selection limits counts, stepping, and Replace All to the
 /// selection, stays scoped to its tab, and resets cleanly when toggled off or
 /// dismissed.
