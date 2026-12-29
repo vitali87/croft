@@ -184,34 +184,14 @@ pub(super) fn search_worker_loop_with(
             let budget = Arc::new(HitBudget::new(MAX_MULTILINE_HITS));
             // First, search the unsaved buffers in-memory and collect the set
             // of their canonical paths so the disk walk skips the stale copies.
-            // Dirty buffers must respect the include/exclude filter too, so a
-            // glob that excludes a file hides its unsaved hits as well.
-            let mut skip: HashSet<PathBuf> = HashSet::new();
-            let mut buf_hits: Vec<SearchHit> = Vec::new();
-            for (path, content) in &dirty_for_thread {
-                if let Ok(canon) = path.canonicalize() {
-                    skip.insert(canon);
-                }
-                // Filter globs are root-relative: judge against the root
-                // that owns the buffer's path (the first containing one;
-                // roots rarely nest and the glob answer matches VS Code's
-                // folder-relative include semantics either way).
-                let owner = roots_for_thread
-                    .iter()
-                    .find(|r| path.starts_with(r))
-                    .unwrap_or(&roots_for_thread[0]);
-                if !filter_for_thread.is_empty() && !filter_for_thread.allows(owner, path) {
-                    continue;
-                }
-                collect_matches_in_text_bounded(
-                    path,
-                    content,
-                    &query_for_thread,
-                    opts,
-                    Some(&budget),
-                    &mut buf_hits,
-                );
-            }
+            let (skip, buf_hits) = search_buffers(
+                &roots_for_thread,
+                dirty_for_thread.iter().map(|(p, text)| (p, Some(text))),
+                &query_for_thread,
+                opts,
+                &filter_for_thread,
+                &budget,
+            );
             if !buf_hits.is_empty() {
                 let _ = tx_for_emit.send(SearchEvent::Hits(run, buf_hits));
             }
@@ -258,6 +238,94 @@ pub(super) fn search_worker_loop_with(
     }
     if let Some(scan) = current.take() {
         scan.stop(&tx);
+    }
+}
+
+/// Search the unsaved `buffers`, and say which files on disk they stand for.
+/// One without its text is only left out of the disk's.
+fn search_buffers<'a>(
+    roots: &[PathBuf],
+    buffers: impl Iterator<Item = (&'a PathBuf, Option<&'a String>)>,
+    query: &str,
+    opts: SearchOpts,
+    filter: &PathFilter,
+    budget: &HitBudget,
+) -> (HashSet<PathBuf>, Vec<SearchHit>) {
+    let mut skip = HashSet::new();
+    let mut hits = Vec::new();
+    for (path, content) in buffers {
+        if let Ok(canon) = path.canonicalize() {
+            skip.insert(canon);
+        }
+        // Filter globs are root-relative: judge against the root that owns
+        // the buffer's path (the first containing one; roots rarely nest and
+        // the glob answer matches VS Code's folder-relative include semantics
+        // either way). Dirty buffers must respect the include/exclude filter
+        // too, so a glob that excludes a file hides its unsaved hits as well.
+        let owner = roots
+            .iter()
+            .find(|r| path.starts_with(r))
+            .unwrap_or(&roots[0]);
+        if let Some(content) = content
+            && (filter.is_empty() || filter.allows(owner, path))
+        {
+            collect_matches_in_text_bounded(path, content, query, opts, Some(budget), &mut hits);
+        }
+    }
+    (skip, hits)
+}
+
+/// A search of a few files, to bring a finished run's hits in them up to date
+/// (#3305).
+pub struct FileSearch {
+    pub roots: Vec<PathBuf>,
+    pub query: String,
+    pub opts: SearchOpts,
+    pub filter: PathFilter,
+    /// The files with unsaved edits, with the text of those searched here.
+    pub buffers: Vec<(PathBuf, Option<String>)>,
+    pub files: HashSet<PathBuf>,
+    /// How many of the run's hits in other files count toward its limit.
+    pub kept: usize,
+}
+
+impl FileSearch {
+    /// Every hit a run would find in the files now: none in one that is gone,
+    /// or that the workspace ignores. True when there are more than the run's
+    /// limit has room for.
+    pub fn hits(self) -> (Vec<SearchHit>, bool) {
+        if self.roots.is_empty() || as_typed(&self.query).is_empty() {
+            return (Vec::new(), false);
+        }
+        let filter = self.filter.only(self.files);
+        let room = MAX_MULTILINE_HITS.saturating_sub(self.kept);
+        let budget = Arc::new(HitBudget::new(room));
+        let (skip, hits) = search_buffers(
+            &self.roots,
+            self.buffers.iter().map(|(p, text)| (p, text.as_ref())),
+            &self.query,
+            self.opts,
+            &filter,
+            &budget,
+        );
+        let hits = Arc::new(std::sync::Mutex::new(hits));
+        for root in &self.roots {
+            let sink = hits.clone();
+            search_workspace_streaming_bounded(
+                root,
+                &self.query,
+                self.opts,
+                &Arc::new(AtomicBool::new(false)),
+                &skip,
+                &filter,
+                &budget,
+                move |batch| {
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).extend(batch);
+                },
+            );
+        }
+        let mut hits = hits.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut *hits), budget.is_truncated())
     }
 }
 

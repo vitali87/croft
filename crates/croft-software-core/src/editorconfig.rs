@@ -485,6 +485,26 @@ fn for_file_with(files: &HashMap<PathBuf, String>, path: &Path) -> Props {
     raw.resolve()
 }
 
+/// A file's text decoded the way the editor decodes it on open (a byte-order
+/// mark first, else the remembered, `.editorconfig` or default encoding,
+/// else UTF-8), for a list that only quotes lines of it. `None` for what the
+/// editor would not open as text: over `file_encoding::MAX_FILE_BYTES`,
+/// unreadable or binary.
+pub fn read_text_for_listing(path: &Path) -> Option<String> {
+    let bytes = crate::file_encoding::read_regular_text_bytes(path).ok()?;
+    let enc = match encoding_rs::Encoding::for_bom(&bytes) {
+        Some((enc, _)) => enc,
+        None => {
+            if crate::file_encoding::is_binary(&bytes) {
+                return None;
+            }
+            crate::file_encoding::declared_for(path, for_file(path).charset)
+                .map_or(encoding_rs::UTF_8, |c| c.encoding)
+        }
+    };
+    Some(enc.decode(&bytes).0.into_owned())
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {

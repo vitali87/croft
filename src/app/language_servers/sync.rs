@@ -775,7 +775,7 @@ pub(in crate::app) fn tab_lsp_language(
     if tab.language_picked_by_hand() {
         let kind = tab.language()?;
         let id = crate::widgets::editor::language_scope_id(Some(kind));
-        return crate::lsp::languages::resolve(id);
+        return crate::ext_manifest::languages::resolve(id);
     }
     let path = tab.path.as_deref()?;
     crate::lsp::manager::path_and_first_line_to_language(

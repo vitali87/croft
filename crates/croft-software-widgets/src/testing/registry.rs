@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::worker::Runner;
-use crate::lsp::manifest::{self, RunnerKindDecl, TestRunnerDecl};
+use crate::ext_manifest::{self as manifest, RunnerKindDecl, TestRunnerDecl};
 
 /// Map a manifest's declared runner kind onto the run mechanism croft drives.
 fn kind_of(decl: RunnerKindDecl) -> Runner {
@@ -126,7 +126,7 @@ fn decl_matches(decl: &TestRunnerDecl, root: &Path) -> bool {
         .markers
         .iter()
         .any(|m| !m.starts_with("*.") && root.join(m).is_file())
-        || crate::lsp::languages::has_suffix_marker(root, &decl.markers)
+        || crate::ext_manifest::languages::has_suffix_marker(root, &decl.markers)
         || package_declares(root, &decl.package_deps)
     {
         return true;

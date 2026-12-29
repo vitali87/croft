@@ -1314,7 +1314,7 @@ fn settings_hub_toggle_writes_override_to_winning_layer_and_survives_reload() {
 
     // Flipping back overrides a platform block inside workspace-local too.
     let local_cfg = crate::config_layers::workspace_local_config_path(tmp.path());
-    let plat = crate::config_layers::current_platform();
+    let plat = crate::layer_file::current_platform();
     std::fs::write(
         &local_cfg,
         format!(r#"{{"{plat}": {{"format_on_save": false}}}}"#),
@@ -1360,7 +1360,7 @@ fn settings_hub_toggle_overrides_synced_and_user_local_layers() {
     let ws = tempfile::tempdir().unwrap();
     let cfg = tempfile::tempdir().unwrap();
     std::fs::write(
-        cfg.path().join(crate::config_layers::SYNCED_CONFIG_NAME),
+        cfg.path().join(crate::layer_file::SYNCED_CONFIG_NAME),
         r#"{"format_on_save": true}"#,
     )
     .unwrap();

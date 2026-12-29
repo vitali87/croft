@@ -172,7 +172,7 @@ impl App {
         // directly instead — a workspace-set theme must not be written back
         // into the user's own config.
         if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_theme(theme));
+            self.report_unsaved_setting(crate::theme::save_theme(theme));
         }
     }
 
@@ -763,7 +763,7 @@ impl App {
             &text,
             key,
             next_val,
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -856,7 +856,7 @@ impl App {
             &self.user_settings_dir(),
             &self.config_dir,
             Some(self.roots.primary()),
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         )
     }
 
@@ -1006,7 +1006,7 @@ impl App {
         let new = match crate::settings_editor::remove_key(
             &text,
             key,
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         ) {
             Ok(Some(t)) => t,
             Ok(None) => {
@@ -1826,7 +1826,7 @@ impl App {
             // into the user's config.
             self.apply_theme_visuals(theme);
         }
-        crate::lsp::config::set_user_args(&p.lsp);
+        crate::ext_manifest::config::set_user_args(&p.lsp);
         self.lsp.settings = crate::lsp::settings::from_prefs(p, self.workspace_root());
         self.format_on_save = p.format_on_save;
         self.code_actions_on_save = p.code_actions_on_save.clone();
@@ -2059,10 +2059,25 @@ impl App {
         // failed was never in the file, so it holds for the session.
         for revoked in old.mcp_consented.difference(&p.mcp_consented) {
             self.consented_extensions.remove(revoked);
+            self.consented_manifests.remove(revoked);
+            self.stop_program(revoked);
         }
-        for granted in p.mcp_consented.difference(&old.mcp_consented) {
+        for granted in &p.mcp_consented {
+            let given_for = p.mcp_consented_manifests.get(granted);
+            if old.mcp_consented.contains(granted)
+                && old.mcp_consented_manifests.get(granted) == given_for
+            {
+                continue;
+            }
             self.consented_extensions.insert(granted.clone());
+            match given_for {
+                Some(sha256) => self
+                    .consented_manifests
+                    .insert(granted.clone(), sha256.clone()),
+                None => self.consented_manifests.remove(granted),
+            };
         }
+        self.sync_coloring_programs();
     }
 }
 

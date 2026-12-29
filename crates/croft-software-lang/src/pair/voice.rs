@@ -30,7 +30,7 @@ pub(super) fn say(state: &Mutex<PairState>, text: &str) {
     let sink = state.lock().unwrap().events.clone();
     match sink {
         Some(tx) => {
-            let _ = tx.send(crate::pair_host::PairEvent::Commentary(text.to_string()));
+            let _ = tx.send(crate::pair::PairEvent::Commentary(text.to_string()));
         }
         None => {
             print!("{text}");

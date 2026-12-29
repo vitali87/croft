@@ -1,0 +1,40 @@
+# More languages, colored by a program. croft colors C++, C# and SQL itself for
+# now (#3095); until their grammars leave the core, this offers languages that
+# are written like them.
+id = "languages"
+name = "Language Pack"
+version = "0.1.0"
+description = "Colors for Arduino, CUDA, Cake and HiveQL files"
+api_version = 2
+
+[runtime]
+program = "bin/syntax_colors"
+syntax = ["arduino", "cake", "cuda", "hiveql"]
+
+[[grammars]]
+id = "arduino"
+name = "Arduino"
+extensions = ["ino", "pde"]
+line_comments = ["//"]
+block_comments = [["/*", "*/"]]
+
+[[grammars]]
+id = "cake"
+name = "Cake"
+extensions = ["cake"]
+line_comments = ["//"]
+block_comments = [["/*", "*/"]]
+
+[[grammars]]
+id = "cuda"
+name = "CUDA C++"
+extensions = ["cu", "cuh"]
+line_comments = ["//"]
+block_comments = [["/*", "*/"]]
+
+[[grammars]]
+id = "hiveql"
+name = "HiveQL"
+extensions = ["hql", "hiveql"]
+line_comments = ["--"]
+block_comments = [["/*", "*/"]]

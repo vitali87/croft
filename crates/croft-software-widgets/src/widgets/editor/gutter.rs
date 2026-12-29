@@ -97,7 +97,49 @@ pub(super) enum BreakpointMark {
     Plain,
 }
 
+/// Where `path` is once `old` has been renamed or moved to `new`: `new`, or
+/// its place under it. `None` when it is not `old` or inside it.
+pub fn path_moved(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(old).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        new.to_path_buf()
+    } else {
+        new.join(rest)
+    })
+}
+
+/// Carry the entries of a map keyed by file along when `old` becomes `new`.
+/// Entries already at `new` go: they were a file's that is no longer there.
+pub fn rekey_moved<V>(map: &mut std::collections::HashMap<PathBuf, V>, old: &Path, new: &Path) {
+    if old == new || !map.keys().any(|p| p.starts_with(old) || p.starts_with(new)) {
+        return;
+    }
+    *map = std::mem::take(map)
+        .into_iter()
+        .filter_map(|(path, v)| match path_moved(&path, old, new) {
+            Some(moved) => Some((moved, v)),
+            None => (!path.starts_with(new)).then_some((path, v)),
+        })
+        .collect();
+}
+
 impl Editor {
+    /// Bookmarks and breakpoints follow their file when it, or a folder it
+    /// is in, is renamed or moved (#3310).
+    pub(super) fn rename_marks(&mut self, old: &Path, new: &Path) {
+        rekey_moved(&mut self.bookmarks, old, new);
+        rekey_moved(&mut self.breakpoints, old, new);
+        rekey_moved(&mut self.unverified_breakpoints, old, new);
+        rekey_moved(&mut self.breakpoint_conditions, old, new);
+        rekey_moved(&mut self.breakpoint_logs, old, new);
+        rekey_moved(&mut self.breakpoint_hit_conditions, old, new);
+        if let Some((Some(path), _)) = &mut self.bookmark_shadow
+            && let Some(moved) = path_moved(path, old, new)
+        {
+            *path = moved;
+        }
+    }
+
     /// Toggle a debugger breakpoint on the cursor's current line for the active
     /// file. Returns `(path, 1-based line, now_set)` where `now_set` is `true`
     /// if a breakpoint was just added and `false` if one was removed, or `None`
@@ -1147,7 +1189,7 @@ impl Editor {
                                 .lines
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, line)| compiled.count_in_line(line, None) > 0)
+                                .filter(|(_, line)| compiled.highlights_line(line))
                                 .map(|(i, _)| i)
                                 .collect(),
                             None => Vec::new(),

@@ -488,7 +488,7 @@ fn codeql_sidebar_opens_from_activity_bar_and_add_database_picker() {
 fn codeql_is_added_from_the_index_and_uninstalled_back_to_it() {
     use crate::widgets::command_palette::Command;
     with_codeql_env(|_home, tmp| {
-        let summaries = crate::lsp::manifest::summaries(crate::lsp::manifest::BUNDLED_MANIFESTS);
+        let summaries = crate::ext_manifest::summaries(crate::ext_manifest::BUNDLED_MANIFESTS);
         assert!(!summaries.iter().any(|s| s.id == "codeql"), "not built in");
         assert_eq!(Command::from_id("show_codeql"), Some(Command::ShowCodeQL));
         assert_eq!(Command::ShowCodeQL.title(), "View: Show CodeQL");
@@ -528,7 +528,7 @@ fn codeql_is_added_from_the_index_and_uninstalled_back_to_it() {
         );
 
         let cache = tempfile::tempdir().unwrap();
-        let _cache = crate::session_state::CacheDirForThisTestThread::set(cache.path());
+        let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
         crate::mcp::registry_index::cache_index_for_test(&[
             crate::mcp::registry_index::CODEQL_MANIFEST,
         ]);
@@ -2750,6 +2750,41 @@ fn a_running_codeql_query_shows_in_the_status_bar_and_a_click_cancels_it() {
         term.draw(|f| app.render(f)).unwrap();
         assert!(!screen_text(&term).contains("CodeQL q.ql"), "the chip goes");
         assert_eq!(app.status_hits.codeql, ratatui::layout::Rect::default());
+
+        // Cancelling a batch ends it without a sum of what ran, and leaves
+        // alone the newer run of another croft window in the same history.
+        let q = tmp.join("q.ql");
+        app.run_codeql_batch(vec![q.clone(), q], "none");
+        let mut history = crate::codeql_query::History::load(&App::codeql_history_path());
+        let mut theirs = history.entries[0].clone();
+        theirs.started += 60;
+        theirs.output = tmp.join("theirs.csv");
+        history.push(theirs.clone());
+        history.save(&App::codeql_history_path()).unwrap();
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "q.ql cancelled");
+        assert_eq!(app.codeql_jobs.batch, (0, 0));
+        let history = crate::codeql_query::History::load(&App::codeql_history_path());
+        let running: Vec<_> = history
+            .entries
+            .iter()
+            .filter(|e| e.status == crate::codeql_query::RunStatus::Running)
+            .collect();
+        assert_eq!(running, [&theirs]);
+
+        // The outcome shows even when another window saved the history
+        // without this run's entry, and theirs stays as it was.
+        app.run_command(Command::CodeqlRunQuery);
+        assert!(app.codeql_jobs.run.is_some(), "{}", app.status);
+        let mut history = crate::codeql_query::History::load(&App::codeql_history_path());
+        history.entries = vec![theirs.clone()];
+        history.save(&App::codeql_history_path()).unwrap();
+        app.run_command(Command::CodeqlCancelRunningQuery);
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "q.ql cancelled");
+        let history = crate::codeql_query::History::load(&App::codeql_history_path());
+        assert_eq!(history.entries, [theirs]);
     });
 }
 
@@ -3916,6 +3951,58 @@ fn a_query_run_without_a_cli_downloads_one_and_then_runs() {
             done.iter()
                 .all(|e| e.status == crate::codeql_query::RunStatus::Succeeded)
         );
+    });
+}
+
+/// While a batch waits for the CLI, "Delete Unused Databases" keeps the
+/// databases it is for, and one removed by hand fails alone.
+#[cfg(unix)]
+#[test]
+fn a_batch_that_waits_for_the_cli_keeps_its_databases_and_loses_only_a_removed_one() {
+    with_codeql_env(|_, tmp| {
+        let bin = tempfile::tempdir().unwrap();
+        let mut app = codeql_query_fixture(tmp, "select 1");
+        let cache = App::codeql_db_cache_dir();
+        let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
+        let [first, second, idle] = ["first", "second", "idle"].map(|name| {
+            let path = make_codeql_db(&cache.join(name), name, "go");
+            store.add(&path).unwrap();
+            path
+        });
+        store.current = Some(0);
+        store.save(&App::codeql_db_store_path()).unwrap();
+
+        let query = tmp.join("q.ql");
+        app.codeql_jobs.batch = (2, 0);
+        app.codeql_jobs.cli_wait = Some(super::super::codeql::CodeqlHeldRun {
+            query: query.clone(),
+            source: String::from("select 1"),
+            on_disk: Some(String::from("select 1")),
+            mode: super::super::codeql::CodeqlRunMode::Whole,
+            database: first.clone(),
+        });
+        let next = crate::codeql_query::QueuedRun {
+            query,
+            database: second.clone(),
+        };
+        app.codeql_jobs.run_queue.push_back(next);
+        assert_eq!(app.unused_codeql_databases(), [idle]);
+
+        let mut store = crate::codeql_db::DatabaseStore::load(&App::codeql_db_store_path());
+        store.databases.retain(|db| db.path != first);
+        store.save(&App::codeql_db_store_path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let program = fake_codeql(bin.path(), "col0\n1\n", 0, "");
+        let installed = Ok((String::from("2.30.0"), program));
+        tx.send(crate::codeql_cli::JobUpdate::Done(installed))
+            .unwrap();
+        app.codeql_jobs.cli_download = Some(rx);
+        app.drain_codeql_cli_download();
+        wait_for_codeql(&mut app);
+        assert_eq!(app.status, "Ran 2 CodeQL queries, 1 failed");
+        let ran = crate::codeql_query::History::load(&App::codeql_history_path()).entries;
+        let on: Vec<_> = ran.iter().map(|e| e.database_path.clone()).collect();
+        assert_eq!(on, [Some(second)]);
     });
 }
 

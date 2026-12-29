@@ -1180,7 +1180,11 @@ impl SearchPanel {
             } else {
                 crate::find::with_cached_find(needle, self.opts, |compiled| {
                     if let Some(c) = compiled {
-                        c.visit_byte_spans(&hit.line_text, &mut |s, e| match_spans.push((s, e)));
+                        c.visit_byte_spans(&hit.line_text, &mut |s, e| {
+                            if e > s {
+                                match_spans.push((s, e));
+                            }
+                        });
                     }
                 });
             }

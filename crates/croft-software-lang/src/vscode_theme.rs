@@ -738,7 +738,7 @@ fn was_generated_by_import(id: &str) -> bool {
     if crate::in_test_harness() {
         return false;
     }
-    let path = crate::lsp::manifest::user_extensions_dir()
+    let path = crate::ext_manifest::user_extensions_dir()
         .join(format!("theme-{id}"))
         .join("extension.toml");
     std::fs::read_to_string(path)
@@ -1098,7 +1098,7 @@ fn toml_escape(s: &str) -> String {
 /// Write a converted theme into the user extensions directory, returning the
 /// manifest path.
 pub fn install(converted: &Converted) -> Result<Installed> {
-    install_into(&crate::lsp::manifest::user_extensions_dir(), converted)
+    install_into(&crate::ext_manifest::user_extensions_dir(), converted)
 }
 
 /// [`install`] into an explicit extensions directory.
@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     fn picker_label(converted: &Converted) -> String {
-        crate::lsp::manifest::parse(&converted.manifest)
+        crate::ext_manifest::parse(&converted.manifest)
             .expect("the manifest parses")
             .themes[0]
             .label
@@ -1231,7 +1231,7 @@ mod tests {
     fn the_generated_manifest_parses_as_a_croft_theme() {
         let converted = convert_str(dark_fixture());
         let manifest =
-            crate::lsp::manifest::parse(&converted.manifest).expect("croft parses the manifest");
+            crate::ext_manifest::parse(&converted.manifest).expect("croft parses the manifest");
         assert_eq!(manifest.themes.len(), 1);
         let t = &manifest.themes[0];
         assert_eq!(t.id, "fixture-dark");
@@ -1282,7 +1282,7 @@ mod tests {
         assert_eq!(parse_color("#fff", (0, 0, 0)), Some((255, 255, 255)));
         assert_eq!(parse_color("#102030", (0, 0, 0)), Some((16, 32, 48)));
 
-        let alpha_t = &crate::lsp::manifest::parse(
+        let alpha_t = &crate::ext_manifest::parse(
             &convert_str(
                 r##"{
                     "type": "dark",
@@ -1298,7 +1298,7 @@ mod tests {
         .themes[0];
         assert_eq!(alpha_t.selection, "#808080", "50% white over black");
 
-        let jsonc_t = &crate::lsp::manifest::parse(
+        let jsonc_t = &crate::ext_manifest::parse(
             &convert_str(
                 r##"{
                     // comment VS Code tolerates
@@ -1320,7 +1320,7 @@ mod tests {
     #[test]
     fn bare_light_theme_and_partial_ansi_fallbacks() {
         let light = convert_str(r##"{ "name": "Pale", "type": "light", "colors": {} }"##);
-        let lt = &crate::lsp::manifest::parse(&light.manifest).unwrap().themes[0];
+        let lt = &crate::ext_manifest::parse(&light.manifest).unwrap().themes[0];
         assert_eq!(lt.background, "#ffffff");
         let bg = parse_color(&lt.background, (0, 0, 0)).unwrap();
         let search = parse_color(&lt.search, (0, 0, 0)).unwrap();
@@ -1341,7 +1341,7 @@ mod tests {
                 }
             }"##,
         );
-        let pt = &crate::lsp::manifest::parse(&partial.manifest)
+        let pt = &crate::ext_manifest::parse(&partial.manifest)
             .unwrap()
             .themes[0];
         assert!(pt.ansi.is_empty(), "half ANSI palette must not ship");
@@ -1358,7 +1358,7 @@ mod tests {
     #[test]
     fn textmate_scope_specificity_and_default_fg() {
         // Narrower rules must not fill general roles.
-        let narrow = &crate::lsp::manifest::parse(
+        let narrow = &crate::ext_manifest::parse(
             &convert_str(
                 r##"{
                     "type": "dark",
@@ -1379,7 +1379,7 @@ mod tests {
         assert_eq!(narrow.syn_keyword, "#00ff00");
 
         // Most specific covering rule wins; ties break to the later rule; last scope-less wins fg.
-        let specific = &crate::lsp::manifest::parse(
+        let specific = &crate::ext_manifest::parse(
             &convert_str(
                 r##"{
                     "type": "dark",
@@ -1403,7 +1403,7 @@ mod tests {
         assert_eq!(specific.syn_string, "#444444");
 
         // Descendant selector fills an otherwise-empty role, but yields to any direct rule.
-        let ctx_only = &crate::lsp::manifest::parse(
+        let ctx_only = &crate::ext_manifest::parse(
             &convert_str(
                 r##"{
                     "type": "dark",
@@ -1419,7 +1419,7 @@ mod tests {
         .themes[0];
         assert_eq!(ctx_only.syn_function, "#112233");
 
-        let ctx_and_direct = &crate::lsp::manifest::parse(
+        let ctx_and_direct = &crate::ext_manifest::parse(
             &convert_str(
                 r##"{
                     "type": "dark",
@@ -1460,7 +1460,7 @@ mod tests {
                 ]
             }"##,
         );
-        let st = &crate::lsp::manifest::parse(&sem.manifest).unwrap().themes[0];
+        let st = &crate::ext_manifest::parse(&sem.manifest).unwrap().themes[0];
         assert_eq!(st.syn_function, "#aabbcc");
         assert_eq!(st.syn_keyword, "#999999", "scope rule beats semantic");
         assert_eq!(st.syn_type, "#010203", "modifier suffix matches type");
@@ -1483,7 +1483,7 @@ mod tests {
                 ]
             }"##,
         );
-        let bt = &crate::lsp::manifest::parse(&bad_rule.manifest)
+        let bt = &crate::ext_manifest::parse(&bad_rule.manifest)
             .unwrap()
             .themes[0];
         assert_eq!(bt.syn_comment, "#111111");
@@ -1524,7 +1524,7 @@ mod tests {
         )
         .unwrap();
         let converted = convert_file(&top, None).expect("chain converts");
-        let t = &crate::lsp::manifest::parse(&converted.manifest)
+        let t = &crate::ext_manifest::parse(&converted.manifest)
             .unwrap()
             .themes[0];
         assert_eq!(t.background, "#101010");
@@ -1557,7 +1557,7 @@ mod tests {
         std::fs::write(dir.path().join("mytheme.tmTheme"), TM_THEME).unwrap();
         let tm_top = theme_with_token_colors(dir.path(), r#""./mytheme.tmTheme""#);
         let tm_conv = convert_file(&tm_top, None).expect("tmTheme converts");
-        let tm = &crate::lsp::manifest::parse(&tm_conv.manifest)
+        let tm = &crate::ext_manifest::parse(&tm_conv.manifest)
             .unwrap()
             .themes[0];
         assert_eq!(tm.syn_comment.to_lowercase(), "#6a9955");
@@ -1576,7 +1576,7 @@ mod tests {
         )
         .unwrap();
         let json_top = theme_with_token_colors(dir.path(), r#""tokens.json""#);
-        let jt = &crate::lsp::manifest::parse(&convert_file(&json_top, None).unwrap().manifest)
+        let jt = &crate::ext_manifest::parse(&convert_file(&json_top, None).unwrap().manifest)
             .unwrap()
             .themes[0];
         assert_eq!(jt.syn_comment, "#112233");
@@ -1623,7 +1623,7 @@ mod tests {
             let converted =
                 convert_with_ids(parse_theme(&src).unwrap(), None, "fixture", &[]).unwrap();
             assert_eq!(converted.id, want, "id from {name:?}");
-            let manifest = crate::lsp::manifest::parse(&converted.manifest).unwrap();
+            let manifest = crate::ext_manifest::parse(&converted.manifest).unwrap();
             assert_eq!(manifest.themes[0].label, name);
         }
 
@@ -1677,14 +1677,14 @@ mod tests {
                 "colors": { "editor.background": "#000000" }
             }"##,
         );
-        let qm = crate::lsp::manifest::parse(&quoted.manifest).unwrap();
+        let qm = crate::ext_manifest::parse(&quoted.manifest).unwrap();
         assert_eq!(qm.themes[0].label, "Andromeda \"Bordered\"");
         assert_eq!(qm.themes[0].id, "andromeda-bordered");
 
         let ctrl = convert_str(
             "{ \"name\": \"Odd\\u0007Name\\tTabbed\", \"type\": \"dark\", \"colors\": {} }",
         );
-        crate::lsp::manifest::parse(&ctrl.manifest).expect("control chars stay parseable");
+        crate::ext_manifest::parse(&ctrl.manifest).expect("control chars stay parseable");
     }
 
     /// Colliding theme ids are suffixed and reported, generated manifests carry
@@ -1946,7 +1946,7 @@ mod tests {
             }
         }"##;
         let converted = convert_str(hostile);
-        let parsed = crate::lsp::manifest::parse(&converted.manifest)
+        let parsed = crate::ext_manifest::parse(&converted.manifest)
             .expect("escaped manifest must parse as valid TOML");
         assert!(
             parsed.language_servers.is_empty(),

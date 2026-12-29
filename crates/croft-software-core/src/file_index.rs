@@ -6,6 +6,7 @@
 //! `widgets::file_finder`).
 
 use ignore::{WalkBuilder, WalkState};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -355,7 +356,40 @@ fn macos_blocked_paths_for(home: &Path) -> Vec<PathBuf> {
 }
 
 pub fn build_file_index(root: &Path) -> Vec<FileEntry> {
-    build_file_index_with_blocked(root, macos_blocked_paths())
+    build_file_index_with_blocked(root, macos_blocked_paths(), None)
+}
+
+/// `index` with those of `files` it lacks and a walk of `roots` would find,
+/// or `None` when it has them all. Only the folders on the way to them are
+/// read, so a file made in a workspace of hundreds of thousands is found long
+/// before a rebuild ends (#3304).
+pub fn index_with_files(
+    index: &[FileEntry],
+    roots: &[PathBuf],
+    mut files: HashSet<PathBuf>,
+) -> Option<Vec<FileEntry>> {
+    for entry in index {
+        files.remove(&entry.path);
+    }
+    if files.is_empty() {
+        return None;
+    }
+    let on_the_way = files
+        .iter()
+        .flat_map(|file| file.ancestors())
+        .map(Path::to_path_buf)
+        .collect();
+    let found = build_index(roots, Some(&Arc::new(on_the_way)));
+    if found.is_empty() {
+        return None;
+    }
+    let mut all = Vec::with_capacity(index.len() + found.len());
+    all.extend_from_slice(index);
+    all.extend(found);
+    if roots.len() == 1 {
+        all.sort_by(|a, b| a.rel.cmp(&b.rel));
+    }
+    Some(all)
 }
 
 /// The Quick Open index over EVERY workspace root (#147). One root is the
@@ -365,14 +399,22 @@ pub fn build_file_index(root: &Path) -> Vec<FileEntry> {
 /// never mixes two projects' bare paths. `filename_start` shifts with the
 /// prefix, keeping the filename-tier scoring anchored on the filename.
 pub fn build_multi_file_index(roots: &[PathBuf]) -> Vec<FileEntry> {
-    if roots.len() == 1 {
-        return build_file_index(&roots[0]);
+    build_index(roots, None)
+}
+
+/// The paths a walk keeps to: files and every folder above them.
+type Only = Arc<HashSet<PathBuf>>;
+
+fn build_index(roots: &[PathBuf], only: Option<&Only>) -> Vec<FileEntry> {
+    let walk = |root| build_file_index_with_blocked(root, macos_blocked_paths(), only.cloned());
+    if let [root] = roots {
+        return walk(root);
     }
     let labels = crate::workspace::root_display_labels(roots);
     let mut out = Vec::new();
     for (root, label) in roots.iter().zip(&labels) {
         let prefix = format!("{label}/");
-        for mut e in build_file_index(root) {
+        for mut e in walk(root) {
             e.rel = format!("{prefix}{}", e.rel);
             // Recompute BOTH offsets from the final strings: hand-shifting
             // by prefix.len() poisoned rel_lower's offset whenever the
@@ -464,8 +506,13 @@ impl LinkedDirBudget {
 }
 
 /// [`build_file_index`] with the blocked-path set injected, so tests drive
-/// the macOS exclusion rules against a fake home without mutating `$HOME`.
-fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<FileEntry> {
+/// the macOS exclusion rules against a fake home without mutating `$HOME`,
+/// and with the walk kept to the paths of `only`.
+fn build_file_index_with_blocked(
+    root: &Path,
+    blocked: Vec<PathBuf>,
+    only: Option<Only>,
+) -> Vec<FileEntry> {
     let collected: Arc<Mutex<Vec<FileEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let root_buf = root.to_path_buf();
     let root_depth = normal_component_count(root);
@@ -479,6 +526,7 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
         .collect();
     let link_root = root.to_path_buf();
     let link_budget = LinkedDirBudget::new();
+    let own_stores = crate::paths::own_stores();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         .require_git(false)
@@ -495,7 +543,10 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
             if depth == 0 {
                 return true;
             }
-            if is_noise_dir(entry.file_name()) {
+            if only.as_ref().is_some_and(|only| !only.contains(entry.path())) {
+                return false;
+            }
+            if is_noise_dir(entry.file_name()) || own_stores.iter().any(|s| s == entry.path()) {
                 return false;
             }
             if NOISE_PATH_RUNS
@@ -634,6 +685,52 @@ mod tests {
         );
     }
 
+    /// #3304: new files join an index under the walk's own rules, and one that
+    /// holds them all is left as it is.
+    #[test]
+    fn new_files_join_an_index_by_the_same_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        for dir in [a.join("src"), a.join("logs"), a.join("target"), b.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(a.join(".gitignore"), "logs/\n*.tmp\n").unwrap();
+        std::fs::write(a.join("z.rs"), "").unwrap();
+        for roots in [vec![a.clone()], vec![a.clone(), b.clone()]] {
+            let index = build_multi_file_index(&roots);
+            let files = [
+                a.join("src/new.rs"),
+                a.join("src/not_asked_for.rs"),
+                a.join("src/x.tmp"),
+                a.join("logs/today.txt"),
+                a.join("target/out.rs"),
+                b.join("other.rs"),
+            ];
+            for file in &files {
+                std::fs::write(file, "").unwrap();
+            }
+            let asked = |files: &[PathBuf]| files.iter().cloned().collect::<HashSet<_>>();
+            let mut wanted = asked(&files);
+            wanted.remove(&files[1]);
+            wanted.insert(a.join("gone.rs"));
+            let all = index_with_files(&index, &roots, wanted).unwrap();
+            let rels: Vec<&str> = all.iter().map(|e| e.rel.as_str()).collect();
+            if roots.len() == 1 {
+                assert_eq!(rels, [".gitignore", "src/new.rs", "z.rs"]);
+            } else {
+                assert_eq!(
+                    rels,
+                    ["a/.gitignore", "a/z.rs", "a/src/new.rs", "b/other.rs"]
+                );
+            }
+            assert!(index_with_files(&all, &roots, asked(&files[..1])).is_none());
+            assert!(index_with_files(&all, &roots, asked(&files[2..3])).is_none());
+            for file in &files {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+    }
+
     /// `build_file_index` walks regular files and user-owned dot-directories
     /// while honouring `.gitignore` and pruning vendored/generated noise dirs.
     #[test]
@@ -714,7 +811,8 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(logs.join("app.log"), b"").unwrap();
 
-        let entries = build_file_index_with_blocked(fake_home, macos_blocked_paths_for(fake_home));
+        let entries =
+            build_file_index_with_blocked(fake_home, macos_blocked_paths_for(fake_home), None);
         let names: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
         assert!(
             names.contains(&"Library/Logs/app.log"),
@@ -956,7 +1054,7 @@ mod tests {
         symlink(&blocked, root.join("to_blocked")).unwrap();
 
         let blocked_canon = std::fs::canonicalize(&blocked).unwrap();
-        let idx = build_file_index_with_blocked(&root, vec![blocked_canon]);
+        let idx = build_file_index_with_blocked(&root, vec![blocked_canon], None);
         let rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
         assert!(rels.contains(&"shared/helpers.py"), "{rels:?}");
         assert!(rels.contains(&"link.txt"), "{rels:?}");
@@ -998,7 +1096,7 @@ mod tests {
         std::fs::write(dag.join("d24/leaf.txt"), "marker\n").unwrap();
         symlink(dag.join("d0"), root.join("d0")).unwrap();
 
-        let idx = build_file_index_with_blocked(&root, Vec::new());
+        let idx = build_file_index_with_blocked(&root, Vec::new(), None);
         assert!(
             !idx.is_empty() && idx.len() <= 64,
             "DAG expansion must be tightly bounded, got {} entries",

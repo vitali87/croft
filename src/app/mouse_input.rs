@@ -68,6 +68,21 @@ impl App {
             .or_else(|| self.debug_row_hint_at(col, row))
             .or_else(|| self.problem_row_hint_at(col, row))
             .or_else(|| self.testing_row_hint_at(col, row))
+            .or_else(|| self.extension_trouble_at(col, row))
+    }
+
+    /// What went wrong with the extension under `(col, row)`, in full: its row
+    /// cuts it short. Its buttons keep their own hints.
+    pub(super) fn extension_trouble_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::Extensions
+            && rect_contains(self.extensions.last_area, col, row)
+            && self.extensions_tooltip_at(col, row).is_none())
+        {
+            return None;
+        }
+        let item = self.extensions.item_at(self.extensions.row_at(row)?)?;
+        self.extensions.state_of(item)?.trouble.clone()
     }
 
     /// Show the failure and its source location for a failing test row.
@@ -312,7 +327,10 @@ impl App {
             return Some("Clear the filter");
         }
         if self.extensions.click_uninstall(col, row) {
-            return Some("Uninstall this extension (returns to Available)");
+            return Some("Uninstall this extension");
+        }
+        if self.extensions.click_update(col, row) {
+            return Some("Update this extension");
         }
         if !self.extensions.click_action(col, row) {
             return None;
@@ -3211,9 +3229,12 @@ impl App {
                     if let Some(idx) = self.extensions.row_at(m.row) {
                         let on_trash = self.extensions.click_uninstall(m.column, m.row);
                         let on_switch = self.extensions.click_action(m.column, m.row);
+                        let on_update = self.extensions.click_update(m.column, m.row);
                         self.extensions.select(idx);
                         if on_trash {
                             self.uninstall_selected_extension();
+                        } else if on_update {
+                            self.update_selected_extension();
                         } else if on_switch {
                             self.toggle_selected_extension();
                         }
@@ -3577,6 +3598,20 @@ impl App {
                                 } else {
                                     view.selected = idx;
                                 }
+                            }
+                        }
+                        self.poke_cursor();
+                        return;
+                    }
+                    // An extension's tree (#3095), as in the Explorer: a click
+                    // opens or closes a branch, and a second one on a file
+                    // opens it.
+                    if let Some(tree) = self.editor.tree.as_mut() {
+                        if let Some(row) = tree.row_at(m.row) {
+                            let again = tree.is_selected(row);
+                            tree.select(row);
+                            if again || !tree.selected_node().is_some_and(|n| n.file) {
+                                self.open_selected_node();
                             }
                         }
                         self.poke_cursor();

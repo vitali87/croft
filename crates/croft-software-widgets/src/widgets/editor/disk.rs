@@ -428,7 +428,7 @@ impl Editor {
                     .or_else(|| {
                         crate::file_encoding::declared_for(
                             path,
-                            &crate::editorconfig::for_file(path),
+                            crate::editorconfig::for_file(path).charset,
                         )
                         .map(|c| c.encoding)
                     })
@@ -581,7 +581,7 @@ impl Editor {
         let editorconfig = crate::editorconfig::for_file(path);
         let declared = sniffed
             .is_none()
-            .then(|| crate::file_encoding::declared_for(path, &editorconfig))
+            .then(|| crate::file_encoding::declared_for(path, editorconfig.charset))
             .flatten();
         let enc = sniffed
             .map(|(e, _)| e)
@@ -843,14 +843,30 @@ impl Editor {
         if !self.dirty {
             return self.bytes_for_disk();
         }
-        let snap = self
-            .undo_stack
+        let snap = self.saved_step()?;
+        let (encoded, had_errors) = self.encode_for_disk(&self.snapshot_text(snap, snap.eol));
+        (!had_errors).then_some(encoded)
+    }
+
+    /// The newest undo or redo step that holds the buffer as last saved.
+    fn saved_step(&self) -> Option<&Snapshot> {
+        self.undo_stack
             .iter()
             .rev()
             .chain(self.redo_stack.iter().rev())
-            .find(|s| !s.dirty && s.save_seq == self.save_seq)?;
-        let (encoded, had_errors) = self.encode_for_disk(&self.snapshot_text(snap));
-        (!had_errors).then_some(encoded)
+            .find(|s| !s.dirty && s.save_seq == self.save_seq)
+    }
+
+    /// Whether the buffer, line endings included, is what [`Self::saved_step`]
+    /// holds. Never while the file on disk has moved on from it.
+    pub(super) fn matches_saved_step(&self) -> bool {
+        !self.disk_conflict
+            && self.disk_report.is_none()
+            && self.saved_step().is_some_and(|s| {
+                s.eol == self.eol
+                    && s.final_newline == self.final_newline
+                    && s.lines.iter().eq(self.lines.iter().map(String::as_str))
+            })
     }
 
     /// The actual next step matters for a workspace undo. Typing then
@@ -863,7 +879,7 @@ impl Editor {
             &self.undo_stack
         };
         stack.last().is_some_and(|snap| {
-            let text = self.snapshot_text(snap);
+            let text = self.snapshot_text(snap, self.eol_after(snap));
             let (encoded, had_errors) = self.encode_for_disk(&text);
             let bytes = if had_errors {
                 text.as_bytes()
@@ -874,14 +890,10 @@ impl Editor {
         })
     }
 
-    fn snapshot_text(&self, snap: &Snapshot) -> String {
-        let mut content = snap
-            .lines
-            .iter()
-            .collect::<Vec<_>>()
-            .join(self.eol.sequence());
+    fn snapshot_text(&self, snap: &Snapshot, eol: LineEnding) -> String {
+        let mut content = snap.lines.iter().collect::<Vec<_>>().join(eol.sequence());
         if snap.final_newline && !content.is_empty() {
-            content.push_str(self.eol.sequence());
+            content.push_str(eol.sequence());
         }
         content
     }
@@ -1067,7 +1079,7 @@ impl Editor {
     /// reader sees, so a commit moves the stamp and the tab reloads. Only a
     /// SQLite view counts it: a plain file with a `<name>-wal` sibling keeps
     /// its own stamp, untouched by whatever that sibling is.
-    pub(super) fn disk_stamp_with_wal(path: &Path, sqlite: bool) -> Option<(SystemTime, u64)> {
+    pub fn disk_stamp_with_wal(path: &Path, sqlite: bool) -> Option<(SystemTime, u64)> {
         let stamp = Self::disk_stamp_of(path)?;
         if !sqlite {
             return Some(stamp);
@@ -1086,7 +1098,7 @@ impl Editor {
     /// This tab's stamp of `path` now: [`Self::disk_stamp_with_wal`] for
     /// whatever view the tab is.
     pub(super) fn current_disk_stamp(&self, path: &Path) -> Option<(SystemTime, u64)> {
-        Self::disk_stamp_with_wal(path, self.is_sqlite_view())
+        Self::disk_stamp_with_wal(path, self.is_paged_view())
     }
 
     /// Record that this buffer is now in sync with disk. Called at open and
@@ -1184,6 +1196,24 @@ impl Editor {
         let Some(path) = self.path.as_ref().cloned() else {
             return Ok(());
         };
+        // An extension's tables, documents and trees come from its program, not from
+        // this file's bytes: the app asks for them again, and the tab shows the
+        // old ones until they land.
+        let tables = self.sheet.as_mut().and_then(|s| s.program.as_mut());
+        let is_program = match tables {
+            Some(program) => {
+                program.stale = true;
+                true
+            }
+            None => (self.view_program()).is_some_and(|p| {
+                p.stale = true;
+                true
+            }),
+        };
+        if is_program {
+            self.disk_stamp = self.current_disk_stamp(&path);
+            return Ok(());
+        }
         let prev_row = self.cursor_row;
         let prev_col = self.cursor_col;
         let prev_scroll = self.scroll;
@@ -1199,7 +1229,7 @@ impl Editor {
         let old_sarif = self.sarif.take();
         // A SQLite tab keeps its table, page, cell and scroll across a
         // reload, which a WAL-mode app's every commit now triggers (#1643).
-        let sqlite_place = self.sqlite_place();
+        let sqlite_place = self.table_place();
 
         // A rendered log keeps its place too, and one viewed at its end
         // follows it, since a log grows while it is read (#1538). A place
@@ -2078,7 +2108,7 @@ impl Editor {
 
     /// Effective line ending in precedence order: manual status-bar override,
     /// `.editorconfig` `end_of_line`, then the last line ending read or written (#992).
-    fn effective_eol(&self) -> LineEnding {
+    pub(super) fn effective_eol(&self) -> LineEnding {
         self.eol_override.unwrap_or(match self.editorconfig.eol {
             Some(crate::editorconfig::Eol::Lf) => LineEnding::Lf,
             Some(crate::editorconfig::Eol::Crlf) => LineEnding::Crlf,

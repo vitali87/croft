@@ -997,7 +997,7 @@ impl App {
             self.status = String::from("New Window: not available over SSH");
             return false;
         }
-        match spawn_new_window(&self.tree.root, &path) {
+        match open_new_window(&self.tree.root, &path) {
             Ok(()) => true,
             Err(e) => {
                 self.status = format!("New Window failed: {e}");
@@ -2532,6 +2532,33 @@ impl App {
     }
 }
 
+/// Whether this croft runs in its own window (docs/APP.md), not in a terminal.
+pub(super) fn in_own_window() -> bool {
+    std::env::var_os("TERM_PROGRAM").is_some_and(|it| it == "croft-app")
+}
+
+/// Open `file` in a window of its own: of croft's app when this croft runs in
+/// one, else of the terminal it runs in.
+fn open_new_window(root: &std::path::Path, file: &std::path::Path) -> std::io::Result<()> {
+    let app = std::env::var("CROFT_APP").ok().filter(|_| in_own_window());
+    let Some(app) = app else {
+        return spawn_new_window(root, file);
+    };
+    use std::os::unix::process::CommandExt as _;
+    crate::proc::command(&app)
+        .arg(root)
+        .arg("--open-file")
+        .arg(file)
+        .arg("--zen")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Closing this window hangs up on what runs in its terminal.
+        .process_group(0)
+        .spawn()?;
+    Ok(())
+}
+
 /// The host terminal croft is running inside, for spawning a new window of the
 /// SAME terminal (Move/Copy into New Window). Detected from `$TERM_PROGRAM` /
 /// `$TERM`, the same signals croft's inline-image detection keys off.
@@ -2707,7 +2734,7 @@ pub(super) fn spawn_new_window(
 ) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "opening a new window is only supported on macOS",
+        "it takes croft's own window, or macOS",
     ))
 }
 

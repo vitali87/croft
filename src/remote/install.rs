@@ -109,7 +109,7 @@ pub(super) fn try_prebuilt_install(
         return Ok(false);
     };
     let version = env!("CARGO_PKG_VERSION");
-    let cache = crate::session_state::dirs_cache_croft().join("prebuilt");
+    let cache = crate::paths::dirs_cache_croft().join("prebuilt");
     let binary = match crate::remote_prebuilt::prepare(
         version,
         triple,
@@ -488,12 +488,16 @@ pub(super) fn activate_command(source_stamp: &str) -> String {
 
 /// Drop the `updating` marker so a remote-launched croft shows its
 /// "Updating" indicator for the whole build+ship, not just the final
-/// remote-side activation. Written before the (long) local cross-compile.
-pub(super) fn mark_remote_updating(ssh: &SshControl) {
+/// remote-side activation. Written before the (long) local cross-compile, and
+/// again with each `stage` after it, which the indicator shows.
+pub(super) fn mark_remote_updating(ssh: &SshControl, stage: &str) {
     let _ = ssh
         .background_command()
         .arg(&ssh.host)
-        .arg("mkdir -p \"$HOME/.cache/croft\" && : > \"$HOME/.cache/croft/updating\"")
+        .arg(format!(
+            "mkdir -p \"$HOME/.cache/croft\" && printf %s {} > \"$HOME/.cache/croft/updating\"",
+            shell_quote(stage)
+        ))
         .status();
 }
 

@@ -81,7 +81,7 @@ fn install_font(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `app::run`; a no-op everywhere but Termux, so local macOS and remote
 /// Linux behavior is untouched.
 pub fn ensure_codicon_font_in_background() {
-    use crate::lsp::log_file;
+    use crate::log_file;
     if !crate::paths::detect_termux() {
         return;
     }

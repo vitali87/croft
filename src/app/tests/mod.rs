@@ -16,6 +16,7 @@ mod diff_merge;
 mod editing;
 mod editor_view;
 mod explorer;
+mod ext_tables;
 mod extensions;
 mod files;
 #[cfg(target_os = "linux")]
@@ -944,7 +945,7 @@ fn settle_hot_exit(app: &mut App) {
 
 /// The hot-exit backup files for the workspace `root` under `cache`.
 fn hot_exit_files(cache: &std::path::Path, root: &std::path::Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(crate::hot_exit::workspace_dir(cache, root)) else {
+    let Ok(entries) = std::fs::read_dir(crate::paths::workspace_dir(cache, root)) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries

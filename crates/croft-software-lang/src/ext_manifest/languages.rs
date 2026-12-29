@@ -3,7 +3,7 @@
 //!
 //! Every loaded extension's `[[languages]]` blocks are merged into one table
 //! mapping file extension -> language, plus per-language project-root markers
-//! and the server "family". [`crate::lsp::config::Language`]'s resolution
+//! and the server "family". [`crate::ext_manifest::config::Language`]'s resolution
 //! methods read this table, so adding a language is pure data — a new
 //! `[[languages]]` block in some extension's manifest, no Rust change.
 //!
@@ -15,8 +15,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
-use crate::lsp::config::Language;
-use crate::lsp::manifest;
+use crate::ext_manifest as manifest;
+use crate::ext_manifest::config::Language;
 
 struct LangRecord {
     root_markers: &'static [&'static str],

@@ -415,12 +415,12 @@ fn spawn_pilot(
 }
 
 /// Poll `host` until a turn ends, returning every event seen on the way.
-fn wait_turn_done(host: &mut crate::pair_host::PairHost) -> Vec<crate::pair_host::PairEvent> {
+fn wait_turn_done(host: &mut crate::pair_host::PairHost) -> Vec<crate::pair::PairEvent> {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut events = Vec::new();
     while !events
         .iter()
-        .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+        .any(|e| matches!(e, crate::pair::PairEvent::TurnDone { .. }))
     {
         assert!(Instant::now() < deadline, "no TurnDone; saw {events:?}");
         events.extend(host.poll());
@@ -1705,7 +1705,7 @@ fn pair_host_spawns_local_backend_without_a_child() {
         host.poll().iter().any(|e| {
             matches!(
                 e,
-                crate::pair_host::PairEvent::TurnDone {
+                crate::pair::PairEvent::TurnDone {
                     cancelled: false,
                     failed: None
                 }
@@ -2146,7 +2146,7 @@ fn the_seat_stays_busy_until_turn_done_is_consumed() {
         if host
             .poll()
             .iter()
-            .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+            .any(|e| matches!(e, crate::pair::PairEvent::TurnDone { .. }))
         {
             break;
         }
@@ -2187,7 +2187,7 @@ fn the_seat_stays_busy_until_turn_done_is_consumed() {
         if host
             .poll()
             .iter()
-            .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+            .any(|e| matches!(e, crate::pair::PairEvent::TurnDone { .. }))
         {
             break;
         }
@@ -2249,7 +2249,7 @@ fn a_failed_yield_leaves_no_look_behind() {
         if host
             .poll()
             .iter()
-            .any(|e| matches!(e, crate::pair_host::PairEvent::Died(_)))
+            .any(|e| matches!(e, crate::pair::PairEvent::Died(_)))
         {
             break;
         }
@@ -2436,13 +2436,13 @@ fn pair_host_note_lifecycle_fenced_manual_and_across_turns() {
 
     // Wait until both TurnDone and NoteAdded land (poll drains events first).
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut events: Vec<crate::pair_host::PairEvent> = Vec::new();
+    let mut events: Vec<crate::pair::PairEvent> = Vec::new();
     while !(events
         .iter()
-        .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+        .any(|e| matches!(e, crate::pair::PairEvent::TurnDone { .. }))
         && events
             .iter()
-            .any(|e| matches!(e, crate::pair_host::PairEvent::NoteAdded { .. })))
+            .any(|e| matches!(e, crate::pair::PairEvent::NoteAdded { .. })))
     {
         assert!(
             Instant::now() < deadline,
@@ -2454,7 +2454,7 @@ fn pair_host_note_lifecycle_fenced_manual_and_across_turns() {
     let note = events
         .iter()
         .find_map(|e| match e {
-            crate::pair_host::PairEvent::NoteAdded {
+            crate::pair::PairEvent::NoteAdded {
                 file, row, body, ..
             } => Some((file.clone(), *row, body.clone())),
             _ => None,
@@ -2541,7 +2541,7 @@ fn yield_turn_suppresses_edits() {
     assert!(
         !events.iter().any(|e| matches!(
             e,
-            crate::pair_host::PairEvent::Commentary(c)
+            crate::pair::PairEvent::Commentary(c)
                 if c.contains("suppressed") || c.contains("[claude]")
         )),
         "diagnostics must not become comment boxes; saw {events:?}"
@@ -3185,7 +3185,7 @@ fn reasoning_content_becomes_one_thinking_event() {
     let thinking: Vec<String> = ev_rx
         .try_iter()
         .filter_map(|e| match e {
-            crate::pair_host::PairEvent::Thinking(t) => Some(t),
+            crate::pair::PairEvent::Thinking(t) => Some(t),
             _ => None,
         })
         .collect();

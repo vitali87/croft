@@ -23,11 +23,8 @@ pub struct StagedTurn {
 impl PairState {
     /// A fresh seat over `session`: no turn in flight, nothing streamed yet.
     /// `events` seats the pilot inside croft (its voice becomes
-    /// [`crate::pair_host::PairEvent`]s); None keeps stdio.
-    pub fn new(
-        session: CollabSession,
-        events: Option<Sender<crate::pair_host::PairEvent>>,
-    ) -> Self {
+    /// [`crate::pair::PairEvent`]s); None keeps stdio.
+    pub fn new(session: CollabSession, events: Option<Sender<crate::pair::PairEvent>>) -> Self {
         Self {
             session,
             region: None,

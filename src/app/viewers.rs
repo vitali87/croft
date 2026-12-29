@@ -1029,28 +1029,23 @@ impl App {
             }
             KeyCode::Left => data.cur_col = data.cur_col.saturating_sub(1),
             KeyCode::PageDown => {
-                // SQLite (#201 review): at the bottom of the loaded
+                // A database (#201 review): at the bottom of the loaded
                 // batch, fetch the NEXT page instead of stopping.
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
-                    && data.cur_row + visible.max(1) >= row_count
-                {
+                if sheet.kind.paged() && data.cur_row + visible.max(1) >= row_count {
                     self.sqlite_page_step(1);
                     return;
                 }
                 data.cur_row = (data.cur_row + visible).min(row_count.saturating_sub(1));
             }
             KeyCode::PageUp => {
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
-                    && data.cur_row == 0
-                    && data.scroll_row == 0
-                {
+                if sheet.kind.paged() && data.cur_row == 0 && data.scroll_row == 0 {
                     self.sqlite_page_step(-1);
                     return;
                 }
                 data.cur_row = data.cur_row.saturating_sub(visible);
             }
             KeyCode::Home | KeyCode::End
-                if sheet.kind == crate::sheet::SheetKind::Sqlite
+                if sheet.kind.paged()
                     && (key.modifiers.contains(KeyModifiers::CONTROL)
                         || key.modifiers.contains(KeyModifiers::SUPER)) =>
             {
@@ -1177,6 +1172,52 @@ impl App {
         }
     }
 
+    /// Keys of the tree an extension's program shows of a file (#3095), as in
+    /// the Explorer; E prompts for a folder to extract a file to.
+    pub(super) fn handle_tree_view_key(&mut self, key: KeyEvent) {
+        let Some(tree) = self.editor.tree.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Down => tree.step(1),
+            KeyCode::Up => tree.step(-1),
+            KeyCode::PageDown => tree.step(tree.page()),
+            KeyCode::PageUp => tree.step(-tree.page()),
+            KeyCode::Home => tree.select(0),
+            KeyCode::End => tree.select(usize::MAX),
+            KeyCode::Left => tree.left(),
+            KeyCode::Right => tree.right(),
+            KeyCode::Enter => self.open_selected_node(),
+            KeyCode::Char('e' | 'E') => self.open_extract_node_prompt(),
+            _ => {}
+        }
+    }
+
+    fn open_extract_node_prompt(&mut self) {
+        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+        let tree = self.editor.tree.as_ref();
+        let selected = tree.and_then(|t| Some((t, t.selected_node().filter(|n| n.file)?)));
+        let (Some((tree, node)), Some(from)) = (selected, self.editor.path.clone()) else {
+            self.status = String::from("No file to extract here");
+            return;
+        };
+        let purpose = InputPurpose::ExtractNode {
+            from,
+            program: tree.program.clone(),
+            node: node.id.clone(),
+            name: crate::ext_tree::file_name(&node.label),
+        };
+        let suggestion = self.workspace_root().display().to_string();
+        self.open_input_prompt(
+            InputPrompt::new(
+                purpose,
+                String::from("Extract File To"),
+                "destination folder",
+            )
+            .with_value(&suggestion),
+        );
+    }
+
     /// Per-archive scratch extraction folder: keyed by the archive's canonical
     /// path, size and mtime under the process temp dir, with the archive's
     /// file name as the leaf directory so two archives containing the same
@@ -1259,15 +1300,12 @@ impl App {
 
     pub(super) fn open_archive_extract_prompt(&mut self) {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-        let Some((member, dir)) = self
-            .editor
-            .archive
-            .as_ref()
-            .and_then(|v| v.entries.get(v.selected))
-            .map(|e| (e.path.clone(), e.dir))
-        else {
+        let view = self.editor.archive.as_ref();
+        let selected = view.and_then(|v| Some((v.kind, v.entries.get(v.selected)?)));
+        let (Some((kind, entry)), Some(archive)) = (selected, self.editor.path.clone()) else {
             return;
         };
+        let (member, dir) = (entry.path.clone(), entry.dir);
         if dir {
             // extract_member extracts ONE member, not a subtree (#198
             // review): the prompt would fail or write an empty folder.
@@ -1277,7 +1315,11 @@ impl App {
         let suggestion = self.workspace_root().display().to_string();
         self.open_input_prompt(
             InputPrompt::new(
-                InputPurpose::ArchiveExtract { member },
+                InputPurpose::ArchiveExtract {
+                    archive,
+                    kind,
+                    member,
+                },
                 String::from("Extract Member To"),
                 "destination folder",
             )
@@ -1456,7 +1498,11 @@ impl App {
         if delta > 0 {
             // Do not run past the end: only step when a further page can
             // exist per the loaded batch being full.
-            if view.sheets[idx].row_count() < crate::sqlite_view::ROW_CAP {
+            let full = view
+                .program
+                .as_ref()
+                .map_or(crate::sqlite_view::ROW_CAP, |p| p.page_rows);
+            if view.sheets[idx].row_count() < full {
                 self.status = String::from("Last page");
                 return;
             }
@@ -1479,6 +1525,10 @@ impl App {
         let Some((table, page)) = view.sqlite_pages.get(idx).cloned() else {
             return;
         };
+        if to_end && view.program.is_some() {
+            self.ask_last_table_page();
+            return;
+        }
         let target = if to_end {
             match crate::sqlite_view::last_page(&path, &table) {
                 Ok(last) => last,
@@ -1520,6 +1570,11 @@ impl App {
         let Some((table, _)) = view.sqlite_pages.get(idx).cloned() else {
             return;
         };
+        if view.program.is_some() {
+            use super::ext_tables::Land;
+            self.ask_table_page(next, if at_end { Land::Bottom } else { Land::Top });
+            return;
+        }
         match crate::sqlite_view::table_page(&path, &table, next) {
             Ok(page) if !page.rows.is_empty() || next == 0 => {
                 let mut data = page.into_sheet(&table, next);

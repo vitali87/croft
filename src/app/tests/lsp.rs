@@ -4255,7 +4255,7 @@ fn source_actions_keep_language_policy_and_drop_late_or_stale_replies() {
     {
         return;
     }
-    let (mapped, unmapped, _) = crate::import_vscode::map_settings(json!({
+    let (mapped, unmapped, _) = crate::vscode_settings::map_settings(json!({
         "editor.codeActionsOnSave":{"source.fixAll":"always", "source.organizeImports":true},
         "[python]":{"editor.codeActionsOnSave":{"source.fixAll":"never", "source.addMissingImports":"always"}}
     }).as_object().unwrap());

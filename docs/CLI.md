@@ -75,8 +75,23 @@ croft open-link 'croft://decide?host=devbox&path=/srv/app&token=…&decision=all
 croft theme-import theme.json                   # use a VS Code colour theme in croft
 croft theme-import dracula-theme.theme-dracula  # ...or fetch one from the marketplace
 croft locale-template fr --write                # start or update a translation of croft's UI (see SETTINGS.md)
-croft sync-config devbox                        # push your keybindings, snippets, triggers to a host now (never over its own edits)
+croft sync-config devbox                        # push your keybindings, snippets, triggers and extensions to a host now (never over its own edits)
 ```
+
+## Extensions on a machine with no network
+
+```bash
+croft extension bundle codeql                       # with a network: write codeql.croft-extension
+croft extension install codeql.croft-extension      # without one: add it from that file
+croft extension bundle codeql --target aarch64-unknown-linux-musl  # for another kind of machine
+```
+
+The file carries croft's signed index beside the extension, so installing makes
+the same checks as adding it from the Extensions panel. Installing a different
+version over one you have asks again before it runs anything; a manifest you
+edited yourself is left alone. Installing one you have disabled turns it on,
+unless you pass `--keep-disabled`. `croft remote` numbers the bundles it sends
+(`--in-order`), so one that arrives late never replaces a later one.
 
 ## Guided tour
 

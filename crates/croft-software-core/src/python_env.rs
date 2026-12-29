@@ -93,7 +93,7 @@ impl PythonInterpreter {
             (None, Some(env)) => format!("Python ({env})"),
             (None, None) => String::from("Python"),
         };
-        let shown = abbreviate_home(&self.path);
+        let shown = crate::paths::abbreviate_home(&self.path);
         format!("{mark}{head}  {shown}  [{}]", self.source.label())
     }
 }
@@ -547,7 +547,7 @@ fn store_interpreter(
     if body.len() > LIMIT {
         return Err(std::io::Error::other("too many saved interpreters"));
     }
-    crate::session_state::write_private_atomically(store_path, &body)
+    crate::private_file::write_private_atomically(store_path, &body)
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
@@ -979,18 +979,6 @@ fn parse_major_minor(text: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn abbreviate_home(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        if home.is_absolute()
-            && let Ok(rest) = path.strip_prefix(&home)
-        {
-            return format!("~/{}", rest.display());
-        }
-    }
-    path.display().to_string()
 }
 
 #[cfg(test)]

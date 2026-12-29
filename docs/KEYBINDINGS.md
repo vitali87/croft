@@ -149,8 +149,8 @@ Per platform:
 | `Cmd+K` `W` | Close all editor tabs in every split, keeping pinned and unsaved tabs. `Cmd+K` `Shift+W` reopens them |
 | `Cmd+K` `U` | Close the focused group's saved tabs, keeping unsaved and pinned ones |
 | `Cmd+K` `E` | Reveal the active file in the Explorer tree |
-| `Cmd+K` `O` | Copy into New Window: open the active file in a new terminal window showing just the file (Ghostty / iTerm2 / Terminal; macOS only) |
-| `Cmd+K` `Shift+O` | Move into New Window: same, and close the file's tab here (macOS only; save unsaved changes first) |
+| `Cmd+K` `O` | Copy into New Window: open the active file in a new terminal window showing just the file (Ghostty / iTerm2 / Terminal on macOS), or in another [window of croft's own](APP.md) |
+| `Cmd+K` `Shift+O` | Move into New Window: same, and close the file's tab here (save unsaved changes first) |
 | `Cmd+K` `Z` | Toggle Zen Mode: hide the activity bar, side bars, panel and status bar, and centre the editor; press again to restore |
 | `Esc` `Esc` | Leave Zen Mode (two Escapes in the editor within half a second) |
 | `Cmd+K` `V` | Toggle Live Run for the active Python file: re-runs as you pause typing and shows each line's values, output and exceptions (palette: "Python: Toggle Live Run") |
@@ -337,7 +337,7 @@ Every choice except the side-bar / panel visibility persists across launches in 
 | View: Split Editor Up / View: Split Editor Down / View: Split Editor Left | `Cmd`+`K` `Cmd`+`\` / `Cmd`+`K` `Opt`+`↓` / `Cmd`+`K` `Opt`+`←` | The tab menu's **Split Up**, **Split Down** and **Split Left** (under **Split & Move**) on the active tab |
 | View: Split Editor in Group | `Cmd`+`K` `Shift`+`Cmd`+`\` | The tab menu's **Split in Group** on the active tab |
 | View: Move Editor into Group Above / Group Below / Left Group / Right Group | `Cmd`+`K` `Shift`+`↑` / `Shift`+`↓` / `Shift`+`←` / `Shift`+`→` | The tab menu's **Move Above**, **Move Below**, **Move Left** and **Move Right**: the active tab into the group on that side, or a new group there |
-| View: Copy Editor into New Window / View: Move Editor into New Window | `Cmd`+`K` `O` / `Cmd`+`K` `Shift`+`O` | The tab menu's **Copy into New Window** / **Move into New Window** on the active tab (macOS only) |
+| View: Copy Editor into New Window / View: Move Editor into New Window | `Cmd`+`K` `O` / `Cmd`+`K` `Shift`+`O` | The tab menu's **Copy into New Window** / **Move into New Window** on the active tab (macOS, or [croft's own window](APP.md)) |
 | File: Reveal Active File in Explorer View | `Cmd`+`K` `E` | The tab menu's **Reveal in Explorer View** on the active tab |
 | View: Toggle Minimap Side | `Cmd`+`K` `Shift`+`M` | The minimap menu's **Side** rows: the strip to the editor's other edge |
 | View: Pin Editor / View: Unpin Editor | `Cmd`+`K` `P` | The tab menu's **Pin** / **Unpin** on the active tab; the palette lists only the one that applies |
@@ -521,7 +521,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Tab`, or `Down` on the message's last line | Move to the change list: `Up` / `Down` select, `Enter` opens the diff, `Space` or `S` stages, `U` unstages, `Backspace`, `Delete` or `D` discards (confirms first), `Tab` returns |
 | Command Palette "Git: Commit" / "Git: Push" / "Git: Pull" / "Git: Sync" / "Git: Checkout to…" / "Git: Stash" | The Commit button's and the menus' actions, each bindable in `keybindings.json` |
 | Command Palette "Git: Open Changes" / "Git: Stage Changes" / "Git: Unstage Changes" / "Git: Discard Changes" | Open the diff of, stage, unstage or discard (confirms first) the open file, or a diff tab's file. In the change list they act on the selected row and their keys are the list's own `Enter`, `S`, `U` and `D`. A file with changes in both sections unstages its staged part and stages, opens or discards its unstaged part |
-| Click a change row | Open that file's diff against HEAD in a side-by-side diff tab, reused on the next click. Click the right (working-tree) column to edit in place (live diff recomputation, `Cmd/Ctrl+S` saves, `Cmd/Ctrl+Z` undoes, `Esc` leaves editing); the left column stays read-only. With unsaved edits, hunk actions ask for a save first |
+| Click a change row | Open that file's diff against HEAD in a side-by-side diff tab, reused on the next click. Click the right (working-tree) column to edit in place (live diff recomputation, `Cmd/Ctrl+S` saves, `Cmd/Ctrl+Z` undoes, `Esc` leaves editing); the left column stays read-only. With unsaved edits, hunk actions ask for a save first. A row under Staged Changes shows the staged version (`(staged)`) on the right instead, which is read-only: later edits of the file are not in it, and Unstage Hunk works from it |
 | `Alt`+`S` (or `S` outside right-side editing) in a diff tab | Stage the change hunk under the cursor (click a row or `F7` to pick it), or only the selected lines when a selection spans rows |
 | `Alt`+`U` (or `U` outside right-side editing) in a diff tab | Unstage the change hunk under the cursor, or only the selected lines when a selection spans rows |
 | `Alt`+`R` (or `R` outside right-side editing) in a diff tab | Revert the change hunk under the cursor after a `Y`/`N` confirm |
@@ -578,11 +578,11 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 * The message box scrolls horizontally when a line outgrows it. `Shift`+`Enter` starts the blank line before the body and trailers.
 
-* Commit: hunks and lines staged by hand go in and the rest stays in the working tree. The commit runs in the background while hooks run; Save All & Commit goes ahead only once every tab is saved.
+* Commit: hunks and lines staged by hand go in and the rest stays in the working tree. The commit runs in the background while hooks run; Save All & Commit goes ahead only once every tab is saved; with something staged, the edits it saves stay in Changes, and the prompt says so.
 
 * Change list: `Up` on the first row also returns to the message box. Opening Source Control always starts in the message box.
 
-* A change row's diff shows unsaved edits.
+* A change row's diff shows unsaved edits, except under Staged Changes.
 
 * Staging selected lines: unselected additions stay out of the index and unselected deletions stay in it.
 
@@ -643,7 +643,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Cmd`/`Ctrl`+`Shift`+`V` | Markdown: Toggle Preview: switch the active Markdown tab between source and rendered view; arrows / PgUp / PgDn / Home / End / wheel scroll it |
 | `Cmd`+`Shift`+`\` | Go to Bracket: jump to the matching bracket; from inside a pair, to the enclosing close. Brackets in strings and comments are skipped |
 | `Cmd`+`Opt`+`\` | Select to Bracket: select the region between the matching brackets, including the brackets themselves |
-| `Ctrl`+`T` on macOS, `Alt`+`T` on Linux | Transpose the characters before and after the cursor and step right. Several cursors swap in one undo step |
+| `Ctrl`+`T` on macOS, `Alt`+`T` on Linux | Transpose the characters before and after the cursor and step right; a joined emoji counts as one. Several cursors swap in one undo step |
 | `Ctrl`+`T` on Linux | Go to Symbol in Workspace |
 | `Ctrl`+`E` on Linux | Quick Open |
 | `Ctrl`+`H` on Linux | Replace in File. Terminals that send Backspace still delete text |
@@ -668,7 +668,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Cmd`+`Opt`+`.` / `Cmd`+`Opt`+`,` | Bookmarks: jump to the next / previous bookmark, wrapping around the file |
 | `Cmd`+`Opt`+`Shift`+`B` | Bookmarks: clear every bookmark in the file |
 | `Cmd+K` `Cmd+M` | Bookmarks: list the bookmarks of the open files; `Enter` jumps to one |
-| `Cmd+K` `Shift+B` | Bookmarks: list every bookmark, files that are closed included |
+| `Cmd+K` `Shift+B` | Bookmarks: list every bookmark, files that are closed included. Bookmarks and breakpoints follow a file renamed or moved in the Explorer |
 | Click a breadcrumb | Breadcrumbs: a folder or file crumb lists that folder, a symbol crumb lists the symbols beside it; Enter opens or jumps. Type to filter, Backspace widens, Esc clears then closes |
 | `Cmd+Shift+.` / `Ctrl+Shift+.` | View: Focus and Select Breadcrumbs: the last crumb's list; Left / Right move to the neighbouring crumb's list |
 | Click a sticky-scroll header | Jump to that pinned scope header's line (class, function) |
@@ -686,7 +686,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Shift`+`Ctrl`+`Z` / `Shift`+`Cmd`+`Z` | Redo the most recently undone step; a new edit after an undo discards the redo branch (palette: "Redo") |
 | `Cmd`+`A` / `Ctrl`+`A` | Select the entire buffer. Also in the palette and editor context menu alongside Cut, Copy and Paste |
 | `Ctrl`+`f` / `Cmd`+`f` | Inline Find bar, pre-filled from the selection or word under the cursor: `Enter`/`F3` forward, `Shift+Enter`/`Shift+F3` back, `Esc` closes |
-| `Ctrl`+`Alt`+`f` / `Cmd`+`Opt`+`f` | Replace in File: `Tab` switches field, `Enter` in the replace row replaces the current match, `Cmd`+`Opt`+`Enter` (`Ctrl`+`Alt`+`Enter` on Linux) replaces all as one undo step; regex mode supports `$1` |
+| `Ctrl`+`Alt`+`f` / `Cmd`+`Opt`+`f` | Replace in File: `Tab` switches field, `Enter` in the replace row replaces the current match, `Cmd`+`Opt`+`Enter` (`Ctrl`+`Alt`+`Enter` on Linux) replaces all as one undo step; regex mode supports `$1`, and anchors: `$` with `!` adds it to each line |
 | `Alt`+`C`, `Alt`+`W`, `Alt`+`R` in Find | Toggle Match Case, Whole Word or Regex. Editor Find, terminal Find and Search keep separate settings. Click `Aa`, `ab` or `.*` for the same actions |
 | `Alt`+`P` in Replace | Toggle Preserve Case (`AB`) for replacements |
 | `Alt`+`L` in the Find bar | Find in Selection: limit matches and replaces to the selection (the caret's line with none); a lit `≡` shows it. Palette: "Find: Toggle Find in Selection" |
@@ -1182,6 +1182,10 @@ Jump here with `Cmd+Shift+X` (or the activity-bar icon, or the Command Palette's
 
 To uninstall an INSTALLED catalog extension, click its **trash button** (🗑) or select the row and press `Delete`; `Enter` on the confirmation popup removes it, `Esc` keeps it. A manifest you added by hand has no trash button and is never deleted; disable it instead.
 
+When a newer version of an INSTALLED extension is on offer, its row says so and shows an **Update button** (a cloud with an arrow) left of the trash button. `Cmd+K` `Cmd+Shift+X` (*Extensions: Update All* in the Command Palette) updates every one. An update leaves a disabled extension disabled, and croft asks again before the new version runs anything.
+
+A row also says when its extension is **downloading**, why an add or update **failed** (`+Add` then reads `Retry`), and when its program **stopped** by itself; croft starts it again the next time it is used. Hover the row for the whole message.
+
 **MCP sidecar extensions** contribute commands to the Command Palette (`Cmd+Shift+P`). Adding **Web Fetch** gives *"Web: Fetch URL as Markdown"*: it prompts for a URL, fetches it via the `mcp-server-fetch` sidecar and opens the result in a Markdown scratch buffer.
 
 The first time you run a sidecar command, a one-time consent popup shows the exact command croft will run. A tool whose definition has changed since is refused; turning the extension off and on, or uninstalling and re-adding it, approves the new definition.
@@ -1201,9 +1205,11 @@ A filter box at the top narrows all three sections by name, blurb, or id.
 | `Up` / `Down` | Move the selection |
 | `Space` / `Enter` | Flip the selected extension's toggle (on AVAILABLE rows, add it) |
 | `Delete` | Uninstall the selected INSTALLED catalog extension (back to AVAILABLE) |
+| `Cmd+K` `Cmd+Shift+X` | Update every extension that has a newer version |
 | `Esc` | Clear the filter, or leave the view when it's already empty |
 | Click a row | Select it |
 | Click the toggle switch | Flip that extension on/off |
+| Click the Update button | Update that extension |
 | Click the `✕` in the filter box | Clear the filter |
 | Hover any row | Tooltip explaining the toggle / `+Add` / how to uninstall |
 

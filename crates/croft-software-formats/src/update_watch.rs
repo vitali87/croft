@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Transitions a remote-launched croft observes while a newer binary is
@@ -24,6 +25,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 pub struct UpdateWatch {
     rx: Receiver<UpdateEvent>,
+    stage: Arc<Mutex<String>>,
 }
 
 impl UpdateWatch {
@@ -35,8 +37,19 @@ impl UpdateWatch {
     /// watcher has to manage.
     pub fn start(cache_dir: PathBuf, launch_stamp: String) -> Self {
         let (tx, rx): (Sender<UpdateEvent>, Receiver<UpdateEvent>) = channel();
-        std::thread::spawn(move || poll_loop(&cache_dir, &launch_stamp, &tx));
-        Self { rx }
+        let stage = Arc::new(Mutex::new(String::new()));
+        let told = stage.clone();
+        std::thread::spawn(move || poll_loop(&cache_dir, &launch_stamp, &tx, &told));
+        Self { rx, stage }
+    }
+
+    /// What the install is doing now, as the machine it comes from wrote in
+    /// the marker (#3322). Empty when it said nothing.
+    pub fn stage(&self) -> String {
+        self.stage
+            .lock()
+            .map(|stage| stage.clone())
+            .unwrap_or_default()
     }
 
     pub fn drain(&self) -> Vec<UpdateEvent> {
@@ -518,7 +531,12 @@ impl SelfInstall {
     }
 }
 
-fn poll_loop(cache_dir: &std::path::Path, launch_stamp: &str, tx: &Sender<UpdateEvent>) {
+fn poll_loop(
+    cache_dir: &std::path::Path,
+    launch_stamp: &str,
+    tx: &Sender<UpdateEvent>,
+    stage: &Mutex<String>,
+) {
     let stamp_path = cache_dir.join(STAMP_FILE);
     let marker_path = cache_dir.join(MARKER_FILE);
     let mut announced_in_progress = false;
@@ -531,7 +549,11 @@ fn poll_loop(cache_dir: &std::path::Path, launch_stamp: &str, tx: &Sender<Update
             let _ = tx.send(UpdateEvent::Ready);
             return;
         }
-        let marker_present = marker_path.exists();
+        let marker = std::fs::read_to_string(&marker_path);
+        let marker_present = marker.is_ok() || marker_path.exists();
+        if let Ok(mut stage) = stage.lock() {
+            *stage = shown_stage(&marker.unwrap_or_default());
+        }
         if marker_present && !announced_in_progress {
             announced_in_progress = true;
             if tx.send(UpdateEvent::InProgress).is_err() {
@@ -544,6 +566,12 @@ fn poll_loop(cache_dir: &std::path::Path, launch_stamp: &str, tx: &Sender<Update
             }
         }
     }
+}
+
+/// The marker's first line as the status bar can show it.
+fn shown_stage(marker: &str) -> String {
+    let line = marker.lines().next().unwrap_or_default().trim();
+    line.chars().filter(|c| !c.is_control()).take(60).collect()
 }
 
 #[cfg(test)]
@@ -751,6 +779,17 @@ mod tests {
         let watch = UpdateWatch::start(dir.clone(), String::from("old"));
         std::fs::write(dir.join(STAMP_FILE), "new").unwrap();
         assert!(wait_for(&watch, UpdateEvent::Ready));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_marker_says_what_the_install_is_doing() {
+        let dir = scratch_dir("stage");
+        let watch = UpdateWatch::start(dir.clone(), String::new());
+        assert_eq!(watch.stage(), "");
+        std::fs::write(dir.join(MARKER_FILE), "sending\u{1b} it\nmore").unwrap();
+        assert!(wait_for(&watch, UpdateEvent::InProgress));
+        assert_eq!(watch.stage(), "sending it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

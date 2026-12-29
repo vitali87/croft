@@ -1,0 +1,29 @@
+[package]
+name = "croft-software-app"
+version = "0.2.346"
+edition = "2024"
+description = "Croft in a window of its own, without a terminal"
+license = "MIT"
+repository = "https://github.com/vitali87/croft"
+homepage = "https://croft.software"
+# Built into the macOS and Linux apps; not a crate of its own on crates.io.
+publish = false
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+anyhow = { workspace = true }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+base64 = { workspace = true }
+# The system's fonts, found, shaped and drawn, with a fallback per character.
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
+image = { workspace = true }
+portable-pty = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The window's pixels, drawn by the CPU: no graphics driver to be missing.
+softbuffer = "0.4"
+toml = { workspace = true }
+winit = "0.30"
+
+[dev-dependencies]
+tempfile = { workspace = true }

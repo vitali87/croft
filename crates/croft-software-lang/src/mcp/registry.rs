@@ -21,8 +21,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::ext_manifest::{self as manifest, CommandDecl, ExtensionManifest, McpServerDecl};
 use crate::lsp::install::Provision;
-use crate::lsp::manifest::{self, CommandDecl, McpServerDecl};
 
 /// A contributed palette command's identity, for eager registration. The
 /// `ext_id` is the contributing extension (the disabled-toggle key).
@@ -56,6 +56,9 @@ pub struct ResolvedCommand {
     pub arg: Option<String>,
     pub prompt: Option<String>,
     pub server: ServerSpawn,
+    /// The sha256 of the manifest this was read from: what a consent is given
+    /// for.
+    pub manifest_sha256: String,
 }
 
 fn server_spawn(decl: &McpServerDecl) -> ServerSpawn {
@@ -128,12 +131,12 @@ fn resolve_in(
             continue;
         };
         let server = m.mcp_servers.iter().find(|s| s.id == cmd.server)?;
-        return Some(resolved(&m.id, cmd, server));
+        return Some(resolved(src, &m.id, cmd, server));
     }
     None
 }
 
-fn resolved(ext_id: &str, cmd: &CommandDecl, server: &McpServerDecl) -> ResolvedCommand {
+fn resolved(src: &str, ext_id: &str, cmd: &CommandDecl, server: &McpServerDecl) -> ResolvedCommand {
     ResolvedCommand {
         ext_id: ext_id.to_string(),
         command_id: cmd.id.clone(),
@@ -142,6 +145,7 @@ fn resolved(ext_id: &str, cmd: &CommandDecl, server: &McpServerDecl) -> Resolved
         arg: cmd.arg.clone(),
         prompt: cmd.prompt.clone(),
         server: server_spawn(server),
+        manifest_sha256: crate::net::sha256_hex(src.as_bytes()),
     }
 }
 
@@ -156,6 +160,63 @@ pub struct ContributedViewer {
     pub args: Vec<String>,
     pub extensions: Vec<String>,
     pub provision: Option<crate::lsp::install::Provision>,
+    /// Set when it is the extension's own program (#3095), which opens the
+    /// file in croft instead of running in a pane: as a document or a tree if
+    /// `id` is [`DOCUMENT_VIEWER`] or [`TREE_VIEWER`], and as tables otherwise.
+    /// The ones with [`CHECKER`] and [`COLORER`] open nothing: they report a
+    /// file's problems, and color its code.
+    pub program: Option<ExtensionManifest>,
+    /// As in [`ResolvedCommand`].
+    pub manifest_sha256: String,
+}
+
+/// The ids of the viewers an extension's program is, beside its `[[viewers]]`.
+const TABLE_VIEWER: &str = "tables";
+pub const DOCUMENT_VIEWER: &str = "documents";
+pub const TREE_VIEWER: &str = "trees";
+pub const CHECKER: &str = "problems";
+pub const COLORER: &str = "syntax";
+
+/// The viewers `m`'s own program is, `sha256` being its manifest's: one for the
+/// files it opens as tables, one for documents and one for trees,
+/// the checker of those it finds problems in, and the colorer of those written
+/// in its languages.
+fn program_viewers(m: &ExtensionManifest, sha256: &str) -> Vec<ContributedViewer> {
+    let Some(runtime) = &m.runtime else {
+        return Vec::new();
+    };
+    let colored = (m.grammars.iter()).filter(|g| runtime.syntax.contains(&g.id));
+    let code: Vec<String> = colored.flat_map(|g| g.extensions.clone()).collect();
+    let kinds = [
+        (TABLE_VIEWER, &runtime.tables),
+        (DOCUMENT_VIEWER, &runtime.documents),
+        (TREE_VIEWER, &runtime.trees),
+        (CHECKER, &runtime.problems),
+        (COLORER, &code),
+    ];
+    let opens_some =
+        |(id, opens): &&(&str, &Vec<String>)| ![CHECKER, COLORER].contains(id) && !opens.is_empty();
+    let several = kinds.iter().filter(opens_some).count() > 1;
+    let opened = kinds.into_iter().filter(|(_, opens)| !opens.is_empty());
+    let viewer = |(id, opens): (&str, &Vec<String>)| ContributedViewer {
+        ext_id: m.id.clone(),
+        id: String::from(id),
+        // The palette lists each.
+        label: match id {
+            DOCUMENT_VIEWER if several => format!("Open with {} as a document", m.name),
+            CHECKER => format!("Check with {}", m.name),
+            COLORER => format!("Color code with {}", m.name),
+            TREE_VIEWER if several => format!("Open with {} as a tree", m.name),
+            _ => format!("Open with {}", m.name),
+        },
+        command: runtime.program.clone(),
+        args: vec![String::from("{file}")],
+        extensions: opens.iter().map(|e| e.to_lowercase()).collect(),
+        provision: None,
+        program: Some(m.clone()),
+        manifest_sha256: sha256.to_string(),
+    };
+    opened.map(viewer).collect()
 }
 
 impl ContributedViewer {
@@ -165,6 +226,17 @@ impl ContributedViewer {
     /// cannot collide or share state.
     pub fn key(&self) -> String {
         format!("{}/{}", self.ext_id, self.id)
+    }
+
+    /// The program that will run, for the consent prompt to name: the whole
+    /// path of an extension's own, which is under `store` once it is installed.
+    pub fn program_path(&self, store: &Path) -> Result<String, String> {
+        let Some(manifest) = &self.program else {
+            return Ok(self.command.clone());
+        };
+        crate::ext_payload::program(store, manifest, &self.manifest_sha256)
+            .map(|path| crate::paths::abbreviate_home(&path))
+            .map_err(|e| e.to_string())
     }
 
     /// The name croft's managed install of this viewer's binary lives under
@@ -187,11 +259,14 @@ pub const VIEWER_COMMAND_PREFIX: &str = "viewer:";
 fn viewers_in(sources: &[String], disabled: &BTreeSet<String>) -> Vec<ContributedViewer> {
     sources
         .iter()
-        .filter_map(|s| manifest::parse(s).ok())
-        .filter(|m| !disabled.contains(&m.id))
-        .flat_map(|m| {
+        .filter_map(|s| Some((s, manifest::parse(s).ok()?)))
+        .filter(|(_, m)| !disabled.contains(&m.id))
+        .filter(|(_, m)| !m.viewers.is_empty() || m.runtime.is_some())
+        .flat_map(|(s, m)| {
+            let sha256 = crate::net::sha256_hex(s.as_bytes());
+            let program = program_viewers(&m, &sha256);
             let ext_id = m.id;
-            m.viewers.into_iter().map(move |v| ContributedViewer {
+            let panes = m.viewers.into_iter().map(move |v| ContributedViewer {
                 ext_id: ext_id.clone(),
                 id: v.id,
                 label: v.label,
@@ -209,7 +284,10 @@ fn viewers_in(sources: &[String], disabled: &BTreeSet<String>) -> Vec<Contribute
                 },
                 extensions: v.extensions.iter().map(|e| e.to_lowercase()).collect(),
                 provision: v.provision.as_ref().map(|p| p.to_provision()),
-            })
+                program: None,
+                manifest_sha256: sha256.clone(),
+            });
+            program.into_iter().chain(panes)
         })
         .collect()
 }
@@ -250,6 +328,25 @@ pub fn viewer_for_path_in_dir(
     path: &Path,
 ) -> Option<ContributedViewer> {
     viewer_for_path_in(&all_sources_in_dir(config_dir), disabled, path)
+}
+
+/// The enabled programs that check `path` for problems; `disabled` as for
+/// [`viewer_for_path_in_dir`]. Asked at each save, so only the manifests that
+/// name the word are read as TOML.
+pub fn checkers_for_path_in_dir(
+    config_dir: &Path,
+    disabled: &BTreeSet<String>,
+    path: &Path,
+) -> Vec<ContributedViewer> {
+    let Some(ext) = path.extension() else {
+        return Vec::new();
+    };
+    let ext = ext.to_string_lossy().to_lowercase();
+    let mut sources = all_sources_in_dir(config_dir);
+    sources.retain(|s| s.contains(CHECKER));
+    let mut found = viewers_in(&sources, disabled);
+    found.retain(|v| v.program.is_some() && v.id == CHECKER && v.extensions.contains(&ext));
+    found
 }
 
 /// Pure: the enabled viewer whose [`ContributedViewer::key`] is `key`.
@@ -303,6 +400,54 @@ pub fn command_ids_of_in_dir(config_dir: &Path, ext_id: &str) -> Vec<String> {
         .filter(|c| c.ext_id == ext_id)
         .map(|c| c.id)
         .collect()
+}
+
+/// Everything the extension with the manifest of this `sha256` can start, for one
+/// that brings a program of its own (in `store`): a consent covers the whole
+/// extension, so the question names them all. Empty for the others, whose
+/// question names what it is about.
+pub fn all_it_runs_in_dir(config_dir: &Path, sha256: &str, store: &Path) -> Vec<String> {
+    // Two manifests can have one id, and the consent is for one of them.
+    let sources = all_sources_in_dir(config_dir);
+    let Some((source, m)) = (sources.iter())
+        .find(|s| crate::net::sha256_hex(s.as_bytes()) == sha256)
+        .and_then(|s| Some((s, manifest::parse(s).ok()?)))
+        .filter(|(_, m)| m.runtime.is_some())
+    else {
+        return Vec::new();
+    };
+    let line = |command: &str, args: &[String], provision: Option<&Provision>| {
+        let line = (std::iter::once(command).chain(args.iter().map(String::as_str)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        match provision {
+            Some(p) => format!("{line} (runs {})", crate::lsp::install::origin(p)),
+            None => line,
+        }
+    };
+    let servers = m.mcp_servers.iter().map(|s| {
+        let provision = s.provision.as_ref().map(|p| p.to_provision());
+        line(&s.command, &s.args, provision.as_ref())
+    });
+    let viewers = viewers_in(std::slice::from_ref(source), &BTreeSet::new());
+    let viewers = viewers.iter().map(|v| {
+        // Its whole path also while an install has it out of its place: a yes
+        // is for it too.
+        let program = (v.program.as_ref())
+            .and_then(|m| crate::ext_payload::place(store, m, &v.manifest_sha256).ok())
+            .map_or_else(|| v.command.clone(), |p| crate::paths::abbreviate_home(&p));
+        // Its own program is told the file later, not started with it.
+        let args = if v.program.is_some() {
+            &[][..]
+        } else {
+            &v.args
+        };
+        line(&program, args, v.provision.as_ref())
+    });
+    let mut all: Vec<String> = servers.chain(viewers).collect();
+    // A program that shows files in several ways is one program.
+    all.dedup();
+    all
 }
 
 /// Resolve a palette command id to its server and tool, reading the
@@ -381,6 +526,8 @@ provision = { kind = "binary", bin = "csvlens", archive = "tar.xz", targets = { 
             args: Vec::new(),
             extensions: Vec::new(),
             provision: None,
+            program: None,
+            manifest_sha256: String::new(),
         };
         assert_ne!(
             mk("alpha-x", "y").install_name(),
@@ -542,5 +689,36 @@ tool = "t"
         let s = vec![src.to_string()];
         let none = BTreeSet::new();
         assert!(resolve_in(&s, &none, "x.run").is_none());
+    }
+
+    /// #3095: an extension's program is offered for the files it reads, and
+    /// one that opens none is not a viewer.
+    #[test]
+    fn an_extensions_program_is_a_viewer_of_its_files() {
+        let toml = crate::ext_host::script_manifest_for_test("lite");
+        let none = BTreeSet::new();
+        let v = viewer_for_path_in(std::slice::from_ref(&toml), &none, Path::new("/tmp/A.TBL"))
+            .unwrap();
+        assert_eq!(
+            (v.key().as_str(), v.label.as_str()),
+            ("lite/tables", "Open with Tables")
+        );
+        assert_eq!(v.program.unwrap().id, "lite");
+        let v = viewer_for_path_in(std::slice::from_ref(&toml), &none, Path::new("/tmp/a.dtx"));
+        assert_eq!(v.unwrap().key(), "lite/documents");
+        let v = viewer_for_path_in(std::slice::from_ref(&toml), &none, Path::new("/tmp/a.box"));
+        let v = v.unwrap();
+        assert_eq!(
+            (v.key().as_str(), v.label.as_str()),
+            ("lite/trees", "Open with Tables as a tree")
+        );
+        let v = viewer_for_path_in(std::slice::from_ref(&toml), &none, Path::new("/tmp/a.chk"));
+        let v = v.unwrap();
+        assert_eq!(
+            (v.key().as_str(), v.label.as_str()),
+            ("lite/problems", "Check with Tables")
+        );
+        let silent = toml.replace("tables = [\"tbl\"]\n", "");
+        assert!(viewer_for_path_in(&[silent], &none, Path::new("/tmp/a.tbl")).is_none());
     }
 }

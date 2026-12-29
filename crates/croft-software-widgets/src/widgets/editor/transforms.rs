@@ -96,19 +96,36 @@ impl Editor {
                 .iter()
                 .map(|&i| (offset(self, sels[i].anchor), offset(self, sels[i].head)))
                 .collect();
-            let new = match kind {
+            let cased = |text: &str| match kind {
                 CaseTransform::Upper => text.to_uppercase(),
                 CaseTransform::Lower => text.to_lowercase(),
-                CaseTransform::Title => title_case(&text),
+                CaseTransform::Title => title_case(text),
                 CaseTransform::Snake
                 | CaseTransform::Camel
                 | CaseTransform::Pascal
-                | CaseTransform::Kebab => identifier_case(&text, kind),
+                | CaseTransform::Kebab => identifier_case(text, kind),
             };
+            let new = cased(&text);
             if !text.is_empty() {
                 self.replace_char_range(start, end, &new);
             }
-            let at = |k: usize| text_end(start, &new.chars().take(k).collect::<String>());
+            // A new case can be longer than the old (`ß` is `SS`), so an offset
+            // is where the text before it ends now (#3318). A naming style
+            // rewrites the separators too: only its end is known for sure.
+            let naming = !matches!(
+                kind,
+                CaseTransform::Upper | CaseTransform::Lower | CaseTransform::Title
+            );
+            let total = text.chars().count();
+            let at = |k: usize| {
+                if k >= total {
+                    text_end(start, &new)
+                } else if naming {
+                    text_end(start, &new.chars().take(k).collect::<String>())
+                } else {
+                    text_end(start, &cased(&text.chars().take(k).collect::<String>()))
+                }
+            };
             for (&i, &(anchor, head)) in members.iter().zip(&offsets) {
                 let after = if text.is_empty() {
                     sels[i]
@@ -309,21 +326,27 @@ impl Editor {
     }
 
     /// The `(row, char col)` cells one caret's Transpose Characters
-    /// changes, in the buffer as it is: the two chars it swaps, or a line's
-    /// last char and the line break it moves across (col = the line's
-    /// length). Empty when it only steps the caret.
+    /// changes, in the buffer as it is: those of the two characters it swaps,
+    /// or of a line's last character and the line break it moves across (col =
+    /// the line's length). Empty when it only steps the caret. A character is
+    /// what the eye takes for one: a joined emoji moves whole (#3320).
     pub(super) fn transpose_cells(&self, (row, col): (usize, usize)) -> Vec<(usize, usize)> {
         let len = self.line_char_len(row);
         if col >= len {
             if row + 1 >= self.lines.len() || len == 0 {
                 return Vec::new();
             }
-            return vec![(row, len - 1), (row, len)];
+            let last = prev_grapheme_col(&self.lines[row], len);
+            return (last..=len).map(|c| (row, c)).collect();
         }
+        let line = &self.lines[row];
+        let col = floor_grapheme_col(line, col);
         if col == 0 {
             return Vec::new();
         }
-        vec![(row, col - 1), (row, col)]
+        (prev_grapheme_col(line, col)..next_grapheme_col(line, col))
+            .map(|c| (row, c))
+            .collect()
     }
 
     /// One caret's Transpose Characters, returning where that caret goes.
@@ -336,21 +359,26 @@ impl Editor {
             if len == 0 {
                 return (row + 1, 0);
             }
-            let mut chars: Vec<char> = self.lines[row].chars().collect();
-            let moved = chars.pop().unwrap();
-            self.lines[row] = chars.into_iter().collect();
-            self.lines[row + 1].insert(0, moved);
-            return (row + 1, 1);
+            let last = prev_grapheme_col(&self.lines[row], len);
+            let from = self.byte_index(row, last);
+            let moved = self.lines[row].split_off(from);
+            self.lines[row + 1].insert_str(0, &moved);
+            return (row + 1, len - last);
         }
+        let line = &self.lines[row];
+        let col = floor_grapheme_col(line, col);
+        let next = next_grapheme_col(line, col);
         if col == 0 {
             // VS Code's single-character range at column 1: no swap, just step
             // the cursor right.
-            return (row, 1);
+            return (row, next);
         }
-        let mut chars: Vec<char> = self.lines[row].chars().collect();
-        chars.swap(col - 1, col);
-        self.lines[row] = chars.into_iter().collect();
-        (row, col + 1)
+        let prev = prev_grapheme_col(line, col);
+        let [a, b, c] = [prev, col, next].map(|c| self.byte_index(row, c));
+        let line = &self.lines[row];
+        let swapped = format!("{}{}", &line[b..c], &line[a..b]);
+        self.lines[row].replace_range(a..c, &swapped);
+        (row, next)
     }
 }
 
@@ -520,7 +548,14 @@ impl NumberToken {
                 // Zero padding is a fact about the literal, not about its
                 // value: `007` is a version segment or a port, and widening
                 // it on every bump would be wrong.
-                let digits = text.strip_prefix('-').unwrap_or(text).len();
+                // `10` has none, so it goes down to `9`, not to the `09`
+                // that Python refuses (#3317).
+                let written = text.strip_prefix('-').unwrap_or(text);
+                let digits = if written.starts_with('0') {
+                    written.len()
+                } else {
+                    1
+                };
                 let body = next.unsigned_abs();
                 let sign = if next < 0 { "-" } else { "" };
                 Some(format!("{sign}{body:0digits$}"))

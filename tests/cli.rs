@@ -1888,6 +1888,20 @@ fn typing_with_images_on_does_not_stream_images_per_keystroke() {
     );
 }
 
+/// Whether a hot-exit backup under `dir` holds `text`.
+#[cfg(unix)]
+fn a_backup_holds(dir: &std::path::Path, text: &str) -> bool {
+    let Ok(workspaces) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    workspaces
+        .flatten()
+        .filter_map(|ws| std::fs::read_dir(ws.path()).ok())
+        .flat_map(|files| files.map_while(Result::ok))
+        .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
+        .any(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(text)))
+}
+
 /// #862 hot exit end to end, on the real binary: croft killed (SIGKILL, so
 /// no quit runs, as in an OOM kill) a few seconds after an edit it never
 /// saved brings the edit back on the next launch of the workspace, as an
@@ -1897,19 +1911,6 @@ fn typing_with_images_on_does_not_stream_images_per_keystroke() {
 #[test]
 fn unsaved_edits_survive_a_kill_and_come_back_on_the_next_launch() {
     use std::time::{Duration, Instant};
-
-    /// Whether a hot-exit backup under `dir` holds `text`.
-    fn a_backup_holds(dir: &std::path::Path, text: &str) -> bool {
-        let Ok(workspaces) = std::fs::read_dir(dir) else {
-            return false;
-        };
-        workspaces
-            .flatten()
-            .filter_map(|ws| std::fs::read_dir(ws.path()).ok())
-            .flat_map(|files| files.flatten())
-            .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
-            .any(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(text)))
-    }
 
     let home = tempfile::tempdir().unwrap();
     let file = home.path().join("a.txt");
@@ -1958,6 +1959,99 @@ fn unsaved_edits_survive_a_kill_and_come_back_on_the_next_launch() {
         "and croft says so"
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
+}
+
+/// #3303: the last key typed before the terminal closes is kept, even when a
+/// resize comes with it, which has crossterm leave the key unread. That took
+/// about one try in eight, hence the many.
+#[cfg(unix)]
+#[test]
+fn the_last_key_before_the_terminal_closes_is_kept() {
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    fn one_try() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
+        let mut croft = PtyCroft::spawn_with(home.path(), &["a.txt"], |cmd| {
+            cmd.env_remove("XDG_STATE_HOME");
+        });
+        let started = croft.read_until(PTY_LIMIT, |out| out.contains("alpha"));
+        assert!(started.contains("alpha"), "never drew a.txt: {started:?}");
+        croft.send(b"\x1b");
+        croft.read_until(Duration::from_millis(300), |_| false);
+        croft.send(b"LASTKE");
+        croft.read_until(PTY_LIMIT, |out| out.contains('E'));
+        croft.read_until(Duration::from_millis(200), |_| false);
+
+        let size = libc::winsize {
+            ws_row: 41,
+            ws_col: 141,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let fd = croft.pty.as_raw_fd();
+        assert_eq!(
+            unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &raw const size) },
+            0
+        );
+        croft.send(b"Y");
+        let pid = libc::pid_t::try_from(croft.child.id()).unwrap();
+        // Ghostty sends it until croft is gone.
+        for _ in 0..3 {
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The window is there until croft ends, and answers what it is asked.
+        let asked = croft.read_until(PTY_LIMIT, |out| out.contains("\x1b[c"));
+        if asked.contains("\x1b[c") {
+            croft.send(b"\x1b[?6c");
+            croft.read_until(PTY_LIMIT, |_| false);
+        }
+        assert!(croft.child.wait().unwrap().success());
+        let backups = home.path().join(".local/state/croft/hot-exit");
+        assert!(a_backup_holds(&backups, "LASTKEY"), "the last key is lost");
+    }
+
+    for _ in 0..4 {
+        let tries: Vec<_> = (0..4).map(|_| std::thread::spawn(one_try)).collect();
+        for one in tries {
+            one.join().unwrap();
+        }
+    }
+}
+
+/// #3303: a terminal that is gone from one moment to the next neither hangs
+/// croft, whose input then ends without end, nor costs an edit.
+#[cfg(unix)]
+#[test]
+fn a_terminal_that_vanishes_ends_croft_with_its_edits_kept() {
+    use std::time::{Duration, Instant};
+
+    for _ in 0..5 {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("a.txt"), "alpha\n").unwrap();
+        let mut croft = PtyCroft::spawn_with(home.path(), &["a.txt"], |cmd| {
+            cmd.env_remove("XDG_STATE_HOME");
+        });
+        let started = croft.read_until(PTY_LIMIT, |out| out.contains("alpha"));
+        assert!(started.contains("alpha"), "never drew a.txt: {started:?}");
+        croft.send(b"\x1b");
+        croft.read_until(Duration::from_millis(300), |_| false);
+        croft.send(b"GONE");
+        croft.read_until(Duration::from_millis(300), |_| false);
+        let nothing = std::fs::File::open("/dev/null").unwrap();
+        let pty = std::mem::replace(&mut croft.pty, std::mem::ManuallyDrop::new(nothing));
+        drop(std::mem::ManuallyDrop::into_inner(pty));
+
+        let end = Instant::now() + PTY_LIMIT;
+        while croft.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "croft hangs without its terminal");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let backups = home.path().join(".local/state/croft/hot-exit");
+        assert!(a_backup_holds(&backups, "GONE"), "the edit is lost");
+    }
 }
 
 /// #857: what croft's key reader makes of the bytes tmux sends for

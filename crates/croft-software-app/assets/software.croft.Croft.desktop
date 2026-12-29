@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Croft
+GenericName=Code Editor
+Comment=Explorer, editor, terminal and Git in one window
+Exec=sh -c "PATH=\\"\\$HOME/.local/bin:\\$PATH\\" exec croft-app \\"\\$@\\"" croft-app %f
+Icon=software.croft.Croft
+Terminal=false
+Categories=Development;IDE;Utility;TextEditor;
+MimeType=text/plain;inode/directory;
+StartupWMClass=software.croft.Croft
+StartupNotify=true

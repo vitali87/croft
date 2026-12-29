@@ -4,6 +4,8 @@ Setup notes for running croft on Linux, locally and as the remote target of `cro
 
 Linux is a first-class target: a session on a Linux box over SSH behaves exactly like a local Mac one. There is no second-class remote mode. The Linux-specific parts are getting croft onto the box and the keyboard modifier.
 
+In [croft's own window](APP.md) every shortcut reaches croft, icons and pictures included, so the terminal notes below don't apply.
+
 ## The command modifier
 
 croft follows VS Code's Linux convention: the command modifier is `Ctrl`.
@@ -194,7 +196,7 @@ or `"${command:pickProcess}"` in place of `program`.
 2. **A cross-compile.** croft builds a static musl binary on your machine and copies it over. This needs the musl target installed locally (`croft setup-cross`).
 3. **A build on the host.** croft compiles on the server, first installing a C toolchain and `pkg-config` with whichever package manager the box has: `apt`, `dnf`/`yum`, `apk`, `pacman`, or `zypper`.
 
-`croft remote <host> --build` skips the release binary and builds from source. Each connect logs the path it took, and why it skipped the others, to `~/.cache/croft/install.log` on your machine.
+`croft remote <host> --build` skips the release binary and builds from source. Each connect logs the path it took, and why it skipped the others, to `~/.cache/croft/install.log` on your machine. While you work on the remote, its status bar names the step the update is at: `building it where you connect from` means there was no release binary to send.
 
 A stock cloud image works as-is. Behaviour, keybindings, latency, and the filesystem-sync invariants are identical to a local session.
 

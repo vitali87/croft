@@ -57,10 +57,9 @@ mod undo;
 mod viewers;
 mod wrap;
 use crate::ansi_text::ansi_color_to_tui;
+pub use crate::editorconfig::read_text_for_listing;
 use crate::file_encoding::{MAX_FILE_BYTES, is_binary};
-pub use crate::file_encoding::{
-    read_regular_text_bytes, read_regular_text_file, read_text_for_listing,
-};
+pub use crate::file_encoding::{read_regular_text_bytes, read_regular_text_file};
 pub use crate::prefs::IndentPrefs;
 use crate::text_edit::{
     apply_char_span_edits, char_byte, char_span_edits, map_through_span_edits,
@@ -84,7 +83,7 @@ pub use gutter::LineBlame;
 pub use gutter::LineNumbers;
 pub use gutter::carry_marks;
 use gutter::*;
-pub use gutter::{breakpoints_onto_disk, carry_breakpoints};
+pub use gutter::{breakpoints_onto_disk, carry_breakpoints, path_moved, rekey_moved};
 use highlighting::*;
 pub use language::IndentStyle;
 pub use language::SELECTABLE_LANGUAGES;
@@ -234,6 +233,9 @@ enum EditKind {
     /// `insert_final_newline`). Its own step, so it never coalesces into
     /// the typing burst that preceded the save.
     InsertFinalNewline,
+    /// Switch between LF and CRLF. Its own step, though the text stays the
+    /// same, so an undo right after it takes back the switch (#3314).
+    LineEnding,
     /// Find-bar Replace / Replace All. Never coalesces, so each replace is
     /// its own undo step like VS Code.
     Replace,
@@ -255,6 +257,10 @@ struct Snapshot {
     /// Whether that text ended in a newline: a language server's edit can
     /// add or remove it (#911), and an undo brings it back with the text.
     final_newline: bool,
+    /// The line ending in force, and whether it was picked by hand: a switch
+    /// is an undo step of its own (#3314).
+    eol: LineEnding,
+    eol_override: Option<LineEnding>,
     cursor_row: usize,
     cursor_col: usize,
     selection: Option<EditorSelection>,
@@ -1203,6 +1209,8 @@ pub struct Editor {
     /// archive; Enter extracts one member to scratch and opens it
     /// through the normal dispatch. Read-only.
     pub archive: Option<crate::archive::ArchiveView>,
+    /// The tree an extension's program shows of a file (#3095). Read-only.
+    pub tree: Option<crate::ext_tree::TreeView>,
     /// A pull request under review (#365): its files, checks and viewed
     /// marks. Read-only; the tab has no file behind it.
     pub pr_review: Option<crate::widgets::pr_review::PrReviewView>,
@@ -1515,6 +1523,7 @@ impl Editor {
             log: None,
             log_reload_top: None,
             archive: None,
+            tree: None,
             pr_review: None,
             fleet: None,
             sarif: None,

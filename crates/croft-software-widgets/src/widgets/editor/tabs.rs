@@ -353,19 +353,10 @@ impl EditorTabs {
     /// path so subsequent saves and the tab label track the new name.
     pub fn rename_open_path(&mut self, old: &Path, new: &Path) {
         for e in &mut self.editors {
+            e.rename_marks(old, new);
             // Under a moved folder too: a tab of `dir/a.rs` follows `dir` to
             // its new place, or its next save recreates the old path.
-            let moved = e
-                .path
-                .as_deref()
-                .and_then(|p| p.strip_prefix(old).ok())
-                .map(|rest| {
-                    if rest.as_os_str().is_empty() {
-                        new.to_path_buf()
-                    } else {
-                        new.join(rest)
-                    }
-                });
+            let moved = e.path.as_deref().and_then(|p| path_moved(p, old, new));
             if let Some(moved) = moved {
                 e.path = Some(moved);
                 // Re-anchor the disk stamp to the new path so the rename
@@ -755,10 +746,11 @@ impl EditorTabs {
         let e = self.editors.get(idx)?;
         if let Some(diff) = e.diff.as_ref() {
             let l = diff.left_path.to_string_lossy().into_owned();
-            let r_is_real = diff.right_path != Path::new("/dev/null")
-                && !diff.right_path.as_os_str().is_empty();
-            if r_is_real {
-                let r = diff.right_path.to_string_lossy().into_owned();
+            if diff.right_name().is_some() {
+                let mut r = diff.right_path.to_string_lossy().into_owned();
+                if diff.right_is_index() {
+                    r.push_str(" (staged)");
+                }
                 return Some(format!("{l} \u{2194} {r}"));
             }
             return Some(l);
@@ -853,6 +845,12 @@ impl EditorTabs {
     /// excluding diffs and symbol-slice tabs (#1031).
     pub fn find_source_tab(&self, target: &Path) -> Option<usize> {
         self.find_tab_matching(target, |e| e.diff.is_none() && e.symbol_view.is_none())
+    }
+
+    /// Whether the tab that shows `target`, under this or another name for the
+    /// same file, holds work not yet saved.
+    pub fn has_unsaved_tab(&self, target: &Path) -> bool {
+        self.find_tab_matching(target, holds_unsaved_work).is_some()
     }
 
     pub(super) fn find_tab_matching(
@@ -1589,10 +1587,39 @@ impl EditorTabs {
         self.open_pinned_with(path, Editor::open_new_file)
     }
 
+    /// Show the tables an extension's program read from `path` (#3095), in the
+    /// tab that has the file or a new one.
+    pub fn open_tables(&mut self, path: &Path, view: crate::sheet::SheetView) -> Result<()> {
+        // A tab that is there already is only selected, so the view goes in
+        // after either way.
+        self.open_pinned_with(path, |_, _| Ok(()))?;
+        self.editors[self.active].install_sheet_view(path, view);
+        Ok(())
+    }
+
+    /// [`Self::open_tables`] for a document (#3095).
+    pub fn open_document(
+        &mut self,
+        path: &Path,
+        markdown: String,
+        program: crate::markdown::ViewProgram,
+    ) -> Result<()> {
+        self.open_pinned_with(path, |_, _| Ok(()))?;
+        self.editors[self.active].show_program_document(path, markdown, program);
+        Ok(())
+    }
+
+    /// [`Self::open_tables`] for a tree (#3095).
+    pub fn open_tree(&mut self, path: &Path, view: crate::ext_tree::TreeView) -> Result<()> {
+        self.open_pinned_with(path, |_, _| Ok(()))?;
+        self.editors[self.active].show_program_tree(path, view);
+        Ok(())
+    }
+
     pub(super) fn open_pinned_with(
         &mut self,
         path: &Path,
-        open: fn(&mut Editor, &Path) -> Result<()>,
+        open: impl FnOnce(&mut Editor, &Path) -> Result<()>,
     ) -> Result<()> {
         // A diff tab can carry the working file's `path` yet is not an
         // editable view of it, so skip diffs here: Enter on a diff (or a
@@ -1648,9 +1675,14 @@ impl EditorTabs {
             let active = self.active;
             self.editors[active].untitled = Some(n);
             self.editors[active].preview = false;
+            if self.editors[active].lines.is_empty() {
+                self.editors[active].lines.push(String::new());
+            }
             return;
         }
         let mut e = Editor::new();
+        // An empty text file has one empty line, as when it is read from disk.
+        e.lines.push(String::new());
         e.focused = self.editors[self.active].focused;
         e.untitled = Some(n);
         e.search_highlight = self.search_highlight_term.clone();
@@ -2491,6 +2523,8 @@ pub struct TabTitle<'a> {
     pub untitled: Option<usize>,
     /// The two sides of a diff tab.
     pub diff: Option<(&'a Path, &'a Path)>,
+    /// A diff tab whose right side is the staged version (#3307).
+    pub diff_staged: bool,
     /// A merge editor: `Some(true)` for a proposal's scratch copy.
     pub merge: Option<bool>,
     /// A symbol tab's symbol (#369).
@@ -2509,6 +2543,7 @@ impl<'a> TabTitle<'a> {
                 .diff
                 .as_ref()
                 .map(|d| (d.left_path.as_path(), d.right_path.as_path())),
+            diff_staged: e.diff.as_ref().is_some_and(|d| d.right_is_index()),
             merge: e.merge.as_ref().map(|m| m.proposal_from.is_some()),
             symbol: e.symbol_view.as_ref().map(|v| v.name.as_str()),
             write_protected: e.write_protected,
@@ -2529,13 +2564,7 @@ impl<'a> TabTitle<'a> {
             // text view) leave `right_path` empty / `/dev/null` so the tab
             // label collapses to just the left label instead of trailing a
             // misleading "↔ null".
-            let r_is_real =
-                right != std::path::Path::new("/dev/null") && !right.as_os_str().is_empty();
-            if r_is_real {
-                let r = right
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| right.to_string_lossy().into_owned());
+            if let Some(r) = crate::widgets::diff::right_side_name(right, self.diff_staged) {
                 return format!("{l} \u{2194} {r}");
             }
             return l;
@@ -2587,6 +2616,7 @@ pub struct TabTitleInputs {
     path: Option<PathBuf>,
     untitled: Option<usize>,
     diff: Option<(PathBuf, PathBuf)>,
+    diff_staged: bool,
     merge: Option<bool>,
     symbol: Option<String>,
     write_protected: bool,
@@ -2600,6 +2630,7 @@ impl From<TabTitle<'_>> for TabTitleInputs {
             path: t.path.map(Path::to_path_buf),
             untitled: t.untitled,
             diff: t.diff.map(|(l, r)| (l.to_path_buf(), r.to_path_buf())),
+            diff_staged: t.diff_staged,
             merge: t.merge,
             symbol: t.symbol.map(str::to_string),
             write_protected: t.write_protected,
@@ -2612,6 +2643,7 @@ impl From<TabTitle<'_>> for TabTitleInputs {
 impl PartialEq<TabTitle<'_>> for TabTitleInputs {
     fn eq(&self, t: &TabTitle<'_>) -> bool {
         self.path.as_deref() == t.path
+            && self.diff_staged == t.diff_staged
             && self.untitled == t.untitled
             && self.diff.as_ref().map(|(l, r)| (l.as_path(), r.as_path())) == t.diff
             && self.merge == t.merge

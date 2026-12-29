@@ -607,6 +607,7 @@ impl Cli {
                 end_quietly_when_stdout_closes();
                 theme_import(&file, theme.as_deref(), id.as_deref(), dry_run)
             }
+            Some(CliCommand::Extension { action }) => extension(action),
             Some(CliCommand::SetupGhostty { yes }) => setup_ghostty(yes),
             Some(CliCommand::OpenLink { url }) => {
                 // One line, like `croft view`: a link click deserves a

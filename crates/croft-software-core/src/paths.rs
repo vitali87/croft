@@ -115,6 +115,69 @@ pub fn croft_cache_dir() -> PathBuf {
     home.join(".cache").join("croft")
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// Where `dirs_cache_croft` points for the current test thread only.
+    pub static CACHE_DIR_FOR_THIS_TEST_THREAD: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Points `dirs_cache_croft` at a dir on this test thread until dropped.
+#[cfg(any(test, feature = "test-hooks"))]
+pub struct CacheDirForThisTestThread;
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl CacheDirForThisTestThread {
+    pub fn set(dir: &Path) -> Self {
+        CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| *d.borrow_mut() = Some(dir.to_path_buf()));
+        Self
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for CacheDirForThisTestThread {
+    fn drop(&mut self) {
+        CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| *d.borrow_mut() = None);
+    }
+}
+
+pub fn dirs_cache_croft() -> PathBuf {
+    // A test that redirects croft's cache must not reach the real one. The
+    // redirect is per thread so tests running alongside keep their own.
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(dir) = CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| d.borrow().clone()) {
+        return dir;
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".cache").join("croft")
+}
+
+/// Where croft keeps copies of the user's files and what it downloads: the
+/// local history and the cache. A search or Quick Open over a folder they are
+/// in, as the home folder, leaves them out, or an old version of a file would
+/// be found as if it were one (#3322). Opened by themselves they are searched.
+pub fn own_stores() -> [PathBuf; 2] {
+    [config_dir().join("history"), dirs_cache_croft()]
+}
+
+pub fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The directory under `dir` holding the backups of the workspace at
+/// `root`: named for a digest of its canonical path, so the name is the
+/// same across runs and croft versions, and two workspaces never share one.
+pub fn workspace_dir(dir: &Path, root: &Path) -> PathBuf {
+    use sha2::Digest;
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(canonical(root).to_string_lossy().as_bytes())
+    );
+    dir.join(&digest[..16])
+}
+
 /// 128-bit CSPRNG hex nonce for unpredictable per-session scratch paths.
 pub fn random_hex_nonce() -> String {
     use ring::rand::{SecureRandom as _, SystemRandom};
@@ -437,6 +500,19 @@ pub fn detect_termux() -> bool {
             std::env::var("PREFIX").ok().as_deref(),
         )
     })
+}
+
+/// `path` as a person reads it: `~` for the home directory.
+pub fn abbreviate_home(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        if home.is_absolute()
+            && let Ok(rest) = path.strip_prefix(&home)
+        {
+            return format!("~/{}", rest.display());
+        }
+    }
+    path.display().to_string()
 }
 
 #[cfg(test)]

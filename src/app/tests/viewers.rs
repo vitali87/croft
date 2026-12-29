@@ -494,6 +494,20 @@ fn archive_browser_extraction_sniffing_and_disambiguation() {
     let zp = write_zip("bundle.zip", "notes/inner.txt", b"member text");
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&zp).unwrap();
+
+    // It comes from the archive it was chosen in, also when another tab comes
+    // in front while the prompt is open.
+    app.handle_archive_key(key(KeyCode::Char('e'), KeyModifiers::NONE));
+    let prompt = app.input_prompt.take().expect("asks where to");
+    let other = write_zip("other.zip", "notes/inner.txt", b"another text");
+    app.editor.open(&other).unwrap();
+    let to = tmp.path().join("out");
+    app.input_prompt = Some(prompt.with_value(to.display().to_string()));
+    app.submit_input_prompt();
+    let got = std::fs::read_to_string(to.join("notes/inner.txt")).unwrap();
+    assert_eq!(got, "member text");
+    app.editor.open(&zp).unwrap();
+
     let view = app.editor.archive.as_ref().expect("zip opens as a browser");
     assert_eq!(view.entries.len(), 1);
     assert_eq!(view.entries[0].path, "notes/inner.txt");
@@ -3932,6 +3946,8 @@ fn opening_a_file_in_a_viewer_runs_the_tool_on_it_in_a_new_terminal_pane() {
         ],
         extensions: vec!["csv".into()],
         provision: None,
+        program: None,
+        manifest_sha256: String::new(),
     };
     app.open_in_viewer(&viewer, &data);
     assert_eq!(app.terminals.len(), before + 1);
@@ -3966,6 +3982,8 @@ fn a_viewer_refuses_a_path_it_cannot_pass_faithfully() {
         args: vec!["-c".into(), "sleep 30".into(), "sh".into(), "{file}".into()],
         extensions: vec!["csv".into()],
         provision: None,
+        program: None,
+        manifest_sha256: String::new(),
     };
     let before = app.terminals.len();
     app.open_in_viewer(&viewer, &odd);
@@ -4134,6 +4152,8 @@ extensions = ["csv"]
         args: vec!["-c".into(), "sleep 30".into()],
         extensions: vec!["csv".into(), "tsv".into()],
         provision: None,
+        program: None,
+        manifest_sha256: String::new(),
     };
     let before = app.terminals.len();
     app.editor.path = None;

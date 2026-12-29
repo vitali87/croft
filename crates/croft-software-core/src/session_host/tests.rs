@@ -731,6 +731,13 @@ fn stale_client_version_notices_and_session_version() {
         n.contains("croft 0.1.959") && n.contains("still runs 0.1.900."),
         "{n}"
     );
+    assert!(n.contains("; a client still"), "{n}");
+    // Alone, the old client is the window the notice is read in (#3322).
+    let n = stale_client_notice(&[pv("0.1.900")], "0.1.959").unwrap();
+    assert!(
+        n.contains("; this window's connection still runs 0.1.900."),
+        "{n}"
+    );
     // Numeric, not lexical.
     assert!(stale_client_notice(&[pv("0.1.99")], "0.1.959").is_some());
     assert_eq!(stale_client_notice(&[pv("0.1.1000")], "0.1.959"), None);

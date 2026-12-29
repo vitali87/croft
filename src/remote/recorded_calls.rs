@@ -252,7 +252,7 @@ fn measured_rate_named(text: &str) -> String {
         let digits = after.chars().take_while(char::is_ascii_digit).count();
         out.push_str(&rest[..at + FLAG.len()]);
         match after[..digits].parse::<u32>() {
-            Ok(rate) if rate >= crate::remote_bulk::BWLIMIT_FLOOR_KBPS => {
+            Ok(rate) if rate >= crate::remote::bulk::BWLIMIT_FLOOR_KBPS => {
                 out.push_str("<measured>")
             }
             _ => out.push_str(&after[..digits]),
@@ -663,7 +663,7 @@ fn child_records_every_ssh_call() {
     s.step("remote_target_triple");
     assert!(!remote_has_session_supervisor(&ssh));
     s.step("remote_has_session_supervisor, no croft there");
-    mark_remote_updating(&ssh);
+    mark_remote_updating(&ssh, "sending it");
     s.step("mark_remote_updating");
     clear_remote_updating(&ssh);
     s.step("clear_remote_updating");
@@ -681,16 +681,16 @@ fn child_records_every_ssh_call() {
     s.step("run_remote_croft solo, no croft there");
 
     // The bulk lane.
-    let lane = crate::remote_bulk::establish(HOST, &sock, |_| {});
-    s.step("remote_bulk::establish, a connection of its own");
+    let lane = crate::remote::bulk::establish(HOST, &sock, |_| {});
+    s.step("remote::bulk::establish, a connection of its own");
     drop(lane);
-    s.step("remote_bulk::establish's connection closed");
+    s.step("remote::bulk::establish's connection closed");
     switch(&flags, "probe-fails", true);
-    let lane = crate::remote_bulk::establish(HOST, &sock, |_| {});
+    let lane = crate::remote::bulk::establish(HOST, &sock, |_| {});
     switch(&flags, "probe-fails", false);
-    s.step("remote_bulk::establish, sharing the session's connection");
+    s.step("remote::bulk::establish, sharing the session's connection");
     drop(lane);
-    s.step("remote_bulk::establish's shared lane dropped");
+    s.step("remote::bulk::establish's shared lane dropped");
 
     // Placing the release binary, with each install's runner.
     let binary = prebuilt.join("croft");
@@ -708,7 +708,7 @@ fn child_records_every_ssh_call() {
     assert!(placed.is_ok(), "{placed:?}");
     s.step("place_prebuilt on the terminal, as `croft remote` runs it (its copy is the test's)");
     let (log_tx, _log) = std::sync::mpsc::channel();
-    let shared = crate::remote_bulk::BulkLane::new(crate::remote_bulk::LaneMode::SharedMux, 0);
+    let shared = crate::remote::bulk::BulkLane::new(crate::remote::bulk::LaneMode::SharedMux, 0);
     let placed = place_prebuilt(
         &ssh,
         &binary,

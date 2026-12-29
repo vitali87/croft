@@ -14,6 +14,7 @@ use ratatui::{
 };
 
 use crate::testing::model::{Activity, TestCase, TestStatus};
+use crate::testing::worker::{CoverageError, ResultSink};
 use crate::theme::Theme;
 use crate::widgets::scrollbar;
 
@@ -97,7 +98,7 @@ pub struct TestingPanel {
     run_first_failed: Option<String>,
     /// The last coverage run's report (#263).
     pub coverage: Option<crate::testing::coverage::Coverage>,
-    coverage_error: Option<crate::testing::worker::CoverageError>,
+    coverage_error: Option<CoverageError>,
     coverage_fresh: bool,
     /// A run or discovery just ended, with its `ok`; consumed once by the
     /// app to judge a watched rerun (#263).
@@ -665,7 +666,7 @@ impl TestingPanel {
     /// none for the app to offer the install.
     pub fn on_coverage(
         &mut self,
-        result: Result<crate::testing::coverage::Coverage, crate::testing::worker::CoverageError>,
+        result: Result<crate::testing::coverage::Coverage, CoverageError>,
     ) {
         match result {
             Ok(coverage) => {
@@ -683,7 +684,7 @@ impl TestingPanel {
     }
 
     /// Consume why the last coverage run produced nothing.
-    pub fn take_coverage_error(&mut self) -> Option<crate::testing::worker::CoverageError> {
+    pub fn take_coverage_error(&mut self) -> Option<CoverageError> {
         self.coverage_error.take()
     }
 
@@ -1046,6 +1047,56 @@ fn status_glyph(status: TestStatus, theme: Theme) -> (char, Color) {
         TestStatus::Running => (GLYPH_DOT, theme.accent()),
         TestStatus::Skipped => (GLYPH_DOT, theme.ui(COLOR_DIM)),
         TestStatus::NotRun => (GLYPH_PLAY, theme.ui(COLOR_DIM)),
+    }
+}
+
+impl ResultSink for TestingPanel {
+    fn is_busy(&self) -> bool {
+        TestingPanel::is_busy(self)
+    }
+
+    fn on_busy_started(&mut self, activity: Activity) {
+        TestingPanel::on_busy_started(self, activity);
+    }
+
+    fn apply_case(&mut self, case: TestCase) {
+        TestingPanel::apply_case(self, case);
+    }
+
+    fn record_cargo_target(&mut self, target: String, source: std::path::PathBuf) {
+        TestingPanel::record_cargo_target(self, target, source);
+    }
+
+    fn set_failure(&mut self, name: String, failure: crate::testing::failure_site::Failure) {
+        TestingPanel::set_failure(self, name, failure);
+    }
+
+    fn set_progress(&mut self, line: String) {
+        TestingPanel::set_progress(self, line);
+    }
+
+    fn on_finished(&mut self, ok: Option<bool>) {
+        TestingPanel::on_finished(self, ok);
+    }
+
+    fn on_refused(&mut self) {
+        TestingPanel::on_refused(self);
+    }
+
+    fn on_no_runner(&mut self) -> bool {
+        TestingPanel::on_no_runner(self)
+    }
+
+    fn on_cancelled(&mut self) {
+        TestingPanel::on_cancelled(self);
+    }
+
+    fn on_stopped(&mut self) {
+        TestingPanel::on_stopped(self);
+    }
+
+    fn on_coverage(&mut self, result: Result<crate::testing::coverage::Coverage, CoverageError>) {
+        TestingPanel::on_coverage(self, result);
     }
 }
 

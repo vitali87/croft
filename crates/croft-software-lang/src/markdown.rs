@@ -29,6 +29,23 @@ pub const CODE: Color = Color::Rgb(0xD0, 0x87, 0x70);
 const MATH_INDENT: &str = "    ";
 const RULE_COLS: usize = 60;
 
+/// What a document or a tree keeps about the extension program it comes from
+/// (#3095).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewProgram {
+    /// The viewer that opened the file, `<extension id>/<viewer id>`.
+    pub key: String,
+    /// What was allowed to run when it did: a program that replaced it does not
+    /// answer for this view.
+    pub approval: String,
+    /// The file changed on disk, and nobody has asked for it since.
+    pub stale: bool,
+    /// The number of the request this view is waiting for.
+    pub waiting: Option<u64>,
+    /// The folder with a document's pictures, this view's own.
+    pub pictures: Option<std::path::PathBuf>,
+}
+
 /// The editor-held preview state: the built lines, the vertical scroll, and
 /// the edit seq the lines were built from (a stale seq rebuilds lazily on the
 /// next render, so the preview follows external reloads and live edits).
@@ -83,6 +100,9 @@ pub struct MarkdownPreview {
     /// Set when this preview renders a docx/odt document (#181): the
     /// rebuild paths re-walk THIS file instead of the text buffer.
     pub doc_path: Option<std::path::PathBuf>,
+    /// Set when an extension's program made the document at `doc_path`: the
+    /// rebuild paths lay `table_source` out again instead of reading the file.
+    pub program: Option<ViewProgram>,
     /// True when `doc_path` names a MEDIA file (#183): the rebuild
     /// dispatch probes headers instead of walking document XML.
     pub media: bool,
@@ -4614,6 +4634,7 @@ mod preview_selection_tests {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: None,
+            program: None,
             media: false,
             source_map: Vec::new(),
             row_of_line: Vec::new(),

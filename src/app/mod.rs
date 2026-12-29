@@ -36,6 +36,7 @@ mod editor_layout;
 mod editor_tabs;
 mod explorer;
 mod explorer_undo;
+mod ext_tables;
 mod frame;
 mod fs_watch;
 mod git_worker;
@@ -63,6 +64,7 @@ mod saved_marks;
 mod scm;
 mod screencast;
 mod search;
+mod search_refresh;
 mod settings;
 mod shortcut_capture;
 pub(crate) mod sidebar_dwell;
@@ -95,8 +97,6 @@ use frame::*;
 use fs_watch::FsWatch;
 use git_worker::GitWorker;
 pub(crate) use host_integration::reattach_reassert_seq;
-pub(crate) use host_integration::reset_host_colors_seq;
-pub(crate) use host_integration::reset_session_bg_seq;
 pub(crate) use host_integration::takeover_mode_seq;
 use host_integration::*;
 use hover::{HOVER_DELAY, HoverDwell};
@@ -1362,6 +1362,9 @@ struct PendingUnsavedScm {
     op: ScmWrite,
     root: PathBuf,
     files: Vec<PathBuf>,
+    /// The commit takes only what is staged, so edits saved from the prompt
+    /// stay out of it (#3308).
+    staged_only: bool,
 }
 
 /// A Drop Stash pick waiting on its confirm popup (#1128): a stash is
@@ -2276,10 +2279,22 @@ pub struct App {
     /// so its completion reports a status line; the silent startup refresh
     /// doesn't, to avoid clobbering more useful startup messages.
     ext_index_manual_refresh: bool,
+    /// Extensions being added or updated from the signed index: a download each, off the
+    /// main loop (#3095).
+    ext_adds: Vec<commands::ExtensionAdd>,
+    /// Why the last add or update of an extension failed, and the ones with a
+    /// newer version on offer: the lines their rows show.
+    ext_failures: std::collections::BTreeMap<String, String>,
+    ext_updates: std::collections::BTreeMap<String, String>,
+    /// The extension programs that are running, and what they are being asked
+    /// (#3095).
+    ext_programs: crate::ext_host::Programs,
+    table_asks: Vec<ext_tables::TableAsk>,
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
     search_query_tx: std::sync::mpsc::Sender<crate::search::SearchRequest>,
+    search_refresh: search_refresh::SearchRefresh,
     /// Results coming back from the search worker: `(query, hits)`. The
     /// query is echoed so we can drop stale results when the user has
     /// typed past the query that produced them.
@@ -2371,7 +2386,7 @@ pub struct App {
     /// `Some(0)` disables the per-host timeout.
     fleet_timeout_secs: Option<u64>,
     /// The `code_scanning` setting (#577).
-    code_scanning: crate::sarif::github::CodeScanningMode,
+    code_scanning: crate::prefs::CodeScanningMode,
     /// The branch (or detached HEAD) code scanning last looked at, so a
     /// checkout of another one is noticed.
     code_scan_seen: Option<String>,
@@ -2671,6 +2686,16 @@ pub struct App {
     /// is granted here), so a viewer's gate is a set lookup rather than a
     /// prefs read per click, and a test can seed it without a prefs file.
     consented_extensions: std::collections::BTreeSet<String>,
+    /// The programs that color code are yet to be handed to the editors: that
+    /// waits for the first frame.
+    coloring_due: bool,
+    /// The extension an open consent, argument or uninstall prompt is about,
+    /// and the sha256 of the manifest it was made from: the answer is for that
+    /// one alone (`prompt_was_about`).
+    prompted_manifest: Option<(String, String)>,
+    /// The sha256 of the manifest each of those consents is about
+    /// (`has_extension_consent`); none for an id the user put in the file.
+    consented_manifests: std::collections::BTreeMap<String, String>,
     /// The config dir this app reads extensions and consent from. Carried
     /// rather than re-derived so a test can point one app at a scratch dir
     /// instead of mutating the process-wide environment, which this repo
@@ -3660,6 +3685,9 @@ pub struct App {
     /// crashed (#2618), so a long-running rebuild (multi-GB monorepo) can
     /// never miss a later FS event that landed mid-walk.
     file_finder_index_dirty: bool,
+    /// New files on their way into that index ahead of the rebuild they
+    /// started (#3304).
+    file_finder_new: search::NewFiles,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -4100,7 +4128,7 @@ impl App {
         let installed_extensions = if cfg!(test) {
             crate::mcp::catalog::bundled_ids()
         } else {
-            crate::mcp::catalog::installed_ids(&crate::lsp::manifest::user_extensions_dir())
+            crate::mcp::catalog::installed_ids(&crate::ext_manifest::user_extensions_dir())
         };
         let (history_done_tx, history_done_rx) = std::sync::mpsc::channel();
         let (project_hint_tx, project_hint_rx) = std::sync::mpsc::channel();
@@ -4454,7 +4482,15 @@ impl App {
             welcome,
             ext_index_refresh,
             ext_index_manual_refresh: false,
+            ext_adds: Vec::new(),
+            ext_failures: Default::default(),
+            ext_updates: Default::default(),
+            ext_programs: crate::ext_host::Programs::new(
+                crate::ext_payload::store_dir().unwrap_or_default(),
+            ),
+            table_asks: Vec::new(),
             search_query_tx,
+            search_refresh: search_refresh::SearchRefresh::default(),
             search_results_rx,
             cell_pixel: None,
             chrome_bake: None,
@@ -4581,13 +4617,16 @@ impl App {
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
             consented_extensions: built.mcp_consented.clone(),
+            coloring_due: true,
+            prompted_manifest: None,
+            consented_manifests: built.mcp_consented_manifests.clone(),
             config_dir: crate::paths::config_dir(),
             settings_profile: if cfg!(test) {
                 None
             } else {
                 crate::profiles::active()
             },
-            scrollback_dir: crate::session_state::dirs_cache_croft().join("scrollback"),
+            scrollback_dir: crate::paths::dirs_cache_croft().join("scrollback"),
             terminal_rail_scroll: 0,
             terminal_rail_revealed: None,
             terminal_pane_maximized: false,
@@ -4865,6 +4904,7 @@ impl App {
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
+            file_finder_new: search::NewFiles::default(),
             quick_suggestions: !built.disable_quick_suggestions,
             word_suggestions: crate::word_suggest::WordSuggestions::from_pref(
                 &built.word_based_suggestions,
@@ -6351,7 +6391,21 @@ pub fn run(
     );
     crate::startup_trace::mark("screen set up");
 
-    let result = main_loop(&mut app, &mut terminal, launch);
+    let mut result = main_loop(&mut app, &mut terminal, launch);
+    if crate::idle_wait::ending() {
+        // First what there is, in case the terminal gives trouble.
+        app.keep_unsaved_for_next_launch();
+        take_last_input(&mut app);
+    }
+    if crate::idle_wait::ending() || result.is_err() {
+        // The window was closed, or croft was told to end: nobody is there to
+        // be asked, so what is unsaved is kept for the next launch.
+        app.keep_unsaved_for_next_launch();
+    }
+    if crate::idle_wait::ending() {
+        // Reading a terminal that is gone fails, too.
+        result = Ok(());
+    }
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
     drop(app.collab.session.take());
@@ -6381,9 +6435,11 @@ pub fn run(
         // Revert the host terminal's default colors (OSC 110/111, plus the
         // iTerm2 sRGB override where present) so the user's shell after
         // croft exits doesn't keep our forced theme colours.
-        out.write_all(reset_host_colors_seq().as_bytes()).ok();
+        out.write_all(crate::host_colors::reset_host_colors_seq().as_bytes())
+            .ok();
         if crate::iterm2_inline::detect_iterm2_inline_support() {
-            out.write_all(reset_session_bg_seq().as_bytes()).ok();
+            out.write_all(crate::host_colors::reset_session_bg_seq().as_bytes())
+                .ok();
         }
         out.flush().ok();
     }
@@ -6601,6 +6657,9 @@ impl App {
         if let Some(until) = self.zen_hint_until {
             cap(until);
         }
+        if let Some(due) = self.next_search_refresh() {
+            cap(due);
+        }
         if let Some(leader) = &self.cmd_k_leader {
             cap(leader.at + CMD_K_LEADER_TIMEOUT);
         }
@@ -6761,6 +6820,44 @@ fn finish_deferred_launch(app: &mut App, open: impl FnOnce(&mut App)) {
     app.last_focus_signature = None;
 }
 
+/// Take in what was typed before croft was told to end: those keys may arrive
+/// in the same moment, and the signal overtakes the ones the kernel is still
+/// passing on, hence the short waits. Nothing is drawn, and a terminal that
+/// keeps sending holds croft up for half a second at most.
+fn take_last_input(app: &mut App) {
+    use std::io::Write;
+
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    let mut asked = false;
+    while !app.quit && std::time::Instant::now() < until {
+        let wait = Duration::from_millis(if asked { 100 } else { 25 });
+        match event::poll(wait) {
+            Ok(true) => {}
+            Ok(false) if !asked && crate::idle_wait::input_is_waiting() => {
+                // A resize in the same moment has crossterm leave keys unread
+                // until more input comes (crossterm-rs/crossterm#1126). The
+                // answer to a question is more input.
+                asked = true;
+                let mut out = std::io::stdout();
+                let _ = out.write_all(b"\x1b[c").and_then(|()| out.flush());
+                continue;
+            }
+            _ => return,
+        }
+        match event::read() {
+            Ok(Event::Key(key)) => {
+                if app.handle_key(key).is_err() {
+                    return;
+                }
+            }
+            Ok(Event::Mouse(m)) => app.handle_mouse(m),
+            Ok(Event::Paste(s)) => app.handle_paste(&s),
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
 fn main_loop(
     app: &mut App,
     terminal: &mut CroftTerminal,
@@ -6769,6 +6866,7 @@ fn main_loop(
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
+    crate::idle_wait::watch_for_the_end();
     let mut signing_requests: Option<std::sync::mpsc::Receiver<crate::git::signing::Request>> =
         None;
     // Force the very first frame to render so the user sees the UI even
@@ -6815,7 +6913,7 @@ fn main_loop(
     let mut input_driven = false;
     let mut last_term_input: Option<std::time::Instant> = None;
 
-    while !app.quit {
+    while !app.quit && !crate::idle_wait::ending() {
         iters_in_window += 1;
         if fps_window_start.elapsed() >= Duration::from_secs(1) {
             app.perf.record_window(

@@ -45,6 +45,9 @@ pub(super) struct CodeqlJobs {
     pub(super) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The file name of the query in flight, for its status-bar chip.
     pub(super) run_name: String,
+    /// Where its results go, which names its history entry: another croft
+    /// window may have runs of its own in the same history.
+    pub(super) run_output: PathBuf,
     /// Queries "Run Queries in Pack" has yet to start, in order (#578).
     pub(super) run_queue: std::collections::VecDeque<crate::codeql_query::QueuedRun>,
     /// "Run Query on Multiple Databases" being set up (#578): the query and
@@ -153,6 +156,7 @@ impl CodeqlJobs {
             run: None,
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             run_name: String::new(),
+            run_output: PathBuf::new(),
             run_queue: std::collections::VecDeque::new(),
             batch: (0, 0),
             multi_db: None,
@@ -190,6 +194,14 @@ impl CodeqlJobs {
     /// Whether a query is running, or was asked for and waits for the CLI.
     pub(super) fn run_pending(&self) -> bool {
         self.run.is_some() || self.cli_wait.is_some()
+    }
+
+    /// Whether a query that has yet to start was asked for on `database`.
+    pub(super) fn waits_for(&self, database: &Path) -> bool {
+        self.cli_wait
+            .as_ref()
+            .is_some_and(|h| h.database == database)
+            || self.run_queue.iter().any(|q| q.database == database)
     }
 }
 

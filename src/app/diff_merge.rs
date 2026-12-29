@@ -2120,6 +2120,15 @@ pub(super) fn rebuild_diff_view(
             let right = crate::widgets::editor::decode_blob(&right, enc)?;
             two_sided(&head, &right)
         }
+        DiffSource::HeadVsIndex { root, rel } => {
+            // Only git moves either side, and a status drain says it may have.
+            if !git_too {
+                return None;
+            }
+            let (head, index) =
+                super::scm::head_and_index_texts(root, rel, old.text_encoding).ok()?;
+            two_sided(&head, &index)
+        }
         DiffSource::FixedLeft { left_text } => {
             if !written(&old.right_path) && !old.sides_moved_on_disk() {
                 return None;

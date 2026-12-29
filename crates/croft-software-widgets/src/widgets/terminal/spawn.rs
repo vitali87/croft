@@ -3,50 +3,6 @@
 
 use super::*;
 
-impl EventListener for VoidListener {
-    fn send_event(&self, event: AlacEvent) {
-        match event {
-            AlacEvent::Bell => {
-                if let Some(bell) = self.bell.as_ref() {
-                    bell.store(true, Ordering::Release);
-                }
-            }
-            // A program copying through OSC 52: Claude Code, tmux, nvim.
-            // Over SSH it is their ONLY way to copy (a remote box has no
-            // clipboard tool), so dropping it broke copy on a remote while
-            // the same program copied fine locally through pbcopy (#678).
-            // Only the clipboard, never the primary selection: X's
-            // select-to-copy buffer has no counterpart on the user's side,
-            // and writing it into the clipboard would clobber real copies.
-            AlacEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
-                if let Some(clip) = self.clipboard.as_ref() {
-                    *clip.lock().unwrap() = Some(text);
-                }
-            }
-            AlacEvent::PtyWrite(text) => {
-                if let Some(tx) = self.pty_response_tx.as_ref() {
-                    let _ = tx.send(text);
-                }
-            }
-            AlacEvent::TextAreaSizeRequest(cb) => {
-                let (Some(tx), Some(size)) = (self.pty_response_tx.as_ref(), self.size.as_ref())
-                else {
-                    return;
-                };
-                let (cols, rows) = *size.lock().unwrap();
-                let ws = alacritty_terminal::event::WindowSize {
-                    num_lines: rows,
-                    num_cols: cols,
-                    cell_width: 1,
-                    cell_height: 1,
-                };
-                let _ = tx.send(cb(ws));
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Where the reader thread stops the parser inside one read:
 /// * at a shell mark, to sample the cursor where it landed;
 /// * at a wipe, to move the running command's output start past it;

@@ -609,6 +609,19 @@ pub(super) fn capture_alt_anchor(
     })
 }
 
+/// Walk the visible grid from (sr, sc) to (er, ec) inclusive, joining
+/// cell contents row-by-row, trimming trailing whitespace per row, and
+/// inserting `\n` between rows. Coordinates are viewport-relative;
+/// `display_offset` is the alacritty grid's current scrollback offset
+/// (number of rows the viewport has been scrolled back from the live
+/// bottom). The grid line we read is `row - display_offset`, which is
+/// negative when the user has scrolled into history — alacritty's
+/// `Grid::index<Point>` accepts those negative `Line` values and
+/// returns the scrollback cell, so the extracted text matches exactly
+/// what the user sees highlighted on screen. Without the subtraction
+/// the function silently re-reads the live grid at the viewport row,
+/// which is a different cell entirely once `display_offset > 0` and
+/// the user gets the wrong line on the clipboard.
 pub fn extract_selection_text(
     term: &Term<VoidListener>,
     sr: i32,

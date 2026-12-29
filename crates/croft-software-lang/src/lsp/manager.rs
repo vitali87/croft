@@ -25,9 +25,9 @@ use lsp_types::{
 };
 use tokio::sync::{Mutex as TokioMutex, mpsc as tokio_mpsc, oneshot};
 
+use crate::ext_manifest::config::{Language, ServerConfig};
+use crate::log_file;
 use crate::lsp::client::LspClient;
-use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::log_file;
 use crate::lsp::registry::ServerRegistry;
 use crate::lsp::runtime::LspRuntime;
 use crate::text_edit::TextSpanEdit;
@@ -690,8 +690,8 @@ impl LspManager {
         // them with the bundled ones. The language table must be initialised
         // before the first file open resolves a language, and the registry must
         // see the same user servers, so both are built from one read here.
-        let user_with_dirs = crate::lsp::manifest::read_extension_sources_with_dirs(
-            &crate::lsp::manifest::user_extensions_dir(),
+        let user_with_dirs = crate::ext_manifest::read_extension_sources_with_dirs(
+            &crate::ext_manifest::user_extensions_dir(),
         );
         let user_refs: Vec<&str> = user_with_dirs.iter().map(|(_, s)| s.as_str()).collect();
         // The language table keeps every language identity (so file detection and
@@ -700,7 +700,7 @@ impl LspManager {
         // language. The set is read from prefs at construction; a live add,
         // removal or toggle reaches a running manager through
         // `reload_extensions`.
-        crate::lsp::languages::reload_with_user_sources(&user_refs);
+        crate::ext_manifest::languages::reload_with_user_sources(&user_refs);
         crate::highlight::load_enabled_grammars_once(&user_with_dirs, disabled);
         let registry = ServerRegistry::with_user_extensions_filtered(&user_refs, disabled);
         let registered_servers = registered_servers_of(&registry);

@@ -788,7 +788,7 @@ mod tests {
         // Every built-in target that looks like an extension id is one croft
         // bundles, so the panel's "you have this" is true.
         let bundled: Vec<String> =
-            crate::lsp::manifest::summaries(crate::lsp::manifest::BUNDLED_MANIFESTS)
+            crate::ext_manifest::summaries(crate::ext_manifest::BUNDLED_MANIFESTS)
                 .into_iter()
                 .map(|s| s.id)
                 .collect();

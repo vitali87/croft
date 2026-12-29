@@ -184,7 +184,7 @@ impl App {
             result.request_id,
         );
         let filtered = popup.visible_indices().len();
-        crate::lsp::log_file::log(&format!(
+        crate::log_file::log(&format!(
             "popup filter: prefix={prefix:?} server={server_count} visible={filtered}"
         ));
         if popup.visible_is_empty() {

@@ -35,8 +35,8 @@ use tokio::process::{Child, Command};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tower::ServiceBuilder;
 
-use crate::lsp::config::ServerConfig;
-use crate::lsp::log_file;
+use crate::ext_manifest::config::ServerConfig;
+use crate::log_file;
 use crate::lsp::manager::{
     CompletionTrigger, Diagnostic, DiagnosticSeverity, DiagnosticsUpdate, ServerEvent,
     ServerUpdate, message_is_shown,
@@ -2092,7 +2092,7 @@ mod tests {
     #[test]
     fn each_java_project_has_its_own_data_directory() {
         let java = crate::lsp::registry::ServerRegistry::with_defaults()
-            .for_language(crate::lsp::config::Language("java"))[0]
+            .for_language(crate::ext_manifest::config::Language("java"))[0]
             .clone();
         let first = data_dir_args(&java, Path::new("/work/services/api"));
         let second = data_dir_args(&java, Path::new("/work/examples/api"));

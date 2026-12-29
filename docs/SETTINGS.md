@@ -23,6 +23,9 @@ key by key:
    croft writes `config.local.json` into `.croft/.gitignore` before it ever
    creates the file.
 
+The font and text size of [croft's own window](APP.md#font-and-size) are in a file
+of their own, `~/.config/croft/window.toml`; in a terminal, the terminal sets them.
+
 ### Opening and reloading layers
 
 - Open any layer from **Preferences: Open Settings** (the hub lists all four
@@ -85,7 +88,11 @@ root. Re-rooting re-merges against the new primary.
   as extend. The two exclusion lists are the exception (see
   [Project exclusions](#project-exclusions)), and so is `mcp_consented`: an
   extension allowed in `config.json` or in `config.local.json` is allowed,
-  and croft records a new consent in `config.json`. Uninstalling an
+  and croft records a new consent in `config.json`, with the version of the
+  extension you allowed in `mcp_consented_manifests`: when the extension's
+  manifest changes, croft asks again in every profile. An id you add to
+  `mcp_consented` yourself counts only for an extension you put in the folder
+  yourself; for one that croft installed, add its version too. Uninstalling an
   extension takes its consent out of every one of your settings files that
   lists it, platform blocks and `extends` files included.
 - **Comments are fine.** All layer files tolerate `//` and `/* */` comments
@@ -154,7 +161,7 @@ which croft runs only when it has it), `tab_size`, `insert_spaces`, `detect_inde
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
 per-language editor keys; see below), `files_encoding`, `json_schemas` and `yaml_schemas`.
 
-Everything else — `disabled_extensions`, `push_follow_tags`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
+Everything else — `disabled_extensions`, `push_follow_tags`, `mcp_consented`, `mcp_consented_manifests`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
 `mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
 `python_interpreter`, `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
@@ -644,13 +651,35 @@ per machine.
 - To keep a different theme on one box, set it in that box's
   `config.local.json`, or exclude `config.synced.json` for everyone.
 
+### Extensions
+
+The extensions croft added here from its extension index are added on the
+remote as well, with the program for that machine.
+
+- This happens in the background after the session has opened, so an extension
+  shows there after the remote croft restarts. `croft sync-config <host>` does
+  it at once.
+- The remote's croft checks each against the signed index, and asks there before
+  it runs anything.
+- Each version is sent once. An extension you remove on the remote stays
+  removed until this machine has another version of it. If the
+  connection was lost while the remote installed one, croft can't tell the two
+  apart: `croft sync-config <host>` sends it again.
+- Extensions disabled here and your own are not sent. One that is disabled on
+  the remote stays disabled, and one of your own there is left alone.
+- The extension index has only the newest version of each. A remote without the
+  extension gets that one; a version it already has is replaced only by the
+  one this machine has.
+- Removing an extension here does not remove it there.
+- `~/.cache/croft/config-sync.log` says what was sent.
+
 ### Opting out
 
 Two user-layer settings opt out:
 
 ```jsonc
 {
-  // Never push to these hosts (ssh config aliases, case-insensitive).
+  // Never push to these hosts, extensions included (ssh config aliases, case-insensitive).
   "config_sync_excluded_hosts": ["shared-box"],
   // Never push these files to any host.
   "config_sync_excluded_files": ["keybindings.json"]

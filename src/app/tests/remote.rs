@@ -1276,6 +1276,35 @@ fn only_a_remote_launched_croft_polls_the_build_marker() {
     );
 }
 
+/// The pill of a remote's own update names the step it is at and, after a
+/// minute, how long it has been going (#3322).
+#[test]
+fn the_update_pill_says_what_the_update_is_doing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("updating"), "sending it").unwrap();
+    app.update_watch = Some(crate::update_watch::UpdateWatch::start(
+        cache,
+        String::new(),
+    ));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !app.any_update_in_progress() {
+        assert!(std::time::Instant::now() < deadline, "no update seen");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.poll_update_watch();
+    }
+    let screen = draw_screen(&mut app, 160, 30);
+    assert!(
+        screen.contains("Updating croft in the background: sending it "),
+        "{screen}"
+    );
+    app.update_spinner_start =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs(185));
+    assert_eq!(app.update_stage_label(), ": sending it (3 min)");
+}
+
 #[test]
 fn the_output_ports_and_captures_tabs_are_announced_by_name_and_row() {
     let tmp = tempfile::tempdir().unwrap();

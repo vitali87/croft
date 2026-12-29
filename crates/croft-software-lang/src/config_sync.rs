@@ -45,12 +45,12 @@ pub struct Syncable {
 /// file, consent granted on the laptop would silently become consent on
 /// every box they connect to, and the push would clobber consent granted on
 /// the remote. What travels instead is its projection onto the keys a
-/// workspace layer may set ([`crate::config_layers::synced_projection`]),
+/// workspace layer may set ([`crate::layer_file::synced_projection`]),
 /// landing as the remote's `config.synced.json`, a layer of its own that
 /// the remote's loader filters by the same allowlist on the way in.
 pub const SYNCABLE: &[Syncable] = &[
     Syncable {
-        name: crate::config_layers::SYNCED_CONFIG_NAME,
+        name: crate::layer_file::SYNCED_CONFIG_NAME,
         source: "config.json",
         hot_reloads: true,
     },
@@ -284,6 +284,33 @@ pub fn is_syncable_config_path(path: &std::path::Path) -> bool {
 /// `workspace::update_json_store`) to coordinate writes to `path` between
 /// running editors and `croft devcontainer --receive-config` (#1209).
 pub fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let lock = open_lock_file(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// [`lock_file`], or a `TimedOut` error when another holds it for longer than
+/// `limit`.
+pub fn lock_file_within(
+    path: &std::path::Path,
+    limit: std::time::Duration,
+) -> std::io::Result<std::fs::File> {
+    let lock = open_lock_file(path)?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn open_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let lock_path = path.with_extension("lock");
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(false).write(true);
@@ -299,7 +326,6 @@ pub fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
             format!("{} is not a regular file", lock_path.display()),
         ));
     }
-    lock.lock()?;
     Ok(lock)
 }
 
@@ -462,7 +488,7 @@ pub fn local_source(s: &Syncable, dir: &std::path::Path, out: &std::path::Path) 
     let text = std::fs::read_to_string(&src).ok()?;
     let doc: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&crate::jsonc::strip_jsonc(&text)).ok()?;
-    let projected = crate::config_layers::synced_projection(&doc)?;
+    let projected = crate::layer_file::synced_projection(&doc)?;
     let json = serde_json::to_string_pretty(&projected).ok()? + "\n";
     std::fs::create_dir_all(out).ok()?;
     let path = out.join(s.name);
@@ -617,6 +643,10 @@ pub struct FileState {
     /// against. The push leaves it alone until either side changes.
     #[serde(default)]
     pub kept: Option<(String, String)>,
+    /// What was being installed there when this was written, for an
+    /// extension. Still here later, nobody saw how that ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending: Option<String>,
 }
 
 /// Config sync's memory, per host (ssh alias, lowercased) and file. Kept
@@ -641,12 +671,38 @@ impl SyncState {
             .unwrap_or_default()
     }
 
+    /// Not flushed to the disk: a session waits for this before it opens.
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        // Renamed in whole: a read meanwhile must not find half of it, which
+        // is empty state.
+        crate::private_file::write_private_cache(path, &self.to_bytes()?)
+            .map_err(std::io::Error::other)
+    }
+
+    fn to_bytes(&self) -> std::io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).map_err(std::io::Error::other)
+    }
+
+    /// Change what is kept at `path`, one croft and thread at a time, so
+    /// neither of two that write at once loses the other's change. Flushed.
+    pub fn update(
+        path: &std::path::Path,
+        change: impl FnOnce(&mut SyncState),
+    ) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, text)
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("json.lock"))?;
+        // Released when `lock` is dropped at the end of the call.
+        lock.lock()?;
+        let mut state = SyncState::load(path);
+        change(&mut state);
+        crate::private_file::write_private_atomically(path, &state.to_bytes()?)
+            .map_err(std::io::Error::other)
     }
 
     pub fn file(&self, host: &str, name: &str) -> Option<&FileState> {
@@ -743,7 +799,7 @@ mod tests {
         assert!(
             !watched
                 .iter()
-                .any(|p| p.ends_with(crate::config_layers::SYNCED_CONFIG_NAME)),
+                .any(|p| p.ends_with(crate::layer_file::SYNCED_CONFIG_NAME)),
             "the synced layer is written by other machines, not watched for pushing"
         );
 
@@ -786,7 +842,7 @@ mod tests {
         let projected = repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path());
         assert_eq!(projected.len(), 1);
         let (s, path) = &projected[0];
-        assert_eq!(s.name, crate::config_layers::SYNCED_CONFIG_NAME);
+        assert_eq!(s.name, crate::layer_file::SYNCED_CONFIG_NAME);
         assert_ne!(path, &config, "config.json itself never travels");
         let sent: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -839,7 +895,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                crate::config_layers::SYNCED_CONFIG_NAME,
+                crate::layer_file::SYNCED_CONFIG_NAME,
                 "keybindings.json",
                 "triggers.json"
             ]
@@ -930,10 +986,12 @@ mod tests {
         let pushed = FileState {
             pushed: Some("L1".into()),
             kept: None,
+            sending: None,
         };
         let kept = FileState {
             pushed: Some("L1".into()),
             kept: Some(("R".into(), "L2".into())),
+            sending: None,
         };
         for (label, local, remote, state, expected) in [
             ("fresh remote", "L2", None, None, Plan::Push),
@@ -993,6 +1051,24 @@ mod tests {
             SyncState::load(&dir.path().join("none")),
             SyncState::default()
         );
+    }
+
+    #[test]
+    fn updates_at_once_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache/s.json");
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    SyncState::update(path, |state| {
+                        state.file_mut("box", &n.to_string()).pushed = Some(String::from("x"));
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(SyncState::load(&path).hosts["box"].len(), 8);
     }
 
     /// #262, #1435: `ConfigWatch` reports modify/create/delete events once per

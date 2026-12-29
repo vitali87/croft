@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{net, session_state};
+use crate::{net, private_file};
 
 // Update the release tag and the digests of the matching GitHub assets
 // together: https://github.com/ajeetdsouza/zoxide/releases/tag/v0.11.0
@@ -129,7 +129,7 @@ fn install_release(
     let binary = binary
         .filter(|bytes| !bytes.is_empty())
         .context("no zoxide binary in the verified archive")?;
-    session_state::create_executable_atomically(&destination, &binary)?;
+    private_file::create_executable_atomically(&destination, &binary)?;
     Ok(destination)
 }
 
@@ -186,7 +186,7 @@ pub(super) fn remember_failure(home: &Path, termux: bool, reason: Option<&str>) 
             .filter(|c| !c.is_control())
             .take(180)
             .collect();
-        let _ = session_state::write_private_atomically(&path, note.as_bytes());
+        let _ = private_file::write_private_atomically(&path, note.as_bytes());
     } else {
         let _ = std::fs::remove_file(path);
     }

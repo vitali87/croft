@@ -1811,7 +1811,7 @@ impl App {
         let Some(lsp) = self.lsp.manager.as_ref() else {
             return;
         };
-        let Some(python) = crate::lsp::languages::resolve("python") else {
+        let Some(python) = crate::ext_manifest::languages::resolve("python") else {
             return;
         };
         lsp.restart_servers_for_language(python);

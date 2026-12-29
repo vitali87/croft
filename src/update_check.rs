@@ -691,7 +691,7 @@ impl StagedInstall {
                 let build = || {
                     stage_command(crate::dependencies::cargo_binary(), &ver, &stage_root).output()
                 };
-                let cache = crate::session_state::dirs_cache_croft().join("prebuilt");
+                let cache = crate::paths::dirs_cache_croft().join("prebuilt");
                 let prepare = |version: &str, triple: &str| {
                     crate::remote_prebuilt::prepare(
                         version,

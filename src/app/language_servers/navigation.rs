@@ -27,7 +27,8 @@ impl App {
         // `col` is the server's UTF-16 column, not a character column.
         match self.open_at_utf16(&path, line, col) {
             Ok(()) => {
-                self.status = format!("Jumped to {} line {}", self.status_path(&path), line + 1);
+                let landed = self.line_landed(line as usize + 1);
+                self.status = format!("Jumped to {} {landed}", self.status_path(&path));
                 true
             }
             Err(e) => {
@@ -36,6 +37,16 @@ impl App {
                 false
             }
         }
+    }
+
+    /// How a status line names the line a jump to line `wanted` (from 1)
+    /// reached: a line past the end of the file lands on its last (#3311).
+    pub(in crate::app) fn line_landed(&self, wanted: usize) -> String {
+        let last = self.editor.lines.len().max(1);
+        if self.editor.has_non_text_view() || wanted <= last {
+            return format!("line {wanted}");
+        }
+        format!("line {last}, the last one (there is no line {wanted})")
     }
 
     pub fn drain_lsp_definition(&mut self) -> bool {

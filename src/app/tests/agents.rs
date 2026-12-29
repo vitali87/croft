@@ -495,7 +495,7 @@ fn downed_navigator_latches_rearms_on_reactivation_or_rewrite_and_clears_turn_co
 fn only_one_croft_self_appoints_the_navigator_owner_and_reroot_reannounces_refusal() {
     use std::time::{Duration, Instant};
     let cache = tempfile::tempdir().unwrap();
-    let _cache = crate::session_state::CacheDirForThisTestThread::set(cache.path());
+    let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(crate::session::sessions_dir()).unwrap();
@@ -3287,9 +3287,8 @@ fn agent_hook_socket_binds_without_sessions_dir_and_reports_errors() {
     assert_eq!(crate::app::hook_bind_status(&taken), None);
 
     let home = tempfile::tempdir().unwrap();
-    let _cache = crate::session_state::CacheDirForThisTestThread::set(
-        &home.path().join(".cache").join("croft"),
-    );
+    let _cache =
+        crate::paths::CacheDirForThisTestThread::set(&home.path().join(".cache").join("croft"));
     let ws = home.path().join("w");
     std::fs::create_dir_all(&ws).unwrap();
     assert!(!crate::session::sessions_dir().exists());

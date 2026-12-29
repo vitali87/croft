@@ -5,6 +5,7 @@ use std::process::Command;
 
 mod commands;
 mod cross;
+mod extension;
 mod git_editor;
 mod hook;
 mod keys;
@@ -23,6 +24,7 @@ use commands::*;
 #[cfg(test)]
 pub(crate) use cross::CROSS_TARGETS;
 use cross::*;
+use extension::extension;
 use git_editor::*;
 use hook::*;
 use keys::*;
@@ -34,7 +36,6 @@ use terminal_setup::*;
 use theme_import::*;
 pub use typos::misspelled_subcommand;
 use version::*;
-pub(crate) use version::{git_hash, git_hash_full};
 use vscode_import::*;
 use workspace::*;
 

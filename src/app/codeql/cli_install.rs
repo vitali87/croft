@@ -187,8 +187,15 @@ impl App {
                 self.resume_held_codeql_run(held);
             }
             if self.codeql_jobs.run.is_none() {
-                self.codeql_jobs.run_queue.clear();
-                self.codeql_jobs.batch = (0, 0);
+                if installed && self.codeql_jobs.batch.0 > 0 {
+                    // Its database went away meanwhile: the others may
+                    // still be there.
+                    self.codeql_jobs.batch.1 += 1;
+                    self.start_next_queued_codeql();
+                } else {
+                    self.codeql_jobs.run_queue.clear();
+                    self.codeql_jobs.batch = (0, 0);
+                }
             }
         }
         true

@@ -66,6 +66,7 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
                 op: ScmWrite::Commit,
                 root: app.workspace_root().to_path_buf(),
                 files: vec![PathBuf::from("a.rs")],
+                staged_only: false,
             });
         }
         Popup::ReplaceAllConfirm => app.pending_replace_all = Some((3, 2, 0)),
