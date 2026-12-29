@@ -11,9 +11,9 @@
 //! request is cancelled.
 //!
 //! A program says what to show and croft draws it, with the user's theme and
-//! shortcuts. So far it can show tables, documents and trees: it implements
-//! [`FileSource`] and hands it to [`serve`]. docs/EXTENSIONS.md has the messages
-//! for programs not written in Rust.
+//! shortcuts. It can show tables, documents and trees, and report the
+//! problems in a file: it implements [`FileSource`] and hands it to [`serve`].
+//! docs/EXTENSIONS.md has the messages for programs not written in Rust.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ pub const TABLES_LAST_PAGE: &str = "tables/last_page";
 pub const DOCUMENTS_OPEN: &str = "documents/open";
 pub const TREES_OPEN: &str = "trees/open";
 pub const TREES_SAVE: &str = "trees/save";
+pub const PROBLEMS_CHECK: &str = "problems/check";
 
 /// The one message a program sends unasked, with [`Progress`] as its params and
 /// no id: how far it is with the request it is answering.
@@ -142,6 +143,43 @@ pub struct SaveNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {}
 
+/// The params of [`PROBLEMS_CHECK`], answered with [`Problems`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFile {
+    pub path: PathBuf,
+}
+
+/// What is wrong in a file, all of it: it replaces what was reported before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problems {
+    pub problems: Vec<Problem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    /// Counted from 1, as editors show it.
+    pub line: u32,
+    /// Counted from 1, in characters.
+    #[serde(default = "first_column")]
+    pub column: u32,
+    #[serde(default)]
+    pub severity: Severity,
+    pub message: String,
+}
+
+fn first_column() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    #[default]
+    Error,
+    Warning,
+    Info,
+}
+
 /// How far a program is with what it was asked: croft shows it in the status
 /// bar, and waits longer for a program that says it is still at work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +237,10 @@ pub trait FileSource {
 
     fn tree(&mut self, _path: &Path) -> Result<Tree, String> {
         Err(String::from(NO_TREES))
+    }
+
+    fn check(&mut self, _path: &Path) -> Result<Problems, String> {
+        Err(String::from("this extension checks no files"))
     }
 
     /// Write the file that `node` holds to `to`.
@@ -290,6 +332,10 @@ fn answer(
             (source.save_node(&ask.path, &ask.node, &ask.to)).map_err(failed)?;
             json!(Saved {})
         }
+        PROBLEMS_CHECK => {
+            let ask: CheckFile = read(params)?;
+            json!(source.check(&ask.path).map_err(failed)?)
+        }
         _ => return Err((METHOD_NOT_FOUND, format!("unknown request {method:?}"))),
     };
     Ok(result)
@@ -332,6 +378,16 @@ mod tests {
         fn last_page(&mut self, _: &Path, _: &str) -> Result<usize, String> {
             Ok(1)
         }
+    }
+
+    #[test]
+    fn a_problem_needs_only_a_line_and_a_message() {
+        let full = json!({ "line": 3, "column": 5, "severity": "warning", "message": "odd" });
+        let problem: Problem = serde_json::from_value(full.clone()).unwrap();
+        assert_eq!(json!(problem), full);
+        let short = json!({ "line": 3, "message": "odd" });
+        let problem: Problem = serde_json::from_value(short).unwrap();
+        assert_eq!((problem.column, problem.severity), (1, Severity::Error));
     }
 
     #[test]

@@ -21,6 +21,8 @@ while read -r ask; do
     *slow.box*) echo '{"method":"progress","params":{"message":"counting","percent":40}}'
       while [ ! -e "$file.go" ]; do sleep 0.02; done
       answer='{"nodes":[]}';;
+    *problems/check*) found=$(grep -n 'bad' "$file" | sed 's/:.*//; s/.*/{"line":&,"column":2,"severity":"warning","message":"bad line"}/' | paste -sd, -)
+      answer="{\"problems\":[$found]}";;
     *trees/open*) nodes=$(sed 's/ *$//; s/^\( *\)\(.*\)$/\1|\2/' "$file" | while IFS='|' read -r pad name; do
         case "$name" in *.*) is=true;; *) is=false;; esac
         printf '{"id":"%s","label":"%s","detail":"note","depth":%s,"file":%s},' "$name" "$name" "${#pad}" "$is"; done)
@@ -677,4 +679,44 @@ fn a_program_says_how_far_it_is() {
     settle(&mut app);
     assert!(app.status.starts_with("Opened"), "{}", app.status);
     assert!(app.editor.tree.as_ref().unwrap().is_empty());
+}
+
+/// A program reports a file's problems when asked, and again at each save once
+/// it is allowed; turned off, it takes them along.
+#[test]
+fn a_program_checks_a_file_for_problems() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let file = tmp.path().join("a.chk");
+    std::fs::write(&file, "good\nbad\nbad\n").unwrap();
+    app.open_at(&file, 0, 0).unwrap();
+    let rows = |app: &App| -> Vec<(u32, u32, String)> {
+        let groups = app.problems.groups().iter().filter(|g| g.path == file);
+        let items = groups.flat_map(|g| &g.items);
+        items
+            .map(|i| (i.line, i.col, format!("{}: {}", i.source, i.message)))
+            .collect()
+    };
+
+    // Not allowed yet: a save neither runs it nor asks.
+    app.consented_extensions.clear();
+    app.check_saved_file(&file);
+    assert!(app.table_asks.is_empty() && app.input_prompt.is_none());
+
+    open(&mut app, &file);
+    say_yes(&mut app);
+    settle(&mut app);
+    assert_eq!(app.status, "lines: 2 problems in a.chk");
+    let row = |line| (line, 1, String::from("lines: bad line"));
+    assert_eq!(rows(&app), [row(1), row(2)]);
+    assert_eq!(app.editor.lines[0], "good", "the tab still shows its text");
+
+    app.editor.insert_str("bad ");
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .unwrap();
+    settle(&mut app);
+    assert_eq!(rows(&app), [row(0), row(1), row(2)]);
+
+    app.stop_program("lines");
+    assert_eq!(rows(&app), []);
 }

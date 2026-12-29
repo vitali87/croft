@@ -14,16 +14,17 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::ext_manifest::ExtensionManifest;
 use crate::ext_payload;
 use crate::ext_proto::{
-    self, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize, Initialized,
-    LastPage, OpenDocument, OpenTables, OpenTree, PROGRESS, Progress, SaveNode, Saved,
-    TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE, TablePage, Tables, Tree,
+    self, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize,
+    Initialized, LastPage, OpenDocument, OpenTables, OpenTree, PROBLEMS_CHECK, PROGRESS, Problems,
+    Progress, SaveNode, Saved, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE,
+    TablePage, Tables, Tree,
 };
 use crate::mcp::client::{request, response_result};
 use crate::mcp::transport::McpTransport;
@@ -196,6 +197,12 @@ impl Program {
     pub fn open_tree(&self, path: &Path, unwanted: &AtomicBool) -> Result<Tree, String> {
         let path = path.to_path_buf();
         self.ask(TREES_OPEN, OpenTree { path }, unwanted)
+    }
+
+    /// What is wrong in the file at `path`.
+    pub fn check(&self, path: &Path, unwanted: &AtomicBool) -> Result<Problems, String> {
+        let path = path.to_path_buf();
+        self.ask(PROBLEMS_CHECK, CheckFile { path }, unwanted)
     }
 
     /// Have the file that `node` of the tree at `path` holds written to `to`,
@@ -423,7 +430,7 @@ impl Running {
 
 /// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
 /// which opens `.tbl` files as tables, `.dtx` ones as documents and `.box` ones
-/// as trees, and return the manifest it is installed with and the sha256 of its
+/// as trees, and checks `.chk` ones, and return the manifest it is installed with and the sha256 of its
 /// text.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn install_script_for_test(
@@ -445,7 +452,7 @@ pub fn install_script_for_test(
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn script_manifest_for_test(id: &str) -> String {
     format!(
-        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\n"
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\nproblems = [\"chk\"]\n"
     )
 }
 

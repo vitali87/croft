@@ -165,11 +165,13 @@ Why a separate process, rather than loading code into croft:
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the SQLite extension, for every target (below).
+* **Problems:** for the file extensions in `problems`, a program finds what is
+  wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
+  Palette runs it; once the user has allowed it, each save does too.
 * **Progress:** a program that takes long says how far it is, and croft shows it
   in the status bar.
-* **Not yet:** diagnostics, pictures in a
-  document, and an extension in the index that brings a
-  program.
+* **Not yet:** pictures in a document, and an extension in the index that brings
+  a program.
 
 ### Where extensions are built
 
@@ -218,6 +220,7 @@ program's whole `main`. In any language it is this:
 | `documents/open` | `path` | `markdown`, at most 4 MiB |
 | `trees/open` | `path` | `nodes`, each before what is under it: `id`, `label`, `depth` (0 at the top), and optionally `detail` (a few words, such as a size) and `file` |
 | `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
+| `problems/check` | `path` | `problems`, all of the file's: each `line` (from 1), `message`, and optionally `column` (from 1, in characters) and `severity` (`error`, `warning` or `info`) |
 
 croft asks `trees/save` only for a node with `file` set to true. `to` is a new
 file in a folder of croft's own; croft moves it to where the reader wants it,
@@ -232,8 +235,7 @@ A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
 
 **An extension describes what to show; croft owns how it looks,** so themes,
-shortcuts and accessibility stay consistent (tenets 5 and 6). Diagnostics
-will be added the same way.
+shortcuts and accessibility stay consistent (tenets 5 and 6).
 
 ### Try a program of your own
 

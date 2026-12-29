@@ -167,6 +167,9 @@ pub struct RuntimeDecl {
     /// The ones it opens as a tree, over the `trees/` requests.
     #[serde(default)]
     pub trees: Vec<String>,
+    /// The ones it checks for problems, over `problems/check`.
+    #[serde(default)]
+    pub problems: Vec<String>,
 }
 
 /// The first `api_version` whose manifests may name a program to run.
