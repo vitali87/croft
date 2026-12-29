@@ -66,7 +66,7 @@ enum Want {
 
 /// Where the file of a tree's node goes.
 #[derive(Clone, PartialEq, Eq)]
-enum NodeTo {
+pub(super) enum NodeTo {
     /// A tab, from this folder of croft's own.
     Tab(PathBuf),
     /// The folder the reader named.
@@ -306,6 +306,7 @@ impl App {
             return;
         };
         let (node, name) = (node.id.clone(), file_name(&node.label));
+        let program = tree.program.clone();
         // Beside each other, so two nodes with the same name do not meet, and
         // named after the file they come from, which tells their tabs apart.
         let folder = Self::archive_extract_dir(&path).map(|of_file| {
@@ -314,22 +315,20 @@ impl App {
             of_file.with_file_name(&of_node[..16]).join(name)
         });
         match folder {
-            Ok(folder) => self.ask_node(&path, node, name, NodeTo::Tab(folder)),
+            Ok(folder) => self.ask_node(&path, &program, node, name, NodeTo::Tab(folder)),
             Err(e) => self.status = format!("{name}: {e}"),
         }
     }
 
-    /// Write the file of `node`, a node of the active tab's tree, to `folder`.
-    pub(super) fn extract_node(&mut self, node: String, name: String, folder: PathBuf) {
-        if let Some(path) = self.editor.path.clone() {
-            self.ask_node(&path, node, name, NodeTo::Folder(folder));
-        }
-    }
-
-    fn ask_node(&mut self, path: &Path, node: String, name: String, to: NodeTo) {
-        let Some(program) = self.editor.tree.as_ref().map(|t| t.program.clone()) else {
-            return;
-        };
+    /// Have `program` write the file of `node`, a node of its tree of `path`.
+    pub(super) fn ask_node(
+        &mut self,
+        path: &Path,
+        program: &ViewProgram,
+        node: String,
+        name: String,
+        to: NodeTo,
+    ) {
         self.status = format!("{}: reading {name}\u{2026}", self.status_path(path));
         let want = Want::Node { node, name, to };
         let same = |a: &TableAsk| a.path == path && a.key == program.key && a.want == want;

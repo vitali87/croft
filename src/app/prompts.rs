@@ -1,6 +1,7 @@
 //! The input popup and the list picker (opening, keys, clicks, drawing),
 //! `submit_input_prompt` and `confirm_list_picker`, and the small inline prompt.
 
+use super::ext_tables::NodeTo;
 use super::*;
 use crate::widgets::line_edit;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
@@ -478,25 +479,27 @@ impl App {
                     _ => self.status = format!("Not a repeat count: {}", value.trim()),
                 }
             }
-            InputPurpose::ArchiveExtract { member } => {
+            InputPurpose::ArchiveExtract {
+                archive,
+                kind,
+                member,
+            } => {
                 self.close_input_prompt();
                 let dest = PathBuf::from(value.trim());
-                let Some((path, kind)) = self
-                    .editor
-                    .archive
-                    .as_ref()
-                    .and_then(|v| Some((self.editor.path.clone()?, v.kind)))
-                else {
-                    return;
-                };
-                match crate::archive::extract_member(&path, kind, &member, &dest) {
+                match crate::archive::extract_member(&archive, kind, &member, &dest) {
                     Ok(p) => self.status = format!("Extracted to {}", p.display()),
                     Err(e) => self.status = format!("Extract failed: {e}"),
                 }
             }
-            InputPurpose::ExtractNode { node, name } => {
+            InputPurpose::ExtractNode {
+                from,
+                program,
+                node,
+                name,
+            } => {
                 self.close_input_prompt();
-                self.extract_node(node, name, PathBuf::from(value.trim()));
+                let to = NodeTo::Folder(PathBuf::from(value.trim()));
+                self.ask_node(&from, &program, node, name, to);
             }
             InputPurpose::NewWorktreeLane => {
                 self.close_input_prompt();

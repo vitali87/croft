@@ -1351,6 +1351,8 @@ impl Editor {
         self.cursor_col = 0;
         self.dirty = false;
         self.selection = None;
+        // They point into the text that is gone.
+        self.collapse_carets();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_edit_kind = None;

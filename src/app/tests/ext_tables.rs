@@ -615,10 +615,45 @@ fn a_program_opens_a_file_as_a_tree() {
     let beside: Vec<_> = std::fs::read_dir(copy.parent().unwrap()).unwrap().collect();
     assert_eq!(beside.len(), 1, "nothing half written: {beside:?}");
 
+    // Another tab comes in front while the prompt is open.
+    app.editor.open_pinned(&file).unwrap();
+    press(&mut app, KeyCode::Char('e'));
+    let other = tmp.path().join("other.box");
+    std::fs::write(&other, "a.txt\n").unwrap();
+    open(&mut app, &other);
+    settle(&mut app);
+    assert_eq!(app.editor.path.as_ref(), Some(&other));
+    let prompt = app.input_prompt.take().expect("still open");
+    let to = tmp.path().join("later");
+    app.input_prompt = Some(prompt.with_value(to.display().to_string()));
+    app.submit_input_prompt();
+    assert!(app.status.contains("things.box: reading"), "{}", app.status);
+    settle(&mut app);
+    assert!(to.join("a.txt").exists(), "{}", app.status);
+
     // The same file again is the same tab.
+    app.editor.open_pinned(&copy).unwrap();
     let tabs = app.editor.editors.len();
     app.editor.open_pinned(&file).unwrap();
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.editor.path.as_ref(), Some(&copy));
     assert_eq!(app.editor.editors.len(), tabs);
+}
+
+/// Carets of the text that was in the tab point past the end of the viewer's
+/// empty one.
+#[test]
+fn a_view_drops_the_carets_of_the_text_before_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let file = tmp.path().join("things.box");
+    std::fs::write(&file, "one\ntwo one\none\n").unwrap();
+    app.editor.open(&file).unwrap();
+    app.editor.select_all_occurrences_of_word_at_cursor();
+    assert!(app.editor.has_multi_cursor());
+    open(&mut app, &file);
+    settle(&mut app);
+    assert!(app.editor.tree.is_some());
+    app.handle_editor_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(!app.editor.has_multi_cursor() && !app.editor.dirty);
 }

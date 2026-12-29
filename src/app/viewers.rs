@@ -1195,12 +1195,15 @@ impl App {
 
     fn open_extract_node_prompt(&mut self) {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-        let selected = (self.editor.tree.as_ref()).and_then(|t| t.selected_node());
-        let Some(node) = selected.filter(|n| n.file) else {
+        let tree = self.editor.tree.as_ref();
+        let selected = tree.and_then(|t| Some((t, t.selected_node().filter(|n| n.file)?)));
+        let (Some((tree, node)), Some(from)) = (selected, self.editor.path.clone()) else {
             self.status = String::from("No file to extract here");
             return;
         };
         let purpose = InputPurpose::ExtractNode {
+            from,
+            program: tree.program.clone(),
             node: node.id.clone(),
             name: crate::ext_tree::file_name(&node.label),
         };
@@ -1297,15 +1300,12 @@ impl App {
 
     pub(super) fn open_archive_extract_prompt(&mut self) {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-        let Some((member, dir)) = self
-            .editor
-            .archive
-            .as_ref()
-            .and_then(|v| v.entries.get(v.selected))
-            .map(|e| (e.path.clone(), e.dir))
-        else {
+        let view = self.editor.archive.as_ref();
+        let selected = view.and_then(|v| Some((v.kind, v.entries.get(v.selected)?)));
+        let (Some((kind, entry)), Some(archive)) = (selected, self.editor.path.clone()) else {
             return;
         };
+        let (member, dir) = (entry.path.clone(), entry.dir);
         if dir {
             // extract_member extracts ONE member, not a subtree (#198
             // review): the prompt would fail or write an empty folder.
@@ -1315,7 +1315,11 @@ impl App {
         let suggestion = self.workspace_root().display().to_string();
         self.open_input_prompt(
             InputPrompt::new(
-                InputPurpose::ArchiveExtract { member },
+                InputPurpose::ArchiveExtract {
+                    archive,
+                    kind,
+                    member,
+                },
                 String::from("Extract Member To"),
                 "destination folder",
             )
