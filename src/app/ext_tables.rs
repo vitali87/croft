@@ -464,6 +464,7 @@ impl App {
     }
 
     fn ask_page(&mut self, page: Target, land: Land) {
+        let unsaved = has_unsaved_cells(&self.editor);
         let (Some(path), Some(view)) = (self.editor.path.clone(), self.editor.sheet.as_mut())
         else {
             return;
@@ -483,7 +484,7 @@ impl App {
         }
         program.behind |= std::mem::take(&mut program.stale);
         // The unsaved cells are of the file as it was.
-        if program.behind && view.dirty {
+        if program.behind && unsaved {
             self.status = String::from("It changed on disk: save or revert your edits first");
             return;
         }
@@ -951,7 +952,7 @@ impl App {
                     let changed = Editor::disk_stamp_with_wal(path, true) != ask.stamp;
                     let stale = changed || program_of(tab).is_some_and(|p| p.stale);
                     // Edits made to the old version could end up in other cells.
-                    let unsaved = tab.sheet.as_ref().is_some_and(|s| s.dirty);
+                    let unsaved = has_unsaved_cells(tab);
                     if unsaved && (stale || program_of(tab).is_some_and(|p| p.behind)) {
                         tab.disk_conflict = true;
                         if let Some(program) = program_of(tab) {
@@ -1045,14 +1046,17 @@ impl App {
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
         {
+            // The edits that kept the new tables out were undone since.
+            let settled = tab.disk_conflict && !has_unsaved_cells(tab);
             let Some(view) = tab.sheet.as_mut().filter(|s| s.kind == SheetKind::Program) else {
                 continue;
             };
             let place = view.sqlite_pages.get(view.current_sheet).cloned();
             if let (Some(program), Some(path), Some(place)) =
                 (view.program.as_mut(), &tab.path, place)
-                && std::mem::take(&mut program.stale)
+                && (std::mem::take(&mut program.stale) || (program.behind && settled))
             {
+                tab.disk_conflict = false;
                 program.behind = true;
                 let id = next_id();
                 let before = program.waiting.replace(id);
@@ -1081,6 +1085,11 @@ impl App {
             self.ask_viewer(&key, &path, want, id, &approval);
         }
     }
+}
+
+/// Whether `tab` has cells to save, the one being typed into included.
+fn has_unsaved_cells(tab: &Editor) -> bool {
+    tab.sheet.as_ref().is_some_and(|s| s.dirty) || tab.sheet_pending_cell().is_some()
 }
 
 fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {

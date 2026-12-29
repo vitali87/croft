@@ -3696,7 +3696,18 @@ impl Editor {
             && (view.sheets.get(at)).is_some_and(|s| (s.cur_row, s.cur_col) == place.cell);
         if let Some(mut old) = self.sheet.take() {
             // The cell being typed into stays open, unless the reader is taken
-            // elsewhere.
+            // elsewhere or it is not the same cell any more: rows can have moved or
+            // gone.
+            let (row, column) = place.cell;
+            let shown = |view: &crate::sheet::SheetView, sheet: usize| {
+                let data = view.sheets.get(sheet)?;
+                data.rows.get(row)?.get(column)?;
+                Some(data.cell_value(row, column).to_string())
+            };
+            let now = shown(&view, at);
+            let edited = old.cell_edits.contains(&(place.sheet, row, column));
+            let same_cell =
+                same_cell && now.is_some() && (edited || now == shown(&old, place.sheet));
             if same_cell {
                 view.editing = old.editing.take();
             } else {

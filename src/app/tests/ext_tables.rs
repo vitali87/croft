@@ -1155,6 +1155,51 @@ fn an_edit_undone_or_reverted_during_a_save_stays_so() {
     assert_eq!(there, 1, "what was not used is gone");
 }
 
+/// A file that changes while a cell is typed into: what is typed is not put in
+/// whatever cell is there now.
+#[test]
+fn a_changed_file_does_not_move_the_cell_being_typed_into() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    let key = |app: &mut App, code| app.handle_sheet_key(KeyEvent::new(code, KeyModifiers::NONE));
+    let change = |app: &mut App, text: &str| {
+        std::fs::write(&file, text).unwrap();
+        app.reload_open_file_after_external_change();
+        app.drain_table_asks();
+        settle(app);
+    };
+    key(&mut app, KeyCode::Char('x'));
+    change(&mut app, "zero\none\ntwo\n");
+    assert!(app.status.contains("changed on disk"), "{}", app.status);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    key(&mut app, KeyCode::Enter);
+    app.save();
+    assert!(app.status.contains("changed on disk"), "{}", app.status);
+    assert!(app.table_asks.is_empty());
+
+    // Without the edit, the new tables come in.
+    assert!(app.editor.undo());
+    app.drain_table_asks();
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["zero", "one"]);
+    assert!(!app.editor.disk_conflict);
+
+    // An editor that was only opened closes with its cell.
+    select_row(&mut app, 0);
+    key(&mut app, KeyCode::F(2));
+    change(&mut app, "");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.editor.dirty);
+    change(&mut app, "a\nb\n");
+    key(&mut app, KeyCode::F(2));
+    change(&mut app, "b\nc\n");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.editor.dirty);
+    assert_eq!(shown(&app).1, ["b", "c"]);
+}
+
 /// A file that something else wrote is not overwritten without asking, whether it
 /// changed before the save or during it.
 #[test]

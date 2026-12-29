@@ -1000,7 +1000,9 @@ impl App {
                     self.status = String::from("This view is read-only");
                     return;
                 }
-                let (r, c) = self.editor.commit_cell().expect("checked");
+                let Some((r, c)) = self.editor.commit_cell() else {
+                    return;
+                };
                 let data = &mut self.editor.sheet.as_mut().expect("checked").sheets[current];
                 data.cur_row = r
                     .saturating_add_signed(next.0 as isize)
