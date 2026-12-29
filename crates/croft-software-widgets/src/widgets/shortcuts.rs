@@ -1714,6 +1714,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd+K Cmd+Shift+X",
+                description: "Update every extension that has a newer version",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Esc",
                 description: "Clear the filter, or leave the view when it is empty",
                 handler: "",

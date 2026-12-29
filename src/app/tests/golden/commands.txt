@@ -254,7 +254,7 @@
 251 | ShowRemote | show_remote | View: Show Remote |  | Cmd+Shift+R | Ctrl+Shift+R |
 252 | ShowExtensions | show_extensions | View: Show Extensions |  | Cmd+Shift+X | Ctrl+Shift+X |
 253 | CompareExtensionsWithVscode | compare_extensions_with_vscode | Extensions: Compare with VS Code |  |  |  |
-254 | UpdateExtensions | update_extensions | Extensions: Update All |  |  |  |
+254 | UpdateExtensions | update_extensions | Extensions: Update All |  | Cmd+K Cmd+Shift+X | Ctrl+K Ctrl+Shift+X |
 255 | ShowTesting | show_testing | View: Show Testing |  | Cmd+K B | Ctrl+K B |
 256 | ShowCodeQL | show_codeql | View: Show CodeQL |  |  |  | codeql
 257 | CodeqlRunQuery | codeql_run_query | CodeQL: Run Query on Selected Database |  |  |  | codeql

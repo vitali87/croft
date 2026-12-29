@@ -389,7 +389,7 @@ impl App {
     }
 
     /// Extensions: Update All.
-    fn update_extensions(&mut self) {
+    pub(super) fn update_extensions(&mut self) {
         self.refresh_extensions();
         let ids: Vec<String> = self.ext_updates.keys().cloned().collect();
         self.set_sidebar_view(SidebarView::Extensions);

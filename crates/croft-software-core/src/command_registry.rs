@@ -1486,7 +1486,7 @@ commands! {
     UpdateExtensions {
         id: "update_extensions",
         title: "Extensions: Update All",
-        hint: "",
+        hint: "Cmd+K Cmd+Shift+X",
     }
     ShowTesting {
         id: "show_testing",
