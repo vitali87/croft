@@ -16597,6 +16597,7 @@ fn expand_selection_lsp_chains_and_textual_fallback() {
 fn expand_selection_by_ranges_in_bytes() {
     let mut e = editor_with("é alpha βeta\ngamma");
     e.cursor_col = 9;
+    assert_eq!(e.selections_in_bytes(), [(11, 11)]);
     e.validate_expand_stacks();
     e.install_selection_ranges(&[vec![
         (9, 14),
@@ -16617,6 +16618,7 @@ fn expand_selection_by_ranges_in_bytes() {
         assert_eq!(e.selection.unwrap().normalised(), want);
     }
     assert!(!e.expand_selection_from_stack());
+    assert_eq!(e.selections_in_bytes(), [(0, 20)]);
 
     // As deep as a long line can nest.
     let deep = 20_000;

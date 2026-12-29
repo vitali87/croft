@@ -351,7 +351,7 @@ impl Editor {
 
     /// Every cursor's current selection, primary first — a zero-area
     /// selection at the caret when nothing is selected.
-    pub(super) fn cursor_selections(&self) -> Vec<EditorSelection> {
+    pub fn cursor_selections(&self) -> Vec<EditorSelection> {
         let primary = self
             .selection
             .unwrap_or_else(|| EditorSelection::new(self.cursor_row, self.cursor_col));
@@ -475,10 +475,7 @@ impl Editor {
     /// `\n`-joined text, as an extension's program gives them (#3095).
     pub fn install_selection_ranges(&mut self, chains: &[Vec<(usize, usize)>]) {
         self.validate_expand_stacks();
-        let mut starts = vec![0];
-        for line in &self.lines {
-            starts.push(starts[starts.len() - 1] + line.len() + 1);
-        }
+        let starts = self.line_starts();
         // In their order in the text, so that a line is read once however many
         // ends of ranges it holds.
         let ends = chains
@@ -517,12 +514,27 @@ impl Editor {
 
     /// What every cursor has selected, as bytes of the `\n`-joined text.
     pub fn selections_in_bytes(&self) -> Vec<(usize, usize)> {
+        let starts = self.line_starts();
+        let place = |(row, col): (usize, usize)| match self.lines.get(row) {
+            Some(line) => starts[row] + char_byte(line, col.min(line.chars().count())),
+            None => starts[self.lines.len()].saturating_sub(1),
+        };
         let selections = self.cursor_selections().into_iter();
         let bytes = selections.map(|s| {
             let (start, end) = s.normalised();
-            (self.char_pos_to_byte(start), self.char_pos_to_byte(end))
+            (place(start), place(end))
         });
         bytes.collect()
+    }
+
+    /// Where each line starts in the `\n`-joined text, and where one after the
+    /// last would.
+    fn line_starts(&self) -> Vec<usize> {
+        let mut starts = vec![0];
+        for line in &self.lines {
+            starts.push(starts[starts.len() - 1] + line.len() + 1);
+        }
+        starts
     }
 
     fn push_expand_steps(&mut self, chains: Vec<Vec<EditorSelection>>) {

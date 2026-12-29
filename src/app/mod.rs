@@ -187,8 +187,8 @@ struct PendingSelectionRanges {
     path: PathBuf,
     seq: u64,
     presses: usize,
-    /// What was selected when asking, as bytes of the text.
-    selections: Vec<(usize, usize)>,
+    /// What was selected when asking.
+    selections: Vec<crate::widgets::editor::EditorSelection>,
     /// Where the answer comes from when it is an extension's program that was
     /// asked (#3095) and not a language server.
     program: Option<crate::jobs::Job<Option<crate::ext_proto::Around>>>,
