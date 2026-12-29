@@ -25,6 +25,10 @@ const MARGIN: f32 = 2.0;
 /// How far apart lines are, in font sizes, when the font does not say.
 const LINE_HEIGHT: f32 = 1.2;
 
+/// `resize` first makes a picture as wide as the original and as high as the
+/// result, 16 bytes a pixel; one of more pixels than this is not made.
+const SMOOTHED: usize = 16 << 20;
+
 /// A picture of one character, placed from its cell's corner.
 struct Glyph {
     x: i32,
@@ -557,9 +561,12 @@ impl Painter {
     /// The part of a picture that is over `row`.
     fn picture(&mut self, p: &Picture, row: usize, top: usize) {
         let (w, h) = (p.cols * self.cell_w, p.rows * self.cell_h);
-        // A program may ask for any size. No copy is made of one larger than
-        // the window, only the pixels that show are looked up.
-        let fits = w <= self.width && h <= self.height;
+        // A program may ask for any size, of a picture of any shape. No copy is
+        // made of one larger than the window or one that takes too much on the
+        // way, only the pixels that show are looked up.
+        let fits = w <= self.width
+            && h <= self.height
+            && (p.image.width() as usize).saturating_mul(h) <= SMOOTHED;
         let image = if fits && p.image.dimensions() != (w as u32, h as u32) {
             self.scaled
                 .entry((p.stamp, w as u32, h as u32))
@@ -757,17 +764,22 @@ mod tests {
         assert_ne!(shown.colors(&pixels, 1, 1), [0x090807]);
     }
 
-    /// However large a program wants its picture, no copy of it is larger
-    /// than the window.
+    /// However large a program wants its picture, and whatever the picture's
+    /// own shape, no large copy of it is made.
     #[test]
-    fn a_picture_of_any_size_is_cut_at_the_window() {
+    fn a_picture_of_any_size_needs_little_memory() {
         use base64::Engine as _;
-        let mut png = std::io::Cursor::new(Vec::new());
-        RgbaImage::from_fn(2, 1, |x, _| image::Rgba([9, 8, 7 + x as u8, 255]))
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let png = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        // The left half in one color, the right half in another.
+        let halves = |width: u32| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            let color = |x| image::Rgba([9, 8, if x < width / 2 { 7 } else { 8 }, 255]);
+            RgbaImage::from_fn(width, 1, |x, _| color(x))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        };
         let mut shown = Shown::new();
+        let png = halves(2);
         for (cols, rows) in [(65535, 65535), (12, 1)] {
             let put = format!("Ga=T,f=100,i=1,p=1,c={cols},r={rows};{png}");
             shown.screen.pictures.command(put.as_bytes(), (0, 0));
@@ -779,6 +791,19 @@ mod tests {
         assert_eq!(shown.colors(&pixels, 5, 0), [0x090807]);
         assert_eq!(shown.colors(&pixels, 6, 0), [0x090808]);
         assert!(shown.painter.scaled.is_empty());
+
+        // It fits the window, but smoothing it would take 700 MB.
+        let put = format!("Ga=T,f=100,i=1,p=1,c=8,r=3;{}", halves(1_000_000));
+        shown.screen.pictures.command(put.as_bytes(), (0, 0));
+        let pixels = shown.paint();
+        assert_eq!(shown.colors(&pixels, 3, 2), [0x090807]);
+        assert_eq!(shown.colors(&pixels, 4, 0), [0x090808]);
+        assert!(shown.painter.scaled.is_empty());
+        // One of a usual shape is still smoothed.
+        let put = format!("Ga=T,f=100,i=1,p=1,c=8,r=3;{png}");
+        shown.screen.pictures.command(put.as_bytes(), (0, 0));
+        shown.paint();
+        assert_eq!(shown.painter.scaled.len(), 1);
     }
 
     /// Half a frame is never drawn.
