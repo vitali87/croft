@@ -71,6 +71,8 @@ pub struct Compound {
     /// a `.vscode` compound to a `.croft` config of that name would debug a
     /// different program than the compound was written against.
     pub source: &'static str,
+    /// The declaring folder, or the primary root for workspace launches.
+    pub root: Option<PathBuf>,
     /// `stopAll: true` (#567): one member ending stops the whole set. VS
     /// Code's default, `false`, lets the siblings keep running.
     pub stop_all: bool,
@@ -87,10 +89,17 @@ pub struct Compound {
 /// Entries without a `name` or a non-empty `configurations` list are skipped —
 /// VS Code refuses to run those too, and an empty compound would present as a
 /// picker row that does nothing.
+#[cfg(test)]
 pub fn parse_compounds(text: &str, source: &'static str) -> Vec<Compound> {
     let Ok(v) = serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(text)) else {
         return Vec::new();
     };
+    compounds_from_value(&v, source)
+}
+
+/// Parse the same launch object whether it came from a folder file or
+/// an explicitly opened workspace.
+pub(super) fn compounds_from_value(v: &Value, source: &'static str) -> Vec<Compound> {
     let Some(Value::Array(list)) = v.get("compounds") else {
         return Vec::new();
     };
@@ -209,6 +218,7 @@ pub fn parse_compounds(text: &str, source: &'static str) -> Vec<Compound> {
                 configurations,
                 folders,
                 source,
+                root: None,
                 pre_launch_task,
                 presentation,
                 unsupported_keys,
@@ -241,7 +251,7 @@ pub fn resolve_compound(
         .enumerate()
         .map(|(i, want)| {
             if let Some(folder) = compound.folders.get(i).cloned().flatten() {
-                let root = folder_root(folders, &folder).ok_or_else(|| {
+                let root = folder_root(folders, &folder)?.ok_or_else(|| {
                     format!(
                         "compound \"{}\" names folder \"{folder}\", which is not a folder of this workspace",
                         compound.name
@@ -265,6 +275,20 @@ pub fn resolve_compound(
             // may run a different program under a different adapter. Falling
             // back to any file keeps a compound working when its members live
             // in the sibling file.
+            if compound.source == WORKSPACE_LAUNCH {
+                // Same-file entries win. Otherwise a bare name can refer
+                // to a single folder, never whichever duplicate sorts first.
+                let mut named = configs.iter().filter(|c| &c.name == want);
+                if let Some(local) = named.clone().find(|c| c.source == WORKSPACE_LAUNCH) {
+                    return Ok(local.clone());
+                }
+                if named.nth(1).is_some() {
+                    return Err(format!(
+                        "compound \"{}\" names \"{want}\" in several folders. Specify a folder for this member.",
+                        compound.name
+                    ));
+                }
+            }
             configs
                 .iter()
                 .find(|c| &c.name == want && c.source == compound.source)

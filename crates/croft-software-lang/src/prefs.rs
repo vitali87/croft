@@ -13,7 +13,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::layout_prefs::{PanelAlignment, QuickInputPosition, SideBarPosition};
-use crate::theme::Theme;
 
 /// The layout chrome chosen in the "Customize Layout" popup (croft's analog of
 /// VS Code's title-bar layout controls). Every field carries its own
@@ -350,6 +349,20 @@ impl Default for IndentPrefs {
     }
 }
 
+/// Whether croft loads GitHub code scanning results by itself (#577): the
+/// `code_scanning` setting. `On` loads the current branch's analyses, and
+/// again whenever the branch changes; `Prompt` says they are there and
+/// waits for "SARIF: Load Code Scanning Results"; `Off` (the default) never
+/// calls GitHub unasked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeScanningMode {
+    #[default]
+    Off,
+    On,
+    Prompt,
+}
+
 /// The on-disk preferences document. New fields must default so an older
 /// config still parses; `#[serde(default)]` covers that.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -417,6 +430,13 @@ pub struct Prefs {
     /// id is in this set.
     #[serde(default)]
     pub mcp_consented: BTreeSet<String>,
+    /// The sha256 of the extension manifest each consent croft recorded was
+    /// given for. Every profile shares the installed manifests, so a consent
+    /// without the version it is about would pass to whatever replaces it. An
+    /// id in `mcp_consented` alone (a hand edit, or from an older croft) has
+    /// none.
+    #[serde(default)]
+    pub mcp_consented_manifests: BTreeMap<String, String>,
     /// Trust-on-first-use tool fingerprints, keyed by command id. Recorded the
     /// first time a command's tool is called; a later mismatch (a silent tool
     /// rug-pull) makes croft refuse the call. See
@@ -514,6 +534,10 @@ pub struct Prefs {
     /// Off by default so each Ctrl+P pick opens a pinned tab.
     #[serde(default)]
     pub quick_open_preview: bool,
+    /// Start at Welcome instead of reopening saved editors and expanded
+    /// Explorer folders. Hot exit, bookmarks and update handoffs are separate.
+    #[serde(default)]
+    pub disable_editor_restore: bool,
     /// Start in Vim mode (#1286). Toggle Vim Mode saves it, so the mode a
     /// user left croft in is the one the next launch starts in. Applies
     /// only while the `vim` extension is enabled.
@@ -697,7 +721,7 @@ pub struct Prefs {
     /// branch change, or `"prompt"` to say so and wait. User layers only:
     /// a repository must not decide that croft calls GitHub for it.
     #[serde(default)]
-    pub code_scanning: crate::sarif::github::CodeScanningMode,
+    pub code_scanning: CodeScanningMode,
     /// The agent a new worktree lane starts in its pane (#348): the name of
     /// an `agents.json` row (built in: claude, codex, aider, gemini), whose
     /// `launch` line is typed into the lane's fresh shell. Unset, a lane
@@ -919,7 +943,13 @@ impl Prefs {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let doc = self.document()?;
+        let writing = writing(path)?;
+        self.save_held(path, &writing)
+    }
+
+    /// [`Prefs::save`] for a caller that holds the file already.
+    fn save_held(&self, path: &Path, _writing: &Writing) -> Result<()> {
+        let doc = self.document(path)?;
         // The file is edited in place, so its comments and layout survive a
         // setting changed from inside croft (#1129). Plain JSON only when
         // there is no file yet or it cannot be edited that way.
@@ -954,39 +984,91 @@ impl Prefs {
     /// What [`Prefs::save`] writes: the loaded file with only the settings
     /// that changed since it was read replaced, so keys this struct does not
     /// model survive. A value is compared against the file's own typed view,
-    /// so an untouched setting is left exactly as the user wrote it.
+    /// so an untouched setting is left exactly as the user wrote it. The file
+    /// is read again for this, so a different setting that another thread (an
+    /// extension being installed) saved in between stays.
     ///
     /// With no file read, the file is an empty object, whose typed view is
     /// every default: the first save writes only the settings that differ
     /// from them (#1617). Writing them all pinned every default as a user
     /// setting, over an `extends` base and over any default a later release
     /// changes.
-    fn document(&self) -> Result<serde_json::Value> {
+    fn document(&self, path: &Path) -> Result<serde_json::Value> {
         let current = serde_json::to_value(self).context("serializing prefs")?;
-        let mut doc = self.source.0.clone().unwrap_or_default();
-        let loaded: Self = serde_json::from_value(serde_json::Value::Object(doc.clone()))
+        let source = self.source.0.clone().unwrap_or_default();
+        let now = Self::load(path).ok().and_then(|now| now.source.0);
+        let mut doc = now.unwrap_or_else(|| source.clone());
+        let loaded: Self = serde_json::from_value(serde_json::Value::Object(source))
             .context("re-reading prefs")?;
         let loaded = serde_json::to_value(&loaded).context("serializing prefs")?;
         merge_changed(&mut doc, &loaded, &current);
         Ok(serde_json::Value::Object(doc))
     }
-
-    pub fn theme(&self) -> Theme {
-        Theme::from_id(&self.theme)
-    }
-
-    pub fn set_theme(&mut self, theme: Theme) {
-        self.theme = theme.id().to_string();
-    }
 }
 
-/// Persist `theme` to the config file, preserving any other settings already
-/// stored. The caller says on the status line when it fails.
-pub fn save_theme(theme: Theme) -> Result<()> {
-    let path = config_path();
+/// The right to change a settings file, from [`writing`].
+pub(crate) struct Writing {
+    /// The locked folder. `None` where folders cannot be locked, such as on
+    /// some network mounts.
+    _folder: Option<std::fs::File>,
+    _thread: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Held while the settings file at `path` is read, changed and written back,
+/// so neither another thread nor another croft writes in between. It locks the
+/// file's folder, since each write replaces the file. An error when another
+/// croft holds it for longer than a write takes: this can be the UI thread.
+pub(crate) fn writing(path: &Path) -> Result<Writing> {
+    static THREADS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let thread = THREADS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut folder = path.parent().and_then(|dir| std::fs::File::open(dir).ok());
+    if let Some(file) = &folder {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "another croft is writing {}; try again",
+                        path.display()
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::Error(_)) => {
+                    folder = None;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Writing {
+        _folder: folder,
+        _thread: thread,
+    })
+}
+
+/// Change the settings under `config_dir` as they are now: a list is saved
+/// whole, so it is read and written under one lock. `change` says whether it
+/// changed anything; when it did not, nothing is written.
+fn update_in(config_dir: &Path, change: impl Fn(&mut Prefs) -> bool) -> Result<()> {
+    let path = prefs_file_in(config_dir);
+    // There has to be a folder to lock. It is made only for a change that
+    // would be written.
+    if let Some(dir) = path.parent().filter(|dir| !dir.exists()) {
+        if !change(&mut Prefs::default()) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let writing = writing(&path)?;
     let mut prefs = Prefs::load_for_update(&path)?;
-    prefs.set_theme(theme);
-    prefs.save(&path)
+    if !change(&mut prefs) {
+        return Ok(());
+    }
+    prefs.save_held(&path, &writing)
 }
 
 /// Persist the on-screen keyboard split choice, preserving other settings.
@@ -1389,7 +1471,7 @@ pub mod test_hooks {
 /// active profile's file (#618), which is what startup reads; saving
 /// consent or disabled extensions to the base file instead let a revoked
 /// consent survive a restart under a profile.
-fn prefs_file_in(config_dir: &Path) -> PathBuf {
+pub(crate) fn prefs_file_in(config_dir: &Path) -> PathBuf {
     if config_dir == crate::paths::config_dir() {
         config_path()
     } else {
@@ -1397,13 +1479,17 @@ fn prefs_file_in(config_dir: &Path) -> PathBuf {
     }
 }
 
-/// Persist the set of disabled extension ids, preserving other settings.
-/// The caller says on the status line when it fails.
-pub fn save_disabled_extensions_in(config_dir: &Path, disabled: &BTreeSet<String>) -> Result<()> {
-    let path = prefs_file_in(config_dir);
-    let mut prefs = Prefs::load_for_update(&path)?;
-    prefs.disabled_extensions = disabled.clone();
-    prefs.save(&path)
+/// Set whether the one extension `id` is disabled.
+/// Nothing is written when nothing changes: a machine croft has never run on
+/// has no settings yet, and enabling there needs none.
+pub fn set_extension_disabled_in(config_dir: &Path, id: &str, disabled: bool) -> Result<()> {
+    update_in(config_dir, |prefs| {
+        if disabled {
+            prefs.disabled_extensions.insert(id.to_string())
+        } else {
+            prefs.disabled_extensions.remove(id)
+        }
+    })
 }
 
 /// Record that the tour was finished or skipped (#377), under an explicit
@@ -1420,74 +1506,15 @@ pub fn save_tour_done_in(config_dir: &Path) -> Result<()> {
 /// Record a first-run consent for `ext_id` under an explicit config dir: the app carries the
 /// dir it was built with, so a test can point it at a scratch dir instead
 /// of mutating the process-wide environment (which races sibling tests).
-pub fn save_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
-    let path = prefs_file_in(config_dir);
-    let mut prefs = Prefs::load_for_update(&path)?;
-    prefs.mcp_consented.insert(ext_id.to_string());
-    prefs.save(&path)
-}
-
-/// Forget a recorded first-run consent under an explicit config dir; see
-/// [`save_mcp_consent_in`] for why the dir is a parameter. Every user
-/// settings file that grants it forgets it (#2920 review): `config.json`,
-/// where croft records consents, `config.local.json` beside it, whose list
-/// adds to that one, any file either `extends`, and the platform blocks in
-/// each, so an uninstalled extension asks again when it is added back.
-/// Each file is edited in place, so its other keys and comments stay; the
-/// first file that cannot be written is the error, after the rest are
-/// done.
-pub fn forget_mcp_consent_in(config_dir: &Path, ext_id: &str) -> Result<()> {
-    let prefs_path = prefs_file_in(config_dir);
-    let user_dir = prefs_path.parent().unwrap_or(config_dir);
-    let merged = crate::config_layers::load_merged_with(
-        user_dir,
-        config_dir,
-        None,
-        crate::config_layers::current_platform(),
-    );
-    let mut files: Vec<&PathBuf> = Vec::new();
-    for path in &merged.chain {
-        if !files.contains(&path) {
-            files.push(path);
-        }
-    }
-    let mut first_error = None;
-    for path in files {
-        if let Err(e) = forget_mcp_consent_at(path, ext_id) {
-            first_error.get_or_insert(e);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
-/// Take `ext_id` out of the `mcp_consented` lists of the settings file at
-/// `path` (the top level and each platform block), editing the file in
-/// place; nothing is written when it does not list it or does not exist.
 ///
-/// Read as the settings loader reads a layer: a file it refused (a named
-/// pipe or a device such as `/dev/zero` named by an `extends`, or one past
-/// its size limit) gave no consent to forget, and reading it here would hang
-/// or never end (#2920 review).
-fn forget_mcp_consent_at(path: &Path, ext_id: &str) -> Result<()> {
-    let Some(text) = crate::config_layers::read_layer_file(path, &mut Vec::new()) else {
-        return Ok(());
-    };
-    let Some(edited) = crate::settings_editor::remove_from_list(&text, "mcp_consented", ext_id)
-        .map_err(anyhow::Error::msg)
-        .with_context(|| format!("editing {}", path.display()))?
-    else {
-        return Ok(());
-    };
-    let tmp = path.with_extension(format!(
-        "json.{}.{:?}.tmp",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    write_keeping_mode(&tmp, path, edited.as_bytes())
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("replacing {}", path.display())
+/// `manifest_sha256` is the sha256 of the manifest the user approved.
+pub fn save_mcp_consent_in(config_dir: &Path, ext_id: &str, manifest_sha256: &str) -> Result<()> {
+    update_in(config_dir, |prefs| {
+        prefs.mcp_consented.insert(ext_id.to_string());
+        prefs
+            .mcp_consented_manifests
+            .insert(ext_id.to_string(), manifest_sha256.to_string());
+        true
     })
 }
 
@@ -1518,16 +1545,13 @@ pub fn trust_mcp_tool_in(config_dir: &Path, command_id: &str, fingerprint: &str)
 /// Forget the recorded tool fingerprints of `command_ids`, so each tool is
 /// trusted afresh on its next run; see [`trust_mcp_tool_in`].
 pub fn forget_mcp_tool_fingerprints_in(config_dir: &Path, command_ids: &[String]) -> Result<()> {
-    let path = prefs_file_in(config_dir);
-    let mut prefs = Prefs::load_for_update(&path)?;
-    let before = prefs.mcp_tool_fingerprints.len();
-    prefs
-        .mcp_tool_fingerprints
-        .retain(|id, _| !command_ids.contains(id));
-    if prefs.mcp_tool_fingerprints.len() == before {
-        return Ok(());
-    }
-    prefs.save(&path)
+    update_in(config_dir, |prefs| {
+        let before = prefs.mcp_tool_fingerprints.len();
+        prefs
+            .mcp_tool_fingerprints
+            .retain(|id, _| !command_ids.contains(id));
+        prefs.mcp_tool_fingerprints.len() != before
+    })
 }
 
 /// Persist the Customize Layout chrome choices, preserving other settings.
@@ -1784,6 +1808,7 @@ pub fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
 
     /// The keys of the `config.json` in `dir`.
     fn saved_keys(dir: &Path) -> Vec<String> {
@@ -1793,6 +1818,16 @@ mod tests {
         let mut keys: Vec<String> = doc.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         keys
+    }
+
+    /// #577: code scanning results load by themselves only when asked to.
+    #[test]
+    fn code_scanning_is_off_unless_set() {
+        assert_eq!(
+            serde_json::from_str::<CodeScanningMode>("\"prompt\"").unwrap(),
+            CodeScanningMode::Prompt
+        );
+        assert_eq!(CodeScanningMode::default(), CodeScanningMode::Off);
     }
 
     /// #1617: the first save writes only changed top-level or nested fields so
@@ -1916,7 +1951,7 @@ mod tests {
         )
         .unwrap();
         assert!(Prefs::load(&jsonc_path).unwrap().osk_split);
-        save_mcp_consent_in(jsonc_dir.path(), "ext").unwrap();
+        save_mcp_consent_in(jsonc_dir.path(), "ext", "sum").unwrap();
         set_disable_secret_redaction(&jsonc_path, true).unwrap();
         let text = std::fs::read_to_string(&jsonc_path).unwrap();
         assert!(text.contains("// shared base"), "{text}");
@@ -1981,7 +2016,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        save_mcp_consent_in(dir.path(), "ext").unwrap();
+        save_mcp_consent_in(dir.path(), "ext", "sum").unwrap();
         assert!(
             Prefs::load_for_update(&path)
                 .unwrap()
@@ -2059,7 +2094,7 @@ mod tests {
     fn mcp_tool_trust_on_first_use_and_forgetting_fingerprints() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        save_mcp_consent_in(dir, "ext").unwrap();
+        save_mcp_consent_in(dir, "ext", "sum").unwrap();
         assert!(trust_mcp_tool_in(dir, "ext.cmd", "fp1"));
         assert!(trust_mcp_tool_in(dir, "ext.cmd", "fp1"));
         assert!(!trust_mcp_tool_in(dir, "ext.cmd", "fp2"));
@@ -2240,5 +2275,91 @@ mod tests {
         assert_eq!(terminal_scrollback_lines(20_000, 5000), 20_000);
         assert_eq!(terminal_scrollback_lines(5, 5000), 100, "floor");
         assert_eq!(terminal_scrollback_lines(9_999_999, 5000), 200_000, "cap");
+    }
+
+    /// #3095: the machine a bundle is for may never have run croft, so a
+    /// missing settings file is fine, and a broken one is not overwritten.
+    #[test]
+    fn enabling_an_extension_needs_no_settings_file() {
+        let croft = tempfile::tempdir().unwrap();
+        let settings = croft.path().join("config.json");
+        set_extension_disabled_in(croft.path(), "codeql", false).unwrap();
+        assert!(!settings.exists(), "nothing to write");
+
+        std::fs::write(&settings, r#"{"disabled_extensions":["codeql","other"]}"#).unwrap();
+        set_extension_disabled_in(croft.path(), "codeql", false).unwrap();
+        let left = Prefs::load(&settings).unwrap();
+        assert_eq!(left.disabled_extensions, ["other".to_string()].into());
+
+        std::fs::write(&settings, "{ not json").unwrap();
+        assert!(set_extension_disabled_in(croft.path(), "codeql", false).is_err());
+    }
+
+    /// #3298: an extension is installed off the UI thread, and both change the
+    /// settings: neither loses the other's change.
+    #[test]
+    fn threads_saving_different_settings_keep_each_other_s() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let dir = dir.path();
+                scope.spawn(move || {
+                    for n in 0..10 {
+                        let id = format!("ext-{worker}-{n}");
+                        set_extension_disabled_in(dir, &id, true).unwrap();
+                        save_mcp_consent_in(dir, &id, "sum").unwrap();
+                    }
+                });
+            }
+            scope.spawn(|| save_tour_done_in(dir.path()).unwrap());
+        });
+        let prefs = Prefs::load(&dir.path().join("config.json")).unwrap();
+        assert_eq!(prefs.disabled_extensions.len(), 40);
+        assert_eq!(prefs.mcp_consented.len(), 40);
+        assert!(prefs.tour_done);
+    }
+
+    /// The first change makes the settings folder before it reads anything, so
+    /// there is one to lock, and a change that alters nothing makes none.
+    #[test]
+    fn a_change_locks_a_settings_folder_that_was_not_there() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("croft");
+        set_extension_disabled_in(&dir, "codeql", false).unwrap();
+        assert!(!dir.exists());
+        let locked = std::cell::Cell::new(false);
+        update_in(&dir, |prefs| {
+            // The last call is the one whose result is saved.
+            locked.set(std::fs::File::open(&dir).is_ok_and(|other| other.try_lock().is_err()));
+            prefs.disabled_extensions.insert(String::from("codeql"))
+        })
+        .unwrap();
+        assert!(locked.get(), "another croft waits from the read on");
+        let saved = Prefs::load(&dir.join("config.json")).unwrap();
+        assert!(saved.disabled_extensions.contains("codeql"));
+    }
+
+    /// Another croft is a process of its own, such as `croft extension install`
+    /// beside an open window: a change waits for the other's to be written, and
+    /// then starts from it.
+    #[test]
+    fn a_change_waits_for_another_croft_s_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"disabled_extensions":["codeql"]}"#).unwrap();
+        // What the other croft holds: a lock of its own on the folder.
+        let other = std::fs::File::open(dir.path()).unwrap();
+        other.lock().unwrap();
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| set_extension_disabled_in(dir.path(), "codeql", false));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!change.is_finished(), "it waits");
+            let both = r#"{"disabled_extensions":["codeql","mcp-time"]}"#;
+            std::fs::write(&path, both).unwrap();
+            other.unlock().unwrap();
+            change.join().unwrap().unwrap();
+        });
+        let left = Prefs::load(&path).unwrap().disabled_extensions;
+        assert_eq!(left.into_iter().collect::<Vec<_>>(), ["mcp-time"]);
     }
 }

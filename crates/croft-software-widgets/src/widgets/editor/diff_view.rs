@@ -810,18 +810,7 @@ pub(super) fn render_diff(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| diff.left_path.display().to_string());
-    let right_is_real = diff.right_path != std::path::Path::new("/dev/null")
-        && !diff.right_path.as_os_str().is_empty();
-    let right_name = if right_is_real {
-        Some(
-            diff.right_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| diff.right_path.display().to_string()),
-        )
-    } else {
-        None
-    };
+    let right_name = diff.right_name();
     // Two columns split exactly down the middle. Each column has a small
     // line-number gutter on its left and a 1-cell sign column showing
     // -, +, or space.
@@ -899,7 +888,13 @@ pub(super) fn render_diff(
             buf[(x, inner.y)].set_style(head_style);
             buf[(x, inner.y)].set_symbol(" ");
         }
-        buf.set_string(inner.x, inner.y, &header, head_style);
+        buf.set_stringn(
+            inner.x,
+            inner.y,
+            &header,
+            usize::from(inner.width),
+            head_style,
+        );
         paint_diff_nav_arrows(inner, head_bg, buf)
     };
 
@@ -1241,6 +1236,17 @@ pub(super) fn render_diff(
         if r_right_idx.is_none() {
             paint_diff_filler(buf, r_x, inner.right(), y, &inks);
         }
+        // Two last lines that read the same but differ in their newline: say
+        // which one has none, as `git diff` does (#3316).
+        let (l_no_nl, r_no_nl) = diff.no_final_newline_at(l_left_idx, r_right_idx);
+        for (missing, x, w, cell_bg, text) in [
+            (l_no_nl, l_text_x, l_text_w, l_cell_bg, &l_text),
+            (r_no_nl, r_text_x, r_text_w, r_cell_bg, &r_text),
+        ] {
+            if missing {
+                paint_no_final_newline(buf, (x, y), w, text, diff.scroll_x, gutter_fg, cell_bg);
+            }
+        }
 
         // Inline-find highlight: overpaint every occurrence of the needle
         // on top of the text just laid down, lighting the active match in
@@ -1373,10 +1379,11 @@ pub(super) fn render_diff(
             " {visible_first}–{visible_last} of {total}  ·  ↑/↓ PgUp/PgDn  ·  ‹/› click arrows or F7 for next/prev change "
         )
     };
-    buf.set_string(
+    buf.set_stringn(
         inner.x,
         status_y,
         &status,
+        usize::from(inner.width),
         Style::default()
             .fg(theme.ui(Color::Gray))
             .bg(theme.ui(Color::Rgb(0x14, 0x18, 0x22))),
@@ -1658,7 +1665,13 @@ pub(super) fn render_unified_deletion(
             buf[(x, inner.y)].set_style(head_style);
             buf[(x, inner.y)].set_symbol(" ");
         }
-        buf.set_string(inner.x, inner.y, &header, head_style);
+        buf.set_stringn(
+            inner.x,
+            inner.y,
+            &header,
+            usize::from(inner.width),
+            head_style,
+        );
         paint_diff_nav_arrows(inner, theme.ui(Color::Rgb(0x6b, 0x1f, 0x1f)), buf)
     };
 
@@ -1779,10 +1792,11 @@ pub(super) fn render_unified_deletion(
     let status = format!(
         " {visible_first}\u{2013}{visible_last} of {total}  \u{00b7}  every line removed at HEAD  \u{00b7}  \u{2191}/\u{2193} PgUp/PgDn to scroll "
     );
-    buf.set_string(
+    buf.set_stringn(
         inner.x,
         status_y,
         &status,
+        usize::from(inner.width),
         Style::default()
             .fg(theme.ui(Color::Gray))
             .bg(theme.ui(Color::Rgb(0x14, 0x18, 0x22))),
@@ -2047,4 +2061,28 @@ pub(super) fn paint_accept_chips(
         spans.push((i, x..x + w));
     }
     spans
+}
+
+/// "No newline at end of file" after the last line of the one side of a diff
+/// that has none (#3316). Where the line leaves no room for it, it takes the
+/// column's end, and scrolling sideways shows the text under it.
+fn paint_no_final_newline(
+    buf: &mut Buffer,
+    (x, y): (u16, u16),
+    width: u16,
+    text: &str,
+    scroll_x: usize,
+    fg: Color,
+    bg: Color,
+) {
+    const NOTE: &str = " \u{2205} no newline at end of file";
+    let note_w = unicode_width::UnicodeWidthStr::width(NOTE) as u16;
+    let shown = clip_pad_cells(text, scroll_x, usize::from(width));
+    let text_w = unicode_width::UnicodeWidthStr::width(shown.trim_end()) as u16;
+    let at = text_w.min(width.saturating_sub(note_w));
+    let style = Style::default()
+        .fg(fg)
+        .bg(bg)
+        .add_modifier(Modifier::ITALIC);
+    buf.set_stringn(x + at, y, NOTE, usize::from(width - at), style);
 }

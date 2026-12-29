@@ -16,6 +16,7 @@ mod diff_merge;
 mod editing;
 mod editor_view;
 mod explorer;
+mod ext_tables;
 mod extensions;
 mod files;
 #[cfg(target_os = "linux")]
@@ -53,6 +54,21 @@ mod updates;
 mod viewers;
 mod vim;
 mod welcome;
+
+impl App {
+    /// A workspace change is now a request. Drive the production drain
+    /// before asserting on its resulting tree, terminals and other fan-out.
+    fn settle_workspace_load(&mut self) {
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "workspace load",
+            || {
+                self.poll_workspace_load();
+                self.workspace_load.is_none()
+            },
+        );
+    }
+}
 
 /// Every `.rs` file under `dir`, at any depth, in sorted path order. Hidden
 /// entries are skipped: an editor's lock file such as `.#mod.rs` is a link
@@ -219,6 +235,7 @@ fn key_predicates() -> Vec<(&'static str, KeyPredicate)> {
         is_terminal_find_key,
         is_editor_replace_key,
         is_file_finder_key,
+        is_open_recent_key,
         is_command_palette_key,
         is_go_to_symbol_key,
         is_focus_breadcrumbs_key,
@@ -928,7 +945,7 @@ fn settle_hot_exit(app: &mut App) {
 
 /// The hot-exit backup files for the workspace `root` under `cache`.
 fn hot_exit_files(cache: &std::path::Path, root: &std::path::Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(crate::hot_exit::workspace_dir(cache, root)) else {
+    let Ok(entries) = std::fs::read_dir(crate::paths::workspace_dir(cache, root)) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries

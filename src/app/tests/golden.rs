@@ -1679,6 +1679,7 @@ const CONFIRM_SCENES: [ConfirmScene; 13] = [
                 op: ScmWrite::Commit,
                 root: root.to_path_buf(),
                 files: vec![root.join("src/main.rs"), root.join("notes.txt")],
+                staged_only: false,
             });
         },
     },

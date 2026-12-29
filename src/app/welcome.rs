@@ -15,6 +15,8 @@ pub(super) struct CachedWelcomeNote {
 pub enum StartAction {
     Command(crate::widgets::command_palette::Command),
     CommandPalette,
+    /// The keyboard help (F1), from the note under the list (#3302).
+    Shortcuts,
 }
 
 /// Backing state for the welcome screen's "IN THIS RELEASE" panel. The
@@ -30,6 +32,8 @@ pub struct WelcomeState {
     start_rows: Vec<(Rect, StartAction)>,
     /// Cached wrapped + inline-styled note lines for the last card inner width.
     wrapped_cache: Option<(u16, Vec<CachedWelcomeNote>)>,
+    /// Whether a terminal may take a shortcut first: not in croft's own window.
+    pub(super) in_a_terminal: bool,
 }
 
 impl WelcomeState {
@@ -38,6 +42,7 @@ impl WelcomeState {
             notes: release_notes().to_vec(),
             start_rows: Vec::new(),
             wrapped_cache: None,
+            in_a_terminal: !super::editor_tabs::in_own_window(),
         }
     }
 

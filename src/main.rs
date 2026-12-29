@@ -13,16 +13,17 @@ pub(crate) use croft_software_core::{alloc_count, test_budget, test_git};
 #[allow(unused_imports)]
 pub(crate) use croft_software_core::{
     asciicast, cell_map, collab, color_depth, command_history, command_registry, deep_link,
-    default_formatter, diff, editorconfig, file_encoding, file_index, git, glob_list, gradient,
-    hot_exit, idle_wait, io_cap, jobs, jsonc, jsonc_edit, keymap, layout_prefs, line_edit, magic,
-    oom, output, packed_lines, paths, permalink, pointer_shape, proc, profiles, program_status,
-    python_env, session, session_host, session_record, session_state, shell_integration, snippets,
-    ssh_hosts, startup_gate, sticky_notes, tex_text, text_edit, workspace,
+    default_formatter, diff, editorconfig, ext_proto, file_encoding, file_index, git, glob_list,
+    gradient, hot_exit, idle_wait, io_cap, jobs, jsonc, jsonc_edit, keymap, layout_prefs,
+    line_edit, magic, oom, output, packed_lines, paths, permalink, pointer_shape, private_file,
+    proc, profiles, program_status, python_env, recent, session, session_host, session_record,
+    session_state, shell_integration, snippets, ssh_hosts, startup_gate, sticky_notes, tex_text,
+    text_edit, workspace,
 };
 #[allow(unused_imports)]
 pub(crate) use croft_software_formats::{
     agent_lane, agents, ansi_backend, archive, clipboard, code_lens, cpp_build, dependencies, docx,
-    emmet, file_ref, fleet, gh, ghostty, gui_path, header_source, hex, history, iterm2,
+    emmet, ext_table, file_ref, fleet, gh, ghostty, gui_path, header_source, hex, history, iterm2,
     iterm2_inline, live_run, macros, media, mem_relief, merge, merge_editor, notebook_kernel, pdf,
     plot, port_detect, pr_review, provenance, quick_select, quickfix, rebase_todo, review_ops,
     review_threads, rewind, sheet, sqlite_view, startup_trace, svg, terminal_session, tour,
@@ -32,12 +33,13 @@ pub(crate) use croft_software_formats::{
 pub(crate) use croft_software_lang::{
     a11y, agent_approval, agent_hook, ansi_text, build_matchers, codeql_ast, codeql_cfg, codeql_db,
     codeql_evallog, codeql_model, codeql_qs, codeql_query, codeql_submit, codeql_variant,
-    collab_agent, config_layers, config_sync, dap, find, guarded_replace, highlight, http_file,
-    i18n, icons, import_vscode, inline_complete, log_view, lsp, markdown, markdown_lint, mcp, net,
-    node, notebook_edit, notifications, outline_syntax, pair, pair_host, prefs, prettier,
-    problem_matchers, remote_prebuilt, sarif, search, search_editor, settings_editor,
-    settings_table, symbol_range, tasks, termux, theme, view_ipc, voice, vscode_extensions,
-    vscode_theme, web, word_suggest, zoxide,
+    collab_agent, config_layers, config_sync, dap, ext_host, ext_manifest, ext_payload, ext_tree,
+    find, guarded_replace, highlight, http_file, i18n, icons, import_vscode, inline_complete,
+    layer_file, log_file, log_view, lsp, markdown, markdown_lint, mcp, net, node, notebook_edit,
+    notifications, outline_syntax, pair, pair_host, prefs, prettier, problem_matchers,
+    remote_prebuilt, sarif, search, search_editor, settings_editor, settings_table, symbol_range,
+    tasks, termux, theme, view_ipc, voice, vscode_extensions, vscode_settings, vscode_theme, web,
+    word_suggest, zoxide,
 };
 #[allow(unused_imports)]
 pub(crate) use croft_software_ts_pack::{cold_pager, ts_pack};
@@ -45,16 +47,19 @@ pub(crate) use croft_software_ts_pack::{cold_pager, ts_pack};
 pub(crate) use croft_software_widgets::{notebook, pane_host, testing, widgets};
 
 mod app;
+mod build_commit;
 mod cli;
 mod cloud;
 mod codeql_cli;
 mod devcontainer;
+mod host_colors;
 mod install_session;
 mod launcher;
 mod marketplace;
+#[cfg(test)]
+mod module_cycles;
 mod release_notes;
 mod remote;
-mod remote_bulk;
 mod remote_connect;
 mod scrubber;
 mod session_cli;

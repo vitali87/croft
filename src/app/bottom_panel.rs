@@ -250,6 +250,27 @@ impl App {
     /// pane's.
     pub(super) const PROJECT_CHECK_ID: u64 = u64::MAX;
 
+    /// The producer id for what the extension program `checker` finds in `path`
+    /// (#3095): in the upper half, where no pane's gets to.
+    pub(super) fn checker_id(checker: &str, path: &Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (checker, path).hash(&mut h);
+        (h.finish() | 1 << 63).min(Self::PROJECT_CHECK_ID - 1)
+    }
+
+    /// Take what the extension `id`'s program found off PROBLEMS.
+    pub(super) fn drop_found_by(&mut self, id: &str) {
+        let theirs: Vec<u64> = (self.build_diag_producers_by_pane.iter())
+            .filter(|(owner, by)| **owner >= 1 << 63 && by.contains_key(id))
+            .map(|(owner, _)| *owner)
+            .filter(|owner| *owner != Self::PROJECT_CHECK_ID)
+            .collect();
+        for owner in theirs {
+            self.install_build_diags(owner, None, Vec::new(), 0);
+        }
+    }
+
     /// The first line with something to say, escapes stripped (#256).
     ///
     /// A checker's failure output is not a tidy single line: npx opens with
@@ -384,6 +405,13 @@ impl App {
     /// when auto-run is allowed (#1105).
     pub(super) fn arm_startup_project_check(&mut self) {
         self.project_check_auto_due = Self::startup_project_check_due(&self.problems_project_scope);
+    }
+
+    /// Look for problems in `path`, which was just saved: with the extensions
+    /// that check such files, and with the check of the whole project.
+    pub(super) fn check_saved_file(&mut self, path: &Path) {
+        self.note_saved_file_for_project_check(path);
+        self.check_with_allowed_programs(path);
     }
 
     /// Schedule a debounced automatic whole-project check after `path` was
@@ -1287,6 +1315,7 @@ impl App {
     /// Servers, instead of keeping the old workspace's rows until a new
     /// server reports (#2896).
     pub(super) fn forget_build_problems(&mut self) {
+        self.forget_checks();
         self.problems.workspace_reported = false;
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();

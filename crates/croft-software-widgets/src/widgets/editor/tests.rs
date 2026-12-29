@@ -12445,6 +12445,38 @@ fn a_crowded_tab_strip_scrolls_and_stops_short_of_the_layout_icons() {
     assert!(visible(&tabs).contains(&11));
 }
 
+/// A preview tab at the end reopened on a file with a longer name keeps its
+/// slot, the active index and the tab count, but its label no longer fits:
+/// the strip scrolls so the active tab is still shown.
+#[test]
+fn a_preview_tab_reopened_on_a_longer_name_stays_in_view() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut tabs = EditorTabs::new();
+    for i in 0..8 {
+        let f = tmp.path().join(format!("file_{i:02}.txt"));
+        std::fs::write(&f, "x\n").unwrap();
+        tabs.open_pinned(&f).unwrap();
+    }
+    let short = tmp.path().join("a.txt");
+    std::fs::write(&short, "x\n").unwrap();
+    tabs.open_preview(&short).unwrap();
+    let long = tmp.path().join("a_longer_preview_name.hpp");
+    std::fs::write(&long, "x\n").unwrap();
+    let area = Rect::new(0, 0, 60, 10);
+    let draw = |tabs: &mut EditorTabs| {
+        tabs.set_tab_reserved_right(9);
+        let mut buf = Buffer::empty(area);
+        ratatui::widgets::Widget::render(&mut *tabs, area, &mut buf);
+    };
+    draw(&mut tabs);
+    let last = tabs.active_index();
+    assert!(tabs.tab_screen_x(last).is_some_and(|(_, w)| w > 0));
+    tabs.open_preview(&long).unwrap();
+    assert_eq!(tabs.active_index(), last);
+    draw(&mut tabs);
+    assert!(tabs.tab_screen_x(last).is_some_and(|(_, w)| w > 0));
+}
+
 /// `cursor_screen_pos` maps inside/scrolled-off positions and handles soft-wrap
 /// edge cases (blank line, EOL, wrap boundary, degenerate zero-width pane clamp).
 #[test]
@@ -16968,6 +17000,64 @@ fn windowed_brackets_keep_offscreen_protection_and_nesting_on_scroll() {
     assert_eq!(e.bracket_match_pair(), pair);
 }
 
+/// An extension's program (#3095) that reads its language as croft reads Rust.
+struct RustColorer(std::sync::Mutex<Vec<Option<(usize, usize)>>>);
+
+impl crate::highlight::Colorer for RustColorer {
+    fn key(&self) -> String {
+        String::from("rust")
+    }
+
+    fn color(
+        &self,
+        _language: &str,
+        text: &str,
+        within: Option<(usize, usize)>,
+    ) -> Option<crate::ext_proto::Highlights> {
+        self.0.lock().unwrap().push(within);
+        let (spans, _) = crate::highlight::capture_names(LangKind::Rust, text, within, None)?;
+        Some(crate::ext_proto::Highlights { spans })
+    }
+}
+
+/// A program is asked about the part of a long file that is in view, and what it
+/// says about it looks the same as croft's own reading.
+#[test]
+fn a_program_colors_the_part_in_view() {
+    let blank = "\n".repeat(600);
+    let text = format!(
+        "fn main() {{ /* {{ */\n{blank}    let text = \"}}\"; // }} TODO\n{blank}    if true {{}}\n}}"
+    );
+    let kind = LangKind::Custom("rusty");
+    let program = std::sync::Arc::new(RustColorer(Default::default()));
+    let run = |kind, program, window| {
+        run_highlight_pass_cancel(kind, text.clone(), None, None, program, window, None).unwrap()
+    };
+    for window in [None, Some((0, 20)), Some((590, 610)), Some((1190, 9999))] {
+        let own = run(LangKind::Rust, None, window);
+        let by_program = run(kind, Some(&*program), window);
+        assert_eq!(by_program.window, own.window);
+        assert_eq!(by_program.spans, own.spans, "{window:?}");
+        assert_eq!(by_program.brackets, own.brackets, "{window:?}");
+        assert_eq!(by_program.protected, own.protected, "{window:?}");
+    }
+
+    let mut e = editor_with(&text);
+    let programs = [("rusty", program.clone() as std::sync::Arc<_>)];
+    crate::highlight::color_with_programs(programs.into());
+    e.lang = Some(kind);
+    assert!(e.land_highlight_pass(run(kind, Some(&*program), Some((0, 200))), 0));
+    program.0.lock().unwrap().clear();
+    e.ensure_highlight_window(10);
+    assert!(!e.highlight_pending(), "still in view");
+    e.scroll = e.lines.len() - 10;
+    e.ensure_highlight_window(10);
+    e.await_highlight_pass(None);
+    assert_eq!(program.0.lock().unwrap().len(), 1, "asked once more");
+    assert!(!e.highlights[e.lines.len() - 2].is_empty());
+    crate::highlight::color_with_programs(Default::default());
+}
+
 /// #1634: bracket matching, Go to Bracket, and Select to Bracket ignore
 /// brackets inside strings/comments in highlighted code, jump from inside a
 /// string to the enclosing code pair, and match plain-text brackets as before.
@@ -18515,6 +18605,29 @@ fn select_to_bracket_on_pair_inside_and_multiline() {
     }
 }
 
+/// The selection covers all of what a case change wrote, longer or not, so the
+/// next change takes all of it (#3318).
+#[test]
+fn a_case_change_keeps_the_whole_text_selected() {
+    let mut e = editor_with("straße café");
+    e.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 11),
+    });
+    e.cursor_col = 11;
+    e.transform_selection_case(CaseTransform::Upper);
+    assert_eq!(e.lines, ["STRASSE CAFÉ"]);
+    assert_eq!(e.selection.unwrap().normalised(), ((0, 0), (0, 12)));
+    e.transform_selection_case(CaseTransform::Lower);
+    assert_eq!(e.lines, ["strasse café"]);
+
+    // A caret in the word stays before the letter it was before.
+    let mut e = editor_with("große");
+    e.cursor_col = 4;
+    e.transform_selection_case(CaseTransform::Upper);
+    assert_eq!((e.lines[0].as_str(), e.cursor_col), ("GROSSE", 5));
+}
+
 // ---- Transpose Characters (editor.action.transpose) ----
 
 /// Transpose swaps characters mid-line, advances at line start, crosses a line
@@ -18526,6 +18639,36 @@ fn transpose_chars_mid_line_start_line_break_and_eof() {
         ("mid-line", "abcd", 2, &["acbd"], (0, 3)),
         ("line start", "abcd", 0, &["abcd"], (0, 1)),
         ("across line break", "ab\ncd", 2, &["a", "bcd"], (1, 1)),
+        // A joined emoji and a letter with its own accent move whole (#3320).
+        (
+            "joined emoji",
+            "A👩\u{200d}💻B",
+            4,
+            &["AB👩\u{200d}💻"],
+            (0, 5),
+        ),
+        (
+            "before the emoji",
+            "A👩\u{200d}💻B",
+            1,
+            &["👩\u{200d}💻AB"],
+            (0, 4),
+        ),
+        (
+            "over an emoji",
+            "👩\u{200d}💻B",
+            0,
+            &["👩\u{200d}💻B"],
+            (0, 3),
+        ),
+        ("accent", "ae\u{301}b", 3, &["abe\u{301}"], (0, 4)),
+        (
+            "emoji across",
+            "a👩\u{200d}💻\ncd",
+            4,
+            &["a", "👩\u{200d}💻cd"],
+            (1, 3),
+        ),
         ("end of final line", "abc", 3, &["abc"], (0, 3)),
     ];
     for &(label, text, col, want_lines, want_pos) in cases {
@@ -18564,6 +18707,8 @@ fn bump_number_decimal_bases_padding_signs_and_search_rules() {
         ("nearest right wins", "a 1 b 2", 0, 1, true, "a 2 b 2"),
         ("zero pad keeps width", "v1.0.007", 6, 1, true, "v1.0.008"),
         ("zero pad widens", "099", 0, 1, true, "100"),
+        ("no pad gains none", "count = 10", 10, -1, true, "count = 9"),
+        ("nor does a negative", "x = -10", 5, 1, true, "x = -9"),
         ("hex lower", "mask = 0xff", 9, 1, true, "mask = 0x100"),
         ("hex upper", "mask = 0xFF", 9, 1, true, "mask = 0x100"),
         (
@@ -20232,6 +20377,23 @@ fn auto_close_tags_skips_generics_expressions_strings_and_comments() {
     }
 }
 
+/// The TypeScript between an Astro component's `---` fences is not markup.
+#[test]
+fn astro_frontmatter_never_auto_closes_tags() {
+    let typed = |text: &str, row: usize| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Astro);
+        e.cursor_row = row;
+        e.cursor_col = e.lines[row].chars().count();
+        e.insert_char('>');
+        e.lines[row].clone()
+    };
+    assert_eq!(typed("---\nconst id = <T\n---\n", 1), "const id = <T>");
+    assert_eq!(typed("---\nconst id = <T", 1), "const id = <T>");
+    assert_eq!(typed("---\nlet n = 1;\n---\n<div", 3), "<div></div>");
+    assert_eq!(typed("<div", 0), "<div></div>");
+}
+
 /// #1632: a Vue or Svelte component's template closes tags like HTML,
 /// but its `<script>` and `<style>` blocks are code, where a `>` after
 /// a generic or inside a string must stay a single `>`.
@@ -21694,4 +21856,136 @@ fn a_picked_language_outlasts_a_reload_and_save_as() {
     e.open(&other).unwrap();
     assert_eq!(e.language(), Some(LangKind::Python));
     assert!(!e.language_picked_by_hand());
+}
+
+/// #1049: unsaved text goes to disk line numbers, but never onto code the
+/// breakpoint was not set on.
+#[test]
+fn breakpoints_go_onto_the_disk_only_where_their_code_is() {
+    let lines = |text: &str| text.split(' ').map(String::from).collect::<Vec<_>>();
+    let bp = |line| crate::session_state::SavedBreakpoint {
+        line,
+        ..Default::default()
+    };
+    let onto = |line: usize, buffer: &str, disk: &str| {
+        breakpoints_onto_disk(&[bp(line)], &lines(buffer), &lines(disk))
+            .first()
+            .map(|bp| bp.line)
+    };
+    assert_eq!(onto(2, "a edited c", "a b c"), Some(2), "edited in place");
+    assert_eq!(onto(3, "new a b c", "a b c"), Some(2), "moved");
+    assert_eq!(onto(1, "edited", "a"), Some(1), "the only line");
+    assert_eq!(onto(2, "x y z", "a b c"), None, "all of it is other code");
+    assert_eq!(onto(1, "x y z", "a b c"), None, "nor at an end of the file");
+}
+
+/// #3312: turning word wrap off with the caret far along a long line scrolls
+/// to it, by the toggle and by the setting alike.
+#[test]
+fn turning_wrap_off_keeps_the_caret_in_view() {
+    let long = "word ".repeat(80);
+    let mut e = editor_with_lines(1);
+    e.lines = vec![long];
+    e.last_inner = Rect::new(0, 0, 40, 10);
+    let shown = |e: &Editor| {
+        let w = e.visible_text_width();
+        assert!(w > 0 && w < 100, "the line does not fit: {w}");
+        (e.scroll_col..=e.scroll_col + w).contains(&e.cursor_col)
+    };
+    e.toggle_wrap();
+    assert!(e.wrap_enabled());
+    e.cursor_col = 300;
+    e.toggle_wrap();
+    assert!(!e.wrap_enabled());
+    assert!(shown(&e), "scrolled to {}", e.scroll_col);
+
+    e.scroll_col = 0;
+    e.set_wrap_default(crate::prefs::WordWrap::On);
+    e.set_wrap_default(crate::prefs::WordWrap::Off);
+    assert!(shown(&e), "scrolled to {}", e.scroll_col);
+}
+
+/// #3314, #3315: a line-ending switch is an undo step of its own, and going
+/// back to the saved text and line ending, by undo or by hand, leaves the
+/// file unmodified.
+#[test]
+fn a_line_ending_switch_undoes_and_clears_the_unsaved_mark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "one\n").unwrap();
+    let mut e = Editor::new();
+    e.open(&f).unwrap();
+    e.cursor_row = 0;
+    e.cursor_col = 3;
+    e.insert_str("!");
+    e.save_to_disk().unwrap();
+
+    e.set_line_ending(LineEnding::Crlf);
+    assert!(e.dirty);
+    assert!(e.undo());
+    assert_eq!((e.eol, e.dirty), (LineEnding::Lf, false));
+    assert_eq!(e.lines, ["one!"], "the text before it stays");
+    assert!(e.redo());
+    assert_eq!((e.eol, e.dirty), (LineEnding::Crlf, true));
+
+    // By hand instead, and past an undo and redo of the text (#3315).
+    assert!(e.undo() && e.undo());
+    assert_eq!(e.lines, ["one"]);
+    assert!(e.redo() && e.redo());
+    e.set_line_ending(LineEnding::Lf);
+    assert!(!e.dirty, "as saved again");
+    e.insert_str("?");
+    e.set_line_ending(LineEnding::Crlf);
+    e.set_line_ending(LineEnding::Lf);
+    assert!(e.dirty, "the text still differs");
+
+    // Undone after a save, the switch is a change to save again, and holds
+    // when the file's own line ending is worked out anew.
+    e.set_line_ending(LineEnding::Crlf);
+    e.save_to_disk().unwrap();
+    assert!(e.undo());
+    assert_eq!((e.eol, e.dirty), (LineEnding::Lf, true));
+    e.refresh_editorconfig();
+    assert_eq!(e.eol, LineEnding::Lf);
+    e.save_to_disk().unwrap();
+    assert_eq!(std::fs::read(&f).unwrap(), b"one!?\n");
+}
+
+/// #3316: a side-by-side diff names the side with no newline at its end,
+/// where the two last lines read the same, and neither when both lack one.
+#[test]
+fn a_diff_says_which_side_has_no_final_newline() {
+    let theme = crate::theme::Theme::BLACK;
+    let screen = |left: &str, right: &str| {
+        let lines = |t: &str| t.lines().map(str::to_string).collect::<Vec<_>>();
+        let mut d = crate::widgets::diff::DiffData::build_with_byte_check(
+            PathBuf::from("l"),
+            PathBuf::from("r"),
+            lines(left),
+            lines(right),
+            Some(left),
+            Some(right),
+        );
+        let area = Rect::new(0, 0, 120, 8);
+        let mut buf = Buffer::empty(area);
+        render_diff(&mut d, area, &mut buf, theme.editor_bg(), theme, None);
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+    };
+    const NOTE: &str = "no newline at end of file";
+    let rows = screen("a\nend\n", "a\nend");
+    let row = rows.iter().find(|r| r.contains(NOTE)).expect("marked");
+    assert_eq!(row.matches(NOTE).count(), 1);
+    assert!(row.find(NOTE).unwrap() > row.rfind("end \u{2205}").unwrap());
+    let half: String = row.chars().take(60).collect();
+    assert!(!half.contains(NOTE), "the right side: {row}");
+    let long = "x".repeat(200);
+    let rows = screen(&long, &format!("{long}\n"));
+    assert!(rows.iter().any(|r| r.contains(NOTE)), "{rows:?}");
+    assert!(!screen("a\nb", "a\nc").concat().contains(NOTE));
 }

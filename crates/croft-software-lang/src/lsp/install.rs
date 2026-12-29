@@ -27,110 +27,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
-use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::log_file;
+use crate::ext_manifest::config::{Language, ServerConfig};
+use crate::log_file;
 
-/// How croft obtains a server it manages itself. Each variant maps to one
-/// ecosystem installer. `version` pins an exact release for reproducibility;
-/// `None` tracks latest (what the fast-moving Astral servers want, since they
-/// are backward-compatible LSP daemons and a stale pin would just fail to
-/// install).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Provision {
-    /// An npm package installed under `~/.croft/servers/<name>` and invoked via
-    /// the discovered `node`. `bin` is the executable npm drops in
-    /// `node_modules/.bin`.
-    Npm {
-        package: &'static str,
-        version: Option<&'static str>,
-        bin: &'static str,
-    },
-    /// A PyPI tool installed with `uv tool install` into croft's own uv tool
-    /// dir (`~/.croft/servers/uv`). `bin` is the entry-point uv writes into
-    /// `UV_TOOL_BIN_DIR`.
-    Uv {
-        package: &'static str,
-        version: Option<&'static str>,
-        bin: &'static str,
-        /// The Termux package the install reroutes to on Android, where uv
-        /// cannot run. Termux packages ty and ruff under their PyPI names, so
-        /// a manifest that says nothing gets `package`; `None` is a tool
-        /// Termux does not package at all (rumdl, #851), which is left to a
-        /// copy on PATH rather than sent to a `pkg install` bound to fail.
-        termux_pkg: Option<&'static str>,
-    },
-    /// A prebuilt binary downloaded from a release URL and unpacked under
-    /// `~/.croft/servers/<name>/`. Host-agnostic: each `targets` entry is a full
-    /// literal URL (GitHub, Codeberg, GitLab, or any host), so neither the host
-    /// nor the project's asset-naming scheme is baked into croft. This is how
-    /// VS Code, Zed and Mason provision servers that ship as native binaries
-    /// (clangd, taplo) rather than npm/PyPI packages.
-    Binary {
-        /// Supported platforms mapped to their literal download URL. Keys are
-        /// `"<os>-<arch>"` (e.g. `linux-x86_64`) or a bare `"<os>"` (e.g.
-        /// `macos` for a universal build that serves every arch), using Rust's
-        /// `target_os`/`target_arch` tokens. Resolution tries the specific
-        /// `os-arch` key first, then the bare `os`. A platform absent from the
-        /// map is unsupported for managed install and falls back to PATH — this
-        /// is how an irregular matrix (clangd: universal mac, x86_64-only linux,
-        /// no linux-aarch64) is expressed exactly.
-        targets: &'static [(&'static str, &'static str)],
-        /// Executable name croft invokes after unpacking (also the PATH-probe
-        /// name for a user-installed copy).
-        bin: &'static str,
-        /// Archive format of the downloaded asset.
-        archive: ArchiveKind,
-        /// Literal path to the executable inside the unpacked archive, relative
-        /// to `~/.croft/servers/<name>/`. `None` for a single-file `.gz` whose
-        /// decompressed bytes ARE the binary, or a raw asset that is the binary
-        /// itself (either is placed at `<name>/<bin>`). Set for
-        /// `.zip` payloads that carry sibling files the binary needs at a fixed
-        /// relative path (e.g. clangd's `clangd_<ver>/bin/clangd` beside `lib/`).
-        bin_path: Option<&'static str>,
-        /// Termux/Android package name for `pkg install`. Set for a native
-        /// binary whose cross-distro release can't run on Android's bionic libc
-        /// (and whose `android` arch is therefore absent from `targets`): on
-        /// Termux the install reroutes to `pkg install <termux_pkg>`, which
-        /// lands the server in the always-on-PATH `$PREFIX/bin`. `None` leaves
-        /// an unsupported platform to fall back to PATH (clangd's linux-aarch64,
-        /// which has no Termux package either).
-        termux_pkg: Option<&'static str>,
-        /// Per-platform SHA-256 of the asset, keyed like `targets`. Three
-        /// outcomes: an empty map installs unverified (the pre-existing state
-        /// of every older binary provision); a platform with an entry has its
-        /// download verified before anything is unpacked or marked executable;
-        /// a non-empty map with no entry for this platform refuses to install,
-        /// since a partial map is a mistake in the manifest, not a licence to
-        /// skip the gate.
-        sha256: &'static [(&'static str, &'static str)],
-    },
-    /// A Go command built with the user's own `go install <package>@<version>`
-    /// into `~/.croft/servers/<name>/<version>/` (gopls, #930), so the server
-    /// is compiled by the toolchain it will analyse. The version is part of
-    /// the path, so a bumped pin installs afresh. Needs `go` on PATH; without
-    /// it no install is tried and the language reports that it has no server.
-    Go {
-        package: &'static str,
-        version: Option<&'static str>,
-        bin: &'static str,
-    },
-}
-
-/// Archive format of a [`Provision::Binary`] download.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ArchiveKind {
-    /// A single gzip-compressed executable; decompressed bytes are the binary.
-    Gz,
-    /// A zip holding the binary plus any sibling files it needs; extracted whole.
-    Zip,
-    /// A `.tar.xz` (cargo-dist's archive) holding the binary, usually inside a
-    /// per-target folder; extracted whole, then the named binary is placed at
-    /// `<name>/<bin>` wherever it sat in the tree.
-    TarXz,
-    /// No archive: the downloaded asset IS the executable (marksman publishes
-    /// bare per-platform binaries). Written as-is and marked executable.
-    Raw,
-}
+pub use crate::ext_manifest::provision::{ArchiveKind, Provision};
 
 /// Latest one-line status of a managed install, polled by the app each tick and
 /// surfaced in the status bar so the background work isn't invisible. A single
@@ -372,6 +272,52 @@ pub fn provisioned_command(name: &str, provision: &Provision) -> Option<(String,
                 crate::proc::find::go_dir_off_path().into_iter().collect(),
             )
         }),
+    }
+}
+
+/// What croft runs for `provision` and where it gets that, for a question that
+/// asks to allow it: the command in the manifest names neither. A copy the user
+/// has on PATH can be run instead of the one croft installs.
+pub fn origin(provision: &Provision) -> String {
+    let at = |version: &Option<&str>| version.map(|v| format!(" {v}")).unwrap_or_default();
+    let (program, from) = match provision {
+        Provision::Npm {
+            package,
+            version,
+            bin,
+        } => (*bin, format!("the npm package {package}{}", at(version))),
+        Provision::Uv {
+            package,
+            version,
+            bin,
+            ..
+        } => (*bin, format!("the PyPI package {package}{}", at(version))),
+        Provision::Go {
+            package,
+            version,
+            bin,
+        } => (*bin, format!("the Go package {package}{}", at(version))),
+        Provision::Binary {
+            targets,
+            bin,
+            bin_path,
+            ..
+        } => {
+            let from = target_entry(targets, std::env::consts::OS, std::env::consts::ARCH);
+            (
+                bin_path.unwrap_or(bin),
+                from.map_or(String::new(), |(_, url)| url.to_string()),
+            )
+        }
+    };
+    let termux = match provision {
+        Provision::Uv { termux_pkg, .. } | Provision::Binary { termux_pkg, .. } => *termux_pkg,
+        Provision::Npm { .. } | Provision::Go { .. } => None,
+    };
+    match termux.filter(|_| cfg!(target_os = "android")) {
+        Some(package) => format!("{program} from your PATH or the Termux package {package}"),
+        None if from.is_empty() => format!("{program} from your PATH"),
+        None => format!("{program} from your PATH or {from}"),
     }
 }
 
@@ -622,14 +568,14 @@ fn binary_command(name: &str, bin: &str, bin_path: Option<&str>) -> Option<Strin
 /// Mark a downloaded file executable (no-op on non-unix; croft's targets are
 /// macOS/Linux/Android, all unix).
 #[cfg(unix)]
-fn set_executable(path: &Path) -> std::io::Result<()> {
+pub fn set_executable(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut perms = std::fs::metadata(path)?.permissions();
     perms.set_mode(perms.mode() | 0o755);
     std::fs::set_permissions(path, perms)
 }
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) -> std::io::Result<()> {
+pub fn set_executable(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -637,7 +583,7 @@ fn set_executable(_path: &Path) -> std::io::Result<()> {
 /// its first `max` bytes. Follows redirects (release URLs 302 to a CDN). On
 /// failure, the reason: the HTTP status, the transport error (DNS, refused,
 /// timeout, TLS) or the size limit, so the log and status bar can say it.
-fn download_capped(url: &str, max: u64) -> Result<Vec<u8>, String> {
+pub fn download_capped(url: &str, max: u64) -> Result<Vec<u8>, String> {
     let resp = crate::net::get(url)
         .call()
         .map_err(|e| crate::net::describe(&e))?;
@@ -700,6 +646,33 @@ fn extract_tar_xz(bytes: &[u8], dir: &Path, target: &Path) -> std::io::Result<()
 /// decompressed stream and the sum of the entries it holds must both stay
 /// under `cap`, or nothing is written.
 fn extract_tar_xz_capped(bytes: &[u8], dir: &Path, target: &Path, cap: u64) -> std::io::Result<()> {
+    unpack_tar_xz(bytes, dir, cap)?;
+    if !target.is_file()
+        && let Some(name) = target.file_name()
+        && let Some(found) = find_file_named(dir, name)
+    {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if std::fs::rename(&found, target).is_err() {
+            std::fs::copy(&found, target)?;
+        }
+    }
+    if !target.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "the archive holds no {:?}",
+                target.file_name().unwrap_or_default()
+            ),
+        ));
+    }
+    set_executable(target)
+}
+
+/// Unpack a `.tar.xz` into `dir`, refusing one that carries links or decodes
+/// to more than `cap` bytes before anything is written.
+pub fn unpack_tar_xz(bytes: &[u8], dir: &Path, cap: u64) -> std::io::Result<()> {
     // The download cap covered compressed bytes; a high-ratio archive could
     // still expand to fill memory and disk. The stream's own index says how
     // much it decodes to, so an archive past the ceiling, or one whose index
@@ -748,28 +721,7 @@ fn extract_tar_xz_capped(bytes: &[u8], dir: &Path, target: &Path, cap: u64) -> s
             ));
         }
     }
-    tar::Archive::new(std::io::Cursor::new(tar_bytes)).unpack(dir)?;
-    if !target.is_file()
-        && let Some(name) = target.file_name()
-        && let Some(found) = find_file_named(dir, name)
-    {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if std::fs::rename(&found, target).is_err() {
-            std::fs::copy(&found, target)?;
-        }
-    }
-    if !target.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
-                "the archive holds no {:?}",
-                target.file_name().unwrap_or_default()
-            ),
-        ));
-    }
-    set_executable(target)
+    tar::Archive::new(std::io::Cursor::new(tar_bytes)).unpack(dir)
 }
 
 pub use crate::io_cap::{Capped, xz_declared_size};
@@ -1452,8 +1404,8 @@ mod tests {
         ))));
 
         for (config, expected) in [
-            (crate::lsp::config::ServerConfig::ty(), "ty"),
-            (crate::lsp::config::ServerConfig::ruff(), "ruff"),
+            (crate::ext_manifest::config::ServerConfig::ty(), "ty"),
+            (crate::ext_manifest::config::ServerConfig::ruff(), "ruff"),
         ] {
             match config.provision {
                 Some(Provision::Uv {

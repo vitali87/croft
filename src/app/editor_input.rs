@@ -3,6 +3,7 @@
 //! of a paste.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VimOp {
@@ -1036,6 +1037,10 @@ impl App {
         }
         if self.editor.archive.is_some() {
             self.handle_archive_key(key);
+            return;
+        }
+        if self.editor.tree.is_some() {
+            self.handle_tree_view_key(key);
             return;
         }
         if self.editor.pr_review.is_some() {

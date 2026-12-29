@@ -127,6 +127,10 @@ pub enum DiffSource {
     /// `git show HEAD:<rel>` in `root`, the right side is `right_path` on
     /// disk. Both can move.
     HeadVsWorking { root: PathBuf, rel: String },
+    /// Source Control's view of a Staged Changes row (#3307): HEAD against
+    /// the index, the bytes a commit takes, whatever `right_path` holds on
+    /// disk since. Both sides move with git, neither with the file.
+    HeadVsIndex { root: PathBuf, rel: String },
     /// A fixed left text (a TIMELINE local snapshot) against `right_path` on
     /// disk. Only the right side can move.
     FixedLeft { left_text: String },
@@ -135,6 +139,22 @@ pub enum DiffSource {
     /// A raw `git diff` re-run in `root`; the whole view is rebuilt from
     /// the command's output.
     GitCommand { root: PathBuf, kind: GitDiffKind },
+}
+
+/// [`DiffData::right_name`] from its parts, for a tab title that keeps no
+/// more than those.
+pub fn right_side_name(path: &Path, is_index: bool) -> Option<String> {
+    if path.as_os_str().is_empty() || path == Path::new("/dev/null") {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+    Some(if is_index {
+        format!("{name} (staged)")
+    } else {
+        name.into_owned()
+    })
 }
 
 /// Which `git diff` a [`DiffSource::GitCommand`] view shows.
@@ -631,10 +651,8 @@ impl DiffData {
                         || line.starts_with("+++ ")
                         || line == "---"
                         || line == "+++"
-                        || line.starts_with("new file mode")
+                        || line == "new file mode 100644"
                         || line.starts_with("deleted file mode")
-                        || line.starts_with("old mode")
-                        || line.starts_with("new mode")
                         || line.starts_with("similarity index")
                         || line.starts_with("dissimilarity index")
                         || line.starts_with("rename from")
@@ -644,6 +662,10 @@ impl DiffData {
             {
                 // Header / metadata noise — skip; the `diff --git` line
                 // already names the file pair.
+                // `old mode` / `new mode` stay: for a file whose executable
+                // bit alone changed they are the whole change (#3264). So does
+                // the mode of an added file that is not an ordinary one: an
+                // executable, a symlink, a submodule.
                 continue;
             } else if !in_header
                 && parents == 1
@@ -883,6 +905,29 @@ impl DiffData {
                 self.scroll_x = end - text_cols;
             }
         }
+    }
+
+    /// Whether the left line `left` and the right line `right` are their
+    /// side's last and end without a newline while the other side has one
+    /// (#3316). Neither is marked when both sides lack it: no difference.
+    pub fn no_final_newline_at(&self, left: Option<usize>, right: Option<usize>) -> (bool, bool) {
+        let last = |i: Option<usize>, lines: &[String]| i.is_some_and(|i| i + 1 == lines.len());
+        (
+            self.left_no_final_nl && !self.right_no_final_nl && last(left, &self.left_lines),
+            self.right_no_final_nl && !self.left_no_final_nl && last(right, &self.right_lines),
+        )
+    }
+
+    /// Whether the right side is what is staged, not the file (#3307).
+    pub fn right_is_index(&self) -> bool {
+        matches!(self.source, DiffSource::HeadVsIndex { .. })
+    }
+
+    /// The right side's name, for the header and the tab: the file's, and
+    /// that it is the staged version when it is. `None` when there is no
+    /// right file (a deletion, a raw `git diff`).
+    pub fn right_name(&self) -> Option<String> {
+        right_side_name(&self.right_path, self.right_is_index())
     }
 
     /// A raw patch can mention many files. Only whole-file comparisons
@@ -1571,7 +1616,7 @@ impl DiffData {
     pub fn stamp_sides(&mut self) {
         let right_is_file = !matches!(
             self.source,
-            DiffSource::Static | DiffSource::GitCommand { .. }
+            DiffSource::Static | DiffSource::GitCommand { .. } | DiffSource::HeadVsIndex { .. }
         );
         self.right_stamp = right_is_file
             .then(|| Self::stamp_of(&self.right_path))
@@ -1591,7 +1636,7 @@ impl DiffData {
     pub fn sides_moved_on_disk(&self) -> bool {
         let right_is_file = !matches!(
             self.source,
-            DiffSource::Static | DiffSource::GitCommand { .. }
+            DiffSource::Static | DiffSource::GitCommand { .. } | DiffSource::HeadVsIndex { .. }
         );
         let moved = |stamp: Option<(std::time::SystemTime, u64)>, path: &std::path::Path| {
             match Self::stamp_of(path) {
@@ -3242,6 +3287,39 @@ diff --git a/a.py b/a.py
         // Find in diff reports a hit in a meta banner once, not twice.
         let header_hits = d.find_matches("Double f41", SearchOpts::default());
         assert_eq!(header_hits.len(), 1);
+    }
+
+    /// #3264: a commit that only flips the executable bit has no hunk, so
+    /// its mode lines are what there is to see.
+    #[test]
+    fn a_mode_only_change_keeps_its_mode_lines_as_unnumbered_rows() {
+        let raw = concat!(
+            "commit abcdef0\n\n    Make it run\n\n",
+            "diff --git a/run.sh b/run.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+        );
+        let d = DiffData::build_side_by_side_from_git_text("commit abcdef0".into(), raw);
+        for line in ["old mode 100644", "new mode 100755"] {
+            let row = d.right_lines.iter().position(|l| l == line).expect(line);
+            assert_eq!(d.right_line_number(row), None);
+        }
+    }
+
+    /// An added file says so when it is executable, and an ordinary one does
+    /// not repeat the obvious.
+    #[test]
+    fn an_added_file_shows_its_mode_only_when_it_is_not_an_ordinary_file() {
+        for (mode, shown) in [("100755", true), ("120000", true), ("100644", false)] {
+            let raw = format!(
+                "commit abcdef0\n\n    Add it\n\ndiff --git a/run.sh b/run.sh\n\
+                 new file mode {mode}\nindex 0000000..e69de29\n--- /dev/null\n+++ b/run.sh\n\
+                 @@ -0,0 +1 @@\n+x\n"
+            );
+            let d = DiffData::build_side_by_side_from_git_text("commit abcdef0".into(), &raw);
+            let line = format!("new file mode {mode}");
+            assert_eq!(d.right_lines.contains(&line), shown, "{mode}");
+        }
     }
 
     /// #964: when lines are inserted at the top of a file, old and new line

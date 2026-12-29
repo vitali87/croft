@@ -29,7 +29,7 @@ pub(super) const DEBUG_TEST_META_KEYS: &[&str] = &["purpose", "presentation"];
 /// launch `request`: its `env`, `cwd`, `python`, `justMyCode` and every
 /// other debugpy key replace croft's, and its `args` follow pytest's own.
 /// pytest stays the module, croft's test selection stays first, and the
-/// console stays croft's own.
+/// configured console is used when one is given.
 pub fn with_debug_test_config(mut request: Value, rc: &ResolvedConfig) -> Value {
     let Some(args) = request["arguments"].as_object_mut() else {
         return request;

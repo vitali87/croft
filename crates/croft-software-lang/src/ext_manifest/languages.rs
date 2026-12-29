@@ -3,7 +3,7 @@
 //!
 //! Every loaded extension's `[[languages]]` blocks are merged into one table
 //! mapping file extension -> language, plus per-language project-root markers
-//! and the server "family". [`crate::lsp::config::Language`]'s resolution
+//! and the server "family". [`crate::ext_manifest::config::Language`]'s resolution
 //! methods read this table, so adding a language is pure data — a new
 //! `[[languages]]` block in some extension's manifest, no Rust change.
 //!
@@ -15,8 +15,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
-use crate::lsp::config::Language;
-use crate::lsp::manifest;
+use crate::ext_manifest as manifest;
+use crate::ext_manifest::config::Language;
 
 struct LangRecord {
     root_markers: &'static [&'static str],
@@ -229,19 +229,28 @@ pub fn from_first_line(first_line: &str) -> Option<Language> {
 }
 
 /// Whether `name` matches `pattern`, where `*` stands for any run of
-/// characters and everything else matches itself.
-fn wildcard_match(pattern: &str, name: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == name,
-        Some((head, rest)) => {
-            let Some(tail) = name.strip_prefix(head) else {
-                return false;
-            };
-            (0..=tail.len())
-                .filter(|&i| tail.is_char_boundary(i))
-                .any(|i| wildcard_match(rest, &tail[i..]))
+/// characters and everything else matches itself. An extension supplies the
+/// pattern and every opened file is a name, so each part between two stars
+/// takes the first place it fits, with no going back: a later place would
+/// leave the parts after it less room.
+pub(crate) fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let Some((head, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let (middle, tail) = rest.rsplit_once('*').unwrap_or(("", rest));
+    let Some(mut left) = name
+        .strip_prefix(head)
+        .and_then(|name| name.strip_suffix(tail))
+    else {
+        return false;
+    };
+    middle.split('*').all(|part| match left.split_once(part) {
+        Some((_, after)) => {
+            left = after;
+            true
         }
-    }
+        None => false,
+    })
 }
 
 /// Resolve an LSP `languageId` to a known language, or `None`.
@@ -490,6 +499,14 @@ root_markers = ["build.zig", "build.zig.zon"]
         assert!(wildcard_match("a*b*c", "a-b-b-c"));
         assert!(wildcard_match("*é.json", "café.json"));
         assert!(!wildcard_match("tsconfig.*.json", "tsconfig.json"));
+        assert!(wildcard_match("a**c", "abc") && wildcard_match("*b*", "abc"));
+        assert!(!wildcard_match("a*b*b*c", "a-b-c"));
+        assert!(!wildcard_match("ab*ba", "aba"), "the ends may not overlap");
+        // Tried every way, this one would not finish.
+        assert!(!wildcard_match(
+            &"*a".repeat(60),
+            &format!("{}b", "a".repeat(200))
+        ));
         assert!(!wildcard_match("a*b*c", "a-c-b"));
         assert!(!wildcard_match(".babelrc", ".babelrc.js"));
     }

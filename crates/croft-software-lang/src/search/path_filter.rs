@@ -20,6 +20,15 @@ pub struct PathFilter {
     /// `generated.rs`.
     include_dirs: Option<GlobSet>,
     exclude: Option<GlobSet>,
+    /// The files the walk is kept to, when it is not for the whole workspace.
+    only: Option<Arc<Only>>,
+}
+
+/// The files a walk is kept to, and the folders it goes through to them.
+#[derive(Debug)]
+struct Only {
+    files: HashSet<PathBuf>,
+    folders: HashSet<PathBuf>,
 }
 
 pub(super) fn compile_glob(pat: &str) -> Option<Glob> {
@@ -121,7 +130,27 @@ impl PathFilter {
             include: build_glob_set(include, true),
             include_dirs: build_glob_set_of(include, false, names_a_folder),
             exclude: build_glob_set(exclude, false),
+            only: None,
         }
+    }
+
+    /// Keep the walk to `files`, and to what is in those that are folders.
+    pub fn only(mut self, files: HashSet<PathBuf>) -> Self {
+        let folders = files
+            .iter()
+            .flat_map(|file| file.ancestors().skip(1))
+            .map(Path::to_path_buf)
+            .collect();
+        self.only = Some(Arc::new(Only { files, folders }));
+        self
+    }
+
+    /// Whether the walk goes to `path`: any path, unless it is kept to a few
+    /// files.
+    pub(super) fn walks(&self, path: &Path) -> bool {
+        self.only.as_ref().is_none_or(|only| {
+            only.folders.contains(path) || path.ancestors().any(|p| only.files.contains(p))
+        })
     }
 
     /// True when no include and no exclude globs are active, so the walker can

@@ -223,7 +223,7 @@ const NODE_PROBE_MARKER: &str = "__CROFT_NODE__";
 fn detached_shell_node_dir() -> Option<PathBuf> {
     let dir = node_dir_from_probe(node_probe_command(), std::time::Duration::from_secs(15));
     if dir.is_none() {
-        crate::lsp::log_file::log("node: the login shell named no node within 15s");
+        crate::log_file::log("node: the login shell named no node within 15s");
     }
     dir
 }
@@ -234,7 +234,7 @@ fn detached_shell_node_dir() -> Option<PathBuf> {
 /// file that hangs would otherwise keep it, and what it waits on, running
 /// for as long as croft does.
 fn node_dir_from_probe(mut probe: Command, timeout: std::time::Duration) -> Option<PathBuf> {
-    let out = crate::dap::install::run_probe(&mut probe, timeout, crate::proc::Apart::Session)?;
+    let out = crate::proc::run_probe(&mut probe, timeout, crate::proc::Apart::Session)?;
     let node = Path::new(parse_node_probe(&out)?);
     if !crate::proc::find::runnable(node) {
         return None;

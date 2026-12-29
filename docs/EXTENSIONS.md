@@ -54,7 +54,7 @@ What the table shows:
 ## What an extension is today
 
 An extension is an `extension.toml` manifest, data only (see
-`src/lsp/manifest.rs`).
+`crates/croft-software-lang/src/ext_manifest.rs`).
 
 * **Some manifests point at a program croft runs:** a language server, a debug
   adapter, an MCP server, a terminal viewer such as csvlens.
@@ -94,8 +94,9 @@ Why a separate process, rather than loading code into croft:
 * **Adding an extension:**
   * downloads the payload for the running target;
   * checks its sha256 against the signed index;
-  * unpacks it under `~/.croft/extensions/<id>/<version>/` (beside the managed
-    language servers in `~/.croft/servers/`);
+  * unpacks it under `~/.croft/extensions/<id>/<version>-<hash>/` (beside the
+    managed language servers in `~/.croft/servers/`), where the hash is the start
+    of the manifest's sha256;
   * only then writes the manifest into the user extensions folder
     (`~/.config/croft/extensions/<id>/`).
 
@@ -103,11 +104,11 @@ Why a separate process, rather than loading code into croft:
   already exists for language servers (`Provision::Binary` in
   `src/lsp/install.rs`) and is reused.
 * **Remote parity.** `croft remote` installs the payload for the server's own
-  target through the same path, so an extension works the same over SSH.
+  target as an offline bundle, so an extension works the same over SSH.
 * **Offline machines** install from a bundle: `croft extension install
   <bundle>`.
   * A fresh offline machine has no cached index, so the bundle carries the
-    payload together with `index.json` and its signature.
+    manifest and payload together with `index.json` and its signature.
   * croft verifies the signature against the baked key and the payload against
     the signed sha256, exactly as an online install does.
   * It refuses a bundle that fails either check.
@@ -121,8 +122,9 @@ Why a separate process, rather than loading code into croft:
 
   Install writes the manifest only after that version is unpacked and the named
   program exists in it. Launch runs only
-  `~/.croft/extensions/<id>/<version>/<path>` for the version the manifest
-  names. A missing or incomplete payload is reported; nothing else is started.
+  `~/.croft/extensions/<id>/<version>-<hash>/<path>` for the installed manifest,
+  so replacing the manifest is what switches programs, also between two of the
+  same version. A missing or incomplete payload is reported; nothing else is started.
 * **Upgrades** unpack the new version beside the old one and replace the
   manifest last. A failed upgrade leaves the old version installed and working.
   The old version's folder is removed once nothing runs from it.
@@ -130,30 +132,153 @@ Why a separate process, rather than loading code into croft:
   starts when its feature is first used: opening a SQLite file, clicking the
   CodeQL icon.
 
+### What exists so far
+
+* **Manifest:** `version` and `[runtime] program` name the program. A manifest
+  with a `[runtime]` needs `api_version = 2`.
+* **Index:** an entry's `payloads` maps a target triple to `url`, `size` and
+  `sha256`. An entry with no payload for this machine is not offered.
+* **Install:** `src/ext_payload.rs` in `croft-software-lang` checks and unpacks
+  a payload; the manifest is written last. A different manifest under an id
+  the user had approved asks for that approval again.
+* **Bundles:** `croft extension bundle` and `croft extension install`
+  (docs/CLI.md).
+* **Running:** `src/ext_host.rs` in `croft-software-lang` starts a program the
+  first time it is asked something, and again if it crashed, hung or was
+  upgraded. Until it answers again, its row in the Extensions view says why it
+  stopped.
+* **Updates:** the Extensions view offers a newer version that the index lists,
+  and shows downloads and failures on the row. It offers none for a manifest
+  that croft did not install.
+* **Tables:** a program that names file extensions in `tables` is offered for
+  those files in the Explorer's menu and the Command Palette, and croft shows
+  what it reads in the grid that SQLite files use.
+* **Documents:** the same for the file extensions in `documents`, which croft
+  shows as formatted text with its pictures, as it does a Word file.
+* **Trees:** the same for the file extensions in `trees`: what the file is made
+  of, as branches that open and close. A node may hold a file, as an archive's
+  members do. Enter opens it in a tab of its own, read-only, and E extracts it to
+  a folder.
+* **Old versions:** an upgrade deletes the folder of the version it replaced. If
+  a croft still runs a program from it, it goes the next time the new version
+  starts.
+* **Remotes:** `croft remote` sends the extensions croft added here to the
+  server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
+* **Built with each release:** the extensions for SQLite files, archives, Word
+  and OpenDocument texts, and spreadsheets, for every target (below). While croft
+  still opens the usual names itself, they add others: `.dotx`, `.xltx`, `.ova`.
+  Arduino, CUDA, Cake and HiveQL code is colored by one more.
+* **Problems:** for the file extensions in `problems`, a program finds what is
+  wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
+  Palette runs it; once the user has allowed it, each save does too.
+* **Progress:** a program that takes long says how far it is, and croft shows it
+  in the status bar.
+* **Colors:** a program colors the code of the languages in `syntax` ("Adding a
+  syntax grammar" below).
+* **Not yet:** an extension in the index that brings a program.
+
 ### Where extensions are built
 
-* Extension programs live in this repository as workspace members marked
-  `publish = false`, so they share CI, tests and review with the core.
-* The release workflow builds each one for every target and attaches them to the
-  GitHub release.
+* Extension programs live in this repository, so they share CI, tests and review
+  with the core. Each has a folder in `extensions/` with its manifest. Their
+  programs are in `crates/croft-software-formats/examples/`, and the one that
+  colors code in `crates/croft-software-lang/examples/`: a program is an
+  example of a crate because `cargo install --git` refuses a repository in which
+  two packages have binaries.
+* `.github/workflows/extensions.yml` builds each one for every target and
+  `scripts/pack_extension.py` packs it. The release workflow attaches the archives
+  to the GitHub release, with an `extensions.json` that has each one's URL, size
+  and sha256. The signed `SHA256SUMS` has the sums of the archives and of that
+  file.
 * The index build in
-  [croft-extensions](https://codeberg.org/vitali87/croft-extensions) reads their
-  URLs and hashes and signs them with the rest of the index.
+  [croft-extensions](https://codeberg.org/vitali87/croft-extensions) signs what
+  that file says with the rest of the index. It has to check the signature of
+  `SHA256SUMS` first (docs/INSTALL.md has the command), and the sum of
+  `extensions.json` in it.
 
-### The protocol, in outline
+### The protocol
 
-The full message set is specified in phase 3. Its shape:
+Version 2, which is the manifest's `api_version`. `src/ext_proto.rs` in
+`croft-software-core` has it as Rust types, and a `serve` function that is a Rust
+program's whole `main`. In any language it is this:
 
-* **Handshake:** croft sends `initialize` with its protocol version, and the
-  program answers with what it provides.
-* **From croft:** open a file, run a command, cancel a request, shut down.
-* **From the extension:** a view to draw, an update to it, diagnostics, a status
-  line, progress.
-* **Views croft draws natively:** a table (the sheet grid that already serves
-  CSV, spreadsheets and SQLite), a tree, a list, styled text and Markdown,
-  diagnostics.
-* **An extension describes what to show; croft owns how it looks,** so themes,
-  shortcuts and accessibility stay consistent (tenets 5 and 6).
+* croft starts the program with no arguments, a small environment (`PATH`,
+  `HOME`, `TMPDIR`, the locale and `TZ`) and its own folder as the working
+  directory.
+* croft writes one JSON-RPC 2.0 request per line to its stdin and reads one
+  answer per line from its stdout, one request at a time.
+* stderr is for logging. If the program dies, croft shows its last line.
+* Closed stdin means croft is done: exit.
+* **Every request stands alone,** so nothing has to be remembered between them.
+  croft cancels a request by stopping the program and starting it again for the
+  next one. It does the same after a minute without an answer.
+* One answer is at most 64 MiB, and fills at most two million cells: its rows,
+  each as wide as `columns`, counted over every table in it.
+
+| Request | Params | Result |
+|---|---|---|
+| `initialize` | `protocol`, `croft` (its version) | `protocol` |
+| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label` and `error` |
+| `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more` |
+| `tables/last_page` | `path`, `table` | `page` |
+| `documents/open` | `path`, and usually `pictures` | `markdown`, at most 4 MiB |
+| `trees/open` | `path` | `nodes`, each before what is under it: `id`, `label`, `depth` (0 at the top), and optionally `detail` (a few words, such as a size) and `file` |
+| `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
+| `problems/check` | `path` | `problems`, all of the file's: each `line` (from 1), `message`, and optionally `column` (from 1, in characters) and `severity` (`error`, `warning` or `info`) |
+| `syntax/highlight` | `language` (a `[[grammars]]` id), `text`, and in a long text `within`: `[start, end]`, the bytes in view | `spans`, in order and none over another: each `[start, end, name]`, in bytes of the text |
+
+croft asks `trees/save` only for a node with `file` set to true. `to` is a new
+file in a folder of croft's own; croft moves it to where the reader wants it,
+named after the last part of the `label`. A tree has at most 200,000 nodes.
+
+`pictures` is an empty folder of croft's own. A program writes the document's
+pictures there and names them in the Markdown by their file names:
+`![the logo](logo.png)`. croft shows PNG, JPEG, GIF, WebP and BMP files, each up
+to 25 MB, and deletes the folder when it is done with it.
+
+While it works on a request, a program may send `progress`, a message without an
+`id`: `message` (a few words) and optionally `percent` (0 to 100). A program that
+says nothing for 60 seconds is stopped; one that reports progress has up to 30
+minutes.
+
+A cell is a string, or `null` for a missing value. An `error` answer's `message`
+is shown to the reader.
+
+**An extension describes what to show; croft owns how it looks,** so themes,
+shortcuts and accessibility stay consistent (tenets 5 and 6).
+
+### Try a program of your own
+
+`crates/croft-software-formats/examples/sqlite_tables.rs` is a complete program
+that shows SQLite files. To run it from a checkout as an extension for
+`.gpkg` files:
+
+```sh
+cargo build --release -p croft-software-formats --example sqlite_tables
+manifest=~/.config/croft/extensions/sqlite-tables/extension.toml
+mkdir -p "$(dirname "$manifest")"
+cat > "$manifest" <<'END'
+id = "sqlite-tables"
+name = "SQLite tables"
+version = "0.1.0"
+api_version = 2
+
+[runtime]
+program = "bin/sqlite_tables"
+tables = ["gpkg"]
+END
+hash=$(shasum -a 256 "$manifest" | cut -c1-16)
+to=~/.croft/extensions/sqlite-tables/0.1.0-$hash/bin
+mkdir -p "$to"
+cp target/release/examples/sqlite_tables "$to/"
+```
+
+Restart croft, right-click a `.gpkg` file in the Explorer and choose **Open with
+SQLite tables**. croft asks once before it runs the program, and does not ask
+again when you copy a new build over it: only a program that croft unpacked is
+recorded by its archive.
+The program's folder is named for the manifest's hash, so after editing the
+manifest, run the last four lines again.
 
 ## Grammars
 
@@ -171,6 +296,79 @@ typing path. The plan:
 
 Largest grammar sources today: C# (29 MB of C), SQL and C++ (17 MB each), Ruby
 (15 MB), Bash (10 MB), TypeScript (9 MB), Rust (7 MB).
+
+### Adding a syntax grammar
+
+Put an `extension.toml` under `~/.config/croft/extensions/<id>/`. Reload the
+extension or restart Croft, then open a matching file. A grammar contributes
+a language ID, a status bar label, file extensions, optional filename patterns
+and token rules. The first line and block delimiters also drive the comment
+commands.
+
+```toml
+id = "lang-gleam"
+name = "Gleam"
+api_version = 1
+
+[[grammars]]
+id = "gleam"
+name = "Gleam"
+extensions = ["gleam"]
+filenames = ["Gleamfile"]
+line_comments = ["//"]
+keywords = ["pub", "fn", "let", "case", "type"]
+types = ["Int", "String", "Float"]
+constants = ["True", "False"]
+```
+
+For a dialect of a bundled language, reuse its parser and supply a
+Tree-sitter highlight query. A manifest may contain multiple grammar blocks.
+
+```toml
+[[grammars]]
+id = "invoice"
+name = "Invoice"
+extensions = ["invoice"]
+parser = "json"
+highlights = "colors.scm"
+```
+
+Save `(number) @keyword` in `colors.scm` beside the manifest. Numbers in an
+`.invoice` file now use the theme’s keyword colour. Query files must stay
+inside the extension directory, including through symlinks. When a query
+is missing or invalid, Croft can use token rules in the same block.
+
+A program (above) can color a language instead: name the grammar in the
+manifest's `syntax`, and answer `syntax/highlight`.
+
+```toml
+[runtime]
+program = "bin/colors"
+syntax = ["gleam"]
+```
+
+* croft asks once **Color code with** the extension's name was chosen and
+  allowed, from the Command Palette or the Explorer's menu. From then on it
+  does so for every file of the language.
+* A span's name is a Tree-sitter capture such as `keyword`, `string`, `comment`,
+  `type`, `function` or `number`. The theme has the colors.
+* From 4,000 lines or 256 KB on, croft asks about the part in view, and again as
+  the reader scrolls. An answer may leave out what lies outside `within`, except
+  strings and comments: croft matches brackets with those.
+* croft asks again after each edit, with the whole text. It does so off the
+  keyboard's path: typing never waits longer than for a built-in language, 8 ms.
+* The rules in the grammar's block color the code until the program is allowed,
+  for files over 1 MB, and after the program crashed or took over 5 seconds.
+  Choosing **Color code with** again starts it afresh.
+
+`crates/croft-software-lang/examples/syntax_colors.rs` is such a program. It
+keeps the parse tree of the last text, so an edit costs it a small part of the
+first reading.
+
+The rules and queries of a grammar are data only. They work on static Linux
+builds and do not load native libraries. The token grammars provide highlighting, comments
+and string boundaries. Structural parser features require a compatible
+bundled parser.
 
 ## Splitting the core
 
@@ -207,7 +405,7 @@ leaves first. Needs the crates.io setup above.
 * Payload download and verification.
 * The index's `payloads` table (a change in croft-extensions too).
 * Install from a file, and remote install.
-* Extensions view states for downloading and failed installs.
+* Extensions view states for downloads, updates, failures and crashes.
 
 ### Phase 4: File viewers out
 

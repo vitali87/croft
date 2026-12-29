@@ -14,38 +14,10 @@ use anyhow::{Context, Result};
 
 use crate::collab::position;
 use crate::pair::{
-    PairConfig, Pilot, Provider, claude_command, compose_ask_turn, compose_ask_turn_selection,
-    compose_external_selection_turn, compose_yield_turn, lock_briefly, seat_local, seat_pilot,
-    send_turn, write_user_turn,
+    PairConfig, PairEvent, Pilot, Provider, claude_command, compose_ask_turn,
+    compose_ask_turn_selection, compose_external_selection_turn, compose_yield_turn, lock_briefly,
+    seat_local, seat_pilot, send_turn, write_user_turn,
 };
-
-/// What the pilot surfaces to the App, drained by `poll` once per tick.
-#[derive(Debug)]
-pub enum PairEvent {
-    /// An anchored note landed: `row` is 0-based, computed against the
-    /// replica at land time (later edits move it; re-read via
-    /// [`PairHost::notes_snapshot`]).
-    NoteAdded {
-        file: String,
-        row: usize,
-        body: String,
-    },
-    /// A turn finished. `failed` carries claude's error text when the turn
-    /// errored for a reason other than a cancel.
-    TurnDone {
-        cancelled: bool,
-        failed: Option<String>,
-    },
-    /// Model prose outside fences, plus pilot and claude diagnostics.
-    Commentary(String),
-    /// The turn's reasoning (`reasoning_content` / thinking blocks), sent
-    /// once when its stream ends; shown by **Navigator: Show Thinking**.
-    Thinking(String),
-    /// The claude child hung up: the conversation is gone and the host is
-    /// unusable (the App surfaces this and drops the host; no auto-respawn,
-    /// matching the LSP precedent).
-    Died(String),
-}
 
 /// The seated navigator: owns the pilot (threads + claude child) and the
 /// event stream out of it. Dropping the host tears the seat down (revert,

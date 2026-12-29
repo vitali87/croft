@@ -513,31 +513,34 @@ impl App {
             }
             (false, true) => {
                 self.lsp.paused_for_build = false;
-                self.lsp.manager =
-                    match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
-                        Ok(m) => {
-                            m.configure(&self.scoped_lsp_settings());
-                            m.set_extra_roots(
-                                self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
-                            );
-                            crate::output::push(
-                                "Language Servers",
-                                crate::output::OutputLevel::Info,
-                                "Update build finished; language servers restarted",
-                            );
-                            Some(m)
-                        }
-                        Err(e) => {
-                            let msg = format!("Language servers could not restart: {e}");
-                            crate::output::push(
-                                "Language Servers",
-                                crate::output::OutputLevel::Error,
-                                &msg,
-                            );
-                            self.status = msg;
-                            None
-                        }
-                    };
+                self.lsp.manager = match crate::lsp::LspManager::new_with_disabled(
+                    self.workspace_root().to_path_buf(),
+                    &self.disabled_extensions,
+                    false,
+                ) {
+                    Ok(m) => {
+                        m.configure(&self.scoped_lsp_settings());
+                        m.set_extra_roots(
+                            self.roots.iter().skip(1).map(Path::to_path_buf).collect(),
+                        );
+                        crate::output::push(
+                            "Language Servers",
+                            crate::output::OutputLevel::Info,
+                            "Update build finished; language servers restarted",
+                        );
+                        Some(m)
+                    }
+                    Err(e) => {
+                        let msg = format!("Language servers could not restart: {e}");
+                        crate::output::push(
+                            "Language Servers",
+                            crate::output::OutputLevel::Error,
+                            &msg,
+                        );
+                        self.status = msg;
+                        None
+                    }
+                };
                 self.lsp.last_seen.clear();
                 self.lsp.last_seen_tab.clear();
                 self.lsp.progress.clear();
@@ -571,7 +574,7 @@ impl App {
         }
         self.drift_probe = Some(crate::update_watch::DriftProbe::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
-            String::from(crate::cli::git_hash_full()),
+            String::from(crate::build_commit::git_hash_full()),
         ));
     }
 
@@ -674,6 +677,29 @@ impl App {
             || self.staged_status == UpdateStatus::InProgress
     }
 
+    /// What a remote's own update is doing and for how long, for the pill:
+    /// `: sending it (3 min)`. A build on the machine it comes from takes
+    /// minutes, which looked like nothing at all (#3322).
+    pub(super) fn update_stage_label(&self) -> String {
+        if self.update_status != UpdateStatus::InProgress {
+            return String::new();
+        }
+        let Some(watch) = self.update_watch.as_ref() else {
+            return String::new();
+        };
+        let stage = match watch.stage() {
+            stage if stage.is_empty() => stage,
+            stage => format!(": {stage}"),
+        };
+        let minutes = self
+            .update_spinner_start
+            .map_or(0, |start| start.elapsed().as_secs() / 60);
+        match minutes {
+            0 => stage,
+            _ => format!("{stage} ({minutes} min)"),
+        }
+    }
+
     /// Arm the rebuild hint when the drift probe's verdict lands. The probe
     /// is dropped either way — it only ever answers once.
     pub(super) fn poll_drift_probe(&mut self) -> bool {
@@ -689,7 +715,7 @@ impl App {
         };
         self.status = format!(
             "This croft was built at {}, but its repo is now at {current} - press {UPDATE_CROFT_CHORD} to rebuild & reinstall in the background",
-            crate::cli::git_hash(),
+            crate::build_commit::git_hash(),
         );
         self.local_drift = Some(current);
         true
@@ -967,7 +993,7 @@ impl App {
         } else {
             crate::session_state::handoff_path()
         };
-        if let Err(e) = self.capture_session_state().save(&path) {
+        if let Err(e) = self.capture_handoff().save(&path) {
             self.status = format!("Relaunch cancelled: could not save the session ({e:#})");
             return;
         }
@@ -1626,12 +1652,6 @@ pub(super) fn set_session_bg_srgb_seq(rgb: (u8, u8, u8)) -> String {
     )
 }
 
-/// Revert the iTerm2 session bg to the user's profile default. Emitted on
-/// exit so the user's shell doesn't inherit croft's forced bg colour.
-pub(crate) fn reset_session_bg_seq() -> String {
-    String::from("\x1b]1337;SetColors=bg=default\x07")
-}
-
 /// Standard dynamic-color OSCs setting the HOST terminal's default
 /// background (OSC 11) and foreground (OSC 10) to the theme's. iTerm2 gets
 /// its proprietary sRGB variant on top, but this portable pair is what
@@ -1666,12 +1686,6 @@ pub(crate) fn reattach_reassert_seq(theme: crate::theme::Theme) -> Vec<u8> {
     let mut seq = mode_reassert_seq();
     seq.extend_from_slice(theme_host_colors_seq(theme).as_bytes());
     seq
-}
-
-/// Reset the host terminal's default foreground and background to its own
-/// configuration (OSC 110/111), undoing [`host_colors_seq`] on exit.
-pub(crate) fn reset_host_colors_seq() -> &'static str {
-    "\x1b]110\x07\x1b]111\x07"
 }
 
 pub(super) fn build_title(workspace: &std::path::Path) -> String {

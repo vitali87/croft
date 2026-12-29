@@ -104,6 +104,8 @@ cargo install --path . --locked
 
 **macOS:** the build directory churns the Spotlight index and can spike your CPU and fans. Before building, point Cargo at a `.noindex` directory Spotlight ignores; see [MACOS.md](MACOS.md#spotlight-indexing-and-the-build-directory).
 
+To have croft in a window of its own, see [APP.md](APP.md).
+
 ### Install Rust
 
 ```bash

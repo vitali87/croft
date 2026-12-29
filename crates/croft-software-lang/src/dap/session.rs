@@ -31,12 +31,14 @@ mod running_set;
 mod start_requests;
 mod stepping;
 use breakpoints::*;
+pub use child_sessions::RunInTerminalRequest;
 use child_sessions::*;
 pub use completions::Completion;
 use completions::*;
 pub use events::output_is_user_visible;
 use events::*;
 use exceptions::*;
+pub use exceptions::{ExceptionPrefs, is_raised_filter_id};
 pub use inspection::inline_locals;
 use inspection::*;
 #[cfg(test)]
@@ -136,6 +138,9 @@ pub enum DapEvent {
     /// `gotoTargets` returned no target for `line` (or the adapter refused
     /// `goto`), so execution stayed where it was (#1403).
     GotoRejected { line: u32 },
+    /// The adapter sent a `runInTerminal` reverse request asking croft to run
+    /// the debuggee in a terminal pane so interactive stdin works (#1032).
+    RunInTerminal(RunInTerminalRequest),
 }
 
 /// A breakpoint to set on a source line, with an optional `condition` (a boolean
@@ -301,10 +306,9 @@ pub struct DapSession {
     /// once the adapter lists its own filters (#1426) only the ones it
     /// offers are kept, plus those it turns on by default.
     pub exception_filters: Vec<String>,
-    /// Break on Raised Exceptions toggled before the adapter answered
-    /// `initialize` (#1426): the filter ids are not known yet, so the wanted
-    /// state waits here and is translated once the capabilities arrive.
-    pending_raised: Option<bool>,
+    /// The user's choices before `initialize`. Wait for this adapter's
+    /// supported filter ids before translating the choices (#1426, #975).
+    pending_exceptions: ExceptionPrefs,
     /// Most recently seen thread id (from `thread`/`stopped` events). Used to
     /// target `pause` while the program is running and `stopped_thread` is None.
     known_thread: Option<i64>,
@@ -323,6 +327,29 @@ pub struct DapSession {
     /// The session attached to a process croft did not start, so ending
     /// it must leave that process running.
     attached: bool,
+    /// The adapter's launch directory, only for a locally launched program
+    /// configured to use a terminal. Attach targets cannot run local commands.
+    terminal_root: Option<PathBuf>,
+    /// The panes opened for this session's `runInTerminal` requests, by
+    /// [`uid`](PtyTerminal::uid): what is left to end once it is stopped,
+    /// should its adapter not have.
+    pub terminal_panes: Vec<u64>,
+    /// How many js-debug child connections have been opened. A child is
+    /// replaced by the next one, so its number names the connection.
+    child_number: u64,
+    /// The child whose messages [`poll`](Self::poll) is handling. The next
+    /// one can open meanwhile, and `child_number` is then ahead of it.
+    child_polled: u64,
+    /// Whether the open child may ask for a terminal: it was started with a
+    /// launch request, on a connection proven to reach croft's own server.
+    child_gets_terminal: bool,
+    /// For adapter-managed terminal I/O, keep the slave open between
+    /// allocating the PTY and the program opening its standard streams.
+    /// Dropping the debug session releases the lease, including on failure.
+    pub terminal_slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
+    /// The primary root of the workspace it was started in. Marks and watch
+    /// expressions of any other never reach it (#1049).
+    pub workspace: Option<PathBuf>,
     /// Run Without Debugging (#1404): launched with DAP `noDebug: true`, so
     /// no line, function, data or exception breakpoints are pushed.
     pub no_debug: bool,

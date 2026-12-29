@@ -266,7 +266,7 @@ jobs:
           # Only this run's .crate files may be measured, so none is left from
           # an earlier version in a restored target/.
           rm -rf target/package
-          cargo package --workspace --locked --no-verify --allow-dirty
+          cargo package --workspace --exclude croft-software-app --locked --no-verify --allow-dirty
           crates=(target/package/croft-software*.crate)
           [ "${#crates[@]}" -eq 6 ] \
             || { echo "::error::expected 6 workspace .crate archives in target/package, found ${#crates[@]}: ${crates[*]}"; exit 1; }

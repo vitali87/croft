@@ -1,0 +1,12 @@
+# Spreadsheets as tables, to read only. croft opens .xlsx, .xls, .ods and .csv
+# itself for now (#3095); until that leaves the core, this offers the other
+# names a workbook goes by.
+id = "spreadsheets"
+name = "Spreadsheets"
+version = "0.1.0"
+description = "Browse Excel templates and workbooks with macros, a page at a time"
+api_version = 2
+
+[runtime]
+program = "bin/spreadsheet_tables"
+tables = ["xlam", "xlsm", "xlt", "xltm", "xltx"]

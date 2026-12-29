@@ -1314,6 +1314,7 @@ fn code_scanning_dismissal_prompts_patches_and_targets_origin_repo() {
 
     let mut app = App::new(a.path().to_path_buf()).unwrap();
     app.add_workspace_folder(b.path().to_path_buf());
+    app.settle_workspace_load();
     app.gh_program = gh;
     app.editor.open(&log).unwrap();
     app.editor.sarif.as_mut().unwrap().selected = 1;
@@ -1448,7 +1449,7 @@ fn stalled_code_scanning_gh_commands_stay_nonblocking_and_time_out() {
     app.gh_limit = std::time::Duration::from_secs(1);
     app.source_control.status.in_repo = true;
     app.source_control.status.branch = Some(String::from("main"));
-    app.code_scanning = crate::sarif::github::CodeScanningMode::On;
+    app.code_scanning = crate::prefs::CodeScanningMode::On;
     app.poll_code_scanning();
     assert!(app.code_scan_list.is_some(), "the branch is looked up");
     crate::test_budget::await_spawned(
@@ -1515,7 +1516,7 @@ esac
             "off never calls gh"
         );
 
-        app.code_scanning = crate::sarif::github::CodeScanningMode::On;
+        app.code_scanning = crate::prefs::CodeScanningMode::On;
         let settle = |app: &mut App| {
             crate::test_budget::await_spawned(
                 std::time::Duration::from_secs(10),
@@ -1548,7 +1549,7 @@ esac
         std::fs::remove_file(&log).unwrap();
         app.poll_code_scanning();
         assert!(app.code_scan_list.is_none() && !log.exists());
-        app.code_scanning = crate::sarif::github::CodeScanningMode::Prompt;
+        app.code_scanning = crate::prefs::CodeScanningMode::Prompt;
         app.source_control.status.branch = None;
         app.source_control.status.detached_hash = Some(scanned.clone());
         app.poll_code_scanning();

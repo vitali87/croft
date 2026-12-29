@@ -1,9 +1,9 @@
 //! What code outside the UI takes from the views (#2062, card "Non-UI code
 //! out of `widgets/`", step 1f). `src/app/`, `src/widgets/` and `main.rs` are
 //! the UI. Everything else names `crate::widgets` only for what [`ALLOWED`]
-//! lists: parts of the few types that are both a model and the view that
-//! draws it (the editor, the terminal's grid, the diff tab, the Testing
-//! view), which stay whole on purpose. The list may only shrink: a new use
+//! lists: parts of the editor, which is both a model and the view that draws
+//! it and stays whole on purpose, and the Testing panel the test runner's own
+//! tests drain into. The list may only shrink: a new use
 //! fails the test, and so does a listed use that has gone, so whoever ends
 //! one also strikes it here.
 
@@ -14,19 +14,7 @@ use std::path::{Path, PathBuf};
 /// `crate::widgets`, the path cut after its first type.
 const ALLOWED: &[(&str, &str)] = &[
     (
-        "crates/croft-software-widgets/src/pane_host.rs",
-        "terminal::VoidListener",
-    ),
-    (
-        "crates/croft-software-widgets/src/pane_host.rs",
-        "terminal::ansi_rows_from",
-    ),
-    (
-        "crates/croft-software-widgets/src/pane_host.rs",
-        "terminal::resize_term",
-    ),
-    (
-        "crates/croft-software-widgets/src/testing/worker.rs",
+        "crates/croft-software-widgets/src/testing/worker/tests.rs",
         "testing::TestingPanel",
     ),
     ("src/scrubber.rs", "editor::Editor"),
@@ -85,7 +73,7 @@ fn uses(root: &Path) -> BTreeSet<(String, String)> {
 }
 
 /// Every `.rs` file under `dir`.
-fn rust_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn rust_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -122,7 +110,7 @@ fn widget_paths(after_crate: &str) -> Vec<String> {
 /// The paths of the use tree at the start of `s`, and how many bytes it
 /// takes: a name (with its `as` alias, if any), a name followed by `::` and
 /// a tree, or a `{…}` group.
-fn use_tree(s: &str) -> (Vec<String>, usize) {
+pub(crate) fn use_tree(s: &str) -> (Vec<String>, usize) {
     let trimmed = s.trim_start();
     let lead = s.len() - trimmed.len();
     if let Some(group) = trimmed.strip_prefix('{') {

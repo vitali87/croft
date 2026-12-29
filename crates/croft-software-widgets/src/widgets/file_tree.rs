@@ -22,6 +22,7 @@ mod navigation;
 mod new_and_rename;
 mod roots;
 mod selection;
+mod session;
 mod sticky;
 pub use deletion::TrashReceipt;
 pub use deletion::delete_target_for;
@@ -52,6 +53,8 @@ pub use new_and_rename::rename_in;
 pub use new_and_rename::rename_target;
 #[cfg(test)]
 use new_and_rename::*;
+pub use roots::RootListing;
+pub use session::RestoredFolders;
 use sticky::*;
 
 /// Link state captured while listing a folder, so redraw has no disk I/O.
@@ -63,6 +66,7 @@ pub enum LinkState {
     Broken,
 }
 
+#[derive(Clone)]
 pub struct Node {
     pub path: PathBuf,
     pub depth: usize,
@@ -257,7 +261,13 @@ impl FileTree {
     }
 
     fn new_inner(root: PathBuf, defer_symlinks: bool) -> Self {
-        let mut tree = Self {
+        let mut tree = Self::unloaded(root, defer_symlinks);
+        tree.load_children(0);
+        tree
+    }
+
+    fn unloaded(root: PathBuf, defer_symlinks: bool) -> Self {
+        Self {
             root: root.clone(),
             root_paths_cache: vec![root.clone()],
             nodes: vec![Node {
@@ -297,9 +307,7 @@ impl FileTree {
             defer_symlinks,
             pending_symlinks: std::cell::RefCell::new(BTreeSet::new()),
             symlink_cache: HashMap::new(),
-        };
-        tree.load_children(0);
-        tree
+        }
     }
 }
 

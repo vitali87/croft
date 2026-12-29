@@ -1,4 +1,4 @@
-#[path = "src/lsp/build_manifests.rs"]
+#[path = "src/ext_manifest/build_manifests.rs"]
 mod build_manifests;
 
 fn main() {

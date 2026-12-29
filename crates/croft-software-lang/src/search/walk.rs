@@ -328,6 +328,8 @@ pub(super) fn search_workspace_streaming_bounded<F>(
     let blocked = crate::file_index::macos_blocked_paths();
     let link_root = root.to_path_buf();
     let link_budget = crate::file_index::LinkedDirBudget::new();
+    let kept = filter.clone();
+    let own_stores = crate::paths::own_stores();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         // Keep the alias in results and let `ignore` break cycles (#985).
@@ -337,7 +339,10 @@ pub(super) fn search_workspace_streaming_bounded<F>(
             if entry.depth() == 0 {
                 return true;
             }
-            if is_vcs_store(entry.file_name()) {
+            if is_vcs_store(entry.file_name())
+                || own_stores.iter().any(|s| s == entry.path())
+                || !kept.walks(entry.path())
+            {
                 return false;
             }
             if !entry.path_is_symlink() {

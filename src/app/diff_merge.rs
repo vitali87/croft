@@ -1820,6 +1820,11 @@ impl App {
         // the buffer are handed to running sessions now that the file on disk
         // has the same lines, or they stay bound to the old line numbers.
         self.resend_breakpoints(path);
+        // The saved marks find their lines again by text, which the save may
+        // have changed (#1049).
+        if self.all_breakpoints().contains_key(path) || self.all_bookmarks().contains_key(path) {
+            self.schedule_marks_save();
+        }
     }
 
     /// Record each dirty tab of `paths` (any group) in Local History as a
@@ -2114,6 +2119,15 @@ pub(super) fn rebuild_diff_view(
             let right = std::fs::read(&old.right_path).ok()?;
             let right = crate::widgets::editor::decode_blob(&right, enc)?;
             two_sided(&head, &right)
+        }
+        DiffSource::HeadVsIndex { root, rel } => {
+            // Only git moves either side, and a status drain says it may have.
+            if !git_too {
+                return None;
+            }
+            let (head, index) =
+                super::scm::head_and_index_texts(root, rel, old.text_encoding).ok()?;
+            two_sided(&head, &index)
         }
         DiffSource::FixedLeft { left_text } => {
             if !written(&old.right_path) && !old.sides_moved_on_disk() {

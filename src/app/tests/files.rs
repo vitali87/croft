@@ -974,6 +974,7 @@ fn vs_code_files_encoding_applies_to_root_and_clears_on_change_workspace_root() 
     assert_eq!(app.editor.encoding, encoding_rs::WINDOWS_1252);
 
     app.change_workspace_root(inner);
+    app.settle_workspace_load();
     app.editor.open_pinned(&utf8_file).unwrap();
     assert_eq!(app.editor.encoding, encoding_rs::UTF_8);
     assert_eq!(app.editor.lines[0], "Grüße aus Köln");
@@ -1391,6 +1392,7 @@ fn cmd_shift_slash_on_a_file_changes_workspace_root_to_the_file_s_parent_dir() {
         handled,
         "Cmd+Shift+/ must be handled by the Explorer dispatcher"
     );
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), inner);
     assert_eq!(app.tree.root, inner);
 }
@@ -1896,6 +1898,7 @@ fn cmd_p_index_builds_in_background_and_rebuilds_on_workspace_root_change() {
     );
 
     app.change_workspace_root(b);
+    app.settle_workspace_load();
     let mut saw_b = false;
     for _ in 0..400 {
         app.poll_file_finder_index();
@@ -2838,6 +2841,29 @@ fn a_text_files_wal_named_sibling_is_not_part_of_its_stamp() {
 
 // ---- Save As, Save clean-up settings & Save All ----------------------------
 
+/// A new file saved with nothing in it stays open as an empty file (#3321):
+/// the caret of a tab with no lines at all was looked up, and croft went down.
+#[test]
+fn a_new_file_can_be_saved_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "b.txt", "keep\n");
+    app.new_untitled_file();
+    assert_eq!(app.editor.lines, [""]);
+    save_as(&mut app, "empty.html");
+    let path = tmp.path().join("empty.html");
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(
+        app.editor
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("empty.html"))
+    );
+    assert_eq!(app.editor.cursor_position_utf16(), (0, 0));
+    draw(&mut app, 100, 30);
+    type_keys(&mut app, "hi");
+    assert_eq!(app.editor.lines, ["hi"]);
+}
+
 /// Save As pre-fills the tab's path, refuses existing files, blank answers, and
 /// unwritable paths while keeping the tab intact, and moves the tab to a valid
 /// new path so subsequent saves go there.
@@ -3200,12 +3226,12 @@ fn detect_indentation_setting_controls_file_sniff_precedence() {
     assert!(!app.editor.indent_style().use_spaces);
 }
 
-/// #1553: `import_vscode::map_settings` maps all four core VS Code formatting
+/// #1553: `vscode_settings::map_settings` maps all four core VS Code formatting
 /// settings plus `editor.detectIndentation` both globally and in language
 /// blocks.
 #[test]
 fn vscode_indent_settings_and_language_blocks_import() {
-    let (settings, unmapped, _) = crate::import_vscode::map_settings(
+    let (settings, unmapped, _) = crate::vscode_settings::map_settings(
         serde_json::json!({
             "editor.tabSize": 2,
             "editor.insertSpaces": true,
@@ -3243,7 +3269,7 @@ fn vscode_indent_settings_and_language_blocks_import() {
         serde_json::json!("auto"),
     ] {
         let doc = serde_json::json!({ "editor.tabSize": invalid });
-        let (mapped, _, _) = crate::import_vscode::map_settings(doc.as_object().unwrap());
+        let (mapped, _, _) = crate::vscode_settings::map_settings(doc.as_object().unwrap());
         assert!(!mapped.contains_key("tab_size"));
     }
 }
@@ -3331,7 +3357,7 @@ fn save_clean_up_settings_editorconfig_precedence_and_vscode_import() {
     }
 
     // VS Code `files.*` save clean-up settings map onto croft keys.
-    let (settings, unmapped, _) = crate::import_vscode::map_settings(
+    let (settings, unmapped, _) = crate::vscode_settings::map_settings(
         serde_json::json!({
             "files.insertFinalNewline": true,
             "files.trimTrailingWhitespace": true,
@@ -4744,4 +4770,301 @@ fn save_with_encoding_cancels_pending_format_on_save_without_rewriting_file() {
     assert!(!app.drain_lsp_format_at(std::time::Instant::now() + FORMAT_ON_SAVE_TIMEOUT * 2));
     assert_eq!(std::fs::read(&f).unwrap(), b"caf\xe9\n");
     assert_eq!(app.editor.lines[0], "caf\u{00e9}");
+}
+
+fn settle_path_completion(app: &mut App) {
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "path completion", || {
+        app.poll_file_finder_paths();
+        !app.file_finder
+            .as_ref()
+            .is_some_and(|finder| finder.path_pending())
+    });
+}
+
+#[test]
+fn path_completion_chords_preserve_editor_focus_and_escape_drops_early_enter() {
+    use crate::widgets::file_finder::FileFinderMode;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Editor);
+    for (modifiers, mode) in [
+        (KeyModifiers::SUPER, FileFinderMode::OpenFile),
+        (
+            KeyModifiers::SUPER | KeyModifiers::SHIFT,
+            FileFinderMode::OpenFolder,
+        ),
+    ] {
+        assert!(app.handle_cmd_k_chord(key(KeyCode::Char('o'), modifiers)));
+        let picker = app.file_finder.as_mut().unwrap();
+        assert_eq!(picker.mode, mode);
+        picker.set_query("./");
+        app.open_file_finder_selection();
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(!app.poll_file_finder_paths());
+        assert!(app.file_finder.is_none() && app.workspace_load.is_none());
+        assert!(app.focus == Pane::Editor);
+    }
+}
+
+/// #1498: Quick Open resolves absolute and relative paths outside the
+/// workspace, honours `:line` hints, and drills into directories on Enter.
+#[test]
+fn quick_open_opens_external_file_with_line_hint_and_drills_into_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let outside_dir = tmp.path().join("md1");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(ws.join("a.py"), "x = 1\n").unwrap();
+    let outside_file = outside_dir.join("n.md");
+    std::fs::write(&outside_file, "one\ntwo\nthree\nfour\n").unwrap();
+
+    let mut app = App::new(ws.clone()).unwrap();
+    app.open_file_finder();
+    let query = format!("{}:3", outside_file.display());
+    for c in query.chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    settle_path_completion(&mut app);
+
+    assert!(app.file_finder.is_none());
+    assert_eq!(app.editor.path.as_deref(), Some(outside_file.as_path()));
+    assert_eq!(app.editor.cursor_row, 2, "0-based row for :3");
+
+    // Enter on a directory drills into it rather than failing to open a dir.
+    app.open_file_finder();
+    for c in outside_dir.display().to_string().chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    settle_path_completion(&mut app);
+    let finder = app
+        .file_finder
+        .as_ref()
+        .expect("drilling into a directory keeps Quick Open open");
+    assert!(finder.query.ends_with('/'), "query={}", finder.query);
+    assert!(
+        finder
+            .visible_results()
+            .iter()
+            .any(|r| r.entry.path == outside_file)
+    );
+}
+
+/// #1498: File: Open File… opens external files and File: Open Folder…
+/// re-roots the workspace to an external folder.
+#[test]
+fn open_file_and_open_folder_commands_work_outside_workspace() {
+    use crate::widgets::command_palette::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let ws = base.join("ws");
+    let other = base.join("other");
+    let at_dir = other.join("@scope");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&at_dir).unwrap();
+    let ext_file = other.join("notes.txt");
+    std::fs::write(&ext_file, "outside\n").unwrap();
+
+    let mut app = App::new(ws.clone()).unwrap();
+    app.run_command(Command::OpenFile);
+    assert!(app.file_finder.is_some());
+    for c in ext_file.display().to_string().chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    settle_path_completion(&mut app);
+    assert!(app.file_finder.is_none());
+    assert_eq!(app.editor.path.as_deref(), Some(ext_file.as_path()));
+
+    // File: Open Folder… re-roots the workspace; leading `@` in a directory
+    // name must not hijack the picker into Go to Symbol.
+    app.run_command(Command::OpenFolder);
+    for c in "@scope".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert!(
+        app.go_to_symbol.is_none() && app.file_finder.is_some(),
+        "OpenFolder mode must not switch to Go to Symbol on @"
+    );
+    app.file_finder
+        .as_mut()
+        .unwrap()
+        .set_query(&other.display().to_string());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    settle_path_completion(&mut app);
+    assert!(app.file_finder.is_none());
+    app.settle_workspace_load();
+    assert_eq!(app.workspace_root(), other.as_path());
+}
+
+/// #1498: a folder opened through a link opens under its real name, so the
+/// folders saved with it come back and Open Recent keeps that name.
+#[cfg(unix)]
+#[test]
+fn open_folder_through_a_link_restores_the_real_folders_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let [ws, real, extra] = ["ws", "real", "extra"].map(|name| {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    let alias = base.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let mut app = App::new(ws).unwrap();
+    app.workspace_folders_path = base.join("workspace_folders.json");
+    crate::workspace::save_folders_for_root(
+        &app.workspace_folders_path,
+        &real.display().to_string(),
+        vec![extra.clone()],
+    )
+    .unwrap();
+    app.run_command(crate::widgets::command_palette::Command::OpenFolder);
+    app.file_finder
+        .as_mut()
+        .unwrap()
+        .set_query(&alias.display().to_string());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    settle_path_completion(&mut app);
+    app.settle_workspace_load();
+
+    assert_eq!(app.workspace_root(), real.as_path());
+    assert!(app.roots.iter().any(|root| root == extra), "{}", app.status);
+    assert_eq!(app.recent.folders.first(), Some(&real));
+}
+
+/// #1498: File: Open Recent… persists recent folders and files across
+/// instances, re-roots or opens selections, and Ctrl+R respects Explorer
+/// rename and Vim redo.
+#[test]
+fn open_recent_persists_across_launches_and_ctrl_r_respects_clashes() {
+    use crate::widgets::command_palette::Command;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let ws1 = tmp.path().join("ws1");
+    let ws2 = tmp.path().join("ws2");
+    std::fs::create_dir_all(&ws1).unwrap();
+    std::fs::create_dir_all(&ws2).unwrap();
+    let f1 = ws1.join("first.rs");
+    std::fs::write(&f1, "fn first() {}\n").unwrap();
+
+    // First instance records ws1, opens f1, switches to ws2.
+    let mut app1 = App::new(ws1.clone()).unwrap();
+    app1.config_dir = cfg.clone();
+    // Simulate startup with the isolated persistence directory now in place.
+    app1.recent = crate::recent::RecentList::default();
+    app1.record_recent_folder(&ws1);
+    app1.editor.open_pinned(&f1).unwrap();
+    app1.sync_open_file_poll_mtime();
+    app1.change_workspace_root(ws2.clone());
+    app1.settle_workspace_load();
+    app1.recent_saver
+        .finish(std::time::Duration::from_secs(20))
+        .unwrap();
+    assert!(cfg.join("recent.json").is_file());
+
+    // Second instance loads recent.json and sees ws2, ws1, and f1.
+    let mut app2 = App::new(ws2.clone()).unwrap();
+    app2.config_dir = cfg.clone();
+    app2.focus_pane(Pane::Editor);
+    // Ctrl+R in non-vim Editor opens Open Recent.
+    app2.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .unwrap();
+    let picker = app2
+        .list_picker
+        .as_ref()
+        .expect("Ctrl+R opens Open Recent from Editor");
+    assert_eq!(picker.purpose, ListPurpose::OpenRecent);
+    let labels: Vec<String> = picker.rows.iter().map(|r| r.label.clone()).collect();
+    assert!(
+        labels.iter().any(|l| l.contains("ws1")),
+        "expected ws1 in {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l.contains("first.rs")),
+        "expected first.rs in {labels:?}"
+    );
+
+    // Selecting ws1 switches the workspace root back to ws1.
+    let ws1_idx = picker
+        .rows
+        .iter()
+        .position(|r| r.label.starts_with("Folder") && r.label.contains("ws1"))
+        .unwrap();
+    app2.list_picker.as_mut().unwrap().selected = ws1_idx;
+    app2.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    app2.settle_workspace_load();
+    assert_eq!(app2.workspace_root(), ws1.as_path());
+
+    // Selecting first.rs from Open Recent opens it in the editor.
+    app2.run_command(Command::OpenRecent);
+    let f1_idx = app2
+        .list_picker
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .position(|r| r.label.starts_with("File") && r.label.contains("first.rs"))
+        .unwrap();
+    app2.list_picker.as_mut().unwrap().selected = f1_idx;
+    app2.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app2.editor.path.as_deref(), Some(f1.as_path()));
+
+    // Ctrl+R in Explorer still opens Rename, NOT Open Recent.
+    app2.set_sidebar_view(SidebarView::Explorer);
+    app2.focus_pane(Pane::Tree);
+    app2.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(app2.list_picker.is_none());
+    assert!(app2.prompt.is_some(), "Explorer Ctrl+R must stay Rename");
+    app2.prompt = None;
+
+    // Ctrl+R in Vim Normal mode still belongs to Vim Redo, NOT Open Recent.
+    app2.vim.enabled = true;
+    app2.focus_pane(Pane::Editor);
+    app2.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app2.list_picker.is_none(),
+        "Vim Normal mode Ctrl+R must not open Open Recent"
+    );
+}
+
+/// #3309: a Save As error is shown whole however long the path is.
+#[test]
+fn a_save_as_error_is_shown_whole_for_a_long_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_plan_whose_folder_was_removed(tmp.path());
+    let name = format!("{}.txt", "long-name-".repeat(12));
+    let target = tmp.path().join(&name);
+    std::fs::write(&target, "kept").unwrap();
+    save_as(&mut app, target.to_str().unwrap());
+    let screen = draw_screen(&mut app, 80, 30);
+    assert!(screen.contains("a file already exists at"), "{screen}");
+    assert!(screen.contains("-name-.txt"), "to the end: {screen}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+
+    std::fs::create_dir(tmp.path().join("dir")).unwrap();
+    app.prompt = None;
+    save_as(&mut app, "dir");
+    let error = app.prompt.as_ref().and_then(|p| p.error.clone()).unwrap();
+    assert_eq!(error, "a folder already exists at dir");
 }

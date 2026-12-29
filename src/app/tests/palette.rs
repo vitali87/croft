@@ -1,6 +1,7 @@
 //! The command palette, quick open, the file finder and pickers.
 
 use super::*;
+use crate::widgets::picker_query::QueryField;
 
 /// Go to Implementations / References share an async-reply shape with call
 /// hierarchy: a late reply must not replace an open context menu, and
@@ -338,6 +339,61 @@ fn palette_editing_and_file_creation_commands() {
         assert!(md_app.editor.toggle_markdown_preview());
         md_app.run_command(Command::ClearBookmarks);
         assert!(md_app.editor.bookmarked_lines().is_empty());
+    }
+}
+
+/// #3283: Cmd+A selects the query in the palette, Quick Open and both symbol
+/// pickers, so typing replaces it, and Ctrl+U or Cmd+Backspace clears it.
+#[test]
+fn every_quick_input_selects_and_clears_its_query() {
+    type Show = fn(&mut App, PathBuf);
+    type Query = fn(&App) -> String;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("a.rs"), "fn a() {}\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&tmp.path().join("a.rs")).unwrap();
+    let root = tmp.path().to_path_buf();
+    let open: [(Show, Query); 4] = [
+        (
+            |app, _| app.open_command_palette(),
+            |app| app.command_palette.as_ref().unwrap().query.clone(),
+        ),
+        (
+            |app, _| app.open_file_finder(),
+            |app| app.file_finder.as_ref().unwrap().query.clone(),
+        ),
+        (
+            |app, _| app.open_go_to_symbol(),
+            |app| app.go_to_symbol.as_ref().unwrap().query.clone(),
+        ),
+        (
+            |app, root| {
+                app.workspace_symbols =
+                    Some(crate::widgets::workspace_symbols::WorkspaceSymbolPicker::new(root, ""));
+            },
+            |app| app.workspace_symbols.as_ref().unwrap().query.clone(),
+        ),
+    ];
+    let press = |app: &mut App, code, m| app.handle_key(KeyEvent::new(code, m)).unwrap();
+    for (show, query) in open {
+        show(&mut app, root.clone());
+        for c in "old".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Char('a'), KeyModifiers::SUPER);
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(query(&app), "n", "typing replaces the selected query");
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(query(&app), "");
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Backspace, KeyModifiers::SUPER);
+        assert_eq!(query(&app), "");
+        press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        press(&mut app, KeyCode::End, KeyModifiers::SHIFT);
+        app.handle_paste("pasted");
+        assert_eq!(query(&app), "pasted", "a paste replaces it too");
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     }
 }
 
@@ -1591,6 +1647,7 @@ fn esc_in_a_palette_the_user_opened_keeps_the_tour() {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         let _settings = own_settings(&mut app);
         app.start_demo();
+        app.settle_workspace_load();
         assert!(
             app.command_palette.is_none(),
             "fixture: step 1 opens no modal"
@@ -1601,6 +1658,7 @@ fn esc_in_a_palette_the_user_opened_keeps_the_tour() {
         assert!(app.command_palette.is_none());
         assert!(app.tour.is_some(), "the tour goes on");
         app.finish_tour();
+        app.settle_workspace_load();
     });
 }
 
@@ -1839,6 +1897,7 @@ fn palette_merge_accept_incoming_and_both_resolve_conflicts() {
 
     // Multi-root workspace: stages are still read from the file's own repo.
     app.add_workspace_folder(other.clone());
+    app.settle_workspace_load();
     app.active_scm_root = other;
     app.editor.cursor_row = shared_brace_footer(&app) - 1;
     app.run_command(Command::MergeAcceptBoth);

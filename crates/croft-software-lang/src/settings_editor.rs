@@ -7,6 +7,7 @@
 //! re-merges afterwards.
 
 use crate::config_layers::LayerKind;
+use crate::layer_file::{parse_layer, written};
 use crate::settings_table::Values;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -303,34 +304,6 @@ pub fn set_key_for_platform(
     written(text, map)
 }
 
-/// A layer file's text as its JSON object, read as JSONC like the layer
-/// loader: comments and trailing commas are allowed, as in VS Code's
-/// `settings.json` and in the file Open Settings (JSON) creates.
-fn parse_layer(text: &str) -> Result<serde_json::Map<String, Value>, String> {
-    match serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(text)) {
-        Ok(Value::Object(m)) => Ok(m),
-        Ok(_) => Err(String::from("the settings file is not a JSON object")),
-        Err(e) => Err(format!("the settings file does not parse: {e}")),
-    }
-}
-
-/// What a layer file `text` becomes holding `map`: the file edited in place,
-/// so its comments, layout and key order stay as the user wrote them, as
-/// when croft saves a setting from anywhere else (#1129, #2904). Plain,
-/// pretty-printed JSON only for a file there was none of, or one the
-/// in-place edit cannot place.
-fn written(text: &str, map: serde_json::Map<String, Value>) -> Result<String, String> {
-    let new = Value::Object(map);
-    if !text.trim().is_empty()
-        && let Some(edited) = crate::jsonc_edit::update(text, &new)
-    {
-        return Ok(edited);
-    }
-    serde_json::to_string_pretty(&new)
-        .map(|s| s + "\n")
-        .map_err(|e| e.to_string())
-}
-
 /// `text` (a layer file's JSONC object) without `key` (#1655), written
 /// like [`set_key`], in place; `Ok(None)` when the file does not set it,
 /// so nothing is written. Also drops `key` from the active `platform`
@@ -349,38 +322,6 @@ pub fn remove_key(text: &str, key: &str, platform: &str) -> Result<Option<String
         return Ok(None);
     }
     written(text, map).map(Some)
-}
-
-/// `text` (a layer file's JSONC object) with `item` taken out of the list
-/// at `key`, at the top level and in every platform scope block, each of
-/// which the loader merges over the flat keys on its platform; edited in
-/// place like [`set_key`]. `Ok(None)` when no list there holds `item`, so
-/// nothing is written. An error when the text is not a JSON object.
-pub fn remove_from_list(text: &str, key: &str, item: &str) -> Result<Option<String>, String> {
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    let mut map = parse_layer(text)?;
-    let mut removed = drop_list_item(&mut map, key, item);
-    for platform in crate::config_layers::PLATFORM_KEYS {
-        if let Some(Value::Object(block)) = map.get_mut(*platform) {
-            removed |= drop_list_item(block, key, item);
-        }
-    }
-    if !removed {
-        return Ok(None);
-    }
-    written(text, map).map(Some)
-}
-
-/// Take `item` out of the list at `key` in `map`; whether it was there.
-fn drop_list_item(map: &mut serde_json::Map<String, Value>, key: &str, item: &str) -> bool {
-    let Some(Value::Array(list)) = map.get_mut(key) else {
-        return false;
-    };
-    let before = list.len();
-    list.retain(|v| v.as_str() != Some(item));
-    list.len() != before
 }
 
 #[cfg(test)]
@@ -422,6 +363,7 @@ mod tests {
             "disabled_extensions",
             "tour_done",
             "mcp_consented",
+            "mcp_consented_manifests",
             "mcp_tool_fingerprints",
             "layout",
         ];
@@ -701,11 +643,10 @@ mod tests {
         assert_eq!(v["theme"], json!("dark"));
     }
 
-    /// #1655, #2904, #2920: `remove_key` clears flat and active-platform entries
-    /// in JSONC in place, and `remove_from_list` drops an item from top-level and
-    /// every platform block while returning `Ok(None)` when untouched.
+    /// #1655, #2904: `remove_key` clears flat and active-platform entries in
+    /// JSONC in place.
     #[test]
-    fn remove_key_and_remove_from_list_handle_jsonc_and_platform_blocks() {
+    fn remove_key_handles_jsonc_and_platform_blocks() {
         let jsonc = "{\n  // mine\n  \"theme\": \"dark\",\n  \"auto_save\": true,\n}";
         let out = remove_key(jsonc, "auto_save", "linux").unwrap().unwrap();
         assert!(out.contains("// mine"), "{out}");
@@ -733,21 +674,5 @@ mod tests {
         assert_eq!(remove_key("", "k", "linux").unwrap(), None);
         assert!(remove_key("[1, 2]", "k", "linux").is_err());
         assert!(remove_key("{ broken", "k", "linux").is_err());
-
-        // List removal across top-level and every platform block (#2920).
-        let text = "{\n  // mine\n  \"theme\": \"nord\",\n  \"mcp_consented\": [\"a\", \"b\"],\n  \"linux\": { \"mcp_consented\": [\"a\"] },\n  \"macos\": { \"mcp_consented\": [\"c\", \"a\"] }\n}\n";
-        let edited = remove_from_list(text, "mcp_consented", "a")
-            .unwrap()
-            .expect("the file lists it");
-        let v: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(&edited)).unwrap();
-        assert_eq!(v["mcp_consented"], json!(["b"]));
-        assert_eq!(v["linux"]["mcp_consented"], json!([]));
-        assert_eq!(v["macos"]["mcp_consented"], json!(["c"]));
-        assert!(
-            edited.contains("// mine") && edited.contains("nord"),
-            "{edited}"
-        );
-        assert_eq!(remove_from_list(&edited, "mcp_consented", "a"), Ok(None));
-        assert_eq!(remove_from_list("", "mcp_consented", "a"), Ok(None));
     }
 }

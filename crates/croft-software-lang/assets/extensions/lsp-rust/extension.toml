@@ -9,7 +9,7 @@
 # always cold on a large crate, so the crate-graph prime never finishes and
 # every hover / completion / semantic-token response comes back empty. Sharing
 # the default target/ reuses the user's warm build artifacts. Keep the release
-# tag in the target URLs in sync with RUST_ANALYZER_TARGETS in src/lsp/config.rs.
+# tag in the target URLs in sync with RUST_ANALYZER_TARGETS in src/ext_manifest/config.rs.
 id = "lsp-rust"
 name = "Rust (rust-analyzer)"
 description = "Rust language support via rust-analyzer (auto-provisioned if absent)."

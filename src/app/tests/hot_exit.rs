@@ -708,7 +708,7 @@ fn hot_exit_backup_write_settle_dedup_clean_and_permissions() {
     settle_hot_exit(&mut app);
     assert!(hot_exit_files(cache.path(), tmp.path()).is_empty());
     assert!(
-        !crate::hot_exit::workspace_dir(cache.path(), tmp.path()).exists(),
+        !crate::paths::workspace_dir(cache.path(), tmp.path()).exists(),
         "clean buffer creates not even the directory"
     );
 
@@ -770,6 +770,43 @@ fn hot_exit_backup_write_settle_dedup_clean_and_permissions() {
     assert!(hot_exit_files(cache.path(), tmp.path()).is_empty(), "saved");
 }
 
+/// A closed window gives no time for an edit to settle: what was typed the
+/// moment before is kept all the same, and a clean buffer leaves nothing.
+#[test]
+fn closing_the_terminal_keeps_the_last_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let app = app_with_open_file(tmp.path(), "a.txt", "alpha\n");
+    let mut app = with_hot_exit(app, cache.path());
+    app.keep_unsaved_for_next_launch();
+    assert!(hot_exit_files(cache.path(), tmp.path()).is_empty());
+
+    type_keys(&mut app, "x");
+    app.keep_unsaved_for_next_launch();
+    let backup = the_hot_exit_backup(cache.path(), tmp.path());
+    let text = backup.buffers[0].tab.unsaved_text.as_deref().unwrap();
+    assert!(text.starts_with("xalpha"), "{text}");
+}
+
+/// Edits the quit prompt was told to drop stay dropped when the terminal
+/// closes in the same moment.
+#[test]
+fn closing_the_terminal_after_a_discard_keeps_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let app = app_with_open_file(tmp.path(), "a.txt", "alpha\n");
+    let mut app = with_hot_exit(app, cache.path());
+    type_keys(&mut app, "x");
+    app.keep_unsaved_for_next_launch();
+    the_hot_exit_backup(cache.path(), tmp.path());
+
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.answer_unsaved(false);
+    assert!(app.quit);
+    app.keep_unsaved_for_next_launch();
+    assert!(hot_exit_files(cache.path(), tmp.path()).is_empty());
+}
+
 /// #862: a dropped croft's backup is isolated from other workspaces, restores
 /// unsaved text/cursor and immediately owns a backup in the workspace's next
 /// launch, and moves along when the workspace root changes.
@@ -814,6 +851,7 @@ fn hot_exit_restores_unsaved_tab_and_isolates_workspaces_and_root_change() {
 
     // Re-rooting the workspace moves this croft's backup to the new root.
     next.change_workspace_root(other.path().to_path_buf());
+    next.settle_workspace_load();
     settle_hot_exit(&mut next);
     assert!(
         hot_exit_files(cache.path(), tmp.path()).is_empty(),
@@ -1178,7 +1216,7 @@ fn hot_exit_retries_failed_writes_and_keeps_old_backup_until_rewrite_lands() {
     {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
-        let dir = crate::hot_exit::workspace_dir(cache.path(), tmp.path());
+        let dir = crate::paths::workspace_dir(cache.path(), tmp.path());
         let empty = dir.join("999999999.json");
         crate::hot_exit::Backup {
             workspace_root: tmp.path().to_path_buf(),
@@ -1263,7 +1301,7 @@ fn hot_exit_reports_unremovable_backups_at_settle_and_quit() {
 fn hot_exit_handles_corrupt_backups_fresh_vs_expired() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let dir = crate::hot_exit::workspace_dir(cache.path(), tmp.path());
+    let dir = crate::paths::workspace_dir(cache.path(), tmp.path());
     std::fs::create_dir_all(&dir).unwrap();
     let corrupt = dir.join("999999999.json");
     std::fs::write(&corrupt, "{\"workspace_root\": \"/tm").unwrap();
@@ -1288,13 +1326,20 @@ fn hot_exit_handles_corrupt_backups_fresh_vs_expired() {
     assert!(aged.status.contains("removed"), "{}", aged.status);
 }
 
-/// #862: backups owned by a live process (legacy pid-only `1.json` or matching
+/// #862: backups owned by a live process (legacy `pid.json` or matching
 /// `pid-start.json`) are left untouched; a backup whose live pid has a
 /// mismatched start time (recycled pid) is restored and consumed.
 #[test]
 fn hot_exit_respects_live_pids_and_reclaims_recycled_pids() {
-    let init = crate::hot_exit::start_time_of(1).expect("pid 1 runs");
-    for live_name in [String::from("1.json"), format!("1-{init}.json")] {
+    // macOS can hide the start time of pid 1 from an unprivileged user.
+    // Hold a child at an open pipe so its pid and start time are ours to read.
+    let mut owner = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = owner.id();
+    let started = crate::hot_exit::start_time_of(pid).expect("live child");
+    for live_name in [format!("{pid}.json"), format!("{pid}-{started}.json")] {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let (app, _) = app_with_unsaved_file(tmp.path());
@@ -1314,7 +1359,7 @@ fn hot_exit_respects_live_pids_and_reclaims_recycled_pids() {
         assert!(live.exists(), "{live_name}: not removed");
     }
 
-    // pid 1 did not start one second into 1970: recycled pid is restored.
+    // An earlier start time with the same live pid denotes a recycled pid.
     let tmp = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let (app, a) = app_with_unsaved_file(tmp.path());
@@ -1322,7 +1367,7 @@ fn hot_exit_respects_live_pids_and_reclaims_recycled_pids() {
     settle_hot_exit(&mut app);
     drop(app);
     let mine = hot_exit_files(cache.path(), tmp.path()).remove(0);
-    let recycled = mine.with_file_name("1-1.json");
+    let recycled = mine.with_file_name(format!("{pid}-1.json"));
     std::fs::rename(&mine, &recycled).unwrap();
 
     let mut next = with_hot_exit(App::new(tmp.path().to_path_buf()).unwrap(), cache.path());
@@ -1330,10 +1375,12 @@ fn hot_exit_respects_live_pids_and_reclaims_recycled_pids() {
     let ed = tab_for(&next, &a);
     assert!(ed.dirty && ed.lines[0] == "xalpha");
     assert!(!recycled.exists(), "consumed");
+    // Waiting closes the pipe and lets cat exit.
+    owner.wait().unwrap();
 }
 
-/// Two dead crofts' backups (`1-1.json`, `1-2.json`: pid 1 never started
-/// in 1970), each holding `a.txt` with the unsaved text `texts` gives it,
+/// Two dead crofts' backups under the same out-of-range pid as
+/// `as_a_dead_crofts_backup`, each holding `a.txt` with the text `texts` gives it,
 /// the second written later, and `extra` buffers added to the first.
 fn two_dead_backups_of_a(
     tmp: &std::path::Path,
@@ -1354,7 +1401,7 @@ fn two_dead_backups_of_a(
         if i == 0 {
             backup.buffers.extend(extra.iter().cloned());
         }
-        let file = mine.with_file_name(format!("1-{}.json", i + 1));
+        let file = mine.with_file_name(format!("999999999-{}.json", i + 1));
         backup.save(&file).unwrap();
         let written =
             std::time::SystemTime::now() - std::time::Duration::from_secs(60 - 30 * i as u64);
@@ -1492,7 +1539,7 @@ fn a_backup_at_this_crofts_own_path_is_moved_aside_before_restoring() {
     );
     let older = hot_exit_files(cache.path(), tmp.path())
         .into_iter()
-        .find(|f| f.ends_with("1-1.json"))
+        .find(|f| f.ends_with("999999999-1.json"))
         .unwrap();
     let own = crate::hot_exit::own_path(cache.path(), tmp.path());
     std::fs::rename(&older, &own).unwrap();
@@ -2198,6 +2245,210 @@ fn poll_saved_session_until_done(app: &mut App) -> bool {
     }
 }
 
+fn expand_for_session(app: &mut App, path: &Path) {
+    app.tree.selected = app
+        .tree
+        .nodes
+        .iter()
+        .position(|row| row.path == path)
+        .unwrap();
+    app.tree.expand_selected();
+}
+
+fn settle_session_folders(app: &mut App) {
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "saved folders", || {
+        app.poll_saved_session();
+        app.saved_folders.is_none()
+    });
+}
+
+#[test]
+fn saved_folders_follow_restored_roots_and_split_compact_rows_without_any_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("project");
+    let lib = tmp.path().join("lib");
+    let unused = tmp.path().join("unused");
+    let sessions = tmp.path().join("sessions");
+    let src = ws.join("src");
+    let package = lib.join("pkg");
+    let leaf = src.join("first/second/answer.txt");
+    let gone = ws.join("gone");
+    for path in [leaf.parent().unwrap(), &package, &unused, &gone] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(&leaf, "42").unwrap();
+    std::fs::write(package.join("header.h"), "").unwrap();
+    std::fs::write(unused.join("hidden"), "").unwrap();
+    let mut initial = App::new(ws.clone()).unwrap();
+    initial.session_dir = Some(sessions.clone());
+    initial.workspace_folders_path = tmp.path().join("folders.json");
+    for root in [&lib, &unused] {
+        initial.add_workspace_folder(root.clone());
+        initial.settle_workspace_load();
+    }
+    for path in [&src, &package, &gone] {
+        expand_for_session(&mut initial, path);
+    }
+    initial.tree.selected = initial
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == unused)
+        .unwrap();
+    initial.tree.collapse_selected();
+    initial.save_session_for_next_launch().unwrap();
+    std::fs::write(src.join("top.txt"), "new sibling splits the compact row").unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+
+    let mut next = App::new(ws).unwrap();
+    next.session_dir = Some(sessions);
+    next.workspace_folders_path = initial.workspace_folders_path.clone();
+    next.restore_workspace_folders();
+    next.read_saved_session(true);
+    assert!(poll_saved_session_until_done(&mut next));
+    assert!(
+        !next.poll_saved_session(),
+        "waiting for extra workspace sections"
+    );
+    assert!(next.saved_folders.is_some());
+    next.settle_workspace_load();
+    settle_session_folders(&mut next);
+    let paths: Vec<_> = next.tree.nodes.iter().map(|n| n.path.clone()).collect();
+    assert!(
+        paths.contains(&leaf) && paths.contains(&src.join("top.txt")),
+        "{paths:?}"
+    );
+    assert!(paths.contains(&package.join("header.h")));
+    assert!(!paths.contains(&unused.join("hidden")));
+    assert!(!paths.contains(&gone));
+    assert!(next.editor.is_blank_initial());
+}
+
+/// Saved folders not open yet are still the layout: quitting, relaunching or
+/// stopping before they open does not lose them.
+#[test]
+fn saved_folders_outlive_an_app_that_ends_before_opening_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("project");
+    let dir = ws.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("child"), "").unwrap();
+    let new_app = |sessions: &str| {
+        let mut app = App::new(ws.clone()).unwrap();
+        app.session_dir = Some(tmp.path().join(sessions));
+        app
+    };
+    let mut initial = new_app("quit");
+    expand_for_session(&mut initial, &dir);
+    let open = initial.capture_session_state();
+    assert!(open.explorer.expanded.contains(&dir));
+
+    let mut waiting = new_app("quit");
+    waiting.apply_session_state(&open);
+    assert_eq!(waiting.capture_session_state().explorer, open.explorer);
+    assert!(!waiting.poll_saved_session(), "started the folder job");
+    assert_eq!(waiting.capture_session_state().explorer, open.explorer);
+    waiting.save_session_for_next_launch().unwrap();
+
+    let mut relaunched = new_app("relaunch");
+    relaunched.apply_session_state(&open);
+    relaunched.save_pending_folders().unwrap();
+    for sessions in ["quit", "relaunch"] {
+        let mut next = new_app(sessions);
+        next.read_saved_session(true);
+        assert!(poll_saved_session_until_done(&mut next));
+        settle_session_folders(&mut next);
+        let child = dir.join("child");
+        assert!(next.tree.nodes.iter().any(|n| n.path == child));
+    }
+
+    // Nor does a worker that dies.
+    let Some(save_restore::SavedFolders::Reading { job, .. }) = &waiting.saved_folders else {
+        panic!("the folder job is under way");
+    };
+    job.wait(); // Its answer is gone, as from one that died.
+    waiting.poll_saved_session();
+    assert_eq!(waiting.capture_session_state().explorer, open.explorer);
+
+    // What the user did in the Explorer meanwhile is the newer layout.
+    waiting.tree.selected = 1;
+    assert!(waiting.capture_session_state().explorer.is_empty());
+}
+
+#[test]
+fn saved_folders_preserve_the_active_file_and_yield_to_navigation_or_an_opt_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("project");
+    let dir = ws.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = ws.join("a");
+    let b = ws.join("b");
+    let c = ws.join("c");
+    let child = dir.join("child");
+    for path in [&a, &b, &c, &child] {
+        std::fs::write(path, "first\nsecond\nthird\n").unwrap();
+    }
+    let sessions = tmp.path().join("sessions");
+    let new_app = || {
+        let mut app = App::new(ws.clone()).unwrap();
+        app.session_dir = Some(sessions.clone());
+        app
+    };
+    let mut initial = new_app();
+    expand_for_session(&mut initial, &dir);
+    for path in [&a, &b, &c] {
+        initial.editor.open_pinned(path).unwrap();
+    }
+    initial.editor.select(1);
+    initial.editor.cursor_row = 1;
+    initial.editor.cursor_col = 2;
+    initial.editor.scroll = 1;
+    initial.toggle_bookmark();
+    initial.save_session_for_next_launch().unwrap();
+    std::fs::remove_file(&a).unwrap();
+
+    let mut next = new_app();
+    next.read_saved_session(true);
+    assert!(poll_saved_session_until_done(&mut next));
+    assert_eq!(next.editor.path.as_deref(), Some(b.as_path()));
+    assert_eq!(next.editor.tab_count(), 2);
+    assert_eq!(
+        (
+            next.editor.cursor_row,
+            next.editor.cursor_col,
+            next.editor.scroll
+        ),
+        (1, 2, 1)
+    );
+    assert!(!next.poll_saved_session(), "started the folder job");
+    next.tree.selected = 1;
+    settle_session_folders(&mut next);
+    assert_eq!(next.tree.selected, 1);
+    assert!(!next.tree.nodes.iter().any(|row| row.path == child));
+
+    let mut welcome = new_app();
+    welcome.restore_editors = false;
+    welcome.read_saved_session(true);
+    assert!(poll_saved_session_until_done(&mut welcome));
+    assert!(welcome.editor.is_blank_initial());
+    assert!(welcome.saved_folders.is_none());
+    assert_eq!(
+        welcome.all_bookmarks()[&b]
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [2]
+    );
+
+    let mut switched = new_app();
+    switched.read_saved_session(true);
+    switched.change_workspace_root(dir.clone());
+    switched.settle_workspace_load();
+    assert!(!switched.poll_saved_session());
+    assert!(switched.editor.is_blank_initial());
+    assert_eq!(switched.workspace_root(), dir);
+}
+
 /// A clean exit saves tabs and bookmarks without unsaved text and keeps the
 /// session file across launches; another workspace ignores it (even if copied
 /// under its own path); an already-open tab receives only bookmarks.
@@ -2545,8 +2796,715 @@ fn idle_sleep_respects_secret_reveal_and_hot_exit_deadlines() {
     app.editor.last_edit_at =
         Some(Instant::now() - App::HOT_EXIT_DELAY + Duration::from_millis(30));
     assert!(app.next_idle_wait(0) <= Duration::from_millis(30));
+    app.marks_save_due = Some(Instant::now() + Duration::from_millis(10));
+    assert!(app.next_idle_wait(0) <= Duration::from_millis(10));
     app.redaction_reveal_until = Some(Instant::now() + Duration::from_millis(5));
     assert!(app.next_idle_wait(0) <= Duration::from_millis(5));
     app.redaction_reveal_until = Some(Instant::now());
     assert_eq!(app.next_idle_wait(1), Duration::ZERO);
+}
+
+/// #1049: let a pending checkpoint complete without sleeping for its debounce.
+fn flush_marks(app: &mut App) {
+    assert!(app.marks_save_due.is_some());
+    app.marks_save_due = Some(std::time::Instant::now());
+    app.settle_bookmarks();
+    app.flush_due_marks_save();
+    assert!(app.marks_save_due.is_none());
+    app.marks_writer.take().unwrap().wait().unwrap().unwrap();
+}
+
+#[test]
+fn saved_marks_preserve_clean_tabs_and_order_watch_removals_before_quit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let file = root.path().join("main.py");
+    let second = root.path().join("other.py");
+    std::fs::write(&file, "x = 1\nprint(x)\n").unwrap();
+    std::fs::write(&second, "other\n").unwrap();
+    let mut app = App::new(root.path().to_owned()).unwrap();
+    app.session_dir = Some(store.path().to_owned());
+    app.editor.open_pinned(&file).unwrap();
+    app.save_session_for_next_launch().unwrap();
+    app.editor.insert_str("unsaved line\n");
+    app.commit_breakpoint_condition(file.clone(), 3, "x == 1");
+    app.editor.open_in_new_tab(&second).unwrap();
+    app.add_watch_expression(String::from("one"));
+    app.add_watch_expression(String::from("two"));
+    flush_marks(&mut app);
+    let saved = app.saved_session_path().unwrap();
+    let read = || crate::session_state::SessionState::load(&saved).unwrap();
+    let state = read();
+    assert_eq!(state.watch_expressions, ["one", "two"]);
+    assert_eq!(state.tabs.len(), 1);
+    assert_eq!(state.tabs[0].path.as_ref(), Some(&file));
+    assert_eq!(state.breakpoints[&file][0].line, 2);
+    assert_eq!(
+        state.breakpoints[&file][0].line_text.as_deref(),
+        Some("print(x)")
+    );
+    assert!(
+        !std::fs::read_to_string(&saved)
+            .unwrap()
+            .contains("unsaved line")
+    );
+
+    app.remove_watch_expression(0);
+    flush_marks(&mut app);
+    assert_eq!(read().watch_expressions, ["two"]);
+    app.run_command(crate::widgets::command_palette::Command::DebugClearWatch);
+    flush_marks(&mut app);
+    assert!(read().watch_expressions.is_empty());
+
+    app.add_watch_expression(String::from("before"));
+    app.marks_save_due = Some(std::time::Instant::now());
+    app.flush_due_marks_save();
+    assert!(app.marks_writer.is_some());
+    app.add_watch_expression(String::from("after"));
+    app.save_session_for_next_launch().unwrap();
+    assert_eq!(read().watch_expressions, ["before", "after"]);
+    assert!(app.marks_writer.is_none());
+}
+
+#[test]
+fn saved_marks_bind_closed_files_before_f5_and_drop_unmatched_expressions() {
+    let root = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let script = root.path().join("a.py");
+    let other = root.path().join("b.py");
+    std::fs::write(&script, "x = 1\nprint(x)\nreturn_value = x\n").unwrap();
+    std::fs::write(&other, "run()\n").unwrap();
+    let make_app = || {
+        let mut app = App::new(root.path().to_owned()).unwrap();
+        app.session_dir = Some(store.path().to_owned());
+        app
+    };
+    let mut app = make_app();
+    app.editor.open_pinned(&script).unwrap();
+    app.commit_breakpoint_condition(script.clone(), 2, "x > 0");
+    app.commit_hit_condition(script.clone(), 2, "2");
+    app.commit_logpoint(script.clone(), 3, "return {x}");
+    app.toggle_bookmark_at(2);
+    app.editor.close_tab(0);
+    app.settle_bookmarks();
+    app.editor.open_pinned(&other).unwrap();
+    app.debug_toggle_breakpoint();
+    app.debug.temp_breakpoint = Some((other.clone(), 1));
+    assert!(app.collect_editor_breakpoints().contains_key(&other));
+    assert!(!app.capture_session_state().breakpoints.contains_key(&other));
+    app.save_session_for_next_launch().unwrap();
+
+    std::fs::write(&script, "# comment\nx = 1\nprint(x)\nother_call()\n").unwrap();
+    let mut restored = make_app();
+    restored.editor.open_pinned(&other).unwrap();
+    restored.read_saved_session(false);
+    assert!(poll_saved_session_until_done(&mut restored));
+    let specs = restored.collect_editor_breakpoints();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[&script].len(), 1);
+    let bp = &specs[&script][0];
+    assert_eq!(bp.line, 3);
+    assert_eq!(bp.condition.as_deref(), Some("x > 0"));
+    assert_eq!(bp.hit_condition.as_deref(), Some("2"));
+    assert!(bp.log_message.is_none());
+    assert_eq!(restored.run_debug.breakpoints.len(), 1);
+    assert_eq!(
+        restored.all_bookmarks()[&script],
+        std::collections::BTreeSet::from([3])
+    );
+    restored.editor.open_in_new_tab(&script).unwrap();
+    restored.settle_bookmarks();
+    assert!(restored.editor.breakpoints[&script].contains(&3));
+    restored.editor.close_tab(1);
+    restored.settle_bookmarks();
+    restored.remove_breakpoint_at(&script, 3);
+    flush_marks(&mut restored);
+    assert!(restored.collect_editor_breakpoints().is_empty());
+    let saved =
+        crate::session_state::SessionState::load(&restored.saved_session_path().unwrap()).unwrap();
+    assert!(saved.breakpoints.is_empty());
+}
+
+#[test]
+fn saved_marks_do_not_evaluate_another_workspaces_watch_after_a_root_switch() {
+    let parent = tempfile::tempdir().unwrap();
+    let old = parent.path().join("old");
+    let next = parent.path().join("next");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&next).unwrap();
+    let saved = parent.path().join("sessions");
+    let mut next_app = App::new(next.clone()).unwrap();
+    next_app.session_dir = Some(saved.clone());
+    next_app.add_watch_expression("next_only".into());
+    next_app.save_session_for_next_launch().unwrap();
+    let file = old.join("a.py");
+    std::fs::write(&file, "print(1)\n").unwrap();
+    let mut app = App::new(old.clone()).unwrap();
+    app.session_dir = Some(saved.clone());
+    app.editor.open_pinned(&file).unwrap();
+    app.add_watch_expression("old_only".into());
+    app.debug_toggle_breakpoint();
+    app.toggle_bookmark();
+    app.commit_function_breakpoint(String::from("work"));
+    app.change_workspace_root(next.clone());
+    app.settle_workspace_load();
+    assert!(poll_saved_session_until_done(&mut app));
+    assert_eq!(app.watch_exprs, ["next_only"]);
+    assert!(app.all_breakpoints().is_empty());
+    assert!(app.all_bookmarks().is_empty());
+    assert!(app.function_breakpoints.is_empty());
+    app.save_session_for_next_launch().unwrap();
+    let original =
+        crate::session_state::SessionState::load(&crate::session_state::saved_path(&saved, &old))
+            .unwrap();
+    assert_eq!(original.watch_expressions, ["old_only"]);
+    assert_eq!(original.function_breakpoints, ["work"]);
+    assert!(original.breakpoints.contains_key(&file));
+    assert!(original.bookmarks.contains_key(&file));
+}
+
+/// #1049 review: a debugger paused in the workspace being left hears nothing
+/// of the next workspace's marks, and a breakpoint whose line was edited and
+/// saved after the last checkpoint is there again on the way back.
+#[test]
+fn a_root_switch_keeps_marks_with_their_own_debugger_and_edited_lines() {
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path().canonicalize().unwrap();
+    let [old, next] = ["old", "next"].map(|name| base.join(name));
+    for dir in [&old, &next] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let saved = base.join("sessions");
+    let mut next_app = App::new(next.clone()).unwrap();
+    next_app.session_dir = Some(saved.clone());
+    next_app.add_watch_expression("next_only".into());
+    next_app.commit_function_breakpoint(String::from("next_function"));
+    next_app.save_session_for_next_launch().unwrap();
+
+    let file = old.join("a.py");
+    std::fs::write(&file, "print(1)\n").unwrap();
+    let mut app = App::new(old.clone()).unwrap();
+    app.session_dir = Some(saved);
+    app.editor.open_pinned(&file).unwrap();
+    app.debug_toggle_breakpoint();
+    flush_marks(&mut app);
+    let log = base.join("requests.log");
+    let mut session = super::debug::recording_member(&log);
+    session.stopped_thread = Some(1);
+    session.phase = crate::dap::session::SessionPhase::Stopped;
+    session.capabilities = serde_json::json!({"supportsFunctionBreakpoints": true});
+    app.adopt_debug_session("old", session, crate::app::debugger::LaunchSlot::Replace);
+    app.add_watch_expression("old_only".into());
+    flush_marks(&mut app);
+    app.editor.insert_str("edited ");
+    app.write_current_to_disk();
+    assert!(app.marks_save_due.is_some(), "a saved line is an anchor");
+
+    app.change_workspace_root(next);
+    app.settle_workspace_load();
+    assert!(poll_saved_session_until_done(&mut app));
+    assert_eq!(app.watch_exprs, ["next_only"]);
+    assert_eq!(app.function_breakpoints, ["next_function"]);
+    app.add_watch_expression("next_too".into());
+    // Nor does its late reply answer the same expression here.
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named
+        .backlog
+        .push(crate::dap::session::DapEvent::Evaluated {
+            context: String::from("watch"),
+            expression: String::from("next_only"),
+            result: String::from("old value"),
+            success: true,
+            variables_ref: 7,
+        });
+    app.poll_dap();
+    assert!(app.watch_vals.is_empty() && app.watch_refs.is_empty());
+
+    app.change_workspace_root(old);
+    app.settle_workspace_load();
+    assert!(poll_saved_session_until_done(&mut app));
+    assert_eq!(app.all_breakpoints()[&file][0].line, 1);
+    app.add_watch_expression("the_last".into());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the adapter's log",
+        || std::fs::read_to_string(&log).is_ok_and(|sent| sent.contains("the_last")),
+    );
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(sent.contains("old_only"));
+    assert!(!sent.contains("next_"), "{sent}");
+}
+
+/// #1049 review: what happens before the saved marks are read, or in another
+/// croft on the same workspace, adds to them and takes none away.
+#[test]
+fn saved_marks_survive_an_early_quit_a_quick_return_and_a_second_croft() {
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path().canonicalize().unwrap();
+    let [root, away] = ["root", "away"].map(|name| base.join(name));
+    for dir in [&root, &away] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let file = root.join("a.py");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+    let store = base.join("sessions");
+    let make_app = || {
+        let mut app = App::new(root.clone()).unwrap();
+        app.session_dir = Some(store.clone());
+        app
+    };
+    let read = || {
+        crate::session_state::SessionState::load(&crate::session_state::saved_path(&store, &root))
+            .unwrap()
+    };
+    let lines = |state: &crate::session_state::SessionState| {
+        let mut lines: Vec<_> = state.breakpoints[&file].iter().map(|b| b.line).collect();
+        lines.sort();
+        lines
+    };
+    let mut first = make_app();
+    first.editor.open_pinned(&file).unwrap();
+    first.commit_breakpoint_condition(file.clone(), 1, "x > 0");
+    first.commit_function_breakpoint("work".into());
+    first.add_watch_expression("saved".into());
+    first.save_session_for_next_launch().unwrap();
+
+    // Quit with the read still pending: tabs, marks and all are kept.
+    let mut hasty = make_app();
+    hasty.read_saved_session(true);
+    hasty.restore_editors = true;
+    hasty.saved_session.as_mut().unwrap().1 = true;
+    hasty.add_watch_expression("early".into());
+    hasty.save_session_for_next_launch().unwrap();
+    assert_eq!(read().watch_expressions, ["saved", "early"]);
+    assert_eq!(read().function_breakpoints, ["work"]);
+    assert_eq!(read().tabs.len(), 1);
+    assert_eq!(lines(&read()), [1]);
+
+    // Cleared before they showed, they are gone, here and in the file.
+    let mut clearing = make_app();
+    clearing.read_saved_session(false);
+    clearing.run_command(crate::widgets::command_palette::Command::DebugClearWatch);
+    clearing.debug_clear_function_breakpoints();
+    assert!(poll_saved_session_until_done(&mut clearing));
+    assert!(clearing.watch_exprs.is_empty() && clearing.function_breakpoints.is_empty());
+    flush_marks(&mut clearing);
+    assert!(read().watch_expressions.is_empty());
+    assert!(read().function_breakpoints.is_empty());
+    clearing.add_watch_expression("saved".into());
+    flush_marks(&mut clearing);
+
+    // Two crofts at once: each writes its own changes only.
+    let mut second = make_app();
+    second.read_saved_session(false);
+    assert!(poll_saved_session_until_done(&mut second));
+    clearing.add_watch_expression("theirs".into());
+    clearing.editor.open_pinned(&file).unwrap();
+    clearing.commit_breakpoint_condition(file.clone(), 3, "y > 0");
+    flush_marks(&mut clearing);
+    second.remove_watch_expression(0);
+    second.editor.open_pinned(&file).unwrap();
+    second.settle_bookmarks();
+    second.commit_breakpoint_condition(file.clone(), 4, "z > 0");
+    flush_marks(&mut second);
+    assert_eq!(read().watch_expressions, ["theirs"]);
+    assert_eq!(lines(&read()), [1, 3, 4]);
+
+    // Left and come back to at once: the write on its way, held up until
+    // both switches are over, is waited for.
+    second.add_watch_expression("last".into());
+    let turn = crate::session_state::hold_for_update(&second.saved_session_path().unwrap());
+    second.change_workspace_root(away);
+    second.settle_workspace_load();
+    second.change_workspace_root(root.clone());
+    second.settle_workspace_load();
+    assert!(!second.poll_saved_session());
+    drop(turn);
+    assert!(poll_saved_session_until_done(&mut second));
+    assert_eq!(second.watch_exprs, ["theirs", "last"]);
+}
+
+/// #1049 review: a relaunch's marks sit on the text its tab carries, also when
+/// another split holds them, and the handoff goes only once they are saved.
+#[test]
+fn a_handoff_keeps_marks_on_their_text_and_goes_once_they_are_saved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("a.py");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    let store = tmp.path().join("sessions");
+    let make_app = || {
+        let mut app = App::new(root.clone()).unwrap();
+        app.session_dir = Some(store.clone());
+        app
+    };
+    let mut app = make_app();
+    app.editor.open_pinned(&file).unwrap();
+    app.commit_breakpoint_condition(file.clone(), 2, "x > 0");
+    app.toggle_bookmark_at(3);
+    app.split_editor();
+    let split = app
+        .editor_layout
+        .inactive_groups_mut()
+        .next()
+        .expect("a second group");
+    split.insert_str("unsaved\n");
+    assert!(!app.editor.dirty);
+    let state = app.capture_handoff();
+    assert!(state.marks_saved && app.marks_save_due.is_none());
+    assert_eq!(state.breakpoints[&file][0].line, 3, "on the split's text");
+    assert_eq!(
+        state.bookmarks[&file],
+        std::collections::BTreeSet::from([4])
+    );
+    let read = || {
+        crate::session_state::SessionState::load(&crate::session_state::saved_path(&store, &root))
+            .unwrap()
+    };
+    assert_eq!(read().breakpoints[&file][0].line, 2, "on the file's");
+
+    // One an older croft wrote, or that could not be saved, is saved first.
+    let handoff = tmp.path().join("handoff.json");
+    let mut newer = state.clone();
+    newer.watch_expressions = vec!["newer".into()];
+    std::fs::write(&handoff, "{}").unwrap();
+    let mut updated = make_app();
+    let _ = updated.apply_session_state(&newer);
+    newer.marks_saved = false;
+    updated.adopt_handoff_marks(handoff.clone(), &newer, false);
+    updated
+        .marks_writer
+        .take()
+        .unwrap()
+        .wait()
+        .unwrap()
+        .unwrap();
+    assert!(!handoff.exists());
+    assert_eq!(read().watch_expressions, ["newer"]);
+    assert_eq!(read().breakpoints[&file][0].line, 2);
+
+    // Relaunched before the saved marks were read: the next one reads them.
+    let mut early = make_app();
+    early.read_saved_session(false);
+    let state = early.capture_handoff();
+    assert!(state.marks_saved && state.marks_unread && state.watch_expressions.is_empty());
+    std::fs::write(&handoff, "{}").unwrap();
+    let mut updated = make_app();
+    let _ = updated.apply_session_state(&state);
+    updated.adopt_handoff_marks(handoff.clone(), &state, false);
+    assert!(poll_saved_session_until_done(&mut updated));
+    assert!(!handoff.exists());
+    assert_eq!(updated.watch_exprs, ["newer"]);
+
+    // The same while the session file can't be written: the handoff has the
+    // new marks alone, and the next croft adds them to the unread ones.
+    let turn = crate::session_state::hold_for_update(&early.saved_session_path().unwrap());
+    let mut early = make_app();
+    early.read_saved_session(false);
+    early.add_watch_expression("early".into());
+    let state = early.capture_handoff();
+    assert!(!state.marks_saved && state.marks_unread);
+    assert_eq!(read().watch_expressions, ["newer"], "not past the lock");
+    drop(turn);
+    std::fs::write(&handoff, "{}").unwrap();
+    let mut updated = make_app();
+    let _ = updated.apply_session_state(&state);
+    updated.adopt_handoff_marks(handoff.clone(), &state, false);
+    assert!(poll_saved_session_until_done(&mut updated));
+    assert!(!handoff.exists());
+    assert_eq!(read().watch_expressions, ["newer", "early"]);
+    assert_eq!(updated.watch_exprs, ["early", "newer"]);
+    assert_eq!(read().breakpoints[&file][0].line, 2);
+
+    // A file that can't be read for a while keeps its saved marks.
+    let aside = tmp.path().join("aside.py");
+    std::fs::rename(&file, &aside).unwrap();
+    updated.add_watch_expression("third".into());
+    flush_marks(&mut updated);
+    std::fs::rename(&aside, &file).unwrap();
+    assert_eq!(read().watch_expressions.len(), 3);
+    assert_eq!(read().breakpoints[&file][0].line, 2);
+}
+
+/// #1049 review: a launch waits for the saved breakpoints, a stop takes it
+/// back, and a kept breakpoint finds its line in a file changed meanwhile.
+#[test]
+fn a_launch_waits_for_the_saved_marks_and_kept_ones_follow_their_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("a.py");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let store = tmp.path().join("sessions");
+    let mut app = App::new(root.clone()).unwrap();
+    app.session_dir = Some(store.clone());
+    app.editor.open_pinned(&file).unwrap();
+    app.commit_breakpoint_condition(file.clone(), 2, "x > 0");
+    app.save_session_for_next_launch().unwrap();
+
+    let mut app = App::new(root).unwrap();
+    app.session_dir = Some(store);
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+    let launch = |app: &mut App| {
+        let seen = seen.clone();
+        app.launch_with_unsaved_saved(move |app| {
+            seen.set(seen.get() + 1 + app.collect_editor_breakpoints().len());
+        });
+    };
+    app.read_saved_session(false);
+    launch(&mut app);
+    assert_eq!(seen.get(), 0);
+    assert!(app.status.contains("saved breakpoints"), "{}", app.status);
+    app.debug_stop_by_user();
+    launch(&mut app);
+    assert!(poll_saved_session_until_done(&mut app));
+    assert_eq!(seen.get(), 2, "once, with the breakpoint");
+    launch(&mut app);
+    assert_eq!(seen.get(), 4, "at once from here on");
+
+    std::fs::write(&file, "zero\none\ntwo\n").unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.settle_bookmarks();
+    assert_eq!(app.all_breakpoints()[&file][0].line, 3);
+    app.editor.close_tab(0);
+    app.settle_bookmarks();
+    std::fs::write(&file, "zero\none\nother\n").unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.settle_bookmarks();
+    assert!(app.all_breakpoints().is_empty(), "its line is gone");
+}
+
+/// #1049 review: marks set while the saved ones load join them, a launch
+/// asked for meanwhile runs the file it was asked for in, and a tab closed
+/// while its file is away leaves the saved marks as they were.
+#[test]
+fn early_marks_join_the_saved_ones_and_a_launch_keeps_its_file() {
+    use std::collections::BTreeSet;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("a.py");
+    let other = root.join("b.py");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+    std::fs::write(&other, "other\n").unwrap();
+    let store = tmp.path().join("sessions");
+    let make_app = || {
+        let mut app = App::new(root.clone()).unwrap();
+        app.session_dir = Some(store.clone());
+        app.editor.open_pinned(&file).unwrap();
+        app
+    };
+    let mut app = make_app();
+    app.commit_breakpoint_condition(file.clone(), 1, "x > 0");
+    app.commit_breakpoint_condition(file.clone(), 2, "old");
+    app.toggle_bookmark_at(1);
+    app.save_session_for_next_launch().unwrap();
+
+    let mut app = make_app();
+    app.read_saved_session(true);
+    app.commit_breakpoint_condition(file.clone(), 2, "new");
+    app.commit_breakpoint_condition(file.clone(), 4, "y > 0");
+    app.toggle_bookmark_at(3);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let front = seen.clone();
+    app.launch_with_unsaved_saved(move |app| *front.borrow_mut() = app.editor.path.clone());
+    app.editor.open_in_new_tab(&other).unwrap();
+    assert!(poll_saved_session_until_done(&mut app));
+    let conditions: Vec<_> = app.all_breakpoints()[&file]
+        .iter()
+        .map(|bp| (bp.line, bp.condition.clone().unwrap()))
+        .collect();
+    let expected = [(1, "x > 0"), (2, "new"), (4, "y > 0")];
+    assert_eq!(conditions, expected.map(|(line, c)| (line, c.to_string())));
+    assert_eq!(app.all_bookmarks()[&file], BTreeSet::from([1, 3]));
+    assert_eq!(seen.borrow().as_ref(), Some(&file));
+    assert_eq!(app.editor.path.as_ref(), Some(&other), "back in front");
+    flush_marks(&mut app);
+    let read = || {
+        crate::session_state::SessionState::load(&crate::session_state::saved_path(&store, &root))
+            .unwrap()
+    };
+    let saved = read();
+    assert_eq!(saved.breakpoints[&file].len(), 3);
+
+    let tab = app.editor.find_tab_with_path(&file).unwrap();
+    app.editor.select(tab);
+    app.editor.insert_str("edited ");
+    let aside = tmp.path().join("aside.py");
+    std::fs::rename(&file, &aside).unwrap();
+    app.editor.close_tab(tab);
+    app.settle_bookmarks();
+    app.add_watch_expression("later".into());
+    flush_marks(&mut app);
+    std::fs::rename(&aside, &file).unwrap();
+    app.add_watch_expression("later still".into());
+    flush_marks(&mut app);
+    assert_eq!(read().breakpoints, saved.breakpoints);
+    assert_eq!(read().bookmarks, saved.bookmarks);
+    assert_eq!(read().bookmark_text, saved.bookmark_text);
+}
+
+/// #1049 review: the failure breakpoint is left out of the saved ones where
+/// it is now, and one of the user's that takes its old line is not.
+#[test]
+fn a_failure_breakpoint_is_told_from_the_users_after_an_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.py", "one\ntwo\nthree\n");
+    let file = app.editor.path.clone().unwrap();
+    app.commit_breakpoint_condition(file.clone(), 1, "mine");
+    app.commit_breakpoint_condition(file.clone(), 2, "failure");
+    app.debug.temp_breakpoint = Some((file.clone(), 2));
+    app.settle_bookmarks();
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    app.editor.insert_str("new\n");
+    app.settle_bookmarks();
+    let lines = |app: &App| {
+        let marks = app.capture_marks();
+        let bps = marks.breakpoints[&file].iter();
+        bps.map(|bp| bp.condition.clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(app.all_breakpoints()[&file].len(), 2);
+    assert_eq!(lines(&app), ["mine"]);
+    app.disarm_failure_breakpoint();
+    assert_eq!(app.all_breakpoints()[&file][0].line, 2);
+    assert_eq!(app.all_breakpoints()[&file].len(), 1);
+}
+
+/// #1049: breakpoints (plain, conditional, hit-count, logpoint, and function)
+/// and bookmarks persist per workspace across restart, survive external edits
+/// by re-anchoring on line text, flush on debounced change even without Ctrl+Q,
+/// and carry across a self-update re-exec handoff.
+#[test]
+fn breakpoints_and_bookmarks_persist_relocate_and_survive_reexec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    let a = ws.join("big.py");
+    std::fs::write(
+        &a,
+        "def work(x):\n    y = x + 1\n    z = y * 2\n    return z\n",
+    )
+    .unwrap();
+    let sessions = tmp.path().join("sessions");
+
+    let mut app = App::new(ws.clone()).unwrap();
+    app.session_dir = Some(sessions.clone());
+    app.editor.open_pinned(&a).unwrap();
+
+    // Line 2: conditional + hit-count breakpoint; line 3: logpoint; line 4: bookmark.
+    app.commit_breakpoint_condition(a.clone(), 2, "x > 5");
+    app.commit_hit_condition(a.clone(), 2, "3");
+    app.commit_logpoint(a.clone(), 3, "y={y}");
+    app.commit_function_breakpoint(String::from("work"));
+    app.add_watch_expression(String::from("x + y"));
+    app.watch_vals.insert(
+        String::from("x + y"),
+        (String::from("private result"), true),
+    );
+    app.editor.cursor_row = 3;
+    app.toggle_bookmark();
+
+    // Debounced save flushes to disk without requiring Ctrl+Q.
+    flush_marks(&mut app);
+    let saved_path = crate::session_state::saved_path(&sessions, &ws);
+    assert!(saved_path.exists(), "debounced save wrote session file");
+
+    // 1. Self-update re-exec handoff carries all breakpoints & bookmarks in SessionState.
+    let handoff = app.capture_session_state();
+    let mut updated = App::new(ws.clone()).unwrap();
+    let _ = updated.apply_session_state(&handoff);
+    assert_eq!(updated.function_breakpoints, vec!["work"]);
+    assert_eq!(updated.watch_exprs, ["x + y"]);
+    assert!(updated.watch_vals.is_empty());
+    assert_eq!(
+        updated.editor.breakpoints.get(&a),
+        Some(&std::collections::BTreeSet::from([2, 3]))
+    );
+    assert_eq!(
+        updated
+            .editor
+            .breakpoint_conditions
+            .get(&a)
+            .and_then(|m| m.get(&2))
+            .map(String::as_str),
+        Some("x > 5")
+    );
+    assert_eq!(
+        updated
+            .editor
+            .breakpoint_hit_conditions
+            .get(&a)
+            .and_then(|m| m.get(&2))
+            .map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        updated
+            .editor
+            .breakpoint_logs
+            .get(&a)
+            .and_then(|m| m.get(&3))
+            .map(String::as_str),
+        Some("y={y}")
+    );
+    assert_eq!(updated.editor.bookmarked_lines(), vec![4]);
+    assert_eq!(updated.run_debug.breakpoints.len(), 2);
+
+    // 2. External edit inserts two header lines before reopening: breakpoints
+    // and bookmarks re-anchor by their saved line text to lines 4, 5, and 6.
+    std::fs::write(
+        &a,
+        "# header 1\n# header 2\ndef work(x):\n    y = x + 1\n    z = y * 2\n    return z\n",
+    )
+    .unwrap();
+    let mut reopened = App::new(ws.clone()).unwrap();
+    reopened.session_dir = Some(sessions.clone());
+    reopened.editor.open_pinned(&a).unwrap();
+    reopened.read_saved_session(false);
+    assert!(poll_saved_session_until_done(&mut reopened));
+    assert_eq!(
+        reopened.editor.breakpoints.get(&a),
+        Some(&std::collections::BTreeSet::from([4, 5])),
+        "breakpoints relocated +2 lines with external edit"
+    );
+    assert_eq!(
+        reopened
+            .editor
+            .breakpoint_conditions
+            .get(&a)
+            .and_then(|m| m.get(&4))
+            .map(String::as_str),
+        Some("x > 5")
+    );
+    assert_eq!(
+        reopened
+            .editor
+            .breakpoint_hit_conditions
+            .get(&a)
+            .and_then(|m| m.get(&4))
+            .map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        reopened
+            .editor
+            .breakpoint_logs
+            .get(&a)
+            .and_then(|m| m.get(&5))
+            .map(String::as_str),
+        Some("y={y}")
+    );
+    assert_eq!(reopened.editor.bookmarked_lines(), vec![6]);
+    assert_eq!(reopened.function_breakpoints, vec!["work"]);
+    assert_eq!(reopened.watch_exprs, ["x + y"]);
+    assert!(reopened.watch_vals.is_empty());
+    assert!(
+        !std::fs::read_to_string(&saved_path)
+            .unwrap()
+            .contains("private result")
+    );
+    assert_eq!(reopened.run_debug.breakpoints.len(), 2);
 }

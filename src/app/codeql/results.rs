@@ -232,7 +232,8 @@ impl App {
             self.status = format!("Result {row} has no location");
             return;
         };
-        let Some(path) = self.codeql_source_file(&loc.path) else {
+        let db = Self::codeql_table_database(&table);
+        let Some(path) = self.codeql_source_file(&loc.path, db.as_deref()) else {
             self.status = format!("{} is not on this machine", loc.path.display());
             return;
         };
@@ -246,25 +247,44 @@ impl App {
         };
     }
 
+    /// The database the results `table` is of ran on: a run's tables are
+    /// together in its folder.
+    fn codeql_table_database(table: &Path) -> Option<PathBuf> {
+        crate::codeql_query::History::load(&Self::codeql_history_path())
+            .entries
+            .iter()
+            .find(|e| e.output == table || e.output.parent() == table.parent())
+            .and_then(Self::codeql_run_database)
+    }
+
     /// A source file a CodeQL result names, on this machine: the path
-    /// itself, else its copy in an extracted source archive or in a
-    /// database's `src` folder, which both mirror the original paths.
-    pub(in crate::app) fn codeql_source_file(&self, path: &Path) -> Option<PathBuf> {
+    /// itself, else its copy in the source of `db`, the database it is from,
+    /// either the archive's extraction or the `src` folder. Both mirror the
+    /// original paths. Without `db`, the current database goes first and then
+    /// the others.
+    pub(in crate::app) fn codeql_source_file(
+        &self,
+        path: &Path,
+        db: Option<&Path>,
+    ) -> Option<PathBuf> {
         if path.is_file() {
             return Some(path.to_path_buf());
         }
         let rel = path.strip_prefix("/").unwrap_or(path);
-        let extracted = std::fs::read_dir(Self::codeql_source_cache_dir())
-            .into_iter()
+        let dbs: Vec<PathBuf> = match db {
+            Some(db) => vec![db.to_path_buf()],
+            None => {
+                let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
+                let mut dbs: Vec<_> = store.databases.into_iter().map(|d| d.path).collect();
+                if let Some(current) = store.current.filter(|&i| i < dbs.len()) {
+                    dbs[..=current].rotate_right(1);
+                }
+                dbs
+            }
+        };
+        dbs.iter()
+            .flat_map(|db| [self.codeql_extracted_source(db), Some(db.join("src"))])
             .flatten()
-            .flatten()
-            .map(|e| e.path());
-        let src = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path())
-            .databases
-            .into_iter()
-            .map(|d| d.path.join("src"));
-        extracted
-            .chain(src)
             .map(|root| root.join(rel))
             .find(|p| p.is_file())
     }

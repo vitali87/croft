@@ -3,16 +3,6 @@
 
 use super::*;
 
-/// Hard cap on the size of a single text file the editor will load.
-/// 50MB comfortably accommodates real-world LSP / build / debug logs
-/// (the user hit "File too large" on a 7.4MB lsp.log under the old 5MB
-/// cap) while still capping pathological inputs that would freeze the
-/// UI thread during initial `Vec<String>` allocation + tree-sitter
-/// highlight recompute. The cap applies AFTER the dedicated image /
-/// PDF / spreadsheet branches in `open`, so larger media keep their
-/// own per-format limits.
-pub(super) const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
-
 /// Outcome of an FS-sync sweep over a single tab (`reload_or_flag_conflict`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalChange {
@@ -438,7 +428,7 @@ impl Editor {
                     .or_else(|| {
                         crate::file_encoding::declared_for(
                             path,
-                            &crate::editorconfig::for_file(path),
+                            crate::editorconfig::for_file(path).charset,
                         )
                         .map(|c| c.encoding)
                     })
@@ -591,7 +581,7 @@ impl Editor {
         let editorconfig = crate::editorconfig::for_file(path);
         let declared = sniffed
             .is_none()
-            .then(|| crate::file_encoding::declared_for(path, &editorconfig))
+            .then(|| crate::file_encoding::declared_for(path, editorconfig.charset))
             .flatten();
         let enc = sniffed
             .map(|(e, _)| e)
@@ -853,14 +843,30 @@ impl Editor {
         if !self.dirty {
             return self.bytes_for_disk();
         }
-        let snap = self
-            .undo_stack
+        let snap = self.saved_step()?;
+        let (encoded, had_errors) = self.encode_for_disk(&self.snapshot_text(snap, snap.eol));
+        (!had_errors).then_some(encoded)
+    }
+
+    /// The newest undo or redo step that holds the buffer as last saved.
+    fn saved_step(&self) -> Option<&Snapshot> {
+        self.undo_stack
             .iter()
             .rev()
             .chain(self.redo_stack.iter().rev())
-            .find(|s| !s.dirty && s.save_seq == self.save_seq)?;
-        let (encoded, had_errors) = self.encode_for_disk(&self.snapshot_text(snap));
-        (!had_errors).then_some(encoded)
+            .find(|s| !s.dirty && s.save_seq == self.save_seq)
+    }
+
+    /// Whether the buffer, line endings included, is what [`Self::saved_step`]
+    /// holds. Never while the file on disk has moved on from it.
+    pub(super) fn matches_saved_step(&self) -> bool {
+        !self.disk_conflict
+            && self.disk_report.is_none()
+            && self.saved_step().is_some_and(|s| {
+                s.eol == self.eol
+                    && s.final_newline == self.final_newline
+                    && s.lines.iter().eq(self.lines.iter().map(String::as_str))
+            })
     }
 
     /// The actual next step matters for a workspace undo. Typing then
@@ -873,7 +879,7 @@ impl Editor {
             &self.undo_stack
         };
         stack.last().is_some_and(|snap| {
-            let text = self.snapshot_text(snap);
+            let text = self.snapshot_text(snap, self.eol_after(snap));
             let (encoded, had_errors) = self.encode_for_disk(&text);
             let bytes = if had_errors {
                 text.as_bytes()
@@ -884,14 +890,10 @@ impl Editor {
         })
     }
 
-    fn snapshot_text(&self, snap: &Snapshot) -> String {
-        let mut content = snap
-            .lines
-            .iter()
-            .collect::<Vec<_>>()
-            .join(self.eol.sequence());
+    fn snapshot_text(&self, snap: &Snapshot, eol: LineEnding) -> String {
+        let mut content = snap.lines.iter().collect::<Vec<_>>().join(eol.sequence());
         if snap.final_newline && !content.is_empty() {
-            content.push_str(self.eol.sequence());
+            content.push_str(eol.sequence());
         }
         content
     }
@@ -1077,7 +1079,7 @@ impl Editor {
     /// reader sees, so a commit moves the stamp and the tab reloads. Only a
     /// SQLite view counts it: a plain file with a `<name>-wal` sibling keeps
     /// its own stamp, untouched by whatever that sibling is.
-    pub(super) fn disk_stamp_with_wal(path: &Path, sqlite: bool) -> Option<(SystemTime, u64)> {
+    pub fn disk_stamp_with_wal(path: &Path, sqlite: bool) -> Option<(SystemTime, u64)> {
         let stamp = Self::disk_stamp_of(path)?;
         if !sqlite {
             return Some(stamp);
@@ -1096,7 +1098,7 @@ impl Editor {
     /// This tab's stamp of `path` now: [`Self::disk_stamp_with_wal`] for
     /// whatever view the tab is.
     pub(super) fn current_disk_stamp(&self, path: &Path) -> Option<(SystemTime, u64)> {
-        Self::disk_stamp_with_wal(path, self.is_sqlite_view())
+        Self::disk_stamp_with_wal(path, self.is_paged_view())
     }
 
     /// Record that this buffer is now in sync with disk. Called at open and
@@ -1194,6 +1196,24 @@ impl Editor {
         let Some(path) = self.path.as_ref().cloned() else {
             return Ok(());
         };
+        // An extension's tables, documents and trees come from its program, not from
+        // this file's bytes: the app asks for them again, and the tab shows the
+        // old ones until they land.
+        let tables = self.sheet.as_mut().and_then(|s| s.program.as_mut());
+        let is_program = match tables {
+            Some(program) => {
+                program.stale = true;
+                true
+            }
+            None => (self.view_program()).is_some_and(|p| {
+                p.stale = true;
+                true
+            }),
+        };
+        if is_program {
+            self.disk_stamp = self.current_disk_stamp(&path);
+            return Ok(());
+        }
         let prev_row = self.cursor_row;
         let prev_col = self.cursor_col;
         let prev_scroll = self.scroll;
@@ -1209,7 +1229,7 @@ impl Editor {
         let old_sarif = self.sarif.take();
         // A SQLite tab keeps its table, page, cell and scroll across a
         // reload, which a WAL-mode app's every commit now triggers (#1643).
-        let sqlite_place = self.sqlite_place();
+        let sqlite_place = self.table_place();
 
         // A rendered log keeps its place too, and one viewed at its end
         // follows it, since a log grows while it is read (#1538). A place
@@ -2088,7 +2108,7 @@ impl Editor {
 
     /// Effective line ending in precedence order: manual status-bar override,
     /// `.editorconfig` `end_of_line`, then the last line ending read or written (#992).
-    fn effective_eol(&self) -> LineEnding {
+    pub(super) fn effective_eol(&self) -> LineEnding {
         self.eol_override.unwrap_or(match self.editorconfig.eol {
             Some(crate::editorconfig::Eol::Lf) => LineEnding::Lf,
             Some(crate::editorconfig::Eol::Crlf) => LineEnding::Crlf,
@@ -2179,71 +2199,4 @@ pub fn decode_blob(bytes: &[u8], enc: &'static encoding_rs::Encoding) -> Option<
         return None;
     }
     Some(enc.decode(bytes).0.into_owned())
-}
-
-/// Read bounded text bytes from an already-opened file descriptor, verifying
-/// it is a regular file within `MAX_FILE_BYTES`.
-pub fn read_regular_text_file(file: std::fs::File) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return Err(std::io::Error::other(
-            "expected a regular file within the text size limit",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(std::io::Error::other(
-            "expected a regular file within the text size limit",
-        ));
-    }
-    Ok(bytes)
-}
-
-/// Open nonblocking before checking the descriptor. A replacement FIFO
-/// must never stall the editor, even if the path was a regular file earlier.
-pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    read_regular_text_file(opts.open(path)?)
-}
-
-/// A file's text decoded the way the editor decodes it on open (a byte-order
-/// mark first, else the remembered, `.editorconfig` or default encoding,
-/// else UTF-8), for a list that only quotes lines of it. `None` for what the
-/// editor would not open as text: over `MAX_FILE_BYTES`, unreadable or binary.
-pub fn read_text_for_listing(path: &Path) -> Option<String> {
-    let bytes = read_regular_text_bytes(path).ok()?;
-    let enc = match encoding_rs::Encoding::for_bom(&bytes) {
-        Some((enc, _)) => enc,
-        None => {
-            if is_binary(&bytes) {
-                return None;
-            }
-            crate::file_encoding::declared_for(path, &crate::editorconfig::for_file(path))
-                .map_or(encoding_rs::UTF_8, |c| c.encoding)
-        }
-    };
-    Some(enc.decode(&bytes).0.into_owned())
-}
-
-pub(super) fn is_binary(data: &[u8]) -> bool {
-    let sample = &data[..data.len().min(4096)];
-    if sample.contains(&0) {
-        return true;
-    }
-    if sample.is_empty() {
-        return false;
-    }
-    let nontext = sample
-        .iter()
-        .filter(|&&b| !(b >= 0x20 || matches!(b, b'\n' | b'\r' | b'\t' | 0x0c | 0x08)))
-        .count();
-    (nontext as f32 / sample.len() as f32) > 0.30
 }

@@ -31,7 +31,7 @@ pub(super) struct Project {
 }
 
 fn package_has_eslint_config(package: &Path) -> bool {
-    let Some(text) = crate::config_layers::read_layer_file(package, &mut Vec::new()) else {
+    let Some(text) = crate::layer_file::read_layer_file(package, &mut Vec::new()) else {
         return false;
     };
     let Ok(data) = serde_json::from_str::<Value>(&text) else {
@@ -47,7 +47,7 @@ pub fn workspace_uses_eslint(root: &Path) -> bool {
         return true;
     }
     let package = root.join("package.json");
-    let Some(raw) = crate::config_layers::read_layer_file(&package, &mut Vec::new()) else {
+    let Some(raw) = crate::layer_file::read_layer_file(&package, &mut Vec::new()) else {
         return false;
     };
     let Ok(data) = serde_json::from_str::<Value>(&raw) else {
@@ -487,10 +487,14 @@ mod tests {
         let mut projects = Projects::default();
         let names = |p: &Projects, target: &Path, extra: &[PathBuf], ext: &str| {
             registry
-                .for_extension(ext)
-                .iter()
-                .filter(|s| p.allowed(s.name, target, root, extra))
-                .map(|s| s.name)
+                .configs_for_root_within(
+                    Language::from_extension(ext).unwrap(),
+                    target,
+                    owning_workspace_root(target, root, extra),
+                )
+                .into_iter()
+                .filter(|(s, _)| p.allowed(s.name, target, root, extra))
+                .map(|(s, _)| s.name)
                 .collect::<Vec<_>>()
         };
         for ext in ["ts", "js", "tsx", "jsx"] {

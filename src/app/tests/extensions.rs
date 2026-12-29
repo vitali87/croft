@@ -28,6 +28,102 @@ fn asks_for_consent(app: &App) -> bool {
     )
 }
 
+/// #3298: a consent is about the manifest it was given for. When another croft
+/// replaces that one, this window asks again, though its settings still name
+/// the extension, and an answer to a prompt about the old one allows nothing.
+#[test]
+fn a_replaced_manifest_asks_for_consent_again() {
+    let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    let replace = |command: &str| {
+        let manifest = CONSENT_EXT.replace("/bin/false", command);
+        std::fs::write(croft.join("extensions/tconsent/extension.toml"), manifest).unwrap();
+    };
+    let title = |app: &App| app.input_prompt.as_ref().unwrap().title.clone();
+
+    app.run_extension_command("tconsent.go");
+    assert!(asks_for_consent(&app) && title(&app).contains("/bin/false"));
+    replace("/bin/second");
+    app.submit_input_prompt();
+    assert!(asks_for_consent(&app) && title(&app).contains("/bin/second"));
+    assert!(!consent_on_disk(&croft).contains("tconsent"));
+    app.submit_input_prompt();
+    assert!(!asks_for_consent(&app), "allowed: on to its argument");
+    assert!(consent_on_disk(&croft).contains("tconsent"));
+
+    // Replaced while the argument is typed, and then a cancelled prompt.
+    app.input_prompt.as_mut().unwrap().value = String::from("query");
+    replace("/bin/third");
+    app.submit_input_prompt();
+    assert!(app.mcp_rx.is_none(), "nothing ran");
+    assert!(asks_for_consent(&app) && title(&app).contains("/bin/third"));
+    app.close_input_prompt();
+    app.run_extension_command("tconsent.go");
+    assert!(asks_for_consent(&app), "cancelling allowed nothing");
+
+    // Back to one that was allowed before: the prompt showed the third.
+    replace("/bin/second");
+    app.submit_input_prompt();
+    assert!(asks_for_consent(&app) && title(&app).contains("/bin/second"));
+
+    // The command is another extension's by the time of the answer, one the
+    // user was asked about before and did not allow.
+    let taker = croft.join("extensions/taker");
+    std::fs::create_dir_all(&taker).unwrap();
+    let old = croft.join("extensions/tconsent/extension.toml");
+    let theirs = CONSENT_EXT.replace("\"tconsent\"", "\"taker\"");
+    std::fs::write(taker.join("extension.toml"), theirs).unwrap();
+    let aside = croft.join("aside.toml");
+    std::fs::rename(&old, &aside).unwrap();
+    app.run_extension_command("tconsent.go");
+    assert!(asks_for_consent(&app) && title(&app).contains("taker"));
+    app.close_input_prompt();
+    std::fs::rename(&aside, &old).unwrap();
+    app.disabled_extensions.insert("taker".into());
+    app.run_extension_command("tconsent.go");
+    assert!(asks_for_consent(&app) && title(&app).contains("tconsent"));
+    app.disabled_extensions = std::iter::once("tconsent".to_string()).collect();
+    app.submit_input_prompt();
+    assert!(asks_for_consent(&app) && title(&app).contains("taker"));
+    assert!(!consent_on_disk(&croft).contains("taker"));
+}
+
+/// #3298: a saved consent names the manifest it was given for, so at the next
+/// start, in this profile or another, it does not pass to a replacement. An id
+/// the user wrote into the file holds until croft installs over it.
+#[test]
+fn a_saved_consent_does_not_pass_to_a_replaced_manifest() {
+    let (_scratch, croft) = scratch_config(&[("tconsent", CONSENT_EXT)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let asks = |consents: &str| {
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.config_dir = croft.clone();
+        app.apply_merged_settings(&serde_json::from_str(consents).unwrap());
+        app.run_extension_command("tconsent.go");
+        asks_for_consent(&app)
+    };
+    let sha256 = crate::net::sha256_hex(CONSENT_EXT.as_bytes());
+    let given = format!(
+        r#"{{"mcp_consented":["tconsent"],"mcp_consented_manifests":{{"tconsent":"{sha256}"}}}}"#
+    );
+    let by_hand = r#"{"mcp_consented":["tconsent"]}"#;
+    assert!(!asks(&given) && !asks(by_hand) && asks("{}"));
+
+    let dir = croft.join("extensions/tconsent");
+    let next = CONSENT_EXT.replace("/bin/false", "/bin/next");
+    std::fs::write(dir.join("extension.toml"), &next).unwrap();
+    assert!(asks(&given), "another manifest");
+    assert!(!asks(by_hand), "the user's own edit");
+    // Another profile uninstalls it, which takes the note along, and installs
+    // the next one: nothing says any more that there was an earlier manifest.
+    let next = crate::net::sha256_hex(next.as_bytes());
+    std::fs::write(dir.join(".croft-added"), format!("{next}\n")).unwrap();
+    assert!(asks(by_hand), "croft installed it, so the id may be older");
+    assert!(!asks(&given.replace(&sha256, &next)));
+}
+
 /// First-run MCP consent gate (#485 review) and settings-reload sync (#2920):
 /// a session grant skips re-prompting, an unwritable prefs file still holds the
 /// session grant while reporting the save error, removing a saved consent from
@@ -125,11 +221,8 @@ fn sidecar_consent_gate_and_settings_reload_sync() {
     // file consent revokes only it while keeping the unsaved session grant.
     app.submit_input_prompt();
     app.close_input_prompt();
-    let mut merged = crate::config_layers::load_merged_from(
-        &croft,
-        None,
-        crate::config_layers::current_platform(),
-    );
+    let mut merged =
+        crate::config_layers::load_merged_from(&croft, None, crate::layer_file::current_platform());
     app.apply_merged_settings(&merged.prefs);
     assert!(
         app.consented_extensions.contains("another"),
@@ -163,7 +256,7 @@ fn sidecar_consent_gate_and_settings_reload_sync() {
 /// sibling extensions' records intact (#2920 review).
 #[test]
 fn uninstalling_an_extension_forgets_consents_disabled_state_and_fingerprints() {
-    let time = crate::lsp::manifest::CATALOG_MANIFESTS
+    let time = crate::ext_manifest::CATALOG_MANIFESTS
         .iter()
         .copied()
         .find(|m| m.contains("id = \"mcp-time\""))
@@ -194,10 +287,10 @@ tool = "go"
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.config_dir = croft.clone();
     app.consented_extensions = consent_on_disk(&croft);
-    crate::prefs::save_mcp_consent_in(&croft, "mcp-time").unwrap();
+    crate::prefs::save_mcp_consent_in(&croft, "mcp-time", "sum").unwrap();
     app.consented_extensions.insert("mcp-time".into());
     app.disabled_extensions.insert("mcp-time".into());
-    crate::prefs::save_disabled_extensions_in(&croft, &app.disabled_extensions).unwrap();
+    crate::prefs::set_extension_disabled_in(&croft, "mcp-time", true).unwrap();
     assert!(crate::prefs::trust_mcp_tool_in(&croft, "time.now", "fp1"));
     assert!(crate::prefs::trust_mcp_tool_in(&croft, "oth.go", "o1"));
 
@@ -232,11 +325,8 @@ tool = "go"
         local.contains("\"other\"") && local.contains("// this box only") && local.contains("nord"),
         "rest of config.local.json stays: {local}"
     );
-    let merged = crate::config_layers::load_merged_from(
-        &croft,
-        None,
-        crate::config_layers::current_platform(),
-    );
+    let merged =
+        crate::config_layers::load_merged_from(&croft, None, crate::layer_file::current_platform());
     assert!(
         !merged.prefs.mcp_consented.contains("mcp-time"),
         "no layer consents to mcp-time: {:?}",
@@ -254,7 +344,7 @@ tool = "go"
     // 2) Platform blocks and `extends` files in config.json / config.local.json.
     let (_scratch, croft) = scratch_config(&[]);
     std::fs::create_dir_all(&croft).unwrap();
-    let platform = crate::config_layers::current_platform();
+    let platform = crate::layer_file::current_platform();
     std::fs::write(
         croft.join("team.json"),
         "{ \"mcp_consented\": [\"csvlens\", \"team-tool\"] }\n",
@@ -329,7 +419,7 @@ fn forgetting_a_consent_skips_an_extends_the_settings_loader_refuses() {
     let (tx, rx) = std::sync::mpsc::channel();
     let dir = croft.clone();
     std::thread::spawn(move || {
-        let forgot = crate::prefs::forget_mcp_consent_in(&dir, "csvlens");
+        let forgot = crate::config_layers::forget_mcp_consent_in(&dir, "csvlens");
         let _ = tx.send(forgot.map_err(|e| e.to_string()));
     });
     let forgot = rx.recv_timeout(std::time::Duration::from_secs(10));
@@ -363,9 +453,10 @@ fn extensions_panel_toggle_handles_available_installed_and_vscode_rows() {
     app.config_dir = croft.clone();
     let add_time = |app: &mut App| {
         app.disabled_extensions.insert(String::from("mcp-time"));
+        let _ = crate::prefs::set_extension_disabled_in(&app.config_dir, "mcp-time", true);
         app.extensions
             .set_items(crate::widgets::extensions::items_from_available(
-                crate::lsp::manifest::summaries(crate::lsp::manifest::CATALOG_MANIFESTS)
+                crate::ext_manifest::summaries(crate::ext_manifest::CATALOG_MANIFESTS)
                     .into_iter()
                     .filter(|s| s.id == "mcp-time")
                     .collect(),
@@ -419,7 +510,7 @@ tool = "go"
     let toggle_tfp = |app: &mut App| {
         app.extensions
             .set_items(crate::widgets::extensions::items_from_summaries(
-                crate::lsp::manifest::summaries(&[EXT]),
+                crate::ext_manifest::summaries(&[EXT]),
                 &app.disabled_extensions,
             ));
         let pos = app
@@ -515,4 +606,161 @@ fn an_edit_between_refusal_and_consent_forces_a_fresh_prompt() {
         b"&#35486;&#26085;",
         "consent given after the prompt that named both characters writes"
     );
+}
+
+/// #1632: an open file follows a grammar that an extension brings, changes
+/// the state of or takes away, unless its language was picked by hand.
+#[test]
+fn open_files_follow_the_grammars_of_extensions() {
+    let label = |app: &App| app.editor.language_label().to_string();
+    let (_scratch, croft) = scratch_config(&[]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.gleam", "pub fn main() {}\n");
+    app.config_dir = croft.clone();
+    app.refresh_extensions();
+    let plain = label(&app);
+    let dir = croft.join("extensions/lang-gleam");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = "id = \"lang-gleam\"\nname = \"Gleam\"\napi_version = 1\n\
+                    [[grammars]]\nid = \"gleam\"\nname = \"Gleam\"\n\
+                    extensions = [\"gleam\"]\nkeywords = [\"pub\", \"fn\"]\n";
+    std::fs::write(dir.join("extension.toml"), manifest).unwrap();
+    app.refresh_extensions();
+    assert_eq!(label(&app), "Gleam");
+    app.set_extension_enabled("lang-gleam", false);
+    assert_eq!(label(&app), plain);
+    app.set_extension_enabled("lang-gleam", true);
+    assert_eq!(label(&app), "Gleam");
+
+    // Added again while disabled, and already on disk when an earlier add
+    // refreshed the panel (#3298): it takes effect all the same.
+    app.set_extension_enabled("lang-gleam", false);
+    app.refresh_extensions();
+    crate::prefs::set_extension_disabled_in(&croft, "lang-gleam", false).unwrap();
+    let added = crate::jobs::Job::finished(Ok(()));
+    app.ext_adds.push(extension_add("lang-gleam", false, added));
+    assert!(app.drain_extension_adds());
+    assert_eq!(label(&app), "Gleam");
+    // Disabled in another window once the install was done: it goes off here.
+    crate::prefs::set_extension_disabled_in(&croft, "lang-gleam", true).unwrap();
+    let added = crate::jobs::Job::finished(Ok(()));
+    app.ext_adds.push(extension_add("lang-gleam", false, added));
+    assert!(app.drain_extension_adds());
+    assert_eq!(label(&app), plain);
+    app.set_extension_enabled("lang-gleam", true);
+
+    app.set_editor_language("rust");
+    app.set_extension_enabled("lang-gleam", false);
+    app.set_extension_enabled("lang-gleam", true);
+    assert_eq!(label(&app), "Rust");
+}
+
+/// #3095: an extension from the signed index is added off the main loop. Its
+/// row waits, a failed download says why and adds nothing, and a finished one
+/// is taken in, enabled even if it was switched off before.
+#[test]
+fn an_extension_downloads_in_the_background_and_settles_on_a_tick() {
+    use crate::jobs::Job;
+    let (_scratch, croft) = scratch_config(&[]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    assert!(!app.drain_extension_adds(), "nothing is being added");
+
+    let failed = Job::finished(Err(String::from("no network")));
+    app.ext_adds.push(extension_add("codeql", false, failed));
+    assert!(app.drain_extension_adds());
+    assert_eq!(app.status, "Could not add 'codeql': no network");
+    assert!(app.ext_adds.is_empty() && !app.is_extension_enabled("codeql"));
+
+    app.disabled_extensions.insert("codeql".into());
+    let dir = croft.join("extensions/codeql");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("extension.toml"),
+        crate::mcp::registry_index::CODEQL_MANIFEST,
+    )
+    .unwrap();
+    app.ext_adds
+        .push(extension_add("codeql", false, Job::finished(Ok(()))));
+    assert!(app.drain_extension_adds());
+    assert!(app.status.starts_with("Added 'codeql'"), "{}", app.status);
+    assert!(app.is_extension_enabled("codeql"));
+}
+
+/// #3095: a newer version in the index is offered on the row, a failed update
+/// says why there, and a successful one keeps the extension disabled if it was
+/// and asks again before it runs anything.
+#[test]
+fn an_installed_extension_updates_from_its_row() {
+    use crate::jobs::Job;
+    let versioned = |version: &str| {
+        crate::mcp::registry_index::CODEQL_MANIFEST.replacen(
+            "name =",
+            &format!("version = \"{version}\"\nname ="),
+            1,
+        )
+    };
+    let cache = tempfile::tempdir().unwrap();
+    let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
+    crate::mcp::registry_index::cache_index_for_test(&[&versioned("1.0.0")]);
+    let old = versioned("0.9.0");
+    let (_scratch, croft) = scratch_config(&[("codeql", &old)]);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.config_dir = croft.clone();
+    crate::prefs::set_extension_disabled_in(&croft, "codeql", true).unwrap();
+    app.disabled_extensions.insert("codeql".into());
+    app.refresh_extensions();
+    let line = |app: &App| app.ext_updates.get("codeql").cloned();
+    assert_eq!(line(&app).as_deref(), Some("Update 0.9.0 to 1.0.0"));
+
+    let failed = Job::finished(Err(String::from("no network")));
+    app.ext_adds.push(extension_add("codeql", true, failed));
+    assert!(app.drain_extension_adds());
+    assert_eq!(app.status, "Could not update 'codeql': no network");
+    assert_eq!(app.ext_failures["codeql"], "Could not update: no network");
+    assert!(line(&app).is_some(), "it can be tried again");
+
+    app.consented_extensions.insert("codeql".into());
+    let manifest = croft.join("extensions/codeql/extension.toml");
+    let under_way = Job::finished(Ok(()));
+    app.ext_adds.push(extension_add("codeql", true, under_way));
+    app.perform_extension_uninstall("codeql");
+    assert!(app.status.contains("is being updated"), "{}", app.status);
+    assert!(manifest.is_file());
+    app.ext_adds.clear();
+    std::fs::write(
+        croft.join("extensions/codeql/extension.toml"),
+        versioned("1.0.0"),
+    )
+    .unwrap();
+    app.ext_adds
+        .push(extension_add("codeql", true, Job::finished(Ok(()))));
+    assert!(app.drain_extension_adds());
+    assert_eq!(app.status, "Updated 'codeql'");
+    assert!(line(&app).is_none() && app.ext_failures.is_empty());
+    assert!(!app.is_extension_enabled("codeql"), "still disabled");
+    assert!(!app.consented_extensions.contains("codeql"));
+
+    // One that is newer than the index's, as from a bundle, is left alone.
+    std::fs::write(
+        croft.join("extensions/codeql/extension.toml"),
+        versioned("1.1.0"),
+    )
+    .unwrap();
+    app.run_command(crate::widgets::command_palette::Command::UpdateExtensions);
+    assert_eq!(app.status, "Every extension croft installed is up to date");
+}
+
+fn extension_add(
+    id: &str,
+    update: bool,
+    job: crate::jobs::Job<Result<(), String>>,
+) -> crate::app::commands::ExtensionAdd {
+    crate::app::commands::ExtensionAdd {
+        id: id.to_string(),
+        update,
+        job,
+    }
 }

@@ -131,6 +131,7 @@ impl App {
             .count();
         if same_name == 0 {
             let history_path = Self::codeql_history_path();
+            let _held = crate::codeql_query::History::hold(&history_path);
             let mut history = crate::codeql_query::History::load(&history_path);
             if history.adopt_legacy(&old, path)
                 && let Err(e) = history.save(&history_path)
@@ -210,7 +211,7 @@ impl App {
             self.status = format!("A CodeQL database {} is already running", running.noun());
             return;
         }
-        if self.codeql_jobs.run.is_some() {
+        if self.codeql_jobs.run_pending() {
             self.status = format!(
                 "Wait for the CodeQL query run to finish before {}",
                 job.gerund()
@@ -252,8 +253,8 @@ impl App {
     }
 
     /// The databases "Delete Unused Databases" removes: copies in croft's
-    /// cache that no query history entry ran on, never the current one or
-    /// one being upgraded. A database the user pointed at elsewhere is
+    /// cache that no query history entry ran on, never the current one, one
+    /// being upgraded or one that a waiting query is for. A database the user pointed at elsewhere is
     /// theirs and never listed.
     pub(in crate::app) fn unused_codeql_databases(&self) -> Vec<PathBuf> {
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
@@ -264,6 +265,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|&(i, d)| store.current != Some(i) && Some(&d.path) != upgrading)
+            .filter(|(_, d)| !self.codeql_jobs.waits_for(&d.path))
             .filter(|(_, d)| Self::codeql_cached_copy(&d.path).is_some())
             .filter(|(_, d)| {
                 let mut names = vec![d.name.as_str()];

@@ -94,9 +94,9 @@ pub(super) fn lost_session_release_seq() -> String {
         "\x1b[?2004l\x1b[?1004l",
         "\x1b[0m\x1b[0 q\x1b[?25h",
     ));
-    seq.push_str(crate::app::reset_host_colors_seq());
+    seq.push_str(crate::host_colors::reset_host_colors_seq());
     if crate::iterm2_inline::detect_iterm2_inline_support() {
-        seq.push_str(&crate::app::reset_session_bg_seq());
+        seq.push_str(&crate::host_colors::reset_session_bg_seq());
     }
     seq.push_str("\x1b7\x1b[?1049l");
     seq
@@ -194,6 +194,7 @@ pub(super) fn run_croft_session(
     push_config_files(&ssh, &SyncResolution::default(), &mut |msg| {
         println!("{msg}")
     });
+    spawn_extension_push(&ssh);
     // A file edited on this machine while the session runs follows it
     // (#262); the remote croft applies it on arrival. Stops with the session.
     let repush = ConfigRepush::start(&ssh, repush_watch);

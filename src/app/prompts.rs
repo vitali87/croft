@@ -1,6 +1,7 @@
 //! The input popup and the list picker (opening, keys, clicks, drawing),
 //! `submit_input_prompt` and `confirm_list_picker`, and the small inline prompt.
 
+use super::ext_tables::NodeTo;
 use super::*;
 use crate::widgets::line_edit;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
@@ -134,7 +135,10 @@ impl App {
     pub(super) fn render_prompt(&self, frame: &mut ratatui::Frame) {
         let Some(p) = &self.prompt else { return };
         let area = frame.area();
-        let rect = prompt_rect(area, p.error.is_some());
+        let rect = prompt_rect(area, p.error.as_deref());
+        // The error in full, on as many rows as it needs: cut at the edge, a
+        // long path hid the reason that followed it (#3309).
+        let error = prompt_error_rows(rect.width, p.error.as_deref());
         let grad = self.popup_gradient();
         // A `surfaces` theme: the title in the strong ink on the card (no
         // chip), the caret and the prompt mark in the accent (the field has
@@ -281,18 +285,17 @@ impl App {
                 height: 1,
             },
         );
-        if let Some(err) = &p.error {
-            let line = ratatui::widgets::Paragraph::new(ratatui::text::Line::from(format!(
-                "Error: {err}"
-            )))
-            .style(Style::default().fg(self.theme.ui(Color::Rgb(0xe8, 0x27, 0x4b))));
+        if !error.is_empty() {
+            let rows: Vec<ratatui::text::Line> =
+                error.into_iter().map(ratatui::text::Line::from).collect();
             frame.render_widget(
-                line,
+                ratatui::widgets::Paragraph::new(rows)
+                    .style(Style::default().fg(self.theme.ui(Color::Rgb(0xe8, 0x27, 0x4b)))),
                 Rect {
                     x: inner.x,
                     y: inner.y + 3,
                     width: inner.width,
-                    height: 1,
+                    height: inner.height.saturating_sub(3),
                 },
             );
         }
@@ -417,12 +420,14 @@ impl App {
                         // `line:column` also puts the caret on the column, as
                         // the status bar counts it; a bare line keeps the
                         // caret's column, as it always did.
+                        let landed = self.line_landed(n).replacen('l', "L", 1);
                         self.status = match col {
                             Some(col) => {
                                 self.editor.goto_visual_col(col);
-                                format!("Line {n}, column {col}")
+                                let col = self.editor.cursor_visual_col();
+                                format!("{landed}, column {col}")
                             }
-                            None => format!("Line {n}"),
+                            None => landed,
                         };
                     }
                     _ => self.status = format!("Not a line number: {}", value.trim()),
@@ -459,21 +464,27 @@ impl App {
                     _ => self.status = format!("Not a repeat count: {}", value.trim()),
                 }
             }
-            InputPurpose::ArchiveExtract { member } => {
+            InputPurpose::ArchiveExtract {
+                archive,
+                kind,
+                member,
+            } => {
                 self.close_input_prompt();
                 let dest = PathBuf::from(value.trim());
-                let Some((path, kind)) = self
-                    .editor
-                    .archive
-                    .as_ref()
-                    .and_then(|v| Some((self.editor.path.clone()?, v.kind)))
-                else {
-                    return;
-                };
-                match crate::archive::extract_member(&path, kind, &member, &dest) {
+                match crate::archive::extract_member(&archive, kind, &member, &dest) {
                     Ok(p) => self.status = format!("Extracted to {}", p.display()),
                     Err(e) => self.status = format!("Extract failed: {e}"),
                 }
+            }
+            InputPurpose::ExtractNode {
+                from,
+                program,
+                node,
+                name,
+            } => {
+                self.close_input_prompt();
+                let to = NodeTo::Folder(PathBuf::from(value.trim()));
+                self.ask_node(&from, &program, node, name, to);
             }
             InputPurpose::NewWorktreeLane => {
                 self.close_input_prompt();
@@ -835,9 +846,13 @@ impl App {
                 // The session grant first, so the open passes the gate; the
                 // prefs write after, so a failure it reports is the status
                 // the user is left with rather than one the open overwrote.
-                self.consented_extensions.insert(viewer.ext_id.clone());
+                // When its manifest was replaced while the prompt was up, the
+                // open asks about the new one, and nothing is allowed yet.
+                let allowed = self.grant_asked_consent(&viewer.ext_id, &viewer.manifest_sha256);
                 self.open_in_viewer(&viewer, &path);
-                self.persist_extension_consent(&viewer.ext_id);
+                if allowed {
+                    self.persist_extension_consent(&viewer.ext_id);
+                }
             }
             InputPurpose::McpConsent { command_id } => {
                 // The user confirmed; record consent for this command's
@@ -849,15 +864,17 @@ impl App {
                 // run ends on its own argument prompt with no status of its
                 // own, so a failure reported after it would sit under that
                 // prompt and be cleared with it.
-                let ext_id = crate::mcp::registry::resolve_command_in_dir(
+                let resolved = crate::mcp::registry::resolve_command_in_dir(
                     &self.config_dir,
                     &self.disabled_extensions,
                     &command_id,
-                )
-                .map(|r| r.ext_id);
-                if let Some(ext_id) = &ext_id {
-                    self.consented_extensions.insert(ext_id.clone());
-                    self.persist_extension_consent(ext_id);
+                );
+                // As for a viewer above: when the command is another one now, in
+                // this extension or a different one, the run below asks again.
+                if let Some(resolved) = &resolved
+                    && self.grant_asked_consent(&resolved.ext_id, &resolved.manifest_sha256)
+                {
+                    self.persist_extension_consent(&resolved.ext_id);
                 }
                 self.run_extension_command(&command_id);
             }
@@ -868,7 +885,13 @@ impl App {
                     &self.disabled_extensions,
                     &command_id,
                 ) {
-                    self.spawn_mcp_command(resolved, Some(value));
+                    let (id, sha256) = (&resolved.ext_id, &resolved.manifest_sha256);
+                    if self.prompt_was_about(id, sha256) && self.has_extension_consent(id, sha256) {
+                        self.spawn_mcp_command(resolved, Some(value));
+                    } else {
+                        // The argument was typed for another command: ask first.
+                        self.run_extension_command(&command_id);
+                    }
                 }
             }
             InputPurpose::ExtensionUninstall { id } => {
@@ -1278,11 +1301,8 @@ impl App {
             }
             ListPurpose::DebugConfig => {
                 if let Some(idx) = row.id.strip_prefix("compound:") {
-                    // Index the row straight through rather than round-tripping
-                    // via the name. `discover_compounds` dedupes by name, so a
-                    // lookup would find the same element today — but it asks a
-                    // weaker question than the one the row already answers, and
-                    // it made the not-found arm unreachable-but-present.
+                    // Different roots can declare the same name. Use the
+                    // original entry index and keep the origin for F5.
                     let found = idx
                         .parse::<usize>()
                         .ok()
@@ -1290,14 +1310,17 @@ impl App {
                     if let Some(compound) = found.cloned() {
                         self.selected_debug_config = None;
                         self.selected_debug_compound = Some(compound.name.clone());
+                        self.debug.selected_origin =
+                            compound.root.clone().map(|root| (root, compound.source));
                         self.run_debug.selected_config = Some(compound.name.clone());
-                        self.launch_with_unsaved_saved(|app| app.launch_compound(&compound));
+                        self.launch_with_unsaved_saved(move |app| app.launch_compound(&compound));
                     }
                 } else if row.id == "add" {
                     self.open_add_debug_config();
                 } else if row.id == "active" {
                     self.selected_debug_config = None;
                     self.selected_debug_compound = None;
+                    self.debug.selected_origin = None;
                     self.run_debug.selected_config = None;
                     self.start_selected_debug();
                 } else if let Some(cfg) = row
@@ -1308,9 +1331,10 @@ impl App {
                     .cloned()
                 {
                     self.selected_debug_config = Some(cfg.name.clone());
+                    self.debug.selected_origin = cfg.root.clone().map(|root| (root, cfg.source));
                     self.selected_debug_compound = None;
                     self.run_debug.selected_config = Some(cfg.name.clone());
-                    self.launch_with_unsaved_saved(|app| app.launch_debug_config(&cfg));
+                    self.launch_with_unsaved_saved(move |app| app.launch_debug_config(&cfg));
                 }
             }
             ListPurpose::SessionParticipant => {
@@ -1411,6 +1435,26 @@ impl App {
                         cmd.title()
                     );
                 }
+            }
+            ListPurpose::OpenRecent => {
+                if let Some((is_folder, path)) = self.pending_recent.get(index).cloned() {
+                    if is_folder {
+                        self.change_workspace_root(path);
+                    } else if path.is_file() {
+                        match self.editor.open_pinned(&path) {
+                            Ok(()) => {
+                                self.sync_open_file_poll_mtime();
+                                self.tree.reveal_path(&path);
+                                self.focus_pane(Pane::Editor);
+                                self.status = format!("Opened {}", self.status_path(&path));
+                            }
+                            Err(e) => self.status = format!("Open failed: {e}"),
+                        }
+                    } else {
+                        self.status = format!("File no longer exists: {}", path.display());
+                    }
+                }
+                self.pending_recent.clear();
             }
             ListPurpose::Bookmark => {
                 // The row's own path, not one parsed back from text: a
@@ -1997,7 +2041,8 @@ impl App {
                 let error = if answer.is_empty() {
                     Some(String::from("Enter a path to save to"))
                 } else if self.editor.path.as_deref() != Some(target.as_path()) && target.exists() {
-                    Some(format!("{answer} already exists"))
+                    let what = if target.is_dir() { "folder" } else { "file" };
+                    Some(format!("a {what} already exists at {answer}"))
                 } else {
                     self.save_as(&target).err()
                 };

@@ -369,6 +369,7 @@ fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
         KeyCode::Char('a') if shifted && plain => vec![Command::GitShowSourceControlActions],
         KeyCode::Char('a') if plain => vec![Command::SessionParticipants],
         KeyCode::Char('l') if plain && !shifted && !cmd_held => vec![Command::DropToLocal],
+        KeyCode::Char('x') if shifted && plain && cmd_held => vec![Command::UpdateExtensions],
         KeyCode::Char('x') if shifted && plain => vec![Command::CloseOtherEditors],
         KeyCode::Char('x') if plain => vec![Command::CollabCancelStream],
         KeyCode::Char('q') if cmd_held => vec![Command::GoToLastEditLocation],
@@ -406,6 +407,8 @@ fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
         }
         KeyCode::Char('p') if shifted && plain => vec![Command::KeepEditor],
         KeyCode::Char('p') if plain => vec![Command::PinEditor, Command::UnpinEditor],
+        KeyCode::Char('o') if plain && cmd_held && shifted => vec![Command::OpenFolder],
+        KeyCode::Char('o') if plain && cmd_held => vec![Command::OpenFile],
         KeyCode::Char('o') if shifted => vec![Command::MoveEditorToNewWindow],
         KeyCode::Char('o') if plain => vec![Command::CopyEditorToNewWindow],
         KeyCode::Char('z') if plain && cmd_held && !shifted => {

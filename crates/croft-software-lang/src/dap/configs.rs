@@ -47,6 +47,7 @@ pub use debug_test::debug_test_config;
 pub use debug_test::with_debug_test_config;
 #[cfg(test)]
 use debug_test::*;
+#[cfg(any(test, feature = "test-hooks"))]
 pub use discovery::discover_compounds;
 pub use discovery::discover_configs;
 pub use discovery::discover_configs_all;
@@ -54,6 +55,7 @@ pub use discovery::discover_configs_all;
 pub use discovery::parse_launch_json;
 pub use discovery::workspace_folders;
 use discovery::*;
+pub use discovery::{WORKSPACE_LAUNCH, launch_entries};
 pub use dotnet::build_dotnet_program;
 pub use dotnet::dotnet_project_launch;
 pub use dotnet::find_csproj_for;
@@ -79,6 +81,7 @@ pub use lldb::cargo_spec;
 pub use lldb::lldb_attach_has_target;
 pub use lldb::lldb_debugs_rust;
 pub use lldb::lldb_request;
+pub use lldb::lldb_terminal_io;
 pub use lldb::parse_ps_processes;
 #[cfg(test)]
 use lldb::*;

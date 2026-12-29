@@ -130,8 +130,20 @@ impl PtyTerminal {
     /// Without the carve-out, a Make Root landing inside that window
     /// silently skipped the seed and left the shell behind the Explorer
     /// (#94; under full-suite load the window stretches past the call).
+    /// Never in a program pane: it has no shell, so the `cd` would be the
+    /// answer to whatever the program asks for.
     pub fn cwd_seed_is_safe(&self) -> bool {
+        if self.run_pane {
+            return false;
+        }
         self.foreground_is_shell() || (!self.input_seen && self.marks.lock().unwrap().is_empty())
+    }
+
+    /// Test-only: let the program of a `new_running` pane stand in for a
+    /// shell.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn act_as_shell_for_test(&mut self) {
+        self.run_pane = false;
     }
 
     /// Test-only: the RESOLVED foreground sample — `Some(fg == shell)`

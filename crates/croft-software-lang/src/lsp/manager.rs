@@ -25,9 +25,9 @@ use lsp_types::{
 };
 use tokio::sync::{Mutex as TokioMutex, mpsc as tokio_mpsc, oneshot};
 
+use crate::ext_manifest::config::{Language, ServerConfig};
+use crate::log_file;
 use crate::lsp::client::LspClient;
-use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::log_file;
 use crate::lsp::registry::ServerRegistry;
 use crate::lsp::runtime::LspRuntime;
 use crate::text_edit::TextSpanEdit;
@@ -690,17 +690,18 @@ impl LspManager {
         // them with the bundled ones. The language table must be initialised
         // before the first file open resolves a language, and the registry must
         // see the same user servers, so both are built from one read here.
-        let user_sources = crate::lsp::manifest::read_extension_sources(
-            &crate::lsp::manifest::user_extensions_dir(),
+        let user_with_dirs = crate::ext_manifest::read_extension_sources_with_dirs(
+            &crate::ext_manifest::user_extensions_dir(),
         );
-        let user_refs: Vec<&str> = user_sources.iter().map(String::as_str).collect();
+        let user_refs: Vec<&str> = user_with_dirs.iter().map(|(_, s)| s.as_str()).collect();
         // The language table keeps every language identity (so file detection and
         // highlighting stay intact); only server registration honors the disable
         // set, so a disabled LSP extension stops spawning without losing its
         // language. The set is read from prefs at construction; a live add,
         // removal or toggle reaches a running manager through
         // `reload_extensions`.
-        crate::lsp::languages::reload_with_user_sources(&user_refs);
+        crate::ext_manifest::languages::reload_with_user_sources(&user_refs);
+        crate::highlight::load_enabled_grammars_once(&user_with_dirs, disabled);
         let registry = ServerRegistry::with_user_extensions_filtered(&user_refs, disabled);
         let registered_servers = registered_servers_of(&registry);
         let server_languages = registry.server_languages();
@@ -801,6 +802,9 @@ type SemanticPrevCache = Arc<TokioMutex<HashMap<PathBuf, (String, Vec<u32>)>>>;
 
 struct ManagedClient {
     name: String,
+    /// Additive (framework / supplementary) server (#2276): fans out alongside
+    /// the primary server instead of acting as a first-registered-wins fallback.
+    additive: bool,
     /// Child process id captured at spawn for live RSS reporting (#694).
     pid: Option<u32>,
     /// Shared with [`LspClient`]'s main-loop task; flipped to `true` when the
@@ -974,6 +978,7 @@ impl ManagedClient {
         let exited = client.exited_flag();
         Self {
             name,
+            additive: false,
             pid,
             exited,
             client: Arc::new(TokioMutex::new(client)),
@@ -1026,6 +1031,12 @@ impl ManagedClient {
             did_rename,
         }
     }
+
+    /// Mark whether this server is an additive framework server (#2276).
+    fn with_additive(mut self, additive: bool) -> Self {
+        self.additive = additive;
+        self
+    }
 }
 
 /// Servers are keyed by language AND the file's project root, not language
@@ -1052,7 +1063,7 @@ struct WorkerState {
     workspace_root: PathBuf,
     /// Secondary workspace roots (multi-root, #147). Servers stay one
     /// instance per (language, project root); these only widen the bound
-    /// `project_root_for_roots` walks within, so a file under a secondary root
+    /// `project_root_for` walks within, so a file under a secondary root
     /// spawns its servers AT that root instead of falling back to the
     /// primary — the per-root-instance model every server supports.
     extra_roots: Vec<PathBuf>,
@@ -1101,6 +1112,12 @@ struct ServerRestarts {
     /// Keys whose servers used up [`MAX_RESTARTS`]: left down until the
     /// workspace re-roots or croft restarts, so a crash loop cannot spin.
     gave_up: std::collections::HashSet<ClientKey>,
+    /// When each framework server, which restarts by itself, last did so.
+    framework_attempts: HashMap<(ClientKey, String), Vec<std::time::Instant>>,
+    /// Framework servers that used up their own [`MAX_RESTARTS`]: no probe
+    /// for another server starts them again until the root's servers are
+    /// restarted.
+    framework_gave_up: std::collections::HashSet<(ClientKey, String)>,
     /// Servers that never answered `initialize` for a root. They are not
     /// started there again until the root's servers are restarted, since
     /// each attempt holds the worker loop for the whole time limit.

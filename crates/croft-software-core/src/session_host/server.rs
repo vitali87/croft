@@ -463,13 +463,18 @@ pub(super) fn await_delivery(targets: &[(Arc<Outbox>, u64)], deadline: Instant) 
     }
 }
 
+/// Queue `frame` for every connected client and drop the ones whose outbox
+/// refused it. Returns whether any was dropped; the caller then recomputes
+/// the shared size and roster, once it holds no lock those take.
+fn queue_for_all(host: &Host, frame: &[u8]) -> bool {
+    let mut clients = host.clients.lock().unwrap();
+    let before = clients.len();
+    clients.retain(|c| c.outbox.push(frame));
+    clients.len() != before
+}
+
 pub(super) fn broadcast(host: &Host, frame: &[u8]) -> bool {
-    let pruned = {
-        let mut clients = host.clients.lock().unwrap();
-        let before = clients.len();
-        clients.retain(|c| c.outbox.push(frame));
-        clients.len() != before
-    };
+    let pruned = queue_for_all(host, frame);
     if pruned {
         apply_winsize(host, false);
         update_presence(host);
@@ -546,12 +551,13 @@ pub(super) fn apply_winsize(host: &Host, force_repaint: bool) {
 /// Write the roster sidecar (atomic tmp + rename, so the inner croft never
 /// reads a torn file) and broadcast it as a Presence frame.
 pub(super) fn update_presence(host: &Host) {
-    // Held from the snapshot through the rename: every client thread and
-    // the output thread call this, and unserialized an older roster could
-    // land last (a participant who left, shown as attached), or one writer
-    // could truncate the shared temp file under another's rename (a torn
-    // file, read as nobody attached). Not held across the broadcast, which
-    // can prune a client and call back in here.
+    // Held from the snapshot until the roster is written and queued for
+    // every client: every client thread and the output thread call this, and
+    // unserialized an older roster could land last (a participant who left,
+    // shown as attached; one who just joined, missing), or one writer could
+    // truncate the shared temp file under another's rename (a torn file,
+    // read as nobody attached). Queueing never waits on a peer. Not held
+    // while a prune is followed up, which calls back in here.
     static WRITING: Mutex<()> = Mutex::new(());
     let writing = WRITING
         .lock()
@@ -578,9 +584,13 @@ pub(super) fn update_presence(host: &Host) {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
-    drop(writing);
-    broadcast(
+    let pruned = queue_for_all(
         host,
         &encode_control_frame(&Control::Presence { participants }),
     );
+    drop(writing);
+    if pruned {
+        apply_winsize(host, false);
+        update_presence(host);
+    }
 }

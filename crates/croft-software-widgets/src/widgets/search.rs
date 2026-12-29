@@ -43,6 +43,16 @@ pub enum SearchProgress {
 pub struct SearchPanel {
     pub query: String,
     pub hits: Vec<SearchHit>,
+    /// Where the hits that arrived while the user was aiming at a row begin
+    /// (#3282): they wait below the sorted ones, so no row moves, until
+    /// [`Self::settle_hits`] puts them in their places.
+    pub(super) unsorted_from: Option<usize>,
+    /// The pointer moved onto the results during this run and is still there.
+    pub(super) pointed: bool,
+    /// When it last moved there.
+    pub(super) pointed_at: Option<std::time::Instant>,
+    /// An arrow key chose a row during this run.
+    pub(super) picked: bool,
     pub selected: usize,
     pub scroll: usize,
     pub last_inner: Rect,
@@ -220,6 +230,10 @@ impl SearchPanel {
             roots: vec![root.clone()],
             query: String::new(),
             hits: Vec::new(),
+            unsorted_from: None,
+            pointed: false,
+            pointed_at: None,
+            picked: false,
             selected: 0,
             scroll: 0,
             last_inner: Rect::default(),

@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// Allocate a terminal that a native debugger can open directly.
+fn lldb_pty(request: &mut serde_json::Value) -> Result<portable_pty::PtyPair, String> {
+    let pair = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize::default())
+        .map_err(|e| e.to_string())?;
+    let tty = pair.master.tty_name().ok_or("No terminal device name")?;
+    crate::dap::configs::lldb_terminal_io(request, &tty)?;
+    Ok(pair)
+}
+
 /// An lldb launch's `program`, resolved against the session's cwd (VS Code's
 /// contract for relative programs, and NOT croft's own working directory) and
 /// checked for existence, so the validation and the adapter can never read a
@@ -33,8 +43,11 @@ impl App {
     /// unresolved merge); whatever is still unsaved after it, or everything
     /// with `disable_save_before_debug`, is named in front of the launch's
     /// own status.
-    pub(in crate::app) fn launch_with_unsaved_saved(&mut self, launch: impl FnOnce(&mut Self)) {
-        self.run_with_unsaved_saved("the launch", launch);
+    pub(in crate::app) fn launch_with_unsaved_saved(
+        &mut self,
+        launch: impl FnOnce(&mut Self) + 'static,
+    ) {
+        self.with_saved_marks(|app| app.run_with_unsaved_saved("the launch", launch));
     }
 
     /// [`Self::launch_with_unsaved_saved`] for anything that runs the
@@ -156,14 +169,19 @@ impl App {
     /// Re-read the same target for F5 and Run, carrying the mode with the
     /// launch through input prompts, setup and pre-launch tasks.
     fn start_selected_target(&mut self, no_debug: bool) {
+        let origin = self.debug.selected_origin.clone();
+        let selected = |root: Option<&Path>, source: &str| {
+            origin
+                .as_ref()
+                .is_none_or(|(path, declared)| root == Some(path.as_path()) && *declared == source)
+        };
         let missing = if let Some(name) = self.selected_debug_compound.clone() {
-            let root = self.active_workspace_root();
-            self.debug.compounds = crate::dap::configs::discover_compounds(&root);
+            self.debug.compounds = self.debug_entries().1;
             if let Some(mut compound) = self
                 .debug
                 .compounds
                 .iter()
-                .find(|c| c.name == name)
+                .find(|c| c.name == name && selected(c.root.as_deref(), c.source))
                 .cloned()
             {
                 compound.no_debug = no_debug;
@@ -173,9 +191,14 @@ impl App {
             self.selected_debug_compound = None;
             Some(format!("Debug compound \"{name}\" no longer exists"))
         } else if let Some(name) = self.selected_debug_config.clone() {
-            let root = self.active_workspace_root();
-            self.debug.configs = crate::dap::configs::discover_configs(&root);
-            if let Some(mut cfg) = self.debug.configs.iter().find(|c| c.name == name).cloned() {
+            self.debug.configs = self.debug_entries().0;
+            if let Some(mut cfg) = self
+                .debug
+                .configs
+                .iter()
+                .find(|c| c.name == name && selected(c.root.as_deref(), c.source))
+                .cloned()
+            {
                 if no_debug && cfg.request == crate::dap::configs::RequestKind::Attach {
                     self.debug_error(format!(
                         "Cannot run \"{name}\" without debugging. Use F5 to attach."
@@ -192,6 +215,7 @@ impl App {
             None
         };
         if let Some(message) = missing {
+            self.debug.selected_origin = None;
             self.run_debug.selected_config = None;
             if no_debug {
                 // The Run button named a particular target. Do not execute
@@ -213,10 +237,14 @@ impl App {
         use crate::dap::configs;
         // Asked before anything running is stopped, so Esc on a question
         // leaves the current session alone (#1424).
+        let root = cfg
+            .root
+            .clone()
+            .unwrap_or_else(|| self.active_workspace_root());
         let mut refs = cfg.input_refs();
         let mut defs = cfg.inputs.clone();
         if let Some(label) = cfg.pre_launch_task() {
-            self.task_inputs(label, &mut refs, &mut defs);
+            self.task_inputs(&root, label, &mut refs, &mut defs);
         }
         let then = InputThen::Launch(Box::new(cfg.clone()));
         match self.ask_inputs(&refs, &defs, &cfg.answers, then) {
@@ -235,16 +263,7 @@ impl App {
         self.debug.post_tasks.clear();
         // A compound member from another workspace folder resolves, and
         // finds its preLaunchTask, there (#1425).
-        let root = cfg
-            .root
-            .clone()
-            .unwrap_or_else(|| self.active_workspace_root());
-        let ctx = configs::SubstCtx {
-            workspace_folder: root.clone(),
-            file: self.editor.path.clone(),
-            inputs: cfg.answers.clone(),
-            folders: self.workspace_folders(),
-        };
+        let ctx = self.subst_ctx(root.clone(), cfg.answers.clone());
         let mut rc = match configs::resolve(cfg, &ctx) {
             Ok(rc) => rc,
             Err(e) => {
@@ -261,7 +280,7 @@ impl App {
                 .entry("__workspaceFolder")
                 .or_insert_with(|| serde_json::json!(root.to_string_lossy()));
         }
-        self.record_post_debug_task(&rc);
+        self.record_post_debug_task(&rc, &root);
         if let Some(task_label) = rc.pre_launch_task.clone() {
             let tasks = crate::tasks::discover_tasks(&root);
             let task = match crate::tasks::find_task(tasks, &task_label) {
@@ -275,9 +294,6 @@ impl App {
                 }
             };
             let task = with_answers(task, &cfg.answers);
-            let command = self
-                .task_command_line_in(&task, root.clone())
-                .unwrap_or_else(|_| task.command.clone());
             let after = if rc.no_debug {
                 "run starts"
             } else {
@@ -286,7 +302,6 @@ impl App {
             self.park_launch_behind(
                 task,
                 root,
-                command,
                 PendingLaunchStep::Resolved(Box::new(rc)),
                 "preLaunchTask",
                 after,
@@ -360,10 +375,15 @@ impl App {
             .cwd
             .clone()
             .unwrap_or_else(|| self.active_workspace_root());
+        let root = rc
+            .root
+            .clone()
+            .unwrap_or_else(|| self.active_workspace_root());
         let name = rc.name.clone();
         // A note for the status: the debuggee interpreter's (#864) for a
         // Python launch, or a browser run headless (#1410).
         let mut launch_note = None;
+        let mut lldb_terminal = None;
         let result = match rc.kind {
             AdapterKind::Debugpy => {
                 if rc.request == RequestKind::Launch && rc.program.is_none() && rc.module.is_none()
@@ -398,12 +418,7 @@ impl App {
                         {
                             let adapter_args =
                                 vec![String::from("-m"), String::from("debugpy.adapter")];
-                            let program_py = config_project_python(
-                                &rc,
-                                &cwd,
-                                &self.active_workspace_root(),
-                                &py,
-                            );
+                            let program_py = config_project_python(&rc, &cwd, &root, &py);
                             let request = configs::debugpy_request(&rc, &program_py);
                             // Whichever interpreter runs the program, the
                             // config's own included (#864).
@@ -479,10 +494,26 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                let request = crate::dap::session::with_lldb_init_commands(
+                let mut request = crate::dap::session::with_lldb_init_commands(
                     configs::lldb_request(&rc),
                     &formatters,
                 );
+                // The macOS system adapter cannot always attach to its
+                // own terminal launcher. Route the debuggee's stdio to a
+                // pane directly, keeping LLDB in charge of the launch.
+                if cfg!(target_os = "macos")
+                    && rc.request == RequestKind::Launch
+                    && request["arguments"]["runInTerminal"] == true
+                {
+                    let pair = match lldb_pty(&mut request) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            self.debug_error(format!("Could not open LLDB terminal: {e}"));
+                            return;
+                        }
+                    };
+                    lldb_terminal = Some(pair);
+                }
                 crate::dap::session::DapSession::launch_with(
                     &adapter,
                     &[],
@@ -596,13 +627,26 @@ impl App {
                     &node,
                     &server,
                     &cwd,
-                    configs::with_workspace_folder(request, &self.active_workspace_root()),
+                    configs::with_workspace_folder(request, &root),
                     breakpoints,
                 )
             }
         };
         match result {
-            Ok(session) => {
+            Ok(mut session) => {
+                let pane = if let Some(pair) = lldb_terminal {
+                    session.terminal_slave = Some(pair.slave);
+                    match PtyTerminal::for_debugger(pair.master) {
+                        Ok(term) => Some(term),
+                        Err(e) => {
+                            session.disconnect();
+                            self.debug_error(format!("Could not open LLDB terminal: {e}"));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let no_debug = session.no_debug;
                 self.adopt_debug_session(&name, session, slot);
                 let verb = match (rc.request, no_debug) {
@@ -619,6 +663,10 @@ impl App {
                     format!("{lead} — F5 continue · F10 step over · Shift+F5 stop")
                 };
                 self.reveal_debug_view();
+                if let Some(term) = pane {
+                    // A compound focuses its first member.
+                    self.show_debug_terminal(term, self.debug.sessions.len() == 1);
+                }
                 if launch_note.is_some() {
                     self.debug_console_push(lead);
                 }
@@ -649,6 +697,8 @@ impl App {
         slot: LaunchSlot,
     ) {
         session.set_function_breakpoints(self.function_breakpoints.clone());
+        session.apply_initial_exception_prefs(&self.debug.exception_prefs);
+        session.workspace = Some(self.workspace_root().to_path_buf());
         match slot {
             LaunchSlot::Replace => self.debug.sessions.replace_with(name, session),
             LaunchSlot::Add => self.debug.sessions.push(name, session),

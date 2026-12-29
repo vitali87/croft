@@ -226,19 +226,19 @@ fn an_associated_file_gets_its_associations_server() {
     crate::highlight::set_file_associations(tmp.path(), &map);
     assert_eq!(
         path_to_language(&tmp.path().join("card.tpl")),
-        crate::lsp::languages::resolve("html")
+        crate::ext_manifest::languages::resolve("html")
     );
-    assert!(crate::lsp::languages::resolve("html").is_some());
+    assert!(crate::ext_manifest::languages::resolve("html").is_some());
     assert_eq!(path_to_language(&tmp.path().join("main.rs")), None);
     assert_eq!(
         path_to_language(&tmp.path().join("lib.py")),
-        crate::lsp::languages::resolve("python"),
+        crate::ext_manifest::languages::resolve("python"),
         "an unknown association id keeps its extension's server"
     );
-    assert!(crate::lsp::languages::resolve("python").is_some());
+    assert!(crate::ext_manifest::languages::resolve("python").is_some());
     assert_eq!(
         path_to_language(&tmp.path().join("main.go")),
-        crate::lsp::languages::resolve("go"),
+        crate::ext_manifest::languages::resolve("go"),
         "an unassociated file keeps its extension's server"
     );
 }
@@ -442,14 +442,14 @@ fn project_root_suffix_markers_respect_the_owning_workspace() {
     let lang = Language("csharp");
     let file = src.join("Page.cs");
     std::fs::write(root.join("App.sln"), "").unwrap();
-    assert!(crate::lsp::languages::languages_evident_in(root).contains(&lang));
-    assert!(!crate::lsp::languages::languages_evident_in(&src).contains(&lang));
+    assert!(crate::ext_manifest::languages::languages_evident_in(root).contains(&lang));
+    assert!(!crate::ext_manifest::languages::languages_evident_in(&src).contains(&lang));
     assert_eq!(project_root_within(&file, lang, root), root);
     assert_eq!(project_root_within(&file, lang, &service), service);
     for marker in ["Web.csproj", "Web.slnx"] {
         let manifest = service.join(marker);
         std::fs::write(&manifest, "").unwrap();
-        assert!(crate::lsp::languages::languages_evident_in(&service).contains(&lang));
+        assert!(crate::ext_manifest::languages::languages_evident_in(&service).contains(&lang));
         assert_eq!(project_root_within(&file, lang, root), service);
         std::fs::remove_file(manifest).unwrap();
     }
@@ -4790,7 +4790,7 @@ fn a_file_an_added_extension_claims_leaves_its_old_servers() {
     handle.block_on(state.open_doc(script.clone(), String::from("#!/usr/bin/env python3\n")));
 
     // The worker runs on this thread here, so it reads this table.
-    crate::lsp::languages::reload_with_user_sources(&[
+    crate::ext_manifest::languages::reload_with_user_sources(&[
         "id = \"snake\"\nname = \"Snake\"\napi_version = 1\n\n[[languages]]\nid = \"snake\"\nextensions = [\"py\"]\n",
     ]);
     let registry = same(&state);
@@ -5611,8 +5611,15 @@ fn a_late_installed_server_that_never_initializes_is_left_off() {
         std::fs::read_to_string(&ruff_log).is_ok_and(|s| s.contains("textDocument/didChange"))
     });
 
-    // A server that does answer still starts, and gets the open file.
+    // One that kept stopping is not started by a probe for another (#2276).
     install_wrapper(&ty_bin, &python, &[&script, &ty_log]);
+    let gave_up = (key.clone(), String::from("fake-ty"));
+    state.restarts.framework_gave_up.insert(gave_up.clone());
+    handle.block_on(state.probe_installed_servers(Language::PYTHON));
+    assert_eq!(names(&state), vec!["fake-ruff"]);
+    state.restarts.framework_gave_up.remove(&gave_up);
+
+    // A server that does answer still starts, and gets the open file.
     handle.block_on(state.probe_installed_servers(Language::PYTHON));
     assert_eq!(names(&state), vec!["fake-ty", "fake-ruff"]);
     crate::test_budget::await_spawned(Duration::from_secs(5), "ty didOpen", || {
@@ -6636,6 +6643,363 @@ fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold()
     WorkerState::mark_doc_synced(&capability_support, &path, Some(3), seq3, epoch3);
     assert!(!manager.has_pending_doc_sync(&path, 5));
     assert!(manager.document_version_matches(&path, 3, 5));
+}
+
+/// #2276: `{node_modules}` in server args (Angular's `--tsProbeLocations` /
+/// `--ngProbeLocations`) expands to the project root's `node_modules`, the
+/// hoisted workspace root's `node_modules` when distinct, and the server's own
+/// install `node_modules`.
+#[test]
+fn expand_server_args_substitutes_node_modules_for_root_workspace_and_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("monorepo");
+    let app = ws.join("apps").join("web");
+    let managed_bin = tmp
+        .path()
+        .join("servers")
+        .join("angular-language-server")
+        .join("node_modules")
+        .join(".bin")
+        .join("ngserver");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir_all(managed_bin.parent().unwrap()).unwrap();
+    std::fs::write(&managed_bin, "#!/bin/sh\n").unwrap();
+
+    let mut cfg = ServerConfig {
+        name: "angular-language-server",
+        command: managed_bin.to_string_lossy().into_owned(),
+        args: vec![
+            "--stdio".into(),
+            "--tsProbeLocations".into(),
+            "{node_modules}".into(),
+            "--ngProbeLocations".into(),
+            "{node_modules}".into(),
+        ],
+        language: Language::HTML,
+        initialization_options: None,
+        provision: None,
+    };
+    expand_server_args(&mut cfg, &app, &ws);
+    let expected = format!(
+        "{},{},{}",
+        app.join("node_modules").display(),
+        ws.join("node_modules").display(),
+        tmp.path()
+            .join("servers")
+            .join("angular-language-server")
+            .join("node_modules")
+            .display()
+    );
+    assert_eq!(
+        cfg.args,
+        vec![
+            "--stdio",
+            "--tsProbeLocations",
+            expected.as_str(),
+            "--ngProbeLocations",
+            expected.as_str(),
+        ]
+    );
+
+    // Servers without `{node_modules}` stay untouched.
+    let mut plain = ServerConfig::vtsls();
+    expand_server_args(&mut plain, &app, &ws);
+    assert_eq!(plain.args, vec!["--stdio"]);
+}
+
+/// Parameterised fake LSP server for additive multi-server fan-out tests (#2276).
+/// Pass `role` on argv[1]: `primary`, `fallback`, or `additive`.
+const FAKE_LSP_ADDITIVE: &str = r#"
+import json, os, sys
+
+role = sys.argv[1]
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1])
+    if length is None:
+        return None
+    return json.loads(sys.stdin.buffer.read(length))
+
+def send(msg):
+    body = json.dumps(msg).encode()
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body))
+    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method", "")
+    if "id" in msg:
+        if method == "initialize":
+            triggers = {"primary": ["<"], "fallback": ["!"], "additive": ["-"]}[role]
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {
+                "completionProvider": {"triggerCharacters": triggers, "resolveProvider": True},
+                "hoverProvider": True,
+                "definitionProvider": True,
+                "colorProvider": True,
+            }}})
+        elif method == "textDocument/completion":
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": [
+                {"label": f"{role}-item", "data": {"from": role}}
+            ]})
+        elif method == "completionItem/resolve":
+            item = dict(msg["params"])
+            item["detail"] = f"resolved-by-{role}"
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": item})
+        elif method == "textDocument/hover":
+            if role == "additive" and os.path.exists(sys.argv[0] + ".silent"):
+                continue
+            if role == "fallback":
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": "fallback-hover"}})
+            else:
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": f"{role}-hover"}})
+        elif method == "textDocument/definition":
+            if role == "additive":
+                uri = msg["params"]["textDocument"]["uri"]
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "uri": uri,
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 8}},
+                }})
+            else:
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        elif method == "textDocument/documentColor":
+            col = {"primary": (1.0, 0.0, 0.0, 1.0), "fallback": (0.0, 1.0, 0.0, 1.0), "additive": (0.0, 0.0, 1.0, 1.0)}[role]
+            line = {"primary": 0, "fallback": 1, "additive": 2}[role]
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": [{
+                "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 5}},
+                "color": {"red": col[0], "green": col[1], "blue": col[2], "alpha": col[3]},
+            }]})
+        else:
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    if method == "exit":
+        break
+"#;
+
+/// #2276: an additive framework server (Angular / Tailwind CSS) fans out
+/// alongside the primary language server for completions, completionItem/resolve,
+/// completion triggers, hover, definition fallthrough, and document colours,
+/// while a non-additive fallback server stays behind primary (ty/basedpyright)
+/// and workspace markers gate whether the additive server spawns at all.
+#[test]
+fn additive_server_merges_completion_resolve_hover_definition_colors_and_triggers() {
+    if !is_on_path("python3") {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let file = root.join("index.html");
+    std::fs::write(&file, "<div class=\"bg-blue-500\"></div>\n").unwrap();
+    let script = root.join("fake_additive_lsp.py");
+    std::fs::write(&script, FAKE_LSP_ADDITIVE).unwrap();
+
+    let make_registry = || {
+        let mut registry = ServerRegistry::new();
+        for (name, role, activation) in [
+            (
+                "fake-primary",
+                "primary",
+                crate::ext_manifest::ServerActivation::default(),
+            ),
+            (
+                "fake-fallback",
+                "fallback",
+                crate::ext_manifest::ServerActivation::default(),
+            ),
+            (
+                "fake-additive",
+                "additive",
+                crate::ext_manifest::ServerActivation {
+                    additive: true,
+                    workspace_markers: vec!["tailwind.config.ts".into()],
+                    package_deps: Vec::new(),
+                },
+            ),
+        ] {
+            registry.register_with_activation(
+                Language::HTML,
+                ServerConfig {
+                    name,
+                    command: "python3".into(),
+                    args: vec![script.display().to_string(), role.into()],
+                    language: Language::HTML,
+                    initialization_options: None,
+                    provision: None,
+                },
+                activation,
+            );
+        }
+        registry
+    };
+
+    let make_state = |registry| test_worker(&root, registry);
+
+    let runtime = LspRuntime::new().expect("runtime");
+
+    // 1. Without the marker file, the gated additive server does NOT spawn.
+    let mut plain_state = make_state(make_registry());
+    runtime.handle().clone().block_on(async {
+        plain_state
+            .open_doc(file.clone(), "<div class=\"bg-blue-500\"></div>\n".into())
+            .await;
+    });
+    let spawned_plain: Vec<&str> = plain_state
+        .clients
+        .get(&(Language::HTML, root.clone()))
+        .unwrap()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(spawned_plain, vec!["fake-primary", "fake-fallback"]);
+    runtime
+        .handle()
+        .clone()
+        .block_on(plain_state.shutdown_all());
+
+    // 2. With the marker file, the additive server spawns and fans out.
+    std::fs::write(root.join("tailwind.config.ts"), "export default {}\n").unwrap();
+    let mut state = make_state(make_registry());
+    let (comp_tx, comp_rx) = std_mpsc::channel();
+    let (hover_tx, hover_rx) = std_mpsc::channel();
+    let (def_tx, def_rx) = std_mpsc::channel();
+    let (col_tx, col_rx) = std_mpsc::channel();
+
+    runtime.handle().clone().block_on(async {
+        state
+            .open_doc(file.clone(), "<div class=\"bg-blue-500\"></div>\n".into())
+            .await;
+        state
+            .request_completion(1, file.clone(), 0, 12, CompletionTrigger::Invoked, &comp_tx)
+            .await;
+        state.request_hover(2, file.clone(), 0, 12, &hover_tx).await;
+        state
+            .request_definition(3, file.clone(), 0, 12, &def_tx)
+            .await;
+        state
+            .request_document_colors(file.clone(), 1, &col_tx)
+            .await;
+    });
+
+    // Trigger characters merge primary (`<`) + additive (`-`), excluding fallback (`!`).
+    let triggers = state
+        .capability_support
+        .lock()
+        .unwrap()
+        .completion_triggers
+        .get(&(Language::HTML, root.clone()))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(triggers, "<-");
+
+    // Completions merge primary + additive and exclude non-additive fallback.
+    let comp = comp_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let labels: Vec<&str> = comp.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, vec!["primary-item", "additive-item"]);
+
+    // Resolving the additive item routes back to `fake-additive`, not `fake-primary`.
+    let additive_wire = comp.items[1]
+        .resolve
+        .clone()
+        .expect("additive item kept for resolve");
+    runtime.handle().clone().block_on(async {
+        state
+            .resolve_completion(4, file.clone(), additive_wire, &comp_tx)
+            .await;
+    });
+    let resolved = comp_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(resolved.items.len(), 1);
+    assert_eq!(
+        resolved.items[0].detail.as_deref(),
+        Some("resolved-by-additive")
+    );
+
+    // Hover merges primary + additive (excluding fallback).
+    let hover = hover_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(
+        hover.text.as_ref().map(|part| part.value.as_str()),
+        Some("primary-hover\n\n---\n\nadditive-hover")
+    );
+
+    // Definition falls through from primary's None to additive's location.
+    let def = def_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(def.target, Some((file.clone(), 2, 4)));
+
+    // Document colours merge primary + additive swatches (excluding fallback).
+    let colors = col_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let lines: Vec<u32> = colors.colors.iter().map(|c| c.line).collect();
+    assert_eq!(lines, vec![0, 2]);
+
+    let hover_of = |state: &mut WorkerState, path: &Path| {
+        let asked = state.request_hover(5, path.to_path_buf(), 0, 12, &hover_tx);
+        runtime.handle().clone().block_on(asked);
+        let hover = hover_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        hover.text.map(|part| part.value).unwrap_or_default()
+    };
+
+    // 3. A file outside the workspace borrows its servers, but not the one
+    // the workspace's own files called for.
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let outside = elsewhere.path().join("page.html");
+    std::fs::write(&outside, "<div class=\"flex\"></div>\n").unwrap();
+    let handle = runtime.handle().clone();
+    handle.block_on(state.open_doc(outside.clone(), "<div class=\"flex\"></div>\n".into()));
+    let open_on = |state: &WorkerState, path: &Path| {
+        state.capability_support.lock().unwrap().document_clients[path].clone()
+    };
+    assert_eq!(open_on(&state, &outside), ["fake-primary", "fake-fallback"]);
+    assert_eq!(hover_of(&mut state, &outside), "primary-hover");
+
+    // 4. When it exits it comes back by itself, and the others keep running.
+    let key = (Language::HTML, root.clone());
+    let pid_of = |state: &WorkerState, name: &str| {
+        let clients = &state.clients[&key];
+        clients.iter().find(|c| c.name == name).and_then(|c| c.pid)
+    };
+    let before = (
+        pid_of(&state, "fake-primary"),
+        pid_of(&state, "fake-additive"),
+    );
+    std::process::Command::new("kill")
+        .args(["-9", &before.1.unwrap().to_string()])
+        .status()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pid_of(&state, "fake-additive") == before.1 {
+        assert!(Instant::now() < deadline, "the server never came back");
+        std::thread::sleep(Duration::from_millis(20));
+        handle.block_on(state.restart_dead_servers());
+    }
+    assert_eq!(pid_of(&state, "fake-primary"), before.0);
+    assert!(pid_of(&state, "fake-additive").is_some());
+    assert_eq!(open_on(&state, &file).len(), 3);
+    assert_eq!(open_on(&state, &outside).len(), 2);
+    assert_eq!(
+        hover_of(&mut state, &file),
+        "primary-hover\n\n---\n\nadditive-hover"
+    );
+
+    // 5. While it does not answer, the primary's answer is shown without it.
+    std::fs::write(root.join("fake_additive_lsp.py.silent"), "").unwrap();
+    assert_eq!(hover_of(&mut state, &file), "primary-hover");
+
+    // 6. A restart after the project stopped asking for it is a whole one.
+    std::fs::remove_file(root.join("tailwind.config.ts")).unwrap();
+    handle.block_on(state.restart_key(key.clone()));
+    assert_eq!(state.clients[&key].len(), 2);
+    assert!(state.restarts.incomplete.is_empty());
+
+    runtime.handle().clone().block_on(state.shutdown_all());
 }
 
 #[test]

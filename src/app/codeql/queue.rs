@@ -8,15 +8,14 @@ impl App {
     /// Run `queries` one after another on the current database, through
     /// the queue a pack run uses; `none` is what to say when there are none.
     pub(in crate::app) fn run_codeql_batch(&mut self, queries: Vec<PathBuf>, none: &str) {
-        if self.codeql_jobs.run.is_some() {
-            self.status = String::from("A CodeQL query is already running");
+        if self.codeql_run_refused() {
             return;
         }
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
-        if store.current.and_then(|i| store.databases.get(i)).is_none() {
+        let Some(db) = store.current.and_then(|i| store.databases.get(i)) else {
             self.status = String::from("Add a CodeQL database and select it first");
             return;
-        }
+        };
         if queries.is_empty() {
             self.status = none.to_string();
             return;
@@ -26,8 +25,7 @@ impl App {
             .into_iter()
             .map(|query| crate::codeql_query::QueuedRun {
                 query,
-                source: None,
-                database: None,
+                database: db.path.clone(),
             })
             .collect();
         self.start_next_queued_codeql();
@@ -43,6 +41,9 @@ impl App {
                 return;
             }
         };
+        if self.codeql_query_unsaved(&query) {
+            return;
+        }
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
         let checked: Vec<PathBuf> = store
             .current
@@ -50,7 +51,7 @@ impl App {
             .map(|db| db.path.clone())
             .into_iter()
             .collect();
-        self.codeql_jobs.multi_db = Some((query, self.editor.lines.join("\n"), checked));
+        self.codeql_jobs.multi_db = Some((query, checked));
         self.open_codeql_multi_db_picker(0);
     }
 
@@ -59,7 +60,7 @@ impl App {
     /// unchecks it, Enter on the first row runs.
     pub(in crate::app) fn open_codeql_multi_db_picker(&mut self, selected: usize) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
-        let Some((query, _, checked)) = self.codeql_jobs.multi_db.as_ref() else {
+        let Some((query, checked)) = self.codeql_jobs.multi_db.as_ref() else {
             return;
         };
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
@@ -100,7 +101,7 @@ impl App {
     /// A row picked in the databases checklist (#578): toggle a database,
     /// or queue the query on every checked one.
     pub(in crate::app) fn choose_codeql_multi_db(&mut self, id: &str, selected: usize) {
-        let Some((_, _, checked)) = self.codeql_jobs.multi_db.as_mut() else {
+        let Some((_, checked)) = self.codeql_jobs.multi_db.as_mut() else {
             return;
         };
         if id != "run" {
@@ -125,11 +126,10 @@ impl App {
             self.open_codeql_multi_db_picker(selected);
             return;
         }
-        let Some((query, source, checked)) = self.codeql_jobs.multi_db.take() else {
+        let Some((query, checked)) = self.codeql_jobs.multi_db.take() else {
             return;
         };
-        if self.codeql_jobs.run.is_some() {
-            self.status = String::from("A CodeQL query is already running");
+        if self.codeql_run_refused() {
             return;
         }
         // In the list's order, not the order they were checked in.
@@ -145,8 +145,7 @@ impl App {
             .into_iter()
             .map(|database| crate::codeql_query::QueuedRun {
                 query: query.clone(),
-                source: Some(source.clone()),
-                database: Some(database),
+                database,
             })
             .collect();
         self.start_next_queued_codeql();
@@ -200,34 +199,24 @@ impl App {
             };
             let n = total - self.codeql_jobs.run_queue.len();
             let path = next.query;
-            let source = match next.source {
-                Some(source) => source,
-                None => match std::fs::read_to_string(&path) {
-                    Ok(source) => source,
-                    Err(e) => {
-                        self.codeql_jobs.batch.1 += 1;
-                        self.status = format!("{}: {e}", path.display());
-                        continue;
-                    }
-                },
-            };
-            if let Some(database) = next.database {
-                self.run_codeql_file_on(path, &source, CodeqlRunMode::Whole, Some(&database));
-                if self.codeql_jobs.run.is_none() {
-                    // That database went away meanwhile: the others may
-                    // still be there.
+            let source = match std::fs::read_to_string(&path) {
+                Ok(source) => source,
+                Err(e) => {
                     self.codeql_jobs.batch.1 += 1;
+                    self.status = format!("{}: {e}", path.display());
                     continue;
                 }
-            } else {
-                self.run_codeql_file(path, &source);
+            };
+            self.run_codeql_file_on(path, &source, CodeqlRunMode::Whole, Some(&next.database));
+            if self.codeql_jobs.cli_wait.is_some() {
+                // It waits for the CLI's download, the rest behind it.
+                return;
             }
             if self.codeql_jobs.run.is_none() {
-                // Refused (the database went away meanwhile): the rest
-                // would be refused too.
-                self.codeql_jobs.run_queue.clear();
-                self.codeql_jobs.batch = (0, 0);
-                return;
+                // That database went away meanwhile: the others may still be
+                // there.
+                self.codeql_jobs.batch.1 += 1;
+                continue;
             }
             if let Some(rest) = self.status.strip_prefix("Running ") {
                 self.status = format!("Running CodeQL queries {n}/{total}: {rest}");

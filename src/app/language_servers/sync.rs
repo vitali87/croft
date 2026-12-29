@@ -664,7 +664,11 @@ impl App {
         if self.abandon_format_request() {
             self.complete_pending_save();
         }
-        self.lsp.manager = match crate::lsp::LspManager::new(self.workspace_root().to_path_buf()) {
+        self.lsp.manager = match crate::lsp::LspManager::new_with_disabled(
+            self.workspace_root().to_path_buf(),
+            &self.disabled_extensions,
+            false,
+        ) {
             Ok(m) => {
                 m.configure(&self.scoped_lsp_settings());
                 m.set_extra_roots(self.roots.iter().skip(1).map(Path::to_path_buf).collect());
@@ -771,7 +775,7 @@ pub(in crate::app) fn tab_lsp_language(
     if tab.language_picked_by_hand() {
         let kind = tab.language()?;
         let id = crate::widgets::editor::language_scope_id(Some(kind));
-        return crate::lsp::languages::resolve(id);
+        return crate::ext_manifest::languages::resolve(id);
     }
     let path = tab.path.as_deref()?;
     crate::lsp::manager::path_and_first_line_to_language(

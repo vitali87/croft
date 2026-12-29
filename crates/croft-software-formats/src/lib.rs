@@ -5,12 +5,12 @@
 pub use croft_software_core::{alloc_count, test_budget, test_git};
 pub use croft_software_core::{
     asciicast, cell_map, collab, color_depth, command_history, command_registry, deep_link,
-    default_formatter, diff, editorconfig, file_encoding, file_index, git, glob_list, gradient,
-    hot_exit, idle_wait, in_test_harness, io_cap, jobs, jsonc, jsonc_edit, keymap, layout_prefs,
-    line_edit, magic, oom, output, packed_lines, paths, permalink, pointer_shape, proc, profiles,
-    program_status, python_env, session, session_host, session_record, session_state,
-    shell_integration, snippets, ssh_hosts, startup_gate, sticky_notes, tex_text, text_edit,
-    workspace,
+    default_formatter, diff, editorconfig, ext_proto, file_encoding, file_index, git, glob_list,
+    gradient, hot_exit, idle_wait, in_test_harness, io_cap, jobs, jsonc, jsonc_edit, keymap,
+    layout_prefs, line_edit, magic, oom, output, packed_lines, paths, permalink, pointer_shape,
+    private_file, proc, profiles, program_status, python_env, session, session_host,
+    session_record, session_state, shell_integration, snippets, ssh_hosts, startup_gate,
+    sticky_notes, tex_text, text_edit, workspace,
 };
 
 pub mod agent_lane;
@@ -21,8 +21,10 @@ pub mod clipboard;
 pub mod code_lens;
 pub mod cpp_build;
 pub mod dependencies;
+pub mod doc_markdown;
 pub mod docx;
 pub mod emmet;
+pub mod ext_table;
 pub mod file_ref;
 pub mod fleet;
 pub mod gh;

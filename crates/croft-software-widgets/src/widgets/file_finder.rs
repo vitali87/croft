@@ -1,6 +1,9 @@
+mod paths;
+pub use paths::{PathAction, PathLoader, path_loader};
+
 use crate::file_index::FileEntry;
 use crate::widgets::picker_colours;
-use crate::widgets::picker_query;
+use crate::widgets::picker_query::{self, QueryField};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -52,16 +55,40 @@ pub struct LineHint {
     pub col: Option<usize>,
 }
 
+/// Which picker `FileFinder` is serving (#1498).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileFinderMode {
+    /// Quick Open (`Cmd/Ctrl+P`): fuzzy-searches workspace files, and resolves
+    /// explicit filesystem paths (`/`, `~/`, `./`, `../`).
+    #[default]
+    QuickOpen,
+    /// `File: Open File…`: filesystem path picker for files (drills into
+    /// directories on Enter or Tab).
+    OpenFile,
+    /// `File: Open Folder…`: filesystem path picker for directories only (Tab
+    /// drills in, Enter opens the selected folder as workspace root).
+    OpenFolder,
+}
+
 #[derive(Default)]
 pub struct FileFinder {
     pub query: String,
     pub cursor: usize,
+    /// Where the query's selection started; it runs to `cursor` (#3283).
+    pub anchor: Option<usize>,
     pub entries: Arc<Vec<FileEntry>>,
     pub results: Vec<ScoredResult>,
     pub selected: usize,
     pub scroll: usize,
     pub last_rect: Rect,
     pub last_inner_height: u16,
+    /// Which picker mode is active (`QuickOpen`, `OpenFile`, `OpenFolder`).
+    pub mode: FileFinderMode,
+    /// Base directory for resolving relative paths (`./`, `../`, or bare names
+    /// in `OpenFile`/`OpenFolder` modes).
+    base_dir: Option<PathBuf>,
+    pending_path: Option<paths::Pending>,
+    path_hint: Option<LineHint>,
     /// Where the terminal's caret goes in the query, set by a `surfaces`
     /// theme's render (which draws no caret of its own); `None` on a boxed
     /// theme, whose caret is a painted block.
@@ -230,17 +257,55 @@ struct LineCount {
     modified: Option<std::time::SystemTime>,
 }
 
+impl QueryField for FileFinder {
+    fn field(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
+        (&mut self.query, &mut self.cursor, &mut self.anchor)
+    }
+
+    fn rank(&mut self) {
+        self.refresh_results();
+        self.selected = 0;
+        self.scroll = 0;
+    }
+}
+
 impl FileFinder {
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(entries: Arc<Vec<FileEntry>>) -> Self {
+        Self::build(entries, FileFinderMode::QuickOpen, None)
+    }
+
+    /// Quick Open anchored at `base_dir` so relative path queries (`./`, `../`)
+    /// resolve against the active workspace root (#1498).
+    pub fn with_base_dir(entries: Arc<Vec<FileEntry>>, base_dir: PathBuf) -> Self {
+        Self::build(entries, FileFinderMode::QuickOpen, Some(base_dir))
+    }
+
+    /// Filesystem path picker for **File: Open File…** or **File: Open Folder…**
+    /// (#1498), seeded from `base_dir`.
+    pub fn for_path_mode(mode: FileFinderMode, base_dir: PathBuf) -> Self {
+        Self::build(Arc::new(Vec::new()), mode, Some(base_dir))
+    }
+
+    fn build(
+        entries: Arc<Vec<FileEntry>>,
+        mode: FileFinderMode,
+        base_dir: Option<PathBuf>,
+    ) -> Self {
         let mut me = Self {
             query: String::new(),
             cursor: 0,
+            anchor: None,
             entries,
             results: Vec::new(),
             selected: 0,
             scroll: 0,
             last_rect: Rect::default(),
             last_inner_height: 0,
+            mode,
+            base_dir,
+            pending_path: None,
+            path_hint: None,
             last_caret: None,
             notice: None,
             line_counts: HashMap::new(),
@@ -253,6 +318,17 @@ impl FileFinder {
         };
         me.refresh_results();
         me
+    }
+
+    /// Whether the current query is being resolved directly against the
+    /// filesystem (explicit `/`, `~/`, `./`, `../` in Quick Open, or any query
+    /// in `OpenFile` / `OpenFolder` mode).
+    pub fn is_path_mode(&self) -> bool {
+        if self.mode != FileFinderMode::QuickOpen {
+            return true;
+        }
+        let (file_part, _) = split_line_hint(&self.query);
+        paths::is_fs_path_query(file_part)
     }
 
     /// The lines of each text buffer a pick would open (#2127), for a
@@ -366,6 +442,7 @@ impl FileFinder {
         }
         self.query = q.to_string();
         self.cursor = self.query.chars().count();
+        self.anchor = None;
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;
@@ -377,14 +454,9 @@ impl FileFinder {
         }
         self.entries = entries;
         self.prefix_cache.clear();
-        self.rerun_keeping_the_pick();
-    }
-
-    pub fn push_char(&mut self, c: char) {
-        picker_query::insert(&mut self.query, &mut self.cursor, c);
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
+        if !self.is_path_mode() {
+            self.rerun_keeping_the_pick();
+        }
     }
 
     /// Insert a pasted string at the caret and refresh results once.
@@ -392,46 +464,13 @@ impl FileFinder {
         if text.is_empty() {
             return;
         }
+        picker_query::delete_selection(&mut self.query, &mut self.cursor, &mut self.anchor);
         for c in text.chars() {
             picker_query::insert(&mut self.query, &mut self.cursor, c);
         }
         self.refresh_results();
         self.selected = 0;
         self.scroll = 0;
-    }
-
-    pub fn pop_char(&mut self) {
-        if !picker_query::backspace(&mut self.query, &mut self.cursor) {
-            return;
-        }
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    pub fn delete_char(&mut self) {
-        if !picker_query::delete(&mut self.query, self.cursor) {
-            return;
-        }
-        self.refresh_results();
-        self.selected = 0;
-        self.scroll = 0;
-    }
-
-    pub fn move_cursor_left(&mut self) {
-        picker_query::left(&mut self.cursor);
-    }
-
-    pub fn move_cursor_right(&mut self) {
-        picker_query::right(&self.query, &mut self.cursor);
-    }
-
-    pub fn move_cursor_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_cursor_end(&mut self) {
-        picker_query::end(&self.query, &mut self.cursor);
     }
 
     pub fn select_next(&mut self) {
@@ -450,7 +489,11 @@ impl FileFinder {
     }
 
     /// The line suffix typed after the file part of the query, if any.
+    /// Folders never take a `:line` hint.
     pub fn line_hint(&self) -> Option<LineHint> {
+        if self.is_path_mode() {
+            return self.path_hint;
+        }
         split_line_hint(&self.query).1
     }
 
@@ -491,13 +534,18 @@ impl FileFinder {
     fn refresh_results_waiting(&mut self, wait: std::time::Duration) {
         // Only the file part takes part in matching: `alpha:236-239` names
         // alpha.rs and a place in it, and a needle carrying the suffix would
-        // match nothing at all (#472).
-        let (file_part, hint) = split_line_hint(&self.query);
+        // match nothing at all (#472). Folder picking never strips `:line`.
         self.notice = None;
-        // A check still running answers the query before this one: its
-        // answer, when it comes, only fills the cache.
         self.line_check = None;
         self.line_candidates.clear();
+        self.pending_path = None;
+        self.path_hint = None;
+        if self.is_path_mode() {
+            self.results.clear();
+            self.pending_path = Some(paths::Pending::new(self));
+            return;
+        }
+        let (file_part, hint) = split_line_hint(&self.query);
         let mut needle: String = file_part.trim().to_lowercase();
         // A hint with no file (`:236`) names a line in nothing: listing every
         // file and opening the first at that line would be a surprise, so it
@@ -1683,8 +1731,15 @@ pub fn render_file_finder(
     finder.last_rect = rect;
 
     Widget::render(Clear, rect, buf);
+    let title_text = match finder.mode {
+        FileFinderMode::QuickOpen => " Go to File — Esc to close, ↑/↓ to navigate, Enter to open ",
+        FileFinderMode::OpenFile => " Open File — Esc to close, Tab to complete, Enter to open ",
+        FileFinderMode::OpenFolder => {
+            " Open Folder — Esc to close, Tab to drill in, Enter to open "
+        }
+    };
     let title = Span::styled(
-        " Go to File — Esc to close, ↑/↓ to navigate, Enter to open ",
+        title_text,
         Style::default()
             .fg(theme.ui(Color::Rgb(0xff, 0xff, 0xff)))
             .add_modifier(Modifier::BOLD),
@@ -1717,24 +1772,8 @@ pub fn render_file_finder(
         return;
     }
 
-    let query_style = Style::default()
-        .fg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::BOLD);
-    let caret_style = Style::default()
-        .fg(theme.ui(picker_colours::BODY))
-        .bg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::SLOW_BLINK);
-    let cursor = finder.cursor.min(finder.query.chars().count());
-    let before: String = finder.query.chars().take(cursor).collect();
-    let at: String = finder.query.chars().skip(cursor).take(1).collect();
-    let after: String = finder.query.chars().skip(cursor + 1).collect();
-    let caret_glyph = if at.is_empty() { String::from(" ") } else { at };
-    let prompt_line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(theme.ui(picker_colours::PROMPT))),
-        Span::styled(before, query_style),
-        Span::styled(caret_glyph, caret_style),
-        Span::styled(after, query_style),
-    ]);
+    let prompt_line =
+        picker_query::prompt("> ", &finder.query, finder.cursor, finder.anchor, theme);
     let prompt_rect = Rect {
         x: inner.x,
         y: inner.y,
@@ -1793,7 +1832,11 @@ pub fn render_file_finder(
     let end = (finder.scroll + visible).min(total);
 
     if total == 0 {
-        let empty = if finder.query.trim().is_empty() {
+        let empty = if finder.pending_path.is_some() {
+            Line::from("  Loading paths…")
+        } else if finder.is_path_mode() {
+            Line::from("  No matching paths")
+        } else if finder.query.trim().is_empty() {
             Line::from(Span::styled(
                 "  (no files indexed)",
                 Style::default().fg(theme.ui(picker_colours::DIM)),
@@ -1870,15 +1913,47 @@ fn render_finder_card(
     if backdrop {
         crate::widgets::surface::dim_backdrop(buf, card.rect, theme);
     }
-    let (file_query, _) = split_line_hint(&finder.query);
+    let (file_query, _) = if finder.mode == FileFinderMode::OpenFolder {
+        (finder.query.as_str(), None)
+    } else {
+        split_line_hint(&finder.query)
+    };
     let file_query = file_query.trim();
+    let path_mode = finder.is_path_mode();
     let count = if let Some(notice) = &finder.notice {
         // No match has the line asked for (#2127): the count's place says so.
         notice.clone()
+    } else if finder.mode == FileFinderMode::OpenFolder {
+        qi::count_label(
+            total,
+            !finder.query.trim().is_empty(),
+            total >= MAX_RESULTS,
+            "folder",
+            "folders",
+        )
+    } else if path_mode {
+        qi::count_label(
+            total,
+            !finder.query.trim().is_empty(),
+            total >= MAX_RESULTS,
+            "item",
+            "items",
+        )
     } else if finder.query.trim().is_empty() {
         qi::count_label(finder.entries.len(), false, false, "file", "files")
     } else {
         qi::count_label(total, true, total >= MAX_RESULTS, "file", "files")
+    };
+    let (placeholder, verb) = match finder.mode {
+        FileFinderMode::QuickOpen => ("Search files by name \u{2014} append :line to jump", "open"),
+        FileFinderMode::OpenFile => (
+            "Path to file (/, ~/, ./ or relative) \u{2014} Tab completes",
+            "open",
+        ),
+        FileFinderMode::OpenFolder => (
+            "Path to folder (/, ~/, ./ or relative) \u{2014} Tab drills in",
+            "open folder",
+        ),
     };
     finder.last_caret = qi::paint_card(
         buf,
@@ -1889,9 +1964,10 @@ fn render_finder_card(
             glyph: "\u{203a}",
             query: &finder.query,
             cursor: finder.cursor,
-            placeholder: "Search files by name \u{2014} append :line to jump",
+            anchor: finder.anchor,
+            placeholder,
             count: &count,
-            verb: "open",
+            verb,
             keep: None,
         },
     );
@@ -1900,10 +1976,13 @@ fn render_finder_card(
         return;
     }
     if total == 0 {
-        let empty = if finder.entries.is_empty() {
-            "No files indexed"
-        } else {
-            "No matching files"
+        let empty = match finder.mode {
+            _ if finder.pending_path.is_some() => "Loading paths…",
+            FileFinderMode::OpenFolder => "No matching folders",
+            FileFinderMode::OpenFile => "No matching paths",
+            FileFinderMode::QuickOpen if path_mode => "No matching paths",
+            FileFinderMode::QuickOpen if finder.entries.is_empty() => "No files indexed",
+            FileFinderMode::QuickOpen => "No matching files",
         };
         qi::paint_empty(buf, &card, t, empty);
         return;
@@ -1921,11 +2000,15 @@ fn render_finder_card(
         let entry = &result.entry;
         let (dir_part, file_part) = split_dir_file(&entry.rel, entry.filename_start);
         let offsets = finder_match_offsets(&entry.rel, entry.filename_start, file_query);
-        let suffix = Path::new(file_part)
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        let icon = crate::icons::for_path(file_part, &suffix);
+        let icon = if file_part.ends_with('/') {
+            crate::icons::FOLDER_CLOSED
+        } else {
+            let suffix = Path::new(file_part)
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            crate::icons::for_path(file_part, &suffix)
+        };
         let glyph = Span::styled(
             icon.glyph.to_string(),
             Style::default().fg(theme.icon_fg(icon.color)),
@@ -1986,6 +2069,7 @@ fn split_dir_file(rel: &str, filename_start: usize) -> (&str, &str) {
 mod tests {
     use super::*;
     use crate::file_index::{build_file_index, build_multi_file_index};
+    use crossterm::event::KeyCode;
 
     fn entry(rel: &str) -> FileEntry {
         let rel_lower = rel.to_lowercase();
@@ -2244,19 +2328,19 @@ mod tests {
             f.push_char(c);
         }
         assert_eq!((f.query.as_str(), f.cursor), ("abc", 3));
-        f.move_cursor_left();
-        f.move_cursor_left();
+        f.edit_key(KeyCode::Left.into());
+        f.edit_key(KeyCode::Left.into());
         assert_eq!(f.cursor, 1);
         f.push_char('X');
         assert_eq!((f.query.as_str(), f.cursor), ("aXbc", 2));
-        f.pop_char();
+        f.edit_key(KeyCode::Backspace.into());
         assert_eq!((f.query.as_str(), f.cursor), ("abc", 1));
-        f.delete_char();
+        f.edit_key(KeyCode::Delete.into());
         assert_eq!((f.query.as_str(), f.cursor), ("ac", 1));
-        f.move_cursor_home();
+        f.edit_key(KeyCode::Home.into());
         assert_eq!(f.cursor, 0);
-        f.move_cursor_end();
-        f.move_cursor_right();
+        f.edit_key(KeyCode::End.into());
+        f.edit_key(KeyCode::Right.into());
         assert_eq!(f.cursor, 2, "cursor clamps at end");
 
         // Selection bounds and reset when query shrinks results.
@@ -2944,6 +3028,169 @@ mod tests {
 
         assert!(fuzzy_score("wrap toggle", "view: toggle word wrap", 0).is_some());
         assert!(fuzzy_score("wrap banana", "view: toggle word wrap", 0).is_none());
+    }
+
+    fn finish_paths(finder: &mut FileFinder) {
+        let mut loader = path_loader();
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "path completion",
+            || {
+                finder.poll_paths(&mut loader);
+                !finder.path_pending()
+            },
+        );
+    }
+
+    #[test]
+    fn quick_open_resolves_absolute_relative_and_directory_paths_with_line_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Relative traversal resolves symlinks, including a symlinked TMPDIR.
+        let base = tmp.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        let ext = base.join("ext");
+        let sub = ext.join("nested");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let outside = ext.join("note.md");
+        let sibling = ext.join("notes_extra.md");
+        let hidden = ext.join(".secret");
+        std::fs::write(&outside, "l1\nl2\nl3\n").unwrap();
+        std::fs::write(&sibling, "hi\n").unwrap();
+        std::fs::write(&hidden, "shh\n").unwrap();
+
+        let mut finder = FileFinder::with_base_dir(Arc::new(Vec::new()), ws.clone());
+
+        // Exact external file path resolves and surfaces first.
+        finder.set_query(&outside.display().to_string());
+        finish_paths(&mut finder);
+        assert_eq!(
+            finder.selected_entry().map(|e| e.path.as_path()),
+            Some(outside.as_path())
+        );
+
+        // A background index refresh must not discard explicit path results.
+        finder.replace_entries(Arc::new(vec![entry("in-workspace.rs")]));
+        let selected = finder.selected_entry().unwrap();
+        assert_eq!(selected.path, outside);
+        assert_eq!(
+            selected.char_mask,
+            crate::file_index::ascii_char_mask(&selected.rel_lower)
+        );
+
+        // Prefix completion lists both matching files.
+        finder.set_query(&format!("{}/note", ext.display()));
+        finish_paths(&mut finder);
+        let paths: Vec<PathBuf> = finder
+            .visible_results()
+            .iter()
+            .map(|r| r.entry.path.clone())
+            .collect();
+        assert!(paths.contains(&outside), "missing {outside:?} in {paths:?}");
+        assert!(paths.contains(&sibling), "missing {sibling:?} in {paths:?}");
+        assert!(!paths.contains(&hidden), "dotfile hidden until '.' typed");
+
+        // Typing a leading dot reveals dotfiles.
+        finder.set_query(&format!("{}/.", ext.display()));
+        finish_paths(&mut finder);
+        assert!(
+            finder
+                .visible_results()
+                .iter()
+                .any(|r| r.entry.path == hidden)
+        );
+
+        // `:line` hint is preserved alongside external file resolution.
+        finder.set_query(&format!("{}:3", outside.display()));
+        finish_paths(&mut finder);
+        finder.finish_line_check();
+        assert_eq!(
+            finder.selected_entry().map(|e| e.path.as_path()),
+            Some(outside.as_path())
+        );
+        assert_eq!(
+            finder.line_hint(),
+            Some(LineHint {
+                line: 3,
+                end: None,
+                col: None
+            })
+        );
+
+        finder.set_query("../");
+        finish_paths(&mut finder);
+        assert!(
+            finder
+                .visible_results()
+                .iter()
+                .any(|row| row.entry.path == ext)
+        );
+
+        // Relative `../ext/note.md` resolves against base_dir.
+        finder.set_query("../ext/note.md");
+        finish_paths(&mut finder);
+        assert_eq!(
+            finder.selected_entry().map(|e| e.path.as_path()),
+            Some(outside.as_path())
+        );
+
+        // Tab completion on a directory appends `/` and lists its contents.
+        finder.set_query(&format!("{}/nes", ext.display()));
+        finish_paths(&mut finder);
+        assert_eq!(
+            finder.selected_entry().map(|e| e.path.as_path()),
+            Some(sub.as_path())
+        );
+        assert!(finder.complete_selected());
+        finish_paths(&mut finder);
+        assert!(finder.query.ends_with('/'), "query={}", finder.query);
+    }
+
+    #[test]
+    fn open_folder_mode_lists_only_directories_and_includes_current_dir_when_browsing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub_a = tmp.path().join("alpha");
+        let sub_b = tmp.path().join("beta");
+        let file = tmp.path().join("alpha.txt");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::write(&file, "hi").unwrap();
+
+        let mut finder =
+            FileFinder::for_path_mode(FileFinderMode::OpenFolder, tmp.path().to_path_buf());
+        finish_paths(&mut finder);
+        // Initial empty query browses base_dir: row 0 is base_dir itself, no files listed.
+        assert_eq!(
+            finder.selected_entry().map(|e| e.path.as_path()),
+            Some(tmp.path())
+        );
+        assert!(
+            finder
+                .visible_results()
+                .iter()
+                .all(|r| r.entry.path.is_dir())
+        );
+        assert!(
+            finder
+                .visible_results()
+                .iter()
+                .any(|r| r.entry.path == sub_a)
+        );
+        assert!(
+            finder
+                .visible_results()
+                .iter()
+                .any(|r| r.entry.path == sub_b)
+        );
+
+        // Typing a prefix narrows to matching directories only (skipping alpha.txt).
+        finder.set_query("alp");
+        finish_paths(&mut finder);
+        assert_eq!(finder.visible_results().len(), 1);
+        assert_eq!(
+            finder.selected_entry().map(|e| e.path.as_path()),
+            Some(sub_a.as_path())
+        );
     }
 
     /// Typing forward through the persistent `ScorePool` and backspacing

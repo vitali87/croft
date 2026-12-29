@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-lang"
-version = "0.2.320"
+version = "0.2.346"
 edition = "2024"
 description = "LSP, DAP, SARIF, tree-sitter highlighting, Markdown, search, themes, preferences, and CodeQL engines for croft-software"
 license = "MIT"
@@ -36,6 +36,7 @@ lzma-rs = { workspace = true }
 memchr = { workspace = true }
 notify = { workspace = true }
 plist = { workspace = true }
+portable-pty = { workspace = true }
 pulldown-cmark = { workspace = true }
 ratatui = { workspace = true }
 regex = { workspace = true }

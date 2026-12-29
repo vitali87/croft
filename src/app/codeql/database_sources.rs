@@ -4,6 +4,11 @@
 
 use super::*;
 
+/// The extension of the note beside an extracted source that says when it was
+/// last added to a workspace. An empty one: not yet. Preparing a source only
+/// ever creates it empty, so it cannot write over what another croft noted.
+const SOURCE_ADDED: &str = "added";
+
 impl App {
     /// The four places a CodeQL database comes from, in a picker whose rows
     /// run the matching side-bar action.
@@ -50,66 +55,165 @@ impl App {
     /// "CodeQL: Add Database Source to Workspace"): its `src` folder, else
     /// its `src.zip`, extracted once into croft's cache.
     pub(in crate::app) fn add_codeql_database_source(&mut self, index: usize) {
-        use crate::codeql_db::DbSource;
         let store = crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path());
         let Some(db) = store.databases.get(index) else {
             return;
         };
+        let name = db.name.clone();
+        self.load_workspace(
+            crate::app::workspace_load::Request::Codeql(db.clone(), Default::default()),
+            true,
+            Some(Box::new(move |app| {
+                app.status = format!("Added the source of CodeQL database {name} to the workspace");
+            })),
+        );
+    }
+
+    /// Source discovery and archive extraction may touch the same slow
+    /// mount as the incoming folder. Both run on the workspace worker.
+    /// An extraction stays when its archive changes: it may be open in another
+    /// window, or through a link, which nothing here can rule out.
+    pub(in crate::app) fn prepare_codeql_source(
+        db: &crate::codeql_db::DbEntry,
+    ) -> Result<PathBuf, String> {
+        use crate::codeql_db::DbSource;
         let folder = match crate::codeql_db::database_source(&db.path) {
             None => {
-                self.status = format!("CodeQL database {} has no src folder or src.zip", db.name);
-                return;
+                return Err(format!(
+                    "CodeQL database {} has no src folder or src.zip",
+                    db.name
+                ));
             }
             Some(DbSource::Folder(folder)) => folder,
             Some(DbSource::Zip(zip)) => {
                 let cache = Self::codeql_source_cache_dir();
                 let dest = cache.join(crate::codeql_db::source_cache_name(&db.path, &zip));
                 if !dest.is_dir() {
-                    // An older extraction of this database's source is out
-                    // of date: its archive changed, which is why the name
-                    // no longer matches. Drop it, unless it is open as a
-                    // workspace root.
-                    let prefix = crate::codeql_db::source_cache_prefix(&db.path);
-                    for old in std::fs::read_dir(&cache).into_iter().flatten().flatten() {
-                        let path = old.path();
-                        let stale = old.file_name().to_string_lossy().starts_with(&prefix);
-                        let open = path
-                            .canonicalize()
-                            .is_ok_and(|p| self.roots.iter().any(|r| r == p));
-                        if stale && !open {
-                            let _ = std::fs::remove_dir_all(&path);
-                        }
-                    }
                     // Extract beside it and rename, so an interrupted
                     // extraction never passes for a finished one.
-                    let partial = PathBuf::from(format!("{}.partial", dest.display()));
-                    let _ = std::fs::remove_dir_all(&partial);
+                    static NEXT: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let partial =
+                        cache.join(format!(".source-{}-{id}.partial", std::process::id()));
                     let done = crate::codeql_db::extract_zip(
                         &zip,
                         &partial,
                         Some(crate::codeql_db::SOURCE_ZIP_LIMIT),
                     )
-                    .and_then(|_| std::fs::rename(&partial, &dest).map_err(|e| e.to_string()));
+                    .and_then(|_| {
+                        // Before it can be seen: nothing opens in it until
+                        // the workspace takes it.
+                        let note = dest.with_added_extension(SOURCE_ADDED);
+                        // Another croft may be at the same archive, and its
+                        // workspace may have taken it by now.
+                        match std::fs::File::create_new(note) {
+                            Ok(_) => Ok(()),
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                        .map_err(|e| e.to_string())?;
+                        std::fs::rename(&partial, &dest).map_err(|e| e.to_string())
+                    });
                     if let Err(e) = done {
                         let _ = std::fs::remove_dir_all(&partial);
-                        self.status = format!("Could not extract {}: {e}", zip.display());
-                        return;
+                        if !dest.is_dir() {
+                            return Err(format!("Could not extract {}: {e}", zip.display()));
+                        }
                     }
                 }
                 dest
             }
         };
-        let folder = folder.canonicalize().unwrap_or(folder);
-        let name = db.name.clone();
-        if self.roots.iter().any(|r| r == folder) {
-            self.status =
-                format!("The source of CodeQL database {name} is already in the workspace");
+        Ok(folder.canonicalize().unwrap_or(folder))
+    }
+
+    /// Note that `source` was added just now, if it is an extracted one: of a
+    /// database's extractions, results open in the one added last. This croft
+    /// knows it at once; one worker writes the notes for later ones, in order.
+    pub(in crate::app) fn note_codeql_source_added(&mut self, source: PathBuf) {
+        let (Some(name), Ok(now)) = (
+            source.file_name().map(std::ffi::OsStr::to_os_string),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),
+        ) else {
             return;
+        };
+        let jobs = &mut self.codeql_jobs;
+        jobs.sources_added.insert(name, now.as_nanos());
+        if jobs.source_notes.is_none() {
+            jobs.source_notes = crate::jobs::Worker::spawn(
+                "codeql-source-notes",
+                crate::jobs::Start::Now,
+                |rx: std::sync::mpsc::Receiver<(PathBuf, u128)>, tx| {
+                    for (source, added) in rx {
+                        let cache = Self::codeql_source_cache_dir().canonicalize().ok();
+                        if cache.is_some() && source.parent() == cache.as_deref() {
+                            let note = source.with_added_extension(SOURCE_ADDED);
+                            let _ = std::fs::write(note, added.to_string());
+                        }
+                        let _ = tx.send(());
+                    }
+                },
+            )
+            .ok();
         }
-        self.add_workspace_folder(folder.clone());
-        if self.roots.iter().any(|r| r == folder) {
-            self.status = format!("Added the source of CodeQL database {name} to the workspace");
+        if let Some(notes) = &jobs.source_notes {
+            notes.send((source, now.as_nanos()));
         }
+    }
+
+    /// The extracted source of the database at `db` that was added last. One
+    /// whose load was cancelled was never added. One without a note is from
+    /// before there were any.
+    pub(super) fn codeql_extracted_source(&self, db: &Path) -> Option<PathBuf> {
+        let prefix = crate::codeql_db::source_cache_prefix(db);
+        std::fs::read_dir(Self::codeql_source_cache_dir())
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| {
+                let dir = e.path();
+                let noted = match std::fs::read_to_string(dir.with_added_extension(SOURCE_ADDED)) {
+                    Ok(note) => note.parse::<u128>().ok(),
+                    Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some(0),
+                };
+                let here = self.codeql_jobs.sources_added.get(&e.file_name()).copied();
+                Some((noted.max(here)?, dir))
+            })
+            .max()
+            .map(|(_, dir)| dir)
+    }
+
+    /// Fails when `file` is in an extraction of `db`'s source from another
+    /// archive than the one it has now: its lines are not the database's.
+    /// Reads the whole archive, so not on the UI thread.
+    pub(in crate::app) fn check_codeql_source_is_current(
+        db: &crate::codeql_db::DbEntry,
+        file: &Path,
+    ) -> Result<(), String> {
+        let Some(crate::codeql_db::DbSource::Zip(zip)) =
+            crate::codeql_db::database_source(&db.path)
+        else {
+            return Ok(());
+        };
+        let prefix = crate::codeql_db::source_cache_prefix(&db.path);
+        let cache = Self::codeql_source_cache_dir();
+        let caches = [cache.canonicalize().ok(), Some(cache)];
+        let open_from = file.ancestors().find_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            (name.starts_with(&prefix) && caches.iter().flatten().any(|c| dir.parent() == Some(c)))
+                .then_some(name)
+        });
+        if open_from.is_some_and(|name| name != crate::codeql_db::source_cache_name(&db.path, &zip))
+        {
+            return Err(format!(
+                "{} is from an earlier source archive of {}; add its source again",
+                file.display(),
+                db.name
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -3,6 +3,7 @@
 //! pointer gives them.
 
 use super::*;
+use unicode_width::UnicodeWidthStr;
 
 impl SourceControlPanel {
     /// Croft Loch's Commit split button: one pill on the middle row of its
@@ -109,24 +110,7 @@ pub fn render_rounded_button(buf: &mut Buffer, area: Rect, label: &str, bg: Colo
             .set_symbol("╯")
             .set_style(corner_style);
     }
-    // Truncate the label rather than dropping it entirely when the button
-    // is narrower than `label.chars().count()`. The earlier silent-drop
-    // path produced a blank blue rectangle in narrow side panels — the
-    // user-visible "WTF is this" bug from the no-repo empty state.
-    let max_w = area.width as usize;
-    let visible_label: String = label.chars().take(max_w).collect();
-    if visible_label.is_empty() {
-        return;
-    }
-    let label_w = visible_label.chars().count() as u16;
-    let label_x = area.x + (area.width - label_w) / 2;
-    let label_y = area.y + area.height / 2;
-    buf.set_string(
-        label_x,
-        label_y,
-        &visible_label,
-        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
-    );
+    paint_button_label(buf, area, label, bg, fg);
 }
 
 /// A primary button's fill and label ink: the brand teal under the Black
@@ -162,17 +146,15 @@ pub(super) fn lift_button(fill: Color) -> Color {
 }
 
 /// Write `label` bold and centred on `area`'s middle row, truncated to the
-/// button's width rather than dropped (a blank button reads as broken).
+/// button's width rather than dropped: the earlier drop left a blank blue
+/// rectangle in a narrow side panel's no-repository view.
 pub(super) fn paint_button_label(buf: &mut Buffer, area: Rect, label: &str, bg: Color, fg: Color) {
-    let visible_label: String = label.chars().take(area.width as usize).collect();
-    if visible_label.is_empty() {
-        return;
-    }
-    let label_w = visible_label.chars().count() as u16;
-    buf.set_string(
+    let label_w = u16::try_from(label.width()).map_or(area.width, |w| w.min(area.width));
+    buf.set_stringn(
         area.x + (area.width - label_w) / 2,
         area.y + area.height / 2,
-        &visible_label,
+        label,
+        usize::from(area.width),
         Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
     );
 }

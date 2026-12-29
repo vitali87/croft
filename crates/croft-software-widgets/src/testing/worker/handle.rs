@@ -209,7 +209,7 @@ impl TestWorker {
     /// applied, so the main loop only redraws on a real update. Responses
     /// tagged with an epoch older than the last `set_root` belong to the
     /// previous project and are dropped.
-    pub fn drain(&mut self, panel: &mut TestingPanel) -> bool {
+    pub fn drain(&mut self, panel: &mut impl ResultSink) -> bool {
         let mut changed = false;
         loop {
             let (epoch, resp) = match self.worker.poll() {
@@ -271,7 +271,7 @@ impl TestWorker {
     /// in flight ends as stopped, and a queued quiet discovery is
     /// forgotten so the Testing view can queue another. True when the
     /// panel changed.
-    fn thread_ended(&mut self, panel: &mut TestingPanel) -> bool {
+    fn thread_ended(&mut self, panel: &mut impl ResultSink) -> bool {
         self.control.abandon(self.sent);
         self.discover_queued = false;
         self.cancel_pending = false;

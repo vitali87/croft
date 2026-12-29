@@ -725,7 +725,6 @@ impl App {
                 format!(" Filter: {} ", self.crumb_filter.0)
             };
             let room = clipped.width.saturating_sub(4) as usize;
-            let shown: String = text.chars().take(room).collect();
             let style = match tones {
                 Some(t) => Style::default().fg(t.text()).bg(t.raised()),
                 None => Style::default()
@@ -735,7 +734,7 @@ impl App {
             };
             frame
                 .buffer_mut()
-                .set_string(clipped.x + 2, clipped.y, shown, style);
+                .set_stringn(clipped.x + 2, clipped.y, text, room, style);
         }
         // Float the open submenu's panel beside its parent.
         if let Some(sub_rect) = self.submenu_rect()

@@ -26,6 +26,20 @@ impl SearchToggle {
     }
 }
 
+/// Whether a hit is in `files`, or under one that is a folder. Hits come file
+/// by file, so the last answer is kept.
+fn is_in(files: &HashSet<PathBuf>) -> impl FnMut(&SearchHit) -> bool {
+    let mut last: Option<(PathBuf, bool)> = None;
+    move |hit| match &last {
+        Some((path, is)) if *path == hit.path => *is,
+        _ => {
+            let is = hit.path.ancestors().any(|p| files.contains(p));
+            last = Some((hit.path.clone(), is));
+            is
+        }
+    }
+}
+
 impl SearchPanel {
     /// Clear the search like VS Code's "Clear Search Results": empty the query
     /// (and the replace text typed against it) and drop every hit, resetting
@@ -80,7 +94,172 @@ impl SearchPanel {
     /// are only moved, never compared one by one. Comparing every listed hit
     /// on each drain made a broad query's results crawl in, the UI busier
     /// with each file that arrived.
-    pub fn add_hits(&mut self, mut batch: Vec<SearchHit>) {
+    ///
+    /// While the user is aiming at a row ([`Self::aiming`]) the hits wait at
+    /// the end of the list instead, so nothing they could click moves.
+    pub fn add_hits(&mut self, batch: Vec<SearchHit>) {
+        if batch.is_empty() {
+            return;
+        }
+        if !self.aiming() {
+            self.settle_hits();
+            self.merge_hits(batch);
+        } else {
+            let len = self.hits.len();
+            self.unsorted_from = Some(self.unsorted_from.map_or(len, |n| n.min(len)));
+            self.hits.extend(batch);
+            self.hits_revision = self.hits_revision.wrapping_add(1);
+        }
+    }
+
+    /// Whether the rows must hold still (#3282): the pointer came onto the
+    /// results during this run, or an arrow key chose one while it scans.
+    pub fn aiming(&self) -> bool {
+        self.pointed || (self.picked && self.progress == SearchProgress::Running)
+    }
+
+    /// A new run starts with an empty list and nothing aimed at: a pointer
+    /// that only rests over the panel while the query is typed holds nothing.
+    pub fn begin_run(&mut self) {
+        self.run += 1;
+        self.progress = SearchProgress::Running;
+        self.hits.clear();
+        self.selected = 0;
+        self.scroll = 0;
+        self.unsorted_from = None;
+        self.pointed = false;
+        self.picked = false;
+    }
+
+    /// The pointer moved to `(col, row)`, or `None` when the panel is not
+    /// what is shown there.
+    pub fn pointer_moved(&mut self, at: Option<(u16, u16)>) {
+        let inner = self.last_inner;
+        let top = inner.y.saturating_add(self.results_start_offset);
+        self.pointed = at.is_some_and(|(col, row)| {
+            (inner.x..inner.right()).contains(&col) && (top..inner.bottom()).contains(&row)
+        });
+        self.pointed_at = self.pointed.then(std::time::Instant::now);
+    }
+
+    /// Until when the pointer, which moved over the results, may be on its way
+    /// to a click. One left there while its hit is edited is not.
+    pub fn pointed_until(&self) -> Option<std::time::Instant> {
+        self.pointed_at
+            .map(|at| at + std::time::Duration::from_secs(1))
+    }
+
+    /// Put the hits that waited for the user to finish aiming in their
+    /// places. The selection stays on its hit, and a scrolled list on its
+    /// top row. True when there were any.
+    pub fn settle_hits(&mut self) -> bool {
+        let Some(from) = self.unsorted_from.take() else {
+            return false;
+        };
+        let waiting = self.hits.split_off(from.min(self.hits.len()));
+        if waiting.is_empty() {
+            return false;
+        }
+        let viewport = self.results_viewport_height();
+        let in_view = (self.scroll..self.scroll + viewport).contains(&self.selected);
+        // One that waited is found again by where it is; the merge follows
+        // the ones that were already sorted.
+        // A multi-line search can list several matches of one line.
+        let column = |h: &SearchHit| h.multiline.as_ref().map(|m| m.column);
+        let find = |i: usize| {
+            i.checked_sub(from)
+                .and_then(|i| waiting.get(i))
+                .map(|h| (h.path.clone(), h.line_no, column(h)))
+        };
+        let (selected, top) = (find(self.selected), find(self.scroll));
+        self.merge_hits(waiting);
+        let place = |(path, line, col): (PathBuf, usize, Option<usize>)| {
+            self.hits
+                .iter()
+                .position(|h| h.path == path && h.line_no == line && column(h) == col)
+        };
+        let (selected, top) = (selected.and_then(place), top.and_then(place));
+        self.selected = selected.unwrap_or(self.selected);
+        self.scroll = top.unwrap_or(self.scroll);
+        if in_view {
+            self.ensure_selected_visible();
+        }
+        true
+    }
+
+    /// How many multi-line hits, which a run lists only so many of, are not in
+    /// `files` or under those that are folders.
+    pub fn multiline_hits_outside(&self, files: &HashSet<PathBuf>) -> usize {
+        let mut in_files = is_in(files);
+        let multiline = self.hits.iter().filter(|h| h.multiline.is_some());
+        multiline.filter(|h| !in_files(h)).count()
+    }
+
+    /// Put `found` in the place of the hits listed in `files`, and in what is
+    /// under those that are folders (#3305). The selection stays on its hit
+    /// and a scrolled list on its top row, or on the next one left. True when
+    /// the list changed.
+    pub fn replace_file_hits(
+        &mut self,
+        files: &HashSet<PathBuf>,
+        mut found: Vec<SearchHit>,
+    ) -> bool {
+        self.settle_hits();
+        found.sort_by_cached_key(|h| {
+            let (root, rel, line) = self.hit_order(h);
+            (root, rel.to_path_buf(), line)
+        });
+        let mut in_files = is_in(files);
+        if self.hits.iter().filter(|h| in_files(h)).eq(&found) {
+            return false;
+        }
+        let (mut kept, mut old) = (Vec::with_capacity(self.hits.len()), Vec::new());
+        let (mut selected, mut top) = (0, 0);
+        for (i, hit) in std::mem::take(&mut self.hits).into_iter().enumerate() {
+            if in_files(&hit) {
+                old.push((i, hit));
+                continue;
+            }
+            selected += usize::from(i < self.selected);
+            top += usize::from(i < self.scroll);
+            kept.push(hit);
+        }
+        // The nearest hit of the same text in the file: an edit above it moves
+        // its line.
+        let place = |i: usize| {
+            let (_, was) = old.iter().find(|(at, _)| *at == i)?;
+            let same = |h: &&SearchHit| h.path == was.path && h.line_text == was.line_text;
+            let by = |h: &&SearchHit| h.line_no.abs_diff(was.line_no);
+            let hit = found.iter().filter(same).min_by_key(by)?;
+            Some((hit.path.clone(), hit.line_no))
+        };
+        let places = (place(self.selected), place(self.scroll));
+        self.hits = kept;
+        self.hits_revision = self.hits_revision.wrapping_add(1);
+        let scrolled = self.scroll > 0;
+        (self.selected, self.scroll) = (selected, top);
+        self.merge_hits(found);
+        let now = |place: Option<(PathBuf, usize)>| {
+            let (path, line) = place?;
+            let at = |h: &SearchHit| h.path == path && h.line_no == line;
+            self.hits.iter().position(at)
+        };
+        let (selected, top) = (now(places.0), now(places.1));
+        let last = self.hits.len().saturating_sub(1);
+        self.selected = selected.unwrap_or(self.selected).min(last);
+        let furthest = self
+            .hits
+            .len()
+            .saturating_sub(self.results_viewport_height());
+        self.scroll = match scrolled {
+            true => top.unwrap_or(self.scroll).min(furthest),
+            false => 0,
+        };
+        true
+    }
+
+    /// Merge `batch` into the sorted list.
+    fn merge_hits(&mut self, mut batch: Vec<SearchHit>) {
         if batch.is_empty() {
             return;
         }
@@ -90,6 +269,9 @@ impl SearchPanel {
         });
         let old = std::mem::take(&mut self.hits);
         let selected = (self.selected < old.len()).then_some(self.selected);
+        // The top row of a scrolled list stays put too (#3282); an unscrolled
+        // one stays at its start.
+        let top = (self.scroll > 0 && self.scroll < old.len()).then_some(self.scroll);
         let mut merged = Vec::with_capacity(old.len() + batch.len());
         let mut rest = old.into_iter();
         // How many of the listed hits are already in `merged`.
@@ -114,6 +296,11 @@ impl SearchPanel {
             {
                 self.selected = merged.len() + (s - moved);
             }
+            if let Some(s) = top
+                && (moved..moved + n).contains(&s)
+            {
+                self.scroll = merged.len() + (s - moved);
+            }
             merged.extend(rest.by_ref().take(n));
             moved += n;
             if !same_file {
@@ -125,6 +312,11 @@ impl SearchPanel {
             && s >= moved
         {
             self.selected = merged.len() + (s - moved);
+        }
+        if let Some(s) = top
+            && s >= moved
+        {
+            self.scroll = merged.len() + (s - moved);
         }
         merged.extend(rest);
         self.hits = merged;
@@ -151,11 +343,13 @@ impl SearchPanel {
         self.hits.clear();
         self.hits_revision = self.hits_revision.wrapping_add(1);
         self.add_hits(search_workspace(&self.root, &self.query, self.opts));
+        self.progress = SearchProgress::Finished;
         self.selected = 0;
         self.scroll = 0;
     }
 
     pub fn move_up(&mut self) {
+        self.picked = true;
         if self.selected > 0 {
             self.selected -= 1;
         }
@@ -163,6 +357,7 @@ impl SearchPanel {
     }
 
     pub fn move_down(&mut self) {
+        self.picked = true;
         if self.selected + 1 < self.hits.len() {
             self.selected += 1;
         }

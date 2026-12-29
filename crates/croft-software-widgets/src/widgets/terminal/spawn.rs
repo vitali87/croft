@@ -3,50 +3,6 @@
 
 use super::*;
 
-impl EventListener for VoidListener {
-    fn send_event(&self, event: AlacEvent) {
-        match event {
-            AlacEvent::Bell => {
-                if let Some(bell) = self.bell.as_ref() {
-                    bell.store(true, Ordering::Release);
-                }
-            }
-            // A program copying through OSC 52: Claude Code, tmux, nvim.
-            // Over SSH it is their ONLY way to copy (a remote box has no
-            // clipboard tool), so dropping it broke copy on a remote while
-            // the same program copied fine locally through pbcopy (#678).
-            // Only the clipboard, never the primary selection: X's
-            // select-to-copy buffer has no counterpart on the user's side,
-            // and writing it into the clipboard would clobber real copies.
-            AlacEvent::ClipboardStore(ClipboardType::Clipboard, text) => {
-                if let Some(clip) = self.clipboard.as_ref() {
-                    *clip.lock().unwrap() = Some(text);
-                }
-            }
-            AlacEvent::PtyWrite(text) => {
-                if let Some(tx) = self.pty_response_tx.as_ref() {
-                    let _ = tx.send(text);
-                }
-            }
-            AlacEvent::TextAreaSizeRequest(cb) => {
-                let (Some(tx), Some(size)) = (self.pty_response_tx.as_ref(), self.size.as_ref())
-                else {
-                    return;
-                };
-                let (cols, rows) = *size.lock().unwrap();
-                let ws = alacritty_terminal::event::WindowSize {
-                    num_lines: rows,
-                    num_cols: cols,
-                    cell_width: 1,
-                    cell_height: 1,
-                };
-                let _ = tx.send(cb(ws));
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Where the reader thread stops the parser inside one read:
 /// * at a shell mark, to sample the cursor where it landed;
 /// * at a wipe, to move the running command's output start past it;
@@ -78,6 +34,28 @@ pub(super) fn transcript_bytes(lines: &[String]) -> Vec<u8> {
         bytes.extend_from_slice(b"\r\n");
     }
     bytes
+}
+
+/// The environment of every pane: what terminal it is, which croft it is in
+/// and its number there.
+fn apply_pane_identity(cmd: &mut CommandBuilder, uid: u64) {
+    let view_sock = crate::view_ipc::SOCK_PATH.get().map(|p| p.as_path());
+    apply_pane_env(cmd, view_sock);
+    match view_sock {
+        Some(_) => cmd.env(crate::view_ipc::PANE_UID_ENV, uid.to_string()),
+        None => cmd.env_remove(crate::view_ipc::PANE_UID_ENV),
+    }
+    // Not under test: the running binary there is the test harness, and
+    // its link would land in the developer's real cache dir.
+    if !crate::in_test_harness() {
+        apply_pane_bin(cmd, pane_bin_dir().as_deref());
+    }
+}
+
+/// Whether `var` tells a pane's programs which croft and pane they are in.
+/// The environment an adapter copies from its own may name another.
+fn names_the_pane(var: &str) -> bool {
+    [crate::view_ipc::SOCK_ENV, crate::view_ipc::PANE_UID_ENV].contains(&var)
 }
 
 impl PtyTerminal {
@@ -239,18 +217,46 @@ impl PtyTerminal {
     }
 
     pub fn new_running(program: &str, args: &[String], cwd: &std::path::Path) -> Result<Self> {
+        Self::new_running_with_env(program, args, cwd, &[], None)
+    }
+
+    /// Spawn `program` directly in a PTY with explicit argv, working directory,
+    /// environment delta (`Some(v)` sets/overwrites, `None` unsets per DAP
+    /// `runInTerminal`), and optional pane label (#1032).
+    pub fn new_running_with_env(
+        program: &str,
+        args: &[String],
+        cwd: &std::path::Path,
+        env: &[(String, Option<String>)],
+        title: Option<String>,
+    ) -> Result<Self> {
         let mut cmd = CommandBuilder::new(program);
-        cmd.env_remove(crate::shell_integration::OSC133_TOKEN_ENV);
         for a in args {
             cmd.arg(a);
         }
         cmd.cwd(cwd);
-        let label = if args.is_empty() {
-            program.to_string()
-        } else {
-            format!("{program} {}", args.join(" "))
-        };
-        Self::spawn_with(cmd, Some(label))
+        let uid = Self::next_pane_uid();
+        apply_pane_identity(&mut cmd, uid);
+        // After croft's defaults for a pane, which an adapter's own values
+        // and removals win over.
+        for (k, v) in env.iter().filter(|(k, _)| !names_the_pane(k)) {
+            match v {
+                Some(val) => cmd.env(k, val),
+                None => cmd.env_remove(k),
+            }
+        }
+        // Debug programs never inherit a shell integration token, even if
+        // the adapter copied the parent's environment into its request.
+        cmd.env_remove(crate::shell_integration::OSC133_TOKEN_ENV);
+        let label = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
+            if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {}", args.join(" "))
+            }
+        });
+        let source = PaneSource::Spawn { cmd, hosted: false };
+        Self::spawn_from(source, Some(label), &[], uid, None)
     }
 
     /// Spawn a command in a pane with a known OSC 133 authentication token so
@@ -277,6 +283,7 @@ impl PtyTerminal {
         Self::spawn_with_token(cmd, Some(label), Some(token.to_string()))
     }
 
+    #[cfg(test)]
     pub(super) fn spawn_with(cmd: CommandBuilder, run_label: Option<String>) -> Result<Self> {
         Self::spawn_with_preamble(cmd, run_label, &[], None)
     }
@@ -304,17 +311,7 @@ impl PtyTerminal {
         osc_token: Option<String>,
     ) -> Result<Self> {
         let uid = Self::next_pane_uid();
-        let view_sock = crate::view_ipc::SOCK_PATH.get().map(|p| p.as_path());
-        apply_pane_env(&mut cmd, view_sock);
-        match view_sock {
-            Some(_) => cmd.env(crate::view_ipc::PANE_UID_ENV, uid.to_string()),
-            None => cmd.env_remove(crate::view_ipc::PANE_UID_ENV),
-        }
-        // Not under test: the running binary there is the test harness, and
-        // its link would land in the developer's real cache dir.
-        if !crate::in_test_harness() {
-            apply_pane_bin(&mut cmd, pane_bin_dir().as_deref());
-        }
+        apply_pane_identity(&mut cmd, uid);
         // An interactive shell may live in a pane host (#694); a task or
         // run pane is croft's own.
         let hosted = run_label.is_none() && persistent_panes_enabled();
@@ -336,6 +333,18 @@ impl PtyTerminal {
             None,
             &[],
             uid,
+            None,
+        )
+    }
+
+    /// Display a program whose PTY is opened before the debugger starts
+    /// it. The debugger owns the process and closes the slave on exit.
+    pub fn for_debugger(master: Box<dyn MasterPty + Send>) -> Result<Self> {
+        Self::spawn_from(
+            PaneSource::Debugger(master),
+            Some("Debug terminal".to_string()),
+            &[],
+            Self::next_pane_uid(),
             None,
         )
     }

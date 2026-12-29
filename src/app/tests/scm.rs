@@ -964,6 +964,7 @@ fn change_workspace_root_into_a_git_subdir_flips_source_control_into_repo_state(
     );
 
     app.change_workspace_root(repo.clone());
+    app.settle_workspace_load();
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut flipped = false;
@@ -1012,6 +1013,7 @@ fn workspace_switch_clears_commit_feedback_and_ignores_stale_push() {
     );
     assert!(app.source_control.commit_feedback_is_error);
     app.change_workspace_root(b);
+    app.settle_workspace_load();
     assert_eq!(app.source_control.commit_feedback, None);
     assert!(!app.source_control.commit_feedback_is_error);
 
@@ -1023,6 +1025,7 @@ fn workspace_switch_clears_commit_feedback_and_ignores_stale_push() {
     });
     assert!(app.git_net_job.is_some(), "the push is in flight");
     app.change_workspace_root(a);
+    app.settle_workspace_load();
     go.send(()).unwrap();
     wait_for_git_net(&mut app);
     assert_eq!(app.status, "Pushed");
@@ -2512,6 +2515,87 @@ fn push_refuses_ambiguous_or_missing_remotes_and_sync_pulls_tracked_branch() {
         git_stdout(bares[0].path(), &["branch", "--list", "topic"]),
         ""
     );
+}
+
+/// #3280: Shift extends a range, Alt+click adds or removes one row, and S and
+/// U stage and unstage just the selection. A plain click goes back to one.
+#[test]
+fn several_picked_changes_stage_and_unstage_in_one_action() {
+    let tmp = make_committed_repo();
+    for f in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        std::fs::write(tmp.path().join(f), b"new\n").unwrap();
+    }
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .len()
+        == 5));
+    app.set_sidebar_view(SidebarView::SourceControl);
+    app.focus_pane(Pane::Tree);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let area = app.source_control.last_list_area;
+    let click = |app: &mut App, name: &str, modifiers| {
+        let row = (area.y..area.bottom())
+            .find(|&y| {
+                app.source_control
+                    .entry_at_y(y)
+                    .is_some_and(|i| app.source_control.entries[i].path == name)
+            })
+            .unwrap();
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 4,
+            row,
+            modifiers,
+        });
+    };
+    let picked = |app: &App| -> Vec<String> {
+        let sc = &app.source_control;
+        sc.multi_selection
+            .iter()
+            .map(|&i| sc.entries[i].path.clone())
+            .collect()
+    };
+    let staged = |app: &App| -> Vec<String> {
+        app.source_control
+            .entries
+            .iter()
+            .filter(|e| e.kind.section() == crate::git::ChangeSection::Staged)
+            .map(|e| e.path.clone())
+            .collect()
+    };
+
+    click(&mut app, "a.txt", KeyModifiers::NONE);
+    click(&mut app, "c.txt", KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["a.txt", "b.txt", "c.txt"]);
+    click(&mut app, "b.txt", KeyModifiers::ALT);
+    click(&mut app, "e.txt", KeyModifiers::CONTROL);
+    assert_eq!(picked(&app), ["a.txt", "c.txt", "e.txt"]);
+    assert!(app.status.contains("3 changes selected"), "{}", app.status);
+    app.focus_pane(Pane::Tree);
+    let press = |app: &mut App, code, m| app.handle_key(KeyEvent::new(code, m)).unwrap();
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    assert!(app.status.contains("Staged 3 files"), "{}", app.status);
+    assert!(wait_for_changes(&mut app, |a| staged(a).len() == 3));
+    assert_eq!(staged(&app), ["a.txt", "c.txt", "e.txt"]);
+
+    // The selection followed its files into Staged Changes, so U undoes it.
+    press(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert!(app.status.contains("Unstaged 3 files"), "{}", app.status);
+    assert!(wait_for_changes(&mut app, |a| staged(a).is_empty()));
+
+    // The keyboard's range grows and shrinks from the selected row.
+    term.draw(|f| app.render(f)).unwrap();
+    click(&mut app, "b.txt", KeyModifiers::NONE);
+    assert_eq!(picked(&app), ["b.txt"], "a plain click selects one row");
+    app.focus_pane(Pane::Tree);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["b.txt", "c.txt", "d.txt"]);
+    press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+    assert_eq!(picked(&app), ["b.txt", "c.txt"]);
 }
 
 /// Staging and unstaging a single entry, staging a porcelain-quoted filename
@@ -4538,6 +4622,7 @@ fn repositories_overview_lists_every_folder_and_a_pin_overrides_the_follow() {
 
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b_canon = b.canonicalize().unwrap();
 
     // Both workers report their repos; the per-frame sync builds the rows.
@@ -4687,10 +4772,18 @@ fn clicking_a_commit_graph_row_opens_the_commit_patch_tab() {
         Some(Path::new(&format!("commit {short}"))),
         "the active tab must be the clicked commit's patch"
     );
-    let body = app.editor.lines.join("\n");
+    // The diff viewer, which colours added and removed lines (#3264).
+    let diff = app.editor.diff.as_ref().expect("a diff, not plain text");
+    let body = diff.right_lines.join("\n");
     assert!(
         body.contains("first commit") && body.contains("diff --git"),
         "the patch tab must carry the commit message and its diff"
+    );
+    assert!(
+        diff.rows
+            .iter()
+            .any(|r| matches!(r, crate::diff::DiffRow::Added { .. })),
+        "the commit's added lines are marked as added"
     );
 }
 
@@ -8076,6 +8169,7 @@ fn the_source_control_badge_counts_every_row_in_every_folder() {
 
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b_canon = b.canonicalize().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -8127,6 +8221,7 @@ fn initialize_repository_targets_shown_folder_and_prevents_reinit() {
     std::fs::write(b.join("g.txt"), "y\n").unwrap();
     let mut app = App::new(a).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let b = b.canonicalize().unwrap();
     app.set_sidebar_view(SidebarView::SourceControl);
     app.editor.open_pinned(&b.join("g.txt")).unwrap();
@@ -8189,6 +8284,7 @@ fn scm_with_two_repositories() -> (
     let (a, b) = (mk_repo("repa"), mk_repo("repb"));
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     app.set_sidebar_view(SidebarView::SourceControl);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -8390,12 +8486,14 @@ fn nested_repos_card_lists_skips_hidden_walks_buttons_and_opens() {
     assert_eq!(app.source_control.card_button, 0);
     press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), other_canon.as_path());
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     scm_card_ready(&mut app, 140, 50);
     let (btn, _) = app.source_control.nested_repo_button_areas[0].clone();
     left_click(&mut app, btn.x + btn.width / 2, btn.y + 1);
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), sub_canon.as_path());
 }
 
@@ -8732,4 +8830,101 @@ fn unstage_hunk_refuses_a_view_older_than_head() {
         "alpha\nY\ngamma\n",
         "the staged Y stays"
     );
+}
+
+/// Opens the Source Control row of `seed.txt` in `section`, once it is there.
+fn open_seed_row(app: &mut App, section: crate::git::ChangeSection) {
+    let is_row = |e: &crate::git::ChangeEntry| e.path == "seed.txt" && e.kind.section() == section;
+    app.active_git_bypass_debounce();
+    app.refresh_git_status_debounced();
+    assert!(wait_for_changes(app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(is_row)));
+    let row = app.source_control.entries.iter().position(is_row).unwrap();
+    app.open_source_control_entry(row);
+}
+
+/// #3307: a Staged Changes row shows HEAD against what is staged, not the
+/// file, whose later edits the commit leaves out. A hunk can be unstaged
+/// from it, and it follows the index.
+#[test]
+fn a_staged_row_shows_the_staged_version() {
+    use crate::git::ChangeSection;
+    let (tmp, f) = repo_with_seed("one\ntwo\n");
+    std::fs::write(&f, "one\nTWO\n").unwrap();
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    std::fs::write(&f, "one\nTWO\nlater\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    open_seed_row(&mut app, ChangeSection::Staged);
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO"]);
+    assert_eq!(diff.right_name().as_deref(), Some("seed.txt (staged)"));
+    assert!(!diff.right_is_editable());
+    let screen = draw_screen(&mut app, 140, 30);
+    assert!(screen.contains("seed.txt (staged)"), "{screen}");
+
+    // The file's own row still shows the file.
+    open_seed_row(&mut app, ChangeSection::Changes);
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO", "later"]);
+    assert_eq!(diff.right_name().as_deref(), Some("seed.txt"));
+
+    // An index that moves on moves the open view with it.
+    open_seed_row(&mut app, ChangeSection::Staged);
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    assert!(app.refresh_open_diff_views(true, &[], &no_paths()));
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.right_lines, ["one", "TWO", "later"]);
+
+    app.jump_diff_change(true);
+    app.request_revert_hunk_at_caret();
+    assert!(app.pending_revert_hunk.is_none());
+    assert!(app.status.contains("staged version"), "{}", app.status);
+    app.unstage_hunk_at_caret();
+    assert!(app.status.starts_with("Unstaged hunk"), "{}", app.status);
+    assert_eq!(
+        git_stdout_untrimmed(tmp.path(), &["show", ":seed.txt"]),
+        "one\ntwo\n"
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\nTWO\nlater\n");
+}
+
+/// #3308: with something staged, the unsaved-changes prompt says that the
+/// edits it saves stay out of the commit; without, it does not.
+#[test]
+fn the_unsaved_prompt_says_saved_edits_stay_unstaged() {
+    const NOTE: &str = "Saving does not stage";
+    let (tmp, mut app) = scm_with_unsaved_tab();
+    app.commit_source_control();
+    let screen = draw_screen(&mut app, 120, 40);
+    assert!(screen.contains("Save All & Commit"), "{screen}");
+    assert!(!screen.contains(NOTE), "nothing is staged: {screen}");
+    app.cancel_pending_unsaved_scm();
+
+    git_ok(tmp.path(), &["add", "seed.txt"]);
+    app.active_git_bypass_debounce();
+    app.refresh_git_status_debounced();
+    assert!(wait_for_changes(&mut app, |a| a
+        .source_control
+        .entries
+        .iter()
+        .any(|e| e.kind.section() == crate::git::ChangeSection::Staged)));
+    app.commit_source_control();
+    for (w, h) in [(120, 40), (70, 30)] {
+        let screen = draw_screen(&mut app, w, h);
+        assert!(screen.contains(NOTE), "{screen}");
+        assert!(screen.contains("[Esc]"), "the keys stay in view: {screen}");
+    }
+    // Unstaged since, and not known yet: the commit then takes the edits too.
+    let screen = draw_screen(&mut app, 160, 40);
+    assert!(
+        screen.contains("While anything is staged, Commit"),
+        "{screen}"
+    );
+    app.cancel_pending_unsaved_scm();
+    app.commit_all_source_control();
+    assert!(!app.pending_unsaved_scm.as_ref().unwrap().staged_only);
 }

@@ -126,7 +126,10 @@ impl Editor {
     /// The primary caret as an LSP UTF-16 `(line, character)` pair.
     pub fn cursor_position_utf16(&self) -> (u32, u32) {
         let row = self.cursor_row.min(self.lines.len().saturating_sub(1));
-        let line = &self.lines[row];
+        // A buffer can have no line at all, as a tab with no text in it does.
+        let Some(line) = self.lines.get(row) else {
+            return (0, 0);
+        };
         let byte = char_byte(line, self.cursor_col.min(line.chars().count()));
         (row as u32, line[..byte].encode_utf16().count() as u32)
     }
@@ -491,11 +494,14 @@ impl Editor {
     /// always answers. Returns false when nothing could grow.
     pub fn expand_selection_syntax(&mut self) -> bool {
         self.validate_expand_stacks();
-        let tree = self.lang.map(crate::highlight::language_for).and_then(|l| {
-            let mut parser = tree_sitter::Parser::new();
-            parser.set_language(&l).ok()?;
-            parser.parse(self.lines.join("\n"), None)
-        });
+        let tree = self
+            .lang
+            .and_then(crate::highlight::language_for)
+            .and_then(|l| {
+                let mut parser = tree_sitter::Parser::new();
+                parser.set_language(&l).ok()?;
+                parser.parse(self.lines.join("\n"), None)
+            });
         let Some(se) = self.select_expand.as_ref() else {
             return false;
         };

@@ -85,12 +85,13 @@ impl BulkLane {
             .into_command()
     }
 
-    /// An ssh invocation the caller intends to WRITE to. Only the throughput
-    /// probe does: it pipes a fixed payload into a remote `cat` and times it.
+    /// An ssh invocation the caller intends to WRITE to: the throughput probe,
+    /// which pipes a fixed payload into a remote `cat` and times it, and an
+    /// extension sent without rsync.
     /// It gets no `-n`, which would point ssh's stdin at /dev/null and drop the
-    /// pipe the probe writes into. Terminal isolation is not at stake here
+    /// pipe the caller writes into. Terminal isolation is not at stake here
     /// because the caller replaces stdin with its own pipe either way.
-    pub fn probe_ssh_command(&self, interactive_socket: &Path) -> Command {
+    pub fn writing_ssh_command(&self, interactive_socket: &Path) -> Command {
         crate::remote::Ssh::client(self.socket(interactive_socket)).into_command()
     }
 
@@ -122,11 +123,8 @@ struct MasterGuard {
 
 impl Drop for MasterGuard {
     fn drop(&mut self) {
-        let _ = crate::remote::Ssh::control(&self.socket_path, "exit")
-            .arg(&self.host)
-            .quiet()
-            .into_command()
-            .status();
+        let close = crate::remote::Ssh::control(&self.socket_path, "exit").arg(&self.host);
+        let _ = connects(close, CONNECT_LIMIT);
         let _ = std::fs::remove_dir_all(&self.socket_dir);
     }
 }
@@ -186,17 +184,29 @@ pub fn establish(host: &str, interactive_socket: &Path, log: impl Fn(String)) ->
     }
 }
 
+/// How long opening, checking or closing a connection may take. Whoever waits
+/// for the lane, and holds a lock meanwhile, never waits for good.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
+/// Run `ssh` in silence and say whether it went well; at `limit` it is killed.
+/// A master it leaves in the background after that is kept.
+fn connects(ssh: crate::remote::Ssh, limit: Duration) -> bool {
+    crate::proc::Bounded {
+        stdout: crate::proc::Keep::Nothing,
+        stderr: crate::proc::Keep::Nothing,
+        apart: crate::proc::Apart::Group,
+        limit,
+        retry_busy: true,
+    }
+    .run(&mut ssh.into_command())
+    .is_ok_and(|ran| ran.status.success())
+}
+
 fn open_dedicated_master(host: &str) -> Option<MasterGuard> {
     // The host must let a fresh connection in without a prompt: reusing the
     // session's master would always succeed, and a password prompt on the
     // bulk master would hang the install thread for good.
-    let probe_ok = crate::remote::Ssh::fresh_check(host)
-        .quiet()
-        .into_command()
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !probe_ok {
+    if !connects(crate::remote::Ssh::fresh_check(host), CONNECT_LIMIT) {
         return None;
     }
     // Owner-only and new, as the session's own socket directory is: a
@@ -204,14 +214,8 @@ fn open_dedicated_master(host: &str) -> Option<MasterGuard> {
     // another local user had made first (#2717).
     let socket_dir = crate::remote::ssh_control_dir().ok()?;
     let socket_path = socket_dir.join("ctl");
-    let started = crate::remote::Ssh::bulk_master(&socket_path)
-        .arg(host)
-        .quiet()
-        .into_command()
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !started {
+    let master = crate::remote::Ssh::bulk_master(&socket_path).arg(host);
+    if !connects(master, CONNECT_LIMIT) {
         let _ = std::fs::remove_dir_all(&socket_dir);
         return None;
     }
@@ -230,30 +234,59 @@ fn measure_throughput(
     interactive_socket: &Path,
     host: &str,
 ) -> Option<(u64, Duration)> {
-    let mut cmd = lane.probe_ssh_command(interactive_socket);
+    let mut cmd = lane.writing_ssh_command(interactive_socket);
     cmd.arg(host)
         .arg("cat >/dev/null")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let started = Instant::now();
-    let mut child = cmd.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    let chunk = vec![0u8; 64 * 1024];
+    let child = cmd.spawn().ok()?;
     let mut sent: u64 = 0;
-    while sent < THROUGHPUT_PROBE_BYTES {
-        if stdin.write_all(&chunk).is_err() {
-            let _ = child.wait();
-            return None;
+    let out = feed_within(child, PROBE_LIMIT, |mut stdin| {
+        let chunk = vec![0u8; 64 * 1024];
+        while sent < THROUGHPUT_PROBE_BYTES {
+            stdin.write_all(&chunk)?;
+            sent += chunk.len() as u64;
         }
-        sent += chunk.len() as u64;
-    }
-    drop(stdin);
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-    Some((sent, started.elapsed()))
+        Ok(())
+    })
+    .ok()?;
+    (out.status.success() && sent >= THROUGHPUT_PROBE_BYTES).then(|| (sent, started.elapsed()))
+}
+
+/// How long the link probe may take: a link slower than this gets the floor.
+const PROBE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Have `feed` write `child`'s stdin and wait for it to exit, for no longer
+/// than `limit`: at that it is killed, which ends a write it was not taking,
+/// and the error is `TimedOut`. A write that failed for another reason is told
+/// by how `child` ended.
+pub(super) fn feed_within(
+    mut child: std::process::Child,
+    limit: Duration,
+    feed: impl FnOnce(std::process::ChildStdin) -> std::io::Result<()> + Send,
+) -> std::io::Result<std::process::Output> {
+    let deadline = Instant::now() + limit;
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        scope.spawn(move || stdin.map(feed));
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return child.wait_with_output(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                ended => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ended
+                        .err()
+                        .unwrap_or_else(|| std::io::ErrorKind::TimedOut.into()));
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -283,6 +316,19 @@ mod tests {
             !dir.exists(),
             "closing the connection removes its directory"
         );
+    }
+
+    /// A host that lets ssh in and then never answers is given up on, so the
+    /// send waiting for the lane goes on and lets go of its lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_check_is_given_up_on() {
+        let bin = tempfile::tempdir().unwrap();
+        crate::proc::stand_in_script(bin.path(), "ssh", "sleep 60\n");
+        let started = Instant::now();
+        let check = crate::remote::Ssh::fresh_check("box");
+        assert!(!connects(check, Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     /// The arguments `ssh` builds.
@@ -388,7 +434,7 @@ mod tests {
             },
             512,
         );
-        let cmd = lane.probe_ssh_command(Path::new("/tmp/interactive/ctl"));
+        let cmd = lane.writing_ssh_command(Path::new("/tmp/interactive/ctl"));
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())

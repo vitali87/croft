@@ -161,7 +161,12 @@ impl App {
                     .display()
                     .to_string(),
                 name: t.manual_name().map(str::to_string),
-                lane: self.lane_panes.get(&t.uid()).cloned(),
+                lane: self.lane_panes.get(&t.uid()).map(|lane| {
+                    crate::terminal_session::LaneRecord {
+                        launch_owed: self.lane_launches.iter().any(|l| l.pane == t.uid()),
+                        ..lane.clone()
+                    }
+                }),
                 // The pane's own output, so a restored pane shows what you
                 // were doing instead of a blank grid (#249). Trailing blank
                 // rows are dropped: a mostly-empty screen would otherwise
@@ -229,6 +234,8 @@ impl App {
         };
         let mut terms = Vec::new();
         let mut lanes = std::collections::BTreeMap::new();
+        let mut launches = Vec::new();
+        let mut owed = Vec::new();
         let mut active = 0;
         for (i, p) in rec.panes.iter().enumerate() {
             // A lane pane belongs in its worktree, whatever cwd its shell
@@ -263,6 +270,9 @@ impl App {
             if let Some(mut t) = reattached {
                 t.set_manual_name(p.name.clone());
                 if let Some(lane) = lane {
+                    if lane.launch_owed {
+                        owed.push(lane.clone());
+                    }
                     lanes.insert(t.uid(), lane.clone());
                 }
                 if i == rec.active {
@@ -280,14 +290,19 @@ impl App {
             if let Ok(mut t) = PtyTerminal::new_with_transcript(&dir, &p.transcript) {
                 t.set_manual_name(p.name.clone());
                 // The agent is seated again, from the row's CURRENT launch
-                // line, so an edited row applies.
+                // line, so an edited row applies. It starts once the lane's
+                // folder is back too (`start_lane_agents`).
                 if let Some(lane) = lane {
                     if let Some(cmd) = lane
                         .agent
                         .as_deref()
                         .and_then(|a| self.agents.launch_line(a))
                     {
-                        t.write_input(lane_launch_input(cmd).as_bytes());
+                        launches.push(agents_collab::LaneLaunch {
+                            lane: PathBuf::from(&lane.path),
+                            pane: t.uid(),
+                            command: cmd.to_string(),
+                        });
                     }
                     lanes.insert(t.uid(), lane.clone());
                 }
@@ -304,6 +319,7 @@ impl App {
             return;
         }
         self.lane_panes = lanes;
+        self.lane_launches = launches;
         // The restored panes are brand-new PtyTerminals, but everything
         // bound to a pane of the OUTGOING panel is keyed by pane index —
         // copy mode, find, quick-select — which an identical index in the
@@ -323,6 +339,22 @@ impl App {
         self.active_terminal = active.min(self.terminals.len() - 1);
         self.sync_focus_flags();
         self.status = format!("Restored terminal session ({} panes)", self.terminals.len());
+        // Not sent now: it may have been, just before croft ended.
+        for lane in owed {
+            let launch = lane.agent.as_deref();
+            let launch = launch.and_then(|agent| self.agents.launch_line(agent));
+            let note = format!(
+                "Lane {}: its agent may not have been started before croft ended",
+                lane.path
+            );
+            let line = launch.map(|line| format!(". Its launch line: {line}"));
+            crate::output::push(
+                "Agents",
+                crate::output::OutputLevel::Warn,
+                &format!("{note}{}", line.unwrap_or_default()),
+            );
+            self.status = note;
+        }
         self.save_terminal_session_if_hosted();
     }
 
@@ -1656,6 +1688,9 @@ impl App {
         // A task's or fenced block's command ended (#856): (pane uid, exit,
         // duration), settled against its "Running …" status after the sweep.
         let mut runs_ended: Vec<(u64, Option<i32>, std::time::Duration)> = Vec::new();
+        // Finished commands and watch cycles for active `dependsOn` chains (#967).
+        let mut chain_finished: Vec<(u64, String, Option<i32>)> = Vec::new();
+        let mut chain_watches: Vec<(u64, usize)> = Vec::new();
         for t in &self.terminals {
             if let Some(text) = t.take_clipboard_store() {
                 copied = Some(text);
@@ -1665,6 +1700,11 @@ impl App {
             t.set_triggers(self.triggers.clone());
             t.set_watch_set(self.watch_set.clone());
             for (cwd, batch) in t.drain_watch_batches() {
+                // Count errors before the asynchronous path resolution.
+                let errors = batch
+                    .diags()
+                    .filter(|d| d.severity == crate::lsp::manager::DiagnosticSeverity::Error)
+                    .count();
                 // A watch task's first build settles the launch parked on
                 // it (#1541): it will never exit to do so.
                 if settled_watch.is_none()
@@ -1672,13 +1712,10 @@ impl App {
                     && p.watch
                     && p.pane == t.uid()
                 {
-                    // Counted before the paths resolve: where the files
-                    // are does not change how many errors the build had.
-                    let errors = batch
-                        .diags()
-                        .filter(|d| d.severity == crate::lsp::manager::DiagnosticSeverity::Error)
-                        .count();
                     settled_watch = Some(errors);
+                }
+                if !self.pending_task_chains.is_empty() {
+                    chain_watches.push((t.uid(), errors));
                 }
                 watch_installs.push((t.uid(), cwd, batch));
             }
@@ -1759,6 +1796,9 @@ impl App {
                     {
                         settled_launch = Some(f.exit);
                     }
+                    if !self.pending_task_chains.is_empty() {
+                        chain_finished.push((t.uid(), f.cmd.clone(), f.exit));
+                    }
                 }
                 // The first command the pane finishes after the run was
                 // typed is the run's, as for a block's output capture.
@@ -1823,7 +1863,8 @@ impl App {
             }
         }
         // A shell that exited ends the run it was awaited for (#912).
-        run_settled |= self.settle_exited_terminals();
+        let exited_panes = self.settle_exited_terminals();
+        run_settled |= !exited_panes.is_empty();
         // A pane that closed will never report its run's end.
         let terminals = &self.terminals;
         self.pane_run_statuses
@@ -1897,6 +1938,12 @@ impl App {
         // Batches whose paths resolved off the UI loop (#1065), installed
         // after this tick's own so a newer one retires them first.
         build_changed |= self.drain_resolved_problems();
+        // Advance or abort active `dependsOn` chains after build scans install
+        // the dependency's PROBLEMS rows (#967).
+        if self.settle_task_chains(&chain_finished, &chain_watches, &exited_panes) {
+            run_settled = true;
+            finished = None;
+        }
         // Captures collect silently (iTerm2's model: the panel is the
         // surface, not the status bar), but still trigger a redraw.
         let had_captures = !captured.is_empty()
@@ -1945,8 +1992,8 @@ impl App {
     /// Any other shell pane closes, as VS Code closes a terminal whose shell
     /// exits, except the last, which waits for a key to start a new shell.
     /// A program pane keeps its `[Process exited]` footer, as before.
-    /// Whether any pane's shell exited.
-    pub(super) fn settle_exited_terminals(&mut self) -> bool {
+    /// Returns every `(pane uid, exit code)` whose shell exited this tick.
+    pub(super) fn settle_exited_terminals(&mut self) -> Vec<(u64, Option<i32>)> {
         let exited: Vec<(u64, Option<i32>)> = self
             .terminals
             .iter_mut()
@@ -1958,6 +2005,9 @@ impl App {
                 run.settle(&mut self.status, |label, dur| {
                     pane_run_outcome(label, code, dur)
                 });
+                continue;
+            }
+            if self.pending_task_chains_hold_pane(uid) {
                 continue;
             }
             let Some(idx) = self.terminals.iter().position(|t| t.uid() == uid) else {
@@ -1983,7 +2033,7 @@ impl App {
                 self.status = format!("{exited}; press a key in it to start a new shell");
             }
         }
-        !exited.is_empty()
+        exited
     }
 
     /// The workspace root a path belongs to, for a notification's title and

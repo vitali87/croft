@@ -202,12 +202,16 @@ pub const TABLE: &[Mapping] = &[
         status: Status::None,
         note: "no Svelte language server bundled",
     },
-    Mapping {
-        vscode: "bradlc.vscode-tailwindcss",
-        croft: "",
-        status: Status::None,
-        note: "no Tailwind language server bundled",
-    },
+    builtin_lsp(
+        "angular.ng-template",
+        "lsp-angular",
+        "angular-language-server ships built in and activates in Angular projects",
+    ),
+    builtin_lsp(
+        "bradlc.vscode-tailwindcss",
+        "lsp-tailwindcss",
+        "tailwindcss-language-server ships built in and activates in Tailwind projects",
+    ),
     Mapping {
         vscode: "dsznajder.es7-react-js-snippets",
         croft: "snippets",
@@ -784,7 +788,7 @@ mod tests {
         // Every built-in target that looks like an extension id is one croft
         // bundles, so the panel's "you have this" is true.
         let bundled: Vec<String> =
-            crate::lsp::manifest::summaries(crate::lsp::manifest::BUNDLED_MANIFESTS)
+            crate::ext_manifest::summaries(crate::ext_manifest::BUNDLED_MANIFESTS)
                 .into_iter()
                 .map(|s| s.id)
                 .collect();
@@ -825,6 +829,8 @@ mod tests {
             ("ms-vsliveshare.vsliveshare", "croft attach"),
             ("ms-dotnettools.csharp", "lsp-csharp"),
             ("ms-dotnettools.csdevkit", "lsp-csharp"),
+            ("angular.ng-template", "lsp-angular"),
+            ("bradlc.vscode-tailwindcss", "lsp-tailwindcss"),
         ] {
             let m = lookup(id).unwrap();
             assert_eq!((m.status, m.croft), (Status::Builtin, croft), "{id}");

@@ -3,6 +3,22 @@
 
 use super::*;
 
+/// If the user abandons a tour before the first listing arrives, its
+/// scratch folder has no running tour to remove it.
+struct PendingTour(Option<PathBuf>);
+
+impl Drop for PendingTour {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            // Dropped where a load is cancelled or replaced, on the UI thread.
+            // A folder this cannot delete is swept before the next tour.
+            let _ = std::thread::Builder::new()
+                .name(String::from("tour-scratch"))
+                .spawn(move || crate::tour::remove_scratch(&path));
+        }
+    }
+}
+
 /// Cells reserved at the left of each highlight row for the kind glyph plus
 /// a one-cell gap before the summary text.
 pub(super) const WELCOME_NOTE_GUTTER: u16 = 2;
@@ -323,6 +339,13 @@ impl App {
     pub(super) const WELCOME_TAGLINE_CALM: &'static str =
         "Lightweight. Blazingly fast. Built for developers.";
 
+    /// The note under the Start list (#3302), longest first: the first that
+    /// fits is drawn. ASCII, so its length is its width.
+    const WELCOME_KEYS_NOTES: [&'static str; 2] = [
+        "Your terminal may take a shortcut first. Press F1 for what to do.",
+        "Shortcut not working? Press F1",
+    ];
+
     /// Write the chord shown beside `cmd` on the welcome screen's Start list
     /// into `out`, matching the Command Palette without heap allocations on
     /// built-in bindings (#2062).
@@ -396,6 +419,7 @@ impl App {
         match self.welcome.start_action_at(x, y) {
             Some(welcome::StartAction::Command(cmd)) => self.run_command(cmd),
             Some(welcome::StartAction::CommandPalette) => self.open_command_palette(),
+            Some(welcome::StartAction::Shortcuts) => self.open_shortcuts_modal(),
             None => return false,
         }
         true
@@ -848,17 +872,20 @@ impl App {
         let (start_keys_dx, start_col_w) = welcome_start_columns(start_label_w, start_caps_w);
         let start_fits = start_col_w + 2 <= area.width;
         let tour_offered = !self.tour_done && self.tour.is_none();
-        let plan = loch_welcome_plan(
-            area.height,
-            text_logo,
-            if start_fits {
-                start_rows.len() as u16
-            } else {
-                0
-            },
-            tour_offered,
-            heights_slice,
-        );
+        let plan_for = |start_rows: u16| {
+            let rows = if start_fits { start_rows } else { 0 };
+            loch_welcome_plan(area.height, text_logo, rows, tour_offered, heights_slice)
+        };
+        // A row under the list says why a chord on it may do something else
+        // (#3302). Where rows are short it goes before a release note does,
+        // but a card with plenty of them spares it a row.
+        let list_rows = start_rows.len() as u16;
+        let with_note = plan_for(list_rows + 1);
+        let without = plan_for(list_rows);
+        let note_fits = self.welcome.in_a_terminal
+            && with_note.start_y.is_some()
+            && (with_note.notes == without.notes || with_note.notes >= 3);
+        let plan = if note_fits { with_note } else { without };
 
         // The logo: the wordmark and the version pill as one group centred
         // on the axis, or the picture's cells with the badge beside them.
@@ -1028,6 +1055,26 @@ impl App {
                     None => self.welcome_tour_button = row,
                 }
             }
+            let room = usize::from(area.right().saturating_sub(col_x + 1));
+            if let Some(note) = Self::WELCOME_KEYS_NOTES
+                .into_iter()
+                .find(|n| note_fits && n.len() <= room)
+            {
+                let row = Rect {
+                    x: col_x - 1,
+                    y: start_y + 1 + list_rows,
+                    width: note.len() as u16 + 2,
+                    height: 1,
+                };
+                let mut style = Style::default().fg(t.muted());
+                if crate::widgets::hover::contains(row, self.pointer_cell) {
+                    style = Style::default().fg(t.text()).bg(t.hover_on(t.canvas));
+                    buf.set_style(row, style);
+                }
+                buf.set_string(col_x, row.y, note, style);
+                self.welcome
+                    .push_start_row(row, welcome::StartAction::Shortcuts);
+            }
         }
 
         // No room for the Start list: the tour as a calm chip in its place,
@@ -1190,22 +1237,29 @@ impl App {
             self.terminals.get(self.active_terminal).map(|t| t.uid());
         let previous_show_terminal = self.show_terminal;
         let previous_bottom_panel_tab = self.bottom_panel_tab;
-        self.change_workspace_root_without_terminal_sync(scratch.clone());
-        let first = tour.current().map(|s| s.action.clone());
-        self.tour = Some(TourRun {
-            tour,
-            scratch,
-            previous_root,
-            step_opened_modal: false,
-            terminal_uid: None,
-            terminal_uids: Vec::new(),
-            previous_active_terminal_uid,
-            previous_show_terminal,
-            previous_bottom_panel_tab,
-        });
-        if let Some(action) = first {
-            self.perform_tour_action(action);
-        }
+        let mut pending = PendingTour(Some(scratch.clone()));
+        self.load_workspace(
+            workspace_load::Request::Root(scratch),
+            false,
+            Some(Box::new(move |app| {
+                let scratch = pending.0.take().expect("the tour starts once");
+                let first = tour.current().map(|s| s.action.clone());
+                app.tour = Some(TourRun {
+                    tour,
+                    scratch,
+                    previous_root,
+                    step_opened_modal: false,
+                    terminal_uid: None,
+                    terminal_uids: Vec::new(),
+                    previous_active_terminal_uid,
+                    previous_show_terminal,
+                    previous_bottom_panel_tab,
+                });
+                if let Some(action) = first {
+                    app.perform_tour_action(action);
+                }
+            })),
+        );
     }
 
     /// Perform the next tour step, or finish after the last one.
@@ -1222,6 +1276,19 @@ impl App {
     /// Leave the tour: back to the workspace it started from, and the
     /// scratch project deleted.
     pub fn finish_tour(&mut self) {
+        let Some(run) = self.tour.as_ref() else {
+            return;
+        };
+        // Keep the sample intact and the return path available if the
+        // user's workspace is unreachable or they cancel and retry.
+        self.load_workspace(
+            workspace_load::Request::Root(run.previous_root.clone()),
+            false,
+            Some(Box::new(Self::leave_tour)),
+        );
+    }
+
+    fn leave_tour(&mut self) {
         let Some(run) = self.tour.take() else {
             return;
         };
@@ -1240,7 +1307,6 @@ impl App {
             self.close_tabs_with_path_everywhere(&path);
         }
         self.cleanup_tour_terminals(&run);
-        self.change_workspace_root_without_terminal_sync(run.previous_root);
         self.status = match crate::tour::remove_scratch(&run.scratch) {
             Ok(()) => String::from("Tour finished"),
             Err(e) => format!("Tour finished, but its sample project was not removed: {e}"),

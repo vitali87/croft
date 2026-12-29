@@ -40,7 +40,7 @@ use crate::jobs::{Job, Poll, Start};
 /// crash notice names.
 pub const THREAD: &str = "croft-voice";
 
-use crate::lsp::log_file;
+use crate::log_file;
 
 /// The Termux:API CLI that fronts Android's `SpeechRecognizer`. The `speech`
 /// dialog widget (`termux-dialog speech`) returns the final `onResults`

@@ -141,6 +141,7 @@ pub fn underline_colors_supported(env: impl Fn(&str) -> Option<String>) -> bool 
         "tmux",
         "rio",
         "croft",
+        "croft-app",
     ];
     if PROGRAMS.contains(&var("TERM_PROGRAM").as_str()) {
         return true;

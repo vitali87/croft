@@ -45,17 +45,22 @@ impl TablePage {
         } else {
             table.to_string()
         };
-        let label = page_label(&name, page, self.rows.len(), self.more);
+        let label = page_label(&name, page, ROW_CAP, self.rows.len(), self.more);
         let mut data = crate::sheet::sheet_data_from_parts(label, self.headers, self.rows);
         data.row_base = page * ROW_CAP;
-        for &(_, col) in &self.nulls {
-            if let Some(w) = data.col_widths.get_mut(col) {
-                *w = (*w).max(NULL_LABEL.len() as u16);
-            }
-        }
-        data.null_cells = self.nulls;
+        mark_nulls(&mut data, self.nulls);
         data
     }
+}
+
+/// Show the cells at `nulls` as [`NULL_LABEL`], in columns wide enough for it.
+pub(crate) fn mark_nulls(data: &mut crate::sheet::SheetData, nulls: HashSet<(usize, usize)>) {
+    for &(_, col) in &nulls {
+        if let Some(w) = data.col_widths.get_mut(col) {
+            *w = (*w).max(NULL_LABEL.len() as u16);
+        }
+    }
+    data.null_cells = nulls;
 }
 
 /// What the grid shows for a SQL NULL.
@@ -169,12 +174,12 @@ pub fn last_page(path: &Path, table: &str) -> Result<usize, String> {
 
 /// The sheet name for a table page: honest about position, and about more
 /// rows following without claiming a total nobody counted.
-pub fn page_label(table: &str, page: usize, got: usize, more: bool) -> String {
+pub fn page_label(table: &str, page: usize, page_rows: usize, got: usize, more: bool) -> String {
     if page == 0 && !more {
         return format!("{table}: {got} rows");
     }
-    let first = page * ROW_CAP + 1;
-    let last = page * ROW_CAP + got;
+    let first = page * page_rows + 1;
+    let last = page * page_rows + got;
     let tail = if more { ", more follow" } else { "" };
     format!("{table}: rows {first}-{last}{tail}")
 }
@@ -356,7 +361,7 @@ mod tests {
         let page = table_page(&p, "t", 0).unwrap();
         assert_eq!((page.rows.len(), page.more), (ROW_CAP, true));
         assert_eq!(
-            page_label("t", 0, page.rows.len(), page.more),
+            page_label("t", 0, ROW_CAP, page.rows.len(), page.more),
             format!("t: rows 1-{ROW_CAP}, more follow")
         );
         let page = table_page(&p, "t", 1).unwrap();

@@ -439,7 +439,8 @@ pub fn inline_image_protocol_for(
 ) -> InlineImageProtocol {
     match term_program {
         Some("iTerm.app") | Some("WezTerm") => InlineImageProtocol::ITerm2,
-        Some("ghostty") => InlineImageProtocol::Kitty,
+        // croft-app is croft's own window (crates/croft-software-app).
+        Some("ghostty" | "croft-app") => InlineImageProtocol::Kitty,
         // A croft terminal pane (#1453): it captures OSC 1337 and draws the
         // picture through whatever the outer terminal speaks. Whether that
         // terminal draws images at all is `CROFT_INLINE_IMAGES`, which

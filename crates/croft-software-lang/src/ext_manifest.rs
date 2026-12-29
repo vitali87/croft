@@ -15,58 +15,64 @@
 //! intern is the right representation and keeps `ServerConfig`/`Provision`
 //! `Copy`-friendly and the install path untouched.
 
+pub mod config;
+pub mod languages;
+pub mod provision;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::lsp::config::{Language, ServerConfig};
-use crate::lsp::install::{ArchiveKind, Provision};
+use crate::ext_manifest::config::{Language, ServerConfig};
+use crate::ext_manifest::provision::{ArchiveKind, Provision};
 
 /// Bundled (first-party) extension manifests, embedded so they ship in the
 /// binary and load identically on every host. The same declarative
 /// `extension.toml` format a third-party extension uses. `core-languages`
 /// declares the file-type identities for formats with no bundled server.
 pub const BUNDLED_MANIFESTS: &[&str] = &[
-    include_str!("../../assets/extensions/core-languages/extension.toml"),
-    include_str!("../../assets/extensions/pdf/extension.toml"),
-    include_str!("../../assets/extensions/csv/extension.toml"),
-    include_str!("../../assets/extensions/vim/extension.toml"),
-    include_str!("../../assets/extensions/lsp-python/extension.toml"),
-    include_str!("../../assets/extensions/lsp-typescript/extension.toml"),
-    include_str!("../../assets/extensions/lsp-rust/extension.toml"),
-    include_str!("../../assets/extensions/lsp-go/extension.toml"),
-    include_str!("../../assets/extensions/lsp-yaml/extension.toml"),
-    include_str!("../../assets/extensions/lsp-json/extension.toml"),
-    include_str!("../../assets/extensions/lsp-html/extension.toml"),
-    include_str!("../../assets/extensions/lsp-css/extension.toml"),
-    include_str!("../../assets/extensions/lsp-bash/extension.toml"),
-    include_str!("../../assets/extensions/lsp-toml/extension.toml"),
-    include_str!("../../assets/extensions/lsp-cpp/extension.toml"),
-    include_str!("../../assets/extensions/lsp-lua/extension.toml"),
-    include_str!("../../assets/extensions/lsp-markdown/extension.toml"),
-    include_str!("../../assets/extensions/lsp-java/extension.toml"),
-    include_str!("../../assets/extensions/lsp-ruby/extension.toml"),
-    include_str!("../../assets/extensions/lsp-csharp/extension.toml"),
-    include_str!("../../assets/extensions/lsp-sql/extension.toml"),
-    include_str!("../../assets/extensions/lsp-docker/extension.toml"),
-    include_str!("../../assets/extensions/lsp-makefile/extension.toml"),
-    include_str!("../../assets/extensions/dap-python/extension.toml"),
-    include_str!("../../assets/extensions/dap-lldb/extension.toml"),
-    include_str!("../../assets/extensions/dap-js/extension.toml"),
-    include_str!("../../assets/extensions/dap-go/extension.toml"),
-    include_str!("../../assets/extensions/dap-dotnet/extension.toml"),
+    include_str!("../assets/extensions/core-languages/extension.toml"),
+    include_str!("../assets/extensions/pdf/extension.toml"),
+    include_str!("../assets/extensions/csv/extension.toml"),
+    include_str!("../assets/extensions/vim/extension.toml"),
+    include_str!("../assets/extensions/lsp-python/extension.toml"),
+    include_str!("../assets/extensions/lsp-typescript/extension.toml"),
+    include_str!("../assets/extensions/lsp-rust/extension.toml"),
+    include_str!("../assets/extensions/lsp-go/extension.toml"),
+    include_str!("../assets/extensions/lsp-yaml/extension.toml"),
+    include_str!("../assets/extensions/lsp-json/extension.toml"),
+    include_str!("../assets/extensions/lsp-html/extension.toml"),
+    include_str!("../assets/extensions/lsp-css/extension.toml"),
+    include_str!("../assets/extensions/lsp-angular/extension.toml"),
+    include_str!("../assets/extensions/lsp-tailwindcss/extension.toml"),
+    include_str!("../assets/extensions/lsp-bash/extension.toml"),
+    include_str!("../assets/extensions/lsp-toml/extension.toml"),
+    include_str!("../assets/extensions/lsp-cpp/extension.toml"),
+    include_str!("../assets/extensions/lsp-lua/extension.toml"),
+    include_str!("../assets/extensions/lsp-markdown/extension.toml"),
+    include_str!("../assets/extensions/lsp-java/extension.toml"),
+    include_str!("../assets/extensions/lsp-ruby/extension.toml"),
+    include_str!("../assets/extensions/lsp-csharp/extension.toml"),
+    include_str!("../assets/extensions/lsp-sql/extension.toml"),
+    include_str!("../assets/extensions/lsp-docker/extension.toml"),
+    include_str!("../assets/extensions/lsp-makefile/extension.toml"),
+    include_str!("../assets/extensions/dap-python/extension.toml"),
+    include_str!("../assets/extensions/dap-lldb/extension.toml"),
+    include_str!("../assets/extensions/dap-js/extension.toml"),
+    include_str!("../assets/extensions/dap-go/extension.toml"),
+    include_str!("../assets/extensions/dap-dotnet/extension.toml"),
     // Runner order is detection priority: cargo, then the JS runners, then
     // pytest — a mixed repo's root is usually the crate.
-    include_str!("../../assets/extensions/test-cargo/extension.toml"),
-    include_str!("../../assets/extensions/test-vitest/extension.toml"),
-    include_str!("../../assets/extensions/test-jest/extension.toml"),
-    include_str!("../../assets/extensions/test-node/extension.toml"),
-    include_str!("../../assets/extensions/test-mocha/extension.toml"),
-    include_str!("../../assets/extensions/test-pytest/extension.toml"),
-    include_str!("../../assets/extensions/test-go/extension.toml"),
-    include_str!("../../assets/extensions/test-dotnet/extension.toml"),
-    include_str!("../../assets/extensions/themes/extension.toml"),
+    include_str!("../assets/extensions/test-cargo/extension.toml"),
+    include_str!("../assets/extensions/test-vitest/extension.toml"),
+    include_str!("../assets/extensions/test-jest/extension.toml"),
+    include_str!("../assets/extensions/test-node/extension.toml"),
+    include_str!("../assets/extensions/test-mocha/extension.toml"),
+    include_str!("../assets/extensions/test-pytest/extension.toml"),
+    include_str!("../assets/extensions/test-go/extension.toml"),
+    include_str!("../assets/extensions/test-dotnet/extension.toml"),
+    include_str!("../assets/extensions/themes/extension.toml"),
 ];
 
 /// The curated MCP-server catalog: vetted sidecars a user can *add* from the
@@ -76,10 +82,10 @@ pub const BUNDLED_MANIFESTS: &[&str] = &[
 /// extension. Same `extension.toml` format. Each is a keyless (or opt-in)
 /// server croft can drive through its single-argument command model.
 pub const CATALOG_MANIFESTS: &[&str] = &[
-    include_str!("../../assets/catalog/mcp-fetch/extension.toml"),
-    include_str!("../../assets/catalog/mcp-time/extension.toml"),
-    include_str!("../../assets/catalog/mcp-markitdown/extension.toml"),
-    include_str!("../../assets/catalog/csvlens/extension.toml"),
+    include_str!("../assets/catalog/mcp-fetch/extension.toml"),
+    include_str!("../assets/catalog/mcp-time/extension.toml"),
+    include_str!("../assets/catalog/mcp-markitdown/extension.toml"),
+    include_str!("../assets/catalog/csvlens/extension.toml"),
 ];
 
 /// A parsed `extension.toml`. Only the fields phase B1 consumes are modelled;
@@ -96,8 +102,17 @@ pub struct ExtensionManifest {
     /// appear in the user-facing Extensions panel.
     #[serde(default)]
     pub hidden: bool,
-    #[allow(dead_code)] // a required manifest key; croft never reads it back
+    /// The manifest format, and for an extension with a [`runtime`](Self::runtime)
+    /// the protocol its program speaks.
     pub api_version: u32,
+    /// The extension's own version, the one the signed index lists. It names
+    /// the folder its program is unpacked in, so a [`runtime`](Self::runtime)
+    /// needs one.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The program this extension brings (#3095), if it is more than data.
+    #[serde(default)]
+    pub runtime: Option<RuntimeDecl>,
     #[serde(default)]
     pub languages: Vec<LanguageDecl>,
     #[serde(default)]
@@ -131,6 +146,151 @@ pub struct ExtensionManifest {
     /// that opens a file kind in a pane of its own, such as csvlens for CSV.
     #[serde(default)]
     pub viewers: Vec<ViewerDecl>,
+    /// Portable grammar rules and queries for bundled parsers (#1632). One
+    /// that is not valid is left out, and the rest of the extension loads.
+    #[serde(default, deserialize_with = "valid_grammars")]
+    pub grammars: Vec<GrammarDecl>,
+}
+
+/// The program an extension brings, unpacked by [`crate::ext_payload`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RuntimeDecl {
+    /// The program's path inside the payload.
+    pub program: String,
+    /// The lower-cased file extensions it opens as tables in croft's grid,
+    /// over [`crate::ext_proto`]'s `tables/` requests.
+    #[serde(default)]
+    pub tables: Vec<String>,
+    /// The ones it opens as formatted text, over `documents/open`.
+    #[serde(default)]
+    pub documents: Vec<String>,
+    /// The ones it opens as a tree, over the `trees/` requests.
+    #[serde(default)]
+    pub trees: Vec<String>,
+    /// The ones it checks for problems, over `problems/check`.
+    #[serde(default)]
+    pub problems: Vec<String>,
+    /// The ids of the extension's own [`grammars`](ExtensionManifest::grammars)
+    /// whose code it colors, over `syntax/highlight`. The rules of such a
+    /// grammar, if it has any, color it while the program cannot.
+    #[serde(default)]
+    pub syntax: Vec<String>,
+}
+
+/// The first `api_version` whose manifests may name a program to run.
+pub const RUNTIME_API_VERSION: u32 = crate::ext_proto::VERSION;
+
+fn default_true() -> bool {
+    true
+}
+
+/// The grammars croft can use. A mistake in one is reported and costs the
+/// extension that grammar only: its servers, commands and other grammars do
+/// not depend on it.
+fn valid_grammars<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<GrammarDecl>, D::Error> {
+    let entries = match toml::Value::deserialize(de)? {
+        toml::Value::Array(entries) => entries,
+        one => vec![one],
+    };
+    let mut grammars = Vec::new();
+    for entry in entries {
+        let read = entry
+            .try_into::<GrammarDecl>()
+            .map_err(|e| e.message().to_string())
+            .and_then(|g| match g.problem() {
+                Some(why) => Err(format!("grammar {:?} {why}", g.id)),
+                None => Ok(g),
+            });
+        match read {
+            Ok(grammar) => grammars.push(grammar),
+            Err(why) => crate::output::push(
+                "Extensions",
+                crate::output::OutputLevel::Warn,
+                &format!("A language is left out of its extension: {why}"),
+            ),
+        }
+    }
+    Ok(grammars)
+}
+
+impl GrammarDecl {
+    /// Why croft cannot use this declaration, if it cannot.
+    fn problem(&self) -> Option<&'static str> {
+        if !id_is_sound(&self.id) {
+            return Some("has an id that is empty, `.` or `..`, or holds `/`, `\\` or whitespace");
+        }
+        if self.parser.is_some() != self.highlights.is_some()
+            || self.parser.as_ref().is_some_and(|s| s.trim().is_empty())
+            || self
+                .highlights
+                .as_deref()
+                .is_some_and(|p| !provisioned_path_stays_in_store(p))
+        {
+            return Some("needs both a bundled parser and an extension-relative highlights path");
+        }
+        // A scanner must always consume at least one byte.
+        let empty = |marks: &[String]| marks.iter().any(String::is_empty);
+        (empty(&self.line_comments)
+            || empty(&self.string_delimiters)
+            || self.block_comments.iter().any(|pair| empty(pair)))
+        .then_some("has an empty delimiter")
+    }
+}
+
+/// One `[[grammars]]` entry. An extension can supply portable token rules,
+/// a bundled parser with its own highlight query, or both.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GrammarDecl {
+    /// Stable lowercase language id (e.g. `"gleam"`, `"nix"`).
+    pub id: String,
+    /// Human display label for the status bar and language picker (defaults to `id`).
+    #[serde(default)]
+    pub name: String,
+    /// Lowercased file extensions without leading dot (e.g. `["gleam"]`).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Exact or `*`-wildcard filenames (e.g. `["Justfile", "*.just"]`).
+    #[serde(default)]
+    pub filenames: Vec<String>,
+    /// Optional language ID of a parser already bundled with Croft.
+    #[serde(default)]
+    pub parser: Option<String>,
+    /// Tree-sitter highlight query, relative to this extension.
+    #[serde(default)]
+    pub highlights: Option<String>,
+    /// Line-comment prefixes (first is also used by Toggle Line Comment).
+    #[serde(default)]
+    pub line_comments: Vec<String>,
+    /// Block-comment delimiter pairs (e.g. `[["/*", "*/"]]`).
+    #[serde(default)]
+    pub block_comments: Vec<[String; 2]>,
+    /// Whether block comments nest.
+    #[serde(default)]
+    pub nested_block_comments: bool,
+    /// Keyword tokens highlighted as `keyword`.
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Type names highlighted as `type`.
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// Constant / boolean / null literals highlighted as `constant`.
+    #[serde(default)]
+    pub constants: Vec<String>,
+    /// Built-in identifiers highlighted as `tag`/builtin.
+    #[serde(default)]
+    pub builtins: Vec<String>,
+    /// Decorator / annotation prefixes (e.g. `["@"]`).
+    #[serde(default)]
+    pub decorators: Vec<String>,
+    /// String quote delimiters (defaults to `["\"", "'"]` when empty).
+    #[serde(default)]
+    pub string_delimiters: Vec<String>,
+    /// Highlight INI `[section]` headers and `key = value` pairs.
+    #[serde(default)]
+    pub ini_sections: bool,
+    /// Highlight PascalCase identifiers as types (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub pascal_case_types: bool,
 }
 
 /// One `[[viewers]]` entry: a terminal program croft runs on a file in a new
@@ -459,6 +619,20 @@ pub struct LanguageServerDecl {
     /// the common case.
     #[serde(default)]
     pub initialization_options: Option<serde_json::Value>,
+    /// Additive (framework / supplementary) server (#2276): contributes
+    /// completions, hovers, definitions and colours alongside the language's
+    /// primary server instead of acting as a first-registered-wins fallback.
+    #[serde(default)]
+    pub additive: bool,
+    /// Project marker filenames at the project root that activate this server.
+    /// Empty (together with `package_deps`) means unconditional.
+    #[serde(default)]
+    pub workspace_markers: Vec<String>,
+    /// `package.json` dependency names (`dependencies`, `devDependencies`, or
+    /// `peerDependencies`) that activate this server. Empty (together with
+    /// `workspace_markers`) means unconditional.
+    #[serde(default)]
+    pub package_deps: Vec<String>,
 }
 
 /// How croft provisions the server when it isn't on PATH (maps to [`Provision`]).
@@ -533,13 +707,97 @@ pub enum TermuxPkgDecl {
     Flag(bool),
 }
 
+/// When and how a registered language server activates for a project root (#2276).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerActivation {
+    /// Supplementary framework server: fans out alongside the primary server
+    /// rather than acting as a fallback shadowed by first-registered-wins.
+    pub additive: bool,
+    /// Marker filenames at the project root (any match activates).
+    pub workspace_markers: Vec<String>,
+    /// `package.json` dependency names (any match activates).
+    pub package_deps: Vec<String>,
+}
+
+impl ServerActivation {
+    /// Whether this server is gated on project-root markers or dependencies.
+    pub fn is_conditional(&self) -> bool {
+        !self.workspace_markers.is_empty() || !self.package_deps.is_empty()
+    }
+
+    /// Whether this server should activate for `root`. Unconditional servers
+    /// always match; conditional servers match when any marker file sits in
+    /// `root` or `root/package.json` declares any of `package_deps`.
+    pub fn matches_root(&self, root: &Path) -> bool {
+        if !self.is_conditional() {
+            return true;
+        }
+        self.workspace_markers
+            .iter()
+            .any(|marker| root.join(marker).is_file())
+            || package_json_declares(root, &self.package_deps)
+    }
+
+    /// Whether this server should activate for a project at `root` inside
+    /// workspace `bound` (#2276). Walks from `root` up to `bound` (inclusive)
+    /// so monorepos whose `angular.json` or `package.json` sits at the
+    /// workspace root still activate for a sub-project with its own
+    /// `tsconfig.json`.
+    pub fn matches_within(&self, root: &Path, bound: &Path) -> bool {
+        if !self.is_conditional() {
+            return true;
+        }
+        if !root.starts_with(bound) {
+            return false;
+        }
+        let mut dir = Some(root);
+        while let Some(d) = dir {
+            if self.matches_root(d) {
+                return true;
+            }
+            if d == bound {
+                break;
+            }
+            dir = d.parent();
+        }
+        false
+    }
+}
+
+/// Whether `root/package.json` declares any of `deps` in `dependencies`,
+/// `devDependencies`, or `peerDependencies`.
+fn package_json_declares(root: &Path, deps: &[String]) -> bool {
+    if deps.is_empty() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(root.join("package.json")) else {
+        return false;
+    };
+    let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ]
+    .iter()
+    .any(|section| {
+        pkg.get(section)
+            .and_then(|d| d.as_object())
+            .is_some_and(|d| deps.iter().any(|dep| d.contains_key(dep)))
+    })
+}
+
 /// A server registration extracted from a manifest: its priority, the language
-/// it is registered under, and the spawnable config.
+/// it is registered under, the spawnable config, and its activation policy.
 #[derive(Debug, Clone)]
 pub struct ServerEntry {
     pub priority: i64,
     pub language: Language,
     pub config: ServerConfig,
+    pub activation: ServerActivation,
 }
 
 mod bundled_codegen {
@@ -600,6 +858,31 @@ fn parse_uncached(src: &str) -> Result<ExtensionManifest, toml::de::Error> {
         if !id_is_sound(id) {
             return Err(serde::de::Error::custom(format!(
                 "{what} id {id:?} is not allowed: ids are non-empty, contain no `/`, `\\` or whitespace, and are not `.` or `..`"
+            )));
+        }
+    }
+    // Both are joined under the payload store and the result is run.
+    if let Some(version) = &m.version
+        && (!id_is_sound(version) || version.starts_with('.'))
+    {
+        return Err(serde::de::Error::custom(format!(
+            "version {version:?} is not allowed: it names a folder, so it contains no `/`, `\\` or whitespace and does not start with a dot"
+        )));
+    }
+    if let Some(runtime) = &m.runtime {
+        let why = if !provisioned_path_stays_in_store(&runtime.program) {
+            "its program must be a path inside the payload"
+        } else if m.version.is_none() {
+            "it needs a `version`"
+        } else if m.api_version < RUNTIME_API_VERSION {
+            "it needs `api_version = 2` or later"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            return Err(serde::de::Error::custom(format!(
+                "extension {:?} has a [runtime], but {why}",
+                m.id
             )));
         }
     }
@@ -834,11 +1117,17 @@ pub fn entries(manifest: &ExtensionManifest) -> Vec<ServerEntry> {
             initialization_options: decl.initialization_options.clone(),
             provision: decl.provision.as_ref().map(ProvisionDecl::to_provision),
         };
+        let activation = ServerActivation {
+            additive: decl.additive,
+            workspace_markers: decl.workspace_markers.clone(),
+            package_deps: decl.package_deps.clone(),
+        };
         for id in &lang_ids {
             out.push(ServerEntry {
                 priority: decl.priority,
                 language: Language(intern(id)),
                 config: config.clone(),
+                activation: activation.clone(),
             });
         }
     }
@@ -857,6 +1146,16 @@ pub fn user_extensions_dir() -> PathBuf {
 /// unreadable entry yields no source rather than an error, so a fresh box with
 /// no user extensions simply gets the bundled set.
 pub fn read_extension_sources(dir: &Path) -> Vec<String> {
+    read_extension_sources_with_dirs(dir)
+        .into_iter()
+        .map(|(_, src)| src)
+        .collect()
+}
+
+/// Like [`read_extension_sources`], pairing each manifest source with its
+/// extension directory so relative paths (such as `[[grammars]]`
+/// query files, #1632) resolve inside that extension's folder.
+pub fn read_extension_sources_with_dirs(dir: &Path) -> Vec<(PathBuf, String)> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -866,8 +1165,11 @@ pub fn read_extension_sources(dir: &Path) -> Vec<String> {
         .collect();
     subdirs.sort();
     subdirs
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p.join("extension.toml")).ok())
+        .into_iter()
+        .filter_map(|p| {
+            let src = std::fs::read_to_string(p.join("extension.toml")).ok()?;
+            Some((p, src))
+        })
         .collect()
 }
 
@@ -875,7 +1177,7 @@ pub fn read_extension_sources(dir: &Path) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const PYTHON: &str = include_str!("../../assets/extensions/lsp-python/extension.toml");
+    const PYTHON: &str = include_str!("../assets/extensions/lsp-python/extension.toml");
 
     /// Bundled manifests parse identically from cache or fresh (refusals included),
     /// hide infra in user-facing summaries, and expand Python servers in priority order.
@@ -1186,5 +1488,61 @@ prompt = "URL"
         assert_eq!(sources, ["id='aaa'", "id='bbb'"]);
         // A missing directory is not an error.
         assert!(read_extension_sources(&base.join("gone")).is_empty());
+    }
+
+    /// Query files stay under the extension folder and delimiters must advance.
+    #[test]
+    fn grammar_declarations_check_query_paths_and_token_boundaries() {
+        const OK: &str = r#"
+id = "lang-gleam"
+name = "Gleam"
+api_version = 1
+
+[[grammars]]
+id = "gleam"
+name = "Gleam"
+extensions = ["gleam"]
+parser = "rust"
+highlights = "queries/highlights.scm"
+line_comments = ["//"]
+keywords = ["fn", "let"]
+"#;
+        let m = parse(OK).expect("valid grammar manifest parses");
+        assert_eq!(m.grammars.len(), 1);
+        assert_eq!(m.grammars[0].id, "gleam");
+        assert_eq!(m.grammars[0].parser.as_deref(), Some("rust"));
+
+        for bad in [
+            "parser = \"rust\"\nhighlights = \"../query.scm\"",
+            "parser = \"rust\"\nhighlights = \"/tmp/query.scm\"",
+            "highlights = \"highlights.scm\"",
+            "parser = \"rust\"",
+            "line_comments = [\"\"]",
+            "string_delimiters = [\"\"]",
+            "block_comments = [[\"/*\", \"\"]]",
+        ] {
+            let src = format!(
+                "id = \"bad\"\nname = \"Bad\"\napi_version = 1\n\n[[grammars]]\nid = \"bad\"\n{bad}\n"
+            );
+            assert!(parse(&src).unwrap().grammars.is_empty(), "{bad}");
+        }
+        // One bad entry costs neither its neighbors nor the servers.
+        let mixed = format!(
+            "{OK}\n[[grammars]]\nid = \"a b\"\n[[grammars]]\nid = \"x\"\nkeywords = 3\n\
+             [[mcp_servers]]\nid = \"tool\"\ncommand = \"tool\"\n"
+        );
+        let m = parse(&mixed).expect("the extension still loads");
+        assert_eq!(m.grammars.len(), 1);
+        assert_eq!(m.mcp_servers.len(), 1);
+        // croft's own manifests lose none, and need no file beside them.
+        for src in BUNDLED_MANIFESTS.iter().chain(CATALOG_MANIFESTS) {
+            let m = parse_uncached(src).unwrap();
+            assert_eq!(m.grammars.len(), src.matches("[[grammars]]").count());
+            assert!(
+                m.grammars.iter().all(|g| g.highlights.is_none()),
+                "{}",
+                m.id
+            );
+        }
     }
 }

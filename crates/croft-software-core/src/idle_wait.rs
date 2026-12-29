@@ -2,7 +2,7 @@
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
@@ -32,6 +32,99 @@ pub fn init() {
         writer.set_nonblocking(true).ok()?;
         Some((reader, writer))
     });
+}
+
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// When the first signal to end came, in seconds of the monotonic clock.
+static ENDING_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// After this many seconds one more signal ends a croft that did not manage to.
+const END_IN: u64 = 3;
+
+/// The first never has anything to read, and never ends, for the second is
+/// open as long as croft runs.
+static SILENCE: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
+
+/// Everything called here is allowed in a signal handler.
+extern "C" fn on_ending(signal: libc::c_int) {
+    let mut now: libc::timespec = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    let now = (now.tv_sec as u64).max(1);
+    let since = ENDING_SINCE.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    if since.is_err_and(|since| now.saturating_sub(since) >= END_IN) {
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+    if let Some((silence, _)) = SILENCE.get()
+        && terminal_is_gone()
+    {
+        // crossterm 0.29 reads on for ever at the end of its terminal, with no
+        // way out. Reading this, it finds nothing and returns.
+        unsafe { libc::dup2(silence.as_raw_fd(), libc::STDIN_FILENO) };
+    }
+    ENDING.store(true, Ordering::Relaxed);
+    notify();
+}
+
+fn terminal_is_gone() -> bool {
+    let mut stdin = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let seen = unsafe { libc::poll(&mut stdin, 1, 0) };
+    seen > 0 && stdin.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+/// Have [`ending`] tell of a terminal that was closed and of a request to
+/// terminate, in place of ending croft on the spot, unless whoever started
+/// croft had it ignored. Terminals send the signal again and again while
+/// croft ends, so those do no harm; one that comes three seconds after the
+/// first ends a croft too stuck to act on it.
+pub fn watch_for_the_end() {
+    // With its input redirected, croft reads another file than the handler
+    // can replace, and ends on the spot as before.
+    if !io::stdin().is_terminal() {
+        return;
+    }
+    let Ok(silence) = UnixStream::pair() else {
+        return;
+    };
+    if silence.0.set_nonblocking(true).is_err() {
+        return;
+    }
+    let _ = SILENCE.set(silence);
+    for signal in [libc::SIGHUP, libc::SIGTERM] {
+        // Zeroes are a valid `sigaction`, with an empty mask.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_ending as *const () as usize;
+            let mut before: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, &action, &mut before);
+            if before.sa_sigaction == libc::SIG_IGN {
+                // As `nohup` has it.
+                libc::sigaction(signal, &before, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// Whether croft was told to end, by the terminal's closing or a signal.
+pub fn ending() -> bool {
+    ENDING.load(Ordering::Relaxed)
+}
+
+/// Whether the terminal has sent something that nobody has read yet.
+pub fn input_is_waiting() -> bool {
+    let mut bytes: libc::c_int = 0;
+    let done = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut bytes) };
+    done == 0 && bytes > 0
 }
 
 /// Queue the result before waking the UI so the next pass can collect it.

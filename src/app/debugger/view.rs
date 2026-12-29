@@ -210,6 +210,7 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char(' ') => match row.kind {
                 DebugRowKind::Breakpoint { index, .. } => self.breakpoint_list_click(index, false),
+                DebugRowKind::ExceptionFilter { id, .. } => self.toggle_exception_filter(&id),
                 _ => self.debug_panel_click(idx),
             },
             // Delete removes, as VS Code's Delete (Cmd+Backspace on a Mac)
@@ -345,29 +346,11 @@ impl App {
         self.run_debug.runnable = runnable;
         self.run_debug.run_is_debug = is_debug;
         self.run_debug.set_active_file(path);
-        // The launch.json config row (#250): count + F5 selection. Discovery
-        // re-reads the same two small files once per helper — four reads — and
-        // this only runs on active-file changes.
-        // Compounds count too — the row is the documented route to the picker,
-        // and the picker lists them, so counting only configurations makes the
-        // row vanish for a compounds-only workspace and undercount otherwise.
-        //
-        // A HIDDEN compound is not listed (#318), so it must not be counted
-        // either: the row and the picker have to agree, or a workspace whose
-        // only entry is hidden advertises "1 debug entry" over a picker that
-        // offers nothing. Same filter as `open_debug_config_picker`.
-        let root = self.active_workspace_root();
-        // The same filter the picker applies, so the badge and the picker
-        // cannot disagree: a `presentation.hidden` entry of EITHER kind is
-        // absent from both (#318).
-        self.run_debug.config_count = crate::dap::configs::discover_configs(&root)
-            .iter()
-            .filter(|c| !c.hidden())
-            .count()
-            + crate::dap::configs::discover_compounds(&root)
-                .iter()
-                .filter(|c| !c.hidden())
-                .count();
+        // The launch.json and workspace row (#250, #1425). Count only
+        // entries that survive the picker's presentation.hidden filter.
+        let (configs, compounds) = self.debug_entries();
+        self.run_debug.config_count = configs.iter().filter(|c| !c.hidden()).count()
+            + compounds.iter().filter(|c| !c.hidden()).count();
         self.run_debug.selected_config = self
             .selected_debug_compound
             .clone()
@@ -432,7 +415,7 @@ impl App {
             return (
                 true,
                 status,
-                breakpoint_section_rows(&self.breakpoint_items()),
+                breakpoint_section_rows(&self.exception_filter_items(), &self.breakpoint_items()),
             );
         }
         let mut rows = Vec::new();
@@ -592,7 +575,10 @@ impl App {
             }
         }
         // Last, so `sync_breakpoint_list` can swap it without a rebuild.
-        rows.extend(breakpoint_section_rows(&self.breakpoint_items()));
+        rows.extend(breakpoint_section_rows(
+            &self.exception_filter_items(),
+            &self.breakpoint_items(),
+        ));
         let status = self
             .run_debug
             .feedback
@@ -709,6 +695,9 @@ impl App {
                 if let Some(session) = self.debug.sessions.focused_mut() {
                     session.toggle_expensive_scope(index);
                 }
+            }
+            DebugRowKind::ExceptionFilter { id, .. } => {
+                self.toggle_exception_filter(&id);
             }
             _ => {}
         }

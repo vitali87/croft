@@ -230,7 +230,7 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
             });
             match sink {
                 Some(tx) => {
-                    let _ = tx.send(crate::pair_host::PairEvent::NoteAdded {
+                    let _ = tx.send(crate::pair::PairEvent::NoteAdded {
                         file,
                         row: row_now,
                         body,
@@ -470,7 +470,7 @@ pub(super) fn pump_session(state: &Mutex<PairState>, sink: &TurnSink, req_id: &A
                     interrupt = st.can_interrupt;
                     match st.events.clone() {
                         Some(tx) => {
-                            let _ = tx.send(crate::pair_host::PairEvent::Commentary(
+                            let _ = tx.send(crate::pair::PairEvent::Commentary(
                                 "[stream cancelled by a participant; reverted]".to_string(),
                             ));
                         }

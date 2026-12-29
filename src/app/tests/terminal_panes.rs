@@ -1331,6 +1331,7 @@ fn a_local_launch_focuses_the_first_pane_when_the_active_one_is_left_out() {
                 branch: format!("agent/{name}"),
                 agent: None,
                 base: None,
+                launch_owed: false,
             }),
         }
     };
@@ -1401,16 +1402,30 @@ fn a_local_launch_reattaches_a_shell_still_running_in_its_pane_host() {
                 "gone",
                 Some(tmp.path().join("dead.sock").display().to_string()),
             ),
-            pane("kept", Some(socket.display().to_string())),
+            crate::terminal_session::PaneRecord {
+                lane: Some(crate::terminal_session::LaneRecord {
+                    path: root_key.clone(),
+                    branch: String::from("agent/kept"),
+                    agent: Some(String::from("claude")),
+                    base: None,
+                    launch_owed: true,
+                }),
+                ..pane("kept", Some(socket.display().to_string()))
+            },
         ],
         active: 1,
     };
     crate::terminal_session::save_for_root(&session, &root_key, rec).unwrap();
 
     let mut app = App::new(root).unwrap();
-    app.terminal_session_path = session;
+    app.terminal_session_path = session.clone();
     app.restore_terminal_session_with(false);
     assert_eq!(app.terminals.len(), 1, "the dead pane is not respawned");
+    // croft ended while the lane's agent waited: said, not typed again.
+    assert!(app.status.contains("may not have been"), "{}", app.status);
+    assert!(app.lane_launches.is_empty());
+    let saved = &crate::terminal_session::load(&session)[&root_key].panes[0];
+    assert!(!saved.lane.as_ref().unwrap().launch_owed, "said once");
     assert_eq!(app.terminals[0].host_socket(), Some(socket.as_path()));
     assert_eq!(app.terminals[0].manual_name(), Some("kept"));
     assert_eq!(app.active_terminal, 0);
@@ -1456,6 +1471,7 @@ fn change_workspace_root_saves_outgoing_and_guards_incoming_panes() {
     app.terminal_session_path = session1;
     app.terminal_restore_respawns = false;
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     assert_eq!((app.terminals.len(), app.active_terminal), (1, 0));
 
     // Re-rooting away saves the outgoing layout under ITS key, not the incoming key.
@@ -1464,6 +1480,7 @@ fn change_workspace_root_saves_outgoing_and_guards_incoming_panes() {
     app.terminals[0].set_manual_name(Some(String::from("srv")));
     assert!(!session2.exists(), "precondition: nothing saved yet");
     app.change_workspace_root(c.clone());
+    app.settle_workspace_load();
     let map = crate::terminal_session::load(&session2);
     let rec = map
         .get(&b.display().to_string())
@@ -1488,6 +1505,7 @@ fn change_workspace_root_saves_outgoing_and_guards_incoming_panes() {
     app.terminal_mut().write_input(b"echo touched\n");
     let uid = app.terminals[0].uid();
     app.change_workspace_root(d);
+    app.settle_workspace_load();
     assert_eq!(
         app.terminals.len(),
         1,

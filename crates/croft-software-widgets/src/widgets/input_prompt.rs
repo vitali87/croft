@@ -37,9 +37,21 @@ pub enum CodeqlDbSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
     /// Extract one archive member (#179): the typed value is the
-    /// destination folder.
+    /// destination folder. Another tab may be in front by then.
     ArchiveExtract {
+        archive: std::path::PathBuf,
+        kind: crate::archive::ArchiveKind,
         member: String,
+    },
+    /// Write the file a node of an extension's tree holds (#3095) to a folder,
+    /// the typed value, as `name`.
+    ExtractNode {
+        /// The tree's file and program: another tab may be in front by the
+        /// time this is answered.
+        from: std::path::PathBuf,
+        program: crate::markdown::ViewProgram,
+        node: String,
+        name: String,
     },
     /// Answer a Jupyter notebook kernel `input_request` (`input()`,
     /// `getpass()`, `pdb`, #972).
@@ -328,6 +340,12 @@ pub struct InputPrompt {
     /// or N no, and typing goes nowhere. A sentinel value in an editable
     /// field read as type-to-confirm, yet `no` + Enter still went ahead.
     pub confirm: bool,
+    /// What a confirm is about, in full, under its question: each goes on as
+    /// many lines as it takes, where the question is cut to one.
+    pub details: Vec<String>,
+    /// The last frame had no room for all of `details`. A yes to what was not
+    /// shown is no yes, so none is taken until it has.
+    details_cut: bool,
     /// Where the terminal's caret goes in the field, set by a `surfaces`
     /// theme's render (which draws no caret of its own); `None` on a boxed
     /// theme, whose caret is a painted block, and for a confirm.
@@ -352,6 +370,8 @@ impl InputPrompt {
             masked: false,
             selected: false,
             confirm: false,
+            details: Vec::new(),
+            details_cut: false,
             last_caret: None,
         }
     }
@@ -368,6 +388,77 @@ impl InputPrompt {
             confirm: true,
             ..Self::new(purpose, title, "")
         }
+    }
+
+    /// Show `details` under a confirm's question.
+    pub fn with_details(mut self, details: Vec<String>) -> Self {
+        // None of them is on screen yet, and a key can come before the first frame.
+        self.details_cut = !details.is_empty();
+        self.details = details;
+        self
+    }
+
+    /// The first `rows` of `lines`, the last saying so if there are more.
+    fn fit_details(&mut self, mut lines: Vec<String>, rows: u16) -> Vec<String> {
+        let rows = usize::from(rows);
+        self.details_cut = lines.len() > rows;
+        if self.details_cut {
+            lines.truncate(rows);
+            if let Some(last) = lines.last_mut() {
+                *last = String::from("There is more: make the window larger to allow it");
+            }
+        }
+        lines
+    }
+
+    /// The lines `details` takes when `room` cells wide.
+    fn detail_lines(&self, room: u16) -> Vec<String> {
+        use unicode_width::UnicodeWidthChar;
+        let room = usize::from(room).max(2);
+        let mut lines = Vec::new();
+        for detail in &self.details {
+            let mut line = String::new();
+            for c in detail.chars() {
+                if line.width() + c.width().unwrap_or(0) > room {
+                    lines.push(std::mem::take(&mut line));
+                }
+                line.push(c);
+            }
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// How wide the box is on a screen `screen` cells wide: three fifths of
+    /// it, or more when what it says needs more, up to 90 cells.
+    fn box_width(&self, screen: u16) -> u16 {
+        let said = [
+            Some(&self.title),
+            Some(&self.placeholder),
+            self.hint.as_ref(),
+        ];
+        let widest = said.into_iter().flatten().map(|s| s.width()).max();
+        // An edge and a cell of air on each side, and a cell more on each side
+        // of a surface theme's field.
+        let needed = u16::try_from(widest.unwrap_or(0) + 6).unwrap_or(u16::MAX);
+        (screen.saturating_mul(6) / 10)
+            .max(needed)
+            .clamp(30, 90)
+            .min(screen)
+    }
+
+    /// The line under the field on as many lines as it takes when `room` cells
+    /// wide (#3306), or on one when the screen has fewer than that `free`.
+    fn hint_lines(&self, room: u16, free: u16) -> Vec<String> {
+        let hint = self
+            .hint
+            .as_deref()
+            .unwrap_or("Enter to confirm · Esc to cancel");
+        let lines = super::message_card::wrap(hint, usize::from(room));
+        if lines.is_empty() || lines.len() > usize::from(free) {
+            return vec![hint.to_string()];
+        }
+        lines
     }
 
     /// Say under the field what Enter and Esc do, when it is more than
@@ -543,6 +634,9 @@ impl InputPrompt {
     /// field is a no-op the caller treats as "keep waiting"). A confirm's
     /// answer is always the empty value.
     pub fn submit_value(&self) -> Option<String> {
+        if self.details_cut {
+            return None;
+        }
         // The kernel receives an exact line, including leading and trailing
         // spaces and an empty response.
         if matches!(self.purpose, InputPurpose::NotebookInput { .. }) {
@@ -583,16 +677,25 @@ pub fn render_input_prompt(
     buf: &mut Buffer,
     theme: crate::theme::Theme,
 ) {
+    // Until they are drawn below.
+    prompt.details_cut = !prompt.details.is_empty();
     if let Some(t) = crate::theme::tones(theme) {
         render_prompt_card(prompt, screen, buf, theme, t);
         return;
     }
     prompt.last_caret = None;
-    let width = (screen.width.saturating_mul(6) / 10)
-        .clamp(30, 90)
-        .min(screen.width);
-    // A confirm is the title and one line of keys: it has no field.
-    let height: u16 = if prompt.confirm { 3 } else { 5 };
+    let width = prompt.box_width(screen.width);
+    // A confirm is the title, its details and one line of keys: it has no field.
+    let details = prompt.detail_lines(width.saturating_sub(4));
+    let detail_rows = u16::try_from(details.len()).unwrap_or(u16::MAX);
+    let rest = if prompt.confirm {
+        detail_rows.saturating_add(2)
+    } else {
+        4
+    };
+    let hint = prompt.hint_lines(width.saturating_sub(4), screen.height.saturating_sub(rest));
+    let hint_rows = u16::try_from(hint.len()).unwrap_or(1);
+    let height = rest.saturating_add(hint_rows);
     let rect = Rect {
         x: screen.x + (screen.width.saturating_sub(width)) / 2,
         y: screen.y + (screen.height.saturating_sub(height)) / 3,
@@ -629,13 +732,16 @@ pub fn render_input_prompt(
         return;
     }
     if prompt.confirm {
-        buf.set_stringn(
-            inner.x,
-            inner.y,
-            prompt.hint.as_deref().unwrap_or_default(),
-            inner.width as usize,
-            Style::default().fg(theme.ui(Color::Rgb(0xec, 0xef, 0xf4))),
-        );
+        let style = Style::default().fg(theme.ui(Color::Rgb(0xec, 0xef, 0xf4)));
+        // The keys keep their line on a screen too low for all of it.
+        let last = inner.bottom().saturating_sub(hint_rows).max(inner.y);
+        let details = prompt.fit_details(details, last - inner.y);
+        for (y, line) in (inner.y..last).zip(&details) {
+            buf.set_stringn(inner.x, y, line, inner.width as usize, style);
+        }
+        for (y, line) in (last..inner.bottom()).zip(&hint) {
+            buf.set_stringn(inner.x, y, line, inner.width as usize, style);
+        }
         return;
     }
 
@@ -695,14 +801,11 @@ pub fn render_input_prompt(
         );
     }
 
-    if inner.height >= 3 {
+    for (y, line) in (inner.y + 2..inner.bottom()).zip(&hint) {
         buf.set_stringn(
             inner.x,
-            inner.y + 2,
-            prompt
-                .hint
-                .as_deref()
-                .unwrap_or("Enter to confirm · Esc to cancel"),
+            y,
+            line,
             inner.width as usize,
             Style::default().fg(theme.ui(Color::Rgb(0x7a, 0x82, 0x90))),
         );
@@ -721,11 +824,18 @@ fn render_prompt_card(
     theme: crate::theme::Theme,
     t: crate::theme::Tones,
 ) {
-    let width = (screen.width.saturating_mul(6) / 10)
-        .clamp(30, 90)
-        .min(screen.width);
+    let width = prompt.box_width(screen.width);
     // Edge, question, field, footer, edge; a confirm has no field.
-    let height: u16 = if prompt.confirm { 4 } else { 5 };
+    let details = prompt.detail_lines(width.saturating_sub(4));
+    let detail_rows = u16::try_from(details.len()).unwrap_or(u16::MAX);
+    let rest = if prompt.confirm {
+        detail_rows.saturating_add(3)
+    } else {
+        4
+    };
+    let hint = prompt.hint_lines(width.saturating_sub(4), screen.height.saturating_sub(rest));
+    let hint_rows = u16::try_from(hint.len()).unwrap_or(1);
+    let height = rest.saturating_add(hint_rows);
     let rect = Rect {
         x: screen.x + (screen.width.saturating_sub(width)) / 2,
         y: screen.y + (screen.height.saturating_sub(height)) / 3,
@@ -739,11 +849,12 @@ fn render_prompt_card(
     }
     Widget::render(Clear, rect, buf);
     buf.set_style(rect, Style::default().bg(t.raised()).fg(t.text()));
-    let footer = (rect.height == height).then(|| rect.bottom() - 2);
+    let footer =
+        (rect.height == height || !details.is_empty()).then(|| rect.bottom() - 1 - hint_rows);
     if let Some(fy) = footer {
         let tray = Rect {
             y: fy,
-            height: 2,
+            height: hint_rows + 1,
             ..rect
         };
         buf.set_style(tray, Style::default().bg(t.chrome()));
@@ -759,18 +870,29 @@ fn render_prompt_card(
     if let Some(fy) = footer {
         let key = Style::default().fg(t.text());
         let word = Style::default().fg(t.muted());
-        let hint = match prompt.hint.as_deref() {
-            Some(h) => Line::from(Span::styled(h, word)),
-            None => Line::from(vec![
+        if prompt.hint.is_some() {
+            for (y, line) in (fy..).zip(&hint) {
+                buf.set_stringn(x0, y, line, room, word);
+            }
+        } else {
+            let keys = Line::from(vec![
                 Span::styled("\u{21b5}", key),
                 Span::styled(" confirm   ", word),
                 Span::styled("esc", key),
                 Span::styled(" cancel", word),
-            ]),
-        };
-        buf.set_line(x0, fy, &hint, end - x0);
+            ]);
+            buf.set_line(x0, fy, &keys, end - x0);
+        }
     }
-    if prompt.confirm || rect.height < 4 {
+    if prompt.confirm {
+        let (top, end) = (rect.y + 2, rect.bottom() - 1 - hint_rows);
+        let details = prompt.fit_details(details, end.saturating_sub(top));
+        for (y, line) in (top..end).zip(&details) {
+            buf.set_stringn(x0, y, line, room, Style::default().fg(t.text()));
+        }
+        return;
+    }
+    if rect.height < 4 {
         return;
     }
     // The field: a step lifted off the card, the text one cell in.
@@ -1058,6 +1180,48 @@ mod tests {
         });
         assert!(!caret, "a confirm has no caret");
 
+        // Its details are shown whole, however long.
+        let path = "~/.croft/extensions/sqlite/1.0.0-0123456789abcdef/bin/croft-sqlite";
+        let mut p = trash_confirm().with_details(vec![path.into(), "serve --all".into()]);
+        for theme in [
+            crate::theme::Theme::BLACK,
+            crate::theme::Theme::from_id("loch"),
+        ] {
+            let mut buf = Buffer::empty(screen);
+            render_input_prompt(&mut p, screen, &mut buf, theme);
+            let r = p.last_rect;
+            let text: String = (r.y..r.bottom())
+                .map(|y| {
+                    (r.x + 2..r.right() - 2)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect();
+            assert!(text.contains(path), "{text}");
+            assert!(
+                text.contains("serve --all") && text.contains("Enter or Y"),
+                "{text}"
+            );
+        }
+
+        // A yes is taken only once all of them were.
+        for theme in [
+            crate::theme::Theme::BLACK,
+            crate::theme::Theme::from_id("loch"),
+        ] {
+            let mut p = trash_confirm().with_details(vec!["x".into(); 20]);
+            assert_eq!(p.submit_value(), None, "before the first frame");
+            for (height, answer) in [(12, None), (40, Some(""))] {
+                let screen = Rect::new(0, 0, 80, height);
+                let mut buf = Buffer::empty(screen);
+                render_input_prompt(&mut p, screen, &mut buf, theme);
+                assert_eq!(p.submit_value().as_deref(), answer);
+                let r = p.last_rect;
+                let more = (r.y..r.bottom()).any(|y| line(&buf, r, y).contains("There is more"));
+                assert_eq!(more, answer.is_none());
+            }
+        }
+
         // Croft Loch surface card confirm.
         let mut loch = trash_confirm();
         let buf = loch_prompt(&mut loch);
@@ -1066,6 +1230,43 @@ mod tests {
         assert!(line(&buf, r, r.y + 1).contains("Move 'scratch.py' to Trash?"));
         assert!(line(&buf, r, r.y + 2).contains("Enter or Y to trash"));
         assert_eq!(loch.last_caret, None);
+    }
+
+    /// #3306: what the answers do is shown whole however narrow the screen,
+    /// and so are the question and the field's placeholder where they fit.
+    #[test]
+    fn a_long_hint_goes_on_to_the_next_line() {
+        let hint = "reload + Enter discards your edits · compare + Enter diffs disk vs buffer \
+                    · anything else keeps them";
+        for theme in [
+            crate::theme::Theme::BLACK,
+            crate::theme::Theme::from_id("loch"),
+        ] {
+            for (width, height) in [(60, 20), (80, 20), (100, 30), (200, 50)] {
+                let mut p = InputPrompt::new(
+                    InputPurpose::CreateTag,
+                    "a.txt changed on disk and you have unsaved edits.",
+                    "type reload to discard edits, or compare to diff",
+                )
+                .with_hint(hint);
+                let screen = Rect::new(0, 0, width, height);
+                let mut buf = Buffer::empty(screen);
+                render_input_prompt(&mut p, screen, &mut buf, theme);
+                let r = p.last_rect;
+                let said = (r.y..r.bottom())
+                    .map(|y| {
+                        (r.x + 1..r.right() - 1)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(said.contains(hint), "{width}: {said}");
+                assert!(said.contains(&p.title), "{width}: {said}");
+                assert!(said.contains(&p.placeholder), "{width}: {said}");
+            }
+        }
     }
 
     /// Croft Loch: the question is a label inside the card, not a title on

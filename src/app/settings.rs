@@ -172,7 +172,7 @@ impl App {
         // directly instead — a workspace-set theme must not be written back
         // into the user's own config.
         if !cfg!(test) {
-            self.report_unsaved_setting(crate::prefs::save_theme(theme));
+            self.report_unsaved_setting(crate::theme::save_theme(theme));
         }
     }
 
@@ -763,7 +763,7 @@ impl App {
             &text,
             key,
             next_val,
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -856,7 +856,7 @@ impl App {
             &self.user_settings_dir(),
             &self.config_dir,
             Some(self.roots.primary()),
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         )
     }
 
@@ -1006,7 +1006,7 @@ impl App {
         let new = match crate::settings_editor::remove_key(
             &text,
             key,
-            crate::config_layers::current_platform(),
+            crate::layer_file::current_platform(),
         ) {
             Ok(Some(t)) => t,
             Ok(None) => {
@@ -1434,6 +1434,7 @@ impl App {
         let (map, _) = crate::keymap::Keymap::load_with_warnings(&self.keybindings_file);
         self.keymap = map;
         self.snippets = load_all_snippets(self.roots.iter());
+        self.refresh_pending_workspace();
         let shown = name
             .as_deref()
             .map(crate::profiles::display_name)
@@ -1503,6 +1504,7 @@ impl App {
     /// applies too.
     pub(super) fn reload_project_snippets(&mut self) {
         self.snippets = load_all_snippets(self.roots.iter());
+        self.refresh_pending_workspace();
         self.watch_project_snippets();
     }
 
@@ -1518,14 +1520,7 @@ impl App {
     /// folder's `.vscode` directory, its `.croft/snippets.json` and its
     /// project snippets files.
     pub(super) fn project_snippet_watch_paths(&self) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        for root in self.roots.iter() {
-            paths.push(root.join(".vscode"));
-            // Watched before it exists, so creating or pulling it applies.
-            paths.push(root.join(".croft").join("snippets.json"));
-            paths.extend(crate::snippets::project_files(root));
-        }
-        paths
+        snippet_watch_paths(self.roots.iter())
     }
 
     /// After a save, if the file was one of croft's JSON configs, re-read it so
@@ -1567,6 +1562,7 @@ impl App {
             self.status = keybindings_reload_status(&warns);
         } else if path == crate::snippets::snippets_path() {
             self.snippets = load_all_snippets(self.roots.iter());
+            self.refresh_pending_workspace();
             self.status =
                 snippets_reload_status(self.snippets.is_broken(), self.snippets.warnings());
         } else if self.is_project_snippets_path(path) {
@@ -1759,20 +1755,19 @@ impl App {
     /// startup-read settings still say "next launch".
     pub(super) fn remerge_settings(&mut self) {
         let merged = crate::config_layers::load_merged(Some(self.roots.primary()));
+        let mut paths = config_watch_paths(&merged.chain);
+        paths.extend(self.project_snippet_watch_paths());
+        self.config_watch.set_paths(paths);
+        self.install_merged_settings(merged);
+        self.refresh_pending_workspace();
+    }
+
+    /// Apply a settings snapshot after its watch paths are installed.
+    pub(super) fn install_merged_settings(&mut self, merged: crate::config_layers::MergedConfig) {
         for w in &merged.warnings {
             crate::output::push("Settings", crate::output::OutputLevel::Warn, w);
         }
         self.settings_chain = merged.chain;
-        // The chain follows the primary root and the `extends` targets, so
-        // the watch follows the chain (#1435).
-        // The project snippets stay watched too (#1484).
-        let mut paths = config_watch_paths(&self.settings_chain);
-        for path in self.project_snippet_watch_paths() {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        self.config_watch.set_paths(paths);
         self.settings_provenance = merged.provenance;
         self.apply_merged_settings(&merged.prefs);
         self.status = if let Some(error) = &merged.user_config_error {
@@ -1831,7 +1826,7 @@ impl App {
             // into the user's config.
             self.apply_theme_visuals(theme);
         }
-        crate::lsp::config::set_user_args(&p.lsp);
+        crate::ext_manifest::config::set_user_args(&p.lsp);
         self.lsp.settings = crate::lsp::settings::from_prefs(p, self.workspace_root());
         self.format_on_save = p.format_on_save;
         self.code_actions_on_save = p.code_actions_on_save.clone();
@@ -1996,7 +1991,7 @@ impl App {
     /// [`settings_to_build_with`]) as on every reload. Only on a change: a
     /// session toggle (the PROBLEMS scope, the auto-hide side bar) stays as
     /// the user left it when another setting is saved. `locale`,
-    /// `disabled_extensions`, `layout` and `tour_done` are read once, at start
+    /// `disabled_extensions`, `layout`, `disable_editor_restore` and `tour_done` are read once, at start
     /// (`crate::settings_table::Applies::NextStart`).
     fn apply_changed_startup_settings(
         &mut self,
@@ -2065,10 +2060,25 @@ impl App {
         // failed was never in the file, so it holds for the session.
         for revoked in old.mcp_consented.difference(&p.mcp_consented) {
             self.consented_extensions.remove(revoked);
+            self.consented_manifests.remove(revoked);
+            self.stop_program(revoked);
         }
-        for granted in p.mcp_consented.difference(&old.mcp_consented) {
+        for granted in &p.mcp_consented {
+            let given_for = p.mcp_consented_manifests.get(granted);
+            if old.mcp_consented.contains(granted)
+                && old.mcp_consented_manifests.get(granted) == given_for
+            {
+                continue;
+            }
             self.consented_extensions.insert(granted.clone());
+            match given_for {
+                Some(sha256) => self
+                    .consented_manifests
+                    .insert(granted.clone(), sha256.clone()),
+                None => self.consented_manifests.remove(granted),
+            };
         }
+        self.sync_coloring_programs();
     }
 }
 
@@ -2106,6 +2116,18 @@ pub(super) fn load_snippets(path: &std::path::Path) -> crate::snippets::SnippetS
         crate::output::push("Snippets", crate::output::OutputLevel::Warn, w);
     }
     set
+}
+
+/// The locations that can change a workspace's snippets, including
+/// directories where a new snippet file could appear.
+pub(super) fn snippet_watch_paths<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for root in roots {
+        paths.push(root.join(".vscode"));
+        paths.push(root.join(".croft").join("snippets.json"));
+        paths.extend(crate::snippets::project_files(root));
+    }
+    paths
 }
 
 /// The user's snippets, then each workspace folder's project snippets

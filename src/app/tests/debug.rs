@@ -75,7 +75,7 @@ fn debug_stop_clears_panel_skips_post_tasks_and_ended_session_retains_console() 
     // Internal stop before relaunch runs no post-debug cleanup task.
     let (_tmp, mut app) = app_with_cleanup_task();
     app.debug.sessions.push("A", stub_member(false));
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     app.debug_stop();
     assert_eq!(last_task_label(&app), None);
 }
@@ -364,7 +364,7 @@ fn toggle_inline_values_clears_trailers_on_disable() {
 
 /// A stand-in adapter that writes every request croft sends it to `log`
 /// and never answers, so a test reads exactly what a click asked for.
-fn recording_member(log: &std::path::Path) -> crate::dap::session::DapSession {
+pub(super) fn recording_member(log: &std::path::Path) -> crate::dap::session::DapSession {
     crate::dap::session::DapSession::launch_with(
         "sh",
         &[String::from("-c"), format!("cat > '{}'", log.display())],
@@ -552,9 +552,7 @@ fn python_debuggee_venv_discovery_for_f5_and_launch_json() {
 
     let ctx = SubstCtx {
         workspace_folder: root.clone(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let request_of = |json: &str| {
         let cfg = parse_launch_json(json, ".vscode/launch.json").remove(0);
@@ -820,6 +818,7 @@ fn select_python_interpreter_targets_active_workspace_folder_in_multi_root() {
     let mut app = App::new(primary.clone()).unwrap();
     app.config_dir = cfg.clone();
     app.add_workspace_folder(secondary.clone());
+    app.settle_workspace_load();
 
     // Open secondary folder's Python file and select an override.
     app.editor.open_pinned(&secondary_script).unwrap();
@@ -861,6 +860,7 @@ fn select_python_interpreter_targets_active_workspace_folder_in_multi_root() {
     let mut app2 = App::new(primary.clone()).unwrap();
     app2.config_dir = cfg;
     app2.add_workspace_folder(secondary.clone());
+    app2.settle_workspace_load();
     assert_eq!(
         super::project_python_for(&secondary, &secondary),
         alt_env_py
@@ -882,6 +882,7 @@ fn select_python_interpreter_targets_active_workspace_folder_in_multi_root() {
     app2.select_python_interpreter(Some(alt_env_py.clone()));
     assert_eq!(super::project_python_for(&nested, &nested), alt_env_py);
     app2.add_workspace_folder(nested.clone());
+    app2.settle_workspace_load();
     assert_eq!(super::project_python_for(&nested, &nested), nested_py);
 
     crate::python_env::clear_workspace(&nested);
@@ -1012,9 +1013,7 @@ fn launch_and_debug_test_python_interpreter_extraction() {
 
     let ctx = SubstCtx {
         workspace_folder: root.to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     let base = |py: &str| {
         crate::dap::session::pytest_debug_launch_request(Path::new(py), root, "test_mode")
@@ -1429,6 +1428,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     assert_eq!(app.run_debug.config_count, 2);
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Run API"));
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     assert_eq!(app.selected_debug_config, None);
     assert_eq!(app.run_debug.selected_config, None, "before any refresh");
     app.refresh_run_debug();
@@ -1441,6 +1441,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     app.refresh_run_debug();
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Stack"));
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     app.refresh_run_debug();
     assert_eq!(app.selected_debug_compound, None);
     assert_eq!(app.run_debug.selected_config, None);
@@ -1450,6 +1451,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     app.set_sidebar_view(SidebarView::RunDebug);
     assert_eq!(app.run_debug.config_count, 2);
     app.change_workspace_root(b);
+    app.settle_workspace_load();
     assert_eq!(app.run_debug.config_count, 1);
     assert_eq!(app.run_debug.selected_config, None);
 }
@@ -2053,6 +2055,7 @@ fn debugging_a_test_breaks_at_its_last_failure_and_cleans_up_after() {
         Some(true),
         "the assertion's line carries a breakpoint the user never set"
     );
+    assert!(app.capture_session_state().breakpoints.is_empty());
     // The note rides on whichever launch message the user actually sees:
     // setting it as the status here would be overwritten moments later.
     assert!(
@@ -2343,6 +2346,117 @@ fn add_debug_configuration_wizard_writes_launch_and_attach_entries() {
     );
 }
 
+/// #1425: read the opened file, respect display names, and repeat a
+/// selection from its own file even when another folder has that name.
+#[test]
+fn workspace_launch_picker_repeat_and_folder_tasks_follow_the_declaring_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let api = base.join("api");
+    let web = base.join("web");
+    let file = base.join("team.code-workspace");
+    for root in [&api, &web] {
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/tasks.json"),
+            r#"{"tasks":[{"label":"prepare","type":"shell","command":"true"}]}"#,
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        api.join(".vscode/launch.json"),
+        r#"[{"name":"Serve","type":"primary-adapter"}]"#,
+    )
+    .unwrap();
+    let web_launch = web.join(".vscode/launch.json");
+    let web_configs = r#"{"configurations":[
+        {"name":"Serve","type":"secondary-adapter"},
+        {"name":"Worker","type":"debugpy","program":"${workspaceFolder}/worker.py","preLaunchTask":"prepare","postDebugTask":"cleanup"}
+    ]}"#;
+    std::fs::write(&web_launch, web_configs).unwrap();
+    std::fs::write(
+        &file,
+        r#"{
+        // The alias need not be the directory's basename.
+        "folders":[{"path":"api"},{"path":"web","name":"Frontend"}],
+        "launch":{
+            "configurations":[
+                {"name":"Workspace app","type":"debugpy","program":"${workspaceFolder:Frontend}/main.py","preLaunchTask":"prepare"},
+                {"name":"Hidden","type":"debugpy","presentation":{"hidden":true}},
+            ],
+            "compounds":[{"name":"Web only","configurations":[{"folder":"Frontend","name":"Worker"}]}],
+        }
+    }"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(base.clone()).unwrap();
+    app.open_workspace_file(&file);
+    app.settle_workspace_load();
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 5);
+    app.open_debug_config_picker();
+    let rows = &app.list_picker.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 7);
+    assert!(
+        rows.iter().any(
+            |r| r.label.starts_with("Workspace app") && r.label.contains("team.code-workspace")
+        )
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.label.starts_with("Web only") && r.label.contains("team.code-workspace"))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.label.contains("Frontend/.vscode/launch.json"))
+    );
+    assert!(!rows.iter().any(|r| r.label.contains("Hidden")));
+    let index = rows
+        .iter()
+        .position(|r| r.label.contains("secondary-adapter"))
+        .unwrap();
+    app.list_picker.as_mut().unwrap().selected = index;
+    app.confirm_list_picker();
+    assert!(app.status.contains("secondary-adapter"), "{}", app.status);
+
+    std::fs::write(
+        &web_launch,
+        web_configs.replace("secondary-adapter", "edited-adapter"),
+    )
+    .unwrap();
+    app.start_selected_debug();
+    assert!(app.status.contains("edited-adapter"), "{}", app.status);
+    pick_debug_row(&mut app, "Workspace app");
+    let PendingLaunchStep::Resolved(rc) = &app.pending_debug_launch.as_ref().unwrap().step else {
+        panic!("workspace app")
+    };
+    assert_eq!(rc.program.as_deref(), web.join("main.py").to_str());
+    assert_eq!(rc.cwd.as_deref(), Some(api.as_path()));
+
+    pick_debug_row(&mut app, "Web only");
+    let PendingLaunchStep::Resolved(rc) = &app.pending_debug_launch.as_ref().unwrap().step else {
+        panic!("web worker")
+    };
+    assert_eq!(rc.program.as_deref(), web.join("worker.py").to_str());
+    assert_eq!(rc.cwd.as_deref(), Some(web.as_path()));
+    assert_eq!(
+        app.debug.post_tasks,
+        [(web.clone(), String::from("cleanup"))]
+    );
+
+    // Re-reading the workspace drops a removed definition. A normal
+    // directory switch also forgets all workspace-file metadata.
+    std::fs::write(&file, r#"{"folders":[{"path":"api"},{"path":"web"}]}"#).unwrap();
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.config_count, 3);
+    app.change_workspace_root(web.clone());
+    app.settle_workspace_load();
+    assert!(app.workspace_file.is_none());
+    assert!(app.selected_debug_compound.is_none());
+    assert!(app.debug.selected_origin.is_none());
+}
+
 /// #1425, #1414: in a multi-root workspace, a compound member naming another
 /// folder resolves its program and `preLaunchTask` in that folder, and a
 /// parked JS launch keeps the workspace folder it was resolved against even if
@@ -2419,6 +2533,7 @@ fn multi_root_parked_launches_keep_their_folder_for_compounds_and_js() {
     .unwrap();
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let root = app.active_workspace_root();
     let cfg = configs::parse_launch_json(
         r#"{ "configurations": [
@@ -2445,6 +2560,70 @@ fn multi_root_parked_launches_keep_their_folder_for_compounds_and_js() {
         serde_json::json!(root.to_string_lossy()),
         "the launch carries the root the config was resolved against"
     );
+}
+
+/// A launch waits for the transitive input, then the prerequisite and
+/// finally the root command. Editor changes while it waits must not change
+/// what it runs, and a stopped launch cannot be revived by a late mark.
+#[test]
+fn chained_launch_freezes_editor_state_and_prompts_for_dependency_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let vscode = root.join(".vscode");
+    std::fs::create_dir(&vscode).unwrap();
+    let source = root.join("app.py");
+    std::fs::write(&source, "one\ntwo\n").unwrap();
+    std::fs::write(
+        vscode.join("tasks.json"),
+        r#"{
+        "inputs":[{"id":"mode","type":"promptString","description":"Build mode"}],
+        "tasks":[
+            {"label":"prepare","command":"echo ${input:mode}"},
+            {"label":"before","dependsOn":"prepare","command":"echo ${relativeFile} ${lineNumber}"}
+        ]
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        vscode.join("launch.json"),
+        r#"[{
+        "name":"Run after build","type":"debugpy","program":"${file}","preLaunchTask":"before"
+    }]"#,
+    )
+    .unwrap();
+    let mut app = App::new(root).unwrap();
+    assert!(app.open_file_at_launch(&source));
+    app.editor.cursor_row = 1;
+    launch_named_1424(&mut app, "Run after build");
+    assert_eq!(app.input_prompt.as_ref().unwrap().title, "Build mode");
+    assert!(app.pending_task_chains.is_empty());
+    app.input_prompt.as_mut().unwrap().value = String::from("fast");
+    app.submit_input_prompt();
+    assert!(app.input_prompt.is_none());
+    assert!(app.pending_debug_launch.is_none());
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.editor.cursor_row = 0;
+    let pane = app
+        .terminals
+        .iter()
+        .find(|t| t.label() == "Task: prepare")
+        .unwrap()
+        .uid();
+    assert!(app.settle_task_chains(&[(pane, String::from("echo fast"), Some(0))], &[], &[]));
+    let wait = app
+        .pending_debug_launch
+        .as_ref()
+        .expect("root starts after prepare");
+    assert_eq!(wait.command, "echo app.py 2");
+    assert!(app.pending_task_chains.is_empty());
+
+    launch_named_1424(&mut app, "Run after build");
+    app.input_prompt.as_mut().unwrap().value = String::from("other");
+    app.submit_input_prompt();
+    assert_eq!(app.pending_task_chains.len(), 1);
+    app.debug_stop_by_user();
+    assert!(app.pending_task_chains.is_empty());
+    assert!(app.pending_debug_launch.is_none());
 }
 
 /// #1424: a launch.json `inputs` workspace. "Run with args" uses
@@ -2815,6 +2994,146 @@ fn raised_exceptions_toggle_adapts_to_adapter_filters_before_and_after_init() {
         vec![String::from("cpp_throw"), String::from("objc_throw")]
     );
     app.debug_stop();
+}
+
+/// #975: Alt+F9 works before any debug session starts, persists per workspace,
+/// carries into every new session during configuration, and BREAKPOINTS lists
+/// checkable exception filters both at rest and for the active adapter.
+#[test]
+fn raised_exceptions_can_be_toggled_before_session_persists_and_shows_in_breakpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("sessions");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.session_dir = Some(store.clone());
+
+    // 1. Before any session: Alt+F9 arms raised exceptions instead of refusing,
+    //    persists to disk, and reflects in the idle BREAKPOINTS checkboxes.
+    app.debug_toggle_raised_exceptions();
+    assert_eq!(app.status, "Breaking on raised exceptions (and uncaught)");
+    assert_eq!(app.debug.exception_prefs.raised, Some(true));
+    app.set_sidebar_view(SidebarView::RunDebug);
+    let term = draw_terminal(&mut app, 112, 36);
+    let (x, y) = find_painted(&term, "Uncaught Exceptions", 0..112).expect("idle checkbox");
+    left_click(&mut app, x, y);
+    assert_eq!(app.debug.exception_prefs.uncaught, Some(false));
+    assert_eq!(app.debug.exception_prefs.raised, Some(true));
+    left_click(&mut app, x, y);
+    assert_eq!(app.debug.exception_prefs.uncaught, Some(true));
+    app.save_session_for_next_launch().unwrap();
+    assert!(
+        app.run_debug
+            .exception_filters
+            .iter()
+            .any(|f| f.id == "raised" && f.enabled),
+        "idle BREAKPOINTS must show Raised Exceptions checked"
+    );
+
+    // 2. A fresh App loading the same workspace store restores the choice and
+    //    applies it to a new debugpy session during `initialize` -> `initialized`.
+    let mut app2 = App::new(tmp.path().to_path_buf()).unwrap();
+    app2.session_dir = Some(store.clone());
+    // Launch before the background read has been polled, as a fast F5 can do.
+    app2.read_saved_session(false);
+    app2.adopt_debug_session(
+        "Python",
+        stub_emitting(&[
+            r#"{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"exceptionBreakpointFilters":[{"filter":"raised","label":"Raised Exceptions"},{"filter":"uncaught","label":"Uncaught Exceptions","default":true},{"filter":"userUnhandled","label":"User Uncaught Exceptions"}]}}"#,
+        ]),
+        LaunchSlot::Replace,
+    );
+    poll_until(&mut app2, |a| {
+        a.debug
+            .sessions
+            .focused()
+            .is_some_and(|s| !s.capabilities.is_null())
+    });
+    let filters = app2
+        .debug
+        .sessions
+        .focused()
+        .unwrap()
+        .exception_filters
+        .clone();
+    assert!(
+        filters.contains(&String::from("raised")) && filters.contains(&String::from("uncaught")),
+        "new session must inherit saved raised+uncaught filters: {filters:?}"
+    );
+    // BREAKPOINTS lists the adapter's real filters (including userUnhandled).
+    app2.sync_breakpoint_list();
+    assert_eq!(app2.run_debug.exception_filters.len(), 3);
+    assert!(
+        app2.run_debug
+            .exception_filters
+            .iter()
+            .any(|f| f.id == "userUnhandled" && !f.enabled)
+    );
+    // Clicking/toggling `userUnhandled` updates the live session and persists.
+    app2.set_sidebar_view(SidebarView::RunDebug);
+    app2.focus_pane(Pane::Tree);
+    app2.refresh_debug_panel();
+    draw(&mut app2, 120, 40);
+    use crate::widgets::run_debug::DebugRowKind;
+    let index = app2.run_debug.debug_rows.iter().position(|row| {
+        matches!(&row.kind, DebugRowKind::ExceptionFilter { id, .. } if id == "userUnhandled")
+    }).expect("the adapter-specific filter");
+    let y = (0..40)
+        .find(|&y| app2.run_debug.debug_row_at(y) == Some(index))
+        .unwrap();
+    let x = app2.run_debug.last_area.x + 3;
+    left_click(&mut app2, x, y);
+    assert_eq!(app2.run_debug.row_cursor, Some(index));
+    press_in_run_debug(&mut app2, KeyCode::Char(' '));
+    assert!(
+        !app2
+            .debug
+            .sessions
+            .focused()
+            .unwrap()
+            .has_exception_filter("userUnhandled")
+    );
+    press_in_run_debug(&mut app2, KeyCode::Enter);
+    assert!(
+        app2.debug
+            .sessions
+            .focused()
+            .unwrap()
+            .has_exception_filter("userUnhandled")
+    );
+    app2.save_session_for_next_launch().unwrap();
+    let reloaded =
+        crate::session_state::SessionState::load(&app2.saved_session_path().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.exception_prefs.overrides.get("userUnhandled"),
+        Some(&true)
+    );
+
+    // 3. A second session (run 2) STILL inherits `raised` + `userUnhandled`.
+    app2.adopt_debug_session(
+        "Python 2",
+        stub_emitting(&[
+            r#"{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"exceptionBreakpointFilters":[{"filter":"raised","label":"Raised Exceptions"},{"filter":"uncaught","label":"Uncaught Exceptions","default":true},{"filter":"userUnhandled","label":"User Uncaught Exceptions"}]}}"#,
+        ]),
+        LaunchSlot::Replace,
+    );
+    poll_until(&mut app2, |a| {
+        a.debug
+            .sessions
+            .focused()
+            .is_some_and(|s| !s.capabilities.is_null())
+    });
+    let run2 = app2
+        .debug
+        .sessions
+        .focused()
+        .unwrap()
+        .exception_filters
+        .clone();
+    assert!(
+        run2.contains(&String::from("raised"))
+            && run2.contains(&String::from("uncaught"))
+            && run2.contains(&String::from("userUnhandled")),
+        "run 2 must preserve all saved exception filters: {run2:?}"
+    );
 }
 
 /// #1421: expensive scopes start collapsed and toggle open/closed on click,
@@ -4560,7 +4879,10 @@ fn breakpoints_list_orders_jumps_removes_and_handles_burst_clicks() {
         app.editor.breakpoints[&a].contains(&1),
         "only that one goes"
     );
-    assert!(!app.editor.breakpoint_conditions[&a].contains_key(&3));
+    assert!(
+        !app.editor.breakpoint_conditions.contains_key(&a),
+        "removing the last condition also removes its empty map"
+    );
     assert_eq!(app.run_debug.breakpoints.len(), 2, "the list follows");
 
     // Two `✕` clicks in one burst remove the two drawn rows, not a shifted row.
@@ -4600,9 +4922,7 @@ fn resolved_attach(json: &str) -> crate::dap::configs::ResolvedConfig {
         .expect("one config");
     let ctx = crate::dap::configs::SubstCtx {
         workspace_folder: tmp.path().to_path_buf(),
-        file: None,
-        inputs: Default::default(),
-        folders: Vec::new(),
+        ..Default::default()
     };
     crate::dap::configs::resolve(&cfg, &ctx).expect("resolves")
 }
@@ -5532,7 +5852,8 @@ fn f5_names_a_project_python_older_than_3_14() {
 }
 
 /// Run a minimal pytest module against the active file. Put the stop inside
-/// the user's test because debugpy can exclude site-packages under justMyCode.
+/// the user's test because debugpy can exclude site-packages under justMyCode. The
+/// breakpoint is restored from a closed tab (#1049).
 fn debug_pytest_prefix(select_external: bool) -> String {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
@@ -5550,24 +5871,33 @@ fn debug_pytest_prefix(select_external: bool) -> String {
     let pytest = site.join("pytest");
     std::fs::create_dir_all(&pytest).unwrap();
     std::fs::write(pytest.join("__init__.py"), "").unwrap();
+    let main = pytest.join("__main__.py");
+    // justMyCode skips the venv's site-packages. Stop in the user's
+    // project, exactly where a real test or one of its helpers lives.
     std::fs::write(
-        pytest.join("__main__.py"),
-        "import runpy\nrunpy.run_path('svc/test_app.py')['test_prefix']()\n",
+        &main,
+        "import runpy\nrunpy.run_path('svc/check_prefix.py')\n",
     )
     .unwrap();
+    let helper = svc.join("check_prefix.py");
+    std::fs::write(&helper, "import sys\nprefix = sys.prefix\nprint(prefix)\n").unwrap();
     let test = svc.join("test_app.py");
-    std::fs::write(
-        &test,
-        "def test_prefix():\n    import sys\n    prefix = sys.prefix\n    print(prefix)\n",
-    )
-    .unwrap();
+    std::fs::write(&test, "def test_prefix():\n    assert True\n").unwrap();
+    let mut initial = App::new(root.clone()).unwrap();
+    initial.editor.open_pinned(&helper).unwrap();
+    initial.debug_toggle_breakpoint_line(3);
+    initial.editor.close_tab(0);
+    initial.settle_bookmarks();
+    let state = initial.capture_session_state();
+    drop(initial);
     let mut app = App::new(root.clone()).unwrap();
     if select_external {
         crate::python_env::set_workspace_explicit(&root, Some(external.join("bin/python")));
     }
+    let _ = app.apply_session_state(&state);
     app.editor.open(&test).unwrap();
     app.editor.cursor_row = 1;
-    app.editor.breakpoints.entry(test).or_default().insert(4);
+    assert!(!app.editor.breakpoints.contains_key(&helper));
     app.debug_test_at_cursor();
     let prefix = debug_until_local(&mut app, "prefix", 90);
     let status = app.status.clone();
@@ -6883,6 +7213,7 @@ fn debugger_setup_parked_launch_dropped_by_stop_debug_test_and_workspace_switch(
     assert_eq!(app.parked_setup_launches(), 1);
     let other = tempfile::tempdir().unwrap();
     app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
     assert_eq!(app.parked_setup_launches(), 0);
 }
 
@@ -7247,6 +7578,259 @@ fn run_without_debugging_follows_selected_config_and_falls_back_to_active_file()
     assert_eq!(app.status, "Run ended");
 }
 
+/// #1032: a DAP `runInTerminal` reverse request spawns the debuggee in a new
+/// focused croft terminal pane with the requested cwd/env, replies with its
+/// `processId`, and accepts interactive stdin typed into that terminal.
+#[test]
+fn dap_run_in_terminal_spawns_interactive_terminal_and_replies_with_pid() {
+    let tmp = tempfile::tempdir().unwrap();
+    use crate::test_budget::await_spawned;
+    use std::time::Duration;
+    let reply_path = tmp.path().join("dap-reply.log");
+    std::fs::write(tmp.path().join("marker"), "HERE").unwrap();
+    let req_json = serde_json::json!({
+        "seq": 9,
+        "type": "request",
+        "command": "runInTerminal",
+        "arguments": {
+            "kind": "integrated",
+            "title": "Ask Debug",
+            "cwd": tmp.path().to_string_lossy(),
+            "args": [
+                "/bin/sh",
+                "-c",
+                r#"IFS= read -r name; printf 'GOT:%s:%s:%s:%s\n' "$GREETING" "$name" "$(cat marker)" "${HOME-unset}""#
+            ],
+            "env": { "GREETING": "HELLO", "HOME": null }
+        }
+    })
+    .to_string();
+    // A fake adapter records all replies in its own working directory.
+    let script = format!(
+        "printf 'Content-Length: %d\\r\\n\\r\\n%s' {} '{}'; cat > dap-reply.log",
+        req_json.len(),
+        req_json.replace('\'', "'\\''"),
+    );
+    for (background, switch_mid_poll) in [(false, false), (true, false), (true, true)] {
+        let session = crate::dap::session::DapSession::launch_with(
+            "sh",
+            &[String::from("-c"), script.clone()],
+            tmp.path(),
+            serde_json::json!({"type": "request", "command": "launch", "arguments": {"console":"integratedTerminal"}}),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("fake adapter spawns");
+
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let initial_terms = app.terminals.len();
+        app.set_bottom_panel_tab(BottomPanelTab::Problems);
+        let initial_focus = app.focus;
+        app.debug.sessions.push("Ask", session);
+        if background {
+            app.debug.sessions.push("Other", stub_member(false));
+            app.debug.sessions.focus(usize::from(!switch_mid_poll));
+        }
+        if switch_mid_poll {
+            // The second member stopped just as Ask requested a terminal.
+            let mut events = Vec::new();
+            await_spawned(Duration::from_millis(750), "a terminal request", || {
+                events.extend(app.debug.sessions.focused_mut().unwrap().poll());
+                !events.is_empty()
+            });
+            app.refocus_debug_session(1, &mut events);
+            assert_eq!(app.terminals.len(), initial_terms + 1);
+        } else {
+            await_spawned(
+                Duration::from_millis(750),
+                "the debug terminal to open",
+                || {
+                    app.poll_dap();
+                    app.terminals.len() > initial_terms
+                },
+            );
+        }
+        if background {
+            assert!(app.focus == initial_focus);
+            assert_eq!(app.bottom_panel_tab, BottomPanelTab::Problems);
+            assert_eq!(app.debug.sessions.focused_name(), Some("Other"));
+        } else {
+            assert!(app.focus == Pane::Terminal);
+            assert!(app.show_terminal);
+            assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+            assert_eq!(app.active_terminal, initial_terms);
+        }
+        let term = &mut app.terminals[initial_terms];
+        term.write_input(b"croft\r");
+        await_spawned(
+            Duration::from_millis(750),
+            "the debuggee to read stdin",
+            || term.visible_text().contains("GOT:HELLO:croft:HERE:unset"),
+        );
+        await_spawned(
+            Duration::from_millis(500),
+            "the adapter to receive the PID",
+            || {
+                std::fs::read_to_string(&reply_path)
+                    .unwrap_or_default()
+                    .contains("\"processId\"")
+            },
+        );
+        let reply = std::fs::read_to_string(&reply_path).unwrap();
+        assert!(reply.contains("\"request_seq\":9"), "{reply}");
+        assert!(reply.contains("\"success\":true"), "{reply}");
+        assert!(reply.contains("\"command\":\"runInTerminal\""), "{reply}");
+        app.debug_stop();
+        std::fs::remove_file(&reply_path).unwrap();
+    }
+}
+
+/// #1032: a program whose adapter did not end it after Stop, as when its
+/// connection broke, is ended by croft once the grace period is over.
+#[test]
+fn stopping_ends_a_terminal_program_its_adapter_left_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut open = |label: &str| {
+        let term =
+            PtyTerminal::new_running_with_env("cat", &[], tmp.path(), &[], Some(label.to_string()))
+                .unwrap();
+        let uid = term.uid();
+        app.terminals.push(term);
+        uid
+    };
+    let (debugged, other) = (open("debugged"), open("other"));
+    let mut session = stub_member(false);
+    session.terminal_panes.push(debugged);
+    app.debug.sessions.push("Ask", session);
+    app.debug_stop();
+    let exited = |app: &mut App, uid: u64| {
+        let term = app.terminals.iter_mut().find(|t| t.uid() == uid).unwrap();
+        term.poll_exit();
+        term.has_exited()
+    };
+    let now = std::time::Instant::now();
+    app.end_leftover_terminals(now);
+    assert!(!exited(&mut app, debugged), "the adapter gets its time");
+    app.end_leftover_terminals(now + crate::app::debugger::TERMINAL_END_GRACE);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(750),
+        "the program to be ended",
+        || exited(&mut app, debugged),
+    );
+    assert!(!exited(&mut app, other), "no other pane is touched");
+
+    // The same when the adapter ends the session itself, for a member in the
+    // background too, and in a pane closed meanwhile (Undo Close holds it).
+    for background in [false, true] {
+        let mut ended = stub_emitting(&[r#"{"seq":1,"type":"event","event":"terminated"}"#]);
+        let left = app.terminals.pop().unwrap();
+        ended.terminal_panes.push(left.uid());
+        app.closed_terminals.push(crate::app::ClosedTerminal {
+            term: left,
+            idx: 0,
+            closed_at: std::time::Instant::now(),
+        });
+        app.debug.sessions.push("Ends", ended);
+        if background {
+            app.debug.sessions.push("Runs", stub_member(false));
+            app.debug.sessions.focus(1);
+        }
+        let members = app.debug.sessions.len();
+        poll_until(&mut app, |a| a.debug.sessions.len() < members);
+        app.end_leftover_terminals(
+            std::time::Instant::now() + crate::app::debugger::TERMINAL_END_GRACE,
+        );
+        let term = &mut app.closed_terminals.last_mut().unwrap().term;
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_millis(750),
+            "the program in the closed pane to be ended",
+            || {
+                term.poll_exit();
+                term.has_exited()
+            },
+        );
+    }
+}
+
+/// #1032: a compound's later members add their terminals without taking the
+/// keyboard from the member the debugger shows.
+#[test]
+fn a_background_members_terminal_leaves_the_focused_one_active() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let term = |label: &str| {
+        PtyTerminal::new_running_with_env("cat", &[], tmp.path(), &[], Some(label.to_string()))
+            .unwrap()
+    };
+    let before = app.terminals.len();
+    app.show_debug_terminal(term("first"), true);
+    let shown = app.active_terminal;
+    assert!(app.focus == Pane::Terminal);
+    app.show_debug_terminal(term("second"), false);
+    assert_eq!(app.terminals.len(), before + 2);
+    assert_eq!(app.active_terminal, shown);
+    assert!(app.focus == Pane::Terminal);
+}
+
+/// The macOS system adapter can launch a target but fail to attach to
+/// its own terminal launcher. Its dedicated PTY must outlive setup, get
+/// keyboard focus and close when the target exits (#1032).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires lldb-dap (Xcode Command Line Tools) + cc"]
+fn lldb_terminal_launch_reads_stdin_and_closes_the_pane_on_exit() {
+    use crate::test_budget::await_spawned;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("ask.c"),
+        r#"#include <stdio.h>
+int main(void) {
+    char name[64];
+    fprintf(stderr, "Enter name: ");
+    if (!fgets(name, sizeof(name), stdin)) return 1;
+    printf("Hello %s", name);
+    return 0;
+}"#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("cc")
+            .args(["-g", "ask.c", "-o", "ask"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir(root.join(".vscode")).unwrap();
+    std::fs::write(root.join(".vscode/launch.json"),
+        r#"{"configurations":[{"name":"Ask","type":"lldb","program":"${workspaceFolder}/ask","terminal":"integrated"}]}"#).unwrap();
+    let mut app = App::new(root).unwrap();
+    pick_debug_row(&mut app, "Ask");
+    assert!(app.focus == Pane::Terminal, "{}", app.status);
+    let pane = app.active_terminal;
+    await_spawned(Duration::from_secs(6), "LLDB's input prompt", || {
+        app.poll_dap();
+        app.terminals[pane].visible_text().contains("Enter name:")
+    });
+    app.terminals[pane].write_input(b"Grace Hopper\r");
+    await_spawned(
+        Duration::from_secs(6),
+        "the end of the LLDB session and terminal",
+        || {
+            app.poll_dap();
+            app.terminals[pane].poll_exit();
+            app.debug.sessions.is_empty() && app.terminals[pane].has_exited()
+        },
+    );
+    assert!(
+        app.terminals[pane]
+            .visible_text()
+            .contains("Hello Grace Hopper")
+    );
+}
+
 /// #1031: stopping in another file (Step Into, breakpoint, exception) opens it
 /// (reusing any open tab across groups, otherwise the preview slot), centers
 /// the stopped line, sets the stop arrow, lets the user switch tabs without
@@ -7567,6 +8151,7 @@ fn a_rust_lldb_launch_keeps_its_folder_while_it_waits_for_formatters() {
     let other = other_tmp.path().canonicalize().unwrap();
     std::fs::write(other.join("notes.txt"), "notes\n").unwrap();
     app.add_workspace_folder(other.clone());
+    app.settle_workspace_load();
 
     launch_named_1424(&mut app, "Rs");
     if lldb_dap_path().is_none() {

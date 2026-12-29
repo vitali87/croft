@@ -1483,6 +1483,11 @@ commands! {
         title: "Extensions: Compare with VS Code",
         hint: "",
     }
+    UpdateExtensions {
+        id: "update_extensions",
+        title: "Extensions: Update All",
+        hint: "Cmd+K Cmd+Shift+X",
+    }
     ShowTesting {
         id: "show_testing",
         title: "View: Show Testing",
@@ -3084,6 +3089,27 @@ commands! {
         id: "debug_run_without_debugging",
         title: "Debug: Run Without Debugging",
         hint: "Alt+F5",
+    }
+    /// File: Open File… (#1498): open any file by filesystem path with
+    /// directory completion.
+    OpenFile {
+        id: "open_file",
+        title: "File: Open File\u{2026}",
+        hint: "Cmd+K Cmd+O",
+    }
+    /// File: Open Folder… (#1498): switch the workspace root to any folder by
+    /// filesystem path with directory completion.
+    OpenFolder {
+        id: "open_folder",
+        title: "File: Open Folder\u{2026}",
+        hint: "Cmd+K Cmd+Shift+O",
+    }
+    /// File: Open Recent… (#1498): switch to a recently opened workspace
+    /// folder or file (`Ctrl+R` outside Explorer, Terminal, Search, and Vim).
+    OpenRecent {
+        id: "open_recent",
+        title: "File: Open Recent\u{2026}",
+        hint: "Ctrl+R",
     }
 }
 

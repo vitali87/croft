@@ -221,6 +221,8 @@ fn linux_keys(hint: &str) -> Vec<Result<Vec<KeyEvent>, String>> {
 fn unpressed_f1_row(group: &str, hint: &str) -> Option<&'static str> {
     if group.starts_with("Editor: vim mode") {
         Some("vim mode's keys (a capital means Shift there); the ledger has no vim context")
+    } else if group == "If a shortcut does something else" {
+        Some("what to do about a shortcut, not one")
     } else if hint.contains("lick") || hint.contains("Drag") {
         Some("a mouse gesture")
     } else if matches!(hint, "Type" | "Any key") {
@@ -1461,7 +1463,7 @@ struct Built {
     seen: Seen,
     /// The shell App::new started, which the quiet child replaced.
     shell: PtyTerminal,
-    _cache: crate::session_state::CacheDirForThisTestThread,
+    _cache: crate::paths::CacheDirForThisTestThread,
     _tmp: tempfile::TempDir,
 }
 
@@ -1488,18 +1490,20 @@ fn build(ctx: &Context) -> Built {
         repository(&root);
     }
     // croft's cache (scrollback dumps, sessions) goes beside it, not home.
-    let cache = crate::session_state::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
+    let cache = crate::paths::CacheDirForThisTestThread::set(&tmp.path().join("cache"));
     let mut app = App::new(root.clone()).unwrap();
     super::golden::without_user_files(&mut app, &tmp.path().join("config"));
     app.lsp.manager = None;
     app.session.is_remote = false;
     app.selected_debug_config = Some(String::from("Ledger"));
-    let quiet = PtyTerminal::new_running(
+    let mut quiet = PtyTerminal::new_running(
         "/bin/sh",
         &[String::from("-c"), String::from("exec sleep 600")],
         &root,
     )
     .unwrap();
+    // It stands in for the shell, so a new root still types its `cd`.
+    quiet.act_as_shell_for_test();
     let shell = std::mem::replace(&mut app.terminals[0], quiet);
     app.clipboard_reader = || Some(String::from("CLIP"));
     crate::clipboard::test_clip::mock_write("CLIP");

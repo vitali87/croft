@@ -3289,6 +3289,7 @@ fn workspace_undo_leaves_explorer_moves_and_removed_folders_alone() {
     std::fs::write(root.join("util.py"), "").unwrap();
     let mut app = App::new(root.clone()).unwrap();
     app.add_workspace_folder(other.clone());
+    app.settle_workspace_load();
     let edit = |path: &Path, name: &str| {
         let edits = vec![TextSpanEdit {
             start: (0, 7),
@@ -4254,7 +4255,7 @@ fn source_actions_keep_language_policy_and_drop_late_or_stale_replies() {
     {
         return;
     }
-    let (mapped, unmapped, _) = crate::import_vscode::map_settings(json!({
+    let (mapped, unmapped, _) = crate::vscode_settings::map_settings(json!({
         "editor.codeActionsOnSave":{"source.fixAll":"always", "source.organizeImports":true},
         "[python]":{"editor.codeActionsOnSave":{"source.fixAll":"never", "source.addMissingImports":"always"}}
     }).as_object().unwrap());
@@ -5898,6 +5899,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     );
 
     app.change_workspace_root(b.path().to_path_buf());
+    app.settle_workspace_load();
 
     assert!(
         app.list_picker
@@ -5961,6 +5963,7 @@ fn a_reroot_during_a_source_build_leaves_the_servers_stopped() {
     assert!(app.lsp.manager.is_none());
 
     app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
     assert!(
         app.lsp.manager.is_none(),
         "a re-root started the servers while the build still runs"

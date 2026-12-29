@@ -21,11 +21,13 @@ use crate::icons::for_outline_kind;
 use crate::lsp::manager::WorkspaceSymbolItem;
 use crate::widgets::file_finder::fuzzy_score;
 use crate::widgets::picker_colours;
-use crate::widgets::picker_query;
+use crate::widgets::picker_query::{self, QueryField};
 
 pub struct WorkspaceSymbolPicker {
     pub query: String,
     pub cursor: usize,
+    /// Where the query's selection started; it runs to `cursor` (#3283).
+    pub anchor: Option<usize>,
     /// The workspace root, for rendering result paths relative to it.
     pub root: PathBuf,
     pub results: Vec<WorkspaceSymbolItem>,
@@ -40,11 +42,18 @@ pub struct WorkspaceSymbolPicker {
     pub last_rect: Rect,
 }
 
+impl QueryField for WorkspaceSymbolPicker {
+    fn field(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
+        (&mut self.query, &mut self.cursor, &mut self.anchor)
+    }
+}
+
 impl WorkspaceSymbolPicker {
     pub fn new(root: PathBuf, initial_query: &str) -> Self {
         Self {
             query: initial_query.to_string(),
             cursor: initial_query.chars().count(),
+            anchor: None,
             root,
             results: Vec::new(),
             selected: 0,
@@ -73,34 +82,6 @@ impl WorkspaceSymbolPicker {
     /// The selected row's jump target.
     pub fn selected_item(&self) -> Option<&WorkspaceSymbolItem> {
         self.results.get(self.selected)
-    }
-
-    pub fn push_char(&mut self, c: char) {
-        picker_query::insert(&mut self.query, &mut self.cursor, c);
-    }
-
-    pub fn pop_char(&mut self) {
-        picker_query::backspace(&mut self.query, &mut self.cursor);
-    }
-
-    pub fn delete_char(&mut self) {
-        picker_query::delete(&mut self.query, self.cursor);
-    }
-
-    pub fn move_cursor_left(&mut self) {
-        picker_query::left(&mut self.cursor);
-    }
-
-    pub fn move_cursor_right(&mut self) {
-        picker_query::right(&self.query, &mut self.cursor);
-    }
-
-    pub fn move_cursor_home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_cursor_end(&mut self) {
-        picker_query::end(&self.query, &mut self.cursor);
     }
 
     pub fn select_next(&mut self) {
@@ -368,24 +349,8 @@ pub fn render_workspace_symbols(
         return;
     }
 
-    let query_style = Style::default()
-        .fg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::BOLD);
-    let caret_style = Style::default()
-        .fg(theme.ui(picker_colours::BODY))
-        .bg(theme.ui(picker_colours::TEXT))
-        .add_modifier(Modifier::SLOW_BLINK);
-    let cursor = picker.cursor.min(picker.query.chars().count());
-    let before: String = picker.query.chars().take(cursor).collect();
-    let at: String = picker.query.chars().skip(cursor).take(1).collect();
-    let after: String = picker.query.chars().skip(cursor + 1).collect();
-    let caret_glyph = if at.is_empty() { String::from(" ") } else { at };
-    let prompt_line = Line::from(vec![
-        Span::styled("# ", Style::default().fg(theme.ui(picker_colours::PROMPT))),
-        Span::styled(before, query_style),
-        Span::styled(caret_glyph, caret_style),
-        Span::styled(after, query_style),
-    ]);
+    let prompt_line =
+        picker_query::prompt("# ", &picker.query, picker.cursor, picker.anchor, theme);
     Widget::render(
         Paragraph::new(prompt_line),
         Rect {

@@ -73,7 +73,7 @@ impl LspManager {
         user_sources: &[&str],
         disabled: &std::collections::BTreeSet<String>,
     ) -> Vec<&'static str> {
-        crate::lsp::languages::reload_with_user_sources(user_sources);
+        crate::ext_manifest::languages::reload_with_user_sources(user_sources);
         let registry = ServerRegistry::with_user_extensions_filtered(user_sources, disabled);
         let registered = registered_servers_of(&registry);
         let server_languages = registry.server_languages();
@@ -359,6 +359,9 @@ impl WorkerState {
             let Some(clients) = self.clients.remove(&key) else {
                 continue;
             };
+            let Some(clients) = self.recover_framework_servers(&key, clients).await else {
+                continue;
+            };
             let names: Vec<&str> = clients.iter().map(|c| c.name.as_str()).collect();
             // A server that never came up is not one the restart lost; a set
             // still short from the last restart keeps what it is missing.
@@ -448,6 +451,80 @@ impl WorkerState {
         }
     }
 
+    /// A framework server only adds to the others, so one that exited is
+    /// started again by itself while they keep running (#2276). Puts the
+    /// servers of `key` back and returns `None` when that is all there was to
+    /// do; gives `clients` back when the set has to be restarted.
+    async fn recover_framework_servers(
+        &mut self,
+        key: &ClientKey,
+        clients: Vec<ManagedClient>,
+    ) -> Option<Vec<ManagedClient>> {
+        let exited =
+            |c: &ManagedClient| c.client.try_lock().is_ok_and(|client| client.has_exited());
+        let (gone, alive): (Vec<_>, Vec<_>) = clients.into_iter().partition(exited);
+        if gone.is_empty()
+            || alive.is_empty()
+            || gone.iter().any(|c| !c.additive)
+            || self.restarts.incomplete.contains_key(key)
+        {
+            return Some(alive.into_iter().chain(gone).collect());
+        }
+        self.clients.insert(key.clone(), alive);
+        let now = std::time::Instant::now();
+        let mut again = false;
+        for managed in &gone {
+            managed.withdraw_workspace_diagnostics(&self.diagnostics_tx, &self.workspace_report_tx);
+            for (path, _) in self.docs.iter().filter(|(_, d)| d.client_key() == *key) {
+                for pulled in [false, true] {
+                    let _ = self.diagnostics_tx.send_to_ui(DiagnosticsUpdate {
+                        path: path.clone(),
+                        server: managed.name.clone(),
+                        diagnostics: Vec::new(),
+                        pulled,
+                    });
+                }
+                if let Ok(mut support) = self.capability_support.lock() {
+                    let support = &mut *support;
+                    for lists in [&mut support.document_servers, &mut support.document_clients] {
+                        if let Some(names) = lists.get_mut(path) {
+                            names.retain(|n| n != &managed.name);
+                        }
+                    }
+                }
+            }
+            let attempts = self
+                .restarts
+                .framework_attempts
+                .entry((key.clone(), managed.name.clone()))
+                .or_default();
+            attempts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+            if attempts.len() < MAX_RESTARTS {
+                attempts.push(now);
+                again = true;
+                log_file::log(&format!(
+                    "lsp restart: {} stopped; restarting for {}",
+                    managed.name,
+                    key.1.display()
+                ));
+            } else {
+                self.restarts
+                    .framework_gave_up
+                    .insert((key.clone(), managed.name.clone()));
+                self.report_gave_up(&format!(
+                    "{} stopped {MAX_RESTARTS} times in 10 minutes; leaving it off until the language servers restart",
+                    managed.name
+                ));
+            }
+        }
+        self.publish_capabilities_for_key(key);
+        self.publish_running_servers();
+        if again {
+            self.probe_installed_servers(key.0).await;
+        }
+        None
+    }
+
     /// Restart the servers serving `path` at the user's request (#1621): the
     /// (language, root) its document was opened under, else the one its last
     /// language and project root would open it under, so the servers of
@@ -459,8 +536,7 @@ impl WorkerState {
             None => self
                 .last_language(path)
                 .map(|lang| {
-                    let root =
-                        project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
+                    let root = self.project_root_for(path, lang);
                     self.client_key(lang, &root)
                 })
                 .filter(|key| self.clients.contains_key(key))
@@ -586,6 +662,10 @@ impl WorkerState {
         self.restarts.gave_up.remove(key);
         self.restarts.unanswered.retain(|(k, _)| k != key);
         self.restarts.attempts.remove(key);
+        self.restarts
+            .framework_attempts
+            .retain(|(k, _), _| k != key);
+        self.restarts.framework_gave_up.retain(|(k, _)| k != key);
         self.publish_running_servers();
         names
     }
@@ -607,13 +687,12 @@ impl WorkerState {
                 // An extension can claim an existing filename or shebang.
                 // Only a manual choice takes priority over new associations.
                 let current = if doc.language_by_hand {
-                    crate::lsp::languages::resolve(doc.language.lsp_id())
+                    crate::ext_manifest::languages::resolve(doc.language.lsp_id())
                 } else {
                     path_and_first_line_to_language(path, Some(&doc.last_text))
                 };
                 current.map(|lang| {
-                    let root =
-                        project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
+                    let root = self.project_root_for(path, lang);
                     (lang, self.registry.server_language(lang), root)
                 }) != Some((doc.language, doc.server_language, doc.project_root.clone()))
             })
@@ -627,6 +706,7 @@ impl WorkerState {
             .keys()
             .filter(|(lang, _)| {
                 old.for_language(*lang) != self.registry.for_language(*lang)
+                    || self.registry.activation_changed(&old, *lang)
                     || self.registry.server_language(*lang) != *lang
             })
             .cloned()
@@ -660,11 +740,11 @@ impl WorkerState {
     async fn spawn_resolved_clients(
         &self,
         root: &Path,
-        resolved: Vec<(ServerConfig, Vec<PathBuf>)>,
+        resolved: Vec<(ServerConfig, Vec<PathBuf>, bool)>,
         init_timeout: std::time::Duration,
     ) -> (Vec<ManagedClient>, Vec<&'static str>) {
-        let outcomes =
-            futures::future::join_all(resolved.into_iter().map(|(config, extra_path)| {
+        let outcomes = futures::future::join_all(resolved.into_iter().map(
+            |(config, extra_path, additive)| {
                 let caps = build_client_capabilities();
                 let refresh = self.semantic_refresh.clone();
                 let inlay_refresh = self.inlay_refresh.clone();
@@ -686,13 +766,14 @@ impl WorkerState {
                         progress,
                     );
                     let result = tokio::time::timeout(init_timeout, spawn).await;
-                    (config, result)
+                    (config, additive, result)
                 }
-            }))
-            .await;
+            },
+        ))
+        .await;
         let mut spawned: Vec<ManagedClient> = Vec::new();
         let mut unanswered = Vec::new();
-        for (config, result) in outcomes {
+        for (config, additive, result) in outcomes {
             match result {
                 Err(_) => {
                     self.report_gave_up(&format!(
@@ -719,7 +800,10 @@ impl WorkerState {
                         support.supports_references,
                         support.supports_rename,
                     ));
-                    spawned.push(ManagedClient::new(config.name.to_string(), client, support));
+                    spawned.push(
+                        ManagedClient::new(config.name.to_string(), client, support)
+                            .with_additive(additive),
+                    );
                 }
                 Ok(Err(e)) => {
                     log_file::log(&format!("lsp[{}] spawn failed: {e}", config.name));
@@ -772,12 +856,20 @@ impl WorkerState {
             }
             // The server `request_completion` picks: the first that
             // completes.
-            match key_clients.iter().find(|c| c.supports_completion) {
-                Some(c) => support
-                    .completion_triggers
-                    .insert(key.clone(), c.completion_triggers.clone()),
-                None => support.completion_triggers.remove(key),
-            };
+            let mut triggers = String::new();
+            let all: Vec<&ManagedClient> = key_clients.iter().collect();
+            for client in select_clients(&all, |c| c.supports_completion) {
+                for ch in client.completion_triggers.chars() {
+                    if !triggers.contains(ch) {
+                        triggers.push(ch);
+                    }
+                }
+            }
+            if triggers.is_empty() {
+                support.completion_triggers.remove(key);
+            } else {
+                support.completion_triggers.insert(key.clone(), triggers);
+            }
             support.code_action.insert(lang, supports_code_action);
             support.call_hierarchy.insert(lang, supports_call_hierarchy);
             if key_clients.iter().any(|c| c.supports_inline_completion) {
@@ -840,27 +932,20 @@ impl WorkerState {
                 .flatten()
                 .map(|c| c.name.clone())
                 .collect();
-            let missing_configs: Vec<ServerConfig> = self
+            let owner = owning_workspace_root(&key.1, &self.workspace_root, &self.extra_roots);
+            let missing = self
                 .registry
-                .for_language(key.0)
-                .iter()
-                .filter(|c| !running_names.contains(c.name))
-                .filter(|c| self.eslint_allowed(c.name, &key.1))
-                .cloned()
-                .map(ServerConfig::with_user_args)
-                .collect();
-            if missing_configs.is_empty() {
-                continue;
-            }
-            let resolved: Vec<(ServerConfig, Vec<PathBuf>)> = futures::future::join_all(
-                missing_configs
-                    .iter()
-                    .map(|config| resolve_for_root(config, &key.1, false)),
-            )
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+                .configs_for_root_within(key.0, &key.1, owner)
+                .into_iter()
+                .filter(|(c, _)| {
+                    let gave_up = (key.clone(), c.name.to_string());
+                    !running_names.contains(c.name)
+                        && !self.restarts.framework_gave_up.contains(&gave_up)
+                        && self.eslint_allowed(c.name, &key.1)
+                })
+                .map(|(c, additive)| (c.with_user_args(), additive))
+                .collect::<Vec<_>>();
+            let resolved = resolve_active(&missing, &key.1, owner, false).await;
             if !resolved.is_empty() {
                 pending.push((key, resolved));
             }
@@ -914,7 +999,11 @@ impl WorkerState {
                 let Ok(uri) = Url::from_file_path(path) else {
                     continue;
                 };
-                for c in &spawned {
+                let admitted: Vec<&ManagedClient> = spawned
+                    .iter()
+                    .filter(|c| self.admits(c, path, &key))
+                    .collect();
+                for c in &admitted {
                     let mut client = c.client.lock().await;
                     if let Err(e) =
                         client.did_open(uri.clone(), language.lsp_id(), *version, text.clone())
@@ -922,8 +1011,12 @@ impl WorkerState {
                         log_file::log(&format!("lsp[{}] did_open failed: {e}", c.name));
                     }
                 }
-                let pulls =
-                    document_pull_targets(spawned.iter(), path, &uri, &self.capability_support);
+                let pulls = document_pull_targets(
+                    admitted.into_iter(),
+                    path,
+                    &uri,
+                    &self.capability_support,
+                );
                 spawn_document_pulls(
                     pulls,
                     self.diagnostics_tx.clone(),
@@ -948,24 +1041,17 @@ impl WorkerState {
                 self.restarts.incomplete.remove(&key);
             }
             self.publish_capabilities_for_key(&key);
-            if !open_docs.is_empty()
-                && let Some(clients) = self.clients.get(&key)
-            {
-                let reporting: Vec<String> = clients
-                    .iter()
-                    .filter(|c| !c.document_pull_stalled.load(Ordering::Relaxed))
-                    .map(|c| c.name.clone())
-                    .collect();
-                let open_on: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
-                if let Ok(mut support) = self.capability_support.lock() {
-                    for (path, _, _, _) in &open_docs {
-                        support
-                            .document_servers
-                            .insert(path.clone(), reporting.clone());
-                        support
-                            .document_clients
-                            .insert(path.clone(), open_on.clone());
-                    }
+            if let Ok(mut support) = self.capability_support.lock() {
+                for (path, _, _, _) in &open_docs {
+                    let clients = self.clients_for(path, &key).unwrap_or_default();
+                    let reporting = clients
+                        .iter()
+                        .filter(|c| !c.document_pull_stalled.load(Ordering::Relaxed))
+                        .map(|c| c.name.clone())
+                        .collect();
+                    let open_on = clients.iter().map(|c| c.name.clone()).collect();
+                    support.document_servers.insert(path.clone(), reporting);
+                    support.document_clients.insert(path.clone(), open_on);
                 }
             }
             if was_empty {
@@ -978,6 +1064,25 @@ impl WorkerState {
             self.diagnostic_refresh.store(true, Ordering::Relaxed);
             self.publish_running_servers();
         }
+    }
+
+    /// The servers of `key` that may be sent the document `path`.
+    pub(super) fn clients_for(&self, path: &Path, key: &ClientKey) -> Option<Vec<&ManagedClient>> {
+        let clients = self.clients.get(key)?;
+        Some(
+            clients
+                .iter()
+                .filter(|c| self.admits(c, path, key))
+                .collect(),
+        )
+    }
+
+    /// Whether `managed`, a server of `key`, may be sent the document `path`.
+    /// A file outside every workspace folder uses the servers of the primary
+    /// one, but a framework server was started for what that folder holds,
+    /// which says nothing about such a file (#2276).
+    fn admits(&self, managed: &ManagedClient, path: &Path, key: &ClientKey) -> bool {
+        path.starts_with(&key.1) || !self.registry.is_conditional(key.0, &managed.name)
     }
 
     pub(super) fn client_key(&self, lang: Language, root: &Path) -> ClientKey {
@@ -1036,30 +1141,24 @@ impl WorkerState {
             // its servers, and the `rustup` that resolves rust-analyzer,
             // while that frame is still being drawn.
             crate::startup_gate::wait_async().await;
-            let configs: Vec<ServerConfig> = self
+            let owner =
+                owning_workspace_root(root, &self.workspace_root, &self.extra_roots).to_path_buf();
+            let active_specs: Vec<(ServerConfig, bool)> = self
                 .registry
-                .for_language(server_lang)
-                .iter()
-                .filter(|c| self.eslint_allowed(c.name, root))
-                .filter(|c| !self.restarts.unanswered.contains(&(key.clone(), c.name)))
-                .cloned()
-                .map(ServerConfig::with_user_args)
+                .configs_for_root_within(server_lang, root, &owner)
+                .into_iter()
+                .filter(|(c, _)| self.eslint_allowed(c.name, root))
+                .filter(|(c, _)| !self.restarts.unanswered.contains(&(key.clone(), c.name)))
+                .map(|(cfg, additive)| (cfg.with_user_args(), additive))
                 .collect();
+            let configs: Vec<ServerConfig> = active_specs.iter().map(|(c, _)| c.clone()).collect();
             // Spawn every server for this root concurrently rather than awaiting
             // each in turn. The worker loop processes commands one at a time, so
             // a sequential spawn chain made the OpenDoc command (and the
             // semantic-token request queued right behind it) block on the SUM of
             // ty + basedpyright + ruff init handshakes. Concurrent spawn bounds
             // the cold-root stall to the SLOWEST single handshake instead.
-            let resolved: Vec<(ServerConfig, Vec<PathBuf>)> = futures::future::join_all(
-                configs
-                    .iter()
-                    .map(|config| resolve_for_root(config, root, first_attempt)),
-            )
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
+            let resolved = resolve_active(&active_specs, root, &owner, first_attempt).await;
             if first_attempt
                 && resolved.is_empty()
                 && let Some(note) = missing_servers_note(
@@ -1094,11 +1193,14 @@ impl WorkerState {
             }
             // A restart that lost a server which ran before it is retried as
             // a set by the next `restart_dead_servers` pass. One that never
-            // came up, never answered, or was intentionally excluded by ESLint
-            // approval/config gating, is not a reason to restart the others.
+            // came up, never answered, is intentionally excluded by ESLint
+            // approval/config gating, or only adds to the others (Angular,
+            // Tailwind CSS), is not a reason to restart the others.
             let respawn = respawn.map(|mut expected| {
                 expected.retain(|name| {
-                    self.eslint_allowed(name, root)
+                    active_specs
+                        .iter()
+                        .any(|(c, additive)| c.name == name && !additive)
                         && !self
                             .restarts
                             .unanswered
@@ -1127,6 +1229,20 @@ impl WorkerState {
         self.clients.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Project root for `path` of `lang`: the language's own `root_markers`
+    /// first, else (when the language declares no markers of its own, e.g. HTML
+    /// or CSS) the nearest ancestor matching a conditional server (Angular,
+    /// Tailwind CSS, #2276), else the owning workspace root.
+    pub(super) fn project_root_for(&self, path: &Path, lang: Language) -> PathBuf {
+        let owner = owning_workspace_root(path, &self.workspace_root, &self.extra_roots);
+        if !manifest_names(lang).is_empty() {
+            return project_root_within(path, lang, owner);
+        }
+        self.registry
+            .conditional_root_for(lang, path, owner)
+            .unwrap_or_else(|| owner.to_path_buf())
+    }
+
     /// The first server running for the open document `path` that `supports`
     /// a method, as its name and client. Re-probes first, so a server
     /// installed since the file was opened (e.g. the managed vtsls finishing
@@ -1140,13 +1256,37 @@ impl WorkerState {
         let doc = self.docs.get(path).ok_or(NoServer::Unknown)?;
         let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
-        self.clients
-            .get(&key)
+        self.clients_for(path, &key)
             .ok_or(NoServer::Unknown)?
             .iter()
             .find(|c| supports(c))
             .map(|c| (c.name.clone(), c.client.clone()))
             .ok_or(NoServer::Unsupported)
+    }
+
+    /// Every server running for `path` that should answer a request gated on
+    /// `supports`: the first non-additive (primary) server plus every running
+    /// `additive` server supporting it (#2276). Preserves first-registered-wins
+    /// for primary/fallback pairs (ty vs basedpyright) while letting framework
+    /// servers (Angular, Tailwind CSS) contribute alongside the base server.
+    pub(super) async fn pick_servers(
+        &mut self,
+        path: &Path,
+        supports: fn(&ManagedClient) -> bool,
+    ) -> Result<Vec<AskedServer>, NoServer> {
+        let doc = self.docs.get(path).ok_or(NoServer::Unknown)?;
+        let key = doc.client_key();
+        self.ensure_clients(key.0, &key.1).await;
+        let clients = self.clients_for(path, &key).ok_or(NoServer::Unknown)?;
+        let picked: Vec<AskedServer> = select_clients(&clients, supports)
+            .into_iter()
+            .map(AskedServer::of)
+            .collect();
+        if picked.is_empty() {
+            Err(NoServer::Unsupported)
+        } else {
+            Ok(picked)
+        }
     }
 
     /// Spawn (or begin provisioning) the servers for every language whose
@@ -1164,7 +1304,7 @@ impl WorkerState {
     /// per root (#1061).
     pub(super) async fn prewarm_root(&mut self, root: PathBuf) {
         let mut seen = HashSet::new();
-        for lang in crate::lsp::languages::languages_evident_in(&root) {
+        for lang in crate::ext_manifest::languages::languages_evident_in(&root) {
             let server_lang = self.registry.server_language(lang);
             if !seen.insert(server_lang) {
                 continue;
@@ -1180,6 +1320,113 @@ impl WorkerState {
             }
         }
     }
+}
+
+/// Initial startup and late installs obey the same activation rules,
+/// including scoped node_modules paths and each server's role.
+async fn resolve_active(
+    configs: &[(ServerConfig, bool)],
+    root: &Path,
+    owner: &Path,
+    first_attempt: bool,
+) -> Vec<(ServerConfig, Vec<PathBuf>, bool)> {
+    futures::future::join_all(configs.iter().map(|(config, additive)| async move {
+        resolve_for_root_in(config, root, owner, first_attempt)
+            .await
+            .map(|(cfg, extra)| (cfg, extra, *additive))
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// A server picked to answer a request, and whether it only adds to the
+/// answer of the primary one (#2276).
+pub(super) struct AskedServer {
+    pub(super) name: String,
+    client: Arc<TokioMutex<LspClient>>,
+    additive: bool,
+}
+
+impl AskedServer {
+    pub(super) fn of(managed: &ManagedClient) -> Self {
+        Self {
+            name: managed.name.clone(),
+            client: managed.client.clone(),
+            additive: managed.additive,
+        }
+    }
+}
+
+/// How long a framework server may hold up an answer the primary server has
+/// already given. Nothing else bounds a request, so one that hangs would
+/// otherwise keep that answer from ever being shown.
+pub(super) const FRAMEWORK_ANSWER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ask every one of `servers` at once and return their answers in the same
+/// order, without those of framework servers still silent
+/// [`FRAMEWORK_ANSWER_GRACE`] after the primary answered. With no primary
+/// among them, the first answer starts that wait. An answer that `settles`
+/// the request ends it as soon as no server before it is still to answer.
+pub(super) async fn ask_all<T, F: Future<Output = T>>(
+    servers: Vec<AskedServer>,
+    ask: impl Fn(String, Arc<TokioMutex<LspClient>>) -> F,
+    settles: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    use futures::StreamExt;
+    let primary = servers.iter().position(|s| !s.additive);
+    let mut answers: Vec<Option<T>> = servers.iter().map(|_| None).collect();
+    let mut asked: futures::stream::FuturesUnordered<_> = servers
+        .into_iter()
+        .enumerate()
+        .map(|(i, server)| {
+            let answer = ask(server.name, server.client);
+            async move { (i, answer.await) }
+        })
+        .collect();
+    let mut deadline = None;
+    loop {
+        let next = match deadline {
+            None => asked.next().await,
+            Some(at) => tokio::time::timeout_at(at, asked.next())
+                .await
+                .unwrap_or_default(),
+        };
+        let Some((i, answer)) = next else { break };
+        answers[i] = Some(answer);
+        if deadline.is_none() && primary.is_none_or(|p| p == i) {
+            deadline = Some(tokio::time::Instant::now() + FRAMEWORK_ANSWER_GRACE);
+        }
+        let first = answers.iter().map_while(Option::as_ref);
+        if first.into_iter().any(&settles) {
+            break;
+        }
+    }
+    answers.into_iter().flatten().collect()
+}
+
+/// Pick the first non-additive (primary) client matching `supports`, plus
+/// every `additive` client matching `supports`, preserving registration order
+/// (#2276).
+pub(super) fn select_clients<'a>(
+    clients: &[&'a ManagedClient],
+    supports: fn(&ManagedClient) -> bool,
+) -> Vec<&'a ManagedClient> {
+    let mut picked = Vec::new();
+    let mut saw_primary = false;
+    for &c in clients {
+        if !supports(c) {
+            continue;
+        }
+        if c.additive {
+            picked.push(c);
+        } else if !saw_primary {
+            saw_primary = true;
+            picked.push(c);
+        }
+    }
+    picked
 }
 
 /// Whether a `boolean | <Options>`-shaped capability (definition, rename, ...)

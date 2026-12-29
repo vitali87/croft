@@ -195,11 +195,23 @@ fn write_icon(dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The app that is croft in its own window (docs/APP.md) has the same name; it
+/// is not this launcher's to replace.
+fn ensure_ours(app: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !app.join("Contents/MacOS/croft-app").exists(),
+        "{} is croft in its own window; move or delete it first, or pass --user",
+        app.display()
+    );
+    Ok(())
+}
+
 /// Build (or rebuild) the `Croft.app` launcher under `app_dir`, returning its
 /// path. Any existing bundle of the same name is replaced so re-running keeps
 /// the binary path and open directory current.
 pub fn install(app_dir: &Path, croft_bin: &str, open_dir: &str) -> Result<PathBuf> {
     let app = app_dir.join(format!("{APP_NAME}.app"));
+    ensure_ours(&app)?;
     let _ = std::fs::remove_dir_all(&app);
 
     let src =
@@ -408,6 +420,19 @@ mod tests {
     fn a_croft_outside_homebrew_keeps_its_own_path() {
         let path = Path::new("/Users/v/.cargo/bin/croft");
         assert_eq!(stable_croft_path(path), path);
+    }
+
+    #[test]
+    fn the_app_of_the_same_name_is_not_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Croft.app");
+        ensure_ours(&app).unwrap();
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        ensure_ours(&app).unwrap();
+        std::fs::write(app.join("Contents/MacOS/croft-app"), "").unwrap();
+        assert!(ensure_ours(&app).is_err());
+        assert!(install(tmp.path(), "croft", "/").is_err());
+        assert!(app.join("Contents/MacOS/croft-app").exists());
     }
 
     #[test]

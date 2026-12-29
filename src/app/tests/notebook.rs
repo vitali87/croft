@@ -1832,6 +1832,7 @@ fn a_notebook_belongs_to_its_own_workspace_folder() {
     let folder = second.path().canonicalize().unwrap();
     let mut app = App::new(primary.path().to_path_buf()).unwrap();
     app.add_workspace_folder(folder.clone());
+    app.settle_workspace_load();
     assert_eq!(app.notebook_root(&folder.join("sub/a.ipynb")), folder);
     let elsewhere = Path::new("/elsewhere/a.ipynb");
     assert_eq!(app.notebook_root(elsewhere), app.workspace_root());

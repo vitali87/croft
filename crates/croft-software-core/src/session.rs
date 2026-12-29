@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::session_state::dirs_cache_croft;
+use crate::paths::dirs_cache_croft;
 
 /// Directory holding one `<hash>.sock` dtach control socket per persistent
 /// workspace, each with a `<hash>.json` sidecar recording which workspace it
@@ -152,7 +152,7 @@ fn publish_legacy_pair_record(legacy: &Path, path: &Path) {
     // Another window may save a new record (including --off) after the
     // initial existence check. Publish without replacement on every volume.
     if let Ok(bytes) = std::fs::read(legacy)
-        && crate::session_state::create_private_atomically(path, &bytes).is_ok()
+        && crate::private_file::create_private_atomically(path, &bytes).is_ok()
     {
         let _ = std::fs::remove_file(legacy);
     }
@@ -168,7 +168,7 @@ fn a_new_pair_record_wins_even_after_migration_started() {
     assert_eq!(std::fs::read(&path).unwrap(), b"enabled");
     assert!(!legacy.exists());
     std::fs::write(&legacy, b"enabled").unwrap();
-    crate::session_state::write_private_atomically(&path, b"disabled").unwrap();
+    crate::private_file::write_private_atomically(&path, b"disabled").unwrap();
     publish_legacy_pair_record(&legacy, &path);
     assert_eq!(std::fs::read(&path).unwrap(), b"disabled");
     assert_eq!(std::fs::read(&legacy).unwrap(), b"enabled");
@@ -192,11 +192,22 @@ pub fn pair_host_lock_path(workspace: &Path) -> PathBuf {
     sessions_dir().join(format!("{}.pair-host.lock", socket_name(workspace)))
 }
 
-/// Holds the workspace's pair-host lock; the flock releases when this (and its
-/// file) drop.
+/// Holds the workspace's pair-host lock until it drops.
 #[derive(Debug)]
 pub struct PairHostLock {
     _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for PairHostLock {
+    /// Unlock rather than only close the file. A child process that is just
+    /// starting holds a copy of every open file until it runs its program,
+    /// and closing ours leaves the lock with that copy, so this same window
+    /// could be told that another one is hosting.
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Why the single-host lock could not be taken. The two are kept apart
@@ -300,7 +311,8 @@ pub struct PairTuning {
     /// Reply cap in tokens (`max_tokens`), for reasoning models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
-    /// `reasoning_effort` sent on the OpenAI wire ("low", "high", ...);
+    /// The reasoning effort ("low", "high", ...), sent as `reasoning_effort`
+    /// on the OpenAI wire and as `output_config.effort` on the Anthropic wire;
     /// absent = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
@@ -347,7 +359,7 @@ pub fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> {
         (u64::from(std::process::id()) << 32)
             | (WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff_ffff),
     );
-    crate::session_state::write_private_atomically(path, v.to_string().as_bytes())
+    crate::private_file::write_private_atomically(path, v.to_string().as_bytes())
 }
 
 pub fn read_pair_record(path: &Path) -> Option<PairRecord> {
@@ -804,6 +816,14 @@ mod tests {
         assert!(
             try_acquire_pair_host_lock(&path).is_ok(),
             "the lock frees when the holder drops"
+        );
+        // A child process that is just starting still holds a copy of the file.
+        let holder = try_acquire_pair_host_lock(&path).expect("free again");
+        let _in_child = holder._file.try_clone().unwrap();
+        drop(holder);
+        assert!(
+            try_acquire_pair_host_lock(&path).is_ok(),
+            "a copy in a starting child must not keep a released lock"
         );
 
         let missing = dir.path().join("no-such-dir").join("x.pair-host.lock");

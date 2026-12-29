@@ -311,10 +311,11 @@ pub(super) fn render_image_placeholder(
             image.format_label,
         )
     };
-    buf.set_string(
+    buf.set_stringn(
         inner.x,
         inner.y,
         &header,
+        usize::from(inner.width),
         Style::default()
             .fg(theme.ui(Color::White))
             .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
@@ -872,6 +873,96 @@ pub(super) fn render_archive(
     );
 }
 
+/// The tree an extension's program shows of a file (#3095).
+pub(super) fn render_tree(
+    view: &mut crate::ext_tree::TreeView,
+    path: Option<&Path>,
+    inner: Rect,
+    buf: &mut Buffer,
+    bg: Color,
+    theme: crate::theme::Theme,
+) {
+    let canvas = Style::default().bg(bg);
+    for y in inner.y..inner.y + inner.height {
+        for x in inner.x..inner.x + inner.width {
+            buf[(x, y)].set_style(canvas);
+            buf[(x, y)].set_symbol(" ");
+        }
+    }
+    let fits = inner.height >= 4 && inner.width >= 20;
+    let rows = if fits { inner.height - 2 } else { 0 };
+    view.lay_out(inner.y + 1, rows);
+    if !fits {
+        return;
+    }
+    let width = usize::from(inner.width);
+    let name = path.and_then(|p| p.file_name()).unwrap_or_default();
+    let header = format!(" {} · {} items ", name.to_string_lossy(), view.len());
+    buf.set_stringn(
+        inner.x,
+        inner.y,
+        &header,
+        width,
+        Style::default()
+            .fg(theme.ui(Color::White))
+            .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
+            .add_modifier(Modifier::BOLD),
+    );
+    for (r, row) in view.rows_on_screen().enumerate() {
+        let y = inner.y + 1 + r as u16;
+        let selected = row.selected;
+        let style = if selected {
+            Style::default()
+                .fg(theme.accent_contrast_fg())
+                .bg(theme.accent())
+        } else {
+            canvas.fg(theme.ui(Color::Gray))
+        };
+        let blank = Rect::new(inner.x, y, inner.width, 1);
+        buf.set_style(blank, style);
+        let marker = match row.open {
+            Some(true) => "▾ ",
+            Some(false) => "▸ ",
+            None => "  ",
+        };
+        // Deep nodes stay readable: the indent takes at most half the row.
+        let indent = (1 + row.node.depth.saturating_mul(2)).min(width / 2);
+        let (x, _) = buf.set_stringn(inner.x + indent as u16, y, marker, width - indent, style);
+        let room = usize::from(inner.right() - x);
+        let (end, _) = buf.set_stringn(x, y, &row.node.label, room, style);
+        let Some(detail) = &row.node.detail else {
+            continue;
+        };
+        // What the label left, less a gap before and a cell after.
+        let room = usize::from(inner.right() - end).saturating_sub(3);
+        let wide = Span::raw(detail.as_str()).width();
+        if room == 0 {
+            continue;
+        }
+        let dim = if selected {
+            style
+        } else {
+            canvas.fg(Color::DarkGray)
+        };
+        let from = inner.right() - 1 - wide.min(room) as u16;
+        buf.set_stringn(from, y, detail, room, dim);
+    }
+    let hint = if view.has_files() {
+        " Enter: open · ←/→: fold or unfold · E: extract file to a folder "
+    } else {
+        " Enter: fold or unfold · ←/→: fold or unfold "
+    };
+    buf.set_stringn(
+        inner.x,
+        inner.y + inner.height - 1,
+        hint,
+        width,
+        Style::default()
+            .fg(theme.ui(Color::Gray))
+            .bg(theme.ui(Color::Rgb(0x07, 0x33, 0x55))),
+    );
+}
+
 pub(super) fn render_sheet(
     view: &mut crate::sheet::SheetView,
     path: Option<&Path>,
@@ -918,10 +1009,11 @@ pub(super) fn render_sheet(
         col_count,
         if dirty { " · edited (Cmd+S)" } else { "" },
     );
-    buf.set_string(
+    buf.set_stringn(
         inner.x,
         inner.y,
         &header,
+        usize::from(inner.width),
         Style::default()
             .fg(theme.ui(Color::White))
             .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
@@ -1082,10 +1174,10 @@ pub(super) fn render_sheet(
         .last()
         .map(|(c, _, _)| *c + 1)
         .unwrap_or(visible_col_first);
-    // A SQLite page names its rows by place in the table, with no total:
-    // nobody counted the table (#1222), and the sheet name says whether
-    // more rows follow.
-    let rows = if view.kind == crate::sheet::SheetKind::Sqlite {
+    // A page names its rows by place in the table, with no total: nobody
+    // counted the table (#1222), and the sheet name says whether more rows
+    // follow.
+    let rows = if view.kind.paged() {
         let base = sheet.row_base;
         format!("rows {}–{}", base + visible_first, base + visible_last)
     } else {
@@ -1211,6 +1303,7 @@ impl Editor {
         self.hex = None;
         self.log = None;
         self.archive = None;
+        self.tree = None;
         self.markdown_preview = None;
         self.pr_review = None;
         self.fleet = None;
@@ -1258,6 +1351,8 @@ impl Editor {
         self.cursor_col = 0;
         self.dirty = false;
         self.selection = None;
+        // They point into the text that is gone.
+        self.collapse_carets();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_edit_kind = None;
@@ -1281,6 +1376,7 @@ impl Editor {
             ("hex", self.hex.is_some()),
             ("log", self.log.is_some()),
             ("archive", self.archive.is_some()),
+            ("tree", self.tree.is_some()),
             ("markdown preview", self.markdown_preview.is_some()),
             ("PR review", self.pr_review.is_some()),
             ("fleet", self.fleet.is_some()),
@@ -1392,6 +1488,7 @@ impl Editor {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
+            program: None,
             media: true,
             source_map: Vec::new(),
             row_of_line: Vec::new(),
@@ -1491,6 +1588,60 @@ impl Editor {
             crate::paths::doc_images_scratch_dir().ok()
         })
         .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
+        self.show_document(path, md, scratch.as_deref());
+        Ok(())
+    }
+
+    /// Show what an extension's `program` read from `path` (#3095). In a tab
+    /// that shows it already, the reader stays where they are.
+    pub fn show_program_document(
+        &mut self,
+        path: &Path,
+        markdown: String,
+        program: crate::markdown::ViewProgram,
+    ) {
+        let there = self.markdown_preview.as_ref();
+        let scroll = there
+            .filter(|md| md.program.is_some() && md.doc_path.as_deref() == Some(path))
+            .map_or(0, |md| md.scroll);
+        // The pictures of the reading before go with it.
+        let before = there.and_then(|md| md.program.as_ref()?.pictures.clone());
+        self.show_document(path, markdown, program.pictures.as_deref());
+        if let Some(before) = before {
+            let _ = std::fs::remove_dir_all(before);
+        }
+        if let Some(md) = self.markdown_preview.as_mut() {
+            md.program = Some(program);
+            md.scroll = scroll;
+        }
+    }
+
+    /// Show the tree an extension's program read from `path` (#3095). In a tab
+    /// that shows it already, the reader stays where they are.
+    pub fn show_program_tree(&mut self, path: &Path, mut view: crate::ext_tree::TreeView) {
+        let there = self
+            .tree
+            .take()
+            .filter(|_| self.path.as_deref() == Some(path));
+        if let Some(there) = there {
+            view.stay_at(&there);
+        }
+        self.become_viewer(path, Self::disk_stamp_of(path));
+        self.status = format!("Opened {}", path.display());
+        self.tree = Some(view);
+    }
+
+    /// What this tab keeps about the extension program that its document or
+    /// tree comes from.
+    pub fn view_program(&mut self) -> Option<&mut crate::markdown::ViewProgram> {
+        match self.tree.as_mut() {
+            Some(tree) => Some(&mut tree.program),
+            None => self.markdown_preview.as_mut()?.program.as_mut(),
+        }
+    }
+
+    /// Show `md` as the document at `path`, its pictures being under `pictures`.
+    fn show_document(&mut self, path: &Path, md: String, pictures: Option<&Path>) {
         let width = self.preview_table_width();
         let allow_inline_images = !self.cell_images;
         let (lines, images, _, _, links, has_tables) =
@@ -1498,7 +1649,7 @@ impl Editor {
                 &md,
                 self.theme,
                 &mut self.registry,
-                scratch.as_deref().filter(|_| allow_inline_images),
+                pictures.filter(|_| allow_inline_images),
                 crate::markdown::BlockOutputs::new(),
                 width.map(usize::from),
             );
@@ -1523,6 +1674,7 @@ impl Editor {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
+            program: None,
             media: false,
             source_map: Vec::new(),
             row_of_line: Vec::new(),
@@ -1535,7 +1687,6 @@ impl Editor {
             built_inline_images: allow_inline_images,
         });
         self.status = format!("Opened document {}", path.display());
-        Ok(())
     }
 
     /// Archive browser (#179): list the members read-only; Enter
@@ -1598,10 +1749,7 @@ impl Editor {
     /// router (#174), which fetches the view by sniffed kind instead of
     /// by extension.
     pub(super) fn install_sheet_view(&mut self, path: &Path, view: crate::sheet::SheetView) {
-        self.become_viewer(
-            path,
-            Self::disk_stamp_with_wal(path, view.kind == crate::sheet::SheetKind::Sqlite),
-        );
+        self.become_viewer(path, Self::disk_stamp_with_wal(path, view.kind.paged()));
         self.write_protected =
             view.kind == crate::sheet::SheetKind::Xlsx && write_protection(path).is_some();
         self.overwrite_protected_armed = false;
@@ -1738,6 +1886,7 @@ impl Editor {
             || self.image.is_some()
             || self.hex.is_some()
             || self.archive.is_some()
+            || self.tree.is_some()
             || self.pr_review.is_some()
             || self.fleet.is_some()
             || self.sarif.is_some()
@@ -2059,6 +2208,9 @@ impl Editor {
             crate::sheet::SheetKind::Xlsx => None,
             crate::sheet::SheetKind::Sqlite => {
                 anyhow::bail!("SQLite databases are read-only in the browser")
+            }
+            crate::sheet::SheetKind::Program => {
+                anyhow::bail!("An extension's tables are read-only")
             }
             _ => anyhow::bail!("This workbook format is read-only (xls/ods/xlsb)"),
         };
@@ -2923,7 +3075,7 @@ impl Editor {
 
     /// Re-render a preview when table fit width or inline-image capability
     /// changes (#1056, #970), keeping side-preview and docx/media sources intact.
-    fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
+    pub(super) fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
         let Some(md) = self.markdown_preview.as_ref() else {
             return;
         };
@@ -2937,7 +3089,9 @@ impl Editor {
                 }
                 return;
             };
-            let scratch = if is_media {
+            let scratch = if let Some(program) = &md.program {
+                program.pictures.clone()
+            } else if is_media {
                 crate::paths::media_scratch_dir().ok()
             } else {
                 crate::paths::doc_images_scratch_dir().ok()
@@ -3036,6 +3190,11 @@ impl Editor {
     /// Markdown: Toggle Preview (Cmd/Ctrl+Shift+V). Returns false when the
     /// active tab is not a Markdown text buffer (the caller reports why).
     pub fn toggle_markdown_preview(&mut self) -> bool {
+        // A Word, media or extension document has an empty stub for its text:
+        // shown as the source, a save would write that over the file.
+        if (self.markdown_preview.as_ref()).is_some_and(|md| md.doc_path.is_some()) {
+            return false;
+        }
         self.commit_notebook_edit();
         if let Some(md) = self.markdown_preview.take() {
             // Back to the source where the preview was (#619).
@@ -3099,6 +3258,7 @@ impl Editor {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: None,
+            program: None,
             media: false,
             source_map,
             row_of_line: Vec::new(),
@@ -3360,6 +3520,7 @@ impl Editor {
             notebook_pending_d: false,
             notebook_pending_reveal: None,
             doc_path: None,
+            program: None,
             media: false,
             source_map: Vec::new(),
             row_of_line: Vec::new(),
@@ -3414,20 +3575,19 @@ impl Editor {
         true
     }
 
-    /// True when this tab is a SQLite browser, whose stamp covers the log.
-    pub(super) fn is_sqlite_view(&self) -> bool {
-        self.sheet
-            .as_ref()
-            .is_some_and(|s| s.kind == crate::sheet::SheetKind::Sqlite)
+    /// True when this tab shows a database's tables, whose stamp covers the
+    /// write-ahead log.
+    pub(super) fn is_paged_view(&self) -> bool {
+        self.sheet.as_ref().is_some_and(|s| s.kind.paged())
     }
 
-    /// Where the reader is in a SQLite tab, for [`Self::reload_from_disk`]
-    /// to put back on the rebuilt view.
-    pub(super) fn sqlite_place(&self) -> Option<SqlitePlace> {
-        let view = self.sheet.as_ref().filter(|_| self.is_sqlite_view())?;
+    /// Where the reader is in a [`paged`](crate::sheet::SheetKind::paged)
+    /// tab.
+    pub(super) fn table_place(&self) -> Option<TablePlace> {
+        let view = self.sheet.as_ref().filter(|_| self.is_paged_view())?;
         let data = view.sheets.get(view.current_sheet)?;
         let (table, page) = view.sqlite_pages.get(view.current_sheet)?.clone();
-        Some(SqlitePlace {
+        Some(TablePlace {
             sheet: view.current_sheet,
             table,
             page,
@@ -3436,12 +3596,12 @@ impl Editor {
         })
     }
 
-    /// Put a reloaded SQLite view back where [`Self::sqlite_place`] found
+    /// Put a reloaded SQLite view back where [`Self::table_place`] found
     /// the reader: the same table (found by name, else the same position
     /// clamped), the same page while the table still reaches it (else its
     /// last), and the cell and scroll clamped to what that page now holds.
-    pub(super) fn restore_sqlite_place(&mut self, path: &Path, place: SqlitePlace) {
-        if !self.is_sqlite_view() {
+    pub(super) fn restore_sqlite_place(&mut self, path: &Path, place: TablePlace) {
+        if !self.is_paged_view() {
             return;
         }
         let Some(view) = self.sheet.as_mut() else {
@@ -3474,10 +3634,42 @@ impl Editor {
                 view.sqlite_pages[idx].1 = page;
             }
         }
-        if !same_table {
-            return;
+        if same_table {
+            Self::settle_place(&mut view.sheets[idx], &place);
         }
-        let data = &mut view.sheets[idx];
+    }
+
+    /// Put newly read tables where the old ones were (#3095), the reader kept
+    /// at the same table, page, cell and scroll. `page` is the page of `table`
+    /// they were on, unless that is its first.
+    pub fn refresh_tables(
+        &mut self,
+        mut view: crate::sheet::SheetView,
+        table: &str,
+        page: Option<(usize, crate::ext_proto::TablePage)>,
+    ) -> Result<(), String> {
+        let Some(place) = self.table_place() else {
+            return Ok(());
+        };
+        let find = |name: &str| view.sqlite_pages.iter().position(|(t, _)| t == name);
+        let (paged, current) = (find(table), find(&place.table));
+        if let (Some(idx), Some((page, got)), Some(program)) = (paged, page, &view.program) {
+            view.sheets[idx] = crate::ext_table::sheet(program, idx, page, got)?;
+            view.sqlite_pages[idx].1 = page;
+        }
+        match current {
+            Some(idx) => {
+                view.current_sheet = idx;
+                Self::settle_place(&mut view.sheets[idx], &place);
+            }
+            None => view.current_sheet = place.sheet.min(view.sheets.len().saturating_sub(1)),
+        }
+        self.sheet = Some(view);
+        Ok(())
+    }
+
+    /// Put the cell cursor and scroll back, clamped to what `data` holds.
+    fn settle_place(data: &mut crate::sheet::SheetData, place: &TablePlace) {
         let rows = data.row_count().saturating_sub(1);
         let cols = data.col_count().saturating_sub(1);
         data.cur_row = place.cell.0.min(rows);
@@ -3890,7 +4082,7 @@ impl Editor {
 }
 
 /// A reader's place in a SQLite tab, carried across a reload (#1643).
-pub(super) struct SqlitePlace {
+pub(super) struct TablePlace {
     sheet: usize,
     table: String,
     page: usize,

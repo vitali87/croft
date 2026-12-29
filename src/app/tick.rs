@@ -100,7 +100,8 @@ fn tick_file_changes(app: &mut App) -> (bool, bool) {
 /// pull-request and code-scanning polls.
 #[inline(never)]
 fn tick_background_results(app: &mut App) -> bool {
-    let ext_index_changed = app.drain_ext_index_refresh();
+    let ext_index_changed =
+        app.drain_ext_index_refresh() | app.drain_extension_adds() | app.drain_table_asks();
     let codeql_changed = app.drain_codeql_run()
         | app.drain_codeql_ast()
         | app.drain_codeql_model()
@@ -121,11 +122,12 @@ fn tick_background_results(app: &mut App) -> bool {
         | app.drain_codeql_variant_results()
         | app.drain_codeql_variant_export()
         | app.drain_codeql_queries();
-    let search_changed = app.drain_search_results();
+    let search_changed = app.drain_search_results() | app.poll_search_refresh();
     let log_index_changed = app.poll_log_index();
     let remote_changed = app.refresh_remote_if_config_changed();
     let pulls_changed = app.drain_remote_pulls() | app.drain_relay_copies();
     let finder_changed = app.sync_file_finder_open_lines()
+        | app.poll_file_finder_paths()
         | app
             .file_finder
             .as_mut()
@@ -184,6 +186,7 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
     let labels_changed =
         app.refresh_terminal_labels() | app.drain_agent_events() | app.drain_fleet_results();
     app.flush_terminal_session();
+    app.poll_recent_saver();
     let auto_save_changed = app.tick_auto_save();
     let hot_exit_changed = app.tick_hot_exit(std::time::Instant::now());
     // OUTPUT follows its channel while on screen (#2861).
@@ -210,6 +213,7 @@ fn tick_highlights_and_pictures(app: &mut App) -> bool {
         | app.poll_pdf_previews();
     // A closed tab's bookmarks are kept, and come back with its file.
     let bookmarks_changed = app.settle_bookmarks();
+    app.flush_due_marks_save();
     crate::startup_trace::mark("highlights and pictures polled");
     highlights_changed || images_changed || bookmarks_changed
 }
@@ -419,8 +423,10 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
     let zen_hint_changed = app.expire_zen_hint(std::time::Instant::now());
     let cmd_k_changed = app.expire_cmd_k(std::time::Instant::now());
     let screencast_changed = app.screencast.expire(std::time::Instant::now());
-    let zoxide_changed =
-        app.poll_zoxide_install() | app.poll_zoxide_paths() | app.poll_zoxide_path_check();
+    let zoxide_changed = app.poll_zoxide_install()
+        | app.poll_zoxide_paths()
+        | app.poll_zoxide_path_check()
+        | app.poll_workspace_load();
     // Surface managed language-server install progress in the status bar so
     // the background work (which can take a few seconds) is visible.
     let install_status_changed = match crate::lsp::install::take_status() {

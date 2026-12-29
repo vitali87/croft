@@ -1,0 +1,11 @@
+# Archives as trees. croft opens .zip, .tar and the like itself for now (#3095);
+# until that leaves the core, this offers other names such a file goes by.
+id = "archives"
+name = "Archives"
+version = "0.1.0"
+description = "Browse a zip or tar archive as a tree and take files out of it"
+api_version = 2
+
+[runtime]
+program = "bin/archive_tree"
+trees = ["cbz", "ipa", "kmz", "ova", "xpi"]

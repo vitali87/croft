@@ -116,6 +116,10 @@ pub struct DapTransport {
     pub incoming: Receiver<Value>,
     /// What the teardown on drop needs from the wire, shared with the reader.
     teardown: Arc<(Mutex<Teardown>, Condvar)>,
+    /// The process group of the server croft spawned, once it is proven to
+    /// hold the other end of this connection. Always `None` for a stdio
+    /// adapter and when no proof was asked for.
+    pub proven_server: Option<u32>,
 }
 
 /// What the reader and `send` have seen that decides how a dropped
@@ -231,14 +235,19 @@ impl DapTransport {
             seq: AtomicI64::new(0),
             incoming: rx,
             teardown,
+            proven_server: None,
         })
     }
 
     /// Spawn a DAP debug *server* (`node dapDebugServer.js <port> <host>`) and
     /// connect to it over TCP. Used by vscode-js-debug, whose adapter is a
-    /// socket server rather than a stdio child. The server's own stdout/stderr
-    /// are discarded (DAP rides the socket); croft retries the connect for a
+    /// socket server rather than a stdio child. The server's own stderr is
+    /// discarded (DAP rides the socket); croft retries the connect for a
     /// short window while the server binds its port.
+    ///
+    /// With `prove_listener`, [`proven_server`](Self::proven_server) tells
+    /// whether the spawned server holds the other end of the connection: any
+    /// other local process could have taken the port.
     pub fn connect_tcp_server(
         program: &str,
         args: &[String],
@@ -246,6 +255,7 @@ impl DapTransport {
         host: &str,
         port: u16,
         path_prepend: Option<&std::path::Path>,
+        prove_listener: bool,
     ) -> Result<DapTransport> {
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(program);
@@ -279,16 +289,32 @@ impl DapTransport {
         let child = cmd
             .spawn()
             .with_context(|| format!("spawning debug server `{program}`"))?;
-        let stream = connect_with_retry(host, port)?;
-        Self::from_stream(stream, Some(child))
+        // The server leads the process group `setsid` gave it.
+        let group = prove_listener.then(|| child.id());
+        Self::connect_proven(host, port, group, Some(child))
     }
 
     /// Connect to an already-running DAP debug server over TCP, owning no child
     /// process. vscode-js-debug's child sessions reuse the parent's server, so
     /// the child transport just opens a second socket to the same `host:port`.
-    pub fn connect_tcp(host: &str, port: u16) -> Result<DapTransport> {
+    /// With `server`, [`proven_server`](Self::proven_server) tells whether
+    /// that process group is behind this connection too.
+    pub fn connect_tcp(host: &str, port: u16, server: Option<u32>) -> Result<DapTransport> {
+        Self::connect_proven(host, port, server, None)
+    }
+
+    fn connect_proven(
+        host: &str,
+        port: u16,
+        server: Option<u32>,
+        child: Option<Child>,
+    ) -> Result<DapTransport> {
         let stream = connect_with_retry(host, port)?;
-        Self::from_stream(stream, None)
+        let proven =
+            server.filter(|group| crate::proc::peer::group_holds_other_end(*group, &stream));
+        let mut transport = Self::from_stream(stream, child)?;
+        transport.proven_server = proven;
+        Ok(transport)
     }
 
     /// Connect to a DAP server something else already started (#1417), once
@@ -319,6 +345,7 @@ impl DapTransport {
             seq: AtomicI64::new(0),
             incoming: rx,
             teardown,
+            proven_server: None,
         })
     }
 
@@ -598,6 +625,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #1032: another local process can take the debug server's port before
+    /// the server binds it, or once the server let it go. The connection then
+    /// works, but it proves nothing.
+    #[test]
+    fn a_connection_another_process_accepted_does_not_prove_the_debug_server() {
+        let squatter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = squatter.local_addr().unwrap().port();
+        let accepted = std::thread::spawn(move || squatter.accept().unwrap());
+        // The server says it listens, then gives the port up.
+        let says = format!("echo Debug server listening at 127.0.0.1:{port}; exec sleep 60");
+        let transport = DapTransport::connect_tcp_server(
+            "/bin/sh",
+            &[String::from("-c"), says],
+            std::path::Path::new("/"),
+            "127.0.0.1",
+            port,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(transport.proven_server, None);
+        drop(accepted.join().unwrap());
+    }
+
     /// #1417: direct attach tries every resolved address (`localhost` reaches an
     /// IPv4-only listener even where `::1` resolves first) and fails fast when
     /// nothing listens instead of sitting out the spawn-retry window.
@@ -799,6 +850,64 @@ while True:
         assert_eq!(seen.debuggee, Some(4242));
         seen.observe(&event(json!({"systemProcessId": 77})));
         assert_eq!(seen.debuggee, Some(77), "an unmarked pid is local");
+    }
+
+    /// #1390: Stop must end a running Python worker as well as the
+    /// launched parent. The child reports both PIDs once it is executing.
+    /// Bound its lifetime even if a regression prevents disconnection.
+    #[test]
+    #[ignore = "requires ~/.croft/debug-venv (uv + debugpy on CPython 3.14)"]
+    fn disconnect_stops_debugpy_parent_and_python_worker() {
+        let _one = TEARDOWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let py = crate::dap::install::ensure_debug_venv().expect("provision debug venv");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let script = root.join("work.py");
+        let marker = root.join("work.py.started");
+        std::fs::write(
+            &script,
+            r#"import subprocess, sys
+worker = """
+import os, sys, time
+from pathlib import Path
+Path(sys.argv[1]).write_text(f"{os.getppid()} {os.getpid()}")
+time.sleep(30)
+"""
+subprocess.run([sys.executable, "-c", worker, sys.argv[0] + ".started"], timeout=40)
+"#,
+        )
+        .unwrap();
+        let mut session = crate::dap::session::DapSession::launch(
+            &py.to_string_lossy(),
+            &["-m".into(), "debugpy.adapter".into()],
+            &root,
+            &script,
+            &py,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        let mut pids = Vec::new();
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(10),
+            "the worker to start",
+            || {
+                session.poll();
+                pids = std::fs::read_to_string(&marker)
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .filter_map(|v| v.parse::<i32>().ok())
+                    .collect();
+                pids.len() == 2
+            },
+        );
+        assert!(pids.iter().all(|&p| p > 1 && running(p)));
+        session.disconnect();
+        drop(session);
+        join_teardowns();
+        for pid in pids {
+            assert!(ends_soon(pid), "process {pid} outlived Stop Debugging");
+        }
     }
 
     /// #1536: Stop Debugging sends `disconnect` and drops without blocking the UI;

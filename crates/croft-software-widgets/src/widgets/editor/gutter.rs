@@ -97,7 +97,49 @@ pub(super) enum BreakpointMark {
     Plain,
 }
 
+/// Where `path` is once `old` has been renamed or moved to `new`: `new`, or
+/// its place under it. `None` when it is not `old` or inside it.
+pub fn path_moved(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(old).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        new.to_path_buf()
+    } else {
+        new.join(rest)
+    })
+}
+
+/// Carry the entries of a map keyed by file along when `old` becomes `new`.
+/// Entries already at `new` go: they were a file's that is no longer there.
+pub fn rekey_moved<V>(map: &mut std::collections::HashMap<PathBuf, V>, old: &Path, new: &Path) {
+    if old == new || !map.keys().any(|p| p.starts_with(old) || p.starts_with(new)) {
+        return;
+    }
+    *map = std::mem::take(map)
+        .into_iter()
+        .filter_map(|(path, v)| match path_moved(&path, old, new) {
+            Some(moved) => Some((moved, v)),
+            None => (!path.starts_with(new)).then_some((path, v)),
+        })
+        .collect();
+}
+
 impl Editor {
+    /// Bookmarks and breakpoints follow their file when it, or a folder it
+    /// is in, is renamed or moved (#3310).
+    pub(super) fn rename_marks(&mut self, old: &Path, new: &Path) {
+        rekey_moved(&mut self.bookmarks, old, new);
+        rekey_moved(&mut self.breakpoints, old, new);
+        rekey_moved(&mut self.unverified_breakpoints, old, new);
+        rekey_moved(&mut self.breakpoint_conditions, old, new);
+        rekey_moved(&mut self.breakpoint_logs, old, new);
+        rekey_moved(&mut self.breakpoint_hit_conditions, old, new);
+        if let Some((Some(path), _)) = &mut self.bookmark_shadow
+            && let Some(moved) = path_moved(path, old, new)
+        {
+            *path = moved;
+        }
+    }
+
     /// Toggle a debugger breakpoint on the cursor's current line for the active
     /// file. Returns `(path, 1-based line, now_set)` where `now_set` is `true`
     /// if a breakpoint was just added and `false` if one was removed, or `None`
@@ -114,39 +156,40 @@ impl Editor {
     /// file.
     pub fn toggle_breakpoint_line(&mut self, line: usize) -> Option<(PathBuf, usize, bool)> {
         let path = self.path.clone()?;
-        let set = self.breakpoints.entry(path.clone()).or_default();
-        let now_set = if set.remove(&line) {
-            // Removing a breakpoint removes the whole breakpoint: an
-            // orphaned condition or log message would silently re-attach to
-            // the next plain breakpoint set on this line (a resurrected
-            // logpoint never pauses at all).
-            if let Some(conds) = self.breakpoint_conditions.get_mut(&path) {
-                conds.remove(&line);
-                if conds.is_empty() {
-                    self.breakpoint_conditions.remove(&path);
-                }
-            }
-            if let Some(logs) = self.breakpoint_logs.get_mut(&path) {
-                logs.remove(&line);
-                if logs.is_empty() {
-                    self.breakpoint_logs.remove(&path);
-                }
-            }
-            if let Some(hits) = self.breakpoint_hit_conditions.get_mut(&path) {
-                hits.remove(&line);
-                if hits.is_empty() {
-                    self.breakpoint_hit_conditions.remove(&path);
-                }
-            }
-            false
-        } else {
-            set.insert(line);
-            true
-        };
-        if set.is_empty() {
-            self.breakpoints.remove(&path);
+        let removed = self.remove_line_breakpoint(&path, line);
+        if !removed {
+            self.breakpoints
+                .entry(path.clone())
+                .or_default()
+                .insert(line);
         }
-        Some((path, line, now_set))
+        Some((path, line, !removed))
+    }
+
+    /// Removing a breakpoint removes the whole breakpoint: an orphaned
+    /// condition or log message would silently re-attach to the next plain
+    /// breakpoint set on this line. Shared by F9 and the BREAKPOINTS list.
+    pub fn remove_line_breakpoint(&mut self, path: &Path, line: usize) -> bool {
+        let mut removed = false;
+        if let Some(lines) = self.breakpoints.get_mut(path) {
+            removed = lines.remove(&line);
+            if lines.is_empty() {
+                self.breakpoints.remove(path);
+            }
+        }
+        for map in [
+            &mut self.breakpoint_conditions,
+            &mut self.breakpoint_logs,
+            &mut self.breakpoint_hit_conditions,
+        ] {
+            if let Some(fields) = map.get_mut(path) {
+                fields.remove(&line);
+                if fields.is_empty() {
+                    map.remove(path);
+                }
+            }
+        }
+        removed
     }
 
     /// The 0-based buffer line under screen `(col, row)`, but ONLY when `col`
@@ -156,7 +199,7 @@ impl Editor {
     /// resolves body clicks) and drives the gutter right-click breakpoint menu,
     /// mirroring VS Code's glyph-margin context menu.
     pub fn gutter_line_at(&self, col: u16, row: u16) -> Option<usize> {
-        if self.last_inner.height == 0 || self.lines.is_empty() {
+        if self.last_inner.height == 0 || self.lines.is_empty() || self.too_narrow_for_text() {
             return None;
         }
         if row < self.last_inner.y || row >= self.last_inner.y + self.last_inner.height {
@@ -433,7 +476,8 @@ impl Editor {
 
     /// This tab's bookmarks on the files as saved: the open file's marks
     /// follow its unsaved edits, so with the tab closing on those edits
-    /// each goes back to its line on disk, decoded as the tab decoded it.
+    /// each goes back to its line on disk, decoded as the tab decoded it. An
+    /// empty set stands for a file that can't be read now.
     pub fn bookmarks_on_disk(
         &self,
     ) -> std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>> {
@@ -441,13 +485,106 @@ impl Editor {
         if self.dirty
             && let Some(path) = self.path.as_deref()
             && let Some(set) = marks.get_mut(path)
-            && let Ok(bytes) = std::fs::read(path)
         {
+            let Ok(bytes) = read_regular_text_bytes(path) else {
+                set.clear();
+                return marks;
+            };
             let (text, _, _) = self.encoding.decode(&bytes);
             *set = carry_marks(set, &self.lines, &split_into_lines(&text));
         }
         marks.retain(|_, set| !set.is_empty());
         marks
+    }
+
+    /// Every breakpoint this tab holds for `path`, in line order, with its
+    /// optional condition, hit count, and logpoint message (#1049).
+    pub fn breakpoints_for_file(&self, path: &Path) -> Vec<crate::session_state::SavedBreakpoint> {
+        let Some(lines) = self.breakpoints.get(path) else {
+            return Vec::new();
+        };
+        let conds = self.breakpoint_conditions.get(path);
+        let hits = self.breakpoint_hit_conditions.get(path);
+        let logs = self.breakpoint_logs.get(path);
+        lines
+            .iter()
+            .map(|&line| crate::session_state::SavedBreakpoint {
+                line,
+                condition: conds.and_then(|m| m.get(&line)).cloned(),
+                hit_condition: hits.and_then(|m| m.get(&line)).cloned(),
+                log_message: logs.and_then(|m| m.get(&line)).cloned(),
+                line_text: None,
+            })
+            .collect()
+    }
+
+    /// Take `path`'s breakpoints as another tab or a saved session holds them
+    /// (empty clears `path`), keeping all four breakpoint maps in lockstep
+    /// (#1049).
+    pub fn adopt_breakpoints(
+        &mut self,
+        path: &Path,
+        bps: &[crate::session_state::SavedBreakpoint],
+    ) {
+        self.breakpoints.remove(path);
+        self.breakpoint_conditions.remove(path);
+        self.breakpoint_hit_conditions.remove(path);
+        self.breakpoint_logs.remove(path);
+        let here = self.path.as_deref() == Some(path);
+        for bp in bps {
+            if bp.line == 0 || (here && bp.line > self.lines.len()) {
+                continue;
+            }
+            self.breakpoints
+                .entry(path.to_owned())
+                .or_default()
+                .insert(bp.line);
+            for (map, text) in [
+                (&mut self.breakpoint_conditions, &bp.condition),
+                (&mut self.breakpoint_hit_conditions, &bp.hit_condition),
+                (&mut self.breakpoint_logs, &bp.log_message),
+            ] {
+                if let Some(text) = text {
+                    map.entry(path.to_owned())
+                        .or_default()
+                        .insert(bp.line, text.clone());
+                }
+            }
+        }
+    }
+
+    /// This tab's breakpoints mapped onto the files as saved on disk, mirroring
+    /// [`Self::bookmarks_on_disk`] (#1049). A file whose unsaved text can't be
+    /// compared with the disk now has an empty list: its lines are not known.
+    pub fn breakpoints_on_disk(
+        &self,
+    ) -> std::collections::HashMap<PathBuf, Vec<crate::session_state::SavedBreakpoint>> {
+        let mut out = std::collections::HashMap::new();
+        for path in self.breakpoints.keys() {
+            let mut bps = self.breakpoints_for_file(path);
+            if self.path.as_deref() == Some(path.as_path()) {
+                let disk;
+                let lines = if self.dirty {
+                    let Ok(bytes) = read_regular_text_bytes(path) else {
+                        out.insert(path.clone(), Vec::new());
+                        continue;
+                    };
+                    let (text, _, _) = self.encoding.decode(&bytes);
+                    disk = split_into_lines(&text);
+                    bps = breakpoints_onto_disk(&bps, &self.lines, &disk);
+                    &disk
+                } else {
+                    &self.lines
+                };
+                for bp in &mut bps {
+                    bp.line_text = bp.line.checked_sub(1).and_then(|i| lines.get(i)).cloned();
+                }
+            }
+            if !bps.is_empty() {
+                out.insert(path.clone(), bps);
+            }
+        }
+        out
     }
 
     /// Whether 0-based `line` carries a bookmark in the open file.
@@ -1052,7 +1189,7 @@ impl Editor {
                                 .lines
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, line)| compiled.count_in_line(line, None) > 0)
+                                .filter(|(_, line)| compiled.highlights_line(line))
                                 .map(|(i, _)| i)
                                 .collect(),
                             None => Vec::new(),
@@ -1318,6 +1455,66 @@ pub fn carry_marks(
     }
     let map = line_mapper(old, new);
     marks.iter().filter_map(|&line| map(line)).collect()
+}
+
+/// Carry breakpoints (with their conditions, hit counts, and log messages)
+/// from `old` lines onto `new` lines, mirroring [`carry_marks`] (#1049).
+pub fn carry_breakpoints(
+    bps: &[crate::session_state::SavedBreakpoint],
+    old: &[String],
+    new: &[String],
+) -> Vec<crate::session_state::SavedBreakpoint> {
+    if bps.is_empty() || old == new {
+        return bps.to_vec();
+    }
+    let map = line_mapper(old, new);
+    let mut out: Vec<crate::session_state::SavedBreakpoint> = Vec::with_capacity(bps.len());
+    for bp in bps {
+        if let Some(next_line) = map(bp.line)
+            && !out.iter().any(|existing| existing.line == next_line)
+        {
+            let mut moved = bp.clone();
+            moved.line = next_line;
+            out.push(moved);
+        }
+    }
+    out.sort_by_key(|b| b.line);
+    out
+}
+
+/// [`carry_breakpoints`] from a buffer onto the file it would replace. An
+/// edited line keeps its breakpoint while a line beside it still reads the
+/// same: without one the file has other code there, for which a condition or
+/// log message was not written.
+pub fn breakpoints_onto_disk(
+    bps: &[crate::session_state::SavedBreakpoint],
+    buffer: &[String],
+    disk: &[String],
+) -> Vec<crate::session_state::SavedBreakpoint> {
+    let map = line_mapper(buffer, disk);
+    let same = |old: Option<usize>, new: Option<usize>| {
+        let line = |lines: &[String], row: Option<usize>| row.and_then(|i| lines.get(i)).cloned();
+        line(buffer, old) == line(disk, new)
+    };
+    let known: Vec<_> = bps
+        .iter()
+        .filter(|bp| {
+            let (Some(old), Some(new)) = (
+                bp.line.checked_sub(1),
+                map(bp.line).and_then(|line| line.checked_sub(1)),
+            ) else {
+                return false;
+            };
+            let before = same(old.checked_sub(1), new.checked_sub(1));
+            let after = same(Some(old + 1), Some(new + 1));
+            // An end of the file is beside every first and last line.
+            same(Some(old), Some(new))
+                || (before && (old > 0 || buffer.len() == 1))
+                || (after && (old + 1 < buffer.len() || buffer.len() == 1))
+        })
+        .cloned()
+        .collect();
+    carry_breakpoints(&known, buffer, disk)
 }
 
 /// The line mapping behind [`shift_bookmark_lines`].

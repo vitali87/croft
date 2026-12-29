@@ -115,6 +115,34 @@ const YANK_LINES_ENTRY: ShortcutEntry = entry(
 );
 
 pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
+    // First, since a reader whose shortcut did something else came for this
+    // (#3302): croft cannot see a key its terminal keeps.
+    ShortcutGroup {
+        title: "If a shortcut does something else",
+        entries: &[
+            entry(
+                "Your terminal",
+                "May take a shortcut before croft sees it: Cmd+N opens a window in Ghostty by default, not croft's untitled file",
+                "",
+            ),
+            entry(
+                "croft setup-ghostty",
+                "Run this in a shell once and Ghostty passes them on to croft",
+                "",
+            ),
+            entry("croft setup-iterm2", "The same for iTerm2 on macOS", ""),
+            entry(
+                "Other terminals",
+                "See docs.croft.software/docs/KEYBINDINGS.html",
+                "",
+            ),
+            entry(
+                "Command Palette",
+                "Runs any command by name, whatever its shortcut does",
+                "",
+            ),
+        ],
+    },
     ShortcutGroup {
         title: "Global",
         entries: &[
@@ -226,6 +254,21 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             WORKSPACE_SYMBOL_ENTRY,
+            ShortcutEntry {
+                keys: "Cmd+K Cmd+O",
+                description: "Open File by path (Tab completes a name)",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K Cmd+Shift+O",
+                description: "Open Folder by path (Tab enters a directory)",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+R",
+                description: "Open Recent folder or file (outside Explorer, Terminal, Search, and Vim)",
+                handler: "is_open_recent_key",
+            },
             ShortcutEntry {
                 keys: "Cmd/Ctrl+K B",
                 description: "Show the Testing view",
@@ -1596,6 +1639,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Shift+Up / Down, Shift+Click, Alt+Click",
+                description: "In the change list: select a range, or add and remove one file. S stages the selection, U unstages it",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Click + / -",
                 description: "Stage / unstage a file",
                 handler: "",
@@ -1663,6 +1711,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ShortcutEntry {
                 keys: "Delete",
                 description: "Uninstall the selected installed extension",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K Cmd+Shift+X",
+                description: "Update every extension that has a newer version",
                 handler: "",
             },
             ShortcutEntry {

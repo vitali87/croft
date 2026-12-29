@@ -36,6 +36,7 @@ mod editor_layout;
 mod editor_tabs;
 mod explorer;
 mod explorer_undo;
+mod ext_tables;
 mod frame;
 mod fs_watch;
 mod git_worker;
@@ -59,12 +60,15 @@ mod review;
 mod right_click;
 mod runners;
 mod save_restore;
+mod saved_marks;
 mod scm;
 mod screencast;
 mod search;
+mod search_refresh;
 mod settings;
 mod shortcut_capture;
 pub(crate) mod sidebar_dwell;
+mod task_chains;
 mod terminal_panes;
 mod terminal_tools;
 mod tick;
@@ -75,6 +79,7 @@ mod vim_repeat;
 mod welcome;
 mod welcome_screen;
 mod workbench;
+mod workspace_load;
 use agents_collab::*;
 use bottom_panel::*;
 use click::{ClickTracker, ModifiedClickTracker};
@@ -92,8 +97,6 @@ use frame::*;
 use fs_watch::FsWatch;
 use git_worker::GitWorker;
 pub(crate) use host_integration::reattach_reassert_seq;
-pub(crate) use host_integration::reset_host_colors_seq;
-pub(crate) use host_integration::reset_session_bg_seq;
 pub(crate) use host_integration::takeover_mode_seq;
 use host_integration::*;
 use hover::{HOVER_DELAY, HoverDwell};
@@ -115,6 +118,7 @@ use screencast::Screencast;
 use search::*;
 use settings::*;
 use sidebar_dwell::{AUTO_HIDE_DWELL, SidebarDwell};
+use task_chains::{PendingChainLaunch, PendingTaskChain};
 use terminal_panes::*;
 #[cfg(test)]
 use terminal_tools::*;
@@ -1358,6 +1362,9 @@ struct PendingUnsavedScm {
     op: ScmWrite,
     root: PathBuf,
     files: Vec<PathBuf>,
+    /// The commit takes only what is staged, so edits saved from the prompt
+    /// stay out of it (#3308).
+    staged_only: bool,
 }
 
 /// A Drop Stash pick waiting on its confirm popup (#1128): a stash is
@@ -2224,10 +2231,13 @@ pub struct App {
     /// deep, seconds in a home folder (#1973), so it never runs on the UI
     /// thread.
     test_root_pending: Option<PendingTestRoot>,
-    /// Folder set from an explicitly opened `.code-workspace` (#163):
-    /// consumed by `change_workspace_root` INSTEAD of the automatic
-    /// per-primary restore, so the file defines the arrangement exactly.
-    pending_workspace_folders: Option<Vec<PathBuf>>,
+    /// Incoming root or additional folders (#3121). Esc forgets the job
+    /// and its completion without waiting on a blocked filesystem call.
+    workspace_loader: workspace_load::Loader,
+    workspace_load: Option<workspace_load::WorkspaceLoad>,
+    lane_launches: Vec<agents_collab::LaneLaunch>,
+    /// Opened explicitly, never inferred by scanning a folder (#1425).
+    workspace_file: Option<PathBuf>,
     /// Per-workspace-root last-seen HEAD oid, for gutter-baseline and
     /// commit-graph invalidation per repository (#149).
     git_head_oids: std::collections::BTreeMap<PathBuf, Option<String>>,
@@ -2274,10 +2284,22 @@ pub struct App {
     /// so its completion reports a status line; the silent startup refresh
     /// doesn't, to avoid clobbering more useful startup messages.
     ext_index_manual_refresh: bool,
+    /// Extensions being added or updated from the signed index: a download each, off the
+    /// main loop (#3095).
+    ext_adds: Vec<commands::ExtensionAdd>,
+    /// Why the last add or update of an extension failed, and the ones with a
+    /// newer version on offer: the lines their rows show.
+    ext_failures: std::collections::BTreeMap<String, String>,
+    ext_updates: std::collections::BTreeMap<String, String>,
+    /// The extension programs that are running, and what they are being asked
+    /// (#3095).
+    ext_programs: crate::ext_host::Programs,
+    table_asks: Vec<ext_tables::TableAsk>,
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
     search_query_tx: std::sync::mpsc::Sender<crate::search::SearchRequest>,
+    search_refresh: search_refresh::SearchRefresh,
     /// Results coming back from the search worker: `(query, hits)`. The
     /// query is echoed so we can drop stale results when the user has
     /// typed past the query that produced them.
@@ -2377,7 +2399,7 @@ pub struct App {
     /// `Some(0)` disables the per-host timeout.
     fleet_timeout_secs: Option<u64>,
     /// The `code_scanning` setting (#577).
-    code_scanning: crate::sarif::github::CodeScanningMode,
+    code_scanning: crate::prefs::CodeScanningMode,
     /// The branch (or detached HEAD) code scanning last looked at, so a
     /// checkout of another one is noticed.
     code_scan_seen: Option<String>,
@@ -2581,6 +2603,9 @@ pub struct App {
     /// [`crate::session_state::saved_path`]). `None` saves none, as under
     /// test unless a test points it at a tempdir.
     pub session_dir: Option<PathBuf>,
+    /// Normal startup only. Crash recovery and update handoffs are independent.
+    restore_editors: bool,
+    saved_folders: Option<SavedFolders>,
     /// The saved session being read off the UI thread once the first frame
     /// is up, and whether its tabs may come back (hot exit brought none) or
     /// only its bookmarks.
@@ -2592,6 +2617,20 @@ pub struct App {
     /// saved lines: what the last tab holding them left when it closed
     /// (see [`Self::settle_bookmarks`]).
     closed_bookmarks: std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>,
+    /// The breakpoints of files no tab holds breakpoints for any more, on
+    /// their saved lines (#1049).
+    closed_breakpoints:
+        std::collections::HashMap<PathBuf, Vec<crate::session_state::SavedBreakpoint>>,
+    /// Coalesce rapid edits into one private workspace state write (#1049).
+    marks_save_due: Option<std::time::Instant>,
+    marks_writer: Option<crate::jobs::Job<anyhow::Result<()>>>,
+    /// Hangs up when the last write started is over: a read of the same file
+    /// waits for it.
+    marks_written: Option<std::sync::mpsc::Receiver<()>>,
+    marks_base: saved_marks::MarksBase,
+    early_clears: saved_marks::EarlyClears,
+    /// A debug launch asked for while the saved session was being read.
+    launch_after_marks: Option<saved_marks::ParkedLaunch>,
     /// The tasks backing the open Run Task picker; the picker row `id`
     /// indexes into this list.
     run_tasks: Vec<crate::tasks::Task>,
@@ -2660,6 +2699,16 @@ pub struct App {
     /// is granted here), so a viewer's gate is a set lookup rather than a
     /// prefs read per click, and a test can seed it without a prefs file.
     consented_extensions: std::collections::BTreeSet<String>,
+    /// The programs that color code are yet to be handed to the editors: that
+    /// waits for the first frame.
+    coloring_due: bool,
+    /// The extension an open consent, argument or uninstall prompt is about,
+    /// and the sha256 of the manifest it was made from: the answer is for that
+    /// one alone (`prompt_was_about`).
+    prompted_manifest: Option<(String, String)>,
+    /// The sha256 of the manifest each of those consents is about
+    /// (`has_extension_consent`); none for an id the user put in the file.
+    consented_manifests: std::collections::BTreeMap<String, String>,
     /// The config dir this app reads extensions and consent from. Carried
     /// rather than re-derived so a test can point one app at a scratch dir
     /// instead of mutating the process-wide environment, which this repo
@@ -3412,6 +3461,15 @@ pub struct App {
     /// VS Code-style Cmd+P / Ctrl+P quick-open file finder. None when
     /// the modal is closed.
     pub file_finder: Option<crate::widgets::file_finder::FileFinder>,
+    /// Shared across picker lifetimes to cap outstanding directory reads.
+    path_loader: crate::widgets::file_finder::PathLoader,
+    /// Most-recently-used workspace folders and files (`recent.json`, #1498).
+    pub(super) recent: crate::recent::RecentList,
+    /// Writes `recent.json` off the UI thread.
+    pub(super) recent_saver: crate::recent::Saver,
+    /// Targets backing the currently open **File: Open Recent…** picker
+    /// (`(is_folder, path)`), indexed by row `id`.
+    pending_recent: Vec<(bool, PathBuf)>,
     /// The range the last hinted quick-open pick installed, and the file it
     /// was installed in: the next pick clears it if it is still the
     /// selection there, and nothing else, so a selection the user made by
@@ -3456,6 +3514,9 @@ pub struct App {
     /// (non-zero) when the matching command completes. Replaced by a newer
     /// F5, so only one launch can be pending.
     pending_debug_launch: Option<PendingDebugLaunch>,
+    /// Active tasks.json `dependsOn` chains waiting for dependency tasks to
+    /// finish before starting dependent tasks (#967).
+    pending_task_chains: Vec<PendingTaskChain>,
     /// The `${input:…}` values a launch or task is asking for (#1424).
     input_run: Option<InputRun>,
     /// An attach launch waiting for the user to pick its process (#250):
@@ -3637,6 +3698,9 @@ pub struct App {
     /// crashed (#2618), so a long-running rebuild (multi-GB monorepo) can
     /// never miss a later FS event that landed mid-walk.
     file_finder_index_dirty: bool,
+    /// New files on their way into that index ahead of the rebuild they
+    /// started (#3304).
+    file_finder_new: search::NewFiles,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -3960,11 +4024,23 @@ fn remote_host_label() -> String {
     .clone()
 }
 
+/// The error line of the `Prompt` popup wrapped to a popup `width`: as many
+/// rows as it needs, so a long path does not hide the reason after it (#3309).
+fn prompt_error_rows(width: u16, error: Option<&str>) -> Vec<String> {
+    error.map_or_else(Vec::new, |err| {
+        crate::widgets::message_card::wrap(
+            &format!("Error: {err}"),
+            usize::from(width.saturating_sub(4)),
+        )
+    })
+}
+
 /// Where the single-line `Prompt` popup sits on a screen of `area`: centred,
-/// a row taller when it carries an error.
-fn prompt_rect(area: Rect, has_error: bool) -> Rect {
+/// a row taller for each row its error needs.
+fn prompt_rect(area: Rect, error: Option<&str>) -> Rect {
     let width = area.width.saturating_sub(8).clamp(40, 80).min(area.width);
-    let height = if has_error { 6 } else { 5 };
+    let rows = prompt_error_rows(width, error).len();
+    let height = 5u16.saturating_add(rows as u16).min(area.height);
     let x = (area.width.saturating_sub(width)) / 2 + area.x;
     let y = (area.height.saturating_sub(height)) / 2 + area.y;
     Rect {
@@ -4103,7 +4179,7 @@ impl App {
         let installed_extensions = if cfg!(test) {
             crate::mcp::catalog::bundled_ids()
         } else {
-            crate::mcp::catalog::installed_ids(&crate::lsp::manifest::user_extensions_dir())
+            crate::mcp::catalog::installed_ids(&crate::ext_manifest::user_extensions_dir())
         };
         let (history_done_tx, history_done_rx) = std::sync::mpsc::channel();
         let (project_hint_tx, project_hint_rx) = std::sync::mpsc::channel();
@@ -4438,7 +4514,10 @@ impl App {
             active_test_root: root.clone(),
             test_root_follow: None,
             test_root_pending: None,
-            pending_workspace_folders: None,
+            workspace_loader: workspace_load::loader(),
+            lane_launches: Vec::new(),
+            workspace_load: None,
+            workspace_file: None,
             git_head_oids: std::collections::BTreeMap::new(),
             git,
             cursor_blink: CursorBlink::new(),
@@ -4455,7 +4534,15 @@ impl App {
             welcome,
             ext_index_refresh,
             ext_index_manual_refresh: false,
+            ext_adds: Vec::new(),
+            ext_failures: Default::default(),
+            ext_updates: Default::default(),
+            ext_programs: crate::ext_host::Programs::new(
+                crate::ext_payload::store_dir().unwrap_or_default(),
+            ),
+            table_asks: Vec::new(),
             search_query_tx,
+            search_refresh: search_refresh::SearchRefresh::default(),
             search_results_rx,
             cell_pixel: None,
             chrome_bake: None,
@@ -4555,8 +4642,17 @@ impl App {
             hot_exit_unremoved: Vec::new(),
             exit_notes: Vec::new(),
             session_dir: data_dir.as_deref().map(|dir| dir.join("sessions")),
+            restore_editors: !loaded_prefs.disable_editor_restore,
+            saved_folders: None,
             saved_session: None,
             closed_bookmarks: std::collections::HashMap::new(),
+            closed_breakpoints: std::collections::HashMap::new(),
+            marks_save_due: None,
+            marks_writer: None,
+            marks_written: None,
+            marks_base: Default::default(),
+            early_clears: Default::default(),
+            launch_after_marks: None,
             run_tasks: Vec::new(),
             last_task: None,
             last_task_root: PathBuf::new(),
@@ -4576,13 +4672,16 @@ impl App {
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
             consented_extensions: built.mcp_consented.clone(),
+            coloring_due: true,
+            prompted_manifest: None,
+            consented_manifests: built.mcp_consented_manifests.clone(),
             config_dir: crate::paths::config_dir(),
             settings_profile: if cfg!(test) {
                 None
             } else {
                 crate::profiles::active()
             },
-            scrollback_dir: crate::session_state::dirs_cache_croft().join("scrollback"),
+            scrollback_dir: crate::paths::dirs_cache_croft().join("scrollback"),
             terminal_rail_scroll: 0,
             terminal_rail_revealed: None,
             terminal_pane_maximized: false,
@@ -4791,6 +4890,10 @@ impl App {
             ending_terminals: Vec::new(),
             closed_tabs: Vec::new(),
             file_finder: None,
+            path_loader: crate::widgets::file_finder::path_loader(),
+            recent: crate::recent::RecentList::default(),
+            recent_saver: crate::recent::Saver::default(),
+            pending_recent: Vec::new(),
             quick_open_range: None,
             command_palette: None,
             go_to_symbol: None,
@@ -4804,6 +4907,7 @@ impl App {
             selected_debug_config: None,
             selected_debug_compound: None,
             pending_debug_launch: None,
+            pending_task_chains: Vec::new(),
             input_run: None,
             pending_attach: None,
             pending_test_debug: None,
@@ -4855,6 +4959,7 @@ impl App {
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
+            file_finder_new: search::NewFiles::default(),
             quick_suggestions: !built.disable_quick_suggestions,
             word_suggestions: crate::word_suggest::WordSuggestions::from_pref(
                 &built.word_based_suggestions,
@@ -4995,6 +5100,7 @@ impl App {
         crate::highlight::set_syntax_palette(app.theme.syntax());
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
+        app.record_recent_folder(&root);
         app.watch_project_snippets();
         app.restore_python_interpreter_for(&root);
         if !cfg!(test) {
@@ -5136,6 +5242,12 @@ impl App {
         self.editor.indent_prefs = indent_prefs_in(&self.language_prefs, self.indent_prefs, scope);
         self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         self.sync_run_debug_if_file_changed();
+        if !self.editor.scratch
+            && self.tour.is_none()
+            && let Some(path) = self.editor.path.clone()
+        {
+            self.record_recent_file(&path);
+        }
     }
 
     pub(super) fn sync_editorconfig_poll_mtimes(&mut self) {
@@ -5184,10 +5296,27 @@ impl App {
             .unwrap_or_else(|| self.roots.primary())
     }
 
+    /// Reload the launch block and folder names when a command needs
+    /// them. A changed file cannot silently switch the running workspace.
+    fn workspace_definition(&self) -> Option<crate::workspace::WorkspaceFile> {
+        let file = self.workspace_file.as_deref()?;
+        crate::workspace::read_workspace_file(file)
+            .ok()
+            .filter(|w| w.folders[0] == self.workspace_root())
+    }
+
     /// Every workspace folder as `(name, root)`, for a compound member's
     /// `"folder"` and `${workspaceFolder:name}` (#1425).
     fn workspace_folders(&self) -> Vec<(String, PathBuf)> {
-        crate::dap::configs::workspace_folders(self.roots.iter())
+        let mut folders = crate::dap::configs::workspace_folders(self.roots.iter());
+        if let Some(workspace) = self.workspace_definition() {
+            for (name, root) in &mut folders {
+                if let Some(alias) = workspace.names.get(root) {
+                    name.clone_from(alias);
+                }
+            }
+        }
+        folders
     }
 
     /// The lines of every text buffer open in the active group, by path
@@ -6037,7 +6166,7 @@ pub fn run(
     open_file: Option<PathBuf>,
     open_at: Option<(usize, usize)>,
     zen: bool,
-    workspace_folders: Vec<PathBuf>,
+    workspace_file: Option<crate::workspace::WorkspaceFile>,
 ) -> Result<()> {
     // What building the editor reads that takes real work to make: the
     // built-in secret and agent-prompt regexes (bundled extension manifests
@@ -6093,14 +6222,14 @@ pub fn run(
     }
     // A launch from a .code-workspace file (#163) defines the folder set
     // exactly; otherwise the automatic per-primary store restores.
-    if workspace_folders.is_empty() {
-        let restored_folders = app.restore_workspace_folders();
-        if restored_folders > 0 {
-            app.status = format!("Restored {restored_folders} workspace folder(s)");
-        }
-    } else {
-        for folder in workspace_folders {
-            app.add_workspace_folder(folder);
+    match workspace_file {
+        None => app.restore_workspace_folders(),
+        Some(file) => {
+            app.workspace_file = Some(file.path);
+            let folders: Vec<PathBuf> = file.folders.into_iter().skip(1).collect();
+            if !folders.is_empty() {
+                app.load_workspace(workspace_load::Request::Launch(folders), true, None);
+            }
         }
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
@@ -6144,18 +6273,32 @@ pub fn run(
     // link and tour in order after restoring the launch workspace.
     let launch_focus = std::env::var("CROFT_FOCUS").ok();
     let defer_file = open_file.is_some() || launch_focus.is_some();
+    // Its open folders go into the saved session, which is read and written.
     let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
-        state
-            .tabs
-            .iter()
-            .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
+        !state.explorer.is_empty()
+            || state
+                .tabs
+                .iter()
+                .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
     });
     let mut launch = Some(|app: &mut App| {
         if let Some((session_path, state)) = handoff {
             let left = app.apply_session_state(&state);
-            if app.hold_unrestored_tabs(left) {
-                let _ = std::fs::remove_file(session_path);
-            } else {
+            let folders_saved = app.save_pending_folders();
+            let held = app.hold_unrestored_tabs(left);
+            let spent = held && folders_saved.is_ok();
+            app.adopt_handoff_marks(session_path.clone(), &state, !spent);
+            if let Err(e) = folders_saved {
+                if held {
+                    // The tabs are back, so only the layout is still owed.
+                    let _ = state.without_unsaved_text().save(session_path);
+                }
+                app.status = format!(
+                    "Could not save the open folders ({e:#}); the session is kept at {}",
+                    session_path.display()
+                );
+            }
+            if !held {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(
                     "Some unsaved xlsx cells could not be restored; the session is kept at {}",
@@ -6304,7 +6447,21 @@ pub fn run(
     );
     crate::startup_trace::mark("screen set up");
 
-    let result = main_loop(&mut app, &mut terminal, launch);
+    let mut result = main_loop(&mut app, &mut terminal, launch);
+    if crate::idle_wait::ending() {
+        // First what there is, in case the terminal gives trouble.
+        app.keep_unsaved_for_next_launch();
+        take_last_input(&mut app);
+    }
+    if crate::idle_wait::ending() || result.is_err() {
+        // The window was closed, or croft was told to end: nobody is there to
+        // be asked, so what is unsaved is kept for the next launch.
+        app.keep_unsaved_for_next_launch();
+    }
+    if crate::idle_wait::ending() {
+        // Reading a terminal that is gone fails, too.
+        result = Ok(());
+    }
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
     drop(app.collab.session.take());
@@ -6341,9 +6498,11 @@ pub fn run(
         // Revert the host terminal's default colors (OSC 110/111, plus the
         // iTerm2 sRGB override where present) so the user's shell after
         // croft exits doesn't keep our forced theme colours.
-        out.write_all(reset_host_colors_seq().as_bytes()).ok();
+        out.write_all(crate::host_colors::reset_host_colors_seq().as_bytes())
+            .ok();
         if crate::iterm2_inline::detect_iterm2_inline_support() {
-            out.write_all(reset_session_bg_seq().as_bytes()).ok();
+            out.write_all(crate::host_colors::reset_session_bg_seq().as_bytes())
+                .ok();
         }
         out.flush().ok();
     }
@@ -6383,6 +6542,11 @@ pub fn run(
     crate::pair_host::join_teardowns();
     crate::dap::transport::join_teardowns();
 
+    if let Err(error) = app.recent_saver.finish(Duration::from_secs(2)) {
+        app.exit_notes
+            .push(format!("could not save Open Recent: {error}"));
+    }
+
     // What croft could not do on the way out, said once the shell is the
     // user's again (#862).
     for note in app.exit_notes.drain(..) {
@@ -6402,7 +6566,7 @@ pub fn run(
     // there is no reconnect - the user sees a redraw, not a dropped
     // session. No shell is involved; args are passed as an argv vector.
     if app.pending_reexec {
-        let state = app.capture_session_state();
+        let state = app.capture_handoff();
         let session_path = crate::session_state::handoff_path();
         // Saved once already when the relaunch was armed; this refresh is
         // best-effort, and a failure leaves that copy in place.
@@ -6448,7 +6612,7 @@ pub fn run(
         restore_host_terminal_state();
         match launch_result? {
             crate::remote::RemoteOutcome::ReturnToLocal => {
-                return run(root, None, None, None, false, Vec::new());
+                return run(root, None, None, None, false, None);
             }
             crate::remote::RemoteOutcome::Exited => return Ok(()),
         }
@@ -6541,6 +6705,12 @@ impl App {
         if let Some(until) = self.redaction_reveal_until {
             cap(until);
         }
+        if self.saved_session.is_none()
+            && self.marks_writer.is_none()
+            && let Some(due) = self.marks_save_due
+        {
+            cap(due);
+        }
         if let Some(due) = self.next_hot_exit_deadline(now) {
             cap(due);
         }
@@ -6549,6 +6719,9 @@ impl App {
         }
         if let Some(until) = self.zen_hint_until {
             cap(until);
+        }
+        if let Some(due) = self.next_search_refresh() {
+            cap(due);
         }
         if let Some(leader) = &self.cmd_k_leader {
             cap(leader.at + CMD_K_LEADER_TIMEOUT);
@@ -6710,6 +6883,44 @@ fn finish_deferred_launch(app: &mut App, open: impl FnOnce(&mut App)) {
     app.last_focus_signature = None;
 }
 
+/// Take in what was typed before croft was told to end: those keys may arrive
+/// in the same moment, and the signal overtakes the ones the kernel is still
+/// passing on, hence the short waits. Nothing is drawn, and a terminal that
+/// keeps sending holds croft up for half a second at most.
+fn take_last_input(app: &mut App) {
+    use std::io::Write;
+
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    let mut asked = false;
+    while !app.quit && std::time::Instant::now() < until {
+        let wait = Duration::from_millis(if asked { 100 } else { 25 });
+        match event::poll(wait) {
+            Ok(true) => {}
+            Ok(false) if !asked && crate::idle_wait::input_is_waiting() => {
+                // A resize in the same moment has crossterm leave keys unread
+                // until more input comes (crossterm-rs/crossterm#1126). The
+                // answer to a question is more input.
+                asked = true;
+                let mut out = std::io::stdout();
+                let _ = out.write_all(b"\x1b[c").and_then(|()| out.flush());
+                continue;
+            }
+            _ => return,
+        }
+        match event::read() {
+            Ok(Event::Key(key)) => {
+                if app.handle_key(key).is_err() {
+                    return;
+                }
+            }
+            Ok(Event::Mouse(m)) => app.handle_mouse(m),
+            Ok(Event::Paste(s)) => app.handle_paste(&s),
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
 fn main_loop(
     app: &mut App,
     terminal: &mut CroftTerminal,
@@ -6718,6 +6929,7 @@ fn main_loop(
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
+    crate::idle_wait::watch_for_the_end();
     let mut signing_requests: Option<std::sync::mpsc::Receiver<crate::git::signing::Request>> =
         None;
     // Force the very first frame to render so the user sees the UI even
@@ -6764,7 +6976,7 @@ fn main_loop(
     let mut input_driven = false;
     let mut last_term_input: Option<std::time::Instant> = None;
 
-    while !app.quit {
+    while !app.quit && !crate::idle_wait::ending() {
         iters_in_window += 1;
         if fps_window_start.elapsed() >= Duration::from_secs(1) {
             app.perf.record_window(

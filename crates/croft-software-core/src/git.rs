@@ -151,8 +151,7 @@ pub use staging::stage_path;
 pub use staging::stage_paths;
 pub use staging::unstage_all;
 pub use staging::unstage_path;
-#[cfg(test)]
-use staging::*;
+pub use staging::unstage_paths;
 pub use stash::StashKind;
 pub use stash::list_stashes;
 pub use stash::show_stash;

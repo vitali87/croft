@@ -601,7 +601,16 @@ fn search_result_tooltip_shows_full_path_and_follows_moving_rows() {
         .unwrap();
     assert!(app.drain_search_results());
     app.poll_ui_tooltip();
-    assert_ne!(row_path(&app), before);
+    // #3282: the row the pointer rests on does not move under it...
+    assert_eq!(row_path(&app), before);
+    assert!(app.search.hits.last().unwrap().path.ends_with("a/mod.rs"));
+    // ...and the late hit takes its place once the pointer leaves the rows.
+    point_at(&mut app, (inner.x + 3, inner.y));
+    assert!(app.drain_search_results());
+    assert!(app.search.hits[0].path.ends_with("a/mod.rs"));
+    assert!(!app.drain_search_results());
+    point_at(&mut app, cell);
+    app.poll_ui_tooltip();
     assert_eq!(
         app.ui_tooltip_label.as_deref(),
         Some(row_path(&app).as_str())
@@ -1423,6 +1432,36 @@ fn editor_replace_chord_toggles_and_replaces_single_or_all_with_undo() {
         2,
         "the count reflects the buffer after the replace"
     );
+}
+
+/// A regex that matches between characters is found and replaced (#3319):
+/// `$` with `!` adds it to each line, one at a time or all at once.
+#[test]
+fn a_regex_anchor_is_found_and_replaced_on_each_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.txt", "alpha\nbeta\ngamma");
+    app.open_editor_replace();
+    let state = app.editor_find.as_mut().unwrap();
+    state.opts.use_regex = true;
+    state.replace = String::from("!");
+    app.editor_find_set_query(String::from("^"));
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 3);
+    app.editor_find_set_query(String::from("$"));
+    let state = app.editor_find.as_ref().unwrap();
+    assert_eq!((state.match_count, state.match_index), (3, Some(1)));
+    assert_eq!(app.editor.active_search_match, Some((0, 5, 0)));
+    draw(&mut app, 80, 20);
+
+    app.editor_find_replace_current();
+    assert_eq!(app.editor.lines, ["alpha!", "beta", "gamma"]);
+    assert_eq!(app.editor.active_search_match, Some((1, 4, 0)));
+    app.editor_find_replace_current();
+    app.editor_find_replace_current();
+    assert_eq!(app.editor.lines, ["alpha!", "beta!", "gamma!"]);
+
+    app.editor_find_replace_all();
+    assert_eq!(app.editor.lines, ["alpha!!", "beta!!", "gamma!!"]);
+    assert_eq!(app.status, "Replaced 3 occurrences");
 }
 
 /// #1577: Find in Selection limits counts, stepping, and Replace All to the
@@ -3180,6 +3219,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     };
     app.search.hits.push(stale_hit.clone());
     app.change_workspace_root(sub1.clone());
+    app.settle_workspace_load();
     assert_eq!(app.search.root, sub1);
     assert!(app.search.hits.is_empty());
 
@@ -3191,6 +3231,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     let (tx, rx) = std::sync::mpsc::channel();
     app.search_results_rx = rx;
     app.change_workspace_root(sub2);
+    app.settle_workspace_load();
     tx.send(SearchEvent::Hits(run1, vec![stale_hit.clone()]))
         .unwrap();
     tx.send(SearchEvent::Cancelled(run1)).unwrap();
@@ -3205,6 +3246,7 @@ fn workspace_root_change_retargets_search_and_drops_in_flight_or_stopped_events(
     app.search_results_rx = rx;
     app.set_sidebar_view(SidebarView::Explorer);
     app.change_workspace_root(sub3);
+    app.settle_workspace_load();
     tx.send(SearchEvent::Hits(run2, vec![stale_hit])).unwrap();
     tx.send(SearchEvent::Done(run2)).unwrap();
     app.drain_search_results();
@@ -3249,6 +3291,7 @@ fn a_finished_search_is_not_replaced_after_the_folders_change() {
 
     app.set_sidebar_view(SidebarView::Explorer);
     app.add_workspace_folder(added.path().to_path_buf());
+    app.settle_workspace_load();
     app.run_search_replace_all();
     assert!(app.pending_replace_all.is_none(), "nothing is replaced");
     assert!(
@@ -3512,4 +3555,187 @@ fn remaining_panel_and_modal_boxes_navigate_with_arrows() {
             .is_none()
     );
     assert_eq!(ui.reason.as_deref(), Some("ab!"));
+}
+
+/// #3305: the results of a search that ended follow the files: an edit not yet
+/// saved, its undo, a file made, changed and removed on disk. Ignored files
+/// stay out, and the selection stays on its hit.
+#[test]
+fn search_results_follow_edits_and_files_on_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(root.join("b.txt"), "needle one\nneedle two\n").unwrap();
+    std::fs::write(root.join("sub/c.txt"), "needle three\n").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.submit_search_query();
+    let lists = |app: &mut App, want: &[&str]| {
+        let shown = |app: &App| -> Vec<String> {
+            let name = |h: &crate::search::SearchHit| {
+                let file = h.path.strip_prefix(&root).unwrap().display().to_string();
+                format!("{file}:{} {}", h.line_no, h.line_text)
+            };
+            app.search.hits.iter().map(name).collect()
+        };
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(10),
+            &format!("the results to be {want:?}"),
+            || {
+                app.drain_fs_events();
+                app.drain_search_results();
+                app.poll_search_refresh();
+                shown(app) == want
+            },
+        );
+    };
+    let first = [
+        "b.txt:1 needle one",
+        "b.txt:2 needle two",
+        "sub/c.txt:1 needle three",
+    ];
+    lists(&mut app, &first);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "the run to end and the watcher to start",
+        || {
+            app.drain_fs_events();
+            app.drain_search_results();
+            app.search.progress == crate::widgets::search::SearchProgress::Finished
+                && app.fs_watch.watcher_installed()
+        },
+    );
+    app.search.selected = 2;
+
+    app.editor.open(&root.join("b.txt")).unwrap();
+    app.focus_pane(Pane::Editor);
+    for c in "needle zero".chars() {
+        app.editor.insert_char(c);
+    }
+    app.editor.insert_newline();
+    let edited = [
+        "b.txt:1 needle zero",
+        "b.txt:2 needle one",
+        "b.txt:3 needle two",
+        "sub/c.txt:1 needle three",
+    ];
+    lists(&mut app, &edited);
+    assert_eq!(app.search.selected, 3, "still on needle three");
+
+    while app.editor.dirty {
+        app.editor.undo();
+    }
+    lists(&mut app, &first);
+    assert_eq!(app.search.selected, 2);
+
+    std::fs::write(root.join("noise.log"), "needle\n").unwrap();
+    std::fs::write(root.join("a.txt"), "needle new\n").unwrap();
+    std::fs::write(root.join("sub/c.txt"), "nothing\nneedle three\n").unwrap();
+    let on_disk = [
+        "a.txt:1 needle new",
+        "b.txt:1 needle one",
+        "b.txt:2 needle two",
+        "sub/c.txt:2 needle three",
+    ];
+    lists(&mut app, &on_disk);
+    assert_eq!(app.search.selected, 3, "still on needle three");
+
+    // A folder goes with everything in it.
+    std::fs::rename(root.join("sub"), tmp.path().join(".git/away")).unwrap();
+    std::fs::remove_file(root.join("a.txt")).unwrap();
+    lists(&mut app, &first[..2]);
+    assert_eq!(app.search.selected, 1);
+}
+
+/// #3305: unsaved text in a split without the focus counts as much as in the
+/// one with it, for a run and for keeping its hits up to date.
+#[test]
+fn search_results_keep_unsaved_hits_of_another_split() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a.txt"), tmp.path().join("b.txt"));
+    std::fs::write(&a, "old\n").unwrap();
+    std::fs::write(&b, "other\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&a).unwrap();
+    app.focus_pane(Pane::Editor);
+    "needle ".chars().for_each(|c| app.editor.insert_char(c));
+    app.split_editor();
+    app.editor.open(&b).unwrap();
+    assert!(!app.editor.dirty, "the split with b.txt has the focus");
+    let unsaved = app.unsaved_buffers_for_search();
+    assert_eq!(unsaved, [(a.clone(), String::from("needle old"))]);
+
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.restart_search_refresh();
+    app.focus_editor_group(true);
+    assert!(app.editor.dirty, "the split with a.txt has it");
+    app.poll_search_refresh();
+    assert_eq!(app.next_search_refresh(), None, "nothing was edited");
+    app.focus_editor_group(false);
+
+    app.search.progress = crate::widgets::search::SearchProgress::Finished;
+    app.search_files_changed([a.clone()].iter());
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 1
+    });
+}
+
+/// #3305: a folder that goes away is reported by its own name; the unsaved text
+/// of a file that was in it is still found.
+#[test]
+fn search_results_keep_unsaved_hits_of_a_folder_that_went_away() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let file = sub.join("a.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&file).unwrap();
+    "needle ".chars().for_each(|c| app.editor.insert_char(c));
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.restart_search_refresh();
+    app.search.progress = crate::widgets::search::SearchProgress::Finished;
+
+    std::fs::remove_dir_all(&sub).unwrap();
+    app.search_files_changed([sub].iter());
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 1
+    });
+}
+
+/// #3305: files that change while another side bar is shown are searched on
+/// coming back, and a hit about to be clicked does not move.
+#[test]
+fn search_results_wait_for_the_panel_and_the_pointer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "needle\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.search.run_query();
+    app.set_sidebar_view(SidebarView::Explorer);
+    std::fs::write(&file, "needle\nneedle\n").unwrap();
+    app.search_files_changed([file.clone()].iter());
+    app.poll_search_refresh();
+    assert_eq!(app.next_search_refresh(), None, "the panel is hidden");
+
+    app.set_sidebar_view(SidebarView::Search);
+    let due = app.next_search_refresh().expect("it is searched again");
+    app.search.last_inner = Rect::new(0, 0, 30, 20);
+    app.search.pointer_moved(Some((3, 10)));
+    assert!(
+        app.next_search_refresh().unwrap() > due,
+        "the pointer moved"
+    );
+    app.search.pointer_moved(None);
+    assert_eq!(app.next_search_refresh(), Some(due));
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the second hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 2
+    });
 }

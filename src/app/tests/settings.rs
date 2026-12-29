@@ -1011,6 +1011,7 @@ fn file_associations_apply_on_open_reopen_and_workspace_folder_changes() {
     let card = extra_root.join("card.tpl");
     assert_eq!(crate::highlight::associated_language_id(&card), None);
     app.add_workspace_folder(extra_root.clone());
+    app.settle_workspace_load();
     assert_eq!(
         crate::highlight::associated_language_id(&card).as_deref(),
         Some("html")
@@ -1313,7 +1314,7 @@ fn settings_hub_toggle_writes_override_to_winning_layer_and_survives_reload() {
 
     // Flipping back overrides a platform block inside workspace-local too.
     let local_cfg = crate::config_layers::workspace_local_config_path(tmp.path());
-    let plat = crate::config_layers::current_platform();
+    let plat = crate::layer_file::current_platform();
     std::fs::write(
         &local_cfg,
         format!(r#"{{"{plat}": {{"format_on_save": false}}}}"#),
@@ -1359,7 +1360,7 @@ fn settings_hub_toggle_overrides_synced_and_user_local_layers() {
     let ws = tempfile::tempdir().unwrap();
     let cfg = tempfile::tempdir().unwrap();
     std::fs::write(
-        cfg.path().join(crate::config_layers::SYNCED_CONFIG_NAME),
+        cfg.path().join(crate::layer_file::SYNCED_CONFIG_NAME),
         r#"{"format_on_save": true}"#,
     )
     .unwrap();
@@ -2049,6 +2050,7 @@ fn config_watch_tracks_layers_reroot_and_outside_extends_carried_by_reset() {
 
     // 2. Re-rooting switches watched workspace layer.
     app.change_workspace_root(new.path().to_path_buf());
+    app.settle_workspace_load();
     let old_layer = crate::config_layers::workspace_config_path(old.path());
     let new_layer = crate::config_layers::workspace_config_path(new.path());
     assert!(app.config_watch.watches(&new_layer));

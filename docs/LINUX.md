@@ -4,6 +4,8 @@ Setup notes for running croft on Linux, locally and as the remote target of `cro
 
 Linux is a first-class target: a session on a Linux box over SSH behaves exactly like a local Mac one. There is no second-class remote mode. The Linux-specific parts are getting croft onto the box and the keyboard modifier.
 
+In [croft's own window](APP.md) every shortcut reaches croft, icons and pictures included, so the terminal notes below don't apply.
+
 ## The command modifier
 
 croft follows VS Code's Linux convention: the command modifier is `Ctrl`.
@@ -130,6 +132,21 @@ You can still install distro packages; a PATH copy takes precedence:
 sudo apt install rust-analyzer gopls nodejs npm   # adjust per distro; rust-analyzer optional
 ```
 
+### Angular and Tailwind CSS
+
+Open an Angular template or component under `angular.json`, `.angular-cli.json`
+or a package declaring `@angular/core`. Croft starts `ngserver` with the
+project, workspace and server installation paths for TypeScript and Angular.
+
+Tailwind class completions, hover and colour previews activate under
+`tailwind.config.{js,cjs,mjs,ts,cts,mts}` or a package declaring `tailwindcss`,
+`@tailwindcss/vite`, `@tailwindcss/postcss` or `@tailwindcss/cli`. This includes
+Tailwind 4 projects without a configuration file. Configure your stylesheets
+and content paths as usual.
+
+Both extensions use npm for the server and keep the usual HTML, CSS and
+TypeScript tools available. Disable either extension in Extensions.
+
 ## .NET projects
 
 Install an SDK that can build your project. With a C# source file active,
@@ -179,7 +196,7 @@ or `"${command:pickProcess}"` in place of `program`.
 2. **A cross-compile.** croft builds a static musl binary on your machine and copies it over. This needs the musl target installed locally (`croft setup-cross`).
 3. **A build on the host.** croft compiles on the server, first installing a C toolchain and `pkg-config` with whichever package manager the box has: `apt`, `dnf`/`yum`, `apk`, `pacman`, or `zypper`.
 
-`croft remote <host> --build` skips the release binary and builds from source. Each connect logs the path it took, and why it skipped the others, to `~/.cache/croft/install.log` on your machine.
+`croft remote <host> --build` skips the release binary and builds from source. Each connect logs the path it took, and why it skipped the others, to `~/.cache/croft/install.log` on your machine. While you work on the remote, its status bar names the step the update is at: `building it where you connect from` means there was no release binary to send.
 
 A stock cloud image works as-is. Behaviour, keybindings, latency, and the filesystem-sync invariants are identical to a local session.
 

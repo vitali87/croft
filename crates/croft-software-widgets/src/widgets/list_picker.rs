@@ -179,6 +179,9 @@ pub enum ListPurpose {
     /// Change Language Mode (#1066): Plain Text plus every selectable grammar,
     /// `id` its VS Code language id (`plaintext`, `shellscript`, `python`, …).
     LanguageMode,
+    /// File: Open Recent… (#1498): recently opened workspace folders and
+    /// files, `id` an index into `App::pending_recent`.
+    OpenRecent,
 }
 
 /// The Review Pull Request row that asks for a number or URL instead.
@@ -642,6 +645,7 @@ fn render_picker_card(
             glyph: "\u{203a}",
             query: &picker.query,
             cursor: picker.cursor,
+            anchor: None,
             placeholder: &picker.title,
             count: &count,
             verb: "select",

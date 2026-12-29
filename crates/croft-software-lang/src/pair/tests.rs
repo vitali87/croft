@@ -415,12 +415,12 @@ fn spawn_pilot(
 }
 
 /// Poll `host` until a turn ends, returning every event seen on the way.
-fn wait_turn_done(host: &mut crate::pair_host::PairHost) -> Vec<crate::pair_host::PairEvent> {
+fn wait_turn_done(host: &mut crate::pair_host::PairHost) -> Vec<crate::pair::PairEvent> {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut events = Vec::new();
     while !events
         .iter()
-        .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+        .any(|e| matches!(e, crate::pair::PairEvent::TurnDone { .. }))
     {
         assert!(Instant::now() < deadline, "no TurnDone; saw {events:?}");
         events.extend(host.poll());
@@ -1673,7 +1673,7 @@ fn pair_host_spawns_local_backend_without_a_child() {
         host.poll().iter().any(|e| {
             matches!(
                 e,
-                crate::pair_host::PairEvent::TurnDone {
+                crate::pair::PairEvent::TurnDone {
                     cancelled: false,
                     failed: None
                 }
@@ -2114,7 +2114,7 @@ fn the_seat_stays_busy_until_turn_done_is_consumed() {
         if host
             .poll()
             .iter()
-            .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+            .any(|e| matches!(e, crate::pair::PairEvent::TurnDone { .. }))
         {
             break;
         }
@@ -2155,7 +2155,7 @@ fn the_seat_stays_busy_until_turn_done_is_consumed() {
         if host
             .poll()
             .iter()
-            .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+            .any(|e| matches!(e, crate::pair::PairEvent::TurnDone { .. }))
         {
             break;
         }
@@ -2217,7 +2217,7 @@ fn a_failed_yield_leaves_no_look_behind() {
         if host
             .poll()
             .iter()
-            .any(|e| matches!(e, crate::pair_host::PairEvent::Died(_)))
+            .any(|e| matches!(e, crate::pair::PairEvent::Died(_)))
         {
             break;
         }
@@ -2404,13 +2404,13 @@ fn pair_host_note_lifecycle_fenced_manual_and_across_turns() {
 
     // Wait until both TurnDone and NoteAdded land (poll drains events first).
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut events: Vec<crate::pair_host::PairEvent> = Vec::new();
+    let mut events: Vec<crate::pair::PairEvent> = Vec::new();
     while !(events
         .iter()
-        .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+        .any(|e| matches!(e, crate::pair::PairEvent::TurnDone { .. }))
         && events
             .iter()
-            .any(|e| matches!(e, crate::pair_host::PairEvent::NoteAdded { .. })))
+            .any(|e| matches!(e, crate::pair::PairEvent::NoteAdded { .. })))
     {
         assert!(
             Instant::now() < deadline,
@@ -2422,7 +2422,7 @@ fn pair_host_note_lifecycle_fenced_manual_and_across_turns() {
     let note = events
         .iter()
         .find_map(|e| match e {
-            crate::pair_host::PairEvent::NoteAdded {
+            crate::pair::PairEvent::NoteAdded {
                 file, row, body, ..
             } => Some((file.clone(), *row, body.clone())),
             _ => None,
@@ -2509,7 +2509,7 @@ fn yield_turn_suppresses_edits() {
     assert!(
         !events.iter().any(|e| matches!(
             e,
-            crate::pair_host::PairEvent::Commentary(c)
+            crate::pair::PairEvent::Commentary(c)
                 if c.contains("suppressed") || c.contains("[claude]")
         )),
         "diagnostics must not become comment boxes; saw {events:?}"
@@ -3153,7 +3153,7 @@ fn reasoning_content_becomes_one_thinking_event() {
     let thinking: Vec<String> = ev_rx
         .try_iter()
         .filter_map(|e| match e {
-            crate::pair_host::PairEvent::Thinking(t) => Some(t),
+            crate::pair::PairEvent::Thinking(t) => Some(t),
             _ => None,
         })
         .collect();
@@ -3225,6 +3225,22 @@ fn the_anthropic_body_keeps_system_top_level() {
             .any(|(n, v)| *n == "anthropic-version" && v == "2023-06-01")
     );
     assert!(r.body.get("anthropic-version").is_none());
+}
+
+/// The reasoning effort goes out in each wire's own field, and only when set.
+#[test]
+fn the_reasoning_effort_uses_each_wires_own_field() {
+    let none = crate::session::PairTuning::default();
+    let mut p = params("S", &none);
+    let a = local::request(local::Api::Anthropic, &p, &convo()).body;
+    assert!(a.get("output_config").is_none());
+    p.reasoning = Some("low");
+    let a = local::request(local::Api::Anthropic, &p, &convo()).body;
+    assert_eq!(a["output_config"], json!({ "effort": "low" }));
+    assert!(a.get("reasoning_effort").is_none() && a.get("thinking").is_none());
+    let o = local::request(local::Api::OpenAi, &p, &convo()).body;
+    assert_eq!(o["reasoning_effort"], "low");
+    assert!(o.get("output_config").is_none());
 }
 
 /// A system message already in the conversation wins; there is exactly one

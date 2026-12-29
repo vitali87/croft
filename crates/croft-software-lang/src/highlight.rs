@@ -3,8 +3,18 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, RwLock};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
+use crate::ext_proto::Highlight;
 use crate::theme::SyntaxPalette;
 use crate::ts_pack::*;
+
+mod grammars;
+#[cfg(test)]
+use grammars::reload_user_grammars;
+pub use grammars::{
+    Colorer, color_with_programs, languages_of_programs, load_enabled_grammars_once, program_for,
+    reload_enabled_grammars,
+};
+pub use grammars::{custom_block_comment, custom_line_comment};
 
 /// Order matters: the index assigned by `HighlightConfiguration::configure`
 /// is the same as the index into this slice and into `HIGHLIGHT_STYLES`.
@@ -845,49 +855,90 @@ pub enum LangKind {
     /// `<style>` blocks in the language their `lang` attribute names.
     Vue,
     Svelte,
+    /// Astro component (#1632): optional `---` TypeScript frontmatter followed
+    /// by HTML with `<script>` and `<style>` blocks.
+    Astro,
+    // Widely-used languages beyond the compiled tree-sitter set (#1632).
+    Php,
+    Kotlin,
+    Swift,
+    Dart,
+    Elixir,
+    Hcl,
+    GraphQl,
+    Protobuf,
+    Ini,
+    Haskell,
+    Zig,
+    R,
+    /// A grammar contributed by a user extension via `[[grammars]]` in
+    /// `extension.toml` (#1632), keyed by its interned lowercase language id.
+    Custom(&'static str),
 }
 
 /// Display name for a language mode, matching VS Code's status-bar labels.
 /// `None` is a buffer with no recognised grammar.
 pub fn language_label(lang: Option<LangKind>) -> &'static str {
+    language_names(lang).0
+}
+
+/// The display name and VS Code scope id for each mode. Keep both names
+/// together so the picker and snippet matching cover the same languages.
+pub fn language_names(lang: Option<LangKind>) -> (&'static str, &'static str) {
     match lang {
-        None => "Plain Text",
-        Some(LangKind::Rust) => "Rust",
-        Some(LangKind::Python) => "Python",
-        Some(LangKind::JavaScript) => "JavaScript",
-        Some(LangKind::TypeScript) => "TypeScript",
-        Some(LangKind::Tsx) => "TypeScript JSX",
-        Some(LangKind::Json) => "JSON",
-        Some(LangKind::Xml) => "XML",
-        Some(LangKind::Toml) => "TOML",
-        Some(LangKind::Yaml) => "YAML",
-        Some(LangKind::Markdown) => "Markdown",
-        Some(LangKind::Go) => "Go",
-        Some(LangKind::Html) => "HTML",
-        Some(LangKind::Css) => "CSS",
-        Some(LangKind::Bash) => "Shell Script",
-        Some(LangKind::C) => "C",
-        Some(LangKind::Cpp) => "C++",
-        Some(LangKind::Lua) => "Lua",
-        Some(LangKind::Ql) => "CodeQL",
-        Some(LangKind::Dbscheme) => "CodeQL Database Scheme",
-        Some(LangKind::Java) => "Java",
-        Some(LangKind::Ruby) => "Ruby",
-        Some(LangKind::CSharp) => "C#",
-        Some(LangKind::Sql) => "SQL",
-        Some(LangKind::Make) => "Makefile",
-        Some(LangKind::Dockerfile) => "Dockerfile",
-        Some(LangKind::Vue) => "Vue",
-        Some(LangKind::Svelte) => "Svelte",
+        None => ("Plain Text", "plaintext"),
+        Some(LangKind::Rust) => ("Rust", "rust"),
+        Some(LangKind::Python) => ("Python", "python"),
+        Some(LangKind::JavaScript) => ("JavaScript", "javascript"),
+        Some(LangKind::TypeScript) => ("TypeScript", "typescript"),
+        Some(LangKind::Tsx) => ("TypeScript JSX", "typescriptreact"),
+        Some(LangKind::Json) => ("JSON", "json"),
+        Some(LangKind::Xml) => ("XML", "xml"),
+        Some(LangKind::Toml) => ("TOML", "toml"),
+        Some(LangKind::Yaml) => ("YAML", "yaml"),
+        Some(LangKind::Markdown) => ("Markdown", "markdown"),
+        Some(LangKind::Go) => ("Go", "go"),
+        Some(LangKind::Html) => ("HTML", "html"),
+        Some(LangKind::Css) => ("CSS", "css"),
+        Some(LangKind::Bash) => ("Shell Script", "shellscript"),
+        Some(LangKind::C) => ("C", "c"),
+        Some(LangKind::Cpp) => ("C++", "cpp"),
+        Some(LangKind::Lua) => ("Lua", "lua"),
+        Some(LangKind::Ql) => ("CodeQL", "ql"),
+        Some(LangKind::Dbscheme) => ("CodeQL Database Scheme", "dbscheme"),
+        Some(LangKind::Java) => ("Java", "java"),
+        Some(LangKind::Ruby) => ("Ruby", "ruby"),
+        Some(LangKind::CSharp) => ("C#", "csharp"),
+        Some(LangKind::Sql) => ("SQL", "sql"),
+        Some(LangKind::Make) => ("Makefile", "makefile"),
+        Some(LangKind::Dockerfile) => ("Dockerfile", "dockerfile"),
+        Some(LangKind::Vue) => ("Vue", "vue"),
+        Some(LangKind::Svelte) => ("Svelte", "svelte"),
+        Some(LangKind::Astro) => ("Astro", "astro"),
+        Some(LangKind::Php) => ("PHP", "php"),
+        Some(LangKind::Kotlin) => ("Kotlin", "kotlin"),
+        Some(LangKind::Swift) => ("Swift", "swift"),
+        Some(LangKind::Dart) => ("Dart", "dart"),
+        Some(LangKind::Elixir) => ("Elixir", "elixir"),
+        Some(LangKind::Hcl) => ("Terraform / HCL", "hcl"),
+        Some(LangKind::GraphQl) => ("GraphQL", "graphql"),
+        Some(LangKind::Protobuf) => ("Protocol Buffers", "proto"),
+        Some(LangKind::Ini) => ("INI", "ini"),
+        Some(LangKind::Haskell) => ("Haskell", "haskell"),
+        Some(LangKind::Zig) => ("Zig", "zig"),
+        Some(LangKind::R) => ("R", "r"),
+        Some(LangKind::Custom(id)) => (grammars::custom_label(id), id),
     }
 }
 
 /// The bare tree-sitter grammar handle for `kind` — the parser the
-/// expand-selection node-ancestry fallback walks (#254). Kept beside
-/// `build_config` so a new grammar joins highlighting and selection
-/// growth in one place.
-pub fn language_for(kind: LangKind) -> tree_sitter::Language {
-    match kind {
+/// expand-selection node-ancestry fallback walks (#254). Returns `None` for
+/// token grammars that have no bundled Tree-sitter parser.
+pub fn language_for(kind: LangKind) -> Option<tree_sitter::Language> {
+    if let LangKind::Custom(id) = kind {
+        return grammars::custom_parser(id).and_then(language_for);
+    }
+    Some(match kind {
         LangKind::Rust => tree_sitter_rust::LANGUAGE.into(),
         LangKind::Python => tree_sitter_python::LANGUAGE.into(),
         LangKind::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
@@ -913,12 +964,52 @@ pub fn language_for(kind: LangKind) -> tree_sitter::Language {
         LangKind::Sql => tree_sitter_sequel::LANGUAGE.into(),
         LangKind::Make => tree_sitter_make::LANGUAGE.into(),
         LangKind::Dockerfile => tree_sitter_containerfile::LANGUAGE.into(),
-        LangKind::Vue | LangKind::Svelte => tree_sitter_html::LANGUAGE.into(),
-    }
+        LangKind::Vue | LangKind::Svelte | LangKind::Astro => tree_sitter_html::LANGUAGE.into(),
+        LangKind::Php
+        | LangKind::Kotlin
+        | LangKind::Swift
+        | LangKind::Dart
+        | LangKind::Elixir
+        | LangKind::Hcl
+        | LangKind::GraphQl
+        | LangKind::Protobuf
+        | LangKind::Ini
+        | LangKind::Haskell
+        | LangKind::Zig
+        | LangKind::R
+        | LangKind::Custom(_) => return None,
+    })
+}
+
+fn builtin_or_custom_id(kind: LangKind) -> Option<&'static str> {
+    Some(match kind {
+        LangKind::Custom(id) => id,
+        LangKind::Php => "php",
+        LangKind::Kotlin => "kotlin",
+        LangKind::Swift => "swift",
+        LangKind::Dart => "dart",
+        LangKind::Elixir => "elixir",
+        LangKind::Hcl => "hcl",
+        LangKind::GraphQl => "graphql",
+        LangKind::Protobuf => "proto",
+        LangKind::Ini => "ini",
+        LangKind::Haskell => "haskell",
+        LangKind::Zig => "zig",
+        LangKind::R => "r",
+        LangKind::Astro => "astro",
+        _ => return None,
+    })
 }
 
 pub fn lang_for_extension(ext: &str) -> Option<LangKind> {
-    Some(match ext {
+    if let Some(custom) = grammars::custom_for_extension(ext) {
+        return Some(custom);
+    }
+    // Preserve Unix `.C` (uppercase) as C++ before case-folding.
+    if ext == "C" {
+        return Some(LangKind::Cpp);
+    }
+    Some(match ext.to_ascii_lowercase().as_str() {
         "rs" => LangKind::Rust,
         "py" | "pyi" | "pyw" => LangKind::Python,
         "js" | "mjs" | "cjs" | "jsx" => LangKind::JavaScript,
@@ -937,7 +1028,7 @@ pub fn lang_for_extension(ext: &str) -> Option<LangKind> {
         "css" | "scss" | "sass" | "less" => LangKind::Css,
         "sh" | "bash" | "zsh" => LangKind::Bash,
         "c" | "h" => LangKind::C,
-        "cpp" | "cc" | "cxx" | "c++" | "C" | "hpp" | "hxx" | "h++" => LangKind::Cpp,
+        "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hxx" | "h++" => LangKind::Cpp,
         "lua" => LangKind::Lua,
         // CodeQL queries and libraries (#578).
         "ql" | "qll" => LangKind::Ql,
@@ -950,13 +1041,27 @@ pub fn lang_for_extension(ext: &str) -> Option<LangKind> {
         "dockerfile" | "containerfile" => LangKind::Dockerfile,
         "vue" => LangKind::Vue,
         "svelte" => LangKind::Svelte,
+        "astro" => LangKind::Astro,
+        "php" | "phtml" => LangKind::Php,
+        "kt" | "kts" => LangKind::Kotlin,
+        "swift" => LangKind::Swift,
+        "dart" => LangKind::Dart,
+        "ex" | "exs" => LangKind::Elixir,
+        "tf" | "tfvars" | "hcl" => LangKind::Hcl,
+        "graphql" | "gql" => LangKind::GraphQl,
+        "proto" => LangKind::Protobuf,
+        "ini" | "cfg" | "conf" => LangKind::Ini,
+        "hs" | "lhs" => LangKind::Haskell,
+        "zig" | "zon" => LangKind::Zig,
+        "r" => LangKind::R,
         _ => return None,
     })
 }
 
 /// The language for `path`: what `files_associations` gives it (#1574),
-/// else its extension, else a well-known file name with none of its own
-/// (`Dockerfile`, `Makefile`, `Gemfile`, #1226).
+/// else a user extension filename pattern (#1632), else its extension, else a
+/// well-known file name with none of its own (`Dockerfile`, `Makefile`,
+/// `Gemfile`, #1226).
 pub fn lang_for_path(path: &std::path::Path) -> Option<LangKind> {
     lang_for_path_and_first_line(path, None)
 }
@@ -976,6 +1081,9 @@ pub fn lang_for_path_and_first_line(
         if let Some(lang) = lang_for_language_id(&id) {
             return Some(lang);
         }
+    }
+    if let Some(custom) = grammars::custom_for_filename(path) {
+        return Some(custom);
     }
     let name = path.file_name()?.to_str()?;
     let by_name = match name {
@@ -998,7 +1106,7 @@ pub fn lang_for_path_and_first_line(
     by_name
         .or_else(|| path.extension()?.to_str().and_then(lang_for_extension))
         .or_else(|| {
-            let lang = crate::lsp::languages::from_path(path)?;
+            let lang = crate::ext_manifest::languages::from_path(path)?;
             lang_for_language_id(lang.lsp_id())
         })
         .or_else(|| first_line.and_then(lang_for_first_line))
@@ -1009,7 +1117,7 @@ pub fn lang_for_path_and_first_line(
 /// so highlighting and LSP routing agree on every shebang, with a fallback for
 /// Ruby scripts (which have a grammar but no bundled LSP).
 pub fn lang_for_first_line(first_line: &str) -> Option<LangKind> {
-    if let Some(lang) = crate::lsp::languages::from_first_line(first_line)
+    if let Some(lang) = crate::ext_manifest::languages::from_first_line(first_line)
         && let Some(kind) = lang_for_language_id(lang.lsp_id())
     {
         return Some(kind);
@@ -1043,7 +1151,13 @@ pub fn lang_for_first_line(first_line: &str) -> Option<LangKind> {
 /// `typescriptreact`, `shellscript`), the ids `files_associations` names
 /// (#1574). None for an id croft has no grammar for.
 pub fn lang_for_language_id(id: &str) -> Option<LangKind> {
-    Some(match normalised_language_id(id).as_str() {
+    let norm = normalised_language_id(id);
+    grammars::custom_for_language_id(&norm).or_else(|| bundled_language_id(&norm))
+}
+
+/// Parser aliases only refer to bundled languages and cannot form cycles.
+fn bundled_language_id(norm: &str) -> Option<LangKind> {
+    Some(match norm {
         "rust" => LangKind::Rust,
         "python" => LangKind::Python,
         "javascript" | "javascriptreact" => LangKind::JavaScript,
@@ -1071,6 +1185,19 @@ pub fn lang_for_language_id(id: &str) -> Option<LangKind> {
         "dockerfile" => LangKind::Dockerfile,
         "vue" => LangKind::Vue,
         "svelte" => LangKind::Svelte,
+        "astro" => LangKind::Astro,
+        "php" => LangKind::Php,
+        "kotlin" => LangKind::Kotlin,
+        "swift" => LangKind::Swift,
+        "dart" => LangKind::Dart,
+        "elixir" => LangKind::Elixir,
+        "hcl" | "terraform" => LangKind::Hcl,
+        "graphql" => LangKind::GraphQl,
+        "proto" | "proto3" | "protobuf" => LangKind::Protobuf,
+        "ini" | "properties" => LangKind::Ini,
+        "haskell" => LangKind::Haskell,
+        "zig" => LangKind::Zig,
+        "r" => LangKind::R,
         _ => return None,
     })
 }
@@ -1095,6 +1222,11 @@ pub fn normalised_language_id(id: &str) -> String {
         "py" => "python",
         "rs" => "rust",
         "rb" => "ruby",
+        "kt" | "kts" => "kotlin",
+        "tf" | "tfvars" => "terraform",
+        "gql" => "graphql",
+        "ex" | "exs" => "elixir",
+        "hs" => "haskell",
         "text" | "txt" | "plain" => "plaintext",
         _ => return id,
     }
@@ -1107,7 +1239,7 @@ pub fn normalised_language_id(id: &str) -> String {
 pub fn known_language_id(id: &str) -> bool {
     id == "plaintext"
         || lang_for_language_id(id).is_some()
-        || crate::lsp::languages::resolve(id).is_some()
+        || crate::ext_manifest::languages::resolve(id).is_some()
 }
 
 /// One workspace's `files_associations` (#1574), ready to match: each glob
@@ -1230,6 +1362,11 @@ pub fn lang_for_fence(info: &str) -> Option<LangKind> {
         "ruby" => LangKind::Ruby,
         "make" | "makefile" => LangKind::Make,
         "docker" => LangKind::Dockerfile,
+        "kotlin" => LangKind::Kotlin,
+        "elixir" => LangKind::Elixir,
+        "terraform" => LangKind::Hcl,
+        "protobuf" | "proto3" => LangKind::Protobuf,
+        "haskell" => LangKind::Haskell,
         other => return lang_for_extension(other),
     })
 }
@@ -1286,19 +1423,19 @@ struct LangQueries {
     locals: std::borrow::Cow<'static, str>,
 }
 
-/// True when `kind` uses the direct incremental `tree_sitter::Tree` engine
-/// (every bundled language except the 4 injection-heavy markup grammars
-/// `Markdown`, `Html`, `Vue`, and `Svelte`).
+/// Languages with injections or portable grammar rules use the whole-file
+/// highlighter. The rest share a directly editable tree with the editor.
 pub fn supports_incremental(kind: LangKind) -> bool {
-    !matches!(
-        kind,
-        LangKind::Markdown | LangKind::Html | LangKind::Vue | LangKind::Svelte
-    )
+    builtin_or_custom_id(kind).is_none()
+        && !matches!(
+            kind,
+            LangKind::Markdown | LangKind::Html | LangKind::Vue | LangKind::Svelte
+        )
 }
 
-fn lang_queries(kind: LangKind) -> LangQueries {
+fn lang_queries(kind: LangKind) -> Option<LangQueries> {
     use std::borrow::Cow;
-    match kind {
+    Some(match kind {
         LangKind::Rust => {
             // Prepend a broad `(identifier) @variable` carrier so the locals
             // query can emit a parameter reference's resolved colour (the
@@ -1482,7 +1619,7 @@ fn lang_queries(kind: LangKind) -> LangQueries {
             injections: HTML_INJECTIONS_QUERY,
             locals: Cow::Borrowed(""),
         },
-        LangKind::Vue | LangKind::Svelte => LangQueries {
+        LangKind::Vue | LangKind::Svelte | LangKind::Astro => LangQueries {
             language: tree_sitter_html::LANGUAGE.into(),
             name: "html",
             highlights: Cow::Borrowed(tree_sitter_html::HIGHLIGHTS_QUERY),
@@ -1603,11 +1740,24 @@ fn lang_queries(kind: LangKind) -> LangQueries {
             injections: "",
             locals: Cow::Borrowed(""),
         },
-    }
+        LangKind::Php
+        | LangKind::Kotlin
+        | LangKind::Swift
+        | LangKind::Dart
+        | LangKind::Elixir
+        | LangKind::Hcl
+        | LangKind::GraphQl
+        | LangKind::Protobuf
+        | LangKind::Ini
+        | LangKind::Haskell
+        | LangKind::Zig
+        | LangKind::R
+        | LangKind::Custom(_) => return None,
+    })
 }
 
 fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
-    let q = lang_queries(kind);
+    let q = lang_queries(kind)?;
     let mut cfg = HighlightConfiguration::new(
         q.language,
         q.name,
@@ -1679,7 +1829,7 @@ fn shared_incremental_config(kind: LangKind) -> Option<&'static IncrementalConfi
 }
 
 fn build_incremental_config(kind: LangKind) -> Option<IncrementalConfig> {
-    let q = lang_queries(kind);
+    let q = lang_queries(kind)?;
     let has_locals = !q.locals.trim().is_empty();
     let mut combined = String::with_capacity(q.locals.len() + q.highlights.len() + 1);
     let locals_len = q.locals.len();
@@ -2131,24 +2281,70 @@ pub fn protected_ranges_for_tree(
     Some(protected)
 }
 
-fn highlight_tree_with_palette_cancel<'a>(
+fn highlight_tree_with_palette_cancel(
     kind: LangKind,
     tree: &tree_sitter::Tree,
-    text: &'a [u8],
+    text: &[u8],
     line_starts: &[usize],
     palette: &SyntaxPalette,
     byte_window: Option<HighlightWindow>,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightWithProtected> {
-    use streaming_iterator::StreamingIterator;
-
     let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
     let mut protected: Vec<(usize, usize)> = Vec::new();
-    let cfg = match shared_incremental_config(kind) {
-        Some(c) => c,
-        None => return Some((per_line, protected)),
-    };
     let lut = PaletteLut::from_palette(palette);
+    let mut cursor_line = match &byte_window {
+        Some(HighlightWindow::Viewport(win)) => line_starts
+            .partition_point(|&at| at <= win.start.min(text.len()))
+            .saturating_sub(1),
+        None => 0,
+    };
+    walk_tree(kind, tree, text, byte_window, cancel, |start, end, hi| {
+        let idx = hi as usize;
+        if lut.is_protected[idx] {
+            match protected.last_mut() {
+                Some(last) if last.1 >= start => last.1 = last.1.max(end),
+                _ => protected.push((start, end)),
+            }
+        }
+        let style = lut.styles[idx];
+        let mut put = |start, end, style| {
+            project_range(
+                start,
+                end,
+                style,
+                line_starts,
+                &mut cursor_line,
+                &mut per_line,
+            );
+        };
+        if lut.is_comment[idx] {
+            for (ks, ke, st) in comment_keyword_spans(text, start, end, style, lut.is_light) {
+                put(ks, ke, st);
+            }
+        } else {
+            put(start, end, style);
+        }
+    })?;
+    Some((per_line, protected))
+}
+
+/// Say what each part of `text` is, from the first to the last: `emit` gets its
+/// bytes and the index of its name in [`HIGHLIGHT_NAMES`], or one past the last
+/// for what no query names. `None` once `cancel` is set.
+fn walk_tree<'a>(
+    kind: LangKind,
+    tree: &tree_sitter::Tree,
+    text: &'a [u8],
+    byte_window: Option<HighlightWindow>,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+    mut emit: impl FnMut(usize, usize, u8),
+) -> Option<()> {
+    use streaming_iterator::StreamingIterator;
+
+    let Some(cfg) = shared_incremental_config(kind) else {
+        return Some(());
+    };
     let default_idx = HIGHLIGHT_NAMES.len() as u8;
 
     let (emit_start, emit_end, query_start) = match byte_window {
@@ -2189,40 +2385,11 @@ fn highlight_tree_with_palette_cancel<'a>(
     // Active nested highlight stack: `(end_byte, highlight_index)`.
     let mut hi_stack: Vec<(usize, u8)> = Vec::new();
     let mut pos = query_start;
-    let mut cursor_line = if emit_start > 0 {
-        match line_starts.binary_search(&emit_start) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        }
-    } else {
-        0usize
-    };
 
-    let emit_source = |s: usize,
-                       e: usize,
-                       hi: u8,
-                       protected: &mut Vec<(usize, usize)>,
-                       cursor_line: &mut usize,
-                       per_line: &mut [Vec<HiSpan>]| {
-        let cs = s.max(emit_start);
-        let ce = e.min(emit_end);
-        if cs >= ce {
-            return;
-        }
-        let idx = hi as usize;
-        if lut.is_protected[idx] {
-            match protected.last_mut() {
-                Some(last) if last.1 >= cs => last.1 = last.1.max(ce),
-                _ => protected.push((cs, ce)),
-            }
-        }
-        let style = lut.styles[idx];
-        if lut.is_comment[idx] {
-            for (ks, ke, st) in comment_keyword_spans(text, cs, ce, style, lut.is_light) {
-                project_range(ks, ke, st, line_starts, cursor_line, per_line);
-            }
-        } else {
-            project_range(cs, ce, style, line_starts, cursor_line, per_line);
+    let mut emit_source = |s: usize, e: usize, hi: u8| {
+        let (start, end) = (s.max(emit_start), e.min(emit_end));
+        if start < end {
+            emit(start, end, hi);
         }
     };
 
@@ -2233,14 +2400,11 @@ fn highlight_tree_with_palette_cancel<'a>(
         def_value_end: usize,
     }
 
-    let flush_node = |node_range: std::ops::Range<usize>,
-                      node_caps: &[NodeCapture],
-                      scope_stack: &mut Vec<LocalScope<'a>>,
-                      hi_stack: &mut Vec<(usize, u8)>,
-                      pos: &mut usize,
-                      protected: &mut Vec<(usize, usize)>,
-                      cursor_line: &mut usize,
-                      per_line: &mut [Vec<HiSpan>]| {
+    let mut flush_node = |node_range: std::ops::Range<usize>,
+                          node_caps: &[NodeCapture],
+                          scope_stack: &mut Vec<LocalScope<'a>>,
+                          hi_stack: &mut Vec<(usize, u8)>,
+                          pos: &mut usize| {
         if node_caps.is_empty() || node_range.is_empty() {
             return;
         }
@@ -2322,7 +2486,7 @@ fn highlight_tree_with_palette_cancel<'a>(
         while let Some(&(top_end, top_hi)) = hi_stack.last() {
             if top_end <= start {
                 if top_end > *pos {
-                    emit_source(*pos, top_end, top_hi, protected, cursor_line, per_line);
+                    emit_source(*pos, top_end, top_hi);
                     *pos = top_end;
                 }
                 hi_stack.pop();
@@ -2332,7 +2496,7 @@ fn highlight_tree_with_palette_cancel<'a>(
         }
         if start > *pos {
             let active = hi_stack.last().map_or(default_idx, |&(_, h)| h);
-            emit_source(*pos, start, active, protected, cursor_line, per_line);
+            emit_source(*pos, start, active);
             *pos = start;
         }
         if node_range.end > *pos {
@@ -2364,9 +2528,6 @@ fn highlight_tree_with_palette_cancel<'a>(
                     &mut scope_stack,
                     &mut hi_stack,
                     &mut pos,
-                    &mut protected,
-                    &mut cursor_line,
-                    &mut per_line,
                 );
                 cur_caps.clear();
             }
@@ -2404,9 +2565,6 @@ fn highlight_tree_with_palette_cancel<'a>(
             &mut scope_stack,
             &mut hi_stack,
             &mut pos,
-            &mut protected,
-            &mut cursor_line,
-            &mut per_line,
         );
     }
 
@@ -2414,28 +2572,14 @@ fn highlight_tree_with_palette_cancel<'a>(
     while let Some((top_end, top_hi)) = hi_stack.pop() {
         let clamped = top_end.min(emit_end);
         if clamped > pos {
-            emit_source(
-                pos,
-                clamped,
-                top_hi,
-                &mut protected,
-                &mut cursor_line,
-                &mut per_line,
-            );
+            emit_source(pos, clamped, top_hi);
             pos = clamped;
         }
     }
     if emit_end > pos {
-        emit_source(
-            pos,
-            emit_end,
-            default_idx,
-            &mut protected,
-            &mut cursor_line,
-            &mut per_line,
-        );
+        emit_source(pos, emit_end, default_idx);
     }
-    Some((per_line, protected))
+    Some(())
 }
 
 /// One styled byte-range inside a line.
@@ -2745,12 +2889,149 @@ fn highlight_text_with_palette_cancel(
             cancel,
         );
     }
-    let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
-    let mut protected: Vec<(usize, usize)> = Vec::new();
-    let cfg = match registry.get(kind) {
-        Some(c) => c,
-        None => return Some((per_line, protected)),
+    if kind == LangKind::Astro {
+        return highlight_astro_with_palette(registry, text, line_starts, palette, cancel);
+    }
+    if let LangKind::Custom(id) = kind {
+        if let Some(cfg) = grammars::custom_config(id) {
+            return highlight_config_with_palette(&cfg, kind, text, line_starts, palette, cancel);
+        }
+        if let Some(decl) = grammars::custom_declarative_for_id(id) {
+            return grammars::highlight_declarative(&decl, text, line_starts, palette, cancel);
+        }
+        return Some((vec![Vec::new(); line_starts.len()], Vec::new()));
+    }
+    if let Some(decl) = grammars::builtin_declarative(kind) {
+        return grammars::highlight_declarative(decl, text, line_starts, palette, cancel);
+    }
+    let Some(cfg) = registry.get(kind) else {
+        return Some((vec![Vec::new(); line_starts.len()], Vec::new()));
     };
+    highlight_config_with_palette(cfg, kind, text, line_starts, palette, cancel)
+}
+
+/// Highlight an Astro component (#1632): optional `--- ... ---` TypeScript
+/// frontmatter at the top of the file followed by HTML with `<script>`/`<style>`
+/// injections.
+fn highlight_astro_with_palette(
+    registry: &mut LangRegistry,
+    text: &[u8],
+    line_starts: &[usize],
+    palette: &SyntaxPalette,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightWithProtected> {
+    if line_starts.len() >= 2
+        && astro_is_fence(text, line_starts, 0)
+        && let Some(close_line) =
+            (1..line_starts.len()).find(|&l| astro_is_fence(text, line_starts, l))
+    {
+        let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
+        let mut protected: Vec<(usize, usize)> = Vec::new();
+        let mut cursor_line = 0;
+        let fence_style = palette_style_for_name(palette, "punctuation.delimiter");
+
+        // Opening `---` fence line.
+        let open_end = line_end_byte(text, line_starts, 0);
+        project_range(
+            0,
+            open_end,
+            fence_style,
+            line_starts,
+            &mut cursor_line,
+            &mut per_line,
+        );
+
+        // Frontmatter body (lines 1..close_line) highlighted as TypeScript.
+        if close_line > 1 {
+            let fm_start = line_starts[1];
+            let fm_end = line_starts[close_line];
+            let sub_starts: Vec<usize> = line_starts[1..close_line]
+                .iter()
+                .map(|s| s - fm_start)
+                .collect();
+            let (fm_lines, fm_prot) = highlight_text_with_palette_cancel(
+                registry,
+                LangKind::TypeScript,
+                &text[fm_start..fm_end],
+                &sub_starts,
+                palette,
+                cancel,
+            )?;
+            for (i, spans) in fm_lines.into_iter().enumerate() {
+                per_line[1 + i] = spans;
+            }
+            for (s, e) in fm_prot {
+                protected.push((s + fm_start, e + fm_start));
+            }
+        }
+
+        // Closing `---` fence line.
+        let close_start = line_starts[close_line];
+        let close_end = line_end_byte(text, line_starts, close_line);
+        project_range(
+            close_start,
+            close_end,
+            fence_style,
+            line_starts,
+            &mut cursor_line,
+            &mut per_line,
+        );
+
+        // Template body after the closing fence highlighted via SFC HTML+script+style.
+        let body_line = close_line + 1;
+        if body_line < line_starts.len() {
+            let body_start = line_starts[body_line];
+            let sub_starts: Vec<usize> = line_starts[body_line..]
+                .iter()
+                .map(|s| s - body_start)
+                .collect();
+            let (body_lines, body_prot) = highlight_text_with_palette_cancel(
+                registry,
+                LangKind::Vue,
+                &text[body_start..],
+                &sub_starts,
+                palette,
+                cancel,
+            )?;
+            for (i, spans) in body_lines.into_iter().enumerate() {
+                per_line[body_line + i] = spans;
+            }
+            for (s, e) in body_prot {
+                protected.push((s + body_start, e + body_start));
+            }
+        }
+        return Some((per_line, protected));
+    }
+    highlight_text_with_palette_cancel(registry, LangKind::Vue, text, line_starts, palette, cancel)
+}
+
+fn line_end_byte(text: &[u8], line_starts: &[usize], line: usize) -> usize {
+    let next = line_starts.get(line + 1).copied().unwrap_or(text.len());
+    let mut end = next;
+    if end > line_starts[line] && text[end - 1] == b'\n' {
+        end -= 1;
+    }
+    if end > line_starts[line] && text[end - 1] == b'\r' {
+        end -= 1;
+    }
+    end
+}
+
+fn astro_is_fence(text: &[u8], line_starts: &[usize], line: usize) -> bool {
+    let start = line_starts[line];
+    let end = line_end_byte(text, line_starts, line);
+    text[start..end].trim_ascii() == b"---"
+}
+
+fn highlight_config_with_palette(
+    cfg: &HighlightConfiguration,
+    kind: LangKind,
+    text: &[u8],
+    line_starts: &[usize],
+    palette: &SyntaxPalette,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightWithProtected> {
+    let mut painter = Painter::new(text, line_starts, palette);
     let mut hl = Highlighter::new();
     // Markdown resolves its injections (inline text, fenced code, front
     // matter) and HTML its `<script>` and `<style>` bodies (#1649).
@@ -2759,7 +3040,7 @@ fn highlight_text_with_palette_cancel(
     let events = match hl.highlight(cfg, text, cancel, |name| match kind {
         LangKind::Markdown => markdown_injection(name),
         LangKind::Html => html_injection(name),
-        LangKind::Vue | LangKind::Svelte => sfc_injection(name),
+        LangKind::Vue | LangKind::Svelte | LangKind::Astro => sfc_injection(name),
         _ => None,
     }) {
         Ok(e) => e,
@@ -2767,8 +3048,6 @@ fn highlight_text_with_palette_cancel(
     };
 
     let mut stack: Vec<usize> = Vec::new();
-    let mut cursor_line = 0usize;
-    let is_light = palette_is_light(palette);
     for ev in events {
         match ev {
             Ok(HighlightEvent::HighlightStart(h)) => stack.push(h.0),
@@ -2780,42 +3059,159 @@ fn highlight_text_with_palette_cancel(
                     Some(idx) => HIGHLIGHT_NAMES.get(*idx).copied().unwrap_or(""),
                     None => "",
                 };
-                if name.starts_with("string") || name.starts_with("comment") {
-                    match protected.last_mut() {
-                        // Events arrive in source order; merge touching runs.
-                        Some(last) if last.1 >= start => last.1 = last.1.max(end),
-                        _ => protected.push((start, end)),
-                    }
-                }
-                let style = match stack.last() {
-                    Some(_) => palette_style_for_name(palette, name),
-                    // Uncaptured source takes the palette's default fg, same
-                    // as the `variable`/`punctuation` arm — never a literal.
-                    None => palette_style_for_name(palette, ""),
-                };
-                if name.starts_with("comment") {
-                    // Recolor TODO/FIXME/NOTE/HACK/XXX/BUG tags inside the
-                    // comment body (the "Better Comments" convention) so they
-                    // stand out from ordinary comment prose.
-                    for (s, e, st) in comment_keyword_spans(text, start, end, style, is_light) {
-                        project_range(s, e, st, line_starts, &mut cursor_line, &mut per_line);
-                    }
-                } else {
-                    project_range(
-                        start,
-                        end,
-                        style,
-                        line_starts,
-                        &mut cursor_line,
-                        &mut per_line,
-                    );
-                }
+                painter.protect(start, end, name);
+                painter.paint(start, end, name);
             }
             Err(tree_sitter_highlight::Error::Cancelled) => return None,
             Err(_) => {}
         }
     }
-    Some((per_line, protected))
+    Some((painter.per_line, painter.protected))
+}
+
+/// Colors a text part by part, from its start to its end.
+struct Painter<'a> {
+    text: &'a [u8],
+    line_starts: &'a [usize],
+    palette: &'a SyntaxPalette,
+    light: bool,
+    cursor_line: usize,
+    per_line: Vec<Vec<HiSpan>>,
+    protected: Vec<(usize, usize)>,
+}
+
+impl<'a> Painter<'a> {
+    fn new(text: &'a [u8], line_starts: &'a [usize], palette: &'a SyntaxPalette) -> Self {
+        Self {
+            text,
+            line_starts,
+            palette,
+            light: palette_is_light(palette),
+            cursor_line: 0,
+            per_line: vec![Vec::new(); line_starts.len()],
+            protected: Vec::new(),
+        }
+    }
+
+    /// The bytes `start..end`, after all painted before, are a `name`; an empty
+    /// one is uncaptured source, which takes the palette's default fg.
+    fn paint(&mut self, start: usize, end: usize, name: &str) {
+        if start >= end {
+            return;
+        }
+        let style = palette_style_for_name(self.palette, name);
+        // Recolor TODO/FIXME/NOTE/HACK/XXX/BUG tags inside the comment body (the
+        // "Better Comments" convention) so they stand out from ordinary prose.
+        let pieces = match name.starts_with("comment") {
+            true => comment_keyword_spans(self.text, start, end, style, self.light),
+            false => {
+                self.put(start, end, style);
+                return;
+            }
+        };
+        for (s, e, st) in pieces {
+            self.put(s, e, st);
+        }
+    }
+
+    /// Note the bytes `start..end`, after all noted before, if a `name` is a
+    /// string or a comment.
+    fn protect(&mut self, start: usize, end: usize, name: &str) {
+        if name.starts_with("string") || name.starts_with("comment") {
+            match self.protected.last_mut() {
+                Some(last) if last.1 >= start => last.1 = last.1.max(end),
+                _ => self.protected.push((start, end)),
+            }
+        }
+    }
+
+    fn put(&mut self, start: usize, end: usize, style: Style) {
+        let (starts, cursor) = (self.line_starts, &mut self.cursor_line);
+        project_range(start, end, style, starts, cursor, &mut self.per_line);
+    }
+}
+
+/// Color `text` as `program`, an extension's, says. `None` if it cannot, and the
+/// language's own rules have to do. With `within`, only the lines of those bytes
+/// are colored; the strings and comments are the whole text's.
+pub fn highlight_with_program(
+    program: &dyn Colorer,
+    kind: LangKind,
+    text: &str,
+    line_starts: &[usize],
+    within: Option<(usize, usize)>,
+) -> Option<HighlightWithProtected> {
+    let LangKind::Custom(language) = kind else {
+        return None;
+    };
+    let found = program.color(language, text, within)?;
+    let palette = *SYNTAX.read().unwrap();
+    #[cfg(any(test, feature = "test-hooks"))]
+    let palette = thread_syntax_palette().unwrap_or(palette);
+    let mut painter = Painter::new(text.as_bytes(), line_starts, &palette);
+    let (first, last) = within.unwrap_or((0, text.len()));
+    let mut at = 0;
+    for Highlight(start, end, name) in found.spans {
+        // A program can say anything; half a character cannot be drawn.
+        if start < at || start >= end || text.get(start..end).is_none() {
+            continue;
+        }
+        painter.paint(at.max(first), start.min(last), "");
+        painter.protect(start, end, &name);
+        painter.paint(start.max(first), end.min(last), &name);
+        at = end;
+    }
+    painter.paint(at.max(first), last, "");
+    Some((painter.per_line, painter.protected))
+}
+
+/// What the parts of `text` are, for an extension program (#3095) that colors
+/// code with one of croft's own grammars, and the text's tree: handed back as
+/// `before` with its text, it makes the next answer, after an edit, a fast one.
+/// `None` for a language that croft does not read as one tree. Outside the bytes
+/// `within`, it names only strings and comments, and all of them `string`.
+pub fn capture_names(
+    kind: LangKind,
+    text: &str,
+    within: Option<(usize, usize)>,
+    before: Option<(&tree_sitter::Tree, &str)>,
+) -> Option<(Vec<Highlight>, tree_sitter::Tree)> {
+    if !supports_incremental(kind) {
+        return None;
+    }
+    let before = before.map(|(tree, text)| (tree, text.as_bytes()));
+    let tree = parse_tree_incremental(kind, text.as_bytes(), before, None)?;
+    let mut spans: Vec<Highlight> = Vec::new();
+    let window = within.map(|(start, end)| HighlightWindow::Viewport(start..end));
+    let outside = match within {
+        Some(_) => protected_ranges_for_tree(kind, &tree, text.as_bytes(), None)?,
+        None => Vec::new(),
+    };
+    let (first, last) = within.unwrap_or((0, text.len()));
+    let outside = |from: usize, to: usize| {
+        let clipped = (outside.iter()).map(move |&(s, e)| (s.max(from), e.min(to)));
+        let some = clipped.filter(|(s, e)| s < e);
+        some.map(|(s, e)| Highlight(s, e, "string".into()))
+    };
+    spans.extend(outside(0, first));
+    walk_tree(
+        kind,
+        &tree,
+        text.as_bytes(),
+        window,
+        None,
+        |start, end, hi| {
+            let Some(name) = HIGHLIGHT_NAMES.get(hi as usize) else {
+                return;
+            };
+            match spans.last_mut() {
+                Some(last) if last.1 == start && last.2 == *name => last.1 = end,
+                _ => spans.push(Highlight(start, end, (*name).into())),
+            }
+        },
+    )?;
+    spans.extend(outside(last, text.len()));
+    Some((spans, tree))
 }
 
 fn project_range(
@@ -3061,6 +3457,37 @@ pub fn compute_line_starts(text: &[u8]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Letting go of an extension's program waits for it to leave (#3095), so
+    /// the UI thread, which takes it from the editors, is not the one to do it.
+    #[test]
+    fn a_program_no_longer_used_is_let_go_elsewhere() {
+        struct Leaves(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Colorer for Leaves {
+            fn key(&self) -> String {
+                String::new()
+            }
+            fn color(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<(usize, usize)>,
+            ) -> Option<crate::ext_proto::Highlights> {
+                None
+            }
+        }
+        impl Drop for Leaves {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (left, leaves) = std::sync::mpsc::channel();
+        let program: std::sync::Arc<dyn Colorer> = std::sync::Arc::new(Leaves(left));
+        assert_eq!(color_with_programs([("loud", program)].into()), ["loud"]);
+        assert_eq!(color_with_programs(HashMap::new()), ["loud"]);
+        let by = leaves.recv_timeout(std::time::Duration::from_secs(10));
+        assert_ne!(by.unwrap(), std::thread::current().id());
+    }
 
     /// #1574: `files_associations` for a workspace that exists only for
     /// one test, so no other test's paths are under it.
@@ -4611,5 +5038,312 @@ fn f() {\n\
         assert_eq!(extract(0), vec!["foo", "bar", "baz"]);
         assert_eq!(extract(1), vec!["café", "x"]);
         assert_eq!(extract(2), vec!["end", "ok"]);
+    }
+
+    /// #1632: every file type listed in the issue resolves to its own language
+    /// (never Plain Text), carries a human label, and highlights keywords/tokens.
+    #[test]
+    fn issue_1632_languages_resolve_and_highlight() {
+        let files = [
+            ("App.vue", LangKind::Vue, "Vue"),
+            ("Counter.svelte", LangKind::Svelte, "Svelte"),
+            ("Page.astro", LangKind::Astro, "Astro"),
+            ("index.php", LangKind::Php, "PHP"),
+            ("Main.kt", LangKind::Kotlin, "Kotlin"),
+            ("build.gradle.kts", LangKind::Kotlin, "Kotlin"),
+            ("main.swift", LangKind::Swift, "Swift"),
+            ("app.dart", LangKind::Dart, "Dart"),
+            ("hello.ex", LangKind::Elixir, "Elixir"),
+            ("Main.hs", LangKind::Haskell, "Haskell"),
+            ("main.zig", LangKind::Zig, "Zig"),
+            ("stats.R", LangKind::R, "R"),
+            ("schema.graphql", LangKind::GraphQl, "GraphQL"),
+            ("api.proto", LangKind::Protobuf, "Protocol Buffers"),
+            ("main.tf", LangKind::Hcl, "Terraform / HCL"),
+            ("app.ini", LangKind::Ini, "INI"),
+        ];
+        for (name, expected, label) in files {
+            let got = lang_for_path(std::path::Path::new(name));
+            assert_eq!(got, Some(expected), "{name}");
+            assert_eq!(language_label(got), label, "{name}");
+        }
+
+        // Uppercase `.C` stays C++ while `.c` stays C.
+        assert_eq!(lang_for_extension("C"), Some(LangKind::Cpp));
+        assert_eq!(lang_for_extension("c"), Some(LangKind::C));
+
+        let samples = [
+            (
+                LangKind::Php,
+                "<?php\nfunction greet($name) { return \"hi\"; }\n",
+                1,
+                "function",
+                "keyword",
+            ),
+            (
+                LangKind::Kotlin,
+                "data class User(val id: Int)\n",
+                0,
+                "class",
+                "keyword",
+            ),
+            (
+                LangKind::Swift,
+                "struct Point { let x: Double }\n",
+                0,
+                "struct",
+                "keyword",
+            ),
+            (
+                LangKind::Dart,
+                "class WidgetApp extends StatelessWidget {}\n",
+                0,
+                "class",
+                "keyword",
+            ),
+            (
+                LangKind::Elixir,
+                "defmodule Hello do\n  def run, do: :ok\nend\n",
+                0,
+                "defmodule",
+                "keyword",
+            ),
+            (
+                LangKind::Hcl,
+                "resource \"aws_s3_bucket\" \"b\" {\n  acl = \"private\"\n}\n",
+                0,
+                "resource",
+                "keyword",
+            ),
+            (
+                LangKind::GraphQl,
+                "type Query {\n  user(id: ID!): User\n}\n",
+                0,
+                "type",
+                "keyword",
+            ),
+            (
+                LangKind::Protobuf,
+                "syntax = \"proto3\";\nmessage User { string name = 1; }\n",
+                1,
+                "message",
+                "keyword",
+            ),
+            (
+                LangKind::Ini,
+                "[database]\nhost = localhost\n",
+                0,
+                "[database]",
+                "type",
+            ),
+            (
+                LangKind::Haskell,
+                "module Main where\nmain :: IO ()\n",
+                0,
+                "module",
+                "keyword",
+            ),
+            (
+                LangKind::Zig,
+                "pub fn main() void {\n  const x: u32 = 1;\n}\n",
+                0,
+                "fn",
+                "keyword",
+            ),
+            (
+                LangKind::R,
+                "compute <- function(x) { return(TRUE) }\n",
+                0,
+                "function",
+                "keyword",
+            ),
+        ];
+        let p = SyntaxPalette::BASE16;
+        for (kind, src, row, token, role) in samples {
+            let mut reg = LangRegistry::new();
+            let ls = compute_line_starts(src.as_bytes());
+            let (lines, _prot) =
+                highlight_text_with_palette(&mut reg, kind, src.as_bytes(), &ls, &p);
+            let line_str = src.lines().nth(row).unwrap();
+            let span = span_at(&lines[row], line_str, token)
+                .unwrap_or_else(|| panic!("{kind:?}: no span on {token:?}"));
+            assert_eq!(
+                span.style,
+                palette_style_for_name(&p, role),
+                "{kind:?}: {token:?} should colour as {role}"
+            );
+        }
+    }
+
+    /// #1632: Astro highlights `---` frontmatter as TypeScript and the template
+    /// body as HTML + `<script>`/`<style>`.
+    #[test]
+    fn astro_component_highlights_ts_frontmatter_and_html_body() {
+        let astro = "---\nconst count: number = 1;\n---\n<main class=\"box\">\n  <p>{count}</p>\n</main>\n<style>\np { color: red; }\n</style>\n";
+        let ts = "const count: number = 1;\n";
+        assert_eq!(
+            embedded_style(LangKind::Astro, astro, 1, "const"),
+            embedded_style(LangKind::TypeScript, ts, 0, "const")
+        );
+        assert_eq!(
+            embedded_style(LangKind::Astro, astro, 1, "number"),
+            embedded_style(LangKind::TypeScript, ts, 0, "number")
+        );
+        assert_eq!(
+            embedded_style(LangKind::Astro, astro, 3, "main"),
+            embedded_style(LangKind::Html, "<main>\n", 0, "main")
+        );
+        assert_eq!(
+            embedded_style(LangKind::Astro, astro, 7, "color"),
+            embedded_style(LangKind::Css, "p { color: red; }\n", 0, "color")
+        );
+    }
+
+    /// Extension queries use a bundled parser and stay inside their own folder.
+    #[test]
+    fn grammar_queries_reuse_a_parser_and_respect_disable_and_file_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("invoice");
+        std::fs::create_dir(&dir).unwrap();
+        let source = r#"
+id = "invoice-tools"
+name = "Invoice Tools"
+api_version = 1
+
+[[grammars]]
+id = "invoice"
+extensions = ["invoice"]
+parser = "json"
+highlights = "colors.scm"
+"#;
+        let path = dir.join("colors.scm");
+        std::fs::write(&path, "(number) @keyword").unwrap();
+        let sources = [(dir.clone(), source.to_string())];
+        reload_user_grammars(&sources);
+        let kind = lang_for_extension("invoice").unwrap();
+        let src = b"42";
+        let palette = SyntaxPalette::BASE16;
+        let (lines, _) =
+            highlight_text_with_palette(&mut LangRegistry::new(), kind, src, &[0], &palette);
+        assert_eq!(
+            lines[0][0].style,
+            palette_style_for_name(&palette, "keyword")
+        );
+        assert!(language_for(kind).is_some());
+
+        reload_enabled_grammars(&sources, &["invoice-tools".to_owned()].into());
+        assert_eq!(lang_for_extension("invoice"), None);
+        std::fs::remove_file(&path).unwrap();
+        let outside = root.path().join("another.scm");
+        std::fs::write(&outside, "(number) @type").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        reload_user_grammars(&sources);
+        let kind = lang_for_extension("invoice").unwrap();
+        let (lines, _) =
+            highlight_text_with_palette(&mut LangRegistry::new(), kind, src, &[0], &palette);
+        assert!(
+            lines[0].is_empty(),
+            "a query outside the folder is not used"
+        );
+        reload_user_grammars(&[]);
+    }
+
+    /// Two extensions cannot share a language: the first one keeps it, with
+    /// its own comment marks, and a language-server restart changes neither.
+    #[test]
+    fn a_language_has_one_owner_and_a_later_launch_table_is_ignored() {
+        let source = |id: &str, ext: &str, mark: &str| {
+            let toml = format!(
+                "id = \"{id}\"\nname = \"X\"\napi_version = 1\n[[grammars]]\nid = \"invoice\"\n\
+                 extensions = [\"{ext}\"]\nkeywords = [\"due\"]\nline_comments = [\"{mark}\"]\n"
+            );
+            (std::path::PathBuf::from(id), toml)
+        };
+        let both = [source("one", "inv", "#"), source("two", "invc", ";")];
+        reload_user_grammars(&both);
+        assert_eq!(lang_for_extension("inv"), Some(LangKind::Custom("invoice")));
+        assert_eq!(lang_for_extension("invc"), None);
+        assert_eq!(custom_line_comment("invoice"), Some("#"));
+        load_enabled_grammars_once(&both[1..], &Default::default());
+        assert_eq!(custom_line_comment("invoice"), Some("#"));
+        reload_enabled_grammars(&both, &["one".to_owned()].into());
+        assert_eq!(custom_line_comment("invoice"), Some(";"));
+        reload_user_grammars(&[]);
+    }
+
+    /// Workers can discard stale token passes just like incremental parses.
+    #[test]
+    fn cancelled_token_grammar_does_not_publish_a_partial_frame() {
+        let cancelled = std::sync::atomic::AtomicUsize::new(1);
+        assert!(
+            highlight_text_with_protected_cancel(
+                &mut LangRegistry::new(),
+                LangKind::Kotlin,
+                b"val x = 0",
+                &[0],
+                Some(&cancelled)
+            )
+            .is_none()
+        );
+    }
+
+    /// #1632: an extension declaring `[[grammars]]` registers its file type,
+    /// status-bar label, comments, and syntax highlighting at runtime.
+    #[test]
+    fn extension_contributed_grammar_registers_and_highlights_its_file_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"
+id = "lang-gleam"
+name = "Gleam"
+api_version = 1
+
+[[grammars]]
+id = "gleam"
+name = "Gleam"
+extensions = ["gleam"]
+filenames = ["Gleamfile"]
+line_comments = ["//"]
+keywords = ["pub", "fn", "let", "case"]
+types = ["Int", "String"]
+constants = ["True", "False"]
+"#;
+        reload_user_grammars(&[(dir.path().to_path_buf(), manifest.to_string())]);
+        let kind = lang_for_extension("gleam").expect(".gleam resolves to custom grammar");
+        assert_eq!(kind, LangKind::Custom("gleam"));
+        assert_eq!(
+            lang_for_path(std::path::Path::new("src/Gleamfile")),
+            Some(LangKind::Custom("gleam"))
+        );
+        assert_eq!(
+            lang_for_language_id("gleam"),
+            Some(LangKind::Custom("gleam"))
+        );
+        assert_eq!(language_label(Some(kind)), "Gleam");
+        assert_eq!(custom_line_comment("gleam"), Some("//"));
+
+        let src = "// TODO: ship\npub fn add(x: Int) { let ok = True }\n";
+        let p = SyntaxPalette::BASE16;
+        let mut reg = LangRegistry::new();
+        let ls = compute_line_starts(src.as_bytes());
+        let (lines, prot) = highlight_text_with_palette(&mut reg, kind, src.as_bytes(), &ls, &p);
+        assert!(!prot.is_empty(), "comment range is protected");
+        let line1 = src.lines().nth(1).unwrap();
+        assert_eq!(
+            span_at(&lines[1], line1, "pub").unwrap().style,
+            palette_style_for_name(&p, "keyword")
+        );
+        assert_eq!(
+            span_at(&lines[1], line1, "Int").unwrap().style,
+            palette_style_for_name(&p, "type")
+        );
+        assert_eq!(
+            span_at(&lines[1], line1, "True").unwrap().style,
+            palette_style_for_name(&p, "constant")
+        );
+
+        // Clearing extensions restores plain text for `.gleam`.
+        reload_user_grammars(&[]);
+        assert_eq!(lang_for_extension("gleam"), None);
     }
 }

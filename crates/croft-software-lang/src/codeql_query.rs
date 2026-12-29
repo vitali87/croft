@@ -1020,14 +1020,13 @@ pub enum RunStatus {
     Cancelled,
 }
 
-/// A query waiting in a batch run (#578): run from its file on the
-/// current database, or with `source` and `database` set, from that text
-/// on that database ("Run Query on Multiple Databases").
+/// A query waiting in a batch run (#578), and the database it was asked for
+/// on. Its text is read when it starts, as `codeql` does, so the text on
+/// record is what ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedRun {
     pub query: PathBuf,
-    pub source: Option<String>,
-    pub database: Option<PathBuf>,
+    pub database: PathBuf,
 }
 
 /// One query history entry.
@@ -1207,6 +1206,16 @@ pub struct History {
 
 impl History {
     pub const CAP: usize = 100;
+
+    /// Take the history at `path` for a change, from the load to the save:
+    /// while the result is held no other croft window changes it, so neither
+    /// saves over the other's entry. A lock that cannot be had is no reason to
+    /// lose the change, so the caller goes on without one.
+    #[must_use = "the history is held only while this is kept"]
+    pub fn hold(path: &Path) -> Option<std::fs::File> {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        crate::config_sync::lock_file(path).ok()
+    }
 
     pub fn load(path: &Path) -> History {
         std::fs::read_to_string(path)
@@ -2280,5 +2289,26 @@ mod tests {
         let inner = tmp.path().join("outer/ws");
         scaffold_query(&inner, &inner, "q", Some("ruby")).unwrap();
         assert!(inner.join("qlpack.yml").is_file());
+    }
+    /// #3296: windows that add their runs to one history at the same time
+    /// keep each other's.
+    #[test]
+    fn a_held_history_keeps_every_windows_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cache/codeql-history.json");
+        std::thread::scope(|s| {
+            for window in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for n in 0..5 {
+                        let _held = History::hold(path).expect("a lock");
+                        let mut history = History::load(path);
+                        history.push(run("q.ql", window * 10 + n, RunStatus::Running));
+                        history.save(path).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(History::load(&path).entries.len(), 40);
     }
 }

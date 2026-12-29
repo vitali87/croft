@@ -74,6 +74,16 @@ while True:
             if category == "stderr" && text.contains("minimum supported version 1.25"))),
         "{events:?}"
     );
+    // Some lldb-dap builds still announce "initialized" after failing
+    // to attach to the terminal launcher. This must stay a failed launch.
+    events.clear();
+    session.handle_message(
+        json!({"type":"event", "event":"initialized"}),
+        false,
+        &mut events,
+    );
+    assert!(events.is_empty());
+    assert_eq!(session.phase, SessionPhase::Terminated);
     // The short `message` is the fallback when there is no `format`.
     let bare = json!({"type": "response", "command": "attach", "success": false, "message": "no such process"});
     assert_eq!(launch_failure_reason(&bare), "no such process");
@@ -95,6 +105,7 @@ fn start_requests_build_adapter_launch_test_and_disconnect_payloads() {
     assert_eq!(py["arguments"]["python"][0], "/v/bin/python");
     assert_eq!(py["arguments"]["request"], "launch");
     assert_eq!(py["arguments"]["justMyCode"], true, "F5 on the active file");
+    assert_eq!(py["arguments"]["subProcess"], false);
 
     let pytest = pytest_debug_launch_request(
         Path::new("/proj/.venv/bin/python"),
@@ -111,6 +122,7 @@ fn start_requests_build_adapter_launch_test_and_disconnect_payloads() {
     assert_eq!(pytest["arguments"]["python"][0], "/proj/.venv/bin/python");
     assert_eq!(pytest["arguments"]["cwd"], "/proj");
     assert_eq!(pytest["arguments"]["justMyCode"], true, "Debug Test");
+    assert_eq!(pytest["arguments"]["subProcess"], false);
 
     let lldb = lldb_launch_request(Path::new("/build/app"), false);
     assert_eq!(lldb["command"], "launch");
@@ -280,11 +292,11 @@ fn classify_event_and_output_visibility() {
 #[test]
 fn start_debugging_and_reverse_request_protocol() {
     assert_eq!(
-        initialize_request(true)["arguments"]["supportsStartDebuggingRequest"],
+        initialize_request(true, false)["arguments"]["supportsStartDebuggingRequest"],
         true
     );
     assert_eq!(
-        initialize_request(false)["arguments"]["supportsStartDebuggingRequest"],
+        initialize_request(false, true)["arguments"]["supportsStartDebuggingRequest"],
         false
     );
 
@@ -700,6 +712,96 @@ fn set_breakpoints_request_and_run_to_cursor_override() {
     );
 }
 
+/// A debuggee we attach to cannot start commands on the client. A local
+/// launch has to opt in, and its original cwd survives workspace switches.
+#[test]
+fn run_in_terminal_is_only_advertised_for_interactive_local_launches() {
+    let cwd = Path::new("/project");
+    let mut start = json!({"command":"launch","arguments":{"console":"internalConsole"}});
+    assert!(terminal_launch_root(&start, cwd).is_none());
+    for args in [
+        json!({"console":"integratedTerminal"}),
+        json!({"console":"externalTerminal"}),
+        json!({"terminal":"integrated"}),
+        json!({"runInTerminal":true}),
+    ] {
+        start["arguments"] = args;
+        start["command"] = json!("launch");
+        assert_eq!(terminal_launch_root(&start, cwd).as_deref(), Some(cwd));
+        start["command"] = json!("attach");
+        assert!(terminal_launch_root(&start, cwd).is_none());
+    }
+    for enabled in [true, false] {
+        assert_eq!(
+            initialize_request(false, enabled)["arguments"]["supportsRunInTerminalRequest"],
+            enabled
+        );
+    }
+}
+
+/// #1032: validate direct argv, nullable environment changes and reply routing.
+#[test]
+fn run_in_terminal_request_parses_args_cwd_env_and_builds_response() {
+    let msg = json!({
+        "type": "request",
+        "seq": 17,
+        "command": "runInTerminal",
+        "arguments": {
+            "kind": "integrated",
+            "title": "Python Debug Console",
+            "cwd": "/work/proj",
+            "args": ["/venv/bin/python", "ask.py"],
+            "env": { "FOO": "bar", "UNSET_ME": null }
+        }
+    });
+    let root = Path::new("/home/project");
+    let req = run_in_terminal_request(&msg, None, root).expect("recognised");
+    assert_eq!(req.request_seq, 17);
+    assert_eq!(req.child, None);
+    assert_eq!(req.title.as_deref(), Some("Python Debug Console"));
+    assert_eq!(req.cwd, Path::new("/work/proj"));
+    assert_eq!(req.args, vec!["/venv/bin/python", "ask.py"]);
+    assert!(
+        req.env
+            .contains(&(String::from("FOO"), Some(String::from("bar"))))
+    );
+    assert!(req.env.contains(&(String::from("UNSET_ME"), None)));
+
+    let mut child = msg.clone();
+    child["arguments"]["kind"] = json!("external");
+    child["arguments"]["cwd"] = json!("reports");
+    child["arguments"]["args"] = json!(["tool", "two words", "$HOME", ""]);
+    let parsed = run_in_terminal_request(&child, Some(1), root).unwrap();
+    assert_eq!(parsed.child, Some(1));
+    assert_eq!(parsed.cwd, root.join("reports"));
+    assert_eq!(parsed.args, ["tool", "two words", "$HOME", ""]);
+    for (key, value) in [
+        ("args", json!([])),
+        ("args", json!([""])),
+        ("args", json!(["tool", 1, "ignored"])),
+        ("args", json!(["tool", "x\0y"])),
+        ("env", json!({"FOO":false})),
+        ("env", json!({"BAD=KEY":"1"})),
+        ("argsCanBeInterpretedByShell", json!(true)),
+        ("kind", json!("unknown")),
+    ] {
+        let mut bad = msg.clone();
+        bad["arguments"][key] = value;
+        assert!(run_in_terminal_request(&bad, None, root).is_none(), "{bad}");
+    }
+
+    let ok = run_in_terminal_response(17, Ok(Some(4242)));
+    assert_eq!(ok["type"], "response");
+    assert_eq!(ok["request_seq"], 17);
+    assert_eq!(ok["command"], "runInTerminal");
+    assert_eq!(ok["success"], true);
+    assert_eq!(ok["body"]["processId"], 4242);
+
+    let err = run_in_terminal_response(17, Err("spawn failed"));
+    assert_eq!(err["success"], false);
+    assert_eq!(err["message"], "spawn failed");
+}
+
 /// Parses `setBreakpoints` responses and singular `breakpoint` events (skipping
 /// `line: 0`), folds unverified sets, and applies per-line incremental updates.
 #[test]
@@ -793,6 +895,13 @@ fn poll_until(session: &mut DapSession, log: &Path, done: impl Fn(&[Value]) -> b
 /// literal) as its `exceptionBreakpointFilters`, or with none when
 /// `filters` is empty; polled until it has had `configurationDone`.
 fn exception_filter_session(filters: &str) -> Option<(DapSession, tempfile::TempDir, PathBuf)> {
+    configured_exception_session(filters, &ExceptionPrefs::default())
+}
+
+fn configured_exception_session(
+    filters: &str,
+    prefs: &ExceptionPrefs,
+) -> Option<(DapSession, tempfile::TempDir, PathBuf)> {
     if python3_missing() {
         return None;
     }
@@ -818,6 +927,9 @@ fn exception_filter_session(filters: &str) -> Option<(DapSession, tempfile::Temp
         BTreeMap::new(),
     )
     .expect("fake adapter spawns");
+    session.apply_initial_exception_prefs(prefs);
+    // The workspace restore can finish after the adapter has been spawned.
+    session.update_breakpoints(&tmp.path().join("app.js"), &[SourceBreakpoint::plain(7)]);
     poll_until(&mut session, &log, |r| {
         r.iter().any(|q| q["command"] == "configurationDone")
     });
@@ -831,6 +943,55 @@ fn sent_exception_filters(log: &Path) -> Vec<Value> {
         .filter(|q| q["command"] == "setExceptionBreakpoints")
         .map(|q| q["arguments"]["filters"].clone())
         .collect()
+}
+
+/// A saved choice is on the wire before the first configurationDone (#975).
+/// Translation uses the receiving adapter's ids, even for a mixed compound.
+#[test]
+fn saved_exception_filters_precede_configuration_and_omit_foreign_ids() {
+    let mut prefs = ExceptionPrefs::default();
+    prefs.set_raised(true);
+    prefs.set_filter("uncaught", false);
+    prefs.set_filter("userUnhandled", true);
+    let Some((mut js, _tmp, log)) = configured_exception_session(
+        r#"[{"filter":"uncaught","default":True},{"filter":"all"}]"#,
+        &prefs,
+    ) else {
+        return;
+    };
+    let calls = requests(&log);
+    let position = |name: &str| calls.iter().position(|req| req["command"] == name).unwrap();
+    assert!(position("setExceptionBreakpoints") < position("configurationDone"));
+    assert!(position("setBreakpoints") < position("configurationDone"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r["command"] == "setBreakpoints")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls[position("setBreakpoints")]["arguments"]["breakpoints"][0]["line"],
+        7
+    );
+    assert_eq!(sent_exception_filters(&log), [json!(["all"])]);
+    js.set_exception_filter_enabled("userUnhandled", true);
+    assert_eq!(js.exception_filters, ["all"]);
+
+    let mut prefs = ExceptionPrefs::default();
+    let offered = vec![
+        ("rust_panic".into(), true),
+        ("cpp_throw".into(), false),
+        ("objc_throw".into(), false),
+    ];
+    prefs.set_filter("cpp_throw", true);
+    assert_eq!(prefs.resolve(&offered, &[]), ["rust_panic", "cpp_throw"]);
+    prefs.set_raised(true);
+    prefs.set_filter("cpp_throw", false);
+    assert_eq!(prefs.resolve(&offered, &[]), ["rust_panic", "objc_throw"]);
+    prefs.set_raised(false);
+    assert_eq!(prefs.resolve(&offered, &[]), ["rust_panic"]);
+    assert!(prefs.overrides.is_empty());
 }
 
 /// Negotiates exception breakpoint filters and toggles raised exceptions for
@@ -1576,7 +1737,15 @@ fn a_session_without_a_child_path_declines_start_debugging() {
         writer
             .write_all(&crate::dap::transport::encode(&ask))
             .unwrap();
-        (init, read_dap_message(&mut reader))
+        let first = read_dap_message(&mut reader);
+        // #1032: even a valid terminal request from the attach endpoint
+        // must never turn into a local command.
+        let terminal = json!({"type": "request", "seq":6,"command":"runInTerminal",
+            "arguments":{"kind":"integrated","cwd":"/","args":["echo","hello"]}});
+        writer
+            .write_all(&crate::dap::transport::encode(&terminal))
+            .unwrap();
+        (init, first, read_dap_message(&mut reader))
     });
     let attach = json!({"type": "request", "command": "attach",
         "arguments": {"connect": {"host": "127.0.0.1", "port": port}}});
@@ -1590,8 +1759,13 @@ fn a_session_without_a_child_path_declines_start_debugging() {
             server.is_finished()
         },
     );
-    let (init, reply) = server.join().unwrap();
+    let (init, reply, terminal) = server.join().unwrap();
     let init = init.expect("croft's initialize");
+    assert_eq!(init["arguments"]["supportsRunInTerminalRequest"], false);
+    let terminal = terminal.expect("croft declines the terminal request");
+    assert_eq!(terminal["command"], "runInTerminal");
+    assert_eq!(terminal["request_seq"], 6);
+    assert_eq!(terminal["success"], false);
     assert_eq!(init["arguments"]["supportsStartDebuggingRequest"], false);
     let reply = reply.expect("croft answers the reverse request");
     assert_eq!(reply["type"], "response");
@@ -1599,6 +1773,79 @@ fn a_session_without_a_child_path_declines_start_debugging() {
     assert_eq!(reply["request_seq"], 5);
     assert_eq!(reply["success"], false);
     assert!(session.child.is_none());
+}
+
+/// #1032: a js-debug child gets a terminal only when it was launched, and the
+/// answer to its request never goes to the child that replaced it.
+#[test]
+fn a_terminal_request_belongs_to_the_launched_child_that_sent_it() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let start = json!({"type": "request", "command": "attach", "arguments": {}});
+    let mut session =
+        DapSession::attach_tcp("127.0.0.1", port, start, BTreeMap::new()).expect("connects");
+    let _parent = listener.accept().unwrap();
+    session.js_server = Some((String::from("127.0.0.1"), port));
+    session.terminal_root = Some(PathBuf::from("/work"));
+    // SAFETY: getpgrp only reads this process's own group.
+    let this_group = unsafe { libc::getpgrp() }.cast_unsigned();
+    session.transport.proven_server = Some(this_group);
+    let open = |session: &mut DapSession, request: &str| {
+        // Accepted while croft looks who is there.
+        let (stream, _) = std::thread::scope(|scope| {
+            let accepted = scope.spawn(|| listener.accept().unwrap());
+            session.open_child_session(&json!({"request": request}), None);
+            accepted.join().unwrap()
+        });
+        session.child_polled = session.child_number;
+        let mut reader = std::io::BufReader::new(stream);
+        let init = read_dap_message(&mut reader).expect("croft's initialize");
+        read_dap_message(&mut reader).expect("croft's start request");
+        (
+            reader,
+            init["arguments"]["supportsRunInTerminalRequest"].clone(),
+        )
+    };
+    let ask = json!({"seq": 7, "type": "request", "command": "runInTerminal",
+        "arguments": {"cwd": "/work", "args": ["node"]}});
+
+    let (mut first, supported) = open(&mut session, "launch");
+    assert_eq!(supported, true);
+    let mut events = Vec::new();
+    session.handle_message(ask.clone(), true, &mut events);
+    let [DapEvent::RunInTerminal(req)] = &events[..] else {
+        panic!("{} events", events.len());
+    };
+    assert!(session.awaits_terminal(req));
+    assert!(session.respond_run_in_terminal(req, Ok(Some(42))));
+    let reply = read_dap_message(&mut first).expect("the child is answered");
+    assert_eq!(reply["body"]["processId"], 42);
+
+    // An attached child asks in vain.
+    let (mut second, supported) = open(&mut session, "attach");
+    assert_eq!(supported, false);
+    assert!(!session.awaits_terminal(req), "the first child is gone");
+    assert!(!session.respond_run_in_terminal(req, Ok(Some(42))));
+    let mut events = Vec::new();
+    session.handle_message(ask.clone(), true, &mut events);
+    assert!(events.is_empty());
+    let reply = read_dap_message(&mut second).expect("the attached child is declined");
+    assert_eq!(reply["request_seq"], 7);
+    assert_eq!(reply["success"], false);
+
+    // So does a launched one on a port that is no longer the server's.
+    session.transport.proven_server = Some(i32::MAX.cast_unsigned());
+    let (_stranger, supported) = open(&mut session, "launch");
+    assert_eq!(supported, false);
+    session.handle_message(ask.clone(), true, &mut events);
+    assert!(events.is_empty());
+    session.transport.proven_server = Some(this_group);
+
+    // Neither does one replaced while its messages were being handled.
+    let (_third, _) = open(&mut session, "launch");
+    session.child_polled -= 1;
+    session.handle_message(ask, true, &mut events);
+    assert!(events.is_empty());
 }
 
 /// #1397: a pytest Debug Test launch requests `["uncaught", "userUnhandled"]`
@@ -2592,6 +2839,71 @@ fn delve_leaves_no_debug_binary_in_the_package() {
     }
 }
 
+/// #1390: a Python worker must run independently of its parent's debug
+/// session. A breakpoint in the worker must not strand the parent in
+/// join(). Bound both waits so a regression also cleans up the children.
+#[test]
+#[ignore = "requires ~/.croft/debug-venv (uv + debugpy on CPython 3.14)"]
+fn launches_debugpy_with_multiprocessing_and_subprocess() {
+    let python = crate::dap::install::ensure_debug_venv().expect("provision debug venv");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let script = root.join("work.py");
+    std::fs::write(
+        &script,
+        r#"import multiprocessing as mp
+import subprocess, sys
+
+def work(n):
+    print("child computed", n*n, flush=True)
+
+if __name__ == "__main__":
+    child = mp.get_context("spawn").Process(target=work, args=(7,))
+    child.start()
+    child.join(12)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 0
+    result = subprocess.run([sys.executable, "-c", "print(6*7)"],
+                            capture_output=True, text=True, check=True, timeout=12)
+    print("parent got", result.stdout.strip(), flush=True)
+"#,
+    )
+    .unwrap();
+    let mut session = DapSession::launch(
+        &python.to_string_lossy(),
+        &["-m".into(), "debugpy.adapter".into()],
+        &root,
+        &script,
+        &python,
+        BTreeMap::from([(script.clone(), vec![SourceBreakpoint::plain(5)])]),
+        false,
+    )
+    .unwrap();
+    let mut output = String::new();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(15),
+        "the parent and both Python children to finish",
+        || {
+            for event in session.poll() {
+                if let DapEvent::Output { text, .. } = event {
+                    output.push_str(&text);
+                }
+            }
+            matches!(
+                session.phase,
+                SessionPhase::Terminated | SessionPhase::Stopped
+            )
+        },
+    );
+    let phase = session.phase;
+    session.disconnect();
+    assert_eq!(phase, SessionPhase::Terminated, "{output}");
+    assert!(output.contains("child computed 49"), "{output}");
+    assert!(output.contains("parent got 42"), "{output}");
+}
+
 /// #1404: exercise the configured working directory, environment file and
 /// arguments through a real adapter, with a breakpoint on the print line.
 #[test]
@@ -2622,8 +2934,7 @@ fn launches_debugpy_without_debugging() {
         &SubstCtx {
             workspace_folder: root.clone(),
             file: Some(script.clone()),
-            inputs: Default::default(),
-            folders: Vec::new(),
+            ..Default::default()
         },
     )
     .unwrap();

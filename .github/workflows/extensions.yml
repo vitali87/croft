@@ -1,0 +1,138 @@
+# The programs of the extensions in extensions/, built for every target croft is
+# released for and packed as croft unpacks them (#3095). release.yml calls this
+# and attaches the archives to the release, with `extensions.json`: what the
+# signed index of croft-extensions needs to list them. On a pull request that
+# touches them it only builds, which is how a change here is tried.
+name: extensions
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - extensions/**
+      - scripts/pack_extension.py
+      - .github/workflows/extensions.yml
+      - crates/croft-software-core/src/ext_proto.rs
+      - crates/croft-software-formats/examples/**
+      - crates/croft-software-lang/examples/**
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: extension programs (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            cross: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: extensions-${{ matrix.target }}
+
+      - name: Install zig and cargo-zigbuild
+        if: matrix.cross
+        run: |
+          python3 -m pip install --break-system-packages ziglang \
+            || python3 -m pip install ziglang
+          cargo install cargo-zigbuild --locked
+
+      - name: Build
+        run: |
+          cargo ${{ matrix.cross && 'zigbuild' || 'build' }} --release --locked \
+            --target ${{ matrix.target }} \
+            -p croft-software-formats \
+            --example sqlite_tables \
+            --example archive_tree \
+            --example word_document \
+            --example spreadsheet_tables
+          cargo ${{ matrix.cross && 'zigbuild' || 'build' }} --release --locked \
+            --target ${{ matrix.target }} \
+            -p croft-software-lang \
+            --example syntax_colors
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          # Only two of the machines' programs can run below, so each has to say
+          # here that it is for its machine. As in release.yml, a target without a
+          # line of its own fails (#551).
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-musl)  want='ELF 64-bit LSB.*x86-64' ;;
+            aarch64-unknown-linux-musl) want='ELF 64-bit LSB.*aarch64' ;;
+            x86_64-apple-darwin)        want='Mach-O 64-bit.*(x86_64|x86-64)' ;;
+            aarch64-apple-darwin)       want='Mach-O 64-bit.*arm64e?' ;;
+            *) echo "::error::no artifact-kind assertion for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          pack() {
+            program="target/${{ matrix.target }}/release/examples/$2"
+            kind="$(file "$program")"
+            echo "$kind"
+            grep -qE "$want" <<< "${kind#*:}" \
+              || { echo "::error::$2 is not a program for ${{ matrix.target }}"; exit 1; }
+            python3 scripts/pack_extension.py "$1" "$program" ${{ matrix.target }} dist
+          }
+          pack extensions/sqlite sqlite_tables
+          pack extensions/archives archive_tree
+          pack extensions/documents word_document
+          pack extensions/spreadsheets spreadsheet_tables
+          pack extensions/languages syntax_colors
+
+      # Asked as croft asks it, where this machine can run it.
+      - name: The programs answer
+        if: matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          for archive in dist/ext-*.tar.xz; do
+            tar -xJf "$archive" -C "$RUNNER_TEMP"
+          done
+          cd "$RUNNER_TEMP"
+          python3 -c 'import sqlite3; d = sqlite3.connect("a.gpkg"); d.execute("create table fruit(name)"); d.execute("insert into fruit values (?)", ("apple",)); d.commit()'
+          python3 -c 'import zipfile; zipfile.ZipFile("a.cbz", "w").writestr("page.txt", "one")'
+          ask() {
+            printf '%s\n' \
+              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":2,"croft":"ci"}}' \
+              '{"jsonrpc":"2.0","id":2,"method":"'"$2"'","params":{"path":"'"$PWD/$3"'","language":"none","text":""}}' \
+              | "bin/$1" | tee said
+            grep -q '"protocol":2' said
+            grep -q "$4" said
+          }
+          ask sqlite_tables tables/open a.gpkg '"rows":\[\["apple"\]\]'
+          ask archive_tree trees/open a.cbz '"id":"page.txt"'
+          # Neither is a file of theirs; what they read is tested in the crate.
+          ask word_document documents/open a.cbz '"message":"this is not a Word'
+          ask spreadsheet_tables tables/open a.cbz '"message":"workbook open'
+          ask syntax_colors syntax/highlight a.cbz '"message":"no grammar for none"'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: extensions-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error

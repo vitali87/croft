@@ -199,9 +199,16 @@ jobs:
             dist/croft-${{ matrix.target }}.cdx.json.sha256
           if-no-files-found: error
 
+  # The programs of the extensions in extensions/, for the same targets.
+  extensions:
+    uses: ./.github/workflows/extensions.yml
+
   publish:
     name: publish the release
-    needs: build
+    # On purpose: an extension that fails to build holds the whole release
+    # back, as one of croft's own targets does. One that lacks an archive would
+    # leave the index with nothing to list for that machine until the next.
+    needs: [build, extensions]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -229,6 +236,11 @@ jobs:
         run: |
           mkdir -p dist
           find staged \( -name 'croft-*.tar.gz' -o -name 'croft-*.cdx.json' \) -exec cp {} dist/ \;
+          find staged -name 'ext-*.tar.xz' -exec cp {} dist/ \;
+          # What the signed index of croft-extensions lists for each of them.
+          python3 scripts/pack_extension.py --index \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF#refs/tags/}" \
+            dist > dist/extensions.json
           cd dist
           # Four archives, or the release is incomplete. Publishing three and
           # a checksum file that says three is worse than failing: binstall
@@ -253,17 +265,20 @@ jobs:
           # corrupted archive, which is the one thing it exists to catch.
           # The per-target .sha256 files are the only independent evidence,
           # so they are the input.
-          cat ../staged/*/croft-*.sha256 > SHA256SUMS
+          cat ../staged/*/croft-*.sha256 ../staged/*/ext-*.sha256 > SHA256SUMS
+          # Written here, so its sum is made here too: the signature then covers
+          # the list, and nobody can swap it for one with other sums.
+          sha256sum extensions.json >> SHA256SUMS
           cat SHA256SUMS
           # `sha256sum -c` verifies the lines that ARE there; it cannot report
           # one that is missing. A leg whose .sha256 never arrived would ship
           # its archive with no sum and this step would stay green (#557).
           # So every archive and SBOM must be named by exactly one line, and
           # there must be no other lines. A bare line count is not enough: one
-          # duplicated sum plus one missing sum still counts to eight.
+          # duplicated sum plus one missing sum still counts right.
           fail=0
           files=0
-          for a in croft-*.tar.gz croft-*.cdx.json; do
+          for a in croft-*.tar.gz croft-*.cdx.json ext-*.tar.xz extensions.json; do
             files=$((files + 1))
             n=$(awk -v f="$a" '$2 == f || $2 == "*" f' SHA256SUMS | wc -l | tr -d ' ')
             if [ "$n" -ne 1 ]; then
@@ -285,7 +300,7 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Sign the checksum file, not each archive: every archive and SBOM is
-      # bound to SHA256SUMS by its sum, so one signature covers all eight.
+      # bound to SHA256SUMS by its sum, so one signature covers them all.
       # The bundle carries the signature, the certificate and the
       # transparency-log proof, which is everything `cosign verify-blob`
       # needs offline.
@@ -319,7 +334,7 @@ jobs:
           python3 scripts/release.py notes "$version" < "$RUNNER_TEMP/released.txt" \
             > "$RUNNER_TEMP/notes.md"
           gh release create "$tag" --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" \
-            dist/croft-*.tar.gz dist/croft-*.cdx.json dist/SHA256SUMS dist/SHA256SUMS.sigstore.json
+            dist/croft-*.tar.gz dist/croft-*.cdx.json dist/ext-*.tar.xz dist/extensions.json dist/SHA256SUMS dist/SHA256SUMS.sigstore.json
 
   crates:
     name: publish to crates.io

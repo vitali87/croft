@@ -561,6 +561,10 @@ impl Editor {
         if self.scroll_markdown_preview(-(n as i32)) {
             return;
         }
+        if let Some(tree) = self.tree.as_mut() {
+            tree.scroll_by(-(n as isize));
+            return;
+        }
         if self.scroll_sheet_rows(-(n as isize)) {
             return;
         }
@@ -580,6 +584,10 @@ impl Editor {
             return;
         }
         if self.scroll_markdown_preview(n as i32) {
+            return;
+        }
+        if let Some(tree) = self.tree.as_mut() {
+            tree.scroll_by(n as isize);
             return;
         }
         if self.scroll_sheet_rows(n as isize) {

@@ -39,6 +39,7 @@ impl Editor {
         if let Some(doc) = self
             .markdown_preview
             .as_ref()
+            .filter(|md| md.program.is_none())
             .and_then(|md| md.doc_path.clone())
         {
             let is_media = self.markdown_preview.as_ref().is_some_and(|md| md.media);
@@ -56,6 +57,8 @@ impl Editor {
             if rebuilt && let Some(md) = self.markdown_preview.as_mut() {
                 md.scroll = scroll;
             }
+        } else if let Some(md) = (self.markdown_preview.as_ref()).filter(|m| m.program.is_some()) {
+            self.refit_markdown_preview_layout(md.built_width);
         } else if self.markdown_preview.as_ref().is_some_and(|md| md.notebook) {
             self.rebuild_notebook_preview();
         } else if self.markdown_preview.is_some() {
@@ -88,10 +91,13 @@ impl Editor {
     }
 
     /// Compute the desired `[lo, hi)` line window for very large files when
-    /// incremental tree-sitter highlighting is active, or `None` for normal files
+    /// incremental tree-sitter highlighting is active, or an extension's program
+    /// colors the code, or `None` for normal files
     /// that highlight the full buffer.
     pub(super) fn desired_highlight_window(&self, kind: LangKind) -> Option<(usize, usize)> {
-        if crate::in_test_harness() || !crate::highlight::supports_incremental(kind) {
+        let by_window = crate::highlight::supports_incremental(kind)
+            || crate::highlight::program_for(kind).is_some();
+        if crate::in_test_harness() || !by_window {
             return None;
         }
         let total = self.lines.len();
@@ -136,6 +142,10 @@ impl Editor {
             return;
         }
         let Some((kind, tree, packed)) = self.syntax_tree.clone() else {
+            // A program has the tree, and is asked about the part in view now.
+            if let Some(kind) = self.lang {
+                self.start_highlight_pass(kind);
+            }
             return;
         };
         if self.lang != Some(kind) || packed.len() != total {
@@ -268,7 +278,9 @@ impl Editor {
     pub(super) fn swatch_decimal_short(&self) -> bool {
         matches!(
             self.lang,
-            Some(LangKind::Css | LangKind::Html | LangKind::Vue | LangKind::Svelte)
+            Some(
+                LangKind::Css | LangKind::Html | LangKind::Vue | LangKind::Svelte | LangKind::Astro
+            )
         )
     }
 
@@ -298,6 +310,7 @@ impl Editor {
                 text,
                 line_lens,
                 prev_tree,
+                program: crate::highlight::program_for(kind),
             },
             window,
         ) {
@@ -789,6 +802,8 @@ enum HighlightInput {
             std::sync::Arc<tree_sitter::Tree>,
             std::sync::Arc<PackedLines>,
         )>,
+        /// The extension's program that colors this language (#3095).
+        program: Option<std::sync::Arc<dyn crate::highlight::Colorer>>,
     },
     Restyle {
         tree: std::sync::Arc<tree_sitter::Tree>,
@@ -857,11 +872,13 @@ fn enqueue_highlight_task(task: HighlightTask) -> bool {
                                 text,
                                 line_lens,
                                 prev_tree,
+                                program,
                             } => run_highlight_pass_cancel(
                                 task.kind,
                                 text,
                                 line_lens,
                                 prev_tree,
+                                program.as_deref(),
                                 task.window,
                                 Some(&task.cancel),
                             ),
@@ -982,11 +999,29 @@ pub(super) fn run_highlight_pass_incremental(
     )>,
     window: Option<(usize, usize)>,
 ) -> HighlightPass {
-    run_highlight_pass_cancel(kind, text, line_lens, prev_tree, window, None)
+    run_highlight_pass_cancel(kind, text, line_lens, prev_tree, None, window, None)
         .expect("uncancelled pass returns Some")
 }
 
-fn run_highlight_pass_cancel(
+/// The first of a run of lines or bytes, and the one after its last.
+type Run = (usize, usize);
+
+/// The lines `window` within the text, and their bytes.
+fn clamp_window(
+    window: Option<(usize, usize)>,
+    line_starts: &[usize],
+    len: usize,
+) -> (Option<Run>, Option<Run>) {
+    let lines = window.map(|(lo, hi)| {
+        let lo = lo.min(line_starts.len().saturating_sub(1));
+        (lo, hi.min(line_starts.len()).max(lo))
+    });
+    let start_of = |line: usize| line_starts.get(line).copied();
+    let bytes = lines.map(|(lo, hi)| (start_of(lo).unwrap_or(0), start_of(hi).unwrap_or(len)));
+    (lines, bytes)
+}
+
+pub(super) fn run_highlight_pass_cancel(
     kind: LangKind,
     text: String,
     line_lens: Option<Vec<usize>>,
@@ -994,6 +1029,7 @@ fn run_highlight_pass_cancel(
         std::sync::Arc<tree_sitter::Tree>,
         std::sync::Arc<PackedLines>,
     )>,
+    program: Option<&dyn crate::highlight::Colorer>,
     window: Option<(usize, usize)>,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightPass> {
@@ -1006,16 +1042,8 @@ fn run_highlight_pass_cancel(
             .map(|(t, packed)| (t.as_ref(), packed.as_str().as_bytes()));
         let parsed =
             crate::highlight::parse_tree_incremental(kind, text.as_bytes(), prev_ref, cancel)?;
-        let eff_win = window.map(|(lo, hi)| {
-            let lo = lo.min(line_starts.len().saturating_sub(1));
-            let hi = hi.min(line_starts.len()).max(lo);
-            (lo, hi)
-        });
-        let byte_win = eff_win.map(|(lo, hi)| {
-            let b0 = line_starts.get(lo).copied().unwrap_or(0);
-            let b1 = line_starts.get(hi).copied().unwrap_or(text.len());
-            b0..b1
-        });
+        let (eff_win, bytes) = clamp_window(window, &line_starts, text.len());
+        let byte_win = bytes.map(|(start, end)| start..end);
         let (spans, mut protected) = crate::highlight::highlight_tree_with_protected(
             kind,
             &parsed,
@@ -1036,14 +1064,24 @@ fn run_highlight_pass_cancel(
         }
         (Some(std::sync::Arc::new(parsed)), eff_win, spans, protected)
     } else {
-        let (spans, protected) = crate::highlight::highlight_text_with_protected_cancel(
-            &mut LangRegistry::new(),
-            kind,
-            text.as_bytes(),
-            &line_starts,
-            cancel,
-        )?;
-        (None, None, spans, protected)
+        let (eff_win, within) = clamp_window(window, &line_starts, text.len());
+        let colored = program.and_then(|program| {
+            let starts = &line_starts;
+            crate::highlight::highlight_with_program(program, kind, &text, starts, within)
+        });
+        match colored {
+            Some((spans, protected)) => (None, eff_win, spans, protected),
+            None => {
+                let (spans, protected) = crate::highlight::highlight_text_with_protected_cancel(
+                    &mut LangRegistry::new(),
+                    kind,
+                    text.as_bytes(),
+                    &line_starts,
+                    cancel,
+                )?;
+                (None, None, spans, protected)
+            }
+        }
     };
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0) {
         return None;

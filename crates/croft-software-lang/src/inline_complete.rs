@@ -79,19 +79,6 @@ impl RequestError {
     }
 }
 
-/// Strip userinfo, query, and fragment from `base_url` before naming the
-/// endpoint in a user-facing error message (#1045, #1927).
-pub fn safe_endpoint(base_url: &str) -> String {
-    let Ok(mut parsed) = url::Url::parse(base_url) else {
-        return String::from("(invalid endpoint)");
-    };
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
-    parsed.set_query(None);
-    parsed.set_fragment(None);
-    parsed.as_str().trim_end_matches('/').to_string()
-}
-
 const SYSTEM: &str = "You are a code completion engine inside a text editor. The user message is a file with the marker <CURSOR> where the caret is. Reply with ONLY the text to insert at <CURSOR>: no explanation, no code fences, no repetition of text already before or after the marker. Prefer completing the current line; continue onto following lines only when the next lines are obvious. If nothing should be inserted, reply with nothing.";
 
 /// Which backend answers.
@@ -419,7 +406,7 @@ fn send(config: &Config, prompt: &str) -> Result<Option<String>, RequestError> {
         Backend::Claude { base_url, api_key } => (base_url.as_str(), Some(api_key.as_str())),
         Backend::Local { base_url } => (base_url.as_str(), None),
     };
-    let endpoint = safe_endpoint(base_url);
+    let endpoint = crate::pair::local::safe_endpoint(base_url);
     let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
     let agent = crate::net::builder(&url)
         .timeout(REQUEST_TIMEOUT)
@@ -499,19 +486,6 @@ mod tests {
             };
             assert_eq!(send(&config, "test").unwrap().as_deref(), Some("answer"));
         });
-    }
-
-    #[test]
-    fn safe_endpoint_keeps_host_and_strips_credentials() {
-        assert_eq!(
-            safe_endpoint("http://localhost:11434/"),
-            "http://localhost:11434"
-        );
-        assert_eq!(
-            safe_endpoint("https://user:secret@proxy.example.com:8443/v1?key=abc#frag"),
-            "https://proxy.example.com:8443/v1"
-        );
-        assert_eq!(safe_endpoint("not-a-url"), "(invalid endpoint)");
     }
 
     /// #1625 negative: whitespace alone, or nothing, is taken whole, so a

@@ -1052,7 +1052,7 @@ impl App {
     /// setting, then drain finished lookups and fetches. Returns true when
     /// something on screen changed.
     pub(super) fn poll_code_scanning(&mut self) -> bool {
-        use crate::sarif::github::CodeScanningMode;
+        use crate::prefs::CodeScanningMode;
         let mut changed = false;
         let mut i = 0;
         while i < self.code_scan_asks.len() {

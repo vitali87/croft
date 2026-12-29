@@ -125,7 +125,9 @@ pub static SETTINGS: &[Setting] = &[
     user("push_follow_tags"),
     user("disabled_extensions").applies(Applies::NextStart),
     user("tour_done").applies(Applies::NextStart),
+    user("disable_editor_restore").applies(Applies::NextStart),
     user("mcp_consented"),
+    user("mcp_consented_manifests"),
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),
     workspace("format_on_save"),
@@ -258,6 +260,7 @@ disable_proactive_navigator | Proactive navigator | Let the navigator comment on
 copy_on_select | Copy on selection | Copy mouse selections in the terminal to the clipboard.
 files_exclude | Exclude files | Hide matching paths from Explorer, Go to File and Search.
 search_exclude | Search exclusions | Exclude additional paths from Search, Replace All and Go to File.
+disable_editor_restore | Restore editors | Reopen saved editors and expanded Explorer folders at startup.
 disable_compact_folders | Compact folders | Show a chain of single-child folders on one Explorer row.
 files_associations | File associations | Choose a language for each filename pattern.
 languages | Language overrides | Override editor settings for individual languages.

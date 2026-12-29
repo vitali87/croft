@@ -27,6 +27,20 @@ impl App {
         self.set_codeql_program(resolved.program);
     }
 
+    /// Whether no run could start for want of a CLI: none in settings, on
+    /// `PATH` or in croft's cache. It looks again first, since one may have
+    /// been installed since the last look.
+    pub(in crate::app) fn codeql_cli_missing(&mut self) -> bool {
+        let unresolved = |app: &Self| {
+            app.codeql_jobs.cli_source == crate::codeql_cli::Source::Fallback
+                && app.codeql_jobs.program == Path::new("codeql")
+        };
+        if unresolved(self) {
+            self.resolve_codeql_cli();
+        }
+        unresolved(self)
+    }
+
     /// Ask the CodeQL CLI for its version on a worker thread (#578, VS
     /// Code's "CodeQL: Copy Version Information");
     /// [`Self::drain_codeql_version`] copies the report.
@@ -150,6 +164,7 @@ impl App {
                 }
             }
         };
+        let installed = outcome.is_ok();
         self.status = match outcome {
             Ok((version, _))
                 if self.codeql_jobs.cli_source == crate::codeql_cli::Source::Settings =>
@@ -166,7 +181,46 @@ impl App {
             }
             Err(why) => format!("Could not install the CodeQL CLI: {why}"),
         };
+        // The run that started the download, and a batch's rest after it.
+        if let Some(held) = self.codeql_jobs.cli_wait.take() {
+            if installed {
+                self.resume_held_codeql_run(held);
+            }
+            if self.codeql_jobs.run.is_none() {
+                if installed && self.codeql_jobs.batch.0 > 0 {
+                    // Its database went away meanwhile: the others may
+                    // still be there.
+                    self.codeql_jobs.batch.1 += 1;
+                    self.start_next_queued_codeql();
+                } else {
+                    self.codeql_jobs.run_queue.clear();
+                    self.codeql_jobs.batch = (0, 0);
+                }
+            }
+        }
         true
+    }
+
+    /// Start the run that waited for the CLI. `codeql` reads the query from
+    /// disk, so one saved again meanwhile runs, and is recorded, as it is
+    /// now. A quick evaluation is of a place in the old text, which may be
+    /// another place in the new one, so that is asked for again instead.
+    pub(in crate::app) fn resume_held_codeql_run(&mut self, held: CodeqlHeldRun) {
+        let now = match held.mode {
+            CodeqlRunMode::Pack => None,
+            _ => std::fs::read_to_string(&held.query).ok(),
+        };
+        let changed = now.is_some() && now != held.on_disk;
+        if changed && matches!(held.mode, CodeqlRunMode::Quick(_)) {
+            let name = held.query.file_name().unwrap_or_default();
+            self.status = format!(
+                "{} changed while the CodeQL CLI downloaded; select what to evaluate again",
+                name.to_string_lossy()
+            );
+            return;
+        }
+        let source = now.filter(|_| changed).unwrap_or(held.source);
+        self.run_codeql_file_on(held.query, &source, held.mode, Some(&held.database));
     }
 
     /// Look up the newest CodeQL CLI release and the version in use on a

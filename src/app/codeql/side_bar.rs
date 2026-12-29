@@ -69,8 +69,11 @@ impl App {
         let in_va = self.codeql.selected_section() == Some(Section::VariantAnalysis);
         let in_db = self.codeql.selected_section() == Some(Section::Databases);
         match key.code {
+            // A batch that waits for the CLI has started nothing yet: all of
+            // it goes, not only what is behind its first query.
+            KeyCode::Esc if self.codeql_jobs.cli_wait.is_some() => self.cancel_codeql_run(),
             KeyCode::Esc if !self.codeql_jobs.run_queue.is_empty() => self.cancel_codeql_queue(),
-            KeyCode::Esc if self.codeql_jobs.run.is_some() => self.cancel_codeql_run(),
+            KeyCode::Esc if self.codeql_jobs.run_pending() => self.cancel_codeql_run(),
             KeyCode::Esc => self.set_sidebar_view(SidebarView::Explorer),
             KeyCode::Up => self.codeql.move_selection(false),
             KeyCode::Down => self.codeql.move_selection(true),
@@ -378,7 +381,14 @@ impl App {
                     self.status = format!("{}: {modeled}; no location", e.label());
                     return;
                 };
-                let Some(path) = self.codeql_source_file(&loc.path) else {
+                let db = self.codeql.model.as_ref().and_then(|view| {
+                    crate::codeql_db::DatabaseStore::load(&Self::codeql_db_store_path())
+                        .databases
+                        .into_iter()
+                        .find(|d| d.name == view.database)
+                        .map(|d| d.path)
+                });
+                let Some(path) = self.codeql_source_file(&loc.path, db.as_deref()) else {
                     self.status = format!("{} is not on this machine", loc.path.display());
                     return;
                 };

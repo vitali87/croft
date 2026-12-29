@@ -21,6 +21,190 @@ fn fixture() -> (TempDir, FileTree) {
     (tmp, tree)
 }
 
+#[test]
+fn saved_folders_stamp_the_entire_compact_chain_before_installing_without_rereading() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let metrics = src.join("metrics");
+    let file = metrics.join("report.txt");
+    fs::create_dir_all(&metrics).unwrap();
+    fs::write(&file, "").unwrap();
+    let mut tree = FileTree::new(tmp.path().to_path_buf());
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([src.clone(), metrics.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    let modified = |path: &Path| Some(fs::metadata(path).unwrap().modified().unwrap());
+    let before = [modified(&src), modified(&metrics)];
+    fs::rename(&src, tmp.path().join("moved")).unwrap();
+    let stamps = tree.install_folders(ready).unwrap();
+    assert_eq!([stamps[&src], stamps[&metrics]], before);
+    assert_eq!(tree.nodes[1].path, metrics);
+    assert_eq!(tree.nodes[2].path, file);
+}
+
+/// A folder that cannot be listed stays closed, so opening it later reads it
+/// (#1115).
+#[test]
+fn a_saved_folder_that_cannot_be_read_stays_closed() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let inner = src.join("inner");
+    let gone = tmp.path().join("gone");
+    for dir in [&inner, &gone] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(src.join("file"), "").unwrap();
+    let mut tree = FileTree::new(tmp.path().to_path_buf());
+    let row = |path: &Path| tree.nodes.iter().find(|n| n.path == path).unwrap().clone();
+    let open = BTreeSet::from([src.clone(), inner.clone()]);
+    let mut list = |dir: &Path| match dir == inner {
+        true => Err(std::io::Error::other("not now")),
+        false => Ok(tree.read_entries(dir)),
+    };
+    let branch = tree.restored_branch(row(&src), &open, &mut list).unwrap();
+    assert!(branch[0].expanded);
+    let closed = branch.iter().find(|n| n.path == inner).unwrap();
+    assert!(!closed.expanded && !closed.loaded);
+    // A listing that breaks off is no listing.
+    let broken = fs::read_dir(&src)
+        .unwrap()
+        .chain([Err(std::io::Error::other("not now"))]);
+    assert!(listing::whole_listing(broken, tmp.path(), &tree.exclude).is_err());
+
+    fs::remove_dir(&gone).unwrap();
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([gone.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    tree.install_folders(ready);
+    let closed = tree.nodes.iter().find(|n| n.path == gone).unwrap();
+    assert!(!closed.expanded && !closed.loaded);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_waits_for_pending_folder_links_without_following_files() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    let dir = tmp.path().join("target");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("file"), "text").unwrap();
+    let link = root.join("linked");
+    let file = root.join("file-link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    std::os::unix::fs::symlink(dir.join("file"), &file).unwrap();
+    let mut tree = FileTree::new_deferred_symlinks(root);
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([link.clone(), file.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    let stamps = tree.install_folders(ready).unwrap();
+    assert!(stamps.contains_key(&link));
+    assert!(!stamps.contains_key(&file));
+    assert!(tree.nodes.iter().any(|n| n.path == link.join("file")));
+    assert!(tree.nodes.iter().any(|n| n.path == file && !n.expanded));
+}
+
+/// A link folder deep in a restored branch stays open when its parent is
+/// listed again, as after a file appears beside it (#1115).
+#[cfg(unix)]
+#[test]
+fn a_restored_nested_link_stays_open_when_its_parent_is_listed_again() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("root/src");
+    let target = tmp.path().join("target");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("file"), "text").unwrap();
+    let link = src.join("linked");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut tree = FileTree::new_deferred_symlinks(tmp.path().join("root"));
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([src.clone(), link.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    tree.install_folders(ready).unwrap();
+    fs::write(src.join("beside"), "").unwrap();
+    tree.refresh_dirs(std::slice::from_ref(&src));
+    for path in [src.join("beside"), link.join("file")] {
+        assert!(tree.nodes.iter().any(|n| n.path == path), "{path:?}");
+    }
+}
+
+#[test]
+fn prepared_root_sections_are_sorted_filtered_and_installed_without_reading_again() {
+    let (_, mut tree) = fixture();
+    let tmp = TempDir::new().unwrap();
+    let new = tmp.path().join("new");
+    fs::create_dir_all(new.join("dir/only")).unwrap();
+    for name in ["z", "a", "skip"] {
+        fs::write(new.join(name), "").unwrap();
+    }
+    let filter = crate::search::PathFilter::excluding(&[String::from("skip")]);
+    let root = RootListing::read(new.clone(), None, &filter).unwrap();
+    let extra = RootListing::read(new.clone(), Some(&tree.root), &filter).unwrap();
+    fs::rename(&new, tmp.path().join("gone")).unwrap();
+    let extra_root = extra.path.clone();
+    tree.add_root_listing(extra);
+    assert_eq!(tree.root_paths().nth(1), Some(extra_root.as_path()));
+    assert_eq!(tree.nodes.last().unwrap().path.file_name().unwrap(), "z");
+    tree.set_root(root);
+    assert_eq!(tree.root_paths().collect::<Vec<_>>(), [new.as_path()]);
+    assert!(tree.nodes[0].loaded && tree.nodes[0].expanded);
+    assert_eq!(tree.nodes.len(), 4);
+    for (node, name) in tree.nodes[1..].iter().zip(["dir", "a", "z"]) {
+        assert_eq!(node.path, new.join(name));
+        assert!(!node.loaded && !node.expanded);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_root_preserves_link_metadata_after_a_target_disappears() {
+    let (tmp, mut tree) = fixture();
+    let folder = tmp.path().join("links");
+    let target = tmp.path().join("target");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, folder.join("mounted")).unwrap();
+    std::os::unix::fs::symlink("absent", folder.join("broken")).unwrap();
+    let root = RootListing::read(folder, None, &tree.exclude).unwrap();
+    fs::remove_dir(&target).unwrap();
+    tree.set_root(root);
+    assert_eq!(tree.nodes[1].symlink, Some(LinkState::Linked));
+    assert!(tree.nodes[1].is_dir);
+    assert_eq!(tree.nodes[2].symlink, Some(LinkState::Broken));
+    assert!(!tree.nodes[2].is_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_root_replaces_deferred_link_queue_and_root_cache() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("old");
+    let new = tmp.path().join("new");
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    std::os::unix::fs::symlink(&old, old.join("old-link")).unwrap();
+    std::os::unix::fs::symlink(&old, new.join("link")).unwrap();
+    let mut tree = FileTree::new_deferred_symlinks(old);
+    assert!(tree.has_pending_symlinks());
+    let listing = RootListing::read(new.clone(), None, &tree.exclude).unwrap();
+    tree.set_root(listing);
+    assert_eq!(tree.root_paths().collect::<Vec<_>>(), [new.as_path()]);
+    assert!(!tree.has_pending_symlinks());
+    assert_eq!(tree.nodes[1].symlink, Some(LinkState::Linked));
+    let entries = tree.read_entries(&new);
+    assert_eq!(entries[0].symlink, Some(LinkState::Linked));
+    assert_eq!(tree.take_pending_symlinks(), [new.join("link")]);
+}
+
 /// Two-root fixture: the primary from `fixture()` plus a second root
 /// holding `lib/util.rs`, appended via `add_root`.
 fn two_root_fixture() -> (TempDir, TempDir, FileTree) {
@@ -1536,6 +1720,25 @@ fn a_cross_device_move_keeps_a_save_made_during_the_copy() {
         fs::read_to_string(dest.join("inner/f")).unwrap(),
         "two more"
     );
+    assert!(!src.exists());
+}
+
+/// A handle that is let go of at once does not stop a cross-device move: a
+/// child being started has its parent's until it runs its program.
+#[test]
+fn a_cross_device_move_waits_for_a_handle_about_to_close() {
+    let tmp = TempDir::new().unwrap();
+    let (src, dest) = (tmp.path().join("src"), tmp.path().join("dest"));
+    fs::write(&src, "one").unwrap();
+    let writer = fs::OpenOptions::new().append(true).open(&src).unwrap();
+    let closing = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(writer);
+    });
+    let moved = move_exact_cross_device(&src, &dest);
+    closing.join().unwrap();
+    moved.unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "one");
     assert!(!src.exists());
 }
 
