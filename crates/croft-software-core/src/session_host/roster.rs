@@ -19,9 +19,15 @@ pub fn stale_client_notice(roster: &[Participant], own: &str) -> Option<String> 
     older.sort_unstable();
     older.dedup();
     let older: Vec<&str> = older.into_iter().map(|(_, v)| v).collect();
+    // With nobody else attached the old client is the window this is read in,
+    // which "a client" left the reader to guess (#3322).
+    let (client, it) = match roster {
+        [_] => ("this window's connection", "Detach"),
+        _ => ("a client", "Detach it"),
+    };
     (!older.is_empty()).then(|| {
         format!(
-            "Session updated to croft {own}; a client still runs {}. Detach it (Cmd+K Shift+Q) and reattach to update",
+            "Session updated to croft {own}; {client} still runs {}. {it} (Cmd+K Shift+Q) and reattach to update",
             older.join(", ")
         )
     })

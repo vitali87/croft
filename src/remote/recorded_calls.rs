@@ -663,7 +663,7 @@ fn child_records_every_ssh_call() {
     s.step("remote_target_triple");
     assert!(!remote_has_session_supervisor(&ssh));
     s.step("remote_has_session_supervisor, no croft there");
-    mark_remote_updating(&ssh);
+    mark_remote_updating(&ssh, "sending it");
     s.step("mark_remote_updating");
     clear_remote_updating(&ssh);
     s.step("clear_remote_updating");

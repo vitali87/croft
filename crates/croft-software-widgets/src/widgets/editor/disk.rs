@@ -843,14 +843,30 @@ impl Editor {
         if !self.dirty {
             return self.bytes_for_disk();
         }
-        let snap = self
-            .undo_stack
+        let snap = self.saved_step()?;
+        let (encoded, had_errors) = self.encode_for_disk(&self.snapshot_text(snap, snap.eol));
+        (!had_errors).then_some(encoded)
+    }
+
+    /// The newest undo or redo step that holds the buffer as last saved.
+    fn saved_step(&self) -> Option<&Snapshot> {
+        self.undo_stack
             .iter()
             .rev()
             .chain(self.redo_stack.iter().rev())
-            .find(|s| !s.dirty && s.save_seq == self.save_seq)?;
-        let (encoded, had_errors) = self.encode_for_disk(&self.snapshot_text(snap));
-        (!had_errors).then_some(encoded)
+            .find(|s| !s.dirty && s.save_seq == self.save_seq)
+    }
+
+    /// Whether the buffer, line endings included, is what [`Self::saved_step`]
+    /// holds. Never while the file on disk has moved on from it.
+    pub(super) fn matches_saved_step(&self) -> bool {
+        !self.disk_conflict
+            && self.disk_report.is_none()
+            && self.saved_step().is_some_and(|s| {
+                s.eol == self.eol
+                    && s.final_newline == self.final_newline
+                    && s.lines.iter().eq(self.lines.iter().map(String::as_str))
+            })
     }
 
     /// The actual next step matters for a workspace undo. Typing then
@@ -863,7 +879,7 @@ impl Editor {
             &self.undo_stack
         };
         stack.last().is_some_and(|snap| {
-            let text = self.snapshot_text(snap);
+            let text = self.snapshot_text(snap, self.eol_after(snap));
             let (encoded, had_errors) = self.encode_for_disk(&text);
             let bytes = if had_errors {
                 text.as_bytes()
@@ -874,14 +890,10 @@ impl Editor {
         })
     }
 
-    fn snapshot_text(&self, snap: &Snapshot) -> String {
-        let mut content = snap
-            .lines
-            .iter()
-            .collect::<Vec<_>>()
-            .join(self.eol.sequence());
+    fn snapshot_text(&self, snap: &Snapshot, eol: LineEnding) -> String {
+        let mut content = snap.lines.iter().collect::<Vec<_>>().join(eol.sequence());
         if snap.final_newline && !content.is_empty() {
-            content.push_str(self.eol.sequence());
+            content.push_str(eol.sequence());
         }
         content
     }
@@ -2086,7 +2098,7 @@ impl Editor {
 
     /// Effective line ending in precedence order: manual status-bar override,
     /// `.editorconfig` `end_of_line`, then the last line ending read or written (#992).
-    fn effective_eol(&self) -> LineEnding {
+    pub(super) fn effective_eol(&self) -> LineEnding {
         self.eol_override.unwrap_or(match self.editorconfig.eol {
             Some(crate::editorconfig::Eol::Lf) => LineEnding::Lf,
             Some(crate::editorconfig::Eol::Crlf) => LineEnding::Crlf,

@@ -157,11 +157,19 @@ impl Editor {
     /// Pin the buffer's line-ending style (status-bar LF / CRLF picker),
     /// outranking `.editorconfig` the same way [`Self::set_indent_style`] does (#992).
     pub fn set_line_ending(&mut self, eol: LineEnding) {
+        if self.eol == eol {
+            self.eol_override = Some(eol);
+            return;
+        }
+        self.push_undo(EditKind::LineEnding);
         self.eol_override = Some(eol);
-        if self.eol != eol {
-            self.eol = eol;
-            // The content is unchanged but the on-disk bytes will differ:
-            // mark dirty so the user saves to apply the new EOL.
+        self.eol = eol;
+        // The content is unchanged but the on-disk bytes will differ: mark
+        // dirty so the user saves to apply the new line ending, unless this
+        // switch put back the one the file was saved with (#3315).
+        if self.matches_saved_step() {
+            self.set_dirty(false);
+        } else {
             self.mark_dirty();
         }
     }

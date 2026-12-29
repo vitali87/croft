@@ -135,7 +135,15 @@ impl App {
         let Some(p) = &self.prompt else { return };
         let area = frame.area();
         let width = area.width.saturating_sub(8).clamp(40, 80).min(area.width);
-        let height = if p.error.is_some() { 6 } else { 5 };
+        // The error in full, on as many rows as it needs: cut at the edge, a
+        // long path hid the reason that followed it (#3309).
+        let error = p.error.as_ref().map_or_else(Vec::new, |err| {
+            crate::widgets::message_card::wrap(
+                &format!("Error: {err}"),
+                usize::from(width.saturating_sub(4)),
+            )
+        });
+        let height = 5u16.saturating_add(error.len() as u16).min(area.height);
         let x = (area.width.saturating_sub(width)) / 2 + area.x;
         let y = (area.height.saturating_sub(height)) / 2 + area.y;
         let rect = Rect {
@@ -291,18 +299,17 @@ impl App {
                 height: 1,
             },
         );
-        if let Some(err) = &p.error {
-            let line = ratatui::widgets::Paragraph::new(ratatui::text::Line::from(format!(
-                "Error: {err}"
-            )))
-            .style(Style::default().fg(self.theme.ui(Color::Rgb(0xe8, 0x27, 0x4b))));
+        if !error.is_empty() {
+            let rows: Vec<ratatui::text::Line> =
+                error.into_iter().map(ratatui::text::Line::from).collect();
             frame.render_widget(
-                line,
+                ratatui::widgets::Paragraph::new(rows)
+                    .style(Style::default().fg(self.theme.ui(Color::Rgb(0xe8, 0x27, 0x4b)))),
                 Rect {
                     x: inner.x,
                     y: inner.y + 3,
                     width: inner.width,
-                    height: 1,
+                    height: inner.height.saturating_sub(3),
                 },
             );
         }
@@ -427,12 +434,14 @@ impl App {
                         // `line:column` also puts the caret on the column, as
                         // the status bar counts it; a bare line keeps the
                         // caret's column, as it always did.
+                        let landed = self.line_landed(n).replacen('l', "L", 1);
                         self.status = match col {
                             Some(col) => {
                                 self.editor.goto_visual_col(col);
-                                format!("Line {n}, column {col}")
+                                let col = self.editor.cursor_visual_col();
+                                format!("{landed}, column {col}")
                             }
-                            None => format!("Line {n}"),
+                            None => landed,
                         };
                     }
                     _ => self.status = format!("Not a line number: {}", value.trim()),
@@ -2040,7 +2049,8 @@ impl App {
                 let error = if answer.is_empty() {
                     Some(String::from("Enter a path to save to"))
                 } else if self.editor.path.as_deref() != Some(target.as_path()) && target.exists() {
-                    Some(format!("{answer} already exists"))
+                    let what = if target.is_dir() { "folder" } else { "file" };
+                    Some(format!("a {what} already exists at {answer}"))
                 } else {
                     self.save_as(&target).err()
                 };

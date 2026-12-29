@@ -2841,6 +2841,29 @@ fn a_text_files_wal_named_sibling_is_not_part_of_its_stamp() {
 
 // ---- Save As, Save clean-up settings & Save All ----------------------------
 
+/// A new file saved with nothing in it stays open as an empty file (#3321):
+/// the caret of a tab with no lines at all was looked up, and croft went down.
+#[test]
+fn a_new_file_can_be_saved_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "b.txt", "keep\n");
+    app.new_untitled_file();
+    assert_eq!(app.editor.lines, [""]);
+    save_as(&mut app, "empty.html");
+    let path = tmp.path().join("empty.html");
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(
+        app.editor
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("empty.html"))
+    );
+    assert_eq!(app.editor.cursor_position_utf16(), (0, 0));
+    draw(&mut app, 100, 30);
+    type_keys(&mut app, "hi");
+    assert_eq!(app.editor.lines, ["hi"]);
+}
+
 /// Save As pre-fills the tab's path, refuses existing files, blank answers, and
 /// unwritable paths while keeping the tab intact, and moves the tab to a valid
 /// new path so subsequent saves go there.
@@ -5023,4 +5046,25 @@ fn open_recent_persists_across_launches_and_ctrl_r_respects_clashes() {
         app2.list_picker.is_none(),
         "Vim Normal mode Ctrl+R must not open Open Recent"
     );
+}
+
+/// #3309: a Save As error is shown whole however long the path is.
+#[test]
+fn a_save_as_error_is_shown_whole_for_a_long_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_plan_whose_folder_was_removed(tmp.path());
+    let name = format!("{}.txt", "long-name-".repeat(12));
+    let target = tmp.path().join(&name);
+    std::fs::write(&target, "kept").unwrap();
+    save_as(&mut app, target.to_str().unwrap());
+    let screen = draw_screen(&mut app, 80, 30);
+    assert!(screen.contains("a file already exists at"), "{screen}");
+    assert!(screen.contains("-name-.txt"), "to the end: {screen}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+
+    std::fs::create_dir(tmp.path().join("dir")).unwrap();
+    app.prompt = None;
+    save_as(&mut app, "dir");
+    let error = app.prompt.as_ref().and_then(|p| p.error.clone()).unwrap();
+    assert_eq!(error, "a folder already exists at dir");
 }

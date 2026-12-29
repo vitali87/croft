@@ -1970,3 +1970,48 @@ fn multiline_braced_hex_escapes_boundary_newlines_and_hit_budget() {
         "worker must emit Truncated instead of Done when multiline matching errors"
     );
 }
+
+/// A search over the home folder leaves out the copies croft keeps of files
+/// there (#3322); opened by itself the folder they are in is searched.
+#[test]
+fn a_search_leaves_out_crofts_own_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join(".cache/croft");
+    let _cache = crate::paths::CacheDirForThisTestThread::set(&store);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("copy.txt"), "probe").unwrap();
+    std::fs::write(tmp.path().join("mine.txt"), "probe").unwrap();
+    let found = |root: &Path| -> Vec<PathBuf> {
+        search_workspace(root, "probe", SearchOpts::default())
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect()
+    };
+    assert_eq!(found(tmp.path()), [tmp.path().join("mine.txt")]);
+    assert_eq!(found(&store), [store.join("copy.txt")]);
+}
+
+/// #3305: files searched again get only the room the run's other hits leave
+/// under its limit.
+#[test]
+fn files_searched_again_share_the_runs_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "a\nb\na\nb\na\nb\n").unwrap();
+    let hits = |kept| {
+        let search = super::FileSearch {
+            roots: vec![tmp.path().to_path_buf()],
+            query: String::from("a\nb"),
+            opts: SearchOpts::default(),
+            filter: PathFilter::default(),
+            buffers: Vec::new(),
+            files: [file.clone()].into(),
+            kept,
+        };
+        let (hits, cut) = search.hits();
+        (hits.len(), cut)
+    };
+    assert_eq!(hits(0), (3, false));
+    assert_eq!(hits(MAX_MULTILINE_HITS - 2), (2, true));
+    assert_eq!(hits(MAX_MULTILINE_HITS), (0, true));
+}

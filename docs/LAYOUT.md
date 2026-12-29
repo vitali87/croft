@@ -56,7 +56,7 @@ A `⋯` "Views and More Actions" button on the EXPLORER title line toggles which
 * **Replace All.**
 * **Invalid regex:** a regex that won't compile, such as an unclosed `(` or a look-ahead, shows its error (`Invalid regex: unclosed group`) where the result count would be.
 * **Open a hit:** click it to open the file at that line.
-* **Dotfiles** and dot-directories such as `.env` and `.github/workflows` are searched unless gitignored. The `.git` store never is.
+* **Dotfiles** and dot-directories such as `.env` and `.github/workflows` are searched unless gitignored. The `.git` store never is. Nor are croft's own copies of your files (local history and cache), unless you open their folder.
 
 ### Activity bar
 
@@ -495,7 +495,7 @@ Source Control follows VS Code's git flow.
 * Stage, unstage, and discard per file or in bulk.
 * Commit / amend / push / pull / sync.
 * Branches, stashes, and tags.
-* Clicking a change row opens a side-by-side diff against HEAD.
+* Clicking a change row opens a side-by-side diff against HEAD: of the file under Changes, of what is staged (marked `(staged)`) under Staged Changes.
 
 ### Staging hunks and lines
 
@@ -743,7 +743,7 @@ Click a segment to change it:
 
 * **Indentation** opens the Select Indentation menu: Indent Using Spaces / Tabs, change the tab size, or convert the buffer's existing indentation.
 * **Encoding** offers **Reopen with Encoding** for a clean file and **Save with Encoding** to convert the current text, including unsaved edits. Both are also in the Command Palette under **Change File Encoding**.
-* **Line ending** switches LF/CRLF.
+* **Line ending** switches LF/CRLF. Undo takes the switch back.
 * **Language mode** opens the searchable **Change Language Mode** picker, also available in the Command Palette. Choose a language to switch highlighting and the language server together. **Plain Text** turns off both for the tab. **Auto Detect** clears a manual choice.
 
 ## Screencast Mode

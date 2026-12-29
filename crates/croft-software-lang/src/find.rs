@@ -92,8 +92,8 @@ impl CompiledFind {
         })
     }
 
-    /// Collect all non-zero-width matches on `line` as `(char_col, char_len)`
-    /// into `out`, clearing `out` first. Zero heap allocations on ASCII and
+    /// Collect all matches on `line`, those of zero width (`^`, `$`)
+    /// included, as `(char_col, char_len)` into `out`, clearing `out` first. Zero heap allocations on ASCII and
     /// compiled-regex lines when `out` has capacity.
     pub fn line_char_matches_into(
         &self,
@@ -111,9 +111,6 @@ impl CompiledFind {
         let mut prev_byte = 0usize;
         let mut prev_char = 0usize;
         let mut push_byte_span = |start: usize, end: usize| {
-            if end <= start {
-                return;
-            }
             let (col_chars, len_chars) = if ascii {
                 (start, end - start)
             } else {
@@ -124,15 +121,14 @@ impl CompiledFind {
                 prev_byte = end;
                 (col, len)
             };
-            if len_chars > 0 && in_window(window, col_chars, len_chars) {
+            if in_window(window, col_chars, len_chars) {
                 out.push((col_chars, len_chars));
             }
         };
         self.visit_byte_spans(line, &mut push_byte_span);
     }
 
-    /// Count non-zero-width matches on `line` inside `window` without
-    /// allocating.
+    /// Count the matches on `line` inside `window` without allocating.
     pub fn count_in_line(&self, line: &str, window: Option<(usize, usize)>) -> usize {
         if let Some((lo, hi)) = window
             && lo >= hi
@@ -141,11 +137,7 @@ impl CompiledFind {
         }
         if window.is_none() {
             let mut count = 0usize;
-            self.visit_byte_spans(line, &mut |start, end| {
-                if end > start {
-                    count += 1;
-                }
-            });
+            self.visit_byte_spans(line, &mut |_, _| count += 1);
             return count;
         }
         let ascii = line.is_ascii();
@@ -153,9 +145,6 @@ impl CompiledFind {
         let mut prev_char = 0usize;
         let mut count = 0usize;
         self.visit_byte_spans(line, &mut |start, end| {
-            if end <= start {
-                return;
-            }
             let (col_chars, len_chars) = if ascii {
                 (start, end - start)
             } else {
@@ -166,20 +155,30 @@ impl CompiledFind {
                 prev_byte = end;
                 (col, len)
             };
-            if len_chars > 0 && in_window(window, col_chars, len_chars) {
+            if in_window(window, col_chars, len_chars) {
                 count += 1;
             }
         });
         count
     }
 
+    /// Whether a match on `line` covers any text, so that there is something
+    /// to highlight.
+    pub fn highlights_line(&self, line: &str) -> bool {
+        let mut found = false;
+        self.visit_byte_spans(line, &mut |start, end| found |= end > start);
+        found
+    }
+
+    /// Call `f` with the bytes of each match on `line`, left to right. A
+    /// regex can match between two characters (`^`, `$`, `\b`), where VS Code
+    /// finds and replaces too, so a span can be empty (#3319): what paints
+    /// matches has nothing to paint for it.
     pub fn visit_byte_spans(&self, line: &str, f: &mut impl FnMut(usize, usize)) {
         match &self.kind {
             CompiledFindKind::Regex(re) => {
                 for (start, end) in re.spans(line) {
-                    if end > start {
-                        f(start, end);
-                    }
+                    f(start, end);
                 }
             }
             CompiledFindKind::LiteralExact(finder) => {
@@ -674,9 +673,9 @@ fn case_of(matched: &str, replacement: &str, opts: SearchOpts) -> String {
 
 /// Replace every match of `needle` across `lines` — exactly the matches
 /// the find bar counts, paints, and navigates: all of them enumerate via
-/// [`split_for_highlight`], so Replace All can never rewrite text the bar
-/// refused to show (zero-width regex matches, case foldings the literal
-/// scanner cannot map back into the line). Regex replacements expand `$n`
+/// [`CompiledFind`], so Replace All can never rewrite text the bar refused to
+/// show (case foldings the literal scanner cannot map back into the line). A
+/// match of zero width (`^`, `$`) is an insertion there (#3319). Regex replacements expand `$n`
 /// capture references and VS Code's `\n`/`\t` escapes; a replacement
 /// newline splits the line. Returns `None` when the needle is empty or
 /// the pattern can't compile, so callers leave the buffer untouched.
@@ -721,11 +720,7 @@ pub fn replace_all_in_lines_in(
             continue;
         }
         spans.clear();
-        compiled.visit_byte_spans(line, &mut |s, e| {
-            if e > s {
-                spans.push((s, e));
-            }
-        });
+        compiled.visit_byte_spans(line, &mut |s, e| spans.push((s, e)));
         if spans.is_empty() {
             out.push(line.clone());
             continue;
@@ -1093,24 +1088,40 @@ mod tests {
         assert!(replace_all_in_lines(&lines(&["alpha"]), "", "x", lit).is_none());
     }
 
-    /// Replace All touches only what `split_for_highlight` highlights:
-    /// zero-width regex matches are skipped, and non-ASCII case folds (`ẞ`,
+    /// Replace All puts the replacement at zero-width regex matches, as VS
+    /// Code and croft's own project search do, and non-ASCII case folds (`ẞ`,
     /// `İ`, Kelvin sign `U+212A`) neither panic nor shift offsets.
     #[test]
-    fn replace_all_aligns_with_highlighter_on_zero_width_and_non_ascii_case_folds() {
+    fn replace_all_handles_zero_width_and_non_ascii_case_folds() {
         let re = SearchOpts {
             use_regex: true,
             ..SearchOpts::default()
         };
         assert_eq!(
             replace_all_in_lines(&lines(&["banana"]), "a*", "-", re),
-            Some((lines(&["b-n-n-"]), 3)),
-            "zero-width matches are not replaced"
+            Some((lines(&["-b-n-n-"]), 4)),
+            "the one before `b` is of zero width"
         );
         assert_eq!(
             replace_all_in_lines(&lines(&["banana"]), "^", "// ", re),
-            Some((lines(&["banana"]), 0)),
-            "an all-zero-width pattern replaces nothing"
+            Some((lines(&["// banana"]), 1)),
+        );
+        let greek = lines(&["αβγ", "", "beta"]);
+        assert_eq!(
+            replace_all_in_lines(&greek, "$", "!", re),
+            Some((lines(&["αβγ!", "!", "beta!"]), 3))
+        );
+        assert_eq!(count_matches(&greek, "$", re), 3);
+        let next = |row, col| {
+            find_next_match(&greek, "$", re, row, col, true).map(|m| (m.row, m.col_chars))
+        };
+        assert_eq!(next(0, 0), Some((0, 3)));
+        assert_eq!(next(0, 3), Some((1, 0)));
+        assert_eq!(next(2, 4), Some((0, 3)), "round to the first");
+        assert_eq!(match_index_at(&greek, "$", re, 2, 4), Some(3));
+        assert_eq!(
+            expand_replacement("αβγ", 3, 0, "$", "!", re).as_deref(),
+            Some("!")
         );
 
         let lit = SearchOpts::default();

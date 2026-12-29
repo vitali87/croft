@@ -64,6 +64,7 @@ mod saved_marks;
 mod scm;
 mod screencast;
 mod search;
+mod search_refresh;
 mod settings;
 mod shortcut_capture;
 pub(crate) mod sidebar_dwell;
@@ -1361,6 +1362,9 @@ struct PendingUnsavedScm {
     op: ScmWrite,
     root: PathBuf,
     files: Vec<PathBuf>,
+    /// The commit takes only what is staged, so edits saved from the prompt
+    /// stay out of it (#3308).
+    staged_only: bool,
 }
 
 /// A Drop Stash pick waiting on its confirm popup (#1128): a stash is
@@ -2286,6 +2290,7 @@ pub struct App {
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
     search_query_tx: std::sync::mpsc::Sender<crate::search::SearchRequest>,
+    search_refresh: search_refresh::SearchRefresh,
     /// Results coming back from the search worker: `(query, hits)`. The
     /// query is echoed so we can drop stale results when the user has
     /// typed past the query that produced them.
@@ -3673,6 +3678,9 @@ pub struct App {
     /// crashed (#2618), so a long-running rebuild (multi-GB monorepo) can
     /// never miss a later FS event that landed mid-walk.
     file_finder_index_dirty: bool,
+    /// New files on their way into that index ahead of the rebuild they
+    /// started (#3304).
+    file_finder_new: search::NewFiles,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -4473,6 +4481,7 @@ impl App {
             ),
             table_asks: Vec::new(),
             search_query_tx,
+            search_refresh: search_refresh::SearchRefresh::default(),
             search_results_rx,
             cell_pixel: None,
             chrome_bake: None,
@@ -4885,6 +4894,7 @@ impl App {
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
+            file_finder_new: search::NewFiles::default(),
             quick_suggestions: !built.disable_quick_suggestions,
             word_suggestions: crate::word_suggest::WordSuggestions::from_pref(
                 &built.word_based_suggestions,
@@ -6622,6 +6632,9 @@ impl App {
         }
         if let Some(until) = self.zen_hint_until {
             cap(until);
+        }
+        if let Some(due) = self.next_search_refresh() {
+            cap(due);
         }
         if let Some(leader) = &self.cmd_k_leader {
             cap(leader.at + CMD_K_LEADER_TIMEOUT);
