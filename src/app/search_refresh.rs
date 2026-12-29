@@ -175,7 +175,9 @@ impl App {
         let buffers = self
             .unsaved_file_tabs()
             .map(|(path, tab)| {
-                let text = files.contains(path).then(|| tab.lines.join("\n"));
+                // A folder stands for all in it, as when the hits are replaced.
+                let searched = path.ancestors().any(|p| files.contains(p));
+                let text = searched.then(|| tab.lines.join("\n"));
                 (path.clone(), text)
             })
             .collect();

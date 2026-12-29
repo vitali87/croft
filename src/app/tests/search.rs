@@ -3684,6 +3684,30 @@ fn search_results_keep_unsaved_hits_of_another_split() {
     });
 }
 
+/// #3305: a folder that goes away is reported by its own name; the unsaved text
+/// of a file that was in it is still found.
+#[test]
+fn search_results_keep_unsaved_hits_of_a_folder_that_went_away() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let file = sub.join("a.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&file).unwrap();
+    "needle ".chars().for_each(|c| app.editor.insert_char(c));
+    app.set_sidebar_view(SidebarView::Search);
+    app.search.query = String::from("needle");
+    app.restart_search_refresh();
+    app.search.progress = crate::widgets::search::SearchProgress::Finished;
+
+    std::fs::remove_dir_all(&sub).unwrap();
+    app.search_files_changed([sub].iter());
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the hit", || {
+        app.poll_search_refresh() && app.search.hits.len() == 1
+    });
+}
+
 /// #3305: files that change while another side bar is shown are searched on
 /// coming back, and a hit about to be clicked does not move.
 #[test]
