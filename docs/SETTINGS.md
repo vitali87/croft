@@ -659,7 +659,9 @@ remote as well, with the program for that machine.
 - The remote's croft checks each against the signed index, and asks there before
   it runs anything.
 - Each version is sent once. An extension you remove on the remote stays
-  removed until this machine has another version of it.
+  removed until this machine has another version of it. If the
+  connection was lost while the remote installed one, croft can't tell the two
+  apart: `croft sync-config <host>` sends it again.
 - Extensions disabled here and your own are not sent. One that is disabled on
   the remote stays disabled, and one of your own there is left alone.
 - The extension index has only the newest version of each. A remote without the

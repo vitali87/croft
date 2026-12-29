@@ -643,6 +643,10 @@ pub struct FileState {
     /// against. The push leaves it alone until either side changes.
     #[serde(default)]
     pub kept: Option<(String, String)>,
+    /// What was being installed there when this was written, for an
+    /// extension. Still here later, nobody saw how that ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending: Option<String>,
 }
 
 /// Config sync's memory, per host (ssh alias, lowercased) and file. Kept
@@ -977,10 +981,12 @@ mod tests {
         let pushed = FileState {
             pushed: Some("L1".into()),
             kept: None,
+            sending: None,
         };
         let kept = FileState {
             pushed: Some("L1".into()),
             kept: Some(("R".into(), "L2".into())),
+            sending: None,
         };
         for (label, local, remote, state, expected) in [
             ("fresh remote", "L2", None, None, Plan::Push),

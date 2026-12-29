@@ -237,7 +237,9 @@ pub fn sync_config_now(host: &str, resolution: &SyncResolution, diff: Option<&st
         Some(name) => print_config_diff(&ssh, name),
         None => {
             let pushed = push_config_files_checked(&ssh, resolution, &mut |msg| println!("{msg}"));
-            push_extensions_now(&ssh.host, &ssh.socket_path, &mut |msg| println!("{msg}"));
+            push_extensions_now(&ssh.host, &ssh.socket_path, true, &mut |msg| {
+                println!("{msg}")
+            });
             pushed
         }
     }

@@ -123,11 +123,8 @@ struct MasterGuard {
 
 impl Drop for MasterGuard {
     fn drop(&mut self) {
-        let _ = crate::remote::Ssh::control(&self.socket_path, "exit")
-            .arg(&self.host)
-            .quiet()
-            .into_command()
-            .status();
+        let close = crate::remote::Ssh::control(&self.socket_path, "exit").arg(&self.host);
+        let _ = connects(close, CONNECT_LIMIT);
         let _ = std::fs::remove_dir_all(&self.socket_dir);
     }
 }
@@ -187,17 +184,29 @@ pub fn establish(host: &str, interactive_socket: &Path, log: impl Fn(String)) ->
     }
 }
 
+/// How long opening, checking or closing a connection may take. Whoever waits
+/// for the lane, and holds a lock meanwhile, never waits for good.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
+/// Run `ssh` in silence and say whether it went well; at `limit` it is killed.
+/// A master it leaves in the background after that is kept.
+fn connects(ssh: crate::remote::Ssh, limit: Duration) -> bool {
+    crate::proc::Bounded {
+        stdout: crate::proc::Keep::Nothing,
+        stderr: crate::proc::Keep::Nothing,
+        apart: crate::proc::Apart::Group,
+        limit,
+        retry_busy: true,
+    }
+    .run(&mut ssh.into_command())
+    .is_ok_and(|ran| ran.status.success())
+}
+
 fn open_dedicated_master(host: &str) -> Option<MasterGuard> {
     // The host must let a fresh connection in without a prompt: reusing the
     // session's master would always succeed, and a password prompt on the
     // bulk master would hang the install thread for good.
-    let probe_ok = crate::remote::Ssh::fresh_check(host)
-        .quiet()
-        .into_command()
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !probe_ok {
+    if !connects(crate::remote::Ssh::fresh_check(host), CONNECT_LIMIT) {
         return None;
     }
     // Owner-only and new, as the session's own socket directory is: a
@@ -205,14 +214,8 @@ fn open_dedicated_master(host: &str) -> Option<MasterGuard> {
     // another local user had made first (#2717).
     let socket_dir = crate::remote::ssh_control_dir().ok()?;
     let socket_path = socket_dir.join("ctl");
-    let started = crate::remote::Ssh::bulk_master(&socket_path)
-        .arg(host)
-        .quiet()
-        .into_command()
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !started {
+    let master = crate::remote::Ssh::bulk_master(&socket_path).arg(host);
+    if !connects(master, CONNECT_LIMIT) {
         let _ = std::fs::remove_dir_all(&socket_dir);
         return None;
     }
@@ -313,6 +316,19 @@ mod tests {
             !dir.exists(),
             "closing the connection removes its directory"
         );
+    }
+
+    /// A host that lets ssh in and then never answers is given up on, so the
+    /// send waiting for the lane goes on and lets go of its lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_check_is_given_up_on() {
+        let bin = tempfile::tempdir().unwrap();
+        crate::proc::stand_in_script(bin.path(), "ssh", "sleep 60\n");
+        let started = Instant::now();
+        let check = crate::remote::Ssh::fresh_check("box");
+        assert!(!connects(check, Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     /// The arguments `ssh` builds.

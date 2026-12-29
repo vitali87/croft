@@ -23,12 +23,17 @@ pub(super) fn spawn_extension_push(ssh: &SshControl) {
     let (host, socket) = (ssh.host.clone(), ssh.socket_path.clone());
     let _ = thread::Builder::new()
         .name(String::from("ext-push"))
-        .spawn(move || push_extensions_now(&host, &socket, &mut config_sync_log()));
+        .spawn(move || push_extensions_now(&host, &socket, false, &mut config_sync_log()));
 }
 
 /// Send the extensions `host` was not sent yet, unless the user keeps their
-/// config from it.
-pub(super) fn push_extensions_now(host: &str, socket: &Path, log: &mut dyn FnMut(String)) {
+/// config from it. `asked` when the user asked for it just now.
+pub(super) fn push_extensions_now(
+    host: &str,
+    socket: &Path,
+    asked: bool,
+    log: &mut dyn FnMut(String),
+) {
     let excluded = SyncExclusions::load().current();
     if excluded.is_none_or(|(hosts, _)| crate::config_sync::host_excluded(host, &hosts)) {
         return;
@@ -39,6 +44,7 @@ pub(super) fn push_extensions_now(host: &str, socket: &Path, log: &mut dyn FnMut
         &|| sendable(&crate::ext_manifest::user_extensions_dir()),
         &SyncState::path().with_file_name("extension-sync.json"),
         &|id, triple, only| crate::mcp::bundle::download(id, Some(triple), only),
+        asked,
         log,
     );
 }
@@ -65,6 +71,11 @@ fn sendable(dir: &Path) -> Vec<(String, String)> {
 /// kept at `state_path`: an extension the user removes on the remote stays
 /// removed, until this machine has another version of it.
 ///
+/// So what is about to be installed is noted before it is, and nothing is
+/// installed that cannot be noted. A note left by a send nobody saw the end of
+/// may stand for an extension that arrived and was removed since; only a user
+/// who `asked` has it sent again.
+///
 /// One send to a host at a time, from this croft or another: were two to
 /// overlap, the last to install could be the first to note what it sent, and
 /// the newer version would never go there again.
@@ -74,6 +85,7 @@ fn push_extensions(
     extensions: &dyn Fn() -> Vec<(String, String)>,
     state_path: &Path,
     bundle: Bundle,
+    asked: bool,
     log: &mut dyn FnMut(String),
 ) {
     let _one_at_a_time = match lock_host(state_path, host, LOCK_LIMIT) {
@@ -116,6 +128,13 @@ fn push_extensions(
             ));
             continue;
         }
+        let unseen = state.file(host, id).and_then(|s| s.sending.as_ref()) == Some(sha256);
+        if unseen && has.is_none() && !asked {
+            log(format!(
+                "Extensions: left '{id}' out: it is not on {host}, but sending it there was cut short before, so you may have removed it since; `croft sync-config {host}` sends it"
+            ));
+            continue;
+        }
         let same = has.is_some_and(|there| there.as_ref() == Some(sha256));
         // Another version there gives way to this machine's only, not to a newer
         // one that nobody asked for.
@@ -125,17 +144,30 @@ fn push_extensions(
         } else {
             bundle(id, &there.triple, only).and_then(|bytes| {
                 let lane = lane.get_or_insert_with(|| bulk::establish(host, socket, |_| {}));
-                install_there(&lane.lane, host, socket, &bytes)
+                let name = ship_there(&lane.lane, host, socket, &bytes)?;
+                note(state_path, host, id, |file| {
+                    file.sending = Some(sha256.clone());
+                })
+                .context("not installed, as that could not be noted here")?;
+                let installed = install_there(&lane.lane, host, socket, &name);
+                if matches!(installed, Err(NotInstalled::Refused(_))) {
+                    // Should this fail, it is taken for one cut short.
+                    let _ = note(state_path, host, id, |file| file.sending = None);
+                }
+                installed.map_err(NotInstalled::into_error)
             })
         };
         match sent {
             Ok(()) => {
-                let noted = note_sent(state_path, host, id, sha256);
+                let noted = note(state_path, host, id, |file| {
+                    file.pushed = Some(sha256.clone());
+                    file.sending = None;
+                });
                 match noted {
                     Ok(()) if same => {}
                     Ok(()) => log(format!("Extensions: added '{id}' on {host}")),
                     Err(e) => log(format!(
-                        "Extensions: '{id}' is on {host}, but that could not be noted here ({e}), so it is sent again if you remove it there"
+                        "Extensions: '{id}' is on {host}, but that could not be noted here ({e})"
                     )),
                 }
             }
@@ -144,14 +176,14 @@ fn push_extensions(
     }
 }
 
-/// Keep that `host` was sent `id` as of `sha256`. Tried a few times: what is
-/// not kept is sent again.
-fn note_sent(state_path: &Path, host: &str, id: &str, sha256: &str) -> std::io::Result<()> {
-    let note = || {
-        SyncState::update(state_path, |state| {
-            state.file_mut(host, id).pushed = Some(sha256.to_string());
-        })
-    };
+/// Keep `change` to what is known of `id` on `host`. Tried a few times.
+fn note(
+    state_path: &Path,
+    host: &str,
+    id: &str,
+    change: impl Fn(&mut crate::config_sync::FileState),
+) -> std::io::Result<()> {
+    let note = || SyncState::update(state_path, |state| change(state.file_mut(host, id)));
     note()
         .or_else(|_| {
             thread::sleep(Duration::from_millis(200));
@@ -263,8 +295,8 @@ fn parse_remote(said: &str) -> Option<Remote> {
     })
 }
 
-/// Ship `bundle` over `lane` and have the croft there install it.
-fn install_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]) -> Result<()> {
+/// Ship `bundle` over `lane`, and say what it is called in the remote's home.
+fn ship_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]) -> Result<String> {
     let local = scratch_file("extension", bundle)?;
     // The scratch file's name is its own, so two sends at once, from this croft
     // or another, never write the same file there.
@@ -278,14 +310,47 @@ fn install_there(lane: &bulk::BulkLane, host: &str, socket: &Path, bundle: &[u8]
             .with_context(|| format!("sending it (rsync: {rsync:#})"))
     });
     let _ = std::fs::remove_file(&local);
-    shipped?;
+    shipped.map(|()| name)
+}
+
+/// Why an extension is not known to be installed.
+enum NotInstalled {
+    /// The croft there said no.
+    Refused(anyhow::Error),
+    /// Nobody saw how it ended: the connection was lost, or it took too long.
+    Unseen(anyhow::Error),
+}
+
+impl NotInstalled {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Refused(e) | Self::Unseen(e) => e,
+        }
+    }
+}
+
+/// Have the croft on `host` install the bundle shipped there as `name`.
+fn install_there(
+    lane: &bulk::BulkLane,
+    host: &str,
+    socket: &Path,
+    name: &str,
+) -> std::result::Result<(), NotInstalled> {
     let mut install = lane.ssh_command(socket);
     install.arg(host).arg(format!(
         r#"{REMOTE_CROFT}croft extension install --keep-disabled "$HOME/{name}" & c=$!
 (sleep {REMOTE_INSTALL_SECS}; kill -9 $c) </dev/null >/dev/null 2>&1 & w=$!
 wait $c; got=$?; kill $w 2>/dev/null; rm -f "$HOME/{name}"; exit $got"#
     ));
-    run_quietly(&mut install, INSTALL_LIMIT)
+    let ran = bounded(crate::proc::Keep::Nothing, INSTALL_LIMIT)
+        .run(&mut install)
+        .map_err(|e| NotInstalled::Unseen(not_run(e, INSTALL_LIMIT)))?;
+    succeeded(ran.status, &ran.stderr.text()).map_err(|e| match ran.status.code() {
+        // ssh's own code for a connection that failed, and what a shell makes
+        // of an install that was killed.
+        None | Some(128..) => NotInstalled::Unseen(e),
+        Some(_) => NotInstalled::Refused(e),
+    })
 }
 
 /// Pipe `bundle` through ssh into `name` in the remote's home, no faster than
@@ -349,8 +414,14 @@ fn bounded(stdout: crate::proc::Keep, limit: Duration) -> crate::proc::Bounded {
 fn run_quietly(command: &mut Command, limit: Duration) -> Result<()> {
     match bounded(crate::proc::Keep::Nothing, limit).run(command) {
         Ok(ran) => succeeded(ran.status, &ran.stderr.text()),
-        Err(crate::proc::RunError::TimedOut) => Err(took_too_long(limit)),
-        Err(e) => anyhow::bail!("it could not be run: {e:?}"),
+        Err(e) => Err(not_run(e, limit)),
+    }
+}
+
+fn not_run(e: crate::proc::RunError, limit: Duration) -> anyhow::Error {
+    match e {
+        crate::proc::RunError::TimedOut => took_too_long(limit),
+        e => anyhow::anyhow!("it could not be run: {e:?}"),
     }
 }
 
@@ -400,21 +471,6 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
     }
 
-    /// What was sent but cannot be noted is told of, not called done.
-    #[test]
-    fn a_send_that_cannot_be_noted_says_so() {
-        let tmp = tempfile::tempdir().unwrap();
-        // A folder in its place: the state can never be written.
-        let state = tmp.path().join("state.json");
-        std::fs::create_dir_all(state.join("full")).unwrap();
-        assert!(note_sent(&state, "box", "lite", "1").is_err());
-        std::fs::remove_dir_all(&state).unwrap();
-        note_sent(&state, "box", "lite", "1").unwrap();
-        let kept = SyncState::load(&state);
-        let kept = kept.file("box", "lite").unwrap().pushed.as_deref();
-        assert_eq!(kept, Some("1"));
-    }
-
     #[test]
     fn a_remote_is_taken_for_what_it_says_it_is() {
         let triple = |said| parse_remote(said).unwrap().triple;
@@ -462,7 +518,7 @@ mod tests {
             std::fs::set_permissions(&croft, std::fs::Permissions::from_mode(0o700)).unwrap();
         };
         let state = tmp.path().join("state.json");
-        let send = |extensions: &[(&str, &str)]| {
+        let send_as = |asked: bool, extensions: &[(&str, &str)]| {
             let extensions: Vec<_> = extensions
                 .iter()
                 .map(|(id, sha)| (id.to_string(), sha.to_string()))
@@ -479,10 +535,12 @@ mod tests {
                     assert_eq!(Some(triple), crate::ext_payload::host_triple());
                     Ok(format!("{id};").into_bytes())
                 },
+                asked,
                 &mut |line| said.push(line),
             );
             said.join("\n")
         };
+        let send = |extensions: &[(&str, &str)]| send_as(false, extensions);
         let installed = || std::fs::read_to_string(home.join("installed")).unwrap_or_default();
 
         let said = send(&[("lite", "1")]);
@@ -539,6 +597,27 @@ mod tests {
         assert!(installed().ends_with("lite;big;"), "{}", installed());
         let left = home.join(".cache/croft").read_dir().unwrap().count();
         assert_eq!(left, 0, "nothing stays behind");
+
+        // An install nobody saw the end of may have arrived and been removed
+        // since, so only a user who asks has it sent again.
+        write_croft(&format!("{works}kill -9 $$\n"));
+        assert!(send(&[("cut", "1")]).contains("could not add 'cut'"));
+        write_croft(&works);
+        let before = installed();
+        let said = send(&[("cut", "1")]);
+        assert!(said.contains("left 'cut' out"), "{said}");
+        assert_eq!(installed(), before);
+        let said = send_as(true, &[("cut", "1")]);
+        assert_eq!(said, "Extensions: added 'cut' on box");
+        assert_eq!(send(&[("cut", "1")]), "");
+
+        // What cannot be noted is not installed.
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir_all(state.join("full")).unwrap();
+        let before = installed();
+        let said = send(&[("lite", "3")]);
+        assert!(said.contains("could not be noted"), "{said}");
+        assert_eq!(installed(), before);
     }
 
     /// A second send to a host waits for the first to install and be noted; one
@@ -559,7 +638,15 @@ mod tests {
                         Vec::new()
                     };
                     let bundle: Bundle = &|_, _, _| anyhow::bail!("nothing to send");
-                    push_extensions(host, Path::new(""), &extensions, state, bundle, &mut |_| {});
+                    push_extensions(
+                        host,
+                        Path::new(""),
+                        &extensions,
+                        state,
+                        bundle,
+                        false,
+                        &mut |_| {},
+                    );
                 });
             }
             let long = Duration::from_secs(20);
