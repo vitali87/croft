@@ -10,7 +10,8 @@ pub(super) fn fake_ssh(dir: &Path, home: &Path) {
 }
 
 /// [`fake_ssh`]'s script: drop ssh's own flags and the host, then run the
-/// remote command with `home` as `$HOME`.
+/// remote command with `home` as `$HOME`, and without this machine's
+/// `XDG_CONFIG_HOME`, which GitHub's own runners set and a remote never sees.
 #[cfg(unix)]
 fn fake_ssh_script(home: &Path) -> String {
     format!("#!/bin/sh\n{}", fake_ssh_body(home))
@@ -20,7 +21,7 @@ fn fake_ssh_script(home: &Path) -> String {
 #[cfg(unix)]
 pub(super) fn fake_ssh_body(home: &Path) -> String {
     format!(
-        "while [ $# -gt 0 ]; do case \"$1\" in -S|-o) shift 2;; -*) shift;; *) break;; esac; done\nshift\nHOME='{}' exec sh -c \"$*\"\n",
+        "while [ $# -gt 0 ]; do case \"$1\" in -S|-o) shift 2;; -*) shift;; *) break;; esac; done\nshift\nunset XDG_CONFIG_HOME\nHOME='{}' exec sh -c \"$*\"\n",
         home.display()
     )
 }
