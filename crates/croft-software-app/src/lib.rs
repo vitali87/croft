@@ -61,10 +61,14 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
     }
     let events = builder.build().context("opening a window")?;
     let settings = Settings::load();
-    // croft starts meanwhile, drawn with the font of the last time.
+    // The window opens and croft starts meanwhile, without a look at the disk
+    // for a font: the one of the last time comes first, then all there are.
     let tell = events.create_proxy();
     let wanted = settings.font.clone();
     std::thread::spawn(move || {
+        if let Some(fonts) = Fonts::of_last_time(wanted.as_deref()) {
+            let _ = tell.send_event(Told::Fonts(Box::new(fonts)));
+        }
         let fonts = Fonts::all(wanted.as_deref());
         fonts.remember(wanted.as_deref());
         let _ = tell.send_event(Told::Fonts(Box::new(fonts)));
@@ -100,8 +104,7 @@ struct Open {
     surface: Surface,
     // The surface is drawn through it.
     _context: Context,
-    /// None until the fonts are found, if the last time left no note of one:
-    /// the window is empty until then.
+    /// None until there is a font: the window is empty until then.
     painter: Option<Painter>,
     session: Session,
     size: Size,
@@ -128,13 +131,9 @@ impl ApplicationHandler<Told> for App {
         if self.open.is_some() {
             return;
         }
-        match Open::new(events, &self.launch, &self.settings, self.tell.clone()) {
-            Ok(mut open) => {
-                if let Some(fonts) = self.fonts.take() {
-                    open.take_fonts(*fonts, self.settings.font_size);
-                }
-                self.open = Some(open);
-            }
+        let (size, fonts) = (self.settings.font_size, self.fonts.take());
+        match Open::new(events, &self.launch, size, fonts, self.tell.clone()) {
+            Ok(open) => self.open = Some(open),
             Err(e) => {
                 self.failed = Some(e);
                 events.exit();
@@ -226,7 +225,8 @@ impl Open {
     fn new(
         events: &ActiveEventLoop,
         launch: &start::Launch,
-        settings: &Settings,
+        font_size: f32,
+        fonts: Option<Box<Fonts>>,
         tell: EventLoopProxy<Told>,
     ) -> Result<Self> {
         let attributes = Window::default_attributes()
@@ -258,11 +258,10 @@ impl Open {
         let surface = Surface::new(&context, window.clone()).map_err(drawing)?;
         let inner = window.inner_size();
         let scale = window.scale_factor() as f32;
-        let painter = Fonts::of_last_time(settings.font.as_deref())
-            .map(|fonts| Painter::new(fonts, settings.font_size, scale));
+        let painter = fonts.map(|fonts| Painter::new(*fonts, font_size, scale));
         let size = match &painter {
             Some(painter) => painter.grid_for(inner.width, inner.height),
-            None => draw::likely_grid(settings.font_size, scale, inner.width, inner.height),
+            None => draw::likely_grid(font_size, scale, inner.width, inner.height),
         };
         let session = Session::start(launch, size, move |told| {
             let _ = tell.send_event(told);
