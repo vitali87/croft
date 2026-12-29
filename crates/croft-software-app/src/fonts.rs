@@ -50,11 +50,7 @@ impl Fonts {
         if !family.is_empty() {
             system.db_mut().set_monospace_family(family.clone());
         }
-        Self {
-            system,
-            family,
-            partial: false,
-        }
+        Self::opened(system, family, false)
     }
 
     /// The font the text had the last time, if the settings still name the
@@ -75,11 +71,24 @@ impl Fonts {
         faces(&db, &note.family).next()?;
         db.load_font_source(symbols());
         db.set_monospace_family(note.family.clone());
-        Some(Self {
-            system: FontSystem::new_with_locale_and_db("en-US".to_string(), db),
-            family: note.family,
-            partial: true,
-        })
+        let system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        Some(Self::opened(system, note.family, true))
+    }
+
+    /// With the files of the text's font open, which would else be opened by
+    /// the first text drawn, on the window's thread.
+    fn opened(mut system: FontSystem, family: String, partial: bool) -> Self {
+        let ids: Vec<_> = faces(system.db(), &family)
+            .map(|face| (face.id, face.weight))
+            .collect();
+        for (id, weight) in ids {
+            system.get_font(id, weight);
+        }
+        Self {
+            system,
+            family,
+            partial,
+        }
     }
 
     /// Note the files of the text's font for [`Self::of_last_time`].
@@ -166,6 +175,11 @@ mod tests {
         all.write_note(&note, None).unwrap();
         let last = Fonts::remembered(&note, None).unwrap();
         assert!(last.partial);
+        // Its files are open already.
+        let db = last.system.db();
+        let mut opened = faces(db, &last.family);
+        assert!(opened.all(|face| matches!(face.source, Source::SharedFile(..))));
+        drop(opened);
         assert_eq!(last.family, all.family);
         assert!(last.system.db().len() < all.system.db().len());
         let cell = |fonts| {
