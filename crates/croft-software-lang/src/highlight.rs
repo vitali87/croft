@@ -3,14 +3,18 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, RwLock};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
+use crate::ext_proto::Highlight;
 use crate::theme::SyntaxPalette;
 use crate::ts_pack::*;
 
 mod grammars;
 #[cfg(test)]
 use grammars::reload_user_grammars;
+pub use grammars::{
+    Colorer, color_with_programs, languages_of_programs, load_enabled_grammars_once, program_for,
+    reload_enabled_grammars,
+};
 pub use grammars::{custom_block_comment, custom_line_comment};
-pub use grammars::{load_enabled_grammars_once, reload_enabled_grammars};
 
 /// Order matters: the index assigned by `HighlightConfiguration::configure`
 /// is the same as the index into this slice and into `HIGHLIGHT_STYLES`.
@@ -2277,24 +2281,70 @@ pub fn protected_ranges_for_tree(
     Some(protected)
 }
 
-fn highlight_tree_with_palette_cancel<'a>(
+fn highlight_tree_with_palette_cancel(
     kind: LangKind,
     tree: &tree_sitter::Tree,
-    text: &'a [u8],
+    text: &[u8],
     line_starts: &[usize],
     palette: &SyntaxPalette,
     byte_window: Option<HighlightWindow>,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightWithProtected> {
-    use streaming_iterator::StreamingIterator;
-
     let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
     let mut protected: Vec<(usize, usize)> = Vec::new();
-    let cfg = match shared_incremental_config(kind) {
-        Some(c) => c,
-        None => return Some((per_line, protected)),
-    };
     let lut = PaletteLut::from_palette(palette);
+    let mut cursor_line = match &byte_window {
+        Some(HighlightWindow::Viewport(win)) => line_starts
+            .partition_point(|&at| at <= win.start.min(text.len()))
+            .saturating_sub(1),
+        None => 0,
+    };
+    walk_tree(kind, tree, text, byte_window, cancel, |start, end, hi| {
+        let idx = hi as usize;
+        if lut.is_protected[idx] {
+            match protected.last_mut() {
+                Some(last) if last.1 >= start => last.1 = last.1.max(end),
+                _ => protected.push((start, end)),
+            }
+        }
+        let style = lut.styles[idx];
+        let mut put = |start, end, style| {
+            project_range(
+                start,
+                end,
+                style,
+                line_starts,
+                &mut cursor_line,
+                &mut per_line,
+            );
+        };
+        if lut.is_comment[idx] {
+            for (ks, ke, st) in comment_keyword_spans(text, start, end, style, lut.is_light) {
+                put(ks, ke, st);
+            }
+        } else {
+            put(start, end, style);
+        }
+    })?;
+    Some((per_line, protected))
+}
+
+/// Say what each part of `text` is, from the first to the last: `emit` gets its
+/// bytes and the index of its name in [`HIGHLIGHT_NAMES`], or one past the last
+/// for what no query names. `None` once `cancel` is set.
+fn walk_tree<'a>(
+    kind: LangKind,
+    tree: &tree_sitter::Tree,
+    text: &'a [u8],
+    byte_window: Option<HighlightWindow>,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+    mut emit: impl FnMut(usize, usize, u8),
+) -> Option<()> {
+    use streaming_iterator::StreamingIterator;
+
+    let Some(cfg) = shared_incremental_config(kind) else {
+        return Some(());
+    };
     let default_idx = HIGHLIGHT_NAMES.len() as u8;
 
     let (emit_start, emit_end, query_start) = match byte_window {
@@ -2335,40 +2385,11 @@ fn highlight_tree_with_palette_cancel<'a>(
     // Active nested highlight stack: `(end_byte, highlight_index)`.
     let mut hi_stack: Vec<(usize, u8)> = Vec::new();
     let mut pos = query_start;
-    let mut cursor_line = if emit_start > 0 {
-        match line_starts.binary_search(&emit_start) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        }
-    } else {
-        0usize
-    };
 
-    let emit_source = |s: usize,
-                       e: usize,
-                       hi: u8,
-                       protected: &mut Vec<(usize, usize)>,
-                       cursor_line: &mut usize,
-                       per_line: &mut [Vec<HiSpan>]| {
-        let cs = s.max(emit_start);
-        let ce = e.min(emit_end);
-        if cs >= ce {
-            return;
-        }
-        let idx = hi as usize;
-        if lut.is_protected[idx] {
-            match protected.last_mut() {
-                Some(last) if last.1 >= cs => last.1 = last.1.max(ce),
-                _ => protected.push((cs, ce)),
-            }
-        }
-        let style = lut.styles[idx];
-        if lut.is_comment[idx] {
-            for (ks, ke, st) in comment_keyword_spans(text, cs, ce, style, lut.is_light) {
-                project_range(ks, ke, st, line_starts, cursor_line, per_line);
-            }
-        } else {
-            project_range(cs, ce, style, line_starts, cursor_line, per_line);
+    let mut emit_source = |s: usize, e: usize, hi: u8| {
+        let (start, end) = (s.max(emit_start), e.min(emit_end));
+        if start < end {
+            emit(start, end, hi);
         }
     };
 
@@ -2379,14 +2400,11 @@ fn highlight_tree_with_palette_cancel<'a>(
         def_value_end: usize,
     }
 
-    let flush_node = |node_range: std::ops::Range<usize>,
-                      node_caps: &[NodeCapture],
-                      scope_stack: &mut Vec<LocalScope<'a>>,
-                      hi_stack: &mut Vec<(usize, u8)>,
-                      pos: &mut usize,
-                      protected: &mut Vec<(usize, usize)>,
-                      cursor_line: &mut usize,
-                      per_line: &mut [Vec<HiSpan>]| {
+    let mut flush_node = |node_range: std::ops::Range<usize>,
+                          node_caps: &[NodeCapture],
+                          scope_stack: &mut Vec<LocalScope<'a>>,
+                          hi_stack: &mut Vec<(usize, u8)>,
+                          pos: &mut usize| {
         if node_caps.is_empty() || node_range.is_empty() {
             return;
         }
@@ -2468,7 +2486,7 @@ fn highlight_tree_with_palette_cancel<'a>(
         while let Some(&(top_end, top_hi)) = hi_stack.last() {
             if top_end <= start {
                 if top_end > *pos {
-                    emit_source(*pos, top_end, top_hi, protected, cursor_line, per_line);
+                    emit_source(*pos, top_end, top_hi);
                     *pos = top_end;
                 }
                 hi_stack.pop();
@@ -2478,7 +2496,7 @@ fn highlight_tree_with_palette_cancel<'a>(
         }
         if start > *pos {
             let active = hi_stack.last().map_or(default_idx, |&(_, h)| h);
-            emit_source(*pos, start, active, protected, cursor_line, per_line);
+            emit_source(*pos, start, active);
             *pos = start;
         }
         if node_range.end > *pos {
@@ -2510,9 +2528,6 @@ fn highlight_tree_with_palette_cancel<'a>(
                     &mut scope_stack,
                     &mut hi_stack,
                     &mut pos,
-                    &mut protected,
-                    &mut cursor_line,
-                    &mut per_line,
                 );
                 cur_caps.clear();
             }
@@ -2550,9 +2565,6 @@ fn highlight_tree_with_palette_cancel<'a>(
             &mut scope_stack,
             &mut hi_stack,
             &mut pos,
-            &mut protected,
-            &mut cursor_line,
-            &mut per_line,
         );
     }
 
@@ -2560,28 +2572,14 @@ fn highlight_tree_with_palette_cancel<'a>(
     while let Some((top_end, top_hi)) = hi_stack.pop() {
         let clamped = top_end.min(emit_end);
         if clamped > pos {
-            emit_source(
-                pos,
-                clamped,
-                top_hi,
-                &mut protected,
-                &mut cursor_line,
-                &mut per_line,
-            );
+            emit_source(pos, clamped, top_hi);
             pos = clamped;
         }
     }
     if emit_end > pos {
-        emit_source(
-            pos,
-            emit_end,
-            default_idx,
-            &mut protected,
-            &mut cursor_line,
-            &mut per_line,
-        );
+        emit_source(pos, emit_end, default_idx);
     }
-    Some((per_line, protected))
+    Some(())
 }
 
 /// One styled byte-range inside a line.
@@ -3033,8 +3031,7 @@ fn highlight_config_with_palette(
     palette: &SyntaxPalette,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightWithProtected> {
-    let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
-    let mut protected: Vec<(usize, usize)> = Vec::new();
+    let mut painter = Painter::new(text, line_starts, palette);
     let mut hl = Highlighter::new();
     // Markdown resolves its injections (inline text, fenced code, front
     // matter) and HTML its `<script>` and `<style>` bodies (#1649).
@@ -3051,8 +3048,6 @@ fn highlight_config_with_palette(
     };
 
     let mut stack: Vec<usize> = Vec::new();
-    let mut cursor_line = 0usize;
-    let is_light = palette_is_light(palette);
     for ev in events {
         match ev {
             Ok(HighlightEvent::HighlightStart(h)) => stack.push(h.0),
@@ -3064,42 +3059,131 @@ fn highlight_config_with_palette(
                     Some(idx) => HIGHLIGHT_NAMES.get(*idx).copied().unwrap_or(""),
                     None => "",
                 };
-                if name.starts_with("string") || name.starts_with("comment") {
-                    match protected.last_mut() {
-                        // Events arrive in source order; merge touching runs.
-                        Some(last) if last.1 >= start => last.1 = last.1.max(end),
-                        _ => protected.push((start, end)),
-                    }
-                }
-                let style = match stack.last() {
-                    Some(_) => palette_style_for_name(palette, name),
-                    // Uncaptured source takes the palette's default fg, same
-                    // as the `variable`/`punctuation` arm — never a literal.
-                    None => palette_style_for_name(palette, ""),
-                };
-                if name.starts_with("comment") {
-                    // Recolor TODO/FIXME/NOTE/HACK/XXX/BUG tags inside the
-                    // comment body (the "Better Comments" convention) so they
-                    // stand out from ordinary comment prose.
-                    for (s, e, st) in comment_keyword_spans(text, start, end, style, is_light) {
-                        project_range(s, e, st, line_starts, &mut cursor_line, &mut per_line);
-                    }
-                } else {
-                    project_range(
-                        start,
-                        end,
-                        style,
-                        line_starts,
-                        &mut cursor_line,
-                        &mut per_line,
-                    );
-                }
+                painter.paint(start, end, name);
             }
             Err(tree_sitter_highlight::Error::Cancelled) => return None,
             Err(_) => {}
         }
     }
-    Some((per_line, protected))
+    Some((painter.per_line, painter.protected))
+}
+
+/// Colors a text part by part, from its start to its end.
+struct Painter<'a> {
+    text: &'a [u8],
+    line_starts: &'a [usize],
+    palette: &'a SyntaxPalette,
+    light: bool,
+    cursor_line: usize,
+    per_line: Vec<Vec<HiSpan>>,
+    protected: Vec<(usize, usize)>,
+}
+
+impl<'a> Painter<'a> {
+    fn new(text: &'a [u8], line_starts: &'a [usize], palette: &'a SyntaxPalette) -> Self {
+        Self {
+            text,
+            line_starts,
+            palette,
+            light: palette_is_light(palette),
+            cursor_line: 0,
+            per_line: vec![Vec::new(); line_starts.len()],
+            protected: Vec::new(),
+        }
+    }
+
+    /// The bytes `start..end`, after all painted before, are a `name`; an empty
+    /// one is uncaptured source, which takes the palette's default fg.
+    fn paint(&mut self, start: usize, end: usize, name: &str) {
+        if name.starts_with("string") || name.starts_with("comment") {
+            match self.protected.last_mut() {
+                Some(last) if last.1 >= start => last.1 = last.1.max(end),
+                _ => self.protected.push((start, end)),
+            }
+        }
+        let style = palette_style_for_name(self.palette, name);
+        // Recolor TODO/FIXME/NOTE/HACK/XXX/BUG tags inside the comment body (the
+        // "Better Comments" convention) so they stand out from ordinary prose.
+        let pieces = match name.starts_with("comment") {
+            true => comment_keyword_spans(self.text, start, end, style, self.light),
+            false => {
+                self.put(start, end, style);
+                return;
+            }
+        };
+        for (s, e, st) in pieces {
+            self.put(s, e, st);
+        }
+    }
+
+    fn put(&mut self, start: usize, end: usize, style: Style) {
+        let (starts, cursor) = (self.line_starts, &mut self.cursor_line);
+        project_range(start, end, style, starts, cursor, &mut self.per_line);
+    }
+}
+
+/// Color `text` as `program`, an extension's, says. `None` if it cannot, and the
+/// language's own rules have to do.
+pub fn highlight_with_program(
+    program: &dyn Colorer,
+    kind: LangKind,
+    text: &str,
+    line_starts: &[usize],
+) -> Option<HighlightWithProtected> {
+    let LangKind::Custom(language) = kind else {
+        return None;
+    };
+    let found = program.color(language, text)?;
+    let palette = *SYNTAX.read().unwrap();
+    #[cfg(any(test, feature = "test-hooks"))]
+    let palette = thread_syntax_palette().unwrap_or(palette);
+    let mut painter = Painter::new(text.as_bytes(), line_starts, &palette);
+    let mut at = 0;
+    for Highlight(start, end, name) in found.spans {
+        // A program can say anything; half a character cannot be drawn.
+        if start < at || start >= end || text.get(start..end).is_none() {
+            continue;
+        }
+        painter.paint(at, start, "");
+        painter.paint(start, end, &name);
+        at = end;
+    }
+    painter.paint(at, text.len(), "");
+    Some((painter.per_line, painter.protected))
+}
+
+/// What the parts of `text` are, for an extension program (#3095) that colors
+/// code with one of croft's own grammars, and the text's tree: handed back as
+/// `before` with its text, it makes the next answer, after an edit, a fast one.
+/// `None` for a language that croft does not read as one tree.
+pub fn capture_names(
+    kind: LangKind,
+    text: &str,
+    before: Option<(&tree_sitter::Tree, &str)>,
+) -> Option<(Vec<Highlight>, tree_sitter::Tree)> {
+    if !supports_incremental(kind) {
+        return None;
+    }
+    let before = before.map(|(tree, text)| (tree, text.as_bytes()));
+    let tree = parse_tree_incremental(kind, text.as_bytes(), before, None)?;
+    let mut spans: Vec<Highlight> = Vec::new();
+    walk_tree(
+        kind,
+        &tree,
+        text.as_bytes(),
+        None,
+        None,
+        |start, end, hi| {
+            let Some(name) = HIGHLIGHT_NAMES.get(hi as usize) else {
+                return;
+            };
+            match spans.last_mut() {
+                Some(last) if last.1 == start && last.2 == *name => last.1 = end,
+                _ => spans.push(Highlight(start, end, (*name).into())),
+            }
+        },
+    )?;
+    Some((spans, tree))
 }
 
 fn project_range(

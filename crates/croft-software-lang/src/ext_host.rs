@@ -21,11 +21,12 @@ use serde_json::json;
 use crate::ext_manifest::ExtensionManifest;
 use crate::ext_payload;
 use crate::ext_proto::{
-    self, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, INITIALIZE, Initialize,
-    Initialized, LastPage, OpenDocument, OpenTables, OpenTree, PROBLEMS_CHECK, PROGRESS, Problems,
-    Progress, SaveNode, Saved, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE,
-    TablePage, Tables, Tree,
+    self, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, HighlightText, Highlights,
+    INITIALIZE, Initialize, Initialized, LastPage, OpenDocument, OpenTables, OpenTree,
+    PROBLEMS_CHECK, PROGRESS, Problems, Progress, SYNTAX_HIGHLIGHT, SaveNode, Saved,
+    TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE, TablePage, Tables, Tree,
 };
+use crate::highlight::Colorer;
 use crate::mcp::client::{request, response_result};
 use crate::mcp::transport::McpTransport;
 
@@ -35,6 +36,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many of those one that keeps saying how far it is gets for a request.
 const LONGEST_REQUEST: u32 = 30;
+
+/// How long a program gets to color a text. The threads that color code are few,
+/// and they wait for it.
+const COLOR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The longest text a program is asked to color.
+const MAX_COLORED_BYTES: usize = 1024 * 1024;
 
 /// The longest document croft lays out: that happens on the UI thread.
 const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
@@ -216,6 +224,12 @@ impl Program {
         self.ask(PROBLEMS_CHECK, CheckFile { path }, unwanted)
     }
 
+    /// This program for coloring code: see [`Colorer`].
+    pub fn for_coloring(mut self) -> Self {
+        self.timeout = COLOR_TIMEOUT;
+        self
+    }
+
     /// Have the file that `node` of the tree at `path` holds written to `to`,
     /// which is not there yet.
     pub fn save_node(
@@ -244,7 +258,17 @@ impl Program {
         params: impl Serialize,
         unwanted: &AtomicBool,
     ) -> Result<T, String> {
-        let mut slot = self.turn(unwanted)?;
+        let slot = self.turn(unwanted, None)?;
+        self.ask_in_turn(slot, method, params, unwanted)
+    }
+
+    fn ask_in_turn<T: DeserializeOwned>(
+        &self,
+        mut slot: MutexGuard<'_, Option<Running>>,
+        method: &str,
+        params: impl Serialize,
+        unwanted: &AtomicBool,
+    ) -> Result<T, String> {
         let path = self.approved()?;
         // After an upgrade the new version answers from here on.
         let mut running = match slot
@@ -276,12 +300,22 @@ impl Program {
     }
 
     /// Wait until no other request is using the program, for as long as this one
-    /// is wanted.
-    fn turn(&self, unwanted: &AtomicBool) -> Result<MutexGuard<'_, Option<Running>>, String> {
+    /// is wanted, and no longer than `patience`.
+    fn turn(
+        &self,
+        unwanted: &AtomicBool,
+        patience: Option<Duration>,
+    ) -> Result<MutexGuard<'_, Option<Running>>, String> {
+        let started = Instant::now();
         while !unwanted.load(Ordering::Relaxed) {
             match self.slot.running.try_lock() {
                 Ok(slot) => return Ok(slot),
                 Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(TryLockError::WouldBlock)
+                    if patience.is_some_and(|p| started.elapsed() > p) =>
+                {
+                    return Err(String::from("busy"));
+                }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(TURN_EVERY),
             }
         }
@@ -367,6 +401,43 @@ impl Program {
     }
 }
 
+impl Colorer for Program {
+    /// One slot is one run of the program, and one approval one consent.
+    fn key(&self) -> String {
+        format!("{:p} {}", Arc::as_ptr(&self.slot), self.approval)
+    }
+
+    /// What the parts of `text` are, which is written in `language`, or `None` if
+    /// it cannot say. One that crashed or hung is not asked again, on each key
+    /// typed, until something else gets an answer from it or it is let go.
+    fn color(&self, language: &str, text: &str) -> Option<Highlights> {
+        let in_trouble = || {
+            let trouble = self.slot.trouble.lock();
+            trouble.unwrap_or_else(PoisonError::into_inner).is_some()
+        };
+        if text.len() > MAX_COLORED_BYTES || in_trouble() {
+            return None;
+        }
+        let ask = HighlightText {
+            language: language.to_string(),
+            text: text.to_string(),
+        };
+        // Never let go halfway: that would stop the program, and an edit follows
+        // the last one within moments.
+        let wanted = AtomicBool::new(false);
+        let slot = self.turn(&wanted, Some(self.timeout)).ok()?;
+        let answer = self.ask_in_turn(slot, SYNTAX_HIGHLIGHT, ask, &wanted);
+        if let Err(why) = &answer
+            && in_trouble()
+        {
+            let id = &self.manifest.id;
+            let what = format!("{id} colors no more {language}: {why}");
+            crate::output::push("Extensions", crate::output::OutputLevel::Error, &what);
+        }
+        answer.ok()
+    }
+}
+
 /// Whether a program could not start because its file is open for writing: one
 /// just unpacked is, for a moment, in any process another thread started then.
 fn is_still_written(e: &anyhow::Error) -> bool {
@@ -447,7 +518,7 @@ impl Running {
 
 /// Unpack `script`, a `/bin/sh` program, under `store` as extension `id`,
 /// which opens `.tbl` files as tables, `.dtx` ones as documents and `.box` ones
-/// as trees, and checks `.chk` and `.tsv` ones, and return the manifest it is installed with and the sha256 of its
+/// as trees, and checks `.chk` and `.tsv` ones, colors `.loud` ones, and return the manifest it is installed with and the sha256 of its
 /// text.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn install_script_for_test(
@@ -469,7 +540,7 @@ pub fn install_script_for_test(
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn script_manifest_for_test(id: &str) -> String {
     format!(
-        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\nproblems = [\"chk\", \"tsv\"]\n"
+        "id = \"{id}\"\nname = \"Tables\"\nversion = \"1.0.0\"\napi_version = 2\n\n[runtime]\nprogram = \"run\"\ntables = [\"tbl\"]\ndocuments = [\"dtx\"]\ntrees = [\"box\"]\nproblems = [\"chk\", \"tsv\"]\nsyntax = [\"loud\"]\n\n[[grammars]]\nid = \"loud\"\nname = \"Loud\"\nextensions = [\"loud\"]\nkeywords = [\"rule\"]\n"
     )
 }
 

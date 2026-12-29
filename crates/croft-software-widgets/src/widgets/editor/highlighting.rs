@@ -303,6 +303,7 @@ impl Editor {
                 text,
                 line_lens,
                 prev_tree,
+                program: crate::highlight::program_for(kind),
             },
             window,
         ) {
@@ -794,6 +795,8 @@ enum HighlightInput {
             std::sync::Arc<tree_sitter::Tree>,
             std::sync::Arc<PackedLines>,
         )>,
+        /// The extension's program that colors this language (#3095).
+        program: Option<std::sync::Arc<dyn crate::highlight::Colorer>>,
     },
     Restyle {
         tree: std::sync::Arc<tree_sitter::Tree>,
@@ -862,11 +865,13 @@ fn enqueue_highlight_task(task: HighlightTask) -> bool {
                                 text,
                                 line_lens,
                                 prev_tree,
+                                program,
                             } => run_highlight_pass_cancel(
                                 task.kind,
                                 text,
                                 line_lens,
                                 prev_tree,
+                                program.as_deref(),
                                 task.window,
                                 Some(&task.cancel),
                             ),
@@ -987,7 +992,7 @@ pub(super) fn run_highlight_pass_incremental(
     )>,
     window: Option<(usize, usize)>,
 ) -> HighlightPass {
-    run_highlight_pass_cancel(kind, text, line_lens, prev_tree, window, None)
+    run_highlight_pass_cancel(kind, text, line_lens, prev_tree, None, window, None)
         .expect("uncancelled pass returns Some")
 }
 
@@ -999,6 +1004,7 @@ fn run_highlight_pass_cancel(
         std::sync::Arc<tree_sitter::Tree>,
         std::sync::Arc<PackedLines>,
     )>,
+    program: Option<&dyn crate::highlight::Colorer>,
     window: Option<(usize, usize)>,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightPass> {
@@ -1041,13 +1047,19 @@ fn run_highlight_pass_cancel(
         }
         (Some(std::sync::Arc::new(parsed)), eff_win, spans, protected)
     } else {
-        let (spans, protected) = crate::highlight::highlight_text_with_protected_cancel(
-            &mut LangRegistry::new(),
-            kind,
-            text.as_bytes(),
-            &line_starts,
-            cancel,
-        )?;
+        let colored = program.and_then(|program| {
+            crate::highlight::highlight_with_program(program, kind, &text, &line_starts)
+        });
+        let (spans, protected) = match colored {
+            Some(colored) => colored,
+            None => crate::highlight::highlight_text_with_protected_cancel(
+                &mut LangRegistry::new(),
+                kind,
+                text.as_bytes(),
+                &line_starts,
+                cancel,
+            )?,
+        };
         (None, None, spans, protected)
     };
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0) {

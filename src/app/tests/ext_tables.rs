@@ -33,6 +33,8 @@ while read -r ask; do
       to=$(echo "$ask" | sed 's/.*"to":"\([^"]*\)".*/\1/')
       [ "$node" = gone.txt ] || echo "text of $node" > "$to"
       answer='{}';;
+    *syntax/highlight*) case "$ask" in *crash*) exit 9;; esac
+      answer='{"spans":[[0,3,"keyword"],[2,4,"type"],[4,6,"string"],[6,900,"type"]]}';;
     *tables/last_page*) answer="{\"page\":$((($(count) - 1) / 2))}";;
     *) answer=$(shown "$n");;
   esac
@@ -821,4 +823,58 @@ fn a_save_from_another_view_is_checked_too() {
     settle(&mut app);
     assert_eq!(std::fs::read(&hex).unwrap(), b"Aad\n", "{}", app.status);
     assert_eq!(found(&app, &hex), 0);
+}
+
+/// A program colors the code of a language once it is allowed to, and the
+/// language's own rules do when it cannot.
+#[test]
+fn a_program_colors_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let sources = crate::ext_manifest::read_extension_sources_with_dirs(&app.extensions_dir());
+    let load = |app: &mut App| {
+        crate::highlight::reload_enabled_grammars(&sources, &app.disabled_extensions);
+        app.sync_coloring_programs();
+    };
+    let file = tmp.path().join("a.loud");
+    std::fs::write(&file, "HEY yo rule").unwrap();
+    let spans = |app: &App| -> Vec<(usize, usize, bool)> {
+        let bold = ratatui::style::Modifier::BOLD;
+        let spans = app.editor.line_spans_for_test(0).into_iter();
+        spans
+            .map(|(start, end, style)| (start, end, style.add_modifier.contains(bold)))
+            .collect()
+    };
+
+    // Not allowed: only opening it as told asks, and nothing runs.
+    app.consented_extensions.clear();
+    load(&mut app);
+    app.open_at(&file, 0, 0).unwrap();
+    let kind = crate::highlight::LangKind::Custom("loud");
+    assert_eq!(app.editor.language(), Some(kind));
+    assert!(crate::highlight::program_for(kind).is_none());
+    app.run_viewer_command("lines/syntax");
+    say_yes(&mut app);
+    assert!(app.status.ends_with("on for .loud files"), "{}", app.status);
+    assert!(crate::highlight::program_for(kind).is_some());
+
+    // The second span begins inside the first and the last ends past the text.
+    let colored = [(0, 3, true), (3, 4, false), (4, 6, false), (6, 11, false)];
+    assert_eq!(spans(&app), colored);
+
+    // It is asked again after an edit. Once it crashed, it is not.
+    app.editor.insert_str("crash ");
+    assert_ne!(spans(&app).first(), Some(&(0, 3, true)));
+    let program = crate::highlight::program_for(kind).unwrap();
+    assert!(program.color("loud", "HEY yo rule").is_none());
+    assert_eq!(app.ext_programs.troubles().count(), 1);
+
+    // Asked for by hand, it starts afresh; turned off, it is let go.
+    app.editor.undo();
+    app.run_viewer_command("lines/syntax");
+    let program = crate::highlight::program_for(kind).unwrap();
+    assert!(program.color("loud", "HEY yo rule").is_some());
+    app.consented_extensions.clear();
+    app.stop_program("lines");
+    assert!(crate::highlight::program_for(kind).is_none());
 }

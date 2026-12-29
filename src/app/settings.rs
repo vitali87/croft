@@ -2077,6 +2077,7 @@ impl App {
                 None => self.consented_manifests.remove(granted),
             };
         }
+        self.sync_coloring_programs();
     }
 }
 

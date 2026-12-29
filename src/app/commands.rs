@@ -141,6 +141,7 @@ impl App {
             .map(|tab| tab.tab_id)
             .collect();
         crate::highlight::reload_enabled_grammars(sources, &self.disabled_extensions);
+        self.sync_coloring_programs();
         let shown = self.editor.language();
         for tab in self
             .editor_layout

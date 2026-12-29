@@ -11,8 +11,8 @@
 //! request is cancelled.
 //!
 //! A program says what to show and croft draws it, with the user's theme and
-//! shortcuts. It can show tables, documents and trees, and report the
-//! problems in a file: it implements [`FileSource`] and hands it to [`serve`].
+//! shortcuts. It can show tables, documents and trees, report the problems in a
+//! file, and color the code of a language: it implements [`FileSource`] and hands it to [`serve`].
 //! docs/EXTENSIONS.md has the messages for programs not written in Rust.
 
 use std::io::{BufRead, Write};
@@ -33,6 +33,7 @@ pub const DOCUMENTS_OPEN: &str = "documents/open";
 pub const TREES_OPEN: &str = "trees/open";
 pub const TREES_SAVE: &str = "trees/save";
 pub const PROBLEMS_CHECK: &str = "problems/check";
+pub const SYNTAX_HIGHLIGHT: &str = "syntax/highlight";
 
 /// The one message a program sends unasked, with [`Progress`] as its params and
 /// no id: how far it is with the request it is answering.
@@ -184,6 +185,29 @@ pub enum Severity {
     Info,
 }
 
+/// The params of [`SYNTAX_HIGHLIGHT`], answered with [`Highlights`]: a buffer as
+/// it is now, saved or not. It is asked again after each edit, so a program that
+/// remembers the last text and its parse tree answers sooner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightText {
+    /// The id of the `[[grammars]]` entry it is written in.
+    pub language: String,
+    pub text: String,
+}
+
+/// What the parts of a text are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Highlights {
+    /// From the first to the last, none over another. What none covers is plain
+    /// text.
+    pub spans: Vec<Highlight>,
+}
+
+/// The bytes from the first number up to the second, and what they are: a
+/// tree-sitter capture name such as `keyword`, `string` or `function.method`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Highlight(pub usize, pub usize, pub std::borrow::Cow<'static, str>);
+
 /// How far a program is with what it was asked: croft shows it in the status
 /// bar, and waits longer for a program that says it is still at work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +270,11 @@ pub trait FileSource {
 
     fn check(&mut self, _path: &Path) -> Result<Problems, String> {
         Err(String::from("this extension checks no files"))
+    }
+
+    /// What the parts of `text` are, which is written in `language`.
+    fn highlight(&mut self, _language: &str, _text: &str) -> Result<Highlights, String> {
+        Err(String::from("this extension colors no code"))
     }
 
     /// Write the file that `node` holds to `to`.
@@ -345,6 +374,10 @@ fn answer(
             let ask: CheckFile = read(params)?;
             json!(source.check(&ask.path).map_err(failed)?)
         }
+        SYNTAX_HIGHLIGHT => {
+            let ask: HighlightText = read(params)?;
+            json!(source.highlight(&ask.language, &ask.text).map_err(failed)?)
+        }
         _ => return Err((METHOD_NOT_FOUND, format!("unknown request {method:?}"))),
     };
     Ok(result)
@@ -397,6 +430,24 @@ mod tests {
         let short = json!({ "line": 3, "message": "odd" });
         let problem: Problem = serde_json::from_value(short).unwrap();
         assert_eq!((problem.column, problem.severity), (1, Severity::Error));
+    }
+
+    #[test]
+    fn a_text_is_colored_in_spans() {
+        struct Shouts;
+        impl FileSource for Shouts {
+            fn highlight(&mut self, language: &str, text: &str) -> Result<Highlights, String> {
+                let what = format!("{language}.word").into();
+                Ok(Highlights {
+                    spans: vec![Highlight(0, text.len(), what)],
+                })
+            }
+        }
+        let asked = r#"{"jsonrpc":"2.0","id":1,"method":"syntax/highlight","params":{"language":"loud","text":"HEY"}}"#;
+        let mut out = Vec::new();
+        serve(asked.as_bytes(), &mut out, &mut Shouts).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"], json!({ "spans": [[0, 3, "loud.word"]] }));
     }
 
     #[test]

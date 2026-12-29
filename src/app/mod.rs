@@ -2686,6 +2686,9 @@ pub struct App {
     /// is granted here), so a viewer's gate is a set lookup rather than a
     /// prefs read per click, and a test can seed it without a prefs file.
     consented_extensions: std::collections::BTreeSet<String>,
+    /// The programs that color code are yet to be handed to the editors: that
+    /// waits for the first frame.
+    coloring_due: bool,
     /// The extension an open consent, argument or uninstall prompt is about,
     /// and the sha256 of the manifest it was made from: the answer is for that
     /// one alone (`prompt_was_about`).
@@ -4614,6 +4617,7 @@ impl App {
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
             consented_extensions: built.mcp_consented.clone(),
+            coloring_due: true,
             prompted_manifest: None,
             consented_manifests: built.mcp_consented_manifests.clone(),
             config_dir: crate::paths::config_dir(),
