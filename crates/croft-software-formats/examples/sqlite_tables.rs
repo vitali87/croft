@@ -19,12 +19,14 @@ impl FileSource for Sqlite {
                     name,
                     label: None,
                     error: None,
+                    editable: false,
                     first,
                 },
                 Err(why) => Table {
                     name,
                     label: None,
                     error: Some(why),
+                    editable: false,
                     first: TablePage::default(),
                 },
             })
@@ -48,6 +50,7 @@ impl FileSource for Sqlite {
             columns: got.headers,
             rows: rows.collect(),
             more: got.more,
+            stored: Vec::new(),
         })
     }
 
