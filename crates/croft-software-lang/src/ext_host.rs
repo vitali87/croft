@@ -40,6 +40,10 @@ const WANTED_EVERY: Duration = Duration::from_millis(50);
 /// How long a request whose program died waits for the rest of its stderr.
 const EXIT_REASON_WAIT: Duration = Duration::from_millis(500);
 
+/// How often and how long to wait for a program that is still being written.
+const BUSY_TRIES: usize = 50;
+const BUSY_WAIT: Duration = Duration::from_millis(20);
+
 /// What croft passes on from its own environment. The rest, tokens included,
 /// is not the program's business.
 const ENVIRONMENT: [&str; 6] = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"];
@@ -288,8 +292,17 @@ impl Program {
         // deleted there but by an uninstall.
         let in_use = ext_payload::in_use(&self.store, &self.manifest, &self.sha256).ok();
         let here = path.parent().unwrap_or(Path::new("/"));
-        let transport = McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment)
-            .map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
+        let spawn = || McpTransport::spawn(&path.to_string_lossy(), &[], here, &environment);
+        let mut started = spawn();
+        for _ in 0..BUSY_TRIES {
+            if !(started.as_ref()).is_err_and(is_still_written) {
+                break;
+            }
+            std::thread::sleep(BUSY_WAIT);
+            started = spawn();
+        }
+        let transport =
+            started.map_err(|e| format!("'{id}' could not start: {}", e.root_cause()))?;
         let mut running = Running {
             path,
             approval: self.approval.clone(),
@@ -315,6 +328,13 @@ impl Program {
             )),
         }
     }
+}
+
+/// Whether a program could not start because its file is open for writing: one
+/// just unpacked is, for a moment, in any process another thread started then.
+fn is_still_written(e: &anyhow::Error) -> bool {
+    (e.root_cause().downcast_ref::<std::io::Error>())
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy)
 }
 
 /// Why a request got no result.
@@ -418,6 +438,26 @@ mod tests {
     }
 
     static WANTED: AtomicBool = AtomicBool::new(false);
+
+    /// A program whose file something still has open for writing starts as soon
+    /// as it is closed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_still_being_written_is_waited_for() {
+        let store = tempfile::tempdir().unwrap();
+        let script = answering(r#"echo "{\"id\":$n,\"result\":{\"page\":7}}""#);
+        let (manifest, sha256) = install_script_for_test(store.path(), "lite", &script);
+        let path = ext_payload::program(store.path(), &manifest, &sha256).unwrap();
+        let writer = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(writer);
+        });
+        let approval = ext_payload::approval(store.path(), "lite", &sha256);
+        let program = Programs::new(store.path().into()).of(&manifest, &sha256, approval);
+        assert_eq!(program.last_page(Path::new("/f"), "t", &WANTED), Ok(7));
+        closes.join().unwrap();
+    }
 
     /// One process answers every request, and it is a new one after an
     /// upgrade, a crash, or a request that was stopped.
