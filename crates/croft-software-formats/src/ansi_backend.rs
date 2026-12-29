@@ -64,7 +64,7 @@ pub fn supports_rep() -> bool {
     }
     if matches!(
         term_program.as_str(),
-        "WezTerm" | "iTerm.app" | "ghostty" | "Alacritty" | "Rio" | "vscode"
+        "WezTerm" | "iTerm.app" | "ghostty" | "Alacritty" | "Rio" | "vscode" | "croft-app"
     ) {
         return true;
     }

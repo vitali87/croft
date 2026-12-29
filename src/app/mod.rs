@@ -6381,7 +6381,16 @@ pub fn run(
     );
     crate::startup_trace::mark("screen set up");
 
-    let result = main_loop(&mut app, &mut terminal, launch);
+    let mut result = main_loop(&mut app, &mut terminal, launch);
+    if crate::idle_wait::ending() || result.is_err() {
+        // The window was closed, or croft was told to end: nobody is there to
+        // be asked, so what is unsaved is kept for the next launch.
+        app.keep_unsaved_for_next_launch();
+        if crate::idle_wait::ending() {
+            // Reading a terminal that is gone fails, too.
+            result = Ok(());
+        }
+    }
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
     drop(app.collab.session.take());
@@ -6804,6 +6813,7 @@ fn main_loop(
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
+    crate::idle_wait::watch_for_the_end();
     let mut signing_requests: Option<std::sync::mpsc::Receiver<crate::git::signing::Request>> =
         None;
     // Force the very first frame to render so the user sees the UI even
@@ -6850,7 +6860,7 @@ fn main_loop(
     let mut input_driven = false;
     let mut last_term_input: Option<std::time::Instant> = None;
 
-    while !app.quit {
+    while !app.quit && !crate::idle_wait::ending() {
         iters_in_window += 1;
         if fps_window_start.elapsed() >= Duration::from_secs(1) {
             app.perf.record_window(

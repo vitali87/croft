@@ -34,6 +34,41 @@ pub fn init() {
     });
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_ending(_: libc::c_int) {
+    ENDING.store(true, Ordering::Relaxed);
+    // An atomic and a write: both are allowed in a signal handler.
+    notify();
+}
+
+/// Have [`ending`] tell of a terminal that was closed and of a request to
+/// terminate, in place of ending croft on the spot, unless whoever started
+/// croft had it ignored. Only the first of each: a
+/// croft too stuck to act on it still goes at the second.
+pub fn watch_for_the_end() {
+    for signal in [libc::SIGHUP, libc::SIGTERM] {
+        // Zeroes are a valid `sigaction`, with an empty mask; the handler only
+        // stores and writes.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_ending as *const () as usize;
+            action.sa_flags = libc::SA_RESETHAND;
+            let mut before: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, &action, &mut before);
+            if before.sa_sigaction == libc::SIG_IGN {
+                // As `nohup` has it.
+                libc::sigaction(signal, &before, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// Whether croft was told to end, by the terminal's closing or a signal.
+pub fn ending() -> bool {
+    ENDING.load(Ordering::Relaxed)
+}
+
 /// Queue the result before waking the UI so the next pass can collect it.
 pub trait SendToUi<T> {
     fn send_to_ui(&self, value: T) -> Result<(), mpsc::SendError<T>>;

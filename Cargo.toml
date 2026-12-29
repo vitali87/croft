@@ -43,6 +43,7 @@ members = [
     "crates/croft-software-formats",
     "crates/croft-software-lang",
     "crates/croft-software-widgets",
+    "crates/croft-software-app",
 ]
 
 [workspace.dependencies]

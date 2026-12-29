@@ -22,6 +22,8 @@ Quit Terminal.app entirely (`Cmd`+`Q`) and reopen for the font to take effect.
 
 ## The `Cmd` modifier and your terminal
 
+In [croft's own window](APP.md) every `Cmd` chord works with no setup. In a terminal:
+
 macOS reserves `Cmd` for application menus, so `Cmd` chords need one extra step that depends on your terminal.
 
 - Optional: every `Cmd` chord also has a zero-setup `Ctrl` equivalent (see [KEYBINDINGS.md](KEYBINDINGS.md)).
@@ -64,6 +66,9 @@ croft setup-ghostty
 Both deliver `Cmd` over the kitty keyboard protocol natively, so nothing is needed there.
 
 ## One-click launcher (Croft.app)
+
+This launcher opens croft in Ghostty. [croft's own window](APP.md) needs no terminal; it is a
+`Croft.app` too, so a folder holds one or the other, and `install-launcher` leaves it alone.
 
 To open croft without typing anything, create a clickable launcher:
 

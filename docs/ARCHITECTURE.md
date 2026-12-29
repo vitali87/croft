@@ -197,6 +197,20 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── workspace_load.rs preparing root changes, new folders and restores on a bounded worker, keeping the current workspace live until the newest listing arrives or Escape cancels it (#3121)
     └── tests/           whole-app tests, one file per area; `mod.rs` holds the helpers more than one file uses. `golden.rs` draws whole screens the way the main loop does and compares every cell, colour and the caret with the snapshots in `golden/` (`CROFT_BLESS=1` rewrites them; its module doc lists what it pins and masks)
 crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -> Layer 2 -> root binary)
+├── croft-software-app/      croft in a window of its own on macOS and Linux (docs/APP.md, #3303): a terminal for one program, which runs croft in a pty and draws what it writes; not on crates.io, and used by no other crate
+│   ├── assets/          the icon font, the app's icon, `Info.plist` and the desktop entry
+│   ├── examples/croft-app.rs    its `main`: an example, because `cargo install --git` refuses a repository in which two packages have programs
+│   └── src/
+│       ├── boxes.rs             lines and blocks drawn to the cell's own pixels
+│       ├── draw.rs              the screen in pixels, a changed row at a time
+│       ├── keys.rs              keys and the pointer as the bytes croft reads
+│       ├── lib.rs               the window and its events
+│       ├── palette.rs           the colours before croft sets its own
+│       ├── pictures.rs          the pictures croft shows (the kitty graphics protocol)
+│       ├── session.rs           croft in its pty, and the screen it writes
+│       ├── settings.rs          `window.toml`: font and size
+│       ├── start.rs             which croft to run, where, and through the login shell when started from a desktop
+│       └── stream.rs            what croft writes, cut into text, pictures and whole frames
 ├── croft-software-ts-pack/  compressed tree-sitter grammar blobs and cold-pager (Layer 0, builds in parallel with core)
 │   ├── build.rs         compresses the 23 tree-sitter grammars into zstd blobs at build time
 │   └── src/
@@ -652,6 +666,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             ├── view_cx.rs        `ViewCx`, what a side-bar or panel view draws with this frame (the theme, whether it has the keyboard, the cell under the pointer), built by the app when it draws and passed to the view's `draw`, so no view keeps a copy that can go stale; the Explorer's sections (OPEN EDITORS, OUTLINE, TIMELINE, DEPENDENCIES, the agent lane) the panel's PROBLEMS, OUTPUT, PORTS and CAPTURES, and the side bar's Remote, Extensions, Testing and COMMITS take it so far, and the secondary side bar draws its Outline with one that says unfocused
             └── zoxide_jump.rs   Cmd+Z zoxide jump popup: fuzzy directory jumper that re-roots + cd's the terminal, showing the pinned release, destination, shell-hook offer and last failure
 tests/cli.rs             integration tests for the CLI surface
+scripts/build_app.sh     builds and packs croft's own window: `Croft.app` on macOS, a tarball for `~/.local` on Linux
 ```
 
 ## Module notes

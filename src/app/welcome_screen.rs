@@ -882,7 +882,8 @@ impl App {
         let list_rows = start_rows.len() as u16;
         let with_note = plan_for(list_rows + 1);
         let without = plan_for(list_rows);
-        let note_fits = with_note.start_y.is_some()
+        let note_fits = self.welcome.in_a_terminal
+            && with_note.start_y.is_some()
             && (with_note.notes == without.notes || with_note.notes >= 3);
         let plan = if note_fits { with_note } else { without };
 

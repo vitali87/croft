@@ -770,6 +770,24 @@ fn hot_exit_backup_write_settle_dedup_clean_and_permissions() {
     assert!(hot_exit_files(cache.path(), tmp.path()).is_empty(), "saved");
 }
 
+/// A closed window gives no time for an edit to settle: what was typed the
+/// moment before is kept all the same, and a clean buffer leaves nothing.
+#[test]
+fn closing_the_terminal_keeps_the_last_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let app = app_with_open_file(tmp.path(), "a.txt", "alpha\n");
+    let mut app = with_hot_exit(app, cache.path());
+    app.keep_unsaved_for_next_launch();
+    assert!(hot_exit_files(cache.path(), tmp.path()).is_empty());
+
+    type_keys(&mut app, "x");
+    app.keep_unsaved_for_next_launch();
+    let backup = the_hot_exit_backup(cache.path(), tmp.path());
+    let text = backup.buffers[0].tab.unsaved_text.as_deref().unwrap();
+    assert!(text.starts_with("xalpha"), "{text}");
+}
+
 /// #862: a dropped croft's backup is isolated from other workspaces, restores
 /// unsaved text/cursor and immediately owns a backup in the workspace's next
 /// launch, and moves along when the workspace root changes.
