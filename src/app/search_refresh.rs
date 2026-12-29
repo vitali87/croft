@@ -18,8 +18,9 @@ const AT_MOST: Duration = Duration::from_secs(1);
 const MOST_HIDDEN: usize = 5_000;
 
 type Edited = HashSet<(PathBuf, u64)>;
-/// What a search of some files found, and whether it left some out.
-type Found = (Vec<SearchHit>, bool);
+/// What a search of some files found, whether it left some out, and how long it
+/// took.
+type Found = (Vec<SearchHit>, bool, Duration);
 
 #[derive(Default)]
 pub(super) struct SearchRefresh {
@@ -33,7 +34,6 @@ pub(super) struct SearchRefresh {
     since: Option<(Instant, Instant)>,
     /// The search of some, for the run whose hits they are.
     job: Option<(crate::jobs::Job<Found>, u64, HashSet<PathBuf>)>,
-    started: Option<Instant>,
     /// No other starts before this, so big files written without end are not
     /// read without end.
     rest_until: Option<Instant>,
@@ -115,7 +115,7 @@ impl App {
         }
         let changed = self.land_search_refresh();
         if self.next_search_refresh().is_some_and(|at| at <= now) {
-            self.start_search_refresh(now);
+            self.start_search_refresh();
         }
         changed
     }
@@ -153,11 +153,12 @@ impl App {
             crate::jobs::Poll::Died => None,
         };
         let refresh = &mut self.search_refresh;
-        let took = refresh.started.take().map_or(QUIET, |at| at.elapsed());
+        // Not the time it waited for the panel to be shown again.
+        let took = found.as_ref().map_or(QUIET, |(.., took)| *took);
         refresh.rest_until = Instant::now().checked_add(took * 5);
         let job = refresh.job.take();
         match (found, job) {
-            (Some((found, cut)), Some((_, run, files))) if run == self.search.run => {
+            (Some((found, cut, _)), Some((_, run, files))) if run == self.search.run => {
                 if cut {
                     self.search.progress = SearchProgress::Truncated;
                 }
@@ -167,7 +168,7 @@ impl App {
         }
     }
 
-    fn start_search_refresh(&mut self, now: Instant) {
+    fn start_search_refresh(&mut self) {
         let refresh = &mut self.search_refresh;
         refresh.since = None;
         let files = std::mem::take(&mut refresh.stale);
@@ -187,11 +188,14 @@ impl App {
             files: files.clone(),
             kept: self.search.multiline_hits_outside(&files),
         };
-        let job =
-            crate::jobs::Job::spawn("search-refresh", crate::jobs::Start::Now, || search.hits());
+        let search = move || {
+            let started = Instant::now();
+            let (hits, cut) = search.hits();
+            (hits, cut, started.elapsed())
+        };
+        let job = crate::jobs::Job::spawn("search-refresh", crate::jobs::Start::Now, search);
         // With no thread for it, the next change tries again.
         if let Ok(job) = job {
-            self.search_refresh.started = Some(now);
             self.search_refresh.job = Some((job, self.search.run, files));
         }
     }

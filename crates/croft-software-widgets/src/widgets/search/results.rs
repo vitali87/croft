@@ -205,7 +205,14 @@ impl SearchPanel {
         mut found: Vec<SearchHit>,
     ) -> bool {
         self.settle_hits();
+        found.sort_by_cached_key(|h| {
+            let (root, rel, line) = self.hit_order(h);
+            (root, rel.to_path_buf(), line)
+        });
         let mut in_files = is_in(files);
+        if self.hits.iter().filter(|h| in_files(h)).eq(&found) {
+            return false;
+        }
         let (mut kept, mut old) = (Vec::with_capacity(self.hits.len()), Vec::new());
         let (mut selected, mut top) = (0, 0);
         for (i, hit) in std::mem::take(&mut self.hits).into_iter().enumerate() {
@@ -216,17 +223,6 @@ impl SearchPanel {
             selected += usize::from(i < self.selected);
             top += usize::from(i < self.scroll);
             kept.push(hit);
-        }
-        found.sort_by_cached_key(|h| {
-            let (root, rel, line) = self.hit_order(h);
-            (root, rel.to_path_buf(), line)
-        });
-        if old.iter().map(|(_, hit)| hit).eq(&found) {
-            for (i, hit) in old {
-                kept.insert(i, hit);
-            }
-            self.hits = kept;
-            return false;
         }
         // The nearest hit of the same text in the file: an edit above it moves
         // its line.

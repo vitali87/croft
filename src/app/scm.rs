@@ -1088,10 +1088,12 @@ impl App {
                     white,
                 )),
                 ratatui::text::Line::from(ratatui::text::Span::styled(
+                    // Read from the last status poll, and the commit reads the
+                    // index itself, so this says what holds either way.
                     if pending.staged_only {
                         format!(
-                            "{verb} takes only what is staged. Saving does not stage: these edits \
-                             stay in Changes until you stage them."
+                            "Saving does not stage. While anything is staged, {verb} takes only \
+                             that, and these edits stay in Changes."
                         )
                     } else {
                         format!("{verb} records the files on disk, without these edits.")

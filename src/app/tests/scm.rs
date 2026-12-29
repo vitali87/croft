@@ -8900,6 +8900,12 @@ fn the_unsaved_prompt_says_saved_edits_stay_unstaged() {
         assert!(screen.contains(NOTE), "{screen}");
         assert!(screen.contains("[Esc]"), "the keys stay in view: {screen}");
     }
+    // Unstaged since, and not known yet: the commit then takes the edits too.
+    let screen = draw_screen(&mut app, 160, 40);
+    assert!(
+        screen.contains("While anything is staged, Commit"),
+        "{screen}"
+    );
     app.cancel_pending_unsaved_scm();
     app.commit_all_source_control();
     assert!(!app.pending_unsaved_scm.as_ref().unwrap().staged_only);
