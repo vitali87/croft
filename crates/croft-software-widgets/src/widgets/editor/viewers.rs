@@ -2210,7 +2210,7 @@ impl Editor {
                 anyhow::bail!("SQLite databases are read-only in the browser")
             }
             crate::sheet::SheetKind::Program => {
-                anyhow::bail!("An extension's tables are read-only")
+                anyhow::bail!("Its extension saves it: save it on its own first")
             }
             _ => anyhow::bail!("This workbook format is read-only (xls/ods/xlsb)"),
         };
@@ -2440,6 +2440,16 @@ impl Editor {
         Ok(SaveOutcome::Saved)
     }
 
+    /// Commit the cell being typed into in this tab's grid, which is unsaved then
+    /// if that changed it. Returns the cell.
+    pub fn commit_cell(&mut self) -> Option<(usize, usize)> {
+        let view = self.sheet.as_mut()?;
+        let cell = view.commit_edit()?;
+        let unsaved = view.dirty;
+        self.set_dirty(unsaved);
+        Some(cell)
+    }
+
     /// The cell being typed into in this tab's grid, when what is typed
     /// differs from the cell (#1593): `(sheet, row, col, value)`. It is
     /// in no cell yet, so hot exit reads it here.
@@ -2459,7 +2469,8 @@ impl Editor {
     /// What hot exit and the update relaunch keep of a grid's unsaved
     /// edits (#1593), `None` when it has none: a CSV/TSV grid as the text a
     /// save would write, an xlsx as its edited cells `(sheet, row, col,
-    /// value)` by worksheet name, the cells its save applies. The cell being typed into
+    /// value)` by worksheet name, the cells its save applies, and an extension's
+    /// tables the same way, by table name and with rows of the table. The cell being typed into
     /// counts as edited, as a save would commit it.
     pub fn sheet_backup(&self) -> Option<(Option<String>, Vec<SheetCellEdit>)> {
         let view = self.sheet.as_ref()?;
@@ -2519,6 +2530,22 @@ impl Editor {
                         value.to_string(),
                     ));
                 }
+                (!cells.is_empty()).then_some((None, cells))
+            }
+            crate::sheet::SheetKind::Program => {
+                let typed = pending.and_then(|(sheet, row, column, value)| {
+                    let table = view.sqlite_pages.get(sheet)?.0.clone();
+                    let row = view.sheets.get(sheet)?.row_base + row;
+                    Some((table, row, column, value.to_string()))
+                });
+                let is_typed = |cell: &SheetCellEdit| {
+                    (typed.as_ref()).is_some_and(|t| (&t.0, t.1, t.2) == (&cell.0, cell.1, cell.2))
+                };
+                let mut cells: Vec<SheetCellEdit> = (view.table_edits().into_iter())
+                    .map(|cell| (cell.table, cell.row, cell.column, cell.value))
+                    .filter(|cell| !is_typed(cell))
+                    .collect();
+                cells.extend(typed);
                 (!cells.is_empty()).then_some((None, cells))
             }
             _ => None,
@@ -3640,8 +3667,8 @@ impl Editor {
     }
 
     /// Put newly read tables where the old ones were (#3095), the reader kept
-    /// at the same table, page, cell and scroll. `page` is the page of `table`
-    /// they were on, unless that is its first.
+    /// at the same table, page, cell and scroll, and what is unsaved kept. `page` is
+    /// the page of `table` they were on, unless that is its first.
     pub fn refresh_tables(
         &mut self,
         mut view: crate::sheet::SheetView,
@@ -3664,7 +3691,34 @@ impl Editor {
             }
             None => view.current_sheet = place.sheet.min(view.sheets.len().saturating_sub(1)),
         }
+        let at = view.current_sheet;
+        let same_cell = view.sqlite_pages.get(at) == Some(&(place.table, place.page))
+            && (view.sheets.get(at)).is_some_and(|s| (s.cur_row, s.cur_col) == place.cell);
+        if let Some(mut old) = self.sheet.take() {
+            // The cell being typed into stays open, unless the reader is taken
+            // elsewhere or it is not the same cell any more: rows can have moved or
+            // gone.
+            let (row, column) = place.cell;
+            let shown = |view: &crate::sheet::SheetView, sheet: usize| {
+                let data = view.sheets.get(sheet)?;
+                data.rows.get(row)?.get(column)?;
+                Some(data.cell_value(row, column).to_string())
+            };
+            let now = shown(&view, at);
+            let edited = old.cell_edits.contains(&(place.sheet, row, column));
+            let same_cell =
+                same_cell && now.is_some() && (edited || now == shown(&old, place.sheet));
+            if same_cell {
+                view.editing = old.editing.take();
+            } else {
+                old.commit_edit();
+            }
+            view.grid = old.grid;
+            view.take_edits_of(old);
+        }
+        let unsaved = view.dirty;
         self.sheet = Some(view);
+        self.set_dirty(unsaved);
         Ok(())
     }
 

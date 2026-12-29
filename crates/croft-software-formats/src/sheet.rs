@@ -1,6 +1,7 @@
 use std::path::Path;
 
 mod history;
+mod table_edits;
 pub use history::StructureEdit;
 
 /// An xlsx grid's edited cell as hot exit keeps it (#1593):
@@ -65,8 +66,8 @@ pub enum SheetKind {
     Xlsb,
     /// Read-only SQLite browser (#182): tables page as worksheets.
     Sqlite,
-    /// Read-only tables from an extension's program (#3095), paged like
-    /// SQLite's.
+    /// Tables from an extension's program (#3095), paged like SQLite's. It saves
+    /// their cells too, if it can.
     Program,
 }
 
@@ -145,12 +146,28 @@ impl SheetView {
     /// (#1140, #1141). Returns the committed cell, or None with no edit open.
     pub fn commit_edit(&mut self) -> Option<(usize, usize)> {
         let edit = self.editing.take()?;
+        if self.kind == SheetKind::Program {
+            // What a program shows may not be all the file holds, so a cell left as
+            // it was is not written.
+            let data = self.sheets.get(self.current_sheet)?;
+            let cell = (data.cur_row, data.cur_col);
+            if data.cell_value(cell.0, cell.1) == edit.value {
+                return Some(cell);
+            }
+        }
         self.edit_cell(edit.value)
     }
 
-    /// Whether the grid takes edits: CSV, TSV and xlsx.
+    /// Whether the grid takes edits: CSV, TSV and xlsx, and a table whose
+    /// program saves it.
     pub fn editable(&self) -> bool {
-        matches!(self.kind, SheetKind::Csv | SheetKind::Tsv | SheetKind::Xlsx)
+        match (self.kind, &self.program) {
+            (SheetKind::Csv | SheetKind::Tsv | SheetKind::Xlsx, _) => true,
+            (SheetKind::Program, Some(program)) => {
+                program.editable.get(self.current_sheet) == Some(&true)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -173,6 +190,20 @@ pub struct TableProgram {
     pub behind: bool,
     /// The number of the request this view is waiting for.
     pub waiting: Option<u64>,
+    /// Which tables the program saves edited cells of, by their place in the view.
+    pub editable: Vec<bool>,
+    /// The unsaved cells that are on no page shown.
+    pub kept: Vec<crate::ext_proto::EditedCell>,
+    /// What the program wanted confirmed before it saves.
+    pub confirm: Option<ConfirmSave>,
+}
+
+/// The cells a program was to save when it had something to confirm, and the
+/// file's stamp then: a yes is about nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmSave {
+    pub cells: Vec<crate::ext_proto::EditedCell>,
+    pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
 /// In-grid cell input state (#177): plain value + char cursor.
@@ -720,6 +751,7 @@ impl SheetData {
             return;
         }
         self.raw_values.remove(&(row, col));
+        self.null_cells.remove(&(row, col));
         let Some(r) = self.rows.get_mut(row) else {
             return;
         };
@@ -748,6 +780,7 @@ impl SheetData {
             if let Some(cell) = target.and_then(|r| r.get_mut(col)) {
                 if let Some(r) = row {
                     self.raw_values.remove(&(r, col));
+                    self.null_cells.remove(&(r, col));
                 }
                 *cell = value;
             }
@@ -1827,7 +1860,37 @@ fn clear_formula_caches(
 /// Write `bytes` to a sibling temporary file in the same directory as `path`,
 /// flush/sync and close it, then atomically rename it over `path` so a disk-full
 /// or I/O error never truncates the existing workbook.
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_file_atomically(path: &Path, mut bytes: &[u8]) -> Result<(), String> {
+    StagedFile::new(path, &mut bytes)?.put()
+}
+
+/// A file written beside the one it is to replace. Dropped before that, it is
+/// deleted.
+pub struct StagedFile {
+    at: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl StagedFile {
+    /// Copy `from` beside `path`, with the permissions of the file there.
+    pub fn new(path: &Path, from: &mut impl std::io::Read) -> Result<Self, String> {
+        stage_file(path, from)
+    }
+
+    /// Put it in its place.
+    pub fn put(self) -> Result<(), String> {
+        // Once it is there, dropping this finds nothing to delete.
+        std::fs::rename(&self.at, &self.path).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.at);
+    }
+}
+
+fn stage_file(path: &Path, from: &mut impl std::io::Read) -> Result<StagedFile, String> {
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1862,28 +1925,23 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    let (tmp_path, mut file) =
+    let (at, mut file) =
         created.ok_or_else(|| "could not allocate temporary file for xlsx save".to_string())?;
+    let path = path.to_path_buf();
+    let staged = StagedFile { at, path };
 
     let write_res = (|| -> std::io::Result<()> {
         if let Some(perms) = orig_perms {
             file.set_permissions(perms)?;
         }
-        file.write_all(bytes)?;
+        std::io::copy(from, &mut file)?;
         file.flush()?;
         file.sync_all()?;
         Ok(())
     })();
     drop(file);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.to_string());
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.to_string());
-    }
-    Ok(())
+    write_res.map_err(|e| e.to_string())?;
+    Ok(staged)
 }
 
 /// Resolve an OOXML ZIP member path against `archive`, falling back to

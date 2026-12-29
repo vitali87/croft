@@ -324,6 +324,7 @@ mod tests {
                     sheet_cells: Vec::new(),
                     sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
+                    table_viewer: None,
                 },
                 disk_stamp: Some((SystemTime::UNIX_EPOCH, 6)),
             }],

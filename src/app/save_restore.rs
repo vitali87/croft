@@ -393,6 +393,7 @@ impl App {
                 sheet_cells: Vec::new(),
                 sheet_formulas: Vec::new(),
                 workbook_coordinates: false,
+                table_viewer: None,
             });
             if let Some(draft) = unapplied_draft {
                 tabs.push(crate::session_state::OpenTabState {
@@ -406,6 +407,7 @@ impl App {
                     sheet_cells: Vec::new(),
                     sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
+                    table_viewer: None,
                 });
             }
         }
@@ -456,6 +458,7 @@ impl App {
                         sheet_cells: Vec::new(),
                         sheet_formulas: Vec::new(),
                         workbook_coordinates: false,
+                        table_viewer: None,
                     });
                 }
                 if let Some(draft) = unapplied_draft {
@@ -470,6 +473,7 @@ impl App {
                         sheet_cells: Vec::new(),
                         sheet_formulas: Vec::new(),
                         workbook_coordinates: false,
+                        table_viewer: None,
                     });
                 }
             }
@@ -497,6 +501,9 @@ impl App {
         let mut left = Vec::new();
         for tab in &state.tabs {
             let has_cells = tab.dirty && !tab.sheet_cells.is_empty();
+            if self.wait_for_tables(tab, None) {
+                continue;
+            }
             let unapplied = match self.restore_open_tab(tab) {
                 Some((_, unapplied)) => unapplied,
                 None if has_cells => tab.sheet_cells.clone(),
@@ -815,26 +822,29 @@ impl App {
         &mut self,
         tabs: Vec<crate::session_state::OpenTabState>,
     ) -> bool {
-        if tabs.is_empty() {
-            return true;
-        }
-        let Some(own) = self.hot_exit_path() else {
-            return false;
-        };
-        let Some(path) = crate::hot_exit::free_path_beside(&own) else {
-            return false;
-        };
+        let tabs: Vec<_> = tabs.into_iter().map(|tab| (tab, None)).collect();
+        tabs.is_empty() || self.hold_unrestored(tabs).is_some()
+    }
+
+    /// Keep `tabs`, each with its file's stamp, in a hot-exit backup of their own.
+    /// Returns where that is.
+    pub(super) fn hold_unrestored(
+        &mut self,
+        tabs: Vec<(
+            crate::session_state::OpenTabState,
+            Option<(std::time::SystemTime, u64)>,
+        )>,
+    ) -> Option<PathBuf> {
+        let own = self.hot_exit_path()?;
+        let path = crate::hot_exit::free_path_beside(&own)?;
         let backup = crate::hot_exit::Backup {
             workspace_root: self.workspace_root().to_path_buf(),
             buffers: tabs
                 .into_iter()
-                .map(|tab| crate::hot_exit::Buffer {
-                    tab,
-                    disk_stamp: None,
-                })
+                .map(|(tab, disk_stamp)| crate::hot_exit::Buffer { tab, disk_stamp })
                 .collect(),
         };
-        backup.save(&path).is_ok()
+        backup.save(&path).is_ok().then_some(path)
     }
 
     /// Reopen one captured tab, the update relaunch's or hot exit's (#862):
@@ -866,6 +876,10 @@ impl App {
         } else {
             return None;
         };
+        if tab.table_viewer.is_some() {
+            // Only its extension can put them back.
+            return Some((ed, tab.sheet_cells.clone()));
+        }
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
@@ -1653,18 +1667,27 @@ impl App {
         }
         // A cell still being typed into is part of the save (#1140): commit
         // it the way Enter does, so it reaches the file.
-        if let Some(view) = self.editor.sheet.as_mut()
-            && view.editable()
-            && view.commit_edit().is_some()
-        {
-            self.editor.mark_dirty();
-        }
+        self.editor.commit_cell();
         // A CSV/TSV sheet with grid edits saves through its own
         // serialisation path (#177), same shape as the hex branch above.
         if self.editor.sheet.as_ref().is_some_and(|v| v.dirty) {
             use crate::widgets::editor::SaveOutcome;
-            let force = std::mem::take(&mut self.force_save_armed);
-            match self.editor.sheet_save(force && direct_save, direct_save) {
+            let force = std::mem::take(&mut self.force_save_armed) && direct_save;
+            let by_program = self
+                .editor
+                .sheet
+                .as_ref()
+                .is_some_and(|v| v.program.is_some());
+            let saved = if by_program {
+                match self.save_table_cells(force, direct_save) {
+                    Some(outcome) => outcome,
+                    // It is on its way.
+                    None => return,
+                }
+            } else {
+                self.editor.sheet_save(force, direct_save)
+            };
+            match saved {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
                     self.after_write();
@@ -2099,11 +2122,21 @@ impl App {
         if let Some(path) = self.editor.path.clone() {
             let seats = self.editor.provenance_to_record();
             let described = self.editor.bytes_for_disk();
-            self.record_history_snapshot_of(&path, seats, described);
-            self.check_saved_file(&path);
-            self.invalidate_blame_for(&path);
-            self.refresh_dependencies_if_manifest(&path);
+            self.after_write_of(&path, seats, described);
         }
+    }
+
+    /// [`Self::after_write`] for a tab that may not be the active one.
+    pub(super) fn after_write_of(
+        &mut self,
+        path: &Path,
+        seats: crate::provenance::Provenance,
+        described: Option<Vec<u8>>,
+    ) {
+        self.record_history_snapshot_of(path, seats, described);
+        self.check_saved_file(path);
+        self.invalidate_blame_for(path);
+        self.refresh_dependencies_if_manifest(path);
     }
 
     /// Run the same post-write hooks for ordinary saves, explicit conflict
@@ -3069,6 +3102,11 @@ impl App {
                 if let Some(path) = buffer.tab.path.as_ref().filter(|p| filled.contains(p)) {
                     doubled.push(path.clone());
                     held.push(buffer.clone());
+                    continue;
+                }
+                if self.wait_for_tables(&buffer.tab, buffer.disk_stamp) {
+                    restored += 1;
+                    filled.extend(buffer.tab.path.clone());
                     continue;
                 }
                 let has_cells = buffer.tab.dirty && !buffer.tab.sheet_cells.is_empty();

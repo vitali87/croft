@@ -153,6 +153,12 @@ Why a separate process, rather than loading code into croft:
 * **Tables:** a program that names file extensions in `tables` is offered for
   those files in the Explorer's menu and the Command Palette, and croft shows
   what it reads in the grid that SQLite files use.
+* **Editing tables:** a program can say that a table is `editable`. Its cells are
+  then edited as a spreadsheet's are, on any page. Save has the program write
+  all of them to a new file, which croft puts in the place of the old one. If the
+  file changed on disk meanwhile, croft asks first. Unsaved cells come back
+  after a crash, as other unsaved edits do. Undo reaches back to the last save
+  or turned page.
 * **Documents:** the same for the file extensions in `documents`, which croft
   shows as formatted text with its pictures, as it does a Word file.
 * **Trees:** the same for the file extensions in `trees`: what the file is made
@@ -218,9 +224,10 @@ program's whole `main`. In any language it is this:
 | Request | Params | Result |
 |---|---|---|
 | `initialize` | `protocol`, `croft` (its version) | `protocol` |
-| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label` and `error` |
-| `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more` |
+| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label`, `error` and `editable` (whether its cells can be edited) |
+| `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more`, and optionally `stored` (below) |
 | `tables/last_page` | `path`, `table` | `page` |
+| `tables/save` | `path`, `cells`: each `table`, `row` (from 0, over the whole table), `column` (from 0) and `value`; `to`, `confirmed` | `{}`, once the file with those cells changed is written to `to`; or only `confirm` (below) |
 | `documents/open` | `path`, and usually `pictures` | `markdown`, at most 4 MiB |
 | `trees/open` | `path` | `nodes`, each before what is under it: `id`, `label`, `depth` (0 at the top), and optionally `detail` (a few words, such as a size) and `file` |
 | `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
@@ -242,6 +249,17 @@ While it works on a request, a program may send `progress`, a message without an
 `id`: `message` (a few words) and optionally `percent` (0 to 100). A program that
 says nothing for 60 seconds is stopped; one that reports progress has up to 30
 minutes.
+
+croft asks `tables/save` only for a table with `editable` set to true. The program
+leaves the file at `path` as it is and writes a whole new one to `to`, in a folder
+of croft's own; croft gives it the old one's permissions and its place. When the
+user should know something first, such as that a formula will be lost, the program
+writes nothing and answers with `confirm`, a sentence. croft shows it, and if the
+user saves the same cells again, asks with `confirmed` set to true.
+
+A page's `stored` has what the file holds for the cells it shows otherwise: each
+`[row, column, value]`, counted from 0 on that page, such as `[0, 1, "0.21"]` for a
+cell that shows `21%`. Editing the cell starts from that value.
 
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.

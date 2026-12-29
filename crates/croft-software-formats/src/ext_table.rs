@@ -64,6 +64,12 @@ pub fn sheet(
     let mut data = sheet_data_from_parts(name, got.columns, rows);
     data.row_base = page * program.page_rows;
     mark_nulls(&mut data, nulls);
+    let there = |(row, column, _): &(usize, usize, String)| {
+        (data.rows.get(*row)).is_some_and(|cells| *column < cells.len())
+    };
+    data.raw_values = (got.stored.into_iter().filter(there))
+        .map(|(row, column, value)| ((row, column), value))
+        .collect();
     Ok(data)
 }
 
@@ -86,6 +92,11 @@ pub fn view(key: &str, byte_size: u64, read: Tables) -> Result<SheetView, String
         behind: false,
         approval: String::new(),
         waiting: None,
+        editable: (read.tables.iter())
+            .map(|t| t.editable && t.error.is_none())
+            .collect(),
+        kept: Vec::new(),
+        confirm: None,
     };
     let mut pages = Vec::new();
     let mut sheets = Vec::new();
@@ -124,16 +135,19 @@ mod tests {
                     name: String::from("t1"),
                     label: Some(String::from("Fruit")),
                     error: None,
+                    editable: false,
                     first: TablePage {
                         columns: vec![String::from("id"), String::from("name")],
                         rows: vec![row(&[Some("1"), None]), row(&[Some("2")])],
                         more: true,
+                        stored: Vec::new(),
                     },
                 },
                 Table {
                     name: String::from("t2"),
                     label: None,
                     error: Some(String::from("it is damaged")),
+                    editable: false,
                     first: TablePage::default(),
                 },
             ],
@@ -155,12 +169,14 @@ mod tests {
             columns: vec![String::from("id")],
             rows: vec![row(&[Some("3")])],
             more: false,
+            stored: Vec::new(),
         };
         let program = view.program.unwrap();
         let wide = TablePage {
             columns: vec![String::new(); 10_000],
             rows: vec![Vec::new(); 10_000],
             more: false,
+            stored: Vec::new(),
         };
         let why = super::sheet(&program, 0, 1, wide.clone()).unwrap_err();
         assert!(why.contains("100000000 cells"), "{why}");
@@ -168,6 +184,7 @@ mod tests {
             name: String::from("t"),
             label: None,
             error: None,
+            editable: false,
             first,
         };
         let read = Tables {
@@ -186,5 +203,75 @@ mod tests {
             tables: Vec::new(),
         };
         assert!(super::view("lite/tables", 0, none).is_err());
+    }
+
+    /// Edits follow the page they are on, and the cell editor starts from what the
+    /// file holds.
+    #[test]
+    fn unsaved_cells_stay_with_their_rows() {
+        let page = |cells: &[Option<&str>]| TablePage {
+            columns: vec![String::from("share")],
+            rows: cells.iter().map(|c| row(&[*c])).collect(),
+            more: true,
+            stored: vec![(0, 0, String::from("0.21")), (9, 0, String::from("9"))],
+        };
+        let table = Table {
+            name: String::from("t"),
+            label: None,
+            error: None,
+            editable: true,
+            first: page(&[Some("21%"), None]),
+        };
+        let read = Tables {
+            page_rows: 2,
+            tables: vec![table],
+        };
+        let mut view = super::view("lite/tables", 0, read.clone()).unwrap();
+        assert!(view.editable());
+        assert_eq!(view.sheets[0].raw_values.len(), 1, "one is not on the page");
+        assert_eq!(view.sheets[0].cell_value(0, 0), "0.21");
+
+        view.sheets[0].cur_row = 1;
+        let typed = |value: &str| {
+            Some(crate::sheet::CellEdit {
+                value: value.to_string(),
+                cursor: 0,
+            })
+        };
+        view.editing = typed("");
+        view.commit_edit();
+        assert!(!view.dirty, "it is as missing as before");
+        view.editing = typed("b");
+        view.commit_edit();
+        assert!(view.dirty && view.sheets[0].null_cells.is_empty());
+        assert!(view.step_history(false));
+        assert!(!view.dirty && view.sheets[0].null_cells.contains(&(1, 0)));
+        assert!(view.step_history(true));
+
+        let next = sheet(view.program.as_ref().unwrap(), 0, 1, page(&[Some("c")]));
+        view.show_page(0, 1, next.unwrap());
+        assert!(view.dirty && view.cell_edits.is_empty());
+        view.editing = typed("C");
+        view.commit_edit();
+        let edits = view.table_edits();
+        let places: Vec<_> = edits.iter().map(|e| (e.row, e.value.as_str())).collect();
+        assert_eq!(places, [(1, "b"), (2, "C")]);
+
+        // One is saved, the other was edited again since.
+        let mut saved = edits.clone();
+        saved[1].value = String::from("c2");
+        view.note_saved_cells(&saved);
+        assert!(view.dirty);
+        assert_eq!(view.table_edits(), edits[1..]);
+        view.note_saved_cells(&edits);
+        assert!(!view.dirty);
+
+        let mut again = super::view("lite/tables", 0, read).unwrap();
+        view.restore_table_edits(edits);
+        again.take_edits_of(view);
+        assert_eq!(again.sheets[0].cell(1, 0), "b");
+        assert!(again.dirty && again.program.as_ref().unwrap().kept.len() == 1);
+        again.drop_table_edits();
+        assert!(!again.dirty && again.table_edits().is_empty());
     }
 }
