@@ -7,12 +7,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::app::App;
 use crate::app::viewers::{sheet_follow_cursor, sheet_visible_rows};
 use crate::ext_host::Program;
-use crate::ext_proto::{TablePage, Tables, Tree};
+use crate::ext_proto::{Progress, TablePage, Tables, Tree};
 use crate::ext_tree::{TreeView, file_name};
 use crate::jobs::{Job, Poll, Start};
 use crate::markdown::ViewProgram;
@@ -33,6 +34,8 @@ pub(super) struct TableAsk {
     /// The file as it was when this was asked.
     pub(super) stamp: Option<(SystemTime, u64)>,
     pub(super) job: Job<Result<Got, String>>,
+    /// What the program says about how far it is, until it is shown.
+    progress: Arc<Mutex<Option<Progress>>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -104,6 +107,18 @@ impl Want {
     fn stamp(&self, path: &Path) -> Option<(SystemTime, u64)> {
         let database = matches!(self, Want::Open | Want::Again { .. } | Want::Page { .. });
         Editor::disk_stamp_with_wal(path, database)
+    }
+
+    /// Whether the status bar tells how this ends. What is said there about how
+    /// far a program is would stay after any other.
+    fn says_how_it_ends(&self) -> bool {
+        matches!(
+            self,
+            Want::Open
+                | Want::Document { again: false }
+                | Want::Tree { again: false }
+                | Want::Node { .. }
+        )
     }
 
     /// Ask `program`, on a job's thread.
@@ -403,6 +418,7 @@ impl App {
         let program = self
             .ext_programs
             .of(manifest, &viewer.manifest_sha256, approval.clone());
+        let progress = program.progress();
         let stamp = want.stamp(path);
         let (file, asked) = (path.to_path_buf(), want.clone());
         let job = Job::spawn_stoppable("ext-tables", Start::Now, move |unwanted| {
@@ -417,6 +433,7 @@ impl App {
                 approval,
                 stamp,
                 job,
+                progress,
             }),
             Err(e) => self.status = format!("{}: {e}", viewer.label),
         }
@@ -435,7 +452,14 @@ impl App {
             }
         }
         self.table_asks = pending;
-        let changed = !answers.is_empty();
+        let news = (self.table_asks.iter())
+            .filter(|ask| ask.want.says_how_it_ends())
+            .find_map(|ask| Some((ask, ask.progress.lock().ok()?.take()?)));
+        let changed = !answers.is_empty() || news.is_some();
+        if let Some((ask, news)) = news {
+            self.status = format!("{}: {}", self.status_path(&ask.path), in_words(&news));
+        }
+        let answered = !answers.is_empty();
         for (ask, answer) in answers {
             if let Err(why) = answer.and_then(|got| self.land_answer(&ask, got)) {
                 self.status = format!("{}: {why}", self.status_path(&ask.path));
@@ -443,7 +467,7 @@ impl App {
         }
         self.ask_about_changed_files();
         self.ask_about_changed_views();
-        if changed {
+        if answered {
             self.show_extension_states();
         }
         changed
@@ -635,6 +659,16 @@ impl App {
 
 fn program_of(tab: &mut Editor) -> Option<&mut TableProgram> {
     tab.sheet.as_mut()?.program.as_mut()
+}
+
+/// What a program says about how far it is, for the status bar.
+fn in_words(news: &Progress) -> String {
+    let shown = |c: &char| !c.is_control();
+    let mut words: String = (news.message.chars()).filter(shown).take(100).collect();
+    if let Some(percent) = news.percent {
+        words.push_str(&format!(" ({}%)", percent.min(100)));
+    }
+    words
 }
 
 /// Have the file read once more if it was written after `ask` was asked. Called

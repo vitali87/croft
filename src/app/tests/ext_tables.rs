@@ -18,6 +18,9 @@ while read -r ask; do
     *tables/open*) answer="{\"page_rows\":2,\"tables\":[{\"name\":\"lines\",\"first\":$(shown 0)}]}";;
     *documents/open*) text=$(sed 's/$/\\n\\n/' "$file" | tr -d '\n')
       answer="{\"markdown\":\"**Notes**\n\n$text\"}";;
+    *slow.box*) echo '{"method":"progress","params":{"message":"counting","percent":40}}'
+      while [ ! -e "$file.go" ]; do sleep 0.02; done
+      answer='{"nodes":[]}';;
     *trees/open*) nodes=$(sed 's/ *$//; s/^\( *\)\(.*\)$/\1|\2/' "$file" | while IFS='|' read -r pad name; do
         case "$name" in *.*) is=true;; *) is=false;; esac
         printf '{"id":"%s","label":"%s","detail":"note","depth":%s,"file":%s},' "$name" "$name" "${#pad}" "$is"; done)
@@ -656,4 +659,22 @@ fn a_view_drops_the_carets_of_the_text_before_it() {
     assert!(app.editor.tree.is_some());
     app.handle_editor_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
     assert!(!app.editor.has_multi_cursor() && !app.editor.dirty);
+}
+
+/// How far a program is shows in the status bar while the file opens.
+#[test]
+fn a_program_says_how_far_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let file = tmp.path().join("slow.box");
+    std::fs::write(&file, "").unwrap();
+    open(&mut app, &file);
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(2), "its news", || {
+        app.drain_table_asks() && app.status.ends_with("slow.box: counting (40%)")
+    });
+    assert!(!app.drain_table_asks(), "nothing new to draw");
+    std::fs::write(tmp.path().join("slow.box.go"), "").unwrap();
+    settle(&mut app);
+    assert!(app.status.starts_with("Opened"), "{}", app.status);
+    assert!(app.editor.tree.as_ref().unwrap().is_empty());
 }

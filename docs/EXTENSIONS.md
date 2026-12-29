@@ -165,7 +165,9 @@ Why a separate process, rather than loading code into croft:
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the SQLite extension, for every target (below).
-* **Not yet:** diagnostics, status lines and progress, pictures in a
+* **Progress:** a program that takes long says how far it is, and croft shows it
+  in the status bar.
+* **Not yet:** diagnostics, pictures in a
   document, and an extension in the index that brings a
   program.
 
@@ -221,12 +223,17 @@ croft asks `trees/save` only for a node with `file` set to true. `to` is a new
 file in a folder of croft's own; croft moves it to where the reader wants it,
 named after the last part of the `label`. A tree has at most 200,000 nodes.
 
+While it works on a request, a program may send `progress`, a message without an
+`id`: `message` (a few words) and optionally `percent` (0 to 100). A program that
+says nothing for 60 seconds is stopped; one that reports progress has up to 30
+minutes.
+
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
 
 **An extension describes what to show; croft owns how it looks,** so themes,
-shortcuts and accessibility stay consistent (tenets 5 and 6). Diagnostics, status
-lines and progress will be added the same way.
+shortcuts and accessibility stay consistent (tenets 5 and 6). Diagnostics
+will be added the same way.
 
 ### Try a program of your own
 
