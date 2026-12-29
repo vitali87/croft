@@ -145,7 +145,7 @@ fn push_extensions(
         } else {
             bundle(id, &there.triple, only).and_then(|bytes| {
                 let lane = lane.get_or_insert_with(|| bulk::establish(host, socket, |_| {}));
-                let number = next_number(state_path, host, since_epoch())
+                let number = next_number(state_path, since_epoch())
                     .context("not sent, as that could not be noted here")?;
                 let nth = Nth {
                     sender: &sender,
@@ -235,11 +235,13 @@ fn host_file(state_path: &Path, host: &str) -> PathBuf {
     state_path.with_file_name(format!("extension-sync-{name}"))
 }
 
-/// The number of the next bundle for `host`, higher than any before it: `now`,
-/// or the one after the last when the clock was set back. Kept before it is
-/// used. Its host's lock is held.
-fn next_number(state_path: &Path, host: &str, now: u128) -> std::io::Result<u128> {
-    let path = host_file(state_path, host).with_extension("last");
+/// The number of the next bundle this machine and user send, higher than any
+/// before it: `now`, or the one after the last when the clock was set back.
+/// Kept before it is used, under a lock. It counts for all hosts together,
+/// since two names can be one server, which has one count per [`sender`].
+fn next_number(state_path: &Path, now: u128) -> std::io::Result<u128> {
+    let path = state_path.with_file_name("extension-sync.last");
+    let _alone = crate::config_sync::lock_file_within(&path, Duration::from_secs(10))?;
     let last: Option<u128> = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text.trim().parse().map_err(std::io::Error::other)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -553,16 +555,37 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
     }
 
-    /// A later bundle has the higher number, whatever the clock does.
+    /// A later bundle has the higher number, whatever the clock does, and so
+    /// a server takes it, whichever of its names it came by.
     #[test]
     fn bundles_are_numbered_in_their_order() {
         let tmp = tempfile::tempdir().unwrap();
+        let sync = |name: &str, clock| {
+            let state = tmp.path().join("here/state.json");
+            let _host = lock_host(&state, name, LOCK_LIMIT).unwrap();
+            let number = next_number(&state, clock).unwrap();
+            let order = format!("me:{number}").parse().unwrap();
+            let there = tmp.path().join("there");
+            crate::mcp::bundle::in_order(&there, &order, Duration::ZERO, || Ok(number))
+        };
+        assert_eq!(sync("box", 2_000).unwrap(), 2_000);
+        assert_eq!(sync("10.0.0.7", 1_000).unwrap(), 2_001, "set back");
+        assert_eq!(sync("box", 3_000).unwrap(), 3_000);
+    }
+
+    /// Two syncs at once never get the same number.
+    #[test]
+    fn no_two_bundles_share_a_number() {
+        let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("state.json");
-        let next = |host, now| next_number(&state, host, now).unwrap();
-        assert_eq!(next("box", 2_000), 2_000);
-        assert_eq!(next("BOX", 1_000), 2_001, "set back");
-        assert_eq!(next("box", 3_000), 3_000);
-        assert_eq!(next("other", 1_000), 1_000);
+        let mut numbers: Vec<u128> = thread::scope(|s| {
+            let some = || (0..8).map(|_| next_number(&state, 5).unwrap()).collect();
+            let threads: Vec<_> = (0..4).map(|_| s.spawn(some)).collect();
+            let all = threads.into_iter().map(|t| t.join().unwrap());
+            all.collect::<Vec<Vec<u128>>>().concat()
+        });
+        numbers.sort_unstable();
+        assert_eq!(numbers, (5..37).collect::<Vec<_>>());
     }
 
     #[test]
