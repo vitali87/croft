@@ -2765,61 +2765,6 @@ fn hex_mouse_hit_test_round_trips_through_the_painted_layout() {
     );
 }
 
-/// Smallest xlsx calamine accepts: the four structural parts plus one
-/// worksheet, stored uncompressed. Used by the content-routing tests.
-fn write_minimal_xlsx(p: &Path) {
-    use std::io::Write as _;
-    let f = std::fs::File::create(p).unwrap();
-    let mut z = zip::ZipWriter::new(f);
-    let opts =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let parts: &[(&str, &str)] = &[
-        (
-            "[Content_Types].xml",
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-<Default Extension="xml" ContentType="application/xml"/>
-<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-</Types>"#,
-        ),
-        (
-            "_rels/.rels",
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>"#,
-        ),
-        (
-            "xl/workbook.xml",
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets>
-</workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
-        ),
-        (
-            "xl/worksheets/sheet1.xml",
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>hello</t></is></c><c r="B1"><v>42</v></c></row></sheetData>
-</worksheet>"#,
-        ),
-    ];
-    for (name, body) in parts {
-        z.start_file(*name, opts).unwrap();
-        z.write_all(body.as_bytes()).unwrap();
-    }
-    z.finish().unwrap();
-}
-
 #[test]
 fn svg_opens_as_a_rendered_preview_and_reopen_as_text_edits_the_source() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3520,29 +3465,6 @@ fn misnamed_image_extension_falls_through_to_the_real_content() {
     assert!(e.hex.is_some(), "misnamed binary lands in hex");
 }
 
-#[test]
-fn extensionless_workbook_routes_to_the_sheet_viewer_by_content() {
-    let tmp = tempfile::tempdir().unwrap();
-    let bare = tmp.path().join("report");
-    write_minimal_xlsx(&bare);
-    let mut e = Editor::new();
-    e.open(&bare).unwrap();
-    let sheet = e
-        .sheet
-        .as_ref()
-        .expect("zip content routed to the sheet viewer");
-    assert_eq!(sheet.kind, crate::sheet::SheetKind::Xlsx);
-    let data = &sheet.sheets[0];
-    let all: String = data
-        .headers
-        .iter()
-        .chain(data.rows.iter().flatten())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(",");
-    assert!(all.contains("hello") && all.contains("42"), "cells: {all}");
-}
-
 /// #1002: the grid shows a missing value as a dimmed `NULL`, apart from an
 /// empty string, and a cell's newline and tab as `⏎` and `→` instead of
 /// dropping them.
@@ -3557,6 +3479,8 @@ fn the_sheet_grid_shows_null_and_control_characters() {
             label: None,
             error: None,
             editable: false,
+            starts: None,
+            size: None,
             first: crate::ext_proto::TablePage {
                 columns: vec![String::from("country"), String::from("notes")],
                 rows: vec![vec![None, cell("a\nb\tc")], vec![cell(""), cell("x")]],
@@ -3743,178 +3667,6 @@ fn a_column_wider_than_a_narrow_pane_is_drawn_clipped() {
 }
 
 #[test]
-fn xlsx_manual_consent_precedes_writes_and_bulk_saves_never_confirm() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = crate::sheet::tests::formatted_report_with_calc(
-        dir.path(),
-        "manual.xlsx",
-        false,
-        "",
-        Some(
-            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
-        <row r="1"><c r="A1"><v>1</v></c></row>
-        <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>A2*2</f><v>6</v></c></row>
-        </sheetData></worksheet>"#,
-        ),
-        true,
-    );
-    let original = std::fs::read(&path).unwrap();
-    let mut ed = Editor::new();
-    ed.open(&path).unwrap();
-    let view = ed.sheet.as_mut().unwrap();
-    view.sheets[0].set_cell(0, 0, String::from("4"));
-    view.cell_edits.push((0, 0, 0));
-    view.dirty = true;
-    ed.set_dirty(true);
-    for direct in [false, false, true] {
-        let err = ed.sheet_save(false, direct).expect_err("must confirm");
-        assert!(err.to_string().contains("Manual calculation"));
-        assert!(ed.dirty);
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-    }
-    ed.sheet_save(false, true).unwrap();
-    assert!(!ed.dirty);
-    assert!(ed.status.contains("Recalculate"));
-    assert_eq!(
-        crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, 0),
-        "4"
-    );
-}
-
-#[test]
-fn xlsx_disk_confirmation_never_overwrites_a_new_formula_or_clears_manual_results() {
-    let dir = tempfile::tempdir().unwrap();
-    for manual in [false, true] {
-        let write = |formula: &str| {
-            let xml = format!(
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
-            <row r="1"><c r="A1"><v>1</v></c></row>
-            <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>{formula}</f><v>6</v></c></row>
-            </sheetData></worksheet>"#
-            );
-            crate::sheet::tests::formatted_report_with_calc(
-                dir.path(),
-                "conflict.xlsx",
-                false,
-                "",
-                Some(&xml),
-                manual,
-            )
-        };
-        let path = write("A2*2");
-        let mut ed = Editor::new();
-        ed.open(&path).unwrap();
-        let col = usize::from(!manual);
-        let view = ed.sheet.as_mut().unwrap();
-        view.sheets[0].set_cell(0, col, String::from("9"));
-        view.cell_edits.push((0, 0, col));
-        view.dirty = true;
-        ed.set_dirty(true);
-        assert_eq!(ed.sheet_save(false, true).is_err(), manual);
-        assert!(ed.dirty);
-        write("A2*3+100");
-        assert!(matches!(
-            ed.sheet_save(false, true),
-            Ok(SaveOutcome::DiskConflict)
-        ));
-        write("A2*4+200");
-        assert!(matches!(
-            ed.sheet_save(true, true),
-            Ok(SaveOutcome::DiskConflict)
-        ));
-        let before = std::fs::read(&path).unwrap();
-        assert_eq!(ed.sheet_save(true, true).is_err(), manual);
-        assert!(ed.dirty);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        ed.sheet_save(false, true).unwrap();
-        assert!(!ed.dirty);
-        assert_eq!(
-            crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, col),
-            "9"
-        );
-    }
-}
-
-#[test]
-fn xlsx_array_edits_remain_pending_while_neighboring_cells_save() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = crate::sheet::tests::formatted_report_with_grid(
-        dir.path(),
-        "array.xlsx",
-        false,
-        "",
-        Some(
-            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
-        <row r="1"><c r="A1"><v>1</v></c></row>
-        <row r="2"><c r="A2"><v>3</v></c><c r="C2"><f t="array" ref="C2:D3">A2:B3*2</f><v>6</v></c><c r="D2"><v>4</v></c></row>
-        <row r="3"><c r="C3"><v>8</v></c><c r="D3"><v>10</v></c></row>
-        </sheetData></worksheet>"#,
-        ),
-    );
-    let mut ed = Editor::new();
-    ed.open(&path).unwrap();
-    let view = ed.sheet.as_mut().unwrap();
-    view.sheets[0].set_cell(0, 0, String::from("4"));
-    view.sheets[0].set_cell(1, 3, String::from("55"));
-    view.cell_edits.extend([(0, 0, 0), (0, 1, 3)]);
-    view.dirty = true;
-    ed.set_dirty(true);
-    for _ in 0..2 {
-        ed.sheet_save(false, true).unwrap();
-        assert!(ed.dirty);
-        assert!(ed.status.contains("Report!D3"), "{}", ed.status);
-        let view = ed.sheet.as_ref().unwrap();
-        assert_eq!(view.cell_edits, [(0, 1, 3)]);
-        assert_eq!(view.sheets[0].cell(1, 3), "55");
-        assert_eq!(
-            crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, 0),
-            "4"
-        );
-    }
-    let (_, cells) = ed.sheet_backup().unwrap();
-    let mut reopened = Editor::new();
-    reopened.open(&path).unwrap();
-    assert!(reopened.restore_sheet_edits(None, &cells, true).is_empty());
-    assert_eq!(reopened.sheet.as_ref().unwrap().sheets[0].cell(1, 3), "55");
-    reopened.sheet_save(false, true).unwrap();
-    assert!(reopened.dirty);
-    assert!(reopened.status.contains("Report!D3"));
-}
-
-#[test]
-fn xlsx_backups_keep_workbook_addresses_across_grid_origin_changes() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = crate::sheet::tests::formatted_report_with_grid(
-        dir.path(),
-        "restore.xlsx",
-        false,
-        "",
-        Some(
-            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
-            <row r="1"><c r="A1"><f>B3+1</f></c></row>
-            <row r="2"><c r="B2"><v>11</v></c></row>
-            <row r="3"><c r="B3"><v>22</v></c></row>
-        </sheetData></worksheet>"#,
-        ),
-    );
-    let mut ed = Editor::new();
-    ed.sheet = Some(crate::sheet::open_sheet(&file).unwrap());
-    let data = &ed.sheet.as_ref().unwrap().sheets[0];
-    assert_eq!(data.origin, (0, 0));
-    assert_eq!(data.value_origin, Some((1, 1)));
-    let name = data.name.clone();
-    let legacy = [(name.clone(), 0, 0, String::from("55"))];
-    assert!(ed.restore_sheet_edits(None, &legacy, false).is_empty());
-    assert_eq!(ed.sheet.as_ref().unwrap().sheets[0].cell(1, 1), "55");
-    let (_, cells) = ed.sheet_backup().unwrap();
-    assert_eq!(cells, [(name, 1, 1, String::from("55"))]);
-    let data = &mut ed.sheet.as_mut().unwrap().sheets[0];
-    data.origin = (1, 1);
-    assert!(ed.restore_sheet_edits(None, &cells, true).is_empty());
-    assert_eq!(ed.sheet.as_ref().unwrap().sheets[0].cell(0, 0), "55");
-}
-
-#[test]
 fn a_wide_glyph_that_would_straddle_the_cell_edge_is_left_out() {
     let area = Rect::new(0, 0, 6, 1);
     let mut buf = ratatui::buffer::Buffer::empty(area);
@@ -3931,11 +3683,10 @@ fn a_wide_glyph_that_would_straddle_the_cell_edge_is_left_out() {
 }
 
 #[test]
-fn oversized_csv_falls_back_with_explicit_note_while_oversized_xlsx_refuses() {
+fn oversized_csv_falls_back_with_explicit_note() {
     // #1003: plain-text CSV/TSV files between the 25 MB grid cap and the 50 MB
     // text cap open as text with an explicit status note rather than dead-ending;
-    // binary files wearing .csv open in hex with the cap note, and binary
-    // workbooks (.xlsx) still keep their hard size refusal.
+    // binary files wearing .csv open in hex with the cap note.
     let tmp = tempfile::tempdir().unwrap();
 
     // 1. Plain-text CSV past CSV_BYTES_CAP opens in text editor with note.
@@ -3974,18 +3725,6 @@ fn oversized_csv_falls_back_with_explicit_note_while_oversized_xlsx_refuses() {
         "hex fallback must carry cap note: {}",
         e_bin.status
     );
-
-    // 3. Oversized .xlsx still errors loudly.
-    let big_xlsx = tmp.path().join("huge.xlsx");
-    let f = std::fs::File::create(&big_xlsx).unwrap();
-    f.set_len(51 * 1024 * 1024).unwrap();
-    drop(f);
-    let mut e_xlsx = Editor::new();
-    let err = e_xlsx.open(&big_xlsx).unwrap_err().to_string();
-    assert!(
-        err.contains("too large"),
-        "xlsx keeps the size refusal: {err}"
-    );
 }
 
 /// #1003: a cell edit survives hot exit without changing the quoted
@@ -4002,15 +3741,15 @@ fn csv_european_edit_and_backup_preserve_untouched_records() {
     assert_eq!(view.sheets[0].cell(2, 2), "12,30");
     view.sheets[0].set_cell(2, 2, "12,40".into());
     view.dirty = true;
-    let (text, cells) = e.sheet_backup().unwrap();
+    let (text, _) = e.sheet_backup().unwrap();
     let mut restored = Editor::new();
     restored.open(&path).unwrap();
-    restored.restore_sheet_edits(text.as_deref(), &cells, false);
+    restored.restore_sheet_text(text.as_deref().unwrap());
     assert_eq!(
         restored.sheet.as_ref().unwrap().sheets[0].cell(2, 2),
         "12,40"
     );
-    restored.sheet_save(false, true).unwrap();
+    restored.sheet_save(false).unwrap();
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.starts_with(prefix), "{saved:?}");
     let reopened = crate::sheet::open_sheet(&path).unwrap();
@@ -4022,7 +3761,7 @@ fn csv_european_edit_and_backup_preserve_untouched_records() {
     let mut replaced = Editor::new();
     replaced.open(&path).unwrap();
     assert_eq!(replaced.sheet.as_ref().unwrap().delim, b',');
-    replaced.restore_sheet_edits(text.as_deref(), &cells, false);
+    replaced.restore_sheet_text(text.as_deref().unwrap());
     let rview = replaced.sheet.as_ref().unwrap();
     assert_eq!(rview.delim, b';');
     assert!(rview.has_utf8_bom);
@@ -4038,12 +3777,12 @@ fn csv_european_edit_and_backup_preserve_untouched_records() {
     let v2 = e2.sheet.as_mut().unwrap();
     v2.sheets[0].set_cell(0, 1, "1,99".into());
     v2.dirty = true;
-    let (text2, cells2) = e2.sheet_backup().unwrap();
+    let (text2, _) = e2.sheet_backup().unwrap();
     std::fs::write(&plain_path, "x,y\n9,8\n").unwrap();
     let mut r2 = Editor::new();
     r2.open(&plain_path).unwrap();
     assert_eq!(r2.sheet.as_ref().unwrap().delim, b',');
-    r2.restore_sheet_edits(text2.as_deref(), &cells2, false);
+    r2.restore_sheet_text(text2.as_deref().unwrap());
     let rv2 = r2.sheet.as_ref().unwrap();
     assert_eq!(rv2.delim, b';');
     assert!(!rv2.has_utf8_bom);
@@ -4087,18 +3826,31 @@ fn sheet_status_bar_shows_selected_multiline_cell_value() {
     );
 }
 
+/// A workbook goes to its extension by its name, or by what is in the zip under
+/// any other name (#188 review); what only has the name opens as what it is.
 #[test]
-fn workbook_misnamed_as_csv_still_reaches_the_sheet_viewer() {
-    // #188 review: a real xlsx wearing .csv fails the CSV parse and
-    // falls through; the zip retry guard must only skip the ONE
-    // route that already ran (.xlsx), not every sheet extension.
+fn a_workbook_waits_for_its_extension() {
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("data.csv");
-    write_minimal_xlsx(&p);
-    let mut e = Editor::new();
-    e.open(&p).unwrap();
-    let sheet = e.sheet.as_ref().expect("zip content retried as xlsx");
-    assert_eq!(sheet.kind, crate::sheet::SheetKind::Xlsx);
+    let wanted = |name: &str, make: &dyn Fn(&Path)| {
+        let path = tmp.path().join(name);
+        make(&path);
+        let mut e = Editor::new();
+        e.open(&path).unwrap();
+        assert!(e.sheet.is_none(), "{name}");
+        e.wanted_viewer.map(|w| w.viewer)
+    };
+    let workbook = |p: &Path| zip_of(p, "xl/workbook.xml", b"<workbook/>");
+    let binary = |p: &Path| zip_of(p, "XL/Workbook.bin", b"");
+    let old = |p: &Path| std::fs::write(p, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1").unwrap();
+    let page = |p: &Path| std::fs::write(p, "<table></table>\n").unwrap();
+    for name in ["a.xlsx", "report", "data.csv", "macros.xlsm"] {
+        assert_eq!(wanted(name, &workbook), Some(WORKBOOKS), "{name}");
+    }
+    assert_eq!(wanted("report2", &binary), Some(WORKBOOKS));
+    assert_eq!(wanted("Old.XLS", &old), Some(WORKBOOKS));
+    assert_eq!(wanted("page.xls", &page), None);
+    let zip = |p: &Path| zip_of(p, "readme.txt", b"inside");
+    assert_eq!(wanted("bundle", &zip), None);
 }
 
 #[test]
@@ -20462,7 +20214,10 @@ fn every_route_opens_the_view_it_opens_today() {
             "big.csv",
             Box::new(|p| sized_file(p, b"a,b\n", crate::sheet::CSV_BYTES_CAP + 1)),
         ),
-        ("book", Box::new(write_minimal_xlsx)),
+        (
+            "book",
+            Box::new(|p| zip_of(p, "xl/workbook.xml", b"<workbook/>")),
+        ),
         (
             "big.zip",
             Box::new(|p| sized_file(p, b"", crate::archive::ZIP_LIST_CAP + 1)),
@@ -20511,10 +20266,6 @@ fn every_route_opens_the_view_it_opens_today() {
             "r.sarif",
             Box::new(|p| std::fs::write(p, "{not json").unwrap()),
         ),
-        (
-            "damaged.xlsx",
-            Box::new(crate::sheet::tests::overflowing_zip),
-        ),
     ];
     let shown = |p: &Path| p.display().to_string();
     let outcomes: Vec<String> = rows
@@ -20539,7 +20290,7 @@ fn every_route_opens_the_view_it_opens_today() {
         r#"data.csv: ["sheet"] Opened <dir>/data.csv (CSV)"#,
         r#"data.xlsx: [] Opened <dir>/data.xlsx"#,
         r#"big.csv: ["hex"] Opened <dir>/big.csv in the hex viewer: Spreadsheet open failed: CSV/TSV too large (26214401 bytes)"#,
-        r#"book: ["sheet"] Opened <dir>/book (XLSX)"#,
+        r#"book: ["hex"] Opened <dir>/book in the hex viewer"#,
         r#"big.zip: ["hex"] Opened <dir>/big.zip in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
         r#"bundle: ["hex"] Opened <dir>/bundle in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
         r#"big.tar: ["hex"] Opened <dir>/big.tar in the hex viewer: Archive open failed: tar archive too large to list (104857601 bytes)"#,
@@ -20547,7 +20298,6 @@ fn every_route_opens_the_view_it_opens_today() {
         r#"app.log.gz: ["log"] Opened <dir>/app.log.gz decompressed, read-only"#,
         r#"bomb.log.gz: ["hex"] Opened <dir>/bomb.log.gz in the hex viewer: Decompressed file too large to show (over 256 MiB)"#,
         r#"r.sarif: [] Opened <dir>/r.sarif as text: invalid JSON at 1:2: key must be a string at line 1 column 2"#,
-        r#"damaged.xlsx: ["hex"] Opened <dir>/damaged.xlsx in the hex viewer"#,
     ];
     pretty_assertions::assert_eq!(outcomes, expected);
 }

@@ -2,6 +2,7 @@
 //! prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the
 //! launch file.
 
+use super::ext_tables::{CellSave, CellSaveAsk, cells_to_save};
 use super::saved_marks::MarkWrite;
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, confirm_width, draw_confirm};
@@ -53,6 +54,15 @@ impl UnsavedExit {
             Self::CloseTab { .. } => "close",
         }
     }
+}
+
+/// An exit whose files extensions are still saving (#3095).
+pub(super) struct ExitAfterSaves {
+    exit: UnsavedExit,
+    /// The questions that are out, and the file each is about.
+    asks: Vec<(u64, PathBuf)>,
+    /// A line per file that could not be saved.
+    left: Vec<String>,
 }
 
 /// Whether closing `ed` would lose text only it holds (#862): unsaved
@@ -491,7 +501,7 @@ impl App {
         }
     }
 
-    /// Returns the xlsx cells (#1593) it could not put back, as the tabs
+    /// Returns the cells (#1593) it could not put back, as the tabs
     /// they belong to: their workbook did not open in the grid, or lacks
     /// their worksheet or row. The caller keeps them for a later launch.
     pub(super) fn apply_session_state(
@@ -815,7 +825,7 @@ impl App {
         }
     }
 
-    /// Keep the xlsx cells an update relaunch could not put back (#1593)
+    /// Keep the cells an update relaunch could not put back (#1593)
     /// in a hot-exit backup of their own, which the next launch restores
     /// from as it would a killed croft's. Returns whether they are on disk.
     pub(super) fn hold_unrestored_tabs(
@@ -849,7 +859,7 @@ impl App {
 
     /// Reopen one captured tab, the update relaunch's or hot exit's (#862):
     /// its file at the saved cursor and scroll, with its unsaved text over
-    /// what the file holds now. Returns the tab, with the xlsx cells of
+    /// what the file holds now. Returns the tab, with the cells of
     /// `tab` it could not put back (#1593), or `None` when there was nothing
     /// to bring back.
     pub(super) fn restore_open_tab(
@@ -883,17 +893,14 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied = ed.restore_sheet_edits_with_formulas(
-                unsaved,
-                &tab.sheet_cells,
-                &tab.sheet_formulas,
-                tab.workbook_coordinates,
-            );
-            return Some((ed, unapplied));
+            if let Some(text) = unsaved {
+                ed.restore_sheet_text(text);
+            }
+            return Some((ed, tab.sheet_cells.clone()));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
-            // An xlsx that opened as text or hex (no longer readable as a
-            // workbook): none of its cells went back.
+            // The cells of a workbook, from a croft that read it itself, which
+            // `wait_for_tables` could not take.
             return Some((ed, tab.sheet_cells.clone()));
         }
         if let Some(text) = unsaved {
@@ -1632,7 +1639,7 @@ impl App {
     }
 
     /// Save only the active tab; its same-file siblings are left as they
-    /// are. Only the explicit Save command can confirm workbook warnings.
+    /// are. Only the explicit Save command can confirm a warning about it.
     fn save_active_tab(&mut self, direct_save: bool) {
         self.editor.commit_notebook_edit();
         // A hex tab with pending overwrites saves through its own byte
@@ -1685,7 +1692,7 @@ impl App {
                     None => return,
                 }
             } else {
-                self.editor.sheet_save(force, direct_save)
+                self.editor.sheet_save(force)
             };
             match saved {
                 Ok(SaveOutcome::Saved) => {
@@ -1708,7 +1715,7 @@ impl App {
                 Ok(SaveOutcome::WriteProtected) if direct_save => self.prompt_write_protected(),
                 Ok(SaveOutcome::WriteProtected) => {
                     self.status =
-                        String::from("Workbook is write-protected. Save it separately to confirm.");
+                        String::from("It is write-protected. Save it on its own to confirm.");
                 }
                 Ok(SaveOutcome::EncodingLoss) => unreachable!("sheet saves do not transcode text"),
                 Err(e) => self.status = format!("Save failed: {e}"),
@@ -2191,8 +2198,8 @@ impl App {
             .map(|p| self.status_path(p))
             .unwrap_or_default();
         if self.editor.sheet.is_some() {
-            // Save As is text-only. The workbook writer preserves the mode
-            // on its replacement without making the source writable.
+            // Save As is text-only. What a program writes takes the file's
+            // place with its permissions.
             let save = Self::save_chord_label();
             self.status = format!(
                 "{name} is write-protected - press {save} again to overwrite and keep it read-only"
@@ -2511,6 +2518,12 @@ impl App {
             _ => !self.unsaved_files().is_empty(),
         };
         if at_stake {
+            // The new question takes the place of the exit still under way.
+            if let Some(before) = self.exit_after_saves.take()
+                && !matches!(exit, UnsavedExit::RemoteHandoff { .. })
+            {
+                self.drop_unsaved_exit(&before.exit);
+            }
             self.pending_unsaved = Some(exit);
         } else {
             self.finish_unsaved_exit(exit);
@@ -2562,36 +2575,103 @@ impl App {
         let Some(exit) = self.pending_unsaved.take() else {
             return;
         };
-        if let UnsavedExit::CloseTab { idx, path } = &exit
-            && self.editor.tab_path(*idx) != *path
-        {
-            self.status = String::from("The tab moved while croft was asking; nothing was closed");
+        if self.tab_to_close_moved(&exit) {
             return;
         }
         if save {
-            let only = match &exit {
-                UnsavedExit::CloseTab { idx, .. } => Some(*idx),
-                _ => None,
-            };
-            let left = self.save_tabs_for_exit(only);
-            if !left.is_empty() {
-                self.drop_unsaved_exit(&exit);
-                self.status = format!(
-                    "Did not {}: still unsaved - {}",
-                    exit.verb(),
-                    left.join(", ")
-                );
-                return;
-            }
+            self.save_then_exit(exit);
+            return;
         }
         let closing = matches!(exit, UnsavedExit::CloseTab { .. });
         self.finish_unsaved_exit(exit);
         if closing {
-            self.status = String::from(if save {
-                "Saved and closed tab"
-            } else {
-                "Closed tab without saving"
+            self.status = String::from("Closed tab without saving");
+        }
+    }
+
+    /// Whether `exit` closes a tab that is elsewhere now, which it says.
+    fn tab_to_close_moved(&mut self, exit: &UnsavedExit) -> bool {
+        let moved = matches!(exit, UnsavedExit::CloseTab { idx, path }
+            if self.editor.tab_path(*idx) != *path);
+        if moved {
+            self.status = String::from("The tab moved while croft was asking; nothing was closed");
+        }
+        moved
+    }
+
+    /// Save what `exit` would lose, then go on with it: at once, or when the
+    /// extensions that save some of it have answered.
+    fn save_then_exit(&mut self, exit: UnsavedExit) {
+        let only = match &exit {
+            UnsavedExit::CloseTab { idx, .. } => Some(*idx),
+            _ => None,
+        };
+        let (left, asks) = self.save_tabs_for_exit(only);
+        if !left.is_empty() {
+            self.did_not_exit(&exit, &left);
+            return;
+        }
+        if !asks.is_empty() {
+            let mut names: Vec<_> = asks.iter().map(|(_, p)| self.status_path(p)).collect();
+            names.dedup();
+            self.status = format!(
+                "Saving {}\u{2026} It will {} then",
+                names.join(", "),
+                exit.verb()
+            );
+            self.exit_after_saves = Some(ExitAfterSaves {
+                exit,
+                asks,
+                left: Vec::new(),
             });
+            return;
+        }
+        let closing = matches!(exit, UnsavedExit::CloseTab { .. });
+        self.finish_unsaved_exit(exit);
+        if closing {
+            self.status = String::from("Saved and closed tab");
+        }
+    }
+
+    fn did_not_exit(&mut self, exit: &UnsavedExit, left: &[String]) {
+        self.drop_unsaved_exit(exit);
+        self.status = format!(
+            "Did not {}: still unsaved - {}",
+            exit.verb(),
+            left.join(", ")
+        );
+    }
+
+    /// Note that the save `ask` failed, if an exit waits for it.
+    pub(super) fn note_failed_exit_save(&mut self, ask: u64, why: &str) {
+        let of_exit = |waiting: &ExitAfterSaves| {
+            let (_, path) = waiting.asks.iter().find(|(id, _)| *id == ask)?;
+            Some(path.clone())
+        };
+        let Some(path) = self.exit_after_saves.as_ref().and_then(of_exit) else {
+            return;
+        };
+        let line = format!("{} ({why})", self.status_path(&path));
+        if let Some(waiting) = &mut self.exit_after_saves {
+            waiting.left.push(line);
+        }
+    }
+
+    /// Go on with the exit that waited for extensions to save, once they all
+    /// have answered.
+    pub(super) fn exit_once_saved(&mut self) {
+        let Some(waited) = self.exit_after_saves.take() else {
+            return;
+        };
+        if waited.asks.iter().any(|(id, _)| self.is_asked(*id)) {
+            self.exit_after_saves = Some(waited);
+            return;
+        }
+        if !waited.left.is_empty() {
+            self.did_not_exit(&waited.exit, &waited.left);
+        } else if !self.tab_to_close_moved(&waited.exit) {
+            // Saves again what was edited meanwhile.
+            self.save_then_exit(waited.exit);
         }
     }
 
@@ -3111,7 +3191,7 @@ impl App {
                 }
                 let has_cells = buffer.tab.dirty && !buffer.tab.sheet_cells.is_empty();
                 let Some((ed, unapplied)) = self.restore_open_tab(&buffer.tab) else {
-                    // An xlsx's cells whose workbook did not open (gone,
+                    // A workbook's cells whose file did not open (gone,
                     // unreadable, unmounted) are kept for a later launch
                     // rather than dropped with the backup (#1593).
                     if has_cells {
@@ -3253,8 +3333,9 @@ impl App {
     /// refuses what a first Cmd+S refuses: a file changed on disk, text its
     /// encoding cannot hold. A merge with conflicts still open is not written
     /// blind either, and an untitled buffer has no file to go to. Returns a
-    /// line per file still unsaved; empty means everything is on disk.
-    pub(super) fn save_tabs_for_exit(&mut self, only: Option<usize>) -> Vec<String> {
+    /// line per file still unsaved, and the saves that extensions were asked for:
+    /// with neither, everything is on disk.
+    fn save_tabs_for_exit(&mut self, only: Option<usize>) -> (Vec<String>, Vec<(u64, PathBuf)>) {
         self.commit_notebook_edits(only);
         let cleanup = self.save_cleanup;
         let langs = &self.language_prefs;
@@ -3315,7 +3396,12 @@ impl App {
         // The saved text of each, for the language server's didSave (#854).
         let mut saved_texts: Vec<String> = Vec::new();
         let mut left: Vec<(Option<PathBuf>, String)> = Vec::new();
+        let mut cell_saves: Vec<CellSaveAsk> = Vec::new();
+        let mut asks: Vec<(u64, PathBuf)> = Vec::new();
+        let table_asks = &self.table_asks;
         let mut save = |ed: &mut Editor| {
+            // A cell still being typed into makes the tab unsaved only now.
+            ed.commit_cell();
             if !holds_unsaved(ed) {
                 return;
             }
@@ -3353,8 +3439,20 @@ impl App {
             }
             let outcome = if ed.hex.is_some() {
                 ed.hex_save(false)
+            } else if ed.sheet.as_ref().is_some_and(|s| s.program.is_some()) {
+                match cells_to_save(table_asks, ed, false, false) {
+                    CellSave::Refused(outcome) => outcome,
+                    CellSave::Saving(id) => {
+                        asks.push((id, path));
+                        return;
+                    }
+                    CellSave::Ask(ask) => {
+                        cell_saves.push(*ask);
+                        return;
+                    }
+                }
             } else if ed.sheet.is_some() {
-                ed.sheet_save(false, false)
+                ed.sheet_save(false)
             } else {
                 ed.save_cleanup = save_cleanup_in(langs, cleanup, editor_scope_id(ed));
                 ed.save_to_disk()
@@ -3365,7 +3463,6 @@ impl App {
                     saved_texts.push(ed.document_text());
                     return;
                 }
-                // A workbook save that held formula cells back names them.
                 Ok(SaveOutcome::Saved) => ed.status.clone(),
                 Ok(SaveOutcome::DiskConflict) => String::from("changed on disk"),
                 Ok(SaveOutcome::EncodingLoss) => {
@@ -3405,12 +3502,18 @@ impl App {
         for (path, seats, described) in saved {
             self.record_history_snapshot_of(&path, seats, described);
         }
-        left.into_iter()
-            .map(|(path, why)| match path {
-                Some(p) => format!("{} ({why})", self.status_path(&p)),
-                None => format!("untitled ({why})"),
-            })
-            .collect()
+        for ask in cell_saves {
+            let (id, path) = (ask.id, ask.path.clone());
+            match self.ask_to_save(ask) {
+                true => asks.push((id, path)),
+                false => left.push((Some(path), self.status.clone())),
+            }
+        }
+        let left = left.into_iter().map(|(path, why)| match path {
+            Some(p) => format!("{} ({why})", self.status_path(&p)),
+            None => format!("untitled ({why})"),
+        });
+        (left.collect(), asks)
     }
 
     /// File: Revert File (#1285): drop the active tab's unsaved edits for

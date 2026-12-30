@@ -209,13 +209,13 @@ regex-syntax = "0.8"
 # direct dep adds no new version to the lock.
 url = "2"
 csv = "1.4"
+# Reads workbooks for the spreadsheets program (#3095), which writes an xlsx's
+# edited cells by patching its XML through `zip` + `quick-xml`.
 calamine = "0.40"
-# xlsx WRITE path patches worksheet XML directly through `zip` + `quick-xml`
-# (see `sheet.rs`).
 # Decompression for the `Provision::Binary` LSP backend (lsp/install.rs):
 # release binaries ship as a single gzipped executable (taplo) or a zip with
 # sibling files (clangd). Both crates are already in the tree transitively
-# (flate2 via the png/gzip paths, zip via calamine), so promoting them to
+# (flate2 via the png/gzip paths, zip via the archive browser), so promoting them to
 # direct deps adds no new version to the lock. zip needs only `deflate` (the
 # standard GitHub-release compression); its heavier default codecs are dropped.
 flate2 = "1"
@@ -233,7 +233,7 @@ bzip2 = "0.6"
 # one on demand (tar/tar.gz/tgz); zip rides the existing zip crate.
 # 0.4.46 verified current on crates.io 2026-08-18.
 tar = "0.4"
-# XML pull parsing for xlsx saves, and the documents program (#181): walk
+# XML pull parsing for the spreadsheets and documents programs (#181): walk
 # word/document.xml / content.xml paragraph runs.
 quick-xml = "0.41"
 # OLE compound files for the Word 97-2003 `.doc` preview (#1979): a `.doc`

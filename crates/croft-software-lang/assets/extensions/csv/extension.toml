@@ -1,8 +1,8 @@
-# Bundled croft extension: CSV / spreadsheet viewer.
+# Bundled croft extension: CSV viewer.
 # Built-in feature; rendering stays native (src/sheet.rs). Disabling gates the
-# .csv/.tsv/.xlsx open dispatch so the file opens as plain text instead.
+# .csv/.tsv open dispatch so the file opens as plain text instead.
 id = "csv"
 name = "CSV Viewer"
-description = "Render CSV, TSV, and spreadsheet files as a grid."
+description = "Render CSV and TSV files as a grid."
 builtin = true
 api_version = 1

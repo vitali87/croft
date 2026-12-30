@@ -939,13 +939,13 @@ Image tabs (`.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.ico`, `.tif`, `.
 
 **Spreadsheet (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.xlsb`, `.ods`)**
 
-CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd+S to confirm its overwrite. xls/ods/xlsb are read-only, and row/column structure commands are CSV/TSV only.
+CSV and TSV files open in croft itself. Workbooks need the Spreadsheets extension, which croft offers when you open one, and show 500 rows a page. CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd+S to confirm its overwrite. xls/ods/xlsb are read-only, and row/column structure commands are CSV/TSV only.
 
 | Keys | Action |
 |------|--------|
 | `↑` / `↓` / `←` / `→` | Move the cell cursor (viewport follows) |
 | `PageUp` / `PageDown` | Move a full viewport vertically |
-| `Home` / `End` | First / last column; with `Cmd`/`Ctrl` also first / last row (in an extension's table, such as a SQLite file's, of the whole table) |
+| `Home` / `End` | First / last column; with `Cmd`/`Ctrl` also first / last row (in an extension's table, such as a worksheet or a SQLite file's, of the whole table) |
 | Type a character | Start editing the cell, replacing its value |
 | `Enter` / `F2` | Edit the cell in place (caret at the end) |
 | `Enter` (while editing) | Commit and move down; `Tab` commits and moves right; `Esc` cancels |
@@ -958,9 +958,11 @@ CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd
 | Wheel down / up over the grid | Pan three rows |
 | `Tab` / `Shift+Tab` | Switch worksheet (multi-sheet workbooks) or table (SQLite databases, which the SQLite extension shows read-only in this grid) |
 
-* `Cmd+S` in a sheet: after an external change it refuses once and the next `Cmd+S` overwrites. To replace your own read-only xlsx, press Save again when prompted. This preserves the permissions. Save All cannot confirm. An xlsx formula cell is held back separately; the `Cmd+S` after its refusal replaces the formula. TSV is never quoted.
+* `Cmd+S` in a sheet: after an external change it refuses once and the next `Cmd+S` overwrites. To replace your own read-only xlsx, press Save again when prompted. This preserves the permissions. Save All cannot confirm. An xlsx edit that replaces a formula is refused once, with the others beside it; the next `Cmd+S` replaces the formula. TSV is never quoted.
 
 * xlsx edits preserve styles, widths and untouched formulas. A changed or added CSV row is quoted as the file is: every field, every field but numbers, or only cells that need it.
+
+* In a workbook, undo reaches back to the last save or turned page.
 
 * SQLite files need the SQLite extension; croft offers it when you open one. `Cmd`/`Ctrl`+`Home` / `End` load the table's first or last 500-row page.
 

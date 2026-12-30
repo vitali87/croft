@@ -77,8 +77,8 @@ pub use disk::SaveCleanup;
 pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
-pub use disk::write_protection;
 use disk::*;
+pub use disk::{WORKBOOKS, WriteProtection, write_protection};
 pub use gutter::GitMark;
 pub use gutter::LineBlame;
 pub use gutter::LineNumbers;
@@ -1185,7 +1185,7 @@ pub struct Editor {
     /// Cancellable post-frame job for extra header reads, optional stream
     /// metadata and the video poster (#1111, #1590).
     pub(super) media_probe: Option<crate::jobs::Job<(PathBuf, Option<crate::media::MediaInfo>)>>,
-    /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
+    /// The grid of a `.csv` or `.tsv` file, or of an extension's tables.
     /// Mutually exclusive with `image` and the text path; none of the
     /// editor's text fields are populated when this is `Some`.
     pub sheet: Option<crate::sheet::SheetView>,

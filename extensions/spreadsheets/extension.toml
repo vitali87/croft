@@ -1,12 +1,12 @@
-# Spreadsheets as tables. The .xlt ones are to read only. croft opens .xlsx, .xls, .ods and .csv
-# itself for now (#3095); until that leaves the core, this offers the other
-# names a workbook goes by.
+# Workbooks as tables; xlsx and its kind can be edited. croft asks this extension
+# about every .xlsx, .xls, .xlsb and .ods, and any other file that is a workbook
+# inside (#3095), whether or not it is here yet, and offers to add it.
 id = "spreadsheets"
 name = "Spreadsheets"
-version = "0.1.0"
-description = "Browse and edit Excel templates and workbooks with macros, a page at a time"
+version = "0.2.0"
+description = "Browse and edit Excel workbooks, and read xls, xlsb and OpenDocument ones"
 api_version = 2
 
 [runtime]
 program = "bin/spreadsheet_tables"
-tables = ["xlam", "xlsm", "xlt", "xltm", "xltx"]
+tables = ["ods", "xlam", "xls", "xlsb", "xlsm", "xlsx", "xlt", "xltm", "xltx"]

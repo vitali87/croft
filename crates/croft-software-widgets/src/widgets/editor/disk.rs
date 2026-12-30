@@ -69,10 +69,11 @@ pub enum SaveOutcome {
 /// What a save of a scratch tab (#951) says instead of writing.
 pub const SCRATCH_SAVE_REFUSAL: &str = "This tab isn't a file: use File: Save As… to keep a copy";
 
-/// The extensions' viewers (#3095) that show SQLite files, and Word and
-/// OpenDocument texts.
+/// The extensions' viewers (#3095) that show SQLite files, Word and OpenDocument
+/// texts, and workbooks.
 const SQLITE: &str = "sqlite/tables";
 const DOCUMENTS: &str = "documents/documents";
+pub const WORKBOOKS: &str = "spreadsheets/tables";
 
 /// Why a file refuses this user's writes (#1379).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,18 +279,20 @@ impl Editor {
             if media_ext && self.open_media_preview(path).is_ok() {
                 return Ok(());
             }
-            // Word and OpenDocument texts (#181) by their name, as their bytes
-            // only tell a zip or a compound file: a `.doc` that is a web page
-            // or plain text opens as that.
-            let is_text = ["docx", "odt", "doc"]
-                .iter()
-                .any(|e| ext.eq_ignore_ascii_case(e));
-            if is_text
+            // Office files (#181) by their name, as their bytes only tell a zip
+            // or a compound file: a `.doc` or `.xls` that is a web page or plain
+            // text opens as that.
+            let viewer = match ext.to_ascii_lowercase().as_str() {
+                "docx" | "odt" | "doc" => Some(DOCUMENTS),
+                "xlsx" | "xls" | "xlsb" | "ods" => Some(WORKBOOKS),
+                _ => None,
+            };
+            if let Some(viewer) = viewer
                 && read_file_head(path).is_ok_and(|head| {
                     head.starts_with(b"PK\x03\x04") || head.starts_with(b"\xD0\xCF\x11\xE0")
                 })
             {
-                return self.open_for_extension(path, DOCUMENTS);
+                return self.open_for_extension(path, viewer);
             }
             // A corrupt archive falls through to content routing and,
             // ultimately, the hex fallback.
@@ -337,20 +340,13 @@ impl Editor {
                 {
                     return Ok(());
                 }
-                // Same fall-through for a workbook/CSV that does not parse
-                // as its extension claims (#174). Binary workbooks keep their
-                // size refusal (#188 review); plain-text CSV/TSV files over
-                // the 25 MB grid cap fall through to the text editor with an
-                // explicit notice (#1003), still bounded by the 50 MB text cap.
+                // Same fall-through for a CSV that does not parse as its
+                // extension claims (#174). One over the 25 MB grid cap falls
+                // through to the text editor with an explicit notice (#1003),
+                // still bounded by the 50 MB text cap.
                 match self.open_sheet(path) {
                     Err(e) if refusal(&e) == Some(Refusal::NotItsFormat) => {}
-                    Err(e)
-                        if refusal(&e) == Some(Refusal::PastCap)
-                            && matches!(
-                                crate::sheet::sheet_kind_from_ext(ext),
-                                Some(crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv)
-                            ) =>
-                    {
+                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
                         let kind_label = if ext.eq_ignore_ascii_case("tsv") {
                             "TSV"
                         } else {
@@ -457,21 +453,10 @@ impl Editor {
                     return Ok(());
                 }
             }
-            // A zip container is an xlsx candidate (the only zip-backed
-            // format croft renders today); a plain archive fails the
-            // parse and falls through. Only the `.xlsx` extension is
-            // excluded — that exact route already ran and failed above;
-            // a workbook wearing `.csv` (or any other sheet extension)
-            // failed a DIFFERENT parser, so the xlsx retry is genuinely
-            // new information (#188 review).
+            // A workbook under another name goes to its extension too.
             Some(crate::magic::Magic::Zip) => {
-                if !ext.eq_ignore_ascii_case("xlsx")
-                    && self.csv_viewer_enabled
-                    && let Ok(view) =
-                        crate::sheet::open_sheet_with_kind(path, crate::sheet::SheetKind::Xlsx)
-                {
-                    self.install_sheet_view(path, view);
-                    return Ok(());
+                if crate::sheet::is_workbook(path) {
+                    return self.open_for_extension(path, WORKBOOKS);
                 }
                 // Not a workbook: browse it as the archive it is (#179).
                 match self.open_archive(path, crate::archive::ArchiveKind::Zip) {

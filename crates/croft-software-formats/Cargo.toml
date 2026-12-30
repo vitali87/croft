@@ -15,7 +15,6 @@ croft-software-core = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 bzip2 = { workspace = true }
-calamine = { workspace = true }
 color_quant = { workspace = true }
 crossterm = { workspace = true }
 csv = { workspace = true }
@@ -25,7 +24,6 @@ image = { workspace = true }
 libc = { workspace = true }
 lzma-rs = { workspace = true }
 plist = { workspace = true }
-quick-xml = { workspace = true }
 ratatui = { workspace = true }
 regex = { workspace = true }
 regex-syntax = { workspace = true }
@@ -46,10 +44,12 @@ url = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
+calamine = { workspace = true }
 cfb = { workspace = true }
 croft-software-lang = { workspace = true, features = ["test-hooks"] }
 croft-software-core = { workspace = true, features = ["test-hooks"] }
 pretty_assertions = { workspace = true }
+quick-xml = { workspace = true }
 rusqlite = { workspace = true }
 
 # The programs of extensions that have tests of their own (#3095).
@@ -59,4 +59,8 @@ test = true
 
 [[example]]
 name = "word_document"
+test = true
+
+[[example]]
+name = "spreadsheet_tables"
 test = true

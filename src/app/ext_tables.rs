@@ -23,9 +23,11 @@ use crate::jobs::{Job, Poll, Start};
 use crate::lsp::manager::DiagnosticSeverity;
 use crate::markdown::{PictureFolder, ViewProgram};
 use crate::mcp::registry::{CHECKER, COLORER, ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
-use crate::session_state::{OpenTabState, SheetCellEdit};
+use crate::session_state::OpenTabState;
 use crate::sheet::{ConfirmSave, SheetKind, SheetView, StagedFile, TableProgram};
-use crate::widgets::editor::{Editor, EditorTabs, SaveOutcome, write_protection};
+use crate::widgets::editor::{
+    Editor, EditorTabs, SaveOutcome, WORKBOOKS, WriteProtection, write_protection,
+};
 
 /// The most problems of one file that croft lists.
 const MAX_PROBLEMS: usize = 10_000;
@@ -93,9 +95,10 @@ enum Want {
 /// that program shows the table again.
 pub(super) struct UnopenedTables {
     path: PathBuf,
-    /// The viewer they were edited in, `<extension id>/<viewer id>`.
+    /// The viewer to show them in, `<extension id>/<viewer id>`.
     key: String,
-    cells: Vec<SheetCellEdit>,
+    /// The tab as it was kept.
+    tab: OpenTabState,
     /// The file as it was then.
     stamp: Option<(SystemTime, u64)>,
     /// Where they are kept meanwhile.
@@ -298,6 +301,100 @@ impl NodeTo {
             }
         }
     }
+}
+
+/// What saving the cells of a tab comes to.
+pub(super) enum CellSave {
+    Refused(anyhow::Result<SaveOutcome>),
+    /// This question is out for it already.
+    Saving(u64),
+    /// To be asked with [`App::ask_to_save`]; the tab waits for the answer.
+    Ask(Box<CellSaveAsk>),
+}
+
+pub(super) struct CellSaveAsk {
+    pub(super) id: u64,
+    pub(super) path: PathBuf,
+    key: String,
+    approval: String,
+    want: Want,
+    /// The question the tab waited for until now.
+    before: Option<u64>,
+}
+
+/// Prepare saving the unsaved cells of `tab`, which a program shows, `asks` being
+/// the questions that are out.
+pub(super) fn cells_to_save(
+    asks: &[TableAsk],
+    tab: &mut Editor,
+    force: bool,
+    direct: bool,
+) -> CellSave {
+    let refuse = |why: &str| CellSave::Refused(Err(anyhow::anyhow!("{why}")));
+    let Some(path) = tab.path.clone() else {
+        return refuse("no file to save to");
+    };
+    let changed = tab.disk_changed_externally();
+    let stamp = Editor::disk_stamp_with_wal(&path, true);
+    let protection = write_protection(&path);
+    let overwrite = direct && tab.overwrite_protected_armed;
+    let Some(view) = tab.sheet.as_mut() else {
+        return refuse("not a table");
+    };
+    let cells = view.table_edits();
+    let Some(program) = view.program.as_mut() else {
+        return refuse("no program shows it");
+    };
+    let saving = |a: &&TableAsk| Some(a.id) == program.waiting;
+    if let Some(ask) = asks.iter().find(saving)
+        && matches!(ask.want, Want::Save { .. })
+    {
+        return CellSave::Saving(ask.id);
+    }
+    if (changed || program.behind || program.stale) && !force {
+        tab.disk_conflict = true;
+        return CellSave::Refused(Ok(SaveOutcome::DiskConflict));
+    }
+    match protection {
+        Some(WriteProtection::Owned) if !overwrite => {
+            return CellSave::Refused(Ok(SaveOutcome::WriteProtected));
+        }
+        Some(WriteProtection::NotOwned) => return refuse("it is another user's to write"),
+        _ => {}
+    }
+    let confirm = ConfirmSave { cells, stamp };
+    let confirmed = direct && program.confirm.as_ref() == Some(&confirm);
+    let id = next_id();
+    CellSave::Ask(Box::new(CellSaveAsk {
+        id,
+        path,
+        key: program.key.clone(),
+        approval: program.approval.clone(),
+        want: Want::Save {
+            cells: confirm.cells,
+            confirmed,
+            direct,
+        },
+        before: program.waiting.replace(id),
+    }))
+}
+
+/// Whether `table` of `view` has the cell at `row` and `column`, as far as its
+/// program says how large it is.
+fn holds_cell(view: &SheetView, table: &str, row: usize, column: usize) -> bool {
+    let Some(at) = (view.table_pages.iter()).position(|(name, _)| name == table) else {
+        return false;
+    };
+    let size = (view.program.as_ref()).and_then(|p| *p.sizes.get(at)?);
+    size.is_none_or(|(rows, columns)| row < rows && column < columns)
+}
+
+/// Where `table` of `view` starts in the file; `None` for one that is not there,
+/// or whose program does not say, as that of the spreadsheets extension before
+/// 0.2.0 does not.
+fn start_of(view: &SheetView, table: &str) -> Option<(usize, usize)> {
+    let at = (view.table_pages.iter()).position(|(name, _)| name == table)?;
+    view.program.as_ref()?.starts.get(at).copied().flatten()
 }
 
 fn next_id() -> u64 {
@@ -545,39 +642,30 @@ impl App {
         direct: bool,
     ) -> Option<anyhow::Result<SaveOutcome>> {
         let path = self.editor.path.clone()?;
-        let changed = self.editor.disk_changed_externally();
-        let stamp = Editor::disk_stamp_with_wal(&path, true);
-        let view = self.editor.sheet.as_mut()?;
-        let cells = view.table_edits();
-        let program = view.program.as_mut()?;
-        let waiting = program.waiting;
-        let saving = |a: &TableAsk| Some(a.id) == waiting && matches!(a.want, Want::Save { .. });
-        if self.table_asks.iter().any(saving) {
-            self.status = format!("{}: still saving", self.status_path(&path));
-            return None;
+        match cells_to_save(&self.table_asks, &mut self.editor, force, direct) {
+            CellSave::Refused(why) => return Some(why),
+            CellSave::Saving(_) => {
+                self.status = format!("{}: still saving", self.status_path(&path));
+            }
+            CellSave::Ask(ask) => {
+                self.status = format!("Saving {}\u{2026}", self.status_path(&path));
+                self.ask_to_save(*ask);
+            }
         }
-        if (changed || program.behind || program.stale) && !force {
-            self.editor.disk_conflict = true;
-            return Some(Ok(SaveOutcome::DiskConflict));
-        }
-        if write_protection(&path).is_some() {
-            let name = self.status_path(&path);
-            return Some(Err(anyhow::anyhow!("{name} is write-protected")));
-        }
-        let confirm = ConfirmSave { cells, stamp };
-        let confirmed = direct && program.confirm.as_ref() == Some(&confirm);
-        let want = Want::Save {
-            cells: confirm.cells,
-            confirmed,
-            direct,
-        };
-        let id = next_id();
-        let before = program.waiting.replace(id);
-        let (key, approval) = (program.key.clone(), program.approval.clone());
-        self.table_asks.retain(|a| Some(a.id) != before);
-        self.status = format!("Saving {}\u{2026}", self.status_path(&path));
-        self.ask_viewer(&key, &path, want, id, &approval);
         None
+    }
+
+    /// Ask the program for a save that [`cells_to_save`] prepared. False when it
+    /// was not asked; the status says why.
+    pub(super) fn ask_to_save(&mut self, ask: CellSaveAsk) -> bool {
+        self.table_asks.retain(|a| Some(a.id) != ask.before);
+        self.ask_viewer(&ask.key, &ask.path, ask.want, ask.id, &ask.approval);
+        self.is_asked(ask.id)
+    }
+
+    /// Whether the program still has to answer question `id`.
+    pub(super) fn is_asked(&self, id: u64) -> bool {
+        self.table_asks.iter().any(|a| a.id == id)
     }
 
     /// Put the file with the cells that `ask` was to save in its place.
@@ -598,6 +686,7 @@ impl App {
         file.put()?;
         tab.set_disk_stamp(Editor::disk_stamp_with_wal(path, true));
         tab.disk_conflict = false;
+        tab.overwrite_protected_armed = false;
         let Some(view) = tab.sheet.as_mut() else {
             return Ok(());
         };
@@ -633,7 +722,17 @@ impl App {
         tab: &OpenTabState,
         stamp: Option<(SystemTime, u64)>,
     ) -> bool {
-        let (Some(path), Some(key)) = (&tab.path, &tab.table_viewer) else {
+        let of_workbook = tab.dirty
+            && !tab.sheet_cells.is_empty()
+            && tab.workbook_coordinates
+            && tab.sheet_formulas.is_empty();
+        let key = match &tab.table_viewer {
+            Some(key) => key.clone(),
+            // From a croft that read workbooks itself.
+            None if of_workbook => String::from(WORKBOOKS),
+            None => return false,
+        };
+        let Some(path) = &tab.path else {
             return false;
         };
         let Some(backup) = self.hold_unrestored(vec![(tab.clone(), stamp)]) else {
@@ -641,8 +740,8 @@ impl App {
         };
         self.unopened_tables.push(UnopenedTables {
             path: path.clone(),
-            key: key.clone(),
-            cells: tab.sheet_cells.clone(),
+            key,
+            tab: tab.clone(),
             stamp,
             backup,
             asked: false,
@@ -671,6 +770,8 @@ impl App {
             match viewer {
                 Some(viewer) => self.open_with_program(&viewer, &path),
                 None => {
+                    // Its tab offers the extension, if that is on offer.
+                    let _ = self.editor.open_pinned(&path);
                     let name = self.status_path(&path);
                     self.status = format!("{name} has unsaved cells that need {key} to show them");
                 }
@@ -688,18 +789,57 @@ impl App {
             return;
         };
         let waited = self.unopened_tables.remove(at);
-        let cells = waited.cells.into_iter();
-        view.restore_table_edits(cells.map(|(table, row, column, value)| EditedCell {
-            table,
-            row,
-            column,
-            value,
-        }));
-        self.editor.mark_dirty();
+        let mut tab = waited.tab;
+        let cells = std::mem::take(&mut tab.sheet_cells);
+        let mut back = Vec::new();
+        for (table, row, column, value) in cells {
+            // croft used to count a workbook's cells from the file's first.
+            let start = match tab.table_viewer {
+                Some(_) => Some((0, 0)),
+                None => start_of(view, &table),
+            };
+            let place = start.and_then(|s| Some((row.checked_sub(s.0)?, column.checked_sub(s.1)?)));
+            // The table may have shrunk since: one cell too many, and the program
+            // would refuse to save any.
+            match place.filter(|(row, column)| holds_cell(view, &table, *row, *column)) {
+                Some((row, column)) => back.push(EditedCell {
+                    table,
+                    row,
+                    column,
+                    value,
+                }),
+                None => tab.sheet_cells.push((table, row, column, value)),
+            }
+        }
+        let untold = tab.table_viewer.is_none()
+            && (tab.sheet_cells.iter()).any(|(table, ..)| {
+                view.table_pages.iter().any(|(name, _)| name == table)
+                    && start_of(view, table).is_none()
+            });
+        if !back.is_empty() {
+            view.restore_table_edits(back);
+            self.editor.mark_dirty();
+        }
         self.status = format!(
             "{}: restored its unsaved cells",
             self.status_path(&ask.path)
         );
+        if !tab.sheet_cells.is_empty() {
+            let lost = tab.sheet_cells.len();
+            if self.hold_unrestored(vec![(tab, waited.stamp)]).is_none() {
+                self.status = String::from("Could not keep the unsaved cells it has no place for");
+                return;
+            }
+            let why = if untold {
+                "need a newer version of the extension"
+            } else {
+                "have no place in it now"
+            };
+            self.status = format!(
+                "{}: {lost} of its unsaved cells {why}; they are kept",
+                self.status_path(&ask.path)
+            );
+        }
         if waited.stamp.is_some() && waited.stamp != self.editor.disk_stamp() {
             // Its save asks before it overwrites the change.
             self.editor.set_disk_stamp(waited.stamp);
@@ -866,8 +1006,19 @@ impl App {
         }
         let answered = !answers.is_empty();
         for (ask, answer) in answers {
+            let mut unsaved = match &answer {
+                Ok(Got::Confirm(why)) => Some(format!(
+                    "{} Save it on its own to confirm",
+                    printable(why, 300)
+                )),
+                _ => None,
+            };
             if let Err(why) = answer.and_then(|got| self.land_answer(&ask, got)) {
                 self.status = format!("{}: {why}", self.status_path(&ask.path));
+                unsaved = Some(why);
+            }
+            if let Some(why) = unsaved {
+                self.note_failed_exit_save(ask.id, &why);
             }
         }
         self.ask_about_changed_files();
@@ -877,6 +1028,7 @@ impl App {
             self.show_extension_states();
         }
         self.read_table_in_front();
+        self.exit_once_saved();
         // No program starts before the first frame.
         let seen_to = !self.coloring_due && self.see_to_wanted_viewer();
         changed || seen_to

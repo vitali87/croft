@@ -166,7 +166,7 @@ fn a_program_opens_a_file_as_pages_in_the_grid() {
     let (_, rows, at) = press(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
     assert_eq!((rows, at), (vec!["one".into(), "two".into()], (0, 0)));
 
-    assert!(app.editor.sheet_save(false, true).is_err(), "read-only");
+    assert!(app.editor.sheet_save(false).is_err(), "read-only");
 }
 
 /// A change on disk is read again by the program, the reader kept in place;
@@ -1135,6 +1135,79 @@ fn a_program_can_have_a_save_confirmed() {
     assert!(!app.editor.dirty);
 }
 
+/// Saving from the question that closing a tab or quitting asks goes through the
+/// program too, and the tab or croft stays until its cells are in the file.
+#[test]
+fn closing_or_quitting_waits_for_the_program_to_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    let wait = tmp.path().join("data.tbl.wait");
+    let read = || std::fs::read_to_string(&file).unwrap();
+    open(&mut app, &file);
+    settle(&mut app);
+
+    type_cell(&mut app, "=sum");
+    app.request_close_tab(0);
+    app.answer_unsaved(true);
+    settle(&mut app);
+    assert!(app.editor.sheet.is_some() && app.editor.dirty);
+    let why = "Did not close: still unsaved - data.tbl (That is a sum.";
+    assert!(app.status.starts_with(why), "{}", app.status);
+
+    std::fs::write(&wait, "").unwrap();
+    select_row(&mut app, 0);
+    type_cell(&mut app, "ONE");
+    app.request_close_tab(0);
+    app.answer_unsaved(true);
+    assert!(app.status.contains("Saving data.tbl"), "{}", app.status);
+    app.drain_table_asks();
+    assert!(app.editor.sheet.is_some(), "it is not saved yet");
+    // Typed meanwhile, without Enter, it is saved too before the tab goes.
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    std::fs::remove_file(&wait).unwrap();
+    settle(&mut app);
+    assert_eq!(read(), "ONE\n2\nthree\nfour\nfive\n");
+    assert!(app.editor.sheet.is_none() && !app.quit);
+    assert_eq!(app.status, "Saved and closed tab");
+
+    // Not the tab in front, and with a cell still being typed into.
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "1");
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.new_untitled_file();
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.answer_unsaved(true);
+    assert!(!app.quit);
+    settle(&mut app);
+    assert_eq!(read(), "1\n2\nthree\nfour\nfive\n");
+    assert!(app.quit);
+}
+
+/// A new question about unsaved changes takes the place of an exit that waits.
+#[test]
+fn an_exit_that_waits_for_a_save_can_be_called_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "ONE");
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.answer_unsaved(true);
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.cancel_unsaved();
+    settle(&mut app);
+    assert!(!app.quit && !app.editor.dirty, "{}", app.status);
+
+    // A program that is gone keeps croft open, and says why.
+    type_cell(&mut app, "TWO");
+    app.consented_manifests.clear();
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.answer_unsaved(true);
+    assert!(!app.quit && app.editor.dirty);
+    assert!(app.status.contains("not allowed"), "{}", app.status);
+}
+
 /// A cell edited while the save is under way stays unsaved.
 #[test]
 fn an_edit_during_a_save_is_kept() {
@@ -1338,13 +1411,27 @@ fn unsaved_cells_of_a_program_outlive_a_kill() {
         [cell(0, "ONE"), cell(2, "THREE"), cell(3, "x")]
     );
 
+    // Of a table that is gone since, whose cell stays kept.
+    let mut tab = tab;
+    let gone = (String::from("gone"), 0, 0, String::from("lost"));
+    tab.sheet_cells.push(gone.clone());
     let (mut next, _other, _) = app_with_program(tmp.path());
     next.hot_exit_dir = Some(kept.clone());
     assert!(next.wait_for_tables(&tab, backup.buffers[0].disk_stamp));
     settle(&mut next);
     settle(&mut next);
     assert!(next.editor.dirty);
-    assert!(next.status.contains("restored"), "{}", next.status);
+    let why = "1 of its unsaved cells have no place in it now; they are kept";
+    assert!(next.status.contains(why), "{}", next.status);
+    let left = crate::hot_exit::orphaned(&kept, next.workspace_root());
+    let left = left
+        .iter()
+        .filter(|at| !next.hot_exit_consumed.contains(at));
+    let left: Vec<_> = left
+        .map(|at| crate::hot_exit::Backup::load(at).unwrap())
+        .collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].buffers[0].tab.sheet_cells, [gone]);
     assert_eq!(shown(&next).1, ["ONE", "two"]);
     assert_eq!(next.hot_exit_consumed.len(), 1);
     // The second app wrote the file anew, so saving asks first.
@@ -1357,6 +1444,119 @@ fn unsaved_cells_of_a_program_outlive_a_kill() {
         std::fs::read_to_string(&file).unwrap(),
         "ONE\ntwo\nTHREE\nx\nfive\n"
     );
+}
+
+/// The cells of a workbook that a croft before 0.2.354 kept, by their place in
+/// the file, wait for the extension that reads it now. One without a place in the
+/// table stays kept.
+#[test]
+fn a_workbooks_unsaved_cells_outlive_the_move_to_its_extension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, scratch, _) = app_with_program(tmp.path());
+    let kept = scratch.path().join("hot-exit");
+    app.hot_exit_dir = Some(kept.clone());
+    let file = tmp.path().join("stock.xlsx");
+    std::fs::write(&file, "PK\x03\x04\none\ntwo\nthree\n").unwrap();
+    // As it was written then.
+    let mut tab: crate::session_state::OpenTabState = serde_json::from_value(serde_json::json!({
+        "path": file, "cursor_row": 0, "cursor_col": 0, "scroll": 0, "scroll_col": 0,
+        "dirty": true, "unsaved_text": null, "workbook_coordinates": true,
+        "sheet_cells": [["lines", 4, 2, "ONE"], ["lines", 1, 2, "above"], ["gone", 5, 2, "x"],
+            ["lines", 6, 2, "THREE"], ["lines", 7, 2, "below"], ["lines", 3, 4, "beside"]],
+    }))
+    .unwrap();
+    assert!(app.wait_for_tables(&tab, Editor::disk_stamp_with_wal(&file, true)));
+    app.coloring_due = false;
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty());
+    assert_eq!(app.editor.path.as_ref(), Some(&file));
+    assert!(app.editor.wanted_viewer.is_some(), "its tab asks for it");
+
+    // The table starts at the file's fourth row and third column, and has four rows
+    // on two pages now.
+    let starts = r#"\"name\":\"lines\",\"starts\":[3,2],\"size\":[4,2],"#;
+    let script = LINES
+        .replace(r#"\"name\":\"lines\","#, starts)
+        .replace("p\" \"$file\" |", "p\" \"$file\" | tr -dc 'a-zA-Z\\n' |");
+    assert!(script.contains("starts") && script.contains("tr -dc"));
+    add_program(&mut app, "spreadsheets", &script);
+    allow(&mut app, "spreadsheets");
+    app.refresh_extensions();
+    app.ask_wanted_viewer_again("spreadsheets");
+    app.drain_table_asks();
+    settle(&mut app);
+    assert!(app.editor.dirty, "{}", app.status);
+    assert_eq!(shown(&app).1[1], "ONE");
+    assert!(
+        app.status.contains("4 of its unsaved cells"),
+        "{}",
+        app.status
+    );
+    let left = crate::hot_exit::orphaned(&kept, app.workspace_root());
+    let left: Vec<_> = (left.iter())
+        .filter(|at| !app.hot_exit_consumed.contains(at))
+        .map(|at| crate::hot_exit::Backup::load(at).unwrap())
+        .collect();
+    tab.sheet_cells.remove(3);
+    tab.sheet_cells.remove(0);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].buffers[0].tab.sheet_cells, tab.sheet_cells);
+
+    // A program that does not say where its tables start gets none of them: they
+    // would land in other cells.
+    let script = script.replace(starts, r#"\"name\":\"lines\","#);
+    add_program(&mut app, "spreadsheets", &script);
+    allow(&mut app, "spreadsheets");
+    app.refresh_extensions();
+    app.editor = Default::default();
+    assert!(app.wait_for_tables(&tab, None));
+    app.drain_table_asks();
+    settle(&mut app);
+    assert!(app.editor.sheet.is_some() && !app.editor.dirty);
+    let why = "4 of its unsaved cells need a newer version of the extension; they are kept";
+    assert!(app.status.contains(why), "{}", app.status);
+
+    // A formula put back by an undo is nothing the program can write.
+    let formula = crate::session_state::SavedFormula {
+        attrs: Vec::new(),
+        text: String::from("A1*2"),
+    };
+    tab.sheet_formulas = vec![(String::from("lines"), 1, 2, formula)];
+    assert!(!app.wait_for_tables(&tab, None));
+}
+
+/// A read-only file is saved when the reader has said yes to that, for the cells
+/// they had edited then, and stays read-only.
+#[cfg(unix)]
+#[test]
+fn a_write_protected_table_is_saved_once_confirmed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    open(&mut app, &file);
+    settle(&mut app);
+    assert!(app.editor.write_protected);
+    let refused = |app: &mut App| {
+        app.save();
+        assert!(app.table_asks.is_empty());
+        assert!(app.status.contains("write-protected"), "{}", app.status);
+        assert!(app.editor.dirty);
+    };
+    type_cell(&mut app, "ONE");
+    // Save All neither asks for consent nor uses it.
+    app.save_all();
+    assert!(!app.editor.overwrite_protected_armed);
+    refused(&mut app);
+    type_cell(&mut app, "TWO");
+    refused(&mut app);
+    app.save();
+    settle(&mut app);
+    assert!(!app.editor.dirty && !app.editor.overwrite_protected_armed);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(saved, "ONE\nTWO\nthree\nfour\nfive\n");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o444);
 }
 
 /// An app whose folder has a SQLite file with the rows `one`, `two` and `three`,

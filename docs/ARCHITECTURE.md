@@ -2,9 +2,9 @@
 
 Notes for maintainers and developers. For what croft does and how to use it, see the [README](../README.md); for the keyboard surface see [KEYBINDINGS.md](KEYBINDINGS.md).
 
-croft is built on [ratatui](https://ratatui.rs/) + [crossterm](https://github.com/crossterm-rs/crossterm), with [portable-pty](https://docs.rs/portable-pty/) for the embedded shell, [alacritty_terminal](https://docs.rs/alacritty_terminal/) for terminal-state parsing, [tree-sitter](https://tree-sitter.github.io/tree-sitter/) for incremental syntax highlighting, [calamine](https://docs.rs/calamine/) for spreadsheet parsing, and an inline-image protocol (iTerm2 OSC 1337, the Kitty graphics protocol on Ghostty / kitty, or DEC sixel on terminals whose DA1 reply advertises it) for image / PDF previews.
+croft is built on [ratatui](https://ratatui.rs/) + [crossterm](https://github.com/crossterm-rs/crossterm), with [portable-pty](https://docs.rs/portable-pty/) for the embedded shell, [alacritty_terminal](https://docs.rs/alacritty_terminal/) for terminal-state parsing, [tree-sitter](https://tree-sitter.github.io/tree-sitter/) for incremental syntax highlighting, and an inline-image protocol (iTerm2 OSC 1337, the Kitty graphics protocol on Ghostty / kitty, or DEC sixel on terminals whose DA1 reply advertises it) for image / PDF previews.
 
-Spreadsheets are editable, not just previewed. CSV and TSV grids get a cell cursor and an in-grid editor over `SheetData`, structure ops, and a save path that serialises with the source delimiter; `sheet.rs` holds the model, the app the keys, and the editor the paint plus the frame-truth grid layout for mouse hit-tests. xlsx cell edits track `(sheet, row, col)` touches and save through `umya-spreadsheet`, with calamine staying the read side. The used-range ORIGIN maps grid cells to absolute sheet coordinates, numbers write as numbers, and formula cells are held back until a second forced save consents.
+Spreadsheets are editable, not just previewed. CSV and TSV grids get a cell cursor and an in-grid editor over `SheetData`, structure ops, and a save path that serialises with the source delimiter; `sheet.rs` holds the model, the app the keys, and the editor the paint plus the frame-truth grid layout for mouse hit-tests. Workbooks are read and written by the program of the `spreadsheets` extension (#3095, see spreadsheet_tables/workbook.rs), which gets the edited cells by their place in its tables.
 
 ## How the embedded terminal works
 
@@ -179,7 +179,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── runners.rs       the Testing view, Tasks (Run Task, the build task, task inputs, problem matchers), runnable Markdown blocks, notebooks and kernels, Fleet, Live Run and .http requests
     ├── saved_marks.rs   per-workspace bookmark, breakpoint and watch persistence, idle writes and workspace changes (#1049)
     ├── task_chains.rs   prepare task commands from one editor snapshot, run dependencies in named panes and release waiting builds or debug launches on success
-    ├── save_restore.rs  saving (save all, auto save, format on save, sudo save, encoding loss, explicit confirmation for protected workbooks), unsaved prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the launch file
+    ├── save_restore.rs  saving (save all, auto save, format on save, sudo save, encoding loss, explicit confirmation for protected files), unsaved prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the launch file
     ├── scm.rs           Source Control: the panel and its keys, background git and its log, commits, push, pull and sync, stash, branches and pickers, hunks, mapping selected diff lines to Git, permalinks, the commit graph, its dialogs, change gutters and inline blame
     ├── screencast.rs    Screencast Mode (Ctrl+Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
     ├── search.rs        the Search view and Replace All, Search Editor tabs, the find/replace bar (including patch gutters, diffs and logs), Quick Open, and Switch Header/Source
@@ -296,6 +296,8 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       └── workspace.rs          the workspace's root-folder set: `WorkspaceRoots` (ordered, never empty) with `primary`/`owning_root`/`replace_primary`, persisted per primary root, plus `.code-workspace` parsing
 ├── croft-software-formats/  document, spreadsheet, archive, media, SVG, inline-image, and utility format engines (Layer 1)
 │   ├── examples/
+│   │   ├── spreadsheet_tables/
+│   │   │   └── workbook.rs       the workbooks of the `spreadsheets` extension's program: xlsx, xlsb, xls and ods read with calamine within cell and formula budgets, and an xlsx's edited cells written by patching its XML
 │   │   ├── sqlite_tables/
 │   │   │   └── database.rs       the SQLite reader of the `sqlite` extension's program: each table and view becomes a worksheet, rows read a page at a time with the true count beside them, opened `SQLITE_OPEN_READONLY` over bundled sqlite3 so a live database is never locked or mutated
 │   │   └── word_document/
@@ -332,10 +334,10 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── quick_select.rs       WezTerm-style quick-select pure core for the terminal pane (Ctrl+Shift+Space): a priority-ordered pattern set matched over soft-wrap-stitched logical lines, with home-row labels
 │       ├── review_ops.rs         the write side of review (#366): reply, resolve, submit a review, as `gh` jobs off the frame loop
 │       ├── review_threads.rs     GitHub review threads as the editor's comment boxes, behind "Review: Load PR Comments for This File"; distinguishes a thread's current `line` from `original_line`
-│       ├── sheet.rs             CSV / TSV / XLSX / XLS / XLSB / ODS parsing via the csv and calamine crates, delimiter detection and preservation of CSV records, BOM and Excel separator headers
+│       ├── sheet.rs             the grid of CSV and TSV files and of an extension's tables: parsing via the csv crate, delimiter detection and preservation of CSV records, BOM and Excel separator headers; knows an Excel workbook by the parts in its zip
 │       ├── sheet/
 │       │   ├── table_edits.rs   the unsaved cells of a table that an extension's program reads, kept while its other pages are shown (#3095)
-│       │   └── history.rs       per-tab undo and redo for grid edits and sorting, with per-cell save tracking in xlsx
+│       │   └── history.rs       per-tab undo and redo for grid edits and sorting, with per-cell save tracking in an extension's tables
 │       ├── startup_trace.rs      where a launch's time goes: each startup step's wall and CPU time, headed by when the terminal and login wrapper that started croft began, written to `~/.cache/croft/startup-trace.txt` once the first frame is up
 │       ├── svg.rs                SVG file-preview rasterisation: `usvg` parse plus resvg render into a PNG the standard image-overlay pipeline consumes; the vector render happens once per open, resizes refit the stored PNG, and a parse failure falls through to the XML source
 │       ├── terminal_session.rs   terminal session restore: pane order, per-pane cwd, names and active index persisted per workspace root in `~/.config/croft/terminal_sessions.json`
@@ -576,7 +578,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             │   ├── transforms.rs    text transforms: changing case, bumping the number at the caret, and transposing characters
             │   ├── typing.rs        typing and deleting: inserting and pasting text, overwrite mode, auto-closed pairs, quotes and tags, and what completion needs to know about the caret
             │   ├── undo.rs          undo and redo for text and spreadsheets: grid history, snapshots with shared text, undo groups and coalescing, the stack limits, and the history a closed tab keeps for when its file is opened again
-            │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet grids and those of an extension's tables (including edits, history across saves and the xlsx write-protection check), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
+            │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet grids and those of an extension's tables (including edits and history across saves), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
             │   ├── wrap.rs          soft wrap and comment boxes: global and per-language defaults, the Alt+Z tab override, the rows each line takes on screen, and drawing and clicking the comment boxes shown between lines
             ├── editor_find.rs        VS Code-style inline Find bar (`Cmd+F`) with match highlight, Enter/Shift+Enter walk, independent case/whole-word/regex controls, regex error messages and a Replace row (`Cmd+Opt+F`); Replace All runs through the same `split_for_highlight` as count and paint; the matching itself is `src/find.rs`
             ├── extensions.rs         Extensions sidebar widget: projects bundled and user manifests into a theme-aware list grouped under BUILT-IN/INSTALLED/AVAILABLE, with pill toggles, +Add, trash, a local filter box and clear/refresh; reports clicks back to App, which owns the state
@@ -1562,7 +1564,7 @@ Content-based format detection: a pure magic-byte signature table covering PNG, 
 
 **Second hint, not first.** It is consulted as the SECOND routing hint in `Editor::open`. The extension stays first, and sniffing decides when the extension gave no answer or lied — an image or sheet extension whose decode or parse fails falls through rather than failing the open.
 
-**Where sniffed types go.** Sniffed images and PDFs re-route to their viewers. A zip container gets one xlsx attempt through `open_sheet_with_kind`, which bypasses calamine's extension-resolved `open_workbook_auto`. Every failed attempt continues into the text/binary path, whose hex fallback guarantees the open never dead-ends.
+**Where sniffed types go.** Sniffed images and PDFs re-route to their viewers. A zip container with a workbook's parts in it goes to the `spreadsheets` extension (`is_workbook`), any other to the archive browser. Every failed attempt continues into the text/binary path, whose hex fallback guarantees the open never dead-ends.
 
 ### merge.rs
 
@@ -1966,6 +1968,16 @@ User snippets loaded from `~/.config/croft/snippets.json` in VS Code format: pre
 **Variables resolve at expansion, from whoever knows them.** `parse_body` takes a resolver: the editor answers for its buffer (`TM_FILENAME`, `TM_CURRENT_LINE`, `LINE_COMMENT`, …), the App for the workspace and clipboard (`RELATIVE_FILEPATH`, `CLIPBOARD`), and `clock_var` for the date, time and random ids. A known variable with no value inserts its default, and an unknown one becomes a placeholder numbered after the body's own stops, as in VS Code (#914).
 
 **Snippets also reach the completion popup.** Matching snippets are injected as `CompletionItem.is_snippet` and expanded on accept — the same path LSP snippet completions take.
+
+### spreadsheet_tables/workbook.rs
+
+How the program of the `spreadsheets` extension reads and writes workbooks. calamine reads the values, and quick-xml what it leaves out: an ODS's repeats before they expand, the result ranges of array formulas, number formats, and formulas with no cached result, which show as `=SUM(B3:B4)`.
+
+**A small file can ask for a huge grid.** Two values at opposite corners, a repeat attribute or a shared formula expand a few hundred bytes to gigabytes, so the extent is measured first and refused past 10 million cells, and formula text has a budget of its own (#1156).
+
+**A save patches, it does not rewrite.** Only the edited cells' XML changes; every other part of the zip is copied as it is. A formula cell is left alone until the reader confirms. Once a cell is written, every formula loses its cached result and the workbook is marked to recalculate, since croft cannot and an old total would read as current (#1125).
+
+**Where the table starts.** A table begins at the first used cell, not at A1. The program tells croft that place, which maps unsaved cells kept by a croft that read workbooks itself, by their place in the file, to rows of the table.
 
 ### sqlite_tables/database.rs
 

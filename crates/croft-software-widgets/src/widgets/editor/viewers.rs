@@ -1214,7 +1214,7 @@ pub(super) fn render_sheet(
                         .map(super::render::visible_control)
                         .collect::<String>()
                 })
-                .unwrap_or_else(|| crate::sheet::column_letters_pub(sheet.cur_col as u32 + 1));
+                .unwrap_or_else(|| crate::sheet::column_letters(sheet.cur_col as u32 + 1));
             let shown: String = head.chars().map(super::render::visible_control).collect();
             Some(format!("{col_name}: {shown}"))
         } else {
@@ -1745,8 +1745,8 @@ impl Editor {
     /// by extension.
     pub(super) fn install_sheet_view(&mut self, path: &Path, view: crate::sheet::SheetView) {
         self.become_viewer(path, Self::disk_stamp_with_wal(path, view.kind.paged()));
-        self.write_protected =
-            view.kind == crate::sheet::SheetKind::Xlsx && write_protection(path).is_some();
+        let editable = (view.program.as_ref()).is_some_and(|p| p.editable.contains(&true));
+        self.write_protected = editable && write_protection(path).is_some();
         self.overwrite_protected_armed = false;
         self.status = format!("Opened {} ({})", path.display(), view.kind.label());
         self.sheet = Some(view);
@@ -2192,243 +2192,48 @@ impl Editor {
         Ok(SaveOutcome::Saved)
     }
 
-    /// Save a CSV/TSV grid or patch an xlsx workbook. Only direct Save can
-    /// confirm a workbook warning, for the same edits and disk revision.
-    pub fn sheet_save(&mut self, force: bool, direct_save: bool) -> Result<SaveOutcome> {
+    /// Save a CSV/TSV grid.
+    pub fn sheet_save(&mut self, force: bool) -> Result<SaveOutcome> {
         let Some(path) = self.path.clone() else {
             anyhow::bail!("No file open");
         };
-        let Some(view) = self.sheet.as_ref() else {
+        let disk_changed = self.disk_changed_externally();
+        let Some(view) = self.sheet.as_mut() else {
             anyhow::bail!("Not a sheet tab");
         };
-        let delim = match view.kind {
-            crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv => Some(view.delim),
-            crate::sheet::SheetKind::Xlsx => None,
-            crate::sheet::SheetKind::Program => {
-                anyhow::bail!("Its extension saves it: save it on its own first")
-            }
-            _ => anyhow::bail!("This workbook format is read-only (xls/ods/xlsb)"),
-        };
-        let disk_changed = self.disk_changed_externally();
-        if delim.is_some() && !force && disk_changed {
+        if view.kind == crate::sheet::SheetKind::Program {
+            anyhow::bail!("Its extension saves it: save it on its own first");
+        }
+        if !force && disk_changed {
             self.disk_conflict = true;
             return Ok(SaveOutcome::DiskConflict);
         }
-        let view = self.sheet.as_mut().expect("checked above");
-        match delim {
-            Some(delim) => {
-                let data = match view.sheets.get(view.current_sheet) {
-                    Some(d) => d,
-                    None => anyhow::bail!("No worksheet"),
-                };
-                // The file's own line ending, read from its first line.
-                let original = std::fs::read(&path).unwrap_or_default();
-                let crlf = original
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .is_some_and(|i| i > 0 && original[i - 1] == b'\r');
-                // Unchanged rows go back as the file had them (#1375), keeping
-                // the detected delimiter, UTF-8 BOM, and Excel `sep=` line
-                // (#1003).
-                let bytes = crate::sheet::serialize_delimited_with_meta(
-                    data,
-                    delim,
-                    crlf,
-                    &original,
-                    view.has_utf8_bom,
-                    view.sep_header.as_deref(),
-                    view.kind == crate::sheet::SheetKind::Csv,
-                );
-                std::fs::write(&path, &bytes)
-                    .map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
-                view.cell_edits.clear();
-                self.status = format!("Saved {}", path.display());
-            }
-            None => {
-                // Disk changes, formula replacement and clearing manual
-                // results each require their own confirmation. Use the
-                // exact bytes about to be patched, even if the stamp was reused.
-                let stamp = Self::disk_stamp_of(&path);
-                let raw = std::fs::read(&path)?;
-                let revision = crate::sheet::workbook_revision(&raw);
-                if disk_changed
-                    || view.conflict_revision.is_some()
-                    || view.warning_revision.is_some_and(|old| old != revision)
-                {
-                    view.warning_revision = None;
-                    view.confirm_formulas = false;
-                    view.confirm_manual = false;
-                    if !(direct_save && force && view.conflict_revision == Some(revision)) {
-                        self.disk_conflict = true;
-                        view.conflict_revision = Some(revision);
-                        return Ok(SaveOutcome::DiskConflict);
-                    }
-                    view.conflict_revision = None;
-                    self.disk_stamp = stamp;
-                    self.disk_conflict = false;
-                }
-                // A sibling rename only needs directory access. Recheck the
-                // workbook itself even if it was writable when opened (#3118).
-                let protection = write_protection(&path);
-                self.write_protected = protection.is_some();
-                let confirmed = direct_save
-                    && self.overwrite_protected_armed
-                    && view.warning_revision == Some(revision);
-                if protection == Some(WriteProtection::NotOwned) {
-                    self.overwrite_protected_armed = false;
-                    anyhow::bail!(
-                        "Permission denied: cannot replace another user's read-only workbook"
-                    );
-                }
-                if protection == Some(WriteProtection::Owned) && !confirmed {
-                    self.overwrite_protected_armed = false;
-                    if direct_save {
-                        view.warning_revision = Some(revision);
-                    }
-                    return Ok(SaveOutcome::WriteProtected);
-                }
-                self.overwrite_protected_armed = confirmed && self.write_protected;
-                let overwrite_formulas = direct_save && view.confirm_formulas;
-                let allow_manual = direct_save && view.confirm_manual;
-                let report = match crate::sheet::save_xlsx_snapshot(
-                    &path,
-                    &view.sheets,
-                    &view.cell_edits,
-                    overwrite_formulas,
-                    allow_manual,
-                    &raw,
-                    &mut crate::sheet::FormulaBudget::new(),
-                ) {
-                    Ok(report) => report,
-                    Err(e) if e == crate::sheet::CONFIRM_MANUAL_RECALC => {
-                        view.confirm_manual = direct_save;
-                        view.confirm_formulas = overwrite_formulas;
-                        view.warning_revision = direct_save.then_some(revision);
-                        if direct_save {
-                            anyhow::bail!("{e} Save again to confirm.");
-                        }
-                        anyhow::bail!("{e} Save this workbook separately to confirm.");
-                    }
-                    Err(e) => anyhow::bail!("Workbook save failed: {e}"),
-                };
-                view.confirm_manual = false;
-                view.confirm_formulas = direct_save && !report.formula_skipped.is_empty();
-                view.warning_revision = view.confirm_formulas.then_some(report.revision);
-                if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
-                    view.cell_edits.clear();
-                    self.status = format!(
-                        "Saved {} ({} cell{})",
-                        path.display(),
-                        report.written,
-                        if report.written == 1 { "" } else { "s" }
-                    );
-                } else {
-                    // Keep ONLY the skipped formula cells pending.
-                    let names = &view.sheets;
-                    view.cell_edits.retain(|&(si, r, c)| {
-                        names.get(si).is_some_and(|d| {
-                            let address = format!(
-                                "{}!{}{}",
-                                d.name,
-                                crate::sheet::column_letters_pub(d.origin.1 + c as u32 + 1),
-                                d.origin.0 + r as u32 + 2
-                            );
-                            report.formula_skipped.contains(&address)
-                                || report.array_blocked.contains(&address)
-                        })
-                    });
-                    self.status = format!(
-                        "Saved {} cell{}; {} formula cell{} kept ({}) - Cmd+S again overwrites the formulas",
-                        report.written,
-                        if report.written == 1 { "" } else { "s" },
-                        report.formula_skipped.len(),
-                        if report.formula_skipped.len() == 1 {
-                            ""
-                        } else {
-                            "s"
-                        },
-                        report.formula_skipped.join(", ")
-                    );
-                }
-                if !report.array_blocked.is_empty() {
-                    self.status = format!(
-                        "Saved {} cells. Array or data table edits remain unsaved ({})",
-                        report.written,
-                        report.array_blocked.join(", ")
-                    );
-                    if !report.formula_skipped.is_empty() {
-                        self.status.push_str(&format!(
-                            ". Save again to replace formulas in {}",
-                            report.formula_skipped.join(", ")
-                        ));
-                    }
-                }
-                if report.manual_recalculation {
-                    self.status.push_str(" · Cached results cleared. Recalculate this manual workbook in your spreadsheet app.");
-                }
-                // The save dropped every formula's cached result (#1125):
-                // the grid shows those cells' formulas instead of totals
-                // that may no longer hold, header row included. A formula
-                // cell still holding a typed overwrite keeps it. One batch
-                // per sheet, so the columns are measured once.
-                let index: std::collections::HashMap<&str, usize> = view
-                    .sheets
-                    .iter()
-                    .enumerate()
-                    .map(|(si, s)| (s.name.as_str(), si))
-                    .collect();
-                let mut shown: std::collections::BTreeMap<usize, Vec<_>> = Default::default();
-                let mut skipped = Vec::new();
-                for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
-                    let Some(&si) = index.get(sheet_name.as_str()) else {
-                        continue;
-                    };
-                    let (top, left) = view.sheets[si].origin;
-                    // The header row is the file's row `top + 1`.
-                    let (Some(r), Some(c)) = (
-                        row_1based.checked_sub(top + 1).map(|v| v as usize),
-                        col_1based.checked_sub(left + 1).map(|v| v as usize),
-                    ) else {
-                        continue;
-                    };
-                    let row = r.checked_sub(1);
-                    if let Some(r) = row
-                        && view.cell_edits.contains(&(si, r, c))
-                    {
-                        skipped.push(((si, r, c), formula));
-                        continue;
-                    }
-                    let display = crate::sheet::formula_display(formula);
-                    shown.entry(si).or_default().push((row, c, display));
-                }
-                let mut overwritten = Vec::new();
-                for (sheet_name, row_1based, col_1based, formula) in report.overwritten_formulas {
-                    let Some(&si) = index.get(sheet_name.as_str()) else {
-                        continue;
-                    };
-                    let (top, left) = view.sheets[si].origin;
-                    let (Some(r), Some(c)) = (
-                        row_1based.checked_sub(top + 2).map(|v| v as usize),
-                        col_1based.checked_sub(left + 1).map(|v| v as usize),
-                    ) else {
-                        continue;
-                    };
-                    overwritten.push(((si, r, c), formula));
-                }
-                for (cell, formula) in skipped {
-                    view.refresh_undo_formula(cell, formula);
-                }
-                for (cell, formula) in overwritten {
-                    view.record_overwritten_formula(cell, formula);
-                }
-                for (si, cells) in shown {
-                    view.sheets[si].set_cells(cells);
-                }
-            }
-        }
+        let Some(data) = view.sheets.get(view.current_sheet) else {
+            anyhow::bail!("No worksheet");
+        };
+        // The file's own line ending, read from its first line.
+        let original = std::fs::read(&path).unwrap_or_default();
+        let crlf = original
+            .iter()
+            .position(|&c| c == b'\n')
+            .is_some_and(|i| i > 0 && original[i - 1] == b'\r');
+        // Unchanged rows go back as the file had them (#1375), keeping
+        // the detected delimiter, UTF-8 BOM, and Excel `sep=` line
+        // (#1003).
+        let bytes = crate::sheet::serialize_delimited_with_meta(
+            data,
+            view.delim,
+            crlf,
+            &original,
+            view.has_utf8_bom,
+            view.sep_header.as_deref(),
+            view.kind == crate::sheet::SheetKind::Csv,
+        );
+        std::fs::write(&path, &bytes).map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
         view.saved_grid();
+        let still_dirty = view.dirty;
+        self.status = format!("Saved {}", path.display());
         self.overwrite_protected_armed = false;
-        let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);
         self.disk_stamp = Self::disk_stamp_of(&path);
         self.disk_conflict = false;
         self.set_dirty(still_dirty);
@@ -2441,6 +2246,7 @@ impl Editor {
         let view = self.sheet.as_mut()?;
         let cell = view.commit_edit()?;
         let unsaved = view.dirty;
+        self.overwrite_protected_armed = false;
         self.set_dirty(unsaved);
         Some(cell)
     }
@@ -2463,9 +2269,8 @@ impl Editor {
 
     /// What hot exit and the update relaunch keep of a grid's unsaved
     /// edits (#1593), `None` when it has none: a CSV/TSV grid as the text a
-    /// save would write, an xlsx as its edited cells `(sheet, row, col,
-    /// value)` by worksheet name, the cells its save applies, and an extension's
-    /// tables the same way, by table name and with rows of the table. The cell being typed into
+    /// save would write, an extension's tables as their edited cells `(table,
+    /// row, col, value)`, with rows of the table. The cell being typed into
     /// counts as edited, as a save would commit it.
     pub fn sheet_backup(&self) -> Option<(Option<String>, Vec<SheetCellEdit>)> {
         let view = self.sheet.as_ref()?;
@@ -2500,33 +2305,6 @@ impl Editor {
                     Vec::new(),
                 ))
             }
-            crate::sheet::SheetKind::Xlsx => {
-                let mut cells: Vec<_> = view
-                    .cell_edits
-                    .iter()
-                    .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
-                    .filter_map(|&(s, r, c)| {
-                        let data = view.sheets.get(s)?;
-                        Some((
-                            data.name.clone(),
-                            r + data.origin.0 as usize,
-                            c + data.origin.1 as usize,
-                            data.cell_value(r, c).to_string(),
-                        ))
-                    })
-                    .collect();
-                if let Some((s, r, c, value)) = pending
-                    && let Some(data) = view.sheets.get(s)
-                {
-                    cells.push((
-                        data.name.clone(),
-                        r + data.origin.0 as usize,
-                        c + data.origin.1 as usize,
-                        value.to_string(),
-                    ));
-                }
-                (!cells.is_empty()).then_some((None, cells))
-            }
             crate::sheet::SheetKind::Program => {
                 let typed = pending.and_then(|(sheet, row, column, value)| {
                     let table = view.table_pages.get(sheet)?.0.clone();
@@ -2543,130 +2321,41 @@ impl Editor {
                 cells.extend(typed);
                 (!cells.is_empty()).then_some((None, cells))
             }
-            _ => None,
         }
     }
 
-    /// Restored xlsx formulas queued for save alongside [`Self::sheet_backup`],
-    /// so hot exit and update relaunch keep formula definitions and attributes
-    /// instead of saving them back as literal strings.
-    pub fn sheet_formula_backup(&self) -> Vec<crate::sheet::SheetFormulaEdit> {
-        let Some(view) = self.sheet.as_ref() else {
-            return Vec::new();
-        };
-        if view.kind != crate::sheet::SheetKind::Xlsx {
-            return Vec::new();
-        }
-        let pending = self.sheet_pending_cell();
-        view.cell_edits
-            .iter()
-            .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
-            .filter_map(|&(s, r, c)| {
-                let data = view.sheets.get(s)?;
-                let formula = data.formulas.get(&(r, c))?;
-                Some((
-                    data.name.clone(),
-                    r + data.origin.0 as usize,
-                    c + data.origin.1 as usize,
-                    formula.clone(),
-                ))
-            })
-            .collect()
-    }
-
-    /// Put a grid's backed-up edits (#1593) over the file just opened in
-    /// it, as unsaved edits: a CSV/TSV's text re-read into the grid, an
-    /// xlsx's cells set again and queued for its save. Returns the xlsx
-    /// cells it could not set (their worksheet or row is gone from the
-    /// workbook), which the caller keeps rather than lose. The tab turns
-    /// dirty only when something was put back.
-    pub fn restore_sheet_edits(
-        &mut self,
-        text: Option<&str>,
-        cells: &[SheetCellEdit],
-        workbook_coordinates: bool,
-    ) -> Vec<SheetCellEdit> {
-        self.restore_sheet_edits_with_formulas(text, cells, &[], workbook_coordinates)
-    }
-
-    /// Like [`Self::restore_sheet_edits`], also restoring any queued xlsx
-    /// [`crate::sheet::SavedFormula`] metadata attached to recovered cells.
-    pub fn restore_sheet_edits_with_formulas(
-        &mut self,
-        text: Option<&str>,
-        cells: &[SheetCellEdit],
-        formulas: &[crate::sheet::SheetFormulaEdit],
-        workbook_coordinates: bool,
-    ) -> Vec<SheetCellEdit> {
+    /// Put a CSV/TSV grid's backed-up edits (#1593) over the file just opened
+    /// in it, as unsaved edits: `text` is read into the grid anew. False when
+    /// this tab shows no such grid.
+    pub fn restore_sheet_text(&mut self, text: &str) -> bool {
         let Some(view) = self.sheet.as_mut() else {
-            return cells.to_vec();
+            return false;
         };
-        let mut unapplied = Vec::new();
-        match (view.kind, text) {
-            (crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv, Some(text)) => {
-                let name = view
-                    .sheets
-                    .first()
-                    .map_or_else(|| String::from("Sheet1"), |d| d.name.clone());
-                let (has_utf8_bom, delim, sep_header, parse_bytes) =
-                    crate::sheet::detect_delimited_format(text.as_bytes(), view.kind);
-                let Ok(data) = crate::sheet::parse_grid_records(
-                    parse_bytes,
-                    delim,
-                    &name,
-                    view.kind == crate::sheet::SheetKind::Csv,
-                ) else {
-                    return Vec::new();
-                };
-                view.has_utf8_bom = has_utf8_bom;
-                view.sep_header = sep_header;
-                view.delim = delim;
-                view.sheets = vec![data];
-                view.current_sheet = 0;
-            }
-            (crate::sheet::SheetKind::Xlsx, _) if !cells.is_empty() => {
-                for cell in cells {
-                    let (name, orig_r, orig_c, value) = cell;
-                    let Some((s, r, c)) = view.sheets.iter().enumerate().find_map(|(s, data)| {
-                        if data.name != *name {
-                            return None;
-                        }
-                        let old = if workbook_coordinates {
-                            (0, 0)
-                        } else {
-                            data.value_origin?
-                        };
-                        let r = orig_r
-                            .checked_add(old.0 as usize)?
-                            .checked_sub(data.origin.0 as usize)?;
-                        let c = orig_c
-                            .checked_add(old.1 as usize)?
-                            .checked_sub(data.origin.1 as usize)?;
-                        (r < data.rows.len() && c < data.col_widths.len()).then_some((s, r, c))
-                    }) else {
-                        unapplied.push(cell.clone());
-                        continue;
-                    };
-                    view.sheets[s].set_cell(r, c, value.clone());
-                    if let Some((_, _, _, saved)) = formulas
-                        .iter()
-                        .find(|(fnm, fr, fc, _)| fnm == name && fr == orig_r && fc == orig_c)
-                    {
-                        view.sheets[s].formulas.insert((r, c), saved.clone());
-                    }
-                    if !view.cell_edits.contains(&(s, r, c)) {
-                        view.cell_edits.push((s, r, c));
-                    }
-                }
-                if unapplied.len() == cells.len() {
-                    return unapplied;
-                }
-            }
-            _ => return cells.to_vec(),
+        if view.kind == crate::sheet::SheetKind::Program {
+            return false;
         }
+        let name = view
+            .sheets
+            .first()
+            .map_or_else(|| String::from("Sheet1"), |d| d.name.clone());
+        let (has_utf8_bom, delim, sep_header, parse_bytes) =
+            crate::sheet::detect_delimited_format(text.as_bytes(), view.kind);
+        let Ok(data) = crate::sheet::parse_grid_records(
+            parse_bytes,
+            delim,
+            &name,
+            view.kind == crate::sheet::SheetKind::Csv,
+        ) else {
+            return false;
+        };
+        view.has_utf8_bom = has_utf8_bom;
+        view.sep_header = sep_header;
+        view.delim = delim;
+        view.sheets = vec![data];
+        view.current_sheet = 0;
         view.dirty = true;
         self.mark_dirty();
-        unapplied
+        true
     }
 
     /// The page an open PDF preview is showing, if this tab is one.
