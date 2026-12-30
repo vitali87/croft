@@ -154,11 +154,11 @@ Why a separate process, rather than loading code into croft:
   those files in the Explorer's menu and the Command Palette, and croft shows
   what it reads in the grid that CSV files use.
 * **Files only an extension reads:** croft reads no SQLite file, no Word or
-  OpenDocument text and no workbook itself. It knows a SQLite file or an Excel
-  workbook by what is in it, whatever its name, and the others by their names too.
-  It shows such a file's bytes and asks the extension's program, whose tables or
-  text take their place in the same tab. Without the extension, croft offers it,
-  once in a session.
+  OpenDocument text, no workbook and no archive itself. It knows a SQLite file, an
+  Excel workbook or an archive by what is in it, whatever its name, and the others
+  by their names too. It shows such a file's bytes and asks the extension's
+  program, whose tables, text or tree take their place in the same tab. Without
+  the extension, croft offers it, once in a session.
 * **Editing tables:** a program can say that a table is `editable`. Its cells are
   then edited as a CSV file's are, on any page. Save has the program write
   all of them to a new file, which croft puts in the place of the old one. If the
@@ -177,8 +177,7 @@ Why a separate process, rather than loading code into croft:
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the extensions for SQLite files, archives, Word
-  and OpenDocument texts, and spreadsheets, for every target (below). croft still
-  opens the usual archives itself, so that one adds others: `.ova`, `.cbz`.
+  and OpenDocument texts, and spreadsheets, for every target (below).
   Arduino, CUDA, Cake and HiveQL code is colored by one more.
 * **Problems:** for the file extensions in `problems`, a program finds what is
   wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
@@ -470,8 +469,8 @@ leaves first. Needs the crates.io setup above.
 
 ### Phase 4: File viewers out
 
-SQLite, the Word and OpenDocument texts, and workbooks are out; CSV and TSV
-files stay. Next: archives, log colouring, notebooks.
+SQLite, the Word and OpenDocument texts, workbooks and archives are out; CSV and
+TSV files stay. Next: log colouring, notebooks.
 
 ### Phase 5: Grammars out
 

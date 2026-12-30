@@ -1,0 +1,1 @@
+feature: Archives (`.zip`, `.jar`, `.whl`, `.tar`, `.tar.gz` and the like) now open with the Archives extension, as a tree of folders and files, and croft offers to add it when you open one. croft itself no longer contains their reader. A large zip opens too, unless it holds more files than can be listed.

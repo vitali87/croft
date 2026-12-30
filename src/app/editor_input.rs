@@ -1035,10 +1035,6 @@ impl App {
             self.handle_hex_key(key);
             return;
         }
-        if self.editor.archive.is_some() {
-            self.handle_archive_key(key);
-            return;
-        }
         if self.editor.tree.is_some() {
             self.handle_tree_view_key(key);
             return;

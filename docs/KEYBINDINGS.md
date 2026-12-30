@@ -989,14 +989,17 @@ Binary files open here automatically, at any size. `File: Reopen as Text` switch
 
 * Hex find: the status line says whether hex or text was searched for.
 
-**Archive browser (`.zip`, `.jar`, `.whl` and other zip-based packages, `.tar`, `.tar.gz` / `.tgz`, `.tar.xz` / `.txz`, `.tar.bz2` / `.tbz2` / `.tbz`, `.tar.zst` / `.tzst`; misnamed containers detected by content)**
+**Archives (`.zip`, `.jar`, `.whl` and other zip-based packages, `.tar`, `.tar.gz` / `.tgz`, `.tar.xz` / `.txz`, `.tar.bz2` / `.tbz2` / `.tbz`, `.tar.zst` / `.tzst`; misnamed containers detected by content)**
+
+The `archives` extension shows them as a tree, and croft offers to add it when you open one without it.
 
 | Keys | Action |
 |------|--------|
-| `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Move the member selection |
-| `Enter` | Extract the selected member to a scratch copy and open it with its real viewer |
-| `E` | Extract the selected member to a folder you pick |
-| Click a member | Select it; a second click opens it |
+| `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Move the selection |
+| `←` / `→` | Close or open a folder, or move to its parent or first item |
+| `Enter` | Open or close the selected folder; open the selected file with its real viewer, as a read-only copy |
+| `E` | Extract the selected file to a folder you pick |
+| Click a folder or file | Open or close the folder; select the file, and a second click opens it |
 
 **Audio / video (`.mp3`, `.wav`, `.flac`, `.m4a`, `.mp4`, `.m4v`, `.mov`)**
 
@@ -1004,7 +1007,7 @@ Open as a read-only info card: format, codec, duration, dimensions, sample rate,
 
 **Word documents (`.docx`, `.odt`, `.doc`)**
 
-The `documents` extension shows them, and croft offers to add it when you open one without it. They open as a rendered read-only document: headings, emphasis, lists, tables and embedded pictures. `File: Reopen as Text` moves on to the underlying container (archive browser / hex).
+The `documents` extension shows them, and croft offers to add it when you open one without it. They open as a rendered read-only document: headings, emphasis, lists, tables and embedded pictures. `File: Reopen as Text` shows the file's bytes.
 
 A Word 97-2003 `.doc` shows its text, headings, lists and tables, without emphasis or pictures. A password-protected or Word 95 document says so instead.
 

@@ -1,120 +1,17 @@
-//! Archive browser core (#179): list the members of a zip / jar / whl /
-//! tar / tar.gz / tar.xz / tar.bz2 / tar.zst archive without touching
-//! payloads, and extract ONE member on demand into a scratch directory so
-//! the standard open dispatch (text, image, PDF, sheet, hex) can render it.
+//! What croft itself knows of archives: whether a file is one (#179), which the
+//! `archives` extension's program then shows as a tree (#3095), and how to take
+//! one file out of a zip, as the theme import does with a `.vsix`.
 //! Extraction is containment-checked: a member whose path escapes the
 //! target directory (zip-slip) is refused.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// Per-member extraction cap: a member is opened through the normal
+use crate::magic::{Magic, sniff};
+
+/// The most one member may take up: it is opened through the normal
 /// in-memory/editor paths, so an unbounded entry could balloon.
 pub const MEMBER_CAP: u64 = 100 * 1024 * 1024;
-
-/// Listing cap for tar-family archives (#198 review): walking tar
-/// headers must read THROUGH every payload (and a GzDecoder is not
-/// seekable), so listing cost is proportional to the archive - unlike
-/// zip's central directory. Larger files fall to the hex viewer.
-pub const TAR_LIST_CAP: u64 = 100 * 1024 * 1024;
-
-/// The largest zip this will LIST, bounded by file size because that is
-/// the only measure available before the cost is paid (#493).
-///
-/// A zip's entry count is not bounded above by its file size, so the
-/// editor's 50 MB cap does not bound the listing work: measured at 87
-/// bytes per member, a 33 MB file declares 400k members and takes 1.65s
-/// to list, which is a frozen editor on the frame loop.
-///
-/// It is bounded BELOW by file size, though, and that is what makes this
-/// gate work. `ZipArchive::new` parses the whole central directory before
-/// returning — allocating a name, extra field, comment and entry record
-/// per member — so `len()` only exists once the expensive work is done.
-/// Measured, that constructor is ~71% of the total (1.17s of the 1.65s at
-/// 400k), so a guard on `len()` would arrive too late to prevent most of
-/// what it is for. Gating the file size is the only bound that precedes
-/// the parse, which is also what the tar branch does (#198).
-///
-/// 8 MB admits ~97k members at the measured 87 bytes each. The true
-/// worst case is higher: `ZipArchive::new` reads only the CENTRAL
-/// directory, whose entry is 46 bytes plus a 1-byte name, so a crafted
-/// archive puts ~178k entries through the constructor, ~800ms. Bounded,
-/// and still an order off the 400k that motivated this. For scale, a large
-/// library jar measured here holds 38k members in 3.2 MB, so ordinary
-/// archives pass with room; a zipped monorepo `node_modules` may not, and
-/// is expected to fall through to the hex viewer with the reason shown.
-pub const ZIP_LIST_CAP: u64 = 8 * 1024 * 1024;
-
-/// A listing refused at a deliberate SIZE cap rather than a parse failure
-/// (#493). It travels inside the `io::Error` a listing fails with, so a
-/// caller tells the two apart by type, never by the message: a reworded
-/// message cannot turn a caller's policy branch into its ignore branch,
-/// which would restore the silent hex dump this exists to explain. Every
-/// cap in this module makes one: both listing gates and the decoded-size
-/// cap a `.tar.gz` can trip while streaming.
-#[derive(Debug)]
-pub struct PastListingCap(String);
-
-impl std::fmt::Display for PastListingCap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for PastListingCap {}
-
-/// A [`PastListingCap`] refusal saying `message`.
-fn past_listing_cap(message: impl Into<String>) -> std::io::Error {
-    std::io::Error::other(PastListingCap(message.into()))
-}
-
-/// Whether a listing failed at a size cap ([`PastListingCap`]), however
-/// deep the refusal sits: the tar reader can wrap the error its source
-/// returned in one of its own.
-pub fn is_list_cap_error(e: &std::io::Error) -> bool {
-    fn holds_cap(e: &(dyn std::error::Error + 'static)) -> bool {
-        if e.is::<PastListingCap>() {
-            return true;
-        }
-        // An io::Error hides its payload from `source`; look inside it.
-        if let Some(io) = e.downcast_ref::<std::io::Error>()
-            && let Some(inner) = io.get_ref()
-            && holds_cap(inner)
-        {
-            return true;
-        }
-        e.source().is_some_and(holds_cap)
-    }
-    holds_cap(e)
-}
-
-/// Whether a rendered status or message names a listing cap: for tests that
-/// check what the user is told.
-#[cfg(any(test, feature = "test-hooks"))]
-pub fn is_list_cap_refusal(rendered: &str) -> bool {
-    rendered.contains("too large to list") || rendered.contains("past the listing cap")
-}
-
-/// A reader that fails once more than `remaining` bytes have been
-/// pulled through it (#198 review): the compressed size of a tar.gz
-/// says nothing about the DECODED bytes a listing walk must read.
-struct CappedRead<R> {
-    inner: R,
-    remaining: u64,
-}
-
-impl<R: std::io::Read> std::io::Read for CappedRead<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.remaining == 0 {
-            return Err(past_listing_cap("archive expands past the listing cap"));
-        }
-        let take = buf
-            .len()
-            .min(self.remaining.min(usize::MAX as u64) as usize);
-        let n = self.inner.read(&mut buf[..take])?;
-        self.remaining -= n as u64;
-        Ok(n)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveKind {
@@ -122,8 +19,7 @@ pub enum ArchiveKind {
     Tar,
     TarGz,
     /// `.tar.xz` / `.txz` (#1645): kernel, GNU, Python and Node source
-    /// releases. Decoded with `lzma-rs`, already a dependency for the
-    /// language-server installs.
+    /// releases.
     TarXz,
     /// `.tar.bz2` / `.tbz2` / `.tbz` (#1645): older source releases.
     TarBz2,
@@ -132,148 +28,7 @@ pub enum ArchiveKind {
     TarZst,
 }
 
-impl ArchiveKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            ArchiveKind::Zip => "ZIP",
-            ArchiveKind::Tar => "TAR",
-            ArchiveKind::TarGz => "TAR.GZ",
-            ArchiveKind::TarXz => "TAR.XZ",
-            ArchiveKind::TarBz2 => "TAR.BZ2",
-            ArchiveKind::TarZst => "TAR.ZST",
-        }
-    }
-}
-
-/// The tar a `.tar.xz` holds, decoded whole: `lzma-rs` has no streaming xz
-/// reader. So the listing cap is checked against the size the stream's own
-/// index declares before a byte is decoded (an unreadable index is refused,
-/// as the installer refuses it), and the output is capped again in case the
-/// index lies. A decoded stream that is not a tar, a plain `notes.txt.xz`,
-/// is an error (here or in the header walk), so the file falls through to
-/// the hex viewer.
-fn xz_tar_bytes(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    let past_cap =
-        |size: String| past_listing_cap(format!("archive expands past the listing cap ({size})"));
-    let bytes = std::fs::read(path)?;
-    let declared = crate::io_cap::xz_declared_size(&bytes)
-        .ok_or_else(|| std::io::Error::other("the xz index cannot be read"))?;
-    if declared > cap {
-        return Err(past_cap(format!("{declared} bytes")));
-    }
-    let mut sink = crate::io_cap::Capped {
-        buf: Vec::new(),
-        cap,
-    };
-    if let Err(e) = lzma_rs::xz_decompress(&mut std::io::Cursor::new(&bytes), &mut sink) {
-        // The sink's refusal: the index understated the stream.
-        let e = format!("{e:?}");
-        return Err(if e.contains("ceiling") {
-            past_cap(String::from("more than its index declares"))
-        } else {
-            std::io::Error::other(format!("xz: {e}"))
-        });
-    }
-    // `tar::Archive` validates the headers (a checksum per member) as the
-    // caller walks them, so a V7 tar with no `ustar` magic and an empty tar
-    // with no blocks at all both list. A tar is whole 512-byte blocks, so
-    // anything else, a plain `notes.txt.xz`, is refused here without a walk.
-    let tar = sink.buf;
-    if !tar.len().is_multiple_of(512) {
-        return Err(std::io::Error::other("not a tar archive"));
-    }
-    Ok(tar)
-}
-
-/// A zstd stream read frame after frame, as `zstd -d` reads it (#1645):
-/// `ruzstd`'s own reader stops at the end of the first frame, and `pzstd`
-/// writes several, each behind a skippable frame.
-struct ZstdFrames<R> {
-    source: R,
-    frame: ruzstd::decoding::FrameDecoder,
-}
-
-impl<R: std::io::BufRead> std::io::Read for ZstdFrames<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use ruzstd::decoding::BlockDecodingStrategy;
-        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-        loop {
-            // A fresh decoder counts as a finished frame, so the first pass
-            // falls through to reading the first header.
-            while self.frame.can_collect() == 0 && !self.frame.is_finished() {
-                self.frame
-                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
-                    .map_err(|e| std::io::Error::other(format!("zstd: {e}")))?;
-            }
-            if self.frame.can_collect() > 0 || buf.is_empty() {
-                return self.frame.read(buf);
-            }
-            if self.source.fill_buf()?.is_empty() {
-                return Ok(0);
-            }
-            match self.frame.reset(&mut self.source) {
-                Ok(()) => {}
-                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                    length,
-                    ..
-                })) => {
-                    let mut skip = std::io::Read::take(&mut self.source, length.into());
-                    if std::io::copy(&mut skip, &mut std::io::sink())? < u64::from(length) {
-                        return Err(std::io::Error::other("zstd: truncated skippable frame"));
-                    }
-                }
-                Err(e) => return Err(std::io::Error::other(format!("zstd: {e}"))),
-            }
-        }
-    }
-}
-
-/// The tar inside a tar-family archive, decoded. A compressed one fails once
-/// more than `cap` decoded bytes have been read: its size on disk says
-/// nothing about what it expands to (#198 review). A plain tar is bounded by
-/// the source-size gate in [`list`].
-fn tar_stream(path: &Path, kind: ArchiveKind, cap: u64) -> std::io::Result<Box<dyn std::io::Read>> {
-    let f = std::fs::File::open(path)?;
-    let decoded: Box<dyn std::io::Read> = match kind {
-        ArchiveKind::TarGz => Box::new(flate2::read::GzDecoder::new(f)),
-        ArchiveKind::TarXz => {
-            return Ok(Box::new(std::io::Cursor::new(xz_tar_bytes(path, cap)?)));
-        }
-        // Multi-stream, as `bzip2 -d` reads what `pbzip2` and `lbzip2` write.
-        ArchiveKind::TarBz2 => Box::new(bzip2::read::MultiBzDecoder::new(f)),
-        ArchiveKind::TarZst => Box::new(ZstdFrames {
-            source: std::io::BufReader::new(f),
-            frame: ruzstd::decoding::FrameDecoder::new(),
-        }),
-        _ => return Ok(Box::new(f)),
-    };
-    Ok(Box::new(CappedRead {
-        inner: decoded,
-        remaining: cap,
-    }))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArchiveEntry {
-    /// Member path as stored (forward slashes).
-    pub path: String,
-    pub size: u64,
-    pub dir: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArchiveView {
-    pub kind: ArchiveKind,
-    pub source_byte_size: u64,
-    pub entries: Vec<ArchiveEntry>,
-    pub selected: usize,
-    pub scroll: usize,
-    /// Frame truth for mouse hit-testing: first visible row's screen y
-    /// and the painted row count.
-    pub rows_top: u16,
-    pub rows_visible: u16,
-}
-
+/// The archive that `path` goes by the name of.
 pub fn kind_from_ext(path: &Path) -> Option<ArchiveKind> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
@@ -303,126 +58,139 @@ pub fn kind_from_ext(path: &Path) -> Option<ArchiveKind> {
     None
 }
 
-/// List members without reading payloads: the zip central directory, or
-/// one pass over tar headers (gz inflates header-by-header, still no
-/// payload retention).
-pub fn list(path: &Path, kind: ArchiveKind) -> std::io::Result<ArchiveView> {
-    let meta = std::fs::metadata(path)?;
-    let mut entries: Vec<ArchiveEntry> = Vec::new();
-    match kind {
-        ArchiveKind::Zip => {
-            // Before the open, not after: the constructor below is where
-            // the per-member cost is paid.
-            if meta.len() > ZIP_LIST_CAP {
-                return Err(past_listing_cap(format!(
-                    "zip too large to list ({} bytes)",
-                    meta.len()
-                )));
-            }
-            let f = std::fs::File::open(path)?;
-            let mut z = zip::ZipArchive::new(f).map_err(std::io::Error::other)?;
-            for i in 0..z.len() {
-                let e = z.by_index_raw(i).map_err(std::io::Error::other)?;
-                entries.push(ArchiveEntry {
-                    path: zip_member_name(&e),
-                    size: e.size(),
-                    dir: e.is_dir(),
-                });
-            }
-        }
-        ArchiveKind::Tar
-        | ArchiveKind::TarGz
-        | ArchiveKind::TarXz
-        | ArchiveKind::TarBz2
-        | ArchiveKind::TarZst => {
-            if meta.len() > TAR_LIST_CAP {
-                return Err(past_listing_cap(format!(
-                    "tar archive too large to list ({} bytes)",
-                    meta.len()
-                )));
-            }
-            // The DECODED bytes are capped too: a small .tar.gz can expand
-            // far past the source-size gate above (#198 review).
-            let mut a = tar::Archive::new(tar_stream(path, kind, TAR_LIST_CAP)?);
-            for entry in a.entries()? {
-                let e = entry?;
-                let hdr = e.header();
-                entries.push(ArchiveEntry {
-                    path: e.path()?.to_string_lossy().into_owned(),
-                    size: hdr.size().unwrap_or(0),
-                    dir: hdr.entry_type().is_dir(),
-                });
-            }
-        }
+/// Whether the file at `path` is an archive, by its name and its content. The
+/// two together, as neither says it alone: a `notes.zip` may be plain text, a
+/// jar may open with a shell script, and a gzip is an archive only if a tar is
+/// in it. What an xz, bzip2 or zstd stream holds croft cannot tell, so one named
+/// after the file it compresses (`notes.txt.xz`) is taken not to be one.
+pub fn is_archive(path: &Path) -> bool {
+    let named = kind_from_ext(path);
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head));
+    if read.is_err() {
+        return false;
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(ArchiveView {
-        kind,
-        source_byte_size: meta.len(),
-        entries,
-        selected: 0,
-        scroll: 0,
-        rows_top: 0,
-        rows_visible: 0,
+    match sniff(&head) {
+        _ if named == Some(ArchiveKind::Zip) => zip_directory(path).is_some(),
+        Some(Magic::Zip) => zip_directory(path).is_some(),
+        Some(Magic::Tar) => true,
+        Some(Magic::Gzip) => {
+            let mut inside = [0; 512];
+            // From the file, as a gzip may start with a comment longer than `head`.
+            let Ok(file) = std::fs::File::open(path) else {
+                return false;
+            };
+            let mut decoded = flate2::read::MultiGzDecoder::new(file.take(1 << 20));
+            decoded.read_exact(&mut inside).is_ok() && is_tar_header(&inside)
+        }
+        Some(Magic::Xz | Magic::Bzip2 | Magic::Zstd) => {
+            let plain = path.extension().is_some_and(|ext| {
+                ["xz", "bz2", "zst", "zstd"]
+                    .iter()
+                    .any(|e| ext.eq_ignore_ascii_case(e))
+            });
+            named.is_some() || !plain
+        }
+        // A V7 tar has no magic of its own.
+        _ => named == Some(ArchiveKind::Tar) && head.get(..512).is_some_and(is_tar_header),
+    }
+}
+
+/// Whether `block` starts a tar: the sum its header names, in octal, is that of
+/// its bytes with the sum's own field taken as spaces.
+fn is_tar_header(block: &[u8]) -> bool {
+    let field = &block[148..156];
+    let named = std::str::from_utf8(field)
+        .ok()
+        .and_then(|text| u64::from_str_radix(text.trim_matches([' ', '\0']), 8).ok());
+    let all = |bytes: &[u8]| bytes.iter().map(|&b| u64::from(b)).sum::<u64>();
+    named == Some(all(block) - all(field) + 8 * u64::from(b' '))
+}
+
+/// How many bytes the zip at `path` says its list of members takes up, from the
+/// record at its end; `None` when it has none, so is no zip.
+pub fn zip_directory(path: &Path) -> Option<u64> {
+    // The record, and the longest comment that can follow it.
+    const END: u64 = 22 + 0xffff;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(END))).ok()?;
+    let mut tail = Vec::new();
+    file.take(END).read_to_end(&mut tail).ok()?;
+    let at = tail.windows(4).rposition(|four| four == b"PK\x05\x06")?;
+    let size = u32::from_le_bytes(tail.get(at + 12..at + 16)?.try_into().ok()?);
+    if size != u32::MAX {
+        return Some(size.into());
+    }
+    // The size is in the ZIP64 record, for a zip that has one.
+    let end = len.saturating_sub(END) + at as u64;
+    Some(zip64_directory(path, end).unwrap_or(size.into()))
+}
+
+/// The size of the list of members from the ZIP64 record of the zip at `path`,
+/// whose plain end record is at `end`; `None` when it has no such record.
+fn zip64_directory(path: &Path, end: u64) -> Option<u64> {
+    const LOCATOR: u64 = 20;
+    const RECORD: u64 = 56;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut locator = [0; LOCATOR as usize];
+    let locator_at = end.checked_sub(LOCATOR)?;
+    file.seek(SeekFrom::Start(locator_at)).ok()?;
+    file.read_exact(&mut locator).ok()?;
+    if !locator.starts_with(b"PK\x06\x07") {
+        return None;
+    }
+    let named = u64::from_le_bytes(locator[8..16].try_into().ok()?);
+    // Right before the locator, when bytes put in front of the zip have moved it.
+    let places = [Some(named), locator_at.checked_sub(RECORD)];
+    places.into_iter().flatten().find_map(|place| {
+        let mut record = [0; RECORD as usize];
+        file.seek(SeekFrom::Start(place)).ok()?;
+        file.read_exact(&mut record).ok()?;
+        let size = record[40..48].try_into().ok()?;
+        record
+            .starts_with(b"PK\x06\x06")
+            .then(|| u64::from_le_bytes(size))
     })
 }
 
-/// Extract one member into `dest_dir` (created on demand), returning
-/// the extracted file's path. Containment-checked: the joined path must
-/// stay inside `dest_dir` after component normalisation, so `../` and
+/// Extract one member of the zip at `path` into `dest_dir` (created on demand),
+/// returning the extracted file's path. Containment-checked: the joined path
+/// must stay inside `dest_dir` after component normalisation, so `../` and
 /// absolute member names are refused, never written.
-pub fn extract_member(
-    path: &Path,
-    kind: ArchiveKind,
-    member: &str,
-    dest_dir: &Path,
-) -> std::io::Result<PathBuf> {
+pub fn extract_zip_member(path: &Path, member: &str, dest_dir: &Path) -> std::io::Result<PathBuf> {
     let dest = contained_join(dest_dir, member)
         .ok_or_else(|| std::io::Error::other(format!("refusing unsafe member path: {member}")))?;
     ensure_no_symlink_root(dest_dir)?;
     prepare_no_follow(dest_dir, &dest)?;
-    match kind {
-        ArchiveKind::Zip => {
-            let f = std::fs::File::open(path)?;
-            let mut z = zip::ZipArchive::new(f).map_err(std::io::Error::other)?;
-            // By the name as listed, which can differ from the crate's own
-            // reading of it (#1224).
-            let index = (0..z.len())
-                .find(|&i| {
-                    z.by_index_raw(i)
-                        .is_ok_and(|e| zip_member_name(&e) == member)
-                })
-                .ok_or_else(|| std::io::Error::other(format!("no such member: {member}")))?;
-            let mut e = z.by_index(index).map_err(std::io::Error::other)?;
-            if e.size() > MEMBER_CAP {
-                return Err(std::io::Error::other(format!(
-                    "member too large ({} bytes)",
-                    e.size()
-                )));
-            }
-            write_out(&dest, &mut e)?;
-        }
-        ArchiveKind::Tar
-        | ArchiveKind::TarGz
-        | ArchiveKind::TarXz
-        | ArchiveKind::TarBz2
-        | ArchiveKind::TarZst => {
-            // Under the listing's cap: a member it listed lies within it.
-            let mut a = tar::Archive::new(tar_stream(path, kind, TAR_LIST_CAP)?);
-            for entry in a.entries()? {
-                let mut e = entry?;
-                if e.path()?.to_string_lossy() == member {
-                    if e.header().size().unwrap_or(0) > MEMBER_CAP {
-                        return Err(std::io::Error::other("member too large"));
-                    }
-                    write_out(&dest, &mut e)?;
-                    return Ok(dest);
-                }
-            }
-            return Err(std::io::Error::other(format!("no such member: {member}")));
-        }
-    }
+    write_zip_member(path, member, &dest)?;
     Ok(dest)
+}
+
+/// Write one member of the zip at `path` to the file `to`.
+pub fn write_zip_member(path: &Path, member: &str, to: &Path) -> std::io::Result<()> {
+    let f = std::fs::File::open(path)?;
+    let mut z = zip::ZipArchive::new(f).map_err(std::io::Error::other)?;
+    // By the name as listed, which can differ from the crate's own
+    // reading of it (#1224).
+    let index = (0..z.len())
+        .find(|&i| {
+            z.by_index_raw(i)
+                .is_ok_and(|e| zip_member_name(&e) == member)
+        })
+        .ok_or_else(|| std::io::Error::other(format!("no such member: {member}")))?;
+    let mut e = z.by_index(index).map_err(std::io::Error::other)?;
+    write_member(to, e.size(), &mut e)
+}
+
+/// Write a member of `size` bytes, as its archive says, to the file `to`.
+pub fn write_member(to: &Path, size: u64, read: &mut dyn Read) -> std::io::Result<()> {
+    if size > MEMBER_CAP {
+        return Err(std::io::Error::other(format!(
+            "member too large ({size} bytes)"
+        )));
+    }
+    write_out_capped(to, read, MEMBER_CAP)
 }
 
 /// A zip member's name as `unzip`, libarchive and 7-Zip read it (#1224):
@@ -432,7 +200,7 @@ pub fn extract_member(
 /// valid UTF-8, so a real DOS archive still reads as CP437.
 /// An ASCII raw name is left to the crate, which prefers a Unicode Path
 /// extra field when an archiver stored one beside a placeholder name.
-fn zip_member_name<R: std::io::Read>(e: &zip::read::ZipFile<'_, R>) -> String {
+pub fn zip_member_name<R: std::io::Read>(e: &zip::read::ZipFile<'_, R>) -> String {
     let raw = e.name_raw();
     match std::str::from_utf8(raw) {
         Ok(name) if !raw.is_ascii() => name.to_string(),
@@ -441,10 +209,6 @@ fn zip_member_name<R: std::io::Read>(e: &zip::read::ZipFile<'_, R>) -> String {
             |n| n.into_owned(),
         ),
     }
-}
-
-fn write_out(dest: &Path, read: &mut dyn std::io::Read) -> std::io::Result<()> {
-    write_out_capped(dest, read, MEMBER_CAP)
 }
 
 /// Verify that neither `dest_dir` nor any component leading to it is a symlink
@@ -637,20 +401,6 @@ mod tests {
         z.finish().unwrap();
     }
 
-    fn make_tar_gz(p: &Path) {
-        let f = std::fs::File::create(p).unwrap();
-        let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
-        let mut t = tar::Builder::new(gz);
-        let data = b"tar payload";
-        let mut hdr = tar::Header::new_gnu();
-        hdr.set_size(data.len() as u64);
-        hdr.set_mode(0o644);
-        hdr.set_cksum();
-        t.append_data(&mut hdr, "inner/file.bin", &data[..])
-            .unwrap();
-        t.into_inner().unwrap().finish().unwrap();
-    }
-
     /// A zip of `name` holding `body`, written as Info-ZIP `zip` 3.0 does:
     /// general-purpose flag bit 11 (names are UTF-8) cleared in every
     /// header. `patch` replaces a placeholder byte of the name with a raw
@@ -680,110 +430,92 @@ mod tests {
         std::fs::write(p, bytes).unwrap();
     }
 
-    /// #1645: the issue's tar of `proj/`, `proj/README.md` and `proj/main.rs`.
-    fn proj_tar() -> Vec<u8> {
-        let mut t = tar::Builder::new(Vec::new());
-        let mut dir = tar::Header::new_ustar();
-        dir.set_entry_type(tar::EntryType::Directory);
-        dir.set_size(0);
-        dir.set_mode(0o755);
-        dir.set_cksum();
-        t.append_data(&mut dir, "proj/", std::io::empty()).unwrap();
-        for (name, body) in [
-            ("proj/README.md", "hello\n"),
-            ("proj/main.rs", "fn main(){}\n"),
-        ] {
-            let mut hdr = tar::Header::new_ustar();
-            hdr.set_size(body.len() as u64);
-            hdr.set_mode(0o644);
-            hdr.set_cksum();
-            t.append_data(&mut hdr, name, body.as_bytes()).unwrap();
-        }
-        t.into_inner().unwrap()
-    }
-
-    /// `bytes` compressed as a `kind` stream, by the crates the reader
-    /// decodes with.
-    fn compressed(kind: ArchiveKind, bytes: &[u8]) -> Vec<u8> {
-        match kind {
-            ArchiveKind::TarXz => {
-                let mut xz = Vec::new();
-                lzma_rs::xz_compress(&mut std::io::Cursor::new(bytes), &mut xz).unwrap();
-                xz
-            }
-            ArchiveKind::TarBz2 => {
-                let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
-                bz.write_all(bytes).unwrap();
-                bz.finish().unwrap()
-            }
-            ArchiveKind::TarZst => ruzstd::encoding::compress_to_vec(
-                bytes,
-                ruzstd::encoding::CompressionLevel::Fastest,
-            ),
-            _ => unreachable!("{kind:?}"),
-        }
-    }
-
-    /// Zip and `.tar.gz` list members sorted by path without payload reads,
-    /// extract individual members inside `dest`, and refuse path traversal.
+    /// A member comes out inside the folder asked for, by its name as other zip
+    /// tools read it (#1224); one that would land outside is refused.
     #[test]
-    fn zip_and_targz_list_sorted_and_extract_safely() {
+    fn a_zip_member_is_extracted_inside_the_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let zp = tmp.path().join("a.zip");
         make_zip(&zp);
-        let v = list(&zp, ArchiveKind::Zip).unwrap();
-        let names: Vec<&str> = v.entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(names, ["docs/", "docs/readme.txt", "evil.txt"]);
-        assert!(v.entries[0].dir);
-        assert_eq!(v.entries[1].size, 14);
-
-        let tp = tmp.path().join("a.tar.gz");
-        make_tar_gz(&tp);
-        let v = list(&tp, ArchiveKind::TarGz).unwrap();
-        assert_eq!(v.entries.len(), 1);
-        assert_eq!(v.entries[0].path, "inner/file.bin");
-        assert_eq!(v.entries[0].size, 11);
-
         let dest = tmp.path().join("out");
-        let got = extract_member(&zp, ArchiveKind::Zip, "docs/readme.txt", &dest).unwrap();
+        let got = extract_zip_member(&zp, "docs/readme.txt", &dest).unwrap();
+        assert_eq!(got, dest.join("docs/readme.txt"));
         assert_eq!(std::fs::read_to_string(&got).unwrap(), "hello from zip");
-        assert!(got.starts_with(&dest));
-
-        let got = extract_member(&tp, ArchiveKind::TarGz, "inner/file.bin", &dest).unwrap();
-        assert_eq!(std::fs::read(&got).unwrap(), b"tar payload");
-
-        assert!(extract_member(&zp, ArchiveKind::Zip, "../escape.txt", &dest).is_err());
-        assert!(extract_member(&zp, ArchiveKind::Zip, "/abs.txt", &dest).is_err());
-        assert!(!dest.join("..").join("escape.txt").exists());
-    }
-
-    /// #1224: Info-ZIP UTF-8 names without flag bit 11 list and extract as
-    /// UTF-8, while non-UTF-8 bytes still decode as CP437.
-    #[test]
-    fn zip_member_names_decode_utf8_and_fall_back_to_cp437() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("out");
+        assert!(extract_zip_member(&zp, "../escape.txt", &dest).is_err());
+        assert!(extract_zip_member(&zp, "/abs.txt", &dest).is_err());
+        assert!(!tmp.path().join("escape.txt").exists());
 
         let utf8_zip = tmp.path().join("w.zip");
         let name = "src/ünï cödé/файл.txt";
         info_zip_style(&utf8_zip, name, b"x\n", None);
-        assert_eq!(
-            list(&utf8_zip, ArchiveKind::Zip).unwrap().entries[0].path,
-            name
-        );
-        let got = extract_member(&utf8_zip, ArchiveKind::Zip, name, &dest).unwrap();
+        let got = extract_zip_member(&utf8_zip, name, &dest).unwrap();
         assert_eq!(got, dest.join(name));
-        assert_eq!(std::fs::read(&got).unwrap(), b"x\n");
-
         // 0x82 is CP437 `é` and invalid standalone UTF-8.
         let dos_zip = tmp.path().join("dos.zip");
         info_zip_style(&dos_zip, "caf~.txt", b"menu", Some((b'~', 0x82)));
-        assert_eq!(
-            list(&dos_zip, ArchiveKind::Zip).unwrap().entries[0].path,
-            "café.txt"
-        );
-        let got = extract_member(&dos_zip, ArchiveKind::Zip, "café.txt", &dest).unwrap();
+        let got = extract_zip_member(&dos_zip, "café.txt", &dest).unwrap();
         assert_eq!(std::fs::read(&got).unwrap(), b"menu");
+    }
+
+    #[test]
+    fn an_archive_is_known_by_its_name_and_its_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut zip = Vec::new();
+        let zp = tmp.path().join("made");
+        make_zip(&zp);
+        std::fs::File::open(&zp)
+            .unwrap()
+            .read_to_end(&mut zip)
+            .unwrap();
+        let tar = |mut header: tar::Header| {
+            let mut t = tar::Builder::new(Vec::new());
+            header.set_size(2);
+            header.set_mode(0o600);
+            header.set_cksum();
+            t.append_data(&mut header, "a.txt", &b"hi"[..]).unwrap();
+            t.into_inner().unwrap()
+        };
+        let gz = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let commented = |bytes: &[u8]| {
+            let gz = flate2::GzBuilder::new().comment(vec![b'c'; 5000]);
+            let mut gz = gz.write(Vec::new(), flate2::Compression::fast());
+            gz.write_all(bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut &b"some notes"[..], &mut xz).unwrap();
+        let (ustar, v7) = (tar(tar::Header::new_ustar()), tar(tar::Header::new_old()));
+        assert_ne!(&v7[257..262], b"ustar");
+        let script = [&b"#!/bin/sh\nexec java -jar $0\n"[..], &zip].concat();
+        for (name, bytes, is) in [
+            ("a.zip", &zip[..], true),
+            ("bundle", &zip, true),
+            ("run.jar", &script, true),
+            ("cut.zip", &zip[..zip.len() / 2], false),
+            ("notes.zip", b"plain text", false),
+            ("a.tar", &ustar, true),
+            ("bundle.bin", &ustar, true),
+            ("old.tar", &v7, true),
+            ("notes.tar", &[b'n'; 600], false),
+            ("a.tar.gz", &gz(&ustar), true),
+            ("bundle.gz", &gz(&v7), true),
+            ("long.tar.gz", &commented(&ustar), true),
+            ("app.log.gz", &gz(&[b'l'; 600]), false),
+            ("notes.tgz", &gz(b"notes"), false),
+            ("a.tar.xz", &xz, true),
+            ("release-asset", &xz, true),
+            ("notes.txt.xz", &xz, false),
+            ("a.txt", b"text", false),
+        ] {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(is_archive(&path), is, "{name}");
+        }
+        assert!(!is_archive(&tmp.path().join("missing.zip")));
     }
 
     /// Pure lexical containment resolves inner `..`, rejects root escapes,
@@ -865,13 +597,13 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
 
         std::os::unix::fs::symlink(&outside, dest.join("docs")).unwrap();
-        let err = extract_member(&zp, ArchiveKind::Zip, "docs/readme.txt", &dest).unwrap_err();
+        let err = extract_zip_member(&zp, "docs/readme.txt", &dest).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!outside.join("readme.txt").exists(), "nothing escaped");
 
         std::fs::remove_file(dest.join("docs")).unwrap();
         std::os::unix::fs::symlink(outside.join("evil.txt"), dest.join("evil.txt")).unwrap();
-        let err = extract_member(&zp, ArchiveKind::Zip, "evil.txt", &dest).unwrap_err();
+        let err = extract_zip_member(&zp, "evil.txt", &dest).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!outside.join("evil.txt").exists());
 
@@ -896,51 +628,23 @@ mod tests {
 
         let sym_root = tmp.path().join("croft-archive-sym");
         std::os::unix::fs::symlink(&victim, &sym_root).unwrap();
-        let err = extract_member(&evil, ArchiveKind::Zip, ".bashrc", &sym_root).unwrap_err();
+        let err = extract_zip_member(&evil, ".bashrc", &sym_root).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "# original\n");
-        assert!(extract_member(&evil, ArchiveKind::Zip, "sub/new.txt", &sym_root).is_err());
+        assert!(extract_zip_member(&evil, "sub/new.txt", &sym_root).is_err());
         assert!(!victim.join("sub/new.txt").exists());
 
         let nested_missing = sym_root.join("deadbeef").join("evil.zip");
-        let err = extract_member(&evil, ArchiveKind::Zip, ".bashrc", &nested_missing).unwrap_err();
+        let err = extract_zip_member(&evil, ".bashrc", &nested_missing).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!victim.join("deadbeef").exists());
 
         let existing_sub = victim.join("already-there");
         std::fs::create_dir(&existing_sub).unwrap();
-        let err = extract_member(
-            &evil,
-            ArchiveKind::Zip,
-            ".bashrc",
-            &sym_root.join("already-there"),
-        )
-        .unwrap_err();
+        let err =
+            extract_zip_member(&evil, ".bashrc", &sym_root.join("already-there")).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(!existing_sub.join(".bashrc").exists());
-    }
-
-    /// #1645 negative: `.tar.xz`, `.tar.bz2`, and `.tar.zst` decoding past the
-    /// cap fail with a typed `PastListingCap` refusal and list fine under cap.
-    #[test]
-    fn compressed_tars_past_decoded_cap_refuse_as_listing_cap() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tar = proj_tar();
-        for kind in [ArchiveKind::TarXz, ArchiveKind::TarBz2, ArchiveKind::TarZst] {
-            let p = tmp.path().join(kind.label());
-            std::fs::write(&p, compressed(kind, &tar)).unwrap();
-            let walk = |cap| -> std::io::Result<usize> {
-                let mut a = tar::Archive::new(tar_stream(&p, kind, cap)?);
-                a.entries()?.try_fold(0, |n, e| e.map(|_| n + 1))
-            };
-            let err = walk(1024).unwrap_err();
-            assert!(is_list_cap_refusal(&err.to_string()), "{kind:?}: {err}");
-            assert!(
-                is_list_cap_error(&err),
-                "{kind:?}: the refusal keeps its type"
-            );
-            assert_eq!(walk(TAR_LIST_CAP).unwrap(), 3, "{kind:?}");
-        }
     }
 
     /// #1645: extension detection covers compound tar extensions, zip-based

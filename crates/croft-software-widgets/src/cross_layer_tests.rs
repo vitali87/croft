@@ -9,9 +9,6 @@ use std::time::{Duration, Instant};
 use image::{Rgba, RgbaImage};
 use serde_json::json;
 
-use crate::archive::{
-    ArchiveKind, TAR_LIST_CAP, ZIP_LIST_CAP, extract_member, is_list_cap_refusal, list,
-};
 use crate::dap::session::{DapSession, SourceBreakpoint, delve_test_request};
 use crate::highlight::{LangKind, lang_for_language_id, normalised_language_id};
 use crate::import_vscode::{Report, convert_settings};
@@ -22,60 +19,6 @@ use crate::vscode_settings::map_settings;
 
 /// Build a zip with `n` empty stored members, through the crate the
 /// reader uses, so the fixture cannot disagree with it about the format.
-fn write_zip_with_entries(path: &Path, n: usize) {
-    let f = std::fs::File::create(path).unwrap();
-    let mut z = zip::ZipWriter::new(f);
-    let o =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    for i in 0..n {
-        z.start_file(i.to_string(), o).unwrap();
-    }
-    z.finish().unwrap();
-}
-
-/// #1645: the issue's tar of `proj/`, `proj/README.md` and `proj/main.rs`.
-fn proj_tar() -> Vec<u8> {
-    let mut t = tar::Builder::new(Vec::new());
-    let mut dir = tar::Header::new_ustar();
-    dir.set_entry_type(tar::EntryType::Directory);
-    dir.set_size(0);
-    dir.set_mode(0o700);
-    dir.set_cksum();
-    t.append_data(&mut dir, "proj/", std::io::empty()).unwrap();
-    for (name, body) in [
-        ("proj/README.md", "hello\n"),
-        ("proj/main.rs", "fn main(){}\n"),
-    ] {
-        let mut hdr = tar::Header::new_ustar();
-        hdr.set_size(body.len() as u64);
-        hdr.set_mode(0o600);
-        hdr.set_cksum();
-        t.append_data(&mut hdr, name, body.as_bytes()).unwrap();
-    }
-    t.into_inner().unwrap()
-}
-
-/// `bytes` compressed as a `kind` stream, by the crates the reader
-/// decodes with.
-fn compressed(kind: ArchiveKind, bytes: &[u8]) -> Vec<u8> {
-    match kind {
-        ArchiveKind::TarXz => {
-            let mut xz = Vec::new();
-            lzma_rs::xz_compress(&mut std::io::Cursor::new(bytes), &mut xz).unwrap();
-            xz
-        }
-        ArchiveKind::TarBz2 => {
-            let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
-            bz.write_all(bytes).unwrap();
-            bz.finish().unwrap()
-        }
-        ArchiveKind::TarZst => {
-            ruzstd::encoding::compress_to_vec(bytes, ruzstd::encoding::CompressionLevel::Fastest)
-        }
-        _ => unreachable!("{kind:?}"),
-    }
-}
-
 /// Decode a baked PNG back into RGBA8 pixels for assertions.
 fn decode_png(png: &[u8]) -> RgbaImage {
     image::load_from_memory_with_format(png, image::ImageFormat::Png)
@@ -107,126 +50,6 @@ fn test_dlv() -> PathBuf {
         .expect("dlv")
 }
 
-/// #493: zip listing cap refuses over-cap zips before parsing, explains the
-/// hex fallback via both extension and magic-sniff routes, admits files
-/// exactly at the cap to the parser (`>`), and still lists ordinary jars.
-#[test]
-fn zip_list_cap_enforced_at_boundary_and_via_editor_routes() {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("many.zip");
-    // 80 bytes per member clears the cap while staying below the editor's
-    // general 50 MB guard so only this cap can catch it.
-    write_zip_with_entries(&p, (ZIP_LIST_CAP / 80) as usize);
-    let size = std::fs::metadata(&p).unwrap().len();
-    assert!(size > ZIP_LIST_CAP, "fixture: {size} bytes clears the cap");
-    assert!(size < 50 * 1024 * 1024);
-
-    let err = list(&p, ArchiveKind::Zip).unwrap_err();
-    assert!(
-        err.to_string().contains("too large to list"),
-        "says why: {err}"
-    );
-
-    // By extension: opens in hex and explains why.
-    let mut e = crate::widgets::editor::Editor::new();
-    e.open(&p).unwrap();
-    assert!(e.hex.is_some());
-    assert!(e.archive.is_none());
-    assert!(
-        e.status.contains("too large to list"),
-        "status says why it is hex: {}",
-        e.status
-    );
-
-    // By magic sniff (extensionless): also refuses and falls back to hex.
-    let noext = dir.path().join("noext");
-    std::fs::rename(&p, &noext).unwrap();
-    let mut e = crate::widgets::editor::Editor::new();
-    e.open(&noext).unwrap();
-    assert!(e.hex.is_some(), "sniffed as a zip, refused, still viewable");
-    assert!(e.archive.is_none());
-
-    // Exact boundary (`>`): sparse file at `ZIP_LIST_CAP` reaches the parser.
-    let atcap = dir.path().join("atcap.zip");
-    let f = std::fs::File::create(&atcap).unwrap();
-    f.set_len(ZIP_LIST_CAP).unwrap();
-    drop(f);
-    let err = list(&atcap, ArchiveKind::Zip).unwrap_err();
-    assert!(
-        !err.to_string().contains("too large to list"),
-        "at the cap the size gate must not fire: {err}"
-    );
-
-    // Ordinary jar under the cap (38k members) still lists cleanly.
-    let ordinary = dir.path().join("ordinary.zip");
-    write_zip_with_entries(&ordinary, 38_000);
-    assert!(std::fs::metadata(&ordinary).unwrap().len() < ZIP_LIST_CAP);
-    assert_eq!(
-        list(&ordinary, ArchiveKind::Zip).unwrap().entries.len(),
-        38_000
-    );
-}
-
-/// #493, #198: a `.tar.gz` expanding past `TAR_LIST_CAP` and a raw `.tar`
-/// larger than `TAR_LIST_CAP` both refuse to list and explain the hex
-/// fallback when opened in the editor (magic route and extension route).
-#[test]
-fn tar_and_targz_list_caps_refuse_and_explain_in_hex_viewer() {
-    let dir = tempfile::tempdir().unwrap();
-
-    // Extensionless tar.gz whose decoded stream blows TAR_LIST_CAP.
-    let bomb = dir.path().join("noext");
-    {
-        let f = std::fs::File::create(&bomb).unwrap();
-        let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
-        let mut t = tar::Builder::new(gz);
-        let zeros = vec![0u8; (TAR_LIST_CAP / 4) as usize];
-        for i in 0..5 {
-            let mut hdr = tar::Header::new_gnu();
-            hdr.set_size(zeros.len() as u64);
-            hdr.set_cksum();
-            t.append_data(&mut hdr, format!("z{i}.bin"), &zeros[..])
-                .unwrap();
-        }
-        t.into_inner().unwrap().finish().unwrap();
-    }
-    assert!(
-        std::fs::metadata(&bomb).unwrap().len() < 50 * 1024 * 1024,
-        "compressed bomb stays under the editor's general cap"
-    );
-    let err = list(&bomb, ArchiveKind::TarGz).unwrap_err();
-    assert!(err.to_string().contains("listing cap"), "{err}");
-    let mut e = crate::widgets::editor::Editor::new();
-    e.open(&bomb).unwrap();
-    assert!(e.hex.is_some());
-    assert!(
-        is_list_cap_refusal(&e.status),
-        "decoded cap refusal reaches the reader: {}",
-        e.status
-    );
-
-    // Oversized sparse raw `.tar` with a ustar header (extension route).
-    let big = dir.path().join("big.tar");
-    {
-        let mut header = [0u8; 512];
-        header[..5].copy_from_slice(b"a.bin");
-        header[257..262].copy_from_slice(b"ustar");
-        std::fs::write(&big, header).unwrap();
-        let f = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
-        f.set_len(TAR_LIST_CAP + 1).unwrap();
-    }
-    let err = list(&big, ArchiveKind::Tar).unwrap_err();
-    assert!(err.to_string().contains("too large to list"), "{err}");
-    let mut e = crate::widgets::editor::Editor::new();
-    e.open(&big).unwrap();
-    assert!(e.hex.is_some());
-    assert!(
-        is_list_cap_refusal(&e.status),
-        "raw cap refusal reaches the reader: {}",
-        e.status
-    );
-}
-
 /// #493: a recorded refusal reason stays scoped to the path that armed it
 /// and never leaks onto a later open of the same file (once shrunken) or of
 /// an unrelated file (after a failing open leaves the note armed).
@@ -235,26 +58,32 @@ fn refusal_reason_is_scoped_to_path_and_never_goes_stale() {
     let dir = tempfile::tempdir().unwrap();
 
     // Same file: reload while over cap, shrink under cap, then Reopen as Hex.
-    let shrinking = dir.path().join("shrinking.zip");
-    write_zip_with_entries(&shrinking, (ZIP_LIST_CAP / 80) as usize);
+    let shrinking = dir.path().join("shrinking.csv");
+    std::fs::write(&shrinking, "a,b\n").unwrap();
+    // Sparse beyond its first line, so no text.
+    let file = std::fs::OpenOptions::new().write(true).open(&shrinking);
+    file.unwrap()
+        .set_len(crate::sheet::CSV_BYTES_CAP + 1)
+        .unwrap();
+    let is_cap_refusal = |status: &str| status.contains("too large");
     let mut e = crate::widgets::editor::Editor::new();
     e.open(&shrinking).unwrap();
-    assert!(e.hex.is_some() && is_list_cap_refusal(&e.status));
+    assert!(e.hex.is_some() && is_cap_refusal(&e.status));
     e.open(&shrinking).unwrap();
-    write_zip_with_entries(&shrinking, 10);
+    std::fs::write(&shrinking, "a,b\n1,2\n").unwrap();
     e.open(&shrinking).unwrap();
-    assert!(e.archive.is_some(), "lists once under the cap");
+    assert!(e.sheet.is_some(), "a grid once under the cap");
     e.open_hex(&shrinking).unwrap();
     assert!(
-        !is_list_cap_refusal(&e.status),
+        !is_cap_refusal(&e.status),
         "stale cap reason must not explain it now: {}",
         e.status
     );
 
-    // Unrelated file: a 60 MB UTF-16 `.zip` arms the note then fails
+    // Unrelated file: a 60 MB UTF-16 `.csv` arms the note then fails
     // before reaching any viewer; a later `open_hex` on another file must
     // not inherit that note.
-    let armed = dir.path().join("armed.zip");
+    let armed = dir.path().join("armed.csv");
     {
         let mut f = std::fs::File::create(&armed).unwrap();
         // The byte-order mark declares the head text, so neither the
@@ -274,157 +103,10 @@ fn refusal_reason_is_scoped_to_path_and_never_goes_stale() {
     std::fs::write(&plain, [0u8, 1, 2, 3, 0, 255]).unwrap();
     e.open_hex(&plain).unwrap();
     assert!(
-        !e.status.contains("too large to list"),
+        !e.status.contains("too large"),
         "a note from another file must not explain this one: {}",
         e.status
     );
-}
-
-/// #1645: `.tar.xz`, `.tar.bz2`, and `.tar.zst` browse with their three
-/// members under every extension alias and with no extension, and extract
-/// members cleanly.
-#[test]
-fn compressed_tars_list_and_extract_by_extension_and_content() {
-    struct Case {
-        kind: ArchiveKind,
-        label: &'static str,
-        names: &'static [&'static str],
-    }
-    let cases = [
-        Case {
-            kind: ArchiveKind::TarXz,
-            label: "TAR.XZ",
-            names: &["proj-1.0.tar.xz", "proj-1.0.txz", "release-asset"],
-        },
-        Case {
-            kind: ArchiveKind::TarBz2,
-            label: "TAR.BZ2",
-            names: &[
-                "proj-1.0.tar.bz2",
-                "proj-1.0.tbz2",
-                "proj-1.0.tbz",
-                "bz2-asset",
-            ],
-        },
-        Case {
-            kind: ArchiveKind::TarZst,
-            label: "TAR.ZST",
-            names: &["proj-1.0.tar.zst", "proj-1.0.tzst", "zst-asset"],
-        },
-    ];
-
-    let tmp = tempfile::tempdir().unwrap();
-    let tar = proj_tar();
-    for case in cases {
-        let payload = compressed(case.kind, &tar);
-        for name in case.names {
-            let p = tmp.path().join(name);
-            std::fs::write(&p, &payload).unwrap();
-            let mut e = crate::widgets::editor::Editor::new();
-            e.open(&p).unwrap();
-            let view = e
-                .archive
-                .as_ref()
-                .unwrap_or_else(|| panic!("{name} opens as an archive, not hex"));
-            assert_eq!(view.kind.label(), case.label, "{name}");
-            let members: Vec<&str> = view.entries.iter().map(|m| m.path.as_str()).collect();
-            assert_eq!(
-                members,
-                ["proj/", "proj/README.md", "proj/main.rs"],
-                "{name}"
-            );
-            let out =
-                extract_member(&p, view.kind, "proj/main.rs", &tmp.path().join("out")).unwrap();
-            assert_eq!(std::fs::read_to_string(out).unwrap(), "fn main(){}\n");
-        }
-    }
-}
-
-/// #1645: a V7 tar (no `ustar` magic, `tar --format=v7`) and an empty
-/// tar (zero blocks) inside xz both list, where each fell through to hex.
-#[test]
-fn a_v7_or_empty_tar_xz_lists() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut t = tar::Builder::new(Vec::new());
-    let body = "old\n";
-    let mut hdr = tar::Header::new_old();
-    hdr.set_size(body.len() as u64);
-    hdr.set_mode(0o600);
-    hdr.set_cksum();
-    t.append_data(&mut hdr, "v7.txt", body.as_bytes()).unwrap();
-    let v7 = t.into_inner().unwrap();
-    assert_ne!(&v7[257..262], b"ustar");
-    for (name, tar_bytes, want) in [
-        ("v7.tar.xz", v7, &["v7.txt"][..]),
-        ("empty.tar.xz", Vec::new(), &[][..]),
-    ] {
-        let p = tmp.path().join(name);
-        std::fs::write(&p, compressed(ArchiveKind::TarXz, &tar_bytes)).unwrap();
-        let mut e = crate::widgets::editor::Editor::new();
-        e.open(&p).unwrap();
-        let view = e
-            .archive
-            .as_ref()
-            .unwrap_or_else(|| panic!("{name} opens as an archive, not hex"));
-        assert_eq!(view.kind.label(), "TAR.XZ", "{name}");
-        let names: Vec<&str> = view.entries.iter().map(|m| m.path.as_str()).collect();
-        assert_eq!(names, want, "{name}");
-    }
-}
-
-/// #1645: a `.tar.bz2` of several streams (`pbzip2`, `lbzip2`) and a
-/// `.tar.zst` of several frames, each behind a skippable frame (`pzstd`),
-/// list every member, as `tar` does, not only the first stream's.
-#[test]
-fn a_multi_stream_tar_bz2_or_tar_zst_lists_every_member() {
-    let tmp = tempfile::tempdir().unwrap();
-    let tar = proj_tar();
-    // Mid-way through the second member's header.
-    let (head, tail) = tar.split_at(700);
-    for (name, kind) in [
-        ("multi.tar.bz2", ArchiveKind::TarBz2),
-        ("multi.tar.zst", ArchiveKind::TarZst),
-    ] {
-        let mut bytes = Vec::new();
-        for part in [head, tail] {
-            if kind == ArchiveKind::TarZst {
-                bytes.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
-                bytes.extend_from_slice(&4u32.to_le_bytes());
-                bytes.extend_from_slice(b"skip");
-            }
-            bytes.extend(compressed(kind, part));
-        }
-        let p = tmp.path().join(name);
-        std::fs::write(&p, &bytes).unwrap();
-        let view = list(&p, kind).unwrap();
-        assert_eq!(view.entries.len(), 3, "{name}");
-        // By content too (#1645 review): `pzstd` output opens with a
-        // skippable frame, not the zstd magic.
-        let bare = tmp.path().join(format!("{}-asset", kind.label()));
-        std::fs::write(&bare, &bytes).unwrap();
-        let mut e = crate::widgets::editor::Editor::new();
-        e.open(&bare).unwrap();
-        let opened = e.archive.as_ref().map(|a| (a.kind, a.entries.len()));
-        assert_eq!(opened, Some((kind, 3)), "{name} without its extension");
-    }
-}
-
-/// #1645 negative: compressed non-tar files (`.xz`, `.bz2`, `.zst`) are not
-/// opened as archives.
-#[test]
-fn plain_compressed_non_tar_files_are_not_archives() {
-    let tmp = tempfile::tempdir().unwrap();
-    for (name, kind) in [
-        ("notes.txt.xz", ArchiveKind::TarXz),
-        ("notes.txt.bz2", ArchiveKind::TarBz2),
-        ("notes.txt.zst", ArchiveKind::TarZst),
-    ] {
-        let p = tmp.path().join(name);
-        std::fs::write(&p, compressed(kind, b"just some notes\n")).unwrap();
-        let mut e = crate::widgets::editor::Editor::new();
-        e.open(&p).unwrap();
-        assert!(e.archive.is_none(), "{name}: not a tar, so not an archive");
-    }
 }
 
 /// #225: light-theme ink stays readable and carries the theme's pill.
@@ -633,34 +315,24 @@ fn editor_overlay_aligns_with_lsp_across_a_lone_cr() {
 }
 
 /// #1645: piped xz, bzip2, and zstd (including `pzstd` skippable frames)
-/// are staged under tar-archive extensions that `Editor::open` routes to
-/// the archive browser before its text-size guard.
+/// are staged under the names of tar archives, which `Editor::open` gives to
+/// the archives extension before its text-size guard.
 #[test]
-fn staged_compressed_archive_stdin_routes_to_tar_browsers() {
+fn staged_compressed_archive_stdin_goes_to_the_archives_extension() {
     use crate::archive::{ArchiveKind, kind_from_ext};
     use crate::magic::Magic;
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut t = tar::Builder::new(Vec::new());
-    let mut hdr = tar::Header::new_ustar();
-    hdr.set_size(3);
-    hdr.set_mode(0o600);
-    hdr.set_cksum();
-    t.append_data(&mut hdr, "a.txt", &b"hi\n"[..]).unwrap();
     let mut xz = Vec::new();
-    lzma_rs::xz_compress(&mut std::io::Cursor::new(t.into_inner().unwrap()), &mut xz).unwrap();
+    lzma_rs::xz_compress(&mut &[0; 1024][..], &mut xz).unwrap();
     let p = stage_stdin(tmp.path(), &xz, None).unwrap();
-    assert_eq!(
-        kind_from_ext(&p),
-        Some(ArchiveKind::TarXz),
-        "{}",
-        p.display()
-    );
     let mut e = crate::widgets::editor::Editor::new();
     e.open(&p).unwrap();
-    assert_eq!(e.archive.as_ref().expect("browsed").kind.label(), "TAR.XZ");
+    let wanted = e.wanted_viewer.expect("asks for its extension");
+    assert_eq!(wanted.viewer, "archives/trees");
 
     for (magic, kind) in [
+        (Magic::Xz, ArchiveKind::TarXz),
         (Magic::Bzip2, ArchiveKind::TarBz2),
         (Magic::Zstd, ArchiveKind::TarZst),
     ] {

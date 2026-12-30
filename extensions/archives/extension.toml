@@ -1,11 +1,14 @@
-# Archives as trees. croft opens .zip, .tar and the like itself for now (#3095);
-# until that leaves the core, this offers other names such a file goes by.
+# Archives as trees. croft asks this extension about every file that is one
+# (#3095), whether or not it is here yet, and offers to add it.
 id = "archives"
 name = "Archives"
-version = "0.1.0"
+version = "0.2.0"
 description = "Browse a zip or tar archive as a tree and take files out of it"
 api_version = 2
 
 [runtime]
 program = "bin/archive_tree"
-trees = ["cbz", "ipa", "kmz", "ova", "xpi"]
+trees = [
+  "aar", "apk", "cbz", "ear", "epub", "ipa", "jar", "kmz", "nupkg", "ova", "tar", "tbz",
+  "tbz2", "tgz", "txz", "tzst", "vsix", "war", "whl", "xpi", "zip",
+]

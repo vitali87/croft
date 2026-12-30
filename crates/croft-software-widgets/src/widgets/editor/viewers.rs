@@ -782,97 +782,6 @@ pub(super) fn render_hex(
     );
 }
 
-/// Paint an archive browser tab (#179): header, member rows (selected
-/// highlighted, sizes right-aligned), and a hint row. Frame truth for
-/// the row band is written back for mouse hit-testing.
-pub(super) fn render_archive(
-    view: &mut crate::archive::ArchiveView,
-    path: Option<&Path>,
-    inner: Rect,
-    buf: &mut Buffer,
-    bg: Color,
-    theme: crate::theme::Theme,
-) {
-    let bg_style = Style::default().bg(bg);
-    for y in inner.y..inner.y + inner.height {
-        for x in inner.x..inner.x + inner.width {
-            buf[(x, y)].set_style(bg_style);
-            buf[(x, y)].set_symbol(" ");
-        }
-    }
-    view.rows_top = 0;
-    view.rows_visible = 0;
-    if inner.height < 4 || inner.width < 20 {
-        return;
-    }
-    let name = path
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| String::from("(archive)"));
-    let header = format!(
-        " {} · {} · {} members · {} bytes ",
-        name,
-        view.kind.label(),
-        view.entries.len(),
-        view.source_byte_size
-    );
-    buf.set_stringn(
-        inner.x,
-        inner.y,
-        &header,
-        inner.width as usize,
-        Style::default()
-            .fg(theme.ui(Color::White))
-            .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
-            .add_modifier(Modifier::BOLD),
-    );
-    let rows_top = inner.y + 1;
-    let rows = inner.height - 2;
-    view.rows_top = rows_top;
-    view.rows_visible = rows;
-    // Keep the selection visible.
-    if view.selected < view.scroll {
-        view.scroll = view.selected;
-    } else if view.selected >= view.scroll + rows as usize {
-        view.scroll = view.selected + 1 - rows as usize;
-    }
-    for r in 0..rows as usize {
-        let idx = view.scroll + r;
-        let Some(entry) = view.entries.get(idx) else {
-            break;
-        };
-        let y = rows_top + r as u16;
-        let marker = if entry.dir { "▸ " } else { "  " };
-        let size = if entry.dir {
-            String::new()
-        } else {
-            format!("{} ", entry.size)
-        };
-        let style = if idx == view.selected {
-            Style::default()
-                .fg(theme.accent_contrast_fg())
-                .bg(theme.accent())
-        } else if entry.dir {
-            Style::default().fg(Color::DarkGray).bg(bg)
-        } else {
-            Style::default().fg(theme.ui(Color::Gray)).bg(bg)
-        };
-        let name_w = (inner.width as usize).saturating_sub(size.len() + 3);
-        let line = format!(" {marker}{:<name_w$}{size}", entry.path, name_w = name_w);
-        buf.set_stringn(inner.x, y, &line, inner.width as usize, style);
-    }
-    let hint = " Enter: open member · E: extract member to a folder ";
-    buf.set_stringn(
-        inner.x,
-        inner.y + inner.height - 1,
-        hint,
-        inner.width as usize,
-        Style::default()
-            .fg(theme.ui(Color::Gray))
-            .bg(theme.ui(Color::Rgb(0x07, 0x33, 0x55))),
-    );
-}
-
 /// The tree an extension's program shows of a file (#3095).
 pub(super) fn render_tree(
     view: &mut crate::ext_tree::TreeView,
@@ -1302,7 +1211,6 @@ impl Editor {
         self.sheet = None;
         self.hex = None;
         self.log = None;
-        self.archive = None;
         self.tree = None;
         self.markdown_preview = None;
         self.pr_review = None;
@@ -1376,7 +1284,6 @@ impl Editor {
             ("sheet", self.sheet.is_some()),
             ("hex", self.hex.is_some()),
             ("log", self.log.is_some()),
-            ("archive", self.archive.is_some()),
             ("tree", self.tree.is_some()),
             ("markdown preview", self.markdown_preview.is_some()),
             ("PR review", self.pr_review.is_some()),
@@ -1684,30 +1591,6 @@ impl Editor {
         self.status = format!("Opened document {}", path.display());
     }
 
-    /// Archive browser (#179): list the members read-only; Enter
-    /// extracts one to scratch and reopens it through the dispatch.
-    pub(super) fn open_archive(
-        &mut self,
-        path: &Path,
-        kind: crate::archive::ArchiveKind,
-    ) -> Result<()> {
-        let view = crate::archive::list(path, kind).map_err(|e| {
-            let reason = if crate::archive::is_list_cap_error(&e) {
-                Refusal::PastCap
-            } else {
-                Refusal::NotItsFormat
-            };
-            refused(reason, format!("Archive open failed: {e}"))
-        })?;
-        // A listing that succeeds positively disproves any refusal armed
-        // for this path, so it cannot be left to explain a later view.
-        self.route_note = None;
-        self.become_viewer(path, Self::disk_stamp_of(path));
-        self.archive = Some(view);
-        self.status = format!("Opened archive {}", path.display());
-        Ok(())
-    }
-
     /// Rendered SVG preview (#175): rasterise through resvg at a fixed
     /// quality (the PDF philosophy — one raster per open, no re-render
     /// on pane resize) and hand the PNG to the standard image pipeline.
@@ -1880,7 +1763,6 @@ impl Editor {
             || self.sheet.is_some()
             || self.image.is_some()
             || self.hex.is_some()
-            || self.archive.is_some()
             || self.tree.is_some()
             || self.pr_review.is_some()
             || self.fleet.is_some()
@@ -1897,21 +1779,11 @@ impl Editor {
                 .is_some_and(|md| md.doc_path.is_some())
     }
 
-    /// Route a gzip-magic file: a tar inside opens the archive browser, one
-    /// compressed text file opens as its text (#1469). `false` leaves the
-    /// caller to fall back to hex; a size refusal on either route rides
-    /// along as the route note so the viewer can say why.
+    /// Open a gzip that holds no tar as the text of the one file it compresses,
+    /// such as a rotated `app.log.1.gz` (#1469). `false`, for a binary one or one
+    /// too large once decompressed, leaves the caller to fall back to hex; a size
+    /// refusal rides along as the route note so the viewer can say why.
     pub(super) fn route_gzip(&mut self, path: &Path) -> bool {
-        match self.open_archive(path, crate::archive::ArchiveKind::TarGz) {
-            Ok(()) => return true,
-            Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                self.route_note = Some((path.to_path_buf(), e.to_string()));
-                return false;
-            }
-            Err(_) => {}
-        }
-        // Not a tar: one compressed file, such as a rotated `app.log.1.gz`.
-        // Its text opens; binary, or too large once decompressed, stays hex.
         match self.open_gunzipped(path) {
             Ok(()) => true,
             Err(e) => {
