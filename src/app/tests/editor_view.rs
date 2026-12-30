@@ -2418,3 +2418,33 @@ fn clicking_another_comment_box_keeps_the_first_boxs_draft() {
     assert_eq!(app.editor.comment_focus.as_ref().map(|f| f.id), Some(2));
     assert_eq!(app.editor.focus_for_comment(1).reply, "unsent");
 }
+
+/// OSC 22: the Find bar's input rows are text fields, so over them the pointer
+/// is an I-beam; over its border, title and mode chips it is an arrow.
+#[test]
+fn the_pointer_is_an_i_beam_over_the_find_bars_input_rows() {
+    use crate::pointer_shape::PointerShape::{Arrow, Text};
+    let (mut app, _tmp, _, _) = app_with_open_file_and_editor_cell();
+    app.open_editor_find();
+    draw(&mut app, 100, 30);
+    let bar = app.editor_find.as_ref().unwrap().last_rect;
+    assert!(bar.width > 0, "the bar is drawn");
+    assert_eq!(
+        app.pointer_shape_at(bar.x + 4, bar.y + 1),
+        Text,
+        "query row"
+    );
+    assert_eq!(
+        app.pointer_shape_at(bar.x + 4, bar.y),
+        Arrow,
+        "title border"
+    );
+    app.editor_find.as_mut().unwrap().replace_visible = true;
+    draw(&mut app, 100, 30);
+    let bar = app.editor_find.as_ref().unwrap().last_rect;
+    assert_eq!(
+        app.pointer_shape_at(bar.x + 4, bar.y + 2),
+        Text,
+        "replace row"
+    );
+}

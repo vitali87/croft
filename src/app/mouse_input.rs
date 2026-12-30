@@ -118,6 +118,11 @@ impl App {
         if self.popup_open() || self.context_menu.is_some() {
             return false;
         }
+        if let Some(find) = &self.editor_find
+            && find.input_at(col, row)
+        {
+            return true;
+        }
         if self.sidebar_view == SidebarView::SourceControl {
             // The commit message box, as far as a click reaches it.
             return rect_contains(self.source_control.last_input_area, col, row);
