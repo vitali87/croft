@@ -138,7 +138,7 @@ impl FenceMachine {
                                         FenceEvent::EditEnd
                                     });
                                     self.state = FenceState::Outside;
-                                } else if self.buf.starts_with('«') {
+                                } else if looks_like_marker(&self.buf[..nl]) {
                                     // A marker where the body should go on:
                                     // the fence was not closed. Abort it. A
                                     // valid header goes on to open its own
@@ -174,7 +174,8 @@ impl FenceMachine {
                             }
                             None => {
                                 if END_MARKER.starts_with(self.buf.as_str())
-                                    || self.buf.starts_with('«')
+                                    || looks_like_marker(&self.buf)
+                                    || MARKER_STARTS.iter().any(|m| m.starts_with(&self.buf))
                                 {
                                     // Could still become the terminator (or
                                     // is it, pending its newline), or is a
@@ -270,14 +271,13 @@ impl FenceMachine {
     }
 }
 
+/// How a fence marker starts, current or old.
+const MARKER_STARTS: [&str; 6] = ["«EDIT", "«NOTE", "«END", "<<<EDIT", "<<<NOTE", "<<<END"];
+
 /// Whether `line` starts like a fence marker, current or old: such a line
 /// that did not parse is a protocol slip worth reporting, not prose.
 fn looks_like_marker(line: &str) -> bool {
-    ["EDIT", "NOTE", "END"].iter().any(|word| {
-        line.strip_prefix('«')
-            .or_else(|| line.strip_prefix("<<<"))
-            .is_some_and(|rest| rest.starts_with(word))
-    })
+    MARKER_STARTS.iter().any(|m| line.starts_with(m))
 }
 
 /// Parse an EDIT header into its [`FenceEvent::EditStart`]. Two forms:

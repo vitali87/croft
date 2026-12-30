@@ -3477,3 +3477,33 @@ fn selection_ask_turn_omits_rest_of_file() {
     assert!(t.contains("lines 3-4 in your partner's gutter"));
     assert!(t.contains("explain"));
 }
+
+/// Text may start a line with a quotation: only a marker's word ends a body.
+#[test]
+fn a_quotation_at_the_start_of_a_body_line_is_body() {
+    let text = "«Bonjour», puis partit.\n«Привет»\n«E»\n<<<<<<< HEAD\n<b>";
+    for chunk in [1, 4, 1000] {
+        let events = run_chunks(&format!("«EDIT a.md:1-1»\n{text}\n«END»\n"), chunk);
+        let body: String = (events.iter())
+            .filter_map(|e| match e {
+                FenceEvent::EditBody(b) => Some(b.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(body, text, "chunk {chunk}");
+        assert!(matches!(events.last(), Some(FenceEvent::EditEnd)));
+    }
+}
+
+/// The old markers end a body, too, or they would be written into the file.
+#[test]
+fn an_old_marker_inside_a_body_aborts_it() {
+    for chunk in [1, 4, 1000] {
+        let events = run_chunks("«EDIT a.md:1-1»\none\n<<<END>>>\nwords\n«END»\n", chunk);
+        assert!(events.iter().any(|e| matches!(e, FenceEvent::EditAbort)));
+        assert!(!events.iter().any(|e| matches!(e, FenceEvent::EditEnd)));
+        let body =
+            (events.iter()).filter(|e| matches!(e, FenceEvent::EditBody(b) if b.contains('<')));
+        assert_eq!(body.count(), 0, "chunk {chunk}");
+    }
+}
