@@ -1579,3 +1579,45 @@ fn a_commit_to_the_write_ahead_log_reads_the_tables_again() {
     settle(&mut app);
     assert_eq!(shown(&app).1, ["one", "two"]);
 }
+
+/// Word and OpenDocument texts go to the documents extension, `.doc` files of
+/// another kind do not (#1979), and what its program read cannot be saved over
+/// the file.
+#[test]
+fn a_word_file_is_shown_by_its_extension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_database(tmp.path());
+    // Only the letters: an answer holds no raw control bytes.
+    let script = LINES.replace(
+        "\"$file\" | tr -d '\\n')\n      pictures",
+        "\"$file\" | tr -dc a-z)\n      pictures",
+    );
+    assert_ne!(script, LINES);
+    add_program(&mut app, "documents", &script);
+    allow(&mut app, "documents");
+    app.refresh_extensions();
+    app.coloring_due = false;
+    let put = |name: &str, bytes: &[u8]| {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let zip = b"PK\x03\x04\nhello\n";
+    for name in ["memo.docx", "Memo.ODT", "memo.doc"] {
+        let file = put(name, zip);
+        app.editor.open_preview(&file).unwrap();
+        app.drain_table_asks();
+        settle(&mut app);
+        let view = app.editor.markdown_preview.as_ref().expect(name);
+        assert!(view.program.is_some(), "{name}");
+        assert!(app.editor.preview, "still the preview tab");
+        assert!(app.editor.save_to_disk().is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), zip);
+    }
+
+    let page = put("page.doc", b"<html><body>Hello</body></html>\n");
+    app.editor.open_preview(&page).unwrap();
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty());
+    assert_eq!(app.editor.lines[0], "<html><body>Hello</body></html>");
+}

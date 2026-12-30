@@ -1002,7 +1002,7 @@ Open as a read-only info card: format, codec, duration, dimensions, sample rate,
 
 **Word documents (`.docx`, `.odt`, `.doc`)**
 
-Open as a rendered read-only document: headings, emphasis, lists, tables and embedded pictures. `File: Reopen as Text` moves on to the underlying container (archive browser / hex).
+The `documents` extension shows them, and croft offers to add it when you open one without it. They open as a rendered read-only document: headings, emphasis, lists, tables and embedded pictures. `File: Reopen as Text` moves on to the underlying container (archive browser / hex).
 
 A Word 97-2003 `.doc` shows its text, headings, lists and tables, without emphasis or pictures. A password-protected or Word 95 document says so instead.
 

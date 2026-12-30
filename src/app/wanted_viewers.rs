@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::app::App;
-use crate::mcp::registry::{ContributedViewer, TABLE_VIEWER};
+use crate::mcp::registry::ContributedViewer;
 use crate::widgets::editor::{Editor, WantedState, WantedViewer};
 use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
 
@@ -15,9 +15,10 @@ impl App {
     /// changed something on screen.
     pub(super) fn see_to_wanted_viewer(&mut self) -> bool {
         let wanted = |tab: &Editor| (tab.wanted_viewer).filter(|w| w.state == WantedState::New);
-        let Some(WantedViewer { ext_id, .. }) = wanted(&self.editor) else {
+        let Some(wanted) = wanted(&self.editor) else {
             return false;
         };
+        let ext_id = wanted.ext_id();
         // Another question is on screen, or the list of extensions is on its way.
         if self.input_prompt.is_some() {
             return false;
@@ -25,13 +26,15 @@ impl App {
         let Some(path) = self.editor.path.clone() else {
             return false;
         };
-        let viewer = self.table_program_for(ext_id, &path);
+        let viewer = self.program_for(wanted, &path);
         let installed = self.installed_extensions.contains(ext_id);
         let listed = installed || crate::mcp::registry_index::is_index_entry(ext_id);
         if viewer.is_none() && !listed && self.ext_index_refresh.is_some() {
             return false;
         }
-        self.set_wanted_state(ext_id, &path, WantedState::Told);
+        if let Some(wanted) = &mut self.editor.wanted_viewer {
+            wanted.state = WantedState::Told;
+        }
         let name = self.status_path(&path);
         if let Some(viewer) = viewer {
             self.open_in_viewer(&viewer, &path);
@@ -58,30 +61,23 @@ impl App {
         true
     }
 
-    /// The program that shows `path` as tables: the extension `ext_id`'s, or that
-    /// of another one that names such files.
-    fn table_program_for(&self, ext_id: &str, path: &Path) -> Option<ContributedViewer> {
+    /// The `wanted` viewer, or that of another extension that shows such files the
+    /// same way.
+    fn program_for(&self, wanted: WantedViewer, path: &Path) -> Option<ContributedViewer> {
         let (dir, disabled) = (&self.config_dir, &self.disabled_extensions);
-        let key = format!("{ext_id}/{TABLE_VIEWER}");
-        crate::mcp::registry::viewer_by_id_in_dir(dir, disabled, &key)
+        let same = |v: &ContributedViewer| {
+            v.program.is_some() && wanted.viewer.ends_with(&format!("/{}", v.id))
+        };
+        crate::mcp::registry::viewer_by_id_in_dir(dir, disabled, wanted.viewer)
             .or_else(|| crate::mcp::registry::viewer_for_path_in_dir(dir, disabled, path))
-            .filter(|v| v.program.is_some() && v.id == TABLE_VIEWER)
-    }
-
-    fn set_wanted_state(&mut self, ext_id: &str, path: &Path, state: WantedState) {
-        if self.editor.path.as_deref() == Some(path)
-            && let Some(wanted) = &mut self.editor.wanted_viewer
-            && wanted.ext_id == ext_id
-        {
-            wanted.state = state;
-        }
+            .filter(same)
     }
 
     /// The extension `id` was added or turned on: the tabs that need it ask it.
     pub(super) fn ask_wanted_viewer_again(&mut self, id: &str) {
         for tab in self.every_tab() {
             if let Some(wanted) = &mut tab.wanted_viewer
-                && wanted.ext_id == id
+                && wanted.ext_id() == id
             {
                 wanted.state = WantedState::New;
             }

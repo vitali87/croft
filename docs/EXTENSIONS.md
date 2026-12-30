@@ -164,7 +164,7 @@ Why a separate process, rather than loading code into croft:
   after a crash, as other unsaved edits do. Undo reaches back to the last save
   or turned page.
 * **Documents:** the same for the file extensions in `documents`, which croft
-  shows as formatted text with its pictures, as it does a Word file.
+  shows as formatted text with its pictures.
 * **Trees:** the same for the file extensions in `trees`: what the file is made
   of, as branches that open and close. A node may hold a file, as an archive's
   members do. Enter opens it in a tab of its own, read-only, and E extracts it to
@@ -176,7 +176,7 @@ Why a separate process, rather than loading code into croft:
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the extensions for SQLite files, archives, Word
   and OpenDocument texts, and spreadsheets, for every target (below). Where croft
-  still opens the usual names itself, they add others: `.dotx`, `.xltx`, `.ova`.
+  still opens the usual names itself, they add others: `.xltx`, `.ova`.
   Arduino, CUDA, Cake and HiveQL code is colored by one more.
 * **Problems:** for the file extensions in `problems`, a program finds what is
   wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
@@ -460,8 +460,8 @@ leaves first. Needs the crates.io setup above.
 
 ### Phase 4: File viewers out
 
-SQLite is out. Next: spreadsheets (calamine and umya-spreadsheet), Word and
-OpenDocument, archives, log colouring, notebooks.
+SQLite and the Word and OpenDocument texts are out. Next: spreadsheets (calamine
+and umya-spreadsheet), archives, log colouring, notebooks.
 
 ### Phase 5: Grammars out
 

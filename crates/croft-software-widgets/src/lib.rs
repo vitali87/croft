@@ -16,7 +16,7 @@ pub(crate) use croft_software_core::{
     session_state, shell_integration, snippets, ssh_hosts, startup_gate, text_edit, workspace,
 };
 pub(crate) use croft_software_formats::{
-    agent_lane, agents, ansi_backend, archive, code_lens, dependencies, doc_markdown, docx, emmet,
+    agent_lane, agents, ansi_backend, archive, code_lens, dependencies, doc_markdown, emmet,
     ext_table, file_ref, fleet, hex, history, iterm2_inline, live_run, media, merge, merge_editor,
     notebook_kernel, pdf, port_detect, pr_review, provenance, rewind, sheet, svg, triggers,
     undo_rebase,

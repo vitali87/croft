@@ -360,7 +360,7 @@ impl App {
         let has_cells = self.unopened_tables.iter().any(|t| t.path == path);
         if !has_cells
             && let Some(at) = self.table_asks.iter().position(|a| a.id == id)
-            && self.table_asks[at].want == Want::Open
+            && matches!(self.table_asks[at].want, Want::Open | Want::Document { .. })
         {
             self.table_asks[at].in_tab = self.wait_in_tab(path, id);
         }
@@ -903,14 +903,18 @@ impl App {
         Ok(())
     }
 
-    /// Show `tables` in the tabs that wait for them, wherever the reader is now.
-    fn fill_waiting_tabs(&mut self, ask: &TableAsk, tables: &Tables) -> Result<(), String> {
+    /// Have the tabs that wait for the answer to `ask` `show` it, wherever the
+    /// reader is now.
+    fn fill_waiting_tabs(
+        &mut self,
+        ask: &TableAsk,
+        show: impl Fn(&mut Editor),
+    ) -> Result<(), String> {
         if self.has_unsaved_tab(&ask.path) {
             return Err(String::from("it has unsaved changes now; save it first"));
         }
-        let view = view_of(ask, tables.clone())?;
         for tab in self.tabs_waiting_to_show(ask.id, &ask.path) {
-            tab.show_tables(&ask.path, view.clone());
+            show(tab);
             note_change_since(ask, tab);
         }
         if self.editor.path.as_deref() == Some(&ask.path) {
@@ -924,7 +928,8 @@ impl App {
         let (path, key) = (ask.path.as_path(), ask.key.as_str());
         match (&ask.want, got) {
             (Want::Open, Got::Tables(tables, _)) if ask.in_tab => {
-                self.fill_waiting_tabs(ask, &tables)?;
+                let view = view_of(ask, tables)?;
+                self.fill_waiting_tabs(ask, |tab| tab.show_tables(&ask.path, view.clone()))?;
             }
             (Want::Open, Got::Tables(tables, _)) => {
                 let view = view_of(ask, tables)?;
@@ -948,6 +953,15 @@ impl App {
                     true => format!("{why} Press {save} again to save it"),
                     false => format!("{why} Save it on its own to confirm"),
                 };
+            }
+            (Want::Document { again: false }, Got::Document(markdown, pictures)) if ask.in_tab => {
+                let program = ViewProgram {
+                    pictures,
+                    ..program_for(ask)
+                };
+                self.fill_waiting_tabs(ask, |tab| {
+                    tab.show_program_document(&ask.path, markdown.clone(), program.clone());
+                })?;
             }
             (Want::Document { again: false }, Got::Document(markdown, pictures)) => {
                 let program = ViewProgram {

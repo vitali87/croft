@@ -16,7 +16,6 @@ anyhow = { workspace = true }
 base64 = { workspace = true }
 bzip2 = { workspace = true }
 calamine = { workspace = true }
-cfb = { workspace = true }
 color_quant = { workspace = true }
 crossterm = { workspace = true }
 csv = { workspace = true }
@@ -47,12 +46,17 @@ url = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
+cfb = { workspace = true }
 croft-software-lang = { workspace = true, features = ["test-hooks"] }
 croft-software-core = { workspace = true, features = ["test-hooks"] }
 pretty_assertions = { workspace = true }
 rusqlite = { workspace = true }
 
-# An extension's program, with tests of its own (#3095).
+# The programs of extensions that have tests of their own (#3095).
 [[example]]
 name = "sqlite_tables"
+test = true
+
+[[example]]
+name = "word_document"
 test = true

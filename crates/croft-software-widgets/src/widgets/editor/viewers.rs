@@ -1572,15 +1572,15 @@ impl Editor {
         }
     }
 
-    /// Show `path`, which only the program of the extension `ext_id` can read
-    /// (#3095), as its bytes, and note that the app is to ask that program. A
+    /// Show `path`, which only the extension's `viewer` can read (#3095), as its
+    /// bytes, and note that the app is to ask that program. A
     /// tab that shows it so already keeps how far that got.
-    pub(super) fn open_for_extension(&mut self, path: &Path, ext_id: &'static str) -> Result<()> {
+    pub(super) fn open_for_extension(&mut self, path: &Path, viewer: &'static str) -> Result<()> {
         let same = self.path.as_deref() == Some(path) && self.hex.is_some();
         let before = self.wanted_viewer.take().filter(|_| same);
         self.open_hex(path)?;
         self.wanted_viewer = Some(before.unwrap_or(WantedViewer {
-            ext_id,
+            viewer,
             state: WantedState::New,
         }));
         Ok(())
@@ -1589,18 +1589,6 @@ impl Editor {
     /// Show the tables that a program read from `path` in this tab.
     pub fn show_tables(&mut self, path: &Path, view: crate::sheet::SheetView) {
         self.install_sheet_view(path, view);
-    }
-
-    /// docx/odt read-only preview (#181): the document walks into
-    /// markdown and renders through the preview machinery; embedded
-    /// images extract to scratch and ride the inline-image overlay.
-    pub(super) fn open_doc_preview(&mut self, path: &Path) -> Result<()> {
-        let (md, scratch) = crate::docx::to_markdown_lazy(path, &mut || {
-            crate::paths::doc_images_scratch_dir().ok()
-        })
-        .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
-        self.show_document(path, md, scratch.as_deref());
-        Ok(())
     }
 
     /// Show what an extension's `program` read from `path` (#3095). In a tab
@@ -1904,7 +1892,7 @@ impl Editor {
             // A rendered log's text side is an empty stub, so a save would
             // write one blank line over the file — the #185 truncation class.
             || self.log.is_some()
-            // A docx/odt preview's text side is a STUB (#200 review):
+            // A document or media preview's text side is a STUB (#200 review):
             // letting a save through would overwrite the document with
             // the placeholder, the exact #185 class.
             || self
@@ -3112,14 +3100,13 @@ impl Editor {
     }
 
     /// Re-render a preview when table fit width or inline-image capability
-    /// changes (#1056, #970), keeping side-preview and docx/media sources intact.
+    /// changes (#1056, #970), keeping side-preview, document and media sources intact.
     pub(super) fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
         let Some(md) = self.markdown_preview.as_ref() else {
             return;
         };
         let allow_inline_images = !self.cell_images;
         if md.doc_path.is_some() {
-            let is_media = md.media;
             let Some(source) = md.table_source.clone() else {
                 if let Some(md) = self.markdown_preview.as_mut() {
                     md.built_width = width;
@@ -3129,10 +3116,8 @@ impl Editor {
             };
             let scratch = if let Some(program) = &md.program {
                 program.pictures.clone()
-            } else if is_media {
-                crate::paths::media_scratch_dir().ok()
             } else {
-                crate::paths::doc_images_scratch_dir().ok()
+                crate::paths::media_scratch_dir().ok()
             };
             let (lines, images, _, _, links, has_tables) =
                 crate::markdown::render_markdown_mapped_at_width(
@@ -3145,7 +3130,7 @@ impl Editor {
                 );
             if let Some(md) = self.markdown_preview.as_mut() {
                 md.lines = lines;
-                if !is_media {
+                if !md.media {
                     md.links = links;
                 }
                 md.images = images;
@@ -4117,8 +4102,17 @@ pub(super) struct TablePlace {
 /// shows as bytes (#3095).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WantedViewer {
-    pub ext_id: &'static str,
+    /// `<extension id>/<viewer id>`.
+    pub viewer: &'static str,
     pub state: WantedState,
+}
+
+impl WantedViewer {
+    pub fn ext_id(&self) -> &'static str {
+        self.viewer
+            .split_once('/')
+            .map_or(self.viewer, |(id, _)| id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

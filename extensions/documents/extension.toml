@@ -1,12 +1,11 @@
-# Texts from Word and OpenDocument. croft opens .docx, .doc and .odt itself for
-# now (#3095); until that leaves the core, this offers their templates and the
-# documents with macros, which croft shows as archives or bytes.
+# Texts from Word and OpenDocument (#3095). croft asks this extension about every
+# .docx, .doc and .odt, whether or not it is here yet, and offers to add it.
 id = "documents"
 name = "Documents"
-version = "0.1.0"
-description = "Read Word and OpenDocument templates, and Word files with macros"
+version = "0.2.0"
+description = "Read Word and OpenDocument texts"
 api_version = 2
 
 [runtime]
 program = "bin/word_document"
-documents = ["docm", "dot", "dotm", "dotx", "ott"]
+documents = ["doc", "docm", "docx", "dot", "dotm", "dotx", "odt", "ott"]

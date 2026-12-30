@@ -13,9 +13,6 @@ mod archive_tree;
 #[allow(dead_code)]
 #[path = "../examples/spreadsheet_tables.rs"]
 mod spreadsheet_tables;
-#[allow(dead_code)]
-#[path = "../examples/word_document.rs"]
-mod word_document;
 
 /// The program's answer to one request.
 fn ask(source: &mut impl FileSource, method: &str, params: Value) -> Value {
@@ -184,67 +181,6 @@ fn a_workbook_is_saved_with_its_edited_cells() {
     let got = ask(&mut program, "tables/save", old);
     let why = got["error"]["message"].as_str().unwrap();
     assert_eq!(why, "this kind of spreadsheet is read-only");
-}
-
-#[test]
-fn a_word_template_is_a_document() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("letter.dotx");
-    let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-    let xml = format!(
-        "<w:document xmlns:w=\"{w}\"><w:body><w:p><w:r><w:t>Dear reader</w:t></w:r></w:p>\
-         </w:body></w:document>"
-    );
-    zip_file(&path, &[("word/document.xml", &xml)]);
-    let program = &mut word_document::Text;
-    let got = ask(program, "documents/open", json!({ "path": path }));
-    let text = got["result"]["markdown"].as_str().unwrap();
-    assert_eq!(text.trim(), "Dear reader");
-
-    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/word97/testdata/report.doc");
-    let template = tmp.path().join("report.dot");
-    std::fs::copy(old, &template).unwrap();
-    let got = ask(program, "documents/open", json!({ "path": template }));
-    assert!(got["result"]["markdown"].is_string(), "{got}");
-
-    std::fs::write(&path, "a text").unwrap();
-    let got = ask(program, "documents/open", json!({ "path": path }));
-    let why = got["error"]["message"].as_str().unwrap();
-    assert!(why.starts_with("this is not a Word"), "{why}");
-}
-
-#[test]
-fn a_word_file_has_its_pictures() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (path, folder) = (tmp.path().join("logo.docm"), tmp.path().join("pictures"));
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbImage::new(2, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let xml = format!(
-        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
-         xmlns:r=\"{rels}\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
-         <w:body><w:p><w:r><w:drawing><a:blip r:embed=\"r1\"/></w:drawing></w:r></w:p></w:body>\
-         </w:document>"
-    );
-    let parts = format!(
-        "<Relationships><Relationship Id=\"r1\" Type=\"{rels}/image\" Target=\"media/a.png\"/>\
-         </Relationships>"
-    );
-    let members: [(&str, &[u8]); 3] = [
-        ("word/document.xml", xml.as_bytes()),
-        ("word/_rels/document.xml.rels", parts.as_bytes()),
-        ("word/media/a.png", png.get_ref()),
-    ];
-    zip_bytes(&path, &members);
-    std::fs::create_dir(&folder).unwrap();
-    let params = json!({ "path": path, "pictures": folder });
-    let got = ask(&mut word_document::Text, "documents/open", params);
-    let mut pictures = std::fs::read_dir(&folder).unwrap();
-    let picture = pictures.next().expect("a picture").unwrap().path();
-    let markdown = got["result"]["markdown"].as_str().unwrap();
-    assert!(markdown.contains(picture.to_str().unwrap()), "{markdown}");
 }
 
 #[test]

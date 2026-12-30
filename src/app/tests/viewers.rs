@@ -1,4 +1,4 @@
-//! Non-text viewers: images, PDF, spreadsheets, archives, hex, docx
+//! Non-text viewers: images, PDF, spreadsheets, archives, hex
 //! and extension viewers.
 
 use super::*;
@@ -103,97 +103,6 @@ fn media_magic_routes_renamed_files_and_preserves_typescript() {
     e.open(&source).unwrap();
     assert!(e.markdown_preview.is_none() && e.hex.is_none());
     assert_eq!(e.lines[0], "export const count = 42;");
-}
-
-/// #181 / #200 / #1979: `.docx` and Word 97-2003 `.doc` open as read-only
-/// rendered previews whose saves refuse, while HTML-named `.doc` falls back to
-/// text and truncated compound `.doc` falls back to hex.
-#[test]
-fn docx_and_word97_doc_render_read_only_and_fall_back() {
-    use std::io::Write as _;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    let preview_text = |app: &App| -> String {
-        app.editor
-            .markdown_preview
-            .as_ref()
-            .expect("opens rendered")
-            .lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .map(|s| s.content.as_ref())
-            .collect()
-    };
-
-    // .docx opens rendered and refuses saves.
-    let docx = tmp.path().join("memo.docx");
-    {
-        let f = std::fs::File::create(&docx).unwrap();
-        let mut z = zip::ZipWriter::new(f);
-        let o = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        z.start_file("word/document.xml", o).unwrap();
-        z.write_all(
-            br#"<w:document xmlns:w="x"><w:body>
-<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Memo Title</w:t></w:r></w:p>
-<w:p><w:hyperlink r:id="docs"><w:r><w:t>memo body</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#,
-        )
-        .unwrap();
-        z.start_file("word/_rels/document.xml.rels", o).unwrap();
-        z.write_all(br#"<Relationships><Relationship Id="docs" Type="word/hyperlink" Target="https://example.org/memo" TargetMode="External"/></Relationships>"#).unwrap();
-        z.finish().unwrap();
-    }
-    app.editor.open(&docx).unwrap();
-    assert!(
-        app.editor
-            .markdown_preview
-            .as_ref()
-            .unwrap()
-            .doc_path
-            .is_some()
-    );
-    let all = preview_text(&app);
-    assert!(
-        all.contains("Memo Title") && all.contains("memo body"),
-        "{all}"
-    );
-    assert_eq!(
-        app.editor.markdown_preview.as_ref().unwrap().links.links[0].dest,
-        "https://example.org/memo"
-    );
-    let before = std::fs::read(&docx).unwrap();
-    assert!(app.editor.save_to_disk().is_err(), "docx save refuses");
-    assert_eq!(std::fs::read(&docx).unwrap(), before);
-
-    // Word 97 .doc opens rendered, hides field codes, and refuses saves.
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/croft-software-formats/src/word97/testdata/report.doc");
-    let doc = tmp.path().join("report.doc");
-    std::fs::copy(&fixture, &doc).unwrap();
-    app.editor.open(&doc).unwrap();
-    assert!(app.editor.hex.is_none(), "not the hex viewer");
-    let all = preview_text(&app);
-    for text in ["Quarterly report", "North", "1,200", "日本語"] {
-        assert!(all.contains(text), "{text:?} missing from {all}");
-    }
-    assert!(!all.contains("HYPERLINK"), "field codes stay hidden");
-    let before = std::fs::read(&doc).unwrap();
-    assert!(app.editor.save_to_disk().is_err(), ".doc save refuses");
-    assert_eq!(std::fs::read(&doc).unwrap(), before);
-
-    // Non-Word .doc fallbacks: HTML opens as text, truncated OLE opens as hex.
-    let page = tmp.path().join("page.doc");
-    std::fs::write(&page, "<html><body>Hello</body></html>\n").unwrap();
-    app.editor.open(&page).unwrap();
-    assert!(app.editor.markdown_preview.is_none() && app.editor.hex.is_none());
-    assert_eq!(app.editor.lines[0], "<html><body>Hello</body></html>");
-
-    let broken = tmp.path().join("broken.doc");
-    std::fs::write(&broken, &std::fs::read(&fixture).unwrap()[..3000]).unwrap();
-    app.editor.open(&broken).unwrap();
-    assert!(app.editor.markdown_preview.is_none());
-    assert!(app.editor.hex.is_some(), "a broken .doc opens as bytes");
 }
 
 /// #179: archive browser lists & extracts members, sniffs misnamed zips by

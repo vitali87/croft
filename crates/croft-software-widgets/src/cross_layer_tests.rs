@@ -13,7 +13,6 @@ use crate::archive::{
     ArchiveKind, TAR_LIST_CAP, ZIP_LIST_CAP, extract_member, is_list_cap_refusal, list,
 };
 use crate::dap::session::{DapSession, SourceBreakpoint, delve_test_request};
-use crate::docx::to_markdown;
 use crate::highlight::{LangKind, lang_for_language_id, normalised_language_id};
 use crate::import_vscode::{Report, convert_settings};
 use crate::iterm2_inline::{EXPLORER_SRC_SVG, IconInk, IconState, compose_icon_svg};
@@ -82,25 +81,6 @@ fn decode_png(png: &[u8]) -> RgbaImage {
     image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .unwrap()
         .to_rgba8()
-}
-
-/// The preview's lines as plain text, through the same markdown renderer
-/// `open_doc_preview` uses.
-fn rendered(md: &str) -> Vec<String> {
-    crate::markdown::render_markdown(
-        md,
-        crate::theme::Theme::default(),
-        &mut crate::highlight::LangRegistry::new(),
-    )
-    .iter()
-    .map(|l| {
-        l.spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>()
-    })
-    .map(|l| l.trim_end().to_string())
-    .collect()
 }
 
 fn any_python_completion_server_on_path() -> bool {
@@ -445,83 +425,6 @@ fn plain_compressed_non_tar_files_are_not_archives() {
         e.open(&p).unwrap();
         assert!(e.archive.is_none(), "{name}: not a tar, so not an archive");
     }
-}
-
-/// #1146: footnotes, annotations, tracked deletions, tabs, line breaks,
-/// repeated spaces, and nested text boxes must not lose outer heading or
-/// paragraph text or leak deleted/comment metadata.
-#[test]
-fn odt_preserves_text_around_footnotes_comments_deletions_and_whitespace() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("report.odt");
-    let f = std::fs::File::create(&p).unwrap();
-    let mut z = zip::ZipWriter::new(f);
-    let o =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    z.start_file("content.xml", o).unwrap();
-    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document-content
-  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
-  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
-  xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
-  xmlns:dc="http://purl.org/dc/elements/1.1/"
-  office:version="1.2">
-<office:body><office:text>
-<text:tracked-changes><text:changed-region text:id="ct1"><text:deletion>
-  <office:change-info><dc:creator>Bob</dc:creator></office:change-info>
-  <text:p>Clause 4 is removed.</text:p>
-</text:deletion></text:changed-region></text:tracked-changes>
-<text:h text:outline-level="1">Quarterly results<text:note text:id="n1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>Draft.</text:p></text:note-body></text:note></text:h>
-<text:p>Revenue grew 12% in Q3<text:note text:id="n2" text:note-class="footnote"><text:note-citation>2</text:note-citation><text:note-body><text:p>Unaudited figures.</text:p></text:note-body></text:note> and margins held.</text:p>
-<text:p>The board approved the plan<office:annotation><dc:creator>Ann</dc:creator><dc:date>2026-09-30T10:00:00</dc:date><text:p>Check with legal</text:p></office:annotation> on Monday.</text:p>
-<text:p>Owner<text:tab/>Alice<text:line-break/>Due<text:tab/>Friday</text:p>
-<text:p>Keep<text:s text:c="3"/>gaps<text:s/>here.<draw:frame><draw:text-box><text:p>Side callout.</text:p></draw:text-box></draw:frame></text:p>
-<text:p/>
-<text:p>END</text:p>
-</office:text></office:body></office:document-content>"#;
-    z.write_all(xml.as_bytes()).unwrap();
-    z.finish().unwrap();
-
-    let md = to_markdown(&p, tmp.path()).expect("recognised");
-    assert!(md.contains("# Quarterly results\\[1\\]"), "{md}");
-    assert!(
-        md.contains("Revenue grew 12% in Q3\\[2\\] and margins held."),
-        "{md}"
-    );
-    assert!(
-        md.contains("The board approved the plan on Monday."),
-        "{md}"
-    );
-    assert!(md.contains("Owner    Alice  \nDue    Friday"), "{md}");
-    assert!(!md.contains("OwnerAliceDueFriday"), "{md}");
-    assert!(md.contains("Keep   gaps here."), "{md}");
-    assert!(md.contains("Side callout."), "{md}");
-    assert!(md.contains("END"), "{md}");
-    assert!(md.contains("\\[1\\] Draft."), "{md}");
-    assert!(md.contains("\\[2\\] Unaudited figures."), "{md}");
-    assert!(!md.contains("Clause 4 is removed."), "{md}");
-    assert!(!md.contains("Ann"), "{md}");
-    assert!(!md.contains("Bob"), "{md}");
-    assert!(!md.contains("Check with legal"), "{md}");
-
-    // What the preview shows, not just the markdown handed to it: the
-    // markers and the note text are both on screen.
-    let shown = rendered(&md);
-    assert!(
-        shown.iter().any(|l| l == "Quarterly results[1]"),
-        "{shown:?}"
-    );
-    assert!(
-        shown
-            .iter()
-            .any(|l| l == "Revenue grew 12% in Q3[2] and margins held."),
-        "{shown:?}"
-    );
-    assert!(shown.iter().any(|l| l == "[1] Draft."), "{shown:?}");
-    assert!(
-        shown.iter().any(|l| l == "[2] Unaudited figures."),
-        "{shown:?}"
-    );
 }
 
 /// #225: light-theme ink stays readable and carries the theme's pill.

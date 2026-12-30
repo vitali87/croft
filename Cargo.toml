@@ -233,7 +233,7 @@ bzip2 = "0.6"
 # one on demand (tar/tar.gz/tgz); zip rides the existing zip crate.
 # 0.4.46 verified current on crates.io 2026-08-18.
 tar = "0.4"
-# XML pull parsing for the docx/odt read-only preview (#181): walk
+# XML pull parsing for xlsx saves, and the documents program (#181): walk
 # word/document.xml / content.xml paragraph runs.
 quick-xml = "0.41"
 # OLE compound files for the Word 97-2003 `.doc` preview (#1979): a `.doc`

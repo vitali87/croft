@@ -42,18 +42,13 @@ impl Editor {
             .filter(|md| md.program.is_none())
             .and_then(|md| md.doc_path.clone())
         {
-            let is_media = self.markdown_preview.as_ref().is_some_and(|md| md.media);
             let scroll = self
                 .markdown_preview
                 .as_ref()
                 .map(|m| m.scroll)
                 .unwrap_or(0);
-            // Media cards re-probe headers; documents re-walk XML (#183).
-            let rebuilt = if is_media {
-                self.open_media_preview(&doc).is_ok()
-            } else {
-                self.open_doc_preview(&doc).is_ok()
-            };
+            // A media card re-probes its file's header (#183).
+            let rebuilt = self.open_media_preview(&doc).is_ok();
             if rebuilt && let Some(md) = self.markdown_preview.as_mut() {
                 md.scroll = scroll;
             }
