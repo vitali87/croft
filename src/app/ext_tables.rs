@@ -242,7 +242,8 @@ impl Want {
             }
             Want::Again { table, page, .. } => {
                 let tables = program.open_tables(path, unwanted)?;
-                if *page == Target::At(0) || !tables.tables.iter().any(|t| t.name == *table) {
+                let listed = tables.tables.iter().find(|t| t.name == *table);
+                if listed.is_none_or(|t| *page == Target::At(0) && !t.first.unread()) {
                     return Ok(Got::Tables(tables, None));
                 }
                 let mut got = match page {
@@ -481,9 +482,12 @@ impl App {
             return;
         };
         let at = view.current_sheet;
-        let Some(program) = view.program.as_mut().filter(|p| p.waiting.is_none()) else {
+        let Some(program) = view.program.as_mut() else {
             return;
         };
+        if (self.table_asks.iter()).any(|a| Some(a.id) == program.waiting) {
+            return;
+        }
         if (program.unread.get_mut(at)).is_some_and(std::mem::take) {
             self.ask_table_page(0, Land::Top);
         }

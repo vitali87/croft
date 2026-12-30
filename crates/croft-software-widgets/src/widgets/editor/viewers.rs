@@ -3651,6 +3651,7 @@ impl Editor {
         if let (Some(idx), Some((page, got)), Some(program)) = (paged, page, &view.program) {
             view.sheets[idx] = crate::ext_table::sheet(program, idx, page, got)?;
             view.table_pages[idx].1 = page;
+            view.note_read(idx);
         }
         match current {
             Some(idx) => {

@@ -55,7 +55,16 @@ impl SheetView {
         data.revision = self.sheets[idx].revision + 1;
         self.sheets[idx] = data;
         self.table_pages[idx].1 = page;
+        self.note_read(idx);
         self.put_edits_back();
+    }
+
+    /// The table at `idx` has a page now.
+    pub fn note_read(&mut self, idx: usize) {
+        let unread = self.program.as_mut().and_then(|p| p.unread.get_mut(idx));
+        if let Some(unread) = unread {
+            *unread = false;
+        }
     }
 
     /// Take over what is unsaved in `old`, the view of the same file that this

@@ -1333,10 +1333,14 @@ fn add_sqlite(app: &mut App) {
     let script = rows("sed -n \"$((2", "tail -n +2 \"$file\" | sed -n \"$((2")
         .replace("p\" \"$file\" | sed", "p\" | sed")
         .replace("grep -c '' \"$file\"", "tail -n +2 \"$file\" | grep -c ''");
-    crate::ext_host::install_script_for_test(&app.ext_programs.store, "sqlite", &script);
-    let folder = app.extensions_dir().join("sqlite");
+    add_program(app, "sqlite", &script);
+}
+
+fn add_program(app: &mut App, id: &str, script: &str) {
+    crate::ext_host::install_script_for_test(&app.ext_programs.store, id, script);
+    let folder = app.extensions_dir().join(id);
     std::fs::create_dir_all(&folder).unwrap();
-    let manifest = crate::ext_host::script_manifest_for_test("sqlite");
+    let manifest = crate::ext_host::script_manifest_for_test(id);
     std::fs::write(folder.join("extension.toml"), manifest).unwrap();
 }
 
@@ -1450,23 +1454,50 @@ fn an_answer_about_an_old_name_does_not_land() {
 }
 
 /// A table that its program left for later is asked for when the reader comes
-/// to it, once.
+/// to it, once, and a changed file leaves the reader on their page of it.
 #[test]
 fn a_table_left_for_later_is_read_when_shown() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    let (mut app, _scratch, _) = app_with_database(tmp.path());
+    // Two tables, neither with a page yet.
+    let first = r#"\"first\":$(shown 0)}"#;
+    let later = r#"\"first\":{\"columns\":[],\"rows\":[],\"more\":true}}"#;
+    let two = format!(r#"{later},{{\"name\":\"more lines\",{later}"#);
+    let script = LINES.replace(first, &two);
+    assert_ne!(script, LINES);
+    add_program(&mut app, "lines", &script);
+    allow(&mut app, "lines");
+    app.refresh_extensions();
+    let file = tmp.path().join("data.tbl");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
     open(&mut app, &file);
     settle(&mut app);
-    let view = app.editor.sheet.as_mut().unwrap();
-    let whole = view.sheets[0].rows.clone();
-    view.sheets[0].rows.clear();
-    view.program.as_mut().unwrap().unread[0] = true;
+    assert_eq!(shown(&app).1, ["one", "two"]);
+
+    // One after another.
+    app.editor.sheet.as_mut().unwrap().current_sheet = 1;
     app.drain_table_asks();
     assert_eq!(app.table_asks.len(), 1);
     settle(&mut app);
-    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].rows, whole);
+    assert_eq!(shown(&app).1, ["one", "two"]);
     app.drain_table_asks();
     assert!(app.table_asks.is_empty());
+
+    for (page, rows, now) in [
+        (1, ["three", "four"], "one\ntwo\nthree\nfour\n5\n"),
+        (0, ["one", "two"], "one\ntwo\nthree\nfour\n55\n"),
+    ] {
+        app.table_load_page(page, true);
+        settle(&mut app);
+        std::fs::write(&file, now).unwrap();
+        assert!(app.reload_open_file_after_external_change());
+        app.drain_table_asks();
+        settle(&mut app);
+        app.drain_table_asks();
+        assert!(app.table_asks.is_empty(), "not asked for once more");
+        let (_, there, cursor) = shown(&app);
+        assert_eq!((there, cursor), (rows.map(String::from).to_vec(), (1, 0)));
+    }
 }
 
 /// Reopen as Hex and Reopen as Text show just that, and a file that is no
