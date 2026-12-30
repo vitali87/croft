@@ -379,9 +379,9 @@ arguments arrive whole. `croft pair` owns the token stream itself.
 `--append-system-prompt` teaches the model a fenced edit protocol in its
 ordinary streamed text:
 
-    <<<EDIT <file>:<start_row>:<start_col>-<end_row>:<end_col>>>>
+    «EDIT <file>:<start_row>:<start_col>-<end_row>:<end_col>»
     <replacement text>
-    <<<END>>>
+    «END»
 
 - Coordinates are 0-based character positions against the file's current
   text. A column is never bytes.
@@ -482,7 +482,7 @@ Only one turn runs at a time. An ask or yield fired mid-stream is refused
 ### Comment boxes
 
 The model anchors a remark to a line with a NOTE fence
-(`<<<NOTE <file>:<row>>>>` … `<<<END>>>`, 0-based row).
+(`«NOTE <file>:<row>»` … `«END»`, 0-based row).
 
 - Each note renders as a comment box: an unnumbered block below its anchor
   line, never part of the buffer and never saved. Boxes follow concurrent
@@ -582,7 +582,7 @@ croft pair --base-url http://box:8080 --model qwen3-coder:30b   # implies ollama
 - **Conversation**: the endpoint is stateless, so croft owns the conversation
   as a message list, with one SSE stream per turn.
 - **Whole-line fences**: character columns trip weaker models, so they are
-  steered to `<<<EDIT <file>:<start_row>-<end_row>>>>`, rows inclusive,
+  steered to `«EDIT <file>:<start_row>-<end_row>»`, rows inclusive,
   replacing whole lines. Both forms parse on both backends. A truncated
   four-int header is rejected, never misread as a path.
 - **Cancel**: reverts instantly, but there is no interrupt. The in-flight

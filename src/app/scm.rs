@@ -3084,12 +3084,7 @@ impl App {
         // treats it (#1140): commit it so Save All writes it.
         for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             for ed in &mut group.editors {
-                if let Some(view) = ed.sheet.as_mut()
-                    && view.editable()
-                    && view.commit_edit().is_some()
-                {
-                    ed.mark_dirty();
-                }
+                ed.commit_cell();
             }
         }
         self.save_all();

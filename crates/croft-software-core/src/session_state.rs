@@ -66,6 +66,11 @@ pub struct OpenTabState {
     /// since row 1 is the header). Old saves were relative to the value range.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workbook_coordinates: bool,
+    /// The extension's viewer that `sheet_cells` are of a table of (#3095),
+    /// `<extension id>/<viewer id>`: rows count from that table's first, and only
+    /// that viewer can put them back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_viewer: Option<String>,
 }
 
 /// The portions of the Explorer that differ from a fresh tree (#1115).
@@ -433,6 +438,7 @@ mod tests {
                     sheet_cells: Vec::new(),
                     sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
+                    table_viewer: None,
                 },
                 OpenTabState {
                     path: Some(PathBuf::from("/work/repo/README.md")),
@@ -445,6 +451,7 @@ mod tests {
                     sheet_cells: Vec::new(),
                     sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
+                    table_viewer: None,
                 },
             ],
             active_tab: 1,

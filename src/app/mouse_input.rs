@@ -3706,12 +3706,7 @@ impl App {
                     // opens the in-grid editor (editable kinds only).
                     if let Some(view) = self.editor.sheet.as_mut() {
                         if let Some((r, c)) = sheet_cell_at(view, m.column, m.row) {
-                            let editable = matches!(
-                                view.kind,
-                                crate::sheet::SheetKind::Csv
-                                    | crate::sheet::SheetKind::Tsv
-                                    | crate::sheet::SheetKind::Xlsx
-                            );
+                            let editable = view.editable();
                             let current = view.current_sheet;
                             // An in-progress edit COMMITS when the
                             // click lands elsewhere (the spreadsheet
@@ -3722,8 +3717,8 @@ impl App {
                                 (d.cur_row, d.cur_col)
                             };
                             let was_here = pr == r && pc == c;
-                            if !was_here && view.commit_edit().is_some() {
-                                self.editor.mark_dirty();
+                            if !was_here {
+                                self.editor.commit_cell();
                             }
                             let view = self.editor.sheet.as_mut().expect("checked");
                             let data = &mut view.sheets[current];

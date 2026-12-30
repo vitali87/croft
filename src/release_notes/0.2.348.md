@@ -1,0 +1,1 @@
+feature: Extensions can save the cells you edit (#3095): the grid takes edits in a table whose extension says it can, on any page, and Save has the extension write the file. The Spreadsheets extension does so for `.xlsm`, `.xltx`, `.xltm` and `.xlam` files.

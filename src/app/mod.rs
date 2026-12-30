@@ -2299,6 +2299,9 @@ pub struct App {
     /// (#3095).
     ext_programs: crate::ext_host::Programs,
     table_asks: Vec<ext_tables::TableAsk>,
+    /// The unsaved cells of an extension's tables that croft last ended with,
+    /// until those are open again.
+    unopened_tables: Vec<ext_tables::UnopenedTables>,
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
@@ -4544,6 +4547,7 @@ impl App {
                 crate::ext_payload::store_dir().unwrap_or_default(),
             ),
             table_asks: Vec::new(),
+            unopened_tables: Vec::new(),
             search_query_tx,
             search_refresh: search_refresh::SearchRefresh::default(),
             search_results_rx,

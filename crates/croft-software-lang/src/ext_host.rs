@@ -24,8 +24,9 @@ use crate::ext_proto::{
     self, Around, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, HighlightText,
     Highlights, INITIALIZE, Initialize, Initialized, LastPage, OpenDocument, OpenTables, OpenTree,
     Outline, OutlineText, PROBLEMS_CHECK, PROGRESS, PartsAround, Problems, Progress,
-    SYNTAX_HIGHLIGHT, SYNTAX_OUTLINE, SYNTAX_SELECTION_RANGES, SaveNode, Saved, TABLES_LAST_PAGE,
-    TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE, TablePage, Tables, Tree,
+    SYNTAX_HIGHLIGHT, SYNTAX_OUTLINE, SYNTAX_SELECTION_RANGES, SaveCells, SaveNode, Saved,
+    SavedCells, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TABLES_SAVE, TREES_OPEN, TREES_SAVE,
+    TablePage, Tables, Tree,
 };
 use crate::highlight::CodeReader;
 use crate::mcp::client::{request, response_result};
@@ -241,6 +242,17 @@ impl Program {
         self
     }
 
+    /// Have the file at `path` with `ask.cells` changed written to `ask.to`,
+    /// which is not there yet. It is there then unless the answer has something
+    /// to confirm.
+    pub fn save_cells(&self, ask: &SaveCells, unwanted: &AtomicBool) -> Result<SavedCells, String> {
+        let saved: SavedCells = self.ask(TABLES_SAVE, ask, unwanted)?;
+        if saved.confirm.is_none() {
+            is_written(&ask.to)?;
+        }
+        Ok(saved)
+    }
+
     /// Have the file that `node` of the tree at `path` holds written to `to`,
     /// which is not there yet.
     pub fn save_node(
@@ -256,11 +268,7 @@ impl Program {
             to: to.to_path_buf(),
         };
         let Saved {} = self.ask(TREES_SAVE, ask, unwanted)?;
-        // Not a link either: it would be followed to whatever it names.
-        match std::fs::symlink_metadata(to) {
-            Ok(meta) if meta.is_file() => Ok(()),
-            _ => Err(String::from("it says it wrote the file, but there is none")),
-        }
+        is_written(to)
     }
 
     fn ask<T: DeserializeOwned>(
@@ -494,6 +502,15 @@ impl Program {
             crate::output::push("Extensions", crate::output::OutputLevel::Error, &what);
         }
         answer.ok()
+    }
+}
+
+/// Whether the program wrote the file `to`, as it says. A link is none: it would
+/// be followed to whatever it names.
+fn is_written(to: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(to) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        _ => Err(String::from("it says it wrote the file, but there is none")),
     }
 }
 

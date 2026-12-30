@@ -1212,6 +1212,7 @@ impl Editor {
         };
         if is_program {
             self.disk_stamp = self.current_disk_stamp(&path);
+            self.disk_conflict = false;
             return Ok(());
         }
         let prev_row = self.cursor_row;
@@ -1360,6 +1361,9 @@ impl Editor {
         // Same for a sheet tab's grid edits (#177): drop the dirty flag
         // so the same-path guard in `open` lets the rebuild through.
         if let Some(view) = self.sheet.as_mut() {
+            if view.program.is_some() {
+                view.drop_table_edits();
+            }
             view.dirty = false;
             view.editing = None;
         }
