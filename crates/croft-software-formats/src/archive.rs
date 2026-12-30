@@ -76,7 +76,11 @@ pub fn is_archive(path: &Path) -> bool {
         Some(Magic::Tar) => true,
         Some(Magic::Gzip) => {
             let mut inside = [0; 512];
-            let mut decoded = flate2::read::MultiGzDecoder::new(&head[..]);
+            // From the file, as a gzip may start with a comment longer than `head`.
+            let Ok(file) = std::fs::File::open(path) else {
+                return false;
+            };
+            let mut decoded = flate2::read::MultiGzDecoder::new(file.take(1 << 20));
             decoded.read_exact(&mut inside).is_ok() && is_tar_header(&inside)
         }
         Some(Magic::Xz | Magic::Bzip2 | Magic::Zstd) => {
@@ -444,6 +448,12 @@ mod tests {
             gz.write_all(bytes).unwrap();
             gz.finish().unwrap()
         };
+        let commented = |bytes: &[u8]| {
+            let gz = flate2::GzBuilder::new().comment(vec![b'c'; 5000]);
+            let mut gz = gz.write(Vec::new(), flate2::Compression::fast());
+            gz.write_all(bytes).unwrap();
+            gz.finish().unwrap()
+        };
         let mut xz = Vec::new();
         lzma_rs::xz_compress(&mut &b"some notes"[..], &mut xz).unwrap();
         let (ustar, v7) = (tar(tar::Header::new_ustar()), tar(tar::Header::new_old()));
@@ -461,6 +471,7 @@ mod tests {
             ("notes.tar", &[b'n'; 600], false),
             ("a.tar.gz", &gz(&ustar), true),
             ("bundle.gz", &gz(&v7), true),
+            ("long.tar.gz", &commented(&ustar), true),
             ("app.log.gz", &gz(&[b'l'; 600]), false),
             ("notes.tgz", &gz(b"notes"), false),
             ("a.tar.xz", &xz, true),
