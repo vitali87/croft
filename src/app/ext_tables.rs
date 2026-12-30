@@ -40,6 +40,9 @@ pub(super) struct TableAsk {
     want: Want,
     /// What was allowed to answer it.
     approval: String,
+    /// Whether the answer goes in the tabs that wait for it with the file's bytes
+    /// ([`App::wait_in_tab`]), and nowhere once those are gone.
+    in_tab: bool,
     /// The file as it was when this was asked.
     pub(super) stamp: Option<(SystemTime, u64)>,
     pub(super) job: Job<Result<Got, String>>,
@@ -239,7 +242,8 @@ impl Want {
             }
             Want::Again { table, page, .. } => {
                 let tables = program.open_tables(path, unwanted)?;
-                if *page == Target::At(0) || !tables.tables.iter().any(|t| t.name == *table) {
+                let listed = tables.tables.iter().find(|t| t.name == *table);
+                if listed.is_none_or(|t| *page == Target::At(0) && !t.first.unread()) {
                     return Ok(Got::Tables(tables, None));
                 }
                 let mut got = match page {
@@ -337,7 +341,11 @@ impl App {
         };
         let is_open = |a: &TableAsk| opens(&a.want) && a.path == path;
         // The same choice made again while it is being answered.
-        if self.table_asks.iter().any(|a| is_open(a) && a.key == key) {
+        let asked = (self.table_asks.iter()).position(|a| is_open(a) && a.key == key);
+        if let Some(at) = asked {
+            let id = self.table_asks[at].id;
+            // Asked for elsewhere, it opens there.
+            self.table_asks[at].in_tab &= self.wait_in_tab(path, id);
             return;
         }
         self.table_asks.retain(|a| !is_open(a));
@@ -346,7 +354,16 @@ impl App {
             viewer.label,
             self.status_path(path)
         );
-        self.ask_program(viewer, path, want, next_id(), None);
+        let id = next_id();
+        self.ask_program(viewer, path, want, id, None);
+        // Cells that wait for these tables need a tab in any case.
+        let has_cells = self.unopened_tables.iter().any(|t| t.path == path);
+        if !has_cells
+            && let Some(at) = self.table_asks.iter().position(|a| a.id == id)
+            && self.table_asks[at].want == Want::Open
+        {
+            self.table_asks[at].in_tab = self.wait_in_tab(path, id);
+        }
     }
 
     /// Check `path`, which was just saved, with every program that checks such
@@ -458,6 +475,24 @@ impl App {
         self.ask_page(Target::At(page), land);
     }
 
+    /// Ask for the table in front when its program has left it for later. A
+    /// request the tab waits for comes first.
+    fn read_table_in_front(&mut self) {
+        let Some(view) = self.editor.sheet.as_mut() else {
+            return;
+        };
+        let at = view.current_sheet;
+        let Some(program) = view.program.as_mut() else {
+            return;
+        };
+        if (self.table_asks.iter()).any(|a| Some(a.id) == program.waiting) {
+            return;
+        }
+        if (program.unread.get_mut(at)).is_some_and(std::mem::take) {
+            self.ask_table_page(0, Land::Top);
+        }
+    }
+
     /// Turn the active tab's table to its last page.
     pub(super) fn ask_last_table_page(&mut self) {
         self.ask_page(Target::Last, Land::End);
@@ -471,7 +506,7 @@ impl App {
         };
         let (Some(program), Some((table, _))) = (
             view.program.as_mut(),
-            view.sqlite_pages.get(view.current_sheet),
+            view.table_pages.get(view.current_sheet),
         ) else {
             return;
         };
@@ -574,7 +609,7 @@ impl App {
         view.note_saved_cells(cells);
         let unsaved = view.dirty;
         // What it computes from them may have changed, and how it shows them.
-        let place = view.sqlite_pages.get(view.current_sheet).cloned();
+        let place = view.table_pages.get(view.current_sheet).cloned();
         let id = next_id();
         if let Some(program) = &mut view.program {
             program.waiting = Some(id);
@@ -802,6 +837,7 @@ impl App {
                 key: viewer.key(),
                 want,
                 approval,
+                in_tab: false,
                 stamp,
                 job,
                 progress,
@@ -845,7 +881,10 @@ impl App {
         if answered {
             self.show_extension_states();
         }
-        changed
+        self.read_table_in_front();
+        // No program starts before the first frame.
+        let seen_to = !self.coloring_due && self.see_to_wanted_viewer();
+        changed || seen_to
     }
 
     /// Open the answer to `ask` in a tab, as `open` does.
@@ -864,9 +903,29 @@ impl App {
         Ok(())
     }
 
+    /// Show `tables` in the tabs that wait for them, wherever the reader is now.
+    fn fill_waiting_tabs(&mut self, ask: &TableAsk, tables: &Tables) -> Result<(), String> {
+        if self.has_unsaved_tab(&ask.path) {
+            return Err(String::from("it has unsaved changes now; save it first"));
+        }
+        let view = view_of(ask, tables.clone())?;
+        for tab in self.tabs_waiting_to_show(ask.id, &ask.path) {
+            tab.show_tables(&ask.path, view.clone());
+            note_change_since(ask, tab);
+        }
+        if self.editor.path.as_deref() == Some(&ask.path) {
+            self.status = format!("Opened {} ({})", self.status_path(&ask.path), ask.key);
+            self.editor.status.clone_from(&self.status);
+        }
+        Ok(())
+    }
+
     fn land_answer(&mut self, ask: &TableAsk, got: Got) -> Result<(), String> {
         let (path, key) = (ask.path.as_path(), ask.key.as_str());
         match (&ask.want, got) {
+            (Want::Open, Got::Tables(tables, _)) if ask.in_tab => {
+                self.fill_waiting_tabs(ask, &tables)?;
+            }
             (Want::Open, Got::Tables(tables, _)) => {
                 let view = view_of(ask, tables)?;
                 self.open_answer(ask, |tabs| tabs.open_tables(path, view))?;
@@ -1051,7 +1110,7 @@ impl App {
             let Some(view) = tab.sheet.as_mut().filter(|s| s.kind == SheetKind::Program) else {
                 continue;
             };
-            let place = view.sqlite_pages.get(view.current_sheet).cloned();
+            let place = view.table_pages.get(view.current_sheet).cloned();
             if let (Some(program), Some(path), Some(place)) =
                 (view.program.as_mut(), &tab.path, place)
                 && (std::mem::take(&mut program.stale) || (program.behind && settled))
@@ -1192,5 +1251,5 @@ fn land_cursor(view: &mut SheetView, table: &str, land: Land, visible: usize) {
 }
 
 fn place_of(view: &SheetView, table: &str) -> Option<usize> {
-    view.sqlite_pages.iter().position(|(t, _)| t == table)
+    view.table_pages.iter().position(|(t, _)| t == table)
 }

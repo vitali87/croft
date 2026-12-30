@@ -359,6 +359,12 @@ impl EditorTabs {
             let moved = e.path.as_deref().and_then(|p| path_moved(p, old, new));
             if let Some(moved) = moved {
                 e.path = Some(moved);
+                // An answer about the old path is not this tab's any more.
+                if let Some(wanted) = &mut e.wanted_viewer
+                    && matches!(wanted.state, WantedState::Asked(_))
+                {
+                    wanted.state = WantedState::New;
+                }
                 // Re-anchor the disk stamp to the new path so the rename
                 // isn't mistaken for an external content change on the next
                 // FS-sync sweep.

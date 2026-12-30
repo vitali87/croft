@@ -753,7 +753,7 @@ fn an_installed_extension_updates_from_its_row() {
     assert_eq!(app.status, "Every extension croft installed is up to date");
 }
 
-fn extension_add(
+pub(super) fn extension_add(
     id: &str,
     update: bool,
     job: crate::jobs::Job<Result<(), String>>,

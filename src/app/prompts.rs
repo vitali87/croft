@@ -909,6 +909,10 @@ impl App {
                     }
                 }
             }
+            InputPurpose::AddViewer { id } => {
+                self.close_input_prompt();
+                self.add_extension(id, false);
+            }
             InputPurpose::ExtensionUninstall { id } => {
                 self.close_input_prompt();
                 self.perform_extension_uninstall(&id);

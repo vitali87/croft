@@ -2,14 +2,14 @@
 """ICF-exact 8-tier ELF section convergence for croft release packing.
 
 Iteratively links with `ld.lld -Map` + `--print-icf-sections` and traces
-4 KiB raw-probe cold-pager page faults across all 5 CLI and 10 TUI workloads
+4 KiB raw-probe cold-pager page faults across all 5 CLI and 9 TUI workloads
 (both `--zen` and default non-`--zen` sidebar UI, separating main-thread +
 fork-child paths from background-thread paths) until:
   - CLI faults = 0 across all 5 CLI workloads
-  - Fast TUI workloads (empty_ws, empty_norm, sqlite, tgz, csv, rs, cs, cpp)
+  - Fast TUI workloads (empty_ws, empty_norm, tgz, csv, rs, cs, cpp)
     main+fork faults stay inside WARM_RO + FAST_TEXT
   - Heavy TUI workloads (md, svg) main+fork faults stay inside WARM_RO + FAST_TEXT + WARM_TEXT
-  - ICE_RO faults = 0 and ICE_TEXT faults = 0 across all 15 workloads (multi-trial)
+  - ICE_RO faults = 0 and ICE_TEXT faults = 0 across all 14 workloads (multi-trial)
 
 Output layout (8 compressed cold regions, matching COLD_MAX_REGIONS = 8):
   LOAD_R:
@@ -18,7 +18,7 @@ Output layout (8 compressed cold regions, matching COLD_MAX_REGIONS = 8):
     .rodata.str     (UNCOMPRESSED: .rodata.str1.{1,2,4})
     .rodata.warm    (WARM_RO:      pre-first-frame TUI rodata, prewarmed)
     .rodata.post    (POST_RO:      post-first-frame / bg rodata incl. libring, lazy)
-    .rodata         (ICE_RO:       LZMA1, 0 faults on all 15 workloads)
+    .rodata         (ICE_RO:       LZMA1, 0 faults on all 14 workloads)
     .rodata.ts_pack (UNCOMPRESSED, already compressed tree-sitter tables)
     .gcc_except_table + .eh_frame_hdr + .eh_frame (COLD_EH: LZMA1)
 
@@ -28,7 +28,7 @@ Output layout (8 compressed cold regions, matching COLD_MAX_REGIONS = 8):
     .text.fast      (FAST_TEXT:    fast TUI workloads main+fork code, LZ4/e8, prewarmed)
     .text.warm      (WARM_TEXT:    heavy TUI (md/svg) main+fork code, zstd/pie, prewarmed)
     .text.post      (POST_TEXT:    post-first-frame & background thread code, zstd/pie, lazy)
-    .text           (ICE_TEXT:     LZMA1 + PIE BCJ, 0 faults on all 15 workloads)
+    .text           (ICE_TEXT:     LZMA1 + PIE BCJ, 0 faults on all 14 workloads)
 """
 
 from __future__ import annotations
@@ -43,7 +43,6 @@ import re
 import select
 import shutil
 import signal
-import sqlite3
 import struct
 import subprocess
 import tarfile
@@ -59,8 +58,8 @@ MPROT_RE = re.compile(r"mprotect\(0x([0-9a-f]+),\s*(\d+),\s*PROT_NONE\)")
 SEGV_RE = re.compile(r"SIGSEGV.*si_addr=0x([0-9a-f]+)")
 CLONE_RET_RE = re.compile(r"=\s*(\d+)\s*$")
 
-WORKLOAD_ORDER = ("rs", "cs", "cpp", "md", "sqlite", "csv", "svg", "tgz")
-FAST_WORKLOADS = frozenset({"empty_ws", "empty_norm", "sqlite", "tgz", "csv", "rs", "cs", "cpp"})
+WORKLOAD_ORDER = ("rs", "cs", "cpp", "md", "csv", "svg", "tgz")
+FAST_WORKLOADS = frozenset({"empty_ws", "empty_norm", "tgz", "csv", "rs", "cs", "cpp"})
 # Non-mutating scroll sequence (10x PageDown + 10x DownArrow). Avoids
 # printable keys like `j` that edit the buffer in VS Code mode and trigger
 # an unsaved-changes prompt on Ctrl+Q during PGO training.
@@ -625,18 +624,6 @@ def make_fixtures(base_dir: str, repo_root: Path) -> dict[str, str]:
                 f.write(f"## Section {i}\n\nParagraph text with `code_{i}` and **bold**.\n\n")
     paths["large_md"] = md_dst
 
-    db_path = os.path.join(base_dir, "bench.sqlite")
-    conn = sqlite3.connect(db_path)
-    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL)")
-    conn.executemany(
-        "INSERT INTO items (name, score) VALUES (?, ?)",
-        [(f"row_{i}", i * 0.125) for i in range(2000)],
-    )
-    conn.execute("CREATE VIEW top_items AS SELECT id, name, score FROM items WHERE score > 100")
-    conn.commit()
-    conn.close()
-    paths["sqlite"] = db_path
-
     csv_path = os.path.join(base_dir, "bench.csv")
     with open(csv_path, "w") as f:
         f.write("id,name,category,value,notes\n")
@@ -1039,13 +1026,12 @@ def main() -> None:
             ("cs", fx["large_cs"], ["--zen"], scroll_keys),
             ("cpp", fx["large_cpp"], ["--zen"], None),
             ("md", fx["large_md"], ["--zen"], None),
-            ("sqlite", fx["sqlite"], ["--zen"], None),
             ("csv", fx["csv"], ["--zen"], None),
             ("svg", fx["svg"], ["--zen"], None),
             ("tgz", fx["tgz"], ["--zen"], None),
         ]
         all_tui_jobs = empty_tui_jobs + other_tui_jobs
-        racy_workloads = {"empty_ws", "empty_norm", "rs", "svg", "sqlite"}
+        racy_workloads = {"empty_ws", "empty_norm", "rs", "svg"}
 
         icf_all: dict[str, set[str]] = {k: set(v) for k, v in icf0.items()}
 
@@ -1295,7 +1281,7 @@ def main() -> None:
                                             warm_t.append(in_sec)
                                             a_wt += 1
 
-            # 4. All 10 TUI workloads POST-first-frame (warm-HOME, settle_s=0.55, SIGTERM):
+            # 4. All 9 TUI workloads POST-first-frame (warm-HOME, settle_s=0.55, SIGTERM):
             #    any ICE_RO / ICE_TEXT fault (main OR bg thread) -> POST_RO / POST_TEXT
             run_full_post = (cli_f == 0 and emp_pre_nf == 0 and tui_pre_nf == 0) or (rd == args.rounds)
             if run_full_post or rd == 1:

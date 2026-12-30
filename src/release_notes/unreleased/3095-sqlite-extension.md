@@ -1,0 +1,1 @@
+feature: SQLite files now open with the SQLite extension, which croft offers to add when you open one. croft itself is smaller without it, and a database whose view takes long no longer holds croft up while it opens.

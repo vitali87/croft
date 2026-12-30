@@ -31,7 +31,6 @@ ratatui = { workspace = true }
 regex = { workspace = true }
 regex-syntax = { workspace = true }
 resvg = { workspace = true }
-rusqlite = { workspace = true }
 ruzstd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -51,3 +50,9 @@ zip = { workspace = true }
 croft-software-lang = { workspace = true, features = ["test-hooks"] }
 croft-software-core = { workspace = true, features = ["test-hooks"] }
 pretty_assertions = { workspace = true }
+rusqlite = { workspace = true }
+
+# An extension's program, with tests of its own (#3095).
+[[example]]
+name = "sqlite_tables"
+test = true

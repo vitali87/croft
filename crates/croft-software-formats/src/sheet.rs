@@ -64,9 +64,7 @@ pub enum SheetKind {
     Xls,
     Ods,
     Xlsb,
-    /// Read-only SQLite browser (#182): tables page as worksheets.
-    Sqlite,
-    /// Tables from an extension's program (#3095), paged like SQLite's. It saves
+    /// Tables from an extension's program (#3095), a page at a time. It saves
     /// their cells too, if it can.
     Program,
 }
@@ -80,7 +78,6 @@ impl SheetKind {
             SheetKind::Xls => "XLS",
             SheetKind::Ods => "ODS",
             SheetKind::Xlsb => "XLSB",
-            SheetKind::Sqlite => "SQLITE",
             SheetKind::Program => "TABLE",
         }
     }
@@ -88,7 +85,7 @@ impl SheetKind {
     /// Whether the grid holds one page of a longer table, with the rest
     /// fetched as the reader gets there.
     pub fn paged(self) -> bool {
-        matches!(self, SheetKind::Sqlite | SheetKind::Program)
+        self == SheetKind::Program
     }
 }
 
@@ -132,7 +129,7 @@ pub struct SheetView {
     pub grid: SheetGridLayout,
     /// Paging state (#182/#201) of a [`SheetKind::paged`] view: per-sheet
     /// (table name, page). Empty for every other kind.
-    pub sqlite_pages: Vec<(String, usize)>,
+    pub table_pages: Vec<(String, usize)>,
     /// The extension program a [`SheetKind::Program`] view is read by.
     pub program: Option<TableProgram>,
     history: history::History,
@@ -188,6 +185,9 @@ pub struct TableProgram {
     /// The file changed on disk since these tables were read, whether or not
     /// they were asked for again.
     pub behind: bool,
+    /// Which tables have no page yet, by their place in the view: each is asked
+    /// for as the reader comes to it.
+    pub unread: Vec<bool>,
     /// The number of the request this view is waiting for.
     pub waiting: Option<u64>,
     /// Which tables the program saves edited cells of, by their place in the view.
@@ -283,7 +283,7 @@ impl SheetData {
     }
 }
 
-/// Assemble a SheetData from parts (the SQLite browser's tables).
+/// Assemble a SheetData from parts (one of a program's tables).
 pub fn sheet_data_from_parts(
     name: String,
     headers: Vec<String>,
@@ -309,7 +309,7 @@ pub fn sheet_data_from_parts(
     }
 }
 
-/// Assemble a view over pre-built sheets (the SQLite browser).
+/// Assemble a view over pre-built sheets (a program's tables).
 pub fn view_from_sheets(
     kind: SheetKind,
     source_byte_size: u64,
@@ -331,7 +331,7 @@ pub fn view_from_sheets(
         warning_revision: None,
         conflict_revision: None,
         grid: SheetGridLayout::default(),
-        sqlite_pages: Vec::new(),
+        table_pages: Vec::new(),
         program: None,
         history: history::History::default(),
     }
@@ -396,13 +396,13 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 warning_revision: None,
                 conflict_revision: None,
                 grid: SheetGridLayout::default(),
-                sqlite_pages: Vec::new(),
+                table_pages: Vec::new(),
                 program: None,
                 history: history::History::default(),
             })
         }
-        SheetKind::Sqlite | SheetKind::Program => Err(std::io::Error::other(
-            "a database's tables open through their own reader, not the sheet parser",
+        SheetKind::Program => Err(std::io::Error::other(
+            "an extension's tables come from its program, not the sheet parser",
         )),
         SheetKind::Xlsx | SheetKind::Xls | SheetKind::Ods | SheetKind::Xlsb => {
             if meta.len() > XLSX_BYTES_CAP {
@@ -446,7 +446,7 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 warning_revision: None,
                 conflict_revision: None,
                 grid: SheetGridLayout::default(),
-                sqlite_pages: Vec::new(),
+                table_pages: Vec::new(),
                 program: None,
                 history: history::History::default(),
             })
@@ -3780,7 +3780,7 @@ fn open_calamine(
             SheetKind::Xls => calamine::Sheets::Xls(calamine::open_workbook(path)?),
             SheetKind::Ods => calamine::Sheets::Ods(calamine::open_workbook(path)?),
             SheetKind::Xlsb => calamine::Sheets::Xlsb(calamine::open_workbook(path)?),
-            SheetKind::Csv | SheetKind::Tsv | SheetKind::Sqlite | SheetKind::Program => {
+            SheetKind::Csv | SheetKind::Tsv | SheetKind::Program => {
                 return Err(auto_err);
             }
         },

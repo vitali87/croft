@@ -69,6 +69,9 @@ pub enum SaveOutcome {
 /// What a save of a scratch tab (#951) says instead of writing.
 pub const SCRATCH_SAVE_REFUSAL: &str = "This tab isn't a file: use File: Save As… to keep a copy";
 
+/// The extension that shows SQLite files (#3095).
+const SQLITE_EXTENSION: &str = "sqlite";
+
 /// Why a file refuses this user's writes (#1379).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteProtection {
@@ -273,22 +276,6 @@ impl Editor {
             if media_ext && self.open_media_preview(path).is_ok() {
                 return Ok(());
             }
-            // SQLite (#182): by extension here, by magic below.
-            let is_sqlite_ext = path
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(crate::sqlite_view::extension_is_sqlite);
-            if is_sqlite_ext {
-                // Propagate errors when the MAGIC confirms sqlite (#201
-                // review: a corrupt database must error, not fall to
-                // hex); a .db that is not sqlite at all falls through.
-                let magic = read_file_head(path)
-                    .map(|h| crate::magic::sniff(&h) == Some(crate::magic::Magic::Sqlite))
-                    .unwrap_or(false);
-                if magic {
-                    return self.open_sqlite(path).map_err(|e| anyhow::anyhow!("{e}"));
-                }
-            }
             // docx/odt (#181): a document that fails the walk falls
             // through to content routing and, ultimately, hex.
             if crate::docx::extension_is_doc(ext) {
@@ -408,6 +395,9 @@ impl Editor {
                 && self.route_gzip(path)
             {
                 return Ok(());
+            }
+            if !self.force_text && crate::magic::sniff(&head) == Some(crate::magic::Magic::Sqlite) {
+                return self.open_for_extension(path, SQLITE_EXTENSION);
             }
             let head_bom = encoding_rs::Encoding::for_bom(&head).map(|(enc, _)| enc);
             let head_bom_text = head_bom.is_some();
@@ -529,7 +519,7 @@ impl Editor {
                 }
             }
             Some(crate::magic::Magic::Sqlite) => {
-                return self.open_sqlite(path);
+                return self.open_for_extension(path, SQLITE_EXTENSION);
             }
             Some(crate::magic::Magic::Tar) => {
                 match self.open_archive(path, crate::archive::ArchiveKind::Tar) {
@@ -1077,7 +1067,7 @@ impl Editor {
     /// `<db>-wal` and leaves the database file alone until a checkpoint,
     /// which can wait until the writing app exits. The log is part of what a
     /// reader sees, so a commit moves the stamp and the tab reloads. Only a
-    /// SQLite view counts it: a plain file with a `<name>-wal` sibling keeps
+    /// program's tables count it: a plain file with a `<name>-wal` sibling keeps
     /// its own stamp, untouched by whatever that sibling is.
     pub fn disk_stamp_with_wal(path: &Path, sqlite: bool) -> Option<(SystemTime, u64)> {
         let stamp = Self::disk_stamp_of(path)?;
@@ -1228,10 +1218,6 @@ impl Editor {
         // A SARIF viewer keeps the reader's place, and the logs added to
         // it, across a rewrite of its log (#577).
         let old_sarif = self.sarif.take();
-        // A SQLite tab keeps its table, page, cell and scroll across a
-        // reload, which a WAL-mode app's every commit now triggers (#1643).
-        let sqlite_place = self.table_place();
-
         // A rendered log keeps its place too, and one viewed at its end
         // follows it, since a log grows while it is read (#1538). A place
         // an earlier reload is still settling is the one to keep: the scroll
@@ -1272,9 +1258,6 @@ impl Editor {
         }
         if let (Some(old), Some(view)) = (old_sarif.as_ref(), self.sarif.as_mut()) {
             view.carry_from(old);
-        }
-        if let (Some(place), true) = (sqlite_place, result.is_ok()) {
-            self.restore_sqlite_place(&path, place);
         }
         // Cleared even when the open bailed before reaching `open_pdf`, so
         // the request can never leak into an unrelated later open.

@@ -152,7 +152,11 @@ Why a separate process, rather than loading code into croft:
   that croft did not install.
 * **Tables:** a program that names file extensions in `tables` is offered for
   those files in the Explorer's menu and the Command Palette, and croft shows
-  what it reads in the grid that SQLite files use.
+  what it reads in the grid that spreadsheets use.
+* **Files only an extension reads:** croft reads no SQLite file itself. It knows
+  one by its first bytes, whatever its name, shows those bytes and asks the SQLite
+  extension's program, whose tables take their place in the same tab. Without the
+  extension, croft offers it, once in a session.
 * **Editing tables:** a program can say that a table is `editable`. Its cells are
   then edited as a spreadsheet's are, on any page. Save has the program write
   all of them to a new file, which croft puts in the place of the old one. If the
@@ -171,7 +175,7 @@ Why a separate process, rather than loading code into croft:
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the extensions for SQLite files, archives, Word
-  and OpenDocument texts, and spreadsheets, for every target (below). While croft
+  and OpenDocument texts, and spreadsheets, for every target (below). Where croft
   still opens the usual names itself, they add others: `.dotx`, `.xltx`, `.ova`.
   Arduino, CUDA, Cake and HiveQL code is colored by one more.
 * **Problems:** for the file extensions in `problems`, a program finds what is
@@ -181,7 +185,6 @@ Why a separate process, rather than loading code into croft:
   in the status bar.
 * **Colors:** a program colors the code of the languages in `syntax`, outlines it
   and knows its parts for Expand Selection ("Adding a syntax grammar" below).
-* **Not yet:** an extension in the index that brings a program.
 
 ### Where extensions are built
 
@@ -219,7 +222,9 @@ program's whole `main`. In any language it is this:
   croft cancels a request by stopping the program and starting it again for the
   next one. It does the same after a minute without an answer.
 * One answer is at most 64 MiB, and fills at most two million cells: its rows,
-  each as wide as `columns`, counted over every table in it.
+  each as wide as `columns`, counted over every table in it. Tables that do not
+  fit may come with a `first` that has no `columns` and `more` true: croft asks
+  for such a table's first page when the reader comes to it.
 
 | Request | Params | Result |
 |---|---|---|
@@ -269,7 +274,7 @@ shortcuts and accessibility stay consistent (tenets 5 and 6).
 
 ### Try a program of your own
 
-`crates/croft-software-formats/examples/sqlite_tables.rs` is a complete program
+`crates/croft-software-formats/examples/sqlite_tables/` is a complete program
 that shows SQLite files. To run it from a checkout as an extension for
 `.gpkg` files:
 
@@ -455,8 +460,8 @@ leaves first. Needs the crates.io setup above.
 
 ### Phase 4: File viewers out
 
-SQLite, spreadsheets (calamine and umya-spreadsheet), Word and OpenDocument,
-archives, log colouring, notebooks.
+SQLite is out. Next: spreadsheets (calamine and umya-spreadsheet), Word and
+OpenDocument, archives, log colouring, notebooks.
 
 ### Phase 5: Grammars out
 

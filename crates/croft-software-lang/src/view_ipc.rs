@@ -659,7 +659,7 @@ pub const HELD_PREFIX: &str = "held-";
 /// `stage_stdin` runs inside the short-lived `croft view` CLIENT and the pid
 /// baked into the name is dead by construction. Age alone was the fallback,
 /// and age alone deletes a file a croft still has open once the session
-/// outlives the retention window: `sqlite_view::table_page` re-opens by path
+/// outlives the retention window: an extension's program re-opens by path
 /// on every page turn, so the tab breaks, and piped input cannot be produced
 /// again by re-running anything.
 ///

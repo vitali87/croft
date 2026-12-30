@@ -1140,7 +1140,7 @@ pub(super) fn render_sheet(
                         .add_modifier(Modifier::BOLD);
                     if sheet.null_cells.contains(&(row_idx, *c)) {
                         let null_style = cursor_style.add_modifier(Modifier::ITALIC);
-                        let null = crate::sqlite_view::NULL_LABEL;
+                        let null = crate::ext_table::NULL_LABEL;
                         write_cell(buf, body_x + *x_off, y, w, null, null_style);
                     } else {
                         write_cell(buf, body_x + *x_off, y, w, cell_text, cursor_style);
@@ -1151,7 +1151,7 @@ pub(super) fn render_sheet(
                 let null_style = style
                     .fg(theme.ui(Color::DarkGray))
                     .add_modifier(Modifier::ITALIC);
-                let null = crate::sqlite_view::NULL_LABEL;
+                let null = crate::ext_table::NULL_LABEL;
                 write_cell(buf, body_x + *x_off, y, w, null, null_style);
             } else {
                 write_cell(buf, body_x + *x_off, y, w, cell_text, style);
@@ -1311,6 +1311,7 @@ impl Editor {
         // A page or links landing after the tab moved on are not its.
         self.pdf_jobs = PdfJobs::default();
         self.media_probe = None;
+        self.wanted_viewer = None;
     }
 
     /// Turn this tab into a viewer of `path`, whose text side is an empty
@@ -1571,13 +1572,23 @@ impl Editor {
         }
     }
 
-    /// Read-only SQLite browser (#182): tables as sheet-grid
-    /// worksheets, through the standard sheet install.
-    pub(super) fn open_sqlite(&mut self, path: &Path) -> Result<()> {
-        let view = crate::sqlite_view::open_database(path)
-            .map_err(|e| anyhow::anyhow!("SQLite open failed: {e}"))?;
-        self.install_sheet_view(path, view);
+    /// Show `path`, which only the program of the extension `ext_id` can read
+    /// (#3095), as its bytes, and note that the app is to ask that program. A
+    /// tab that shows it so already keeps how far that got.
+    pub(super) fn open_for_extension(&mut self, path: &Path, ext_id: &'static str) -> Result<()> {
+        let same = self.path.as_deref() == Some(path) && self.hex.is_some();
+        let before = self.wanted_viewer.take().filter(|_| same);
+        self.open_hex(path)?;
+        self.wanted_viewer = Some(before.unwrap_or(WantedViewer {
+            ext_id,
+            state: WantedState::New,
+        }));
         Ok(())
+    }
+
+    /// Show the tables that a program read from `path` in this tab.
+    pub fn show_tables(&mut self, path: &Path, view: crate::sheet::SheetView) {
+        self.install_sheet_view(path, view);
     }
 
     /// docx/odt read-only preview (#181): the document walks into
@@ -2110,6 +2121,9 @@ impl Editor {
     /// the explicit "Reopen as Hex" command. `pub` for that command's
     /// dispatch; extension routing never needs to call it directly.
     pub fn open_hex(&mut self, path: &Path) -> Result<()> {
+        // Bytes someone asked for stay when an extension's answer comes;
+        // `open_for_extension` notes its wish after this.
+        self.wanted_viewer = None;
         // `open` is also the same-path reload behind the FS-sync sweep:
         // refresh the existing view in place so the reader keeps their
         // offset through an external rewrite (the PDF restore-page
@@ -2206,9 +2220,6 @@ impl Editor {
         let delim = match view.kind {
             crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv => Some(view.delim),
             crate::sheet::SheetKind::Xlsx => None,
-            crate::sheet::SheetKind::Sqlite => {
-                anyhow::bail!("SQLite databases are read-only in the browser")
-            }
             crate::sheet::SheetKind::Program => {
                 anyhow::bail!("Its extension saves it: save it on its own first")
             }
@@ -2534,7 +2545,7 @@ impl Editor {
             }
             crate::sheet::SheetKind::Program => {
                 let typed = pending.and_then(|(sheet, row, column, value)| {
-                    let table = view.sqlite_pages.get(sheet)?.0.clone();
+                    let table = view.table_pages.get(sheet)?.0.clone();
                     let row = view.sheets.get(sheet)?.row_base + row;
                     Some((table, row, column, value.to_string()))
                 });
@@ -3613,7 +3624,7 @@ impl Editor {
     pub(super) fn table_place(&self) -> Option<TablePlace> {
         let view = self.sheet.as_ref().filter(|_| self.is_paged_view())?;
         let data = view.sheets.get(view.current_sheet)?;
-        let (table, page) = view.sqlite_pages.get(view.current_sheet)?.clone();
+        let (table, page) = view.table_pages.get(view.current_sheet)?.clone();
         Some(TablePlace {
             sheet: view.current_sheet,
             table,
@@ -3621,49 +3632,6 @@ impl Editor {
             cell: (data.cur_row, data.cur_col),
             scroll: (data.scroll_row, data.scroll_col),
         })
-    }
-
-    /// Put a reloaded SQLite view back where [`Self::table_place`] found
-    /// the reader: the same table (found by name, else the same position
-    /// clamped), the same page while the table still reaches it (else its
-    /// last), and the cell and scroll clamped to what that page now holds.
-    pub(super) fn restore_sqlite_place(&mut self, path: &Path, place: TablePlace) {
-        if !self.is_paged_view() {
-            return;
-        }
-        let Some(view) = self.sheet.as_mut() else {
-            return;
-        };
-        let Some(last) = view.sheets.len().checked_sub(1) else {
-            return;
-        };
-        let idx = view
-            .sqlite_pages
-            .iter()
-            .position(|(t, _)| *t == place.table)
-            .unwrap_or(place.sheet.min(last));
-        view.current_sheet = idx;
-        let table = view.sqlite_pages[idx].0.clone();
-        let same_table = table == place.table;
-        if same_table && place.page > 0 {
-            // The page as it was; when the table has shrunk short of it, its
-            // last page instead (counting only then, as Ctrl+End does).
-            let fetch = |page| crate::sqlite_view::table_page(path, &table, page).ok();
-            let found = match fetch(place.page) {
-                Some(got) if !got.rows.is_empty() => Some((place.page, got)),
-                _ => crate::sqlite_view::last_page(path, &table)
-                    .ok()
-                    .filter(|&l| l > 0 && l < place.page)
-                    .and_then(|l| fetch(l).map(|got| (l, got))),
-            };
-            if let Some((page, got)) = found {
-                view.sheets[idx] = got.into_sheet(&table, page);
-                view.sqlite_pages[idx].1 = page;
-            }
-        }
-        if same_table {
-            Self::settle_place(&mut view.sheets[idx], &place);
-        }
     }
 
     /// Put newly read tables where the old ones were (#3095), the reader kept
@@ -3678,11 +3646,12 @@ impl Editor {
         let Some(place) = self.table_place() else {
             return Ok(());
         };
-        let find = |name: &str| view.sqlite_pages.iter().position(|(t, _)| t == name);
+        let find = |name: &str| view.table_pages.iter().position(|(t, _)| t == name);
         let (paged, current) = (find(table), find(&place.table));
         if let (Some(idx), Some((page, got)), Some(program)) = (paged, page, &view.program) {
             view.sheets[idx] = crate::ext_table::sheet(program, idx, page, got)?;
-            view.sqlite_pages[idx].1 = page;
+            view.table_pages[idx].1 = page;
+            view.note_read(idx);
         }
         match current {
             Some(idx) => {
@@ -3692,7 +3661,7 @@ impl Editor {
             None => view.current_sheet = place.sheet.min(view.sheets.len().saturating_sub(1)),
         }
         let at = view.current_sheet;
-        let same_cell = view.sqlite_pages.get(at) == Some(&(place.table, place.page))
+        let same_cell = view.table_pages.get(at) == Some(&(place.table, place.page))
             && (view.sheets.get(at)).is_some_and(|s| (s.cur_row, s.cur_col) == place.cell);
         if let Some(mut old) = self.sheet.take() {
             // The cell being typed into stays open, unless the reader is taken
@@ -4142,6 +4111,24 @@ pub(super) struct TablePlace {
     page: usize,
     cell: (usize, usize),
     scroll: (usize, usize),
+}
+
+/// The extension whose program shows this tab's file, which croft itself only
+/// shows as bytes (#3095).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WantedViewer {
+    pub ext_id: &'static str,
+    pub state: WantedState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WantedState {
+    /// The app has yet to look for the extension.
+    New,
+    /// The program was asked this question, and its answer goes in this tab.
+    Asked(u64),
+    /// Whether to go on is up to the user.
+    Told,
 }
 
 /// Where SQLite keeps `path`'s write-ahead log, if `path` were a database
