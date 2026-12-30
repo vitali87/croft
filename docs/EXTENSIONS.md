@@ -269,7 +269,8 @@ A page's `stored` has what the file holds for the cells it shows otherwise: each
 cell that shows `21%`. Editing the cell starts from that value.
 
 `starts` is `[row, column]`, from 0: where in the file a table's first header cell
-is, for one that begins elsewhere than in the first. A `first` page with no
+is. Without it croft does not know, and keeps back the unsaved cells that an older
+croft counted from the file's first cell. A `first` page with no
 `columns` and `more` set to true is one not read yet: croft asks for it with
 `tables/page` when the reader comes to that table.
 

@@ -107,9 +107,9 @@ pub struct Table {
     /// Whether its cells can be edited, which [`TABLES_SAVE`] then writes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub editable: bool,
-    /// The row and the column of its first header cell in the file, from 0, when
-    /// the table does not start at the first of them. croft before 0.2.354 kept
-    /// the unsaved cells of a workbook by their place in the file.
+    /// The row and the column of its first header cell in the file, from 0;
+    /// `None` when the program does not say. croft before 0.2.354 kept the
+    /// unsaved cells of a workbook by their place in the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts: Option<(usize, usize)>,
     /// Left with no columns and `more`, it is not read yet: croft asks for it

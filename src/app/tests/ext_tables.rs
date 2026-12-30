@@ -1412,6 +1412,20 @@ fn a_workbooks_unsaved_cells_outlive_the_move_to_its_extension() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].buffers[0].tab.sheet_cells, tab.sheet_cells);
 
+    // A program that does not say where its tables start gets none of them: they
+    // would land in other cells.
+    let script = script.replace(starts, r#"\"name\":\"lines\","#);
+    add_program(&mut app, "spreadsheets", &script);
+    allow(&mut app, "spreadsheets");
+    app.refresh_extensions();
+    app.editor = Default::default();
+    assert!(app.wait_for_tables(&tab, None));
+    app.drain_table_asks();
+    settle(&mut app);
+    assert!(app.editor.sheet.is_some() && !app.editor.dirty);
+    let why = "2 of its unsaved cells need a newer version of the extension; they are kept";
+    assert!(app.status.contains(why), "{}", app.status);
+
     // A formula put back by an undo is nothing the program can write.
     let formula = crate::session_state::SavedFormula {
         attrs: Vec::new(),

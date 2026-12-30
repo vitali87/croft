@@ -303,11 +303,12 @@ impl NodeTo {
     }
 }
 
-/// Where `table` of `view` starts in the file; `None` for one that is not there.
+/// Where `table` of `view` starts in the file; `None` for one that is not there,
+/// or whose program does not say, as that of the spreadsheets extension before
+/// 0.2.0 does not.
 fn start_of(view: &SheetView, table: &str) -> Option<(usize, usize)> {
     let at = (view.table_pages.iter()).position(|(name, _)| name == table)?;
-    let start = view.program.as_ref()?.starts.get(at).copied().flatten();
-    Some(start.unwrap_or_default())
+    view.program.as_ref()?.starts.get(at).copied().flatten()
 }
 
 fn next_id() -> u64 {
@@ -739,6 +740,10 @@ impl App {
                 None => tab.sheet_cells.push((table, row, column, value)),
             }
         }
+        let untold = (tab.sheet_cells.iter()).any(|(table, ..)| {
+            view.table_pages.iter().any(|(name, _)| name == table)
+                && start_of(view, table).is_none()
+        });
         if !back.is_empty() {
             view.restore_table_edits(back);
             self.editor.mark_dirty();
@@ -753,8 +758,13 @@ impl App {
                 self.status = String::from("Could not keep the unsaved cells it has no place for");
                 return;
             }
+            let why = if untold {
+                "need a newer version of the extension"
+            } else {
+                "have no place in it now"
+            };
             self.status = format!(
-                "{}: {lost} of its unsaved cells have no place in it now; they are kept",
+                "{}: {lost} of its unsaved cells {why}; they are kept",
                 self.status_path(&ask.path)
             );
         }
