@@ -259,6 +259,15 @@ fn a_zip_with_too_many_files_is_refused_and_a_large_one_is_not() {
     let ordinary = tmp.path().join("ordinary.jar");
     write_zip_with_entries(&ordinary, 38_000);
     assert_eq!(list(&ordinary, ArchiveKind::Zip).unwrap().len(), 38_000);
+
+    // Past 65535 members the length is in the ZIP64 record.
+    let zip64 = tmp.path().join("zip64.zip");
+    write_zip_with_entries(&zip64, 70_000);
+    assert_eq!(list(&zip64, ArchiveKind::Zip).unwrap().len(), 70_000);
+    let moved = tmp.path().join("moved.zip");
+    let bytes = [&b"#!/bin/sh\n"[..], &std::fs::read(&zip64).unwrap()].concat();
+    std::fs::write(&moved, bytes).unwrap();
+    assert_eq!(list(&moved, ArchiveKind::Zip).unwrap().len(), 70_000);
 }
 
 /// #198: so is a tar, for its size, as all of it is read to list it.

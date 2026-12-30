@@ -118,8 +118,40 @@ pub fn zip_directory(path: &Path) -> Option<u64> {
     let mut tail = Vec::new();
     file.take(END).read_to_end(&mut tail).ok()?;
     let at = tail.windows(4).rposition(|four| four == b"PK\x05\x06")?;
-    let size = tail.get(at + 12..at + 16)?.try_into().ok()?;
-    Some(u32::from_le_bytes(size).into())
+    let size = u32::from_le_bytes(tail.get(at + 12..at + 16)?.try_into().ok()?);
+    if size != u32::MAX {
+        return Some(size.into());
+    }
+    // The size is in the ZIP64 record, for a zip that has one.
+    let end = len.saturating_sub(END) + at as u64;
+    Some(zip64_directory(path, end).unwrap_or(size.into()))
+}
+
+/// The size of the list of members from the ZIP64 record of the zip at `path`,
+/// whose plain end record is at `end`; `None` when it has no such record.
+fn zip64_directory(path: &Path, end: u64) -> Option<u64> {
+    const LOCATOR: u64 = 20;
+    const RECORD: u64 = 56;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut locator = [0; LOCATOR as usize];
+    let locator_at = end.checked_sub(LOCATOR)?;
+    file.seek(SeekFrom::Start(locator_at)).ok()?;
+    file.read_exact(&mut locator).ok()?;
+    if !locator.starts_with(b"PK\x06\x07") {
+        return None;
+    }
+    let named = u64::from_le_bytes(locator[8..16].try_into().ok()?);
+    // Right before the locator, when bytes put in front of the zip have moved it.
+    let places = [Some(named), locator_at.checked_sub(RECORD)];
+    places.into_iter().flatten().find_map(|place| {
+        let mut record = [0; RECORD as usize];
+        file.seek(SeekFrom::Start(place)).ok()?;
+        file.read_exact(&mut record).ok()?;
+        let size = record[40..48].try_into().ok()?;
+        record
+            .starts_with(b"PK\x06\x06")
+            .then(|| u64::from_le_bytes(size))
+    })
 }
 
 /// Extract one member of the zip at `path` into `dest_dir` (created on demand),
