@@ -42,8 +42,29 @@ pub struct ViewProgram {
     pub stale: bool,
     /// The number of the request this view is waiting for.
     pub waiting: Option<u64>,
-    /// The folder with a document's pictures, this view's own.
-    pub pictures: Option<std::path::PathBuf>,
+    /// The folder with a document's pictures.
+    pub pictures: Option<std::sync::Arc<PictureFolder>>,
+}
+
+/// A folder of croft's own with the pictures of a document. It is deleted with
+/// the last view that shows them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PictureFolder(std::path::PathBuf);
+
+impl PictureFolder {
+    pub fn new(folder: std::path::PathBuf) -> Self {
+        Self(folder)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PictureFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The editor-held preview state: the built lines, the vertical scroll, and

@@ -580,7 +580,8 @@ fn a_document_has_its_pictures() {
     settle(&mut app);
     let shown = |app: &App| {
         let md = app.editor.markdown_preview.as_ref().expect("a document");
-        let folder = md.program.as_ref().unwrap().pictures.clone();
+        let folder = &md.program.as_ref().unwrap().pictures;
+        let folder = folder.as_ref().map(|f| f.path().to_path_buf());
         let images: Vec<_> = md.images.iter().map(|i| i.path.clone()).collect();
         (folder, images)
     };
@@ -600,6 +601,50 @@ fn a_document_has_its_pictures() {
     settle(&mut app);
     assert_eq!(shown(&app), (None, vec![]));
     assert!(!folder.exists(), "the pictures of the reading before");
+}
+
+/// Two tabs filled by one answer share the pictures: reading the file again in
+/// one of them leaves the other its own.
+#[test]
+fn two_tabs_of_a_document_both_keep_its_pictures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_database(tmp.path());
+    let script = LINES.replace(
+        "\"$file\" | tr -d '\\n')\n      pictures",
+        "\"$file\" | tr -dc a-z)\n      pictures",
+    );
+    add_program(&mut app, "documents", &script);
+    allow(&mut app, "documents");
+    app.refresh_extensions();
+    app.coloring_due = false;
+    let file = tmp.path().join("memo.docx");
+    std::fs::write(&file, b"PK\x03\x04\nhello\n").unwrap();
+    let picture = tmp.path().join("memo.docx.png");
+    image::RgbImage::new(8, 4).save(&picture).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.drain_table_asks();
+    app.split_editor();
+    app.drain_table_asks();
+    assert_eq!(app.table_asks.len(), 1, "both wait for the same answer");
+    settle(&mut app);
+    let image = |app: &App| {
+        let md = app.editor.markdown_preview.as_ref().expect("a document");
+        md.images[0].path.clone()
+    };
+    let first = image(&app);
+    let viewer = crate::mcp::registry::viewer_by_id_in_dir(
+        &app.config_dir,
+        &app.disabled_extensions,
+        "documents/documents",
+    );
+    app.open_in_viewer(&viewer.unwrap(), &file);
+    settle(&mut app);
+    assert_ne!(image(&app), first, "read again");
+    app.focus_editor_group(true);
+    assert_eq!(image(&app), first);
+    assert!(first.is_file(), "still shown here");
+    app.editor.close_active();
+    assert!(!first.exists(), "gone with its last tab");
 }
 
 /// A program shows a file as a tree: branches fold, a node's file opens

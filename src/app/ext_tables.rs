@@ -21,7 +21,7 @@ use crate::ext_tree::{TreeView, file_name};
 use crate::highlight::CodeReader;
 use crate::jobs::{Job, Poll, Start};
 use crate::lsp::manager::DiagnosticSeverity;
-use crate::markdown::ViewProgram;
+use crate::markdown::{PictureFolder, ViewProgram};
 use crate::mcp::registry::{CHECKER, COLORER, ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
 use crate::session_state::{OpenTabState, SheetCellEdit};
 use crate::sheet::{ConfirmSave, SheetKind, SheetView, StagedFile, TableProgram};
@@ -132,7 +132,7 @@ pub(super) enum Got {
     Tables(Tables, Option<(usize, TablePage)>),
     Page(usize, TablePage),
     /// Its Markdown, and the folder with its pictures if it has any.
-    Document(String, Option<PathBuf>),
+    Document(String, Option<Arc<PictureFolder>>),
     Tree(Tree),
     Problems(Vec<Problem>),
     /// A node's file, written here.
@@ -182,18 +182,13 @@ impl Want {
                 let pictures = crate::paths::doc_images_scratch_dir().ok().and_then(|of| {
                     let folder = of.join(crate::paths::random_hex_nonce());
                     std::fs::create_dir(&folder).ok()?;
-                    Some(folder)
+                    Some(PictureFolder::new(folder))
                 });
-                let got = program.open_document(path, pictures.as_deref(), unwanted);
-                let pictures = pictures.filter(|folder| match &got {
-                    // This only removes an empty one.
-                    Ok(_) => std::fs::remove_dir(folder).is_err(),
-                    Err(_) => {
-                        let _ = std::fs::remove_dir_all(folder);
-                        false
-                    }
-                });
-                got.map(|markdown| Got::Document(markdown, pictures))
+                let to = pictures.as_ref().map(PictureFolder::path);
+                let markdown = program.open_document(path, to, unwanted)?;
+                // This only removes an empty one.
+                let used = |folder: &PictureFolder| std::fs::remove_dir(folder.path()).is_err();
+                Ok(Got::Document(markdown, pictures.filter(used).map(Arc::new)))
             }
             Want::Check { .. } => {
                 let found = program.check(path, unwanted)?;
