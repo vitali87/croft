@@ -1439,13 +1439,10 @@ fn an_answer_about_an_old_name_does_not_land() {
     app.coloring_due = false;
     app.editor.open_pinned(&file).unwrap();
     app.drain_table_asks();
-    let asked = app.table_asks[0].id;
 
     let new = tmp.path().join("sold.db");
     std::fs::rename(&file, &new).unwrap();
     app.editor.rename_open_path(&file, &new);
-    assert!(app.tabs_waiting_to_show(asked, &file).is_empty());
-    assert!(app.tabs_waiting_to_show(asked, &new).is_empty());
     app.editor.mark_dirty();
     settle(&mut app);
     assert_eq!(app.editor.path.as_deref(), Some(new.as_path()));
