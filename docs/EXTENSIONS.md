@@ -470,11 +470,16 @@ leaves first. Needs the crates.io setup above.
 ### Phase 4: File viewers out
 
 SQLite, the Word and OpenDocument texts, workbooks and archives are out; CSV and
-TSV files stay. Next: log colouring, notebooks.
+TSV files stay. So do log colouring, whose libraries croft uses anyway, and
+notebooks, which use no library of their own: taking them out would make croft
+no smaller.
 
 ### Phase 5: Grammars out
 
-Behind the latency check above.
+Programs can color, outline and select code, behind the latency check above, but
+no built-in grammar has left. Their tables are compressed (see
+`croft-software-ts-pack`), so C#, Ruby and SQL together take up about 0.7 MB of
+croft, less than the download of a program would be worth.
 
 ### Phase 6: Features with their own screens out
 
@@ -483,6 +488,9 @@ Behind the latency check above.
   edit approvals.
 * VS Code import, voice, `croft web`, and the rest that most sessions never
   open.
+
+In croft 0.2.354, a program of 51.5 MB on Linux, the code of CodeQL and SARIF is
+2.2 MB, that of the AI seats 0.75 MB, and the rest of the list 0.4 MB.
 
 Shared sessions and `--solo` viewports are not on this list. They are how
 `croft attach` works (see COLLABORATION.md), so they stay with the session host
@@ -499,8 +507,6 @@ in the core, and the AI seats keep joining them as guests.
 
 ## Open questions
 
-* **The core grammar set.** Which languages stay built in, decided from data
-  rather than taste.
 * **Where payloads are hosted.** GitHub release assets or croft's own domain;
   either works, since the signed hash, not the host, is what is trusted.
 * **Crates.io.** Publishing a library crate per area, or a smaller number of
