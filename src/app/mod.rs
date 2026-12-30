@@ -76,6 +76,7 @@ mod viewers;
 mod vim_marks;
 mod vim_ops;
 mod vim_repeat;
+mod wanted_viewers;
 mod welcome;
 mod welcome_screen;
 mod workbench;
@@ -2297,6 +2298,8 @@ pub struct App {
     /// The unsaved cells of an extension's tables that croft last ended with,
     /// until those are open again.
     unopened_tables: Vec<ext_tables::UnopenedTables>,
+    /// The extensions offered for a file only they can show. Each is once.
+    offered_viewers: std::collections::BTreeSet<&'static str>,
     /// Channel to the background search worker. Each keystroke or toggle
     /// flip pushes a `(query, opts)` request here; the worker debounces
     /// and runs `search_workspace` off the UI thread.
@@ -4496,6 +4499,7 @@ impl App {
             ),
             table_asks: Vec::new(),
             unopened_tables: Vec::new(),
+            offered_viewers: Default::default(),
             search_query_tx,
             search_refresh: search_refresh::SearchRefresh::default(),
             search_results_rx,

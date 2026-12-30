@@ -1,12 +1,11 @@
-# SQLite files as tables. croft opens .db, .sqlite and .sqlite3 itself for now
-# (#3095); until that leaves the core, this offers the other names such a file
-# goes by.
+# SQLite files as tables. croft asks this for any file that is a SQLite database
+# (#3095), whatever its name; the names here are for its menus.
 id = "sqlite"
 name = "SQLite"
-version = "0.1.0"
+version = "0.2.0"
 description = "Browse the tables of a SQLite file, a page at a time"
 api_version = 2
 
 [runtime]
 program = "bin/sqlite_tables"
-tables = ["gpkg", "mbtiles", "s3db", "sl3"]
+tables = ["db", "sqlite", "sqlite3", "gpkg", "mbtiles", "s3db", "sl3"]

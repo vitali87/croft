@@ -3624,21 +3624,29 @@ fn extensionless_workbook_routes_to_the_sheet_viewer_by_content() {
     assert!(all.contains("hello") && all.contains("42"), "cells: {all}");
 }
 
-/// #1002: the grid shows a SQL NULL as a dimmed `NULL`, apart from an
+/// #1002: the grid shows a missing value as a dimmed `NULL`, apart from an
 /// empty string, and a cell's newline and tab as `⏎` and `→` instead of
 /// dropping them.
 #[test]
 fn the_sheet_grid_shows_null_and_control_characters() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("shop.db");
-    rusqlite::Connection::open(&p)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE c (country TEXT, notes TEXT);
-                 INSERT INTO c VALUES (NULL, 'a' || char(10) || 'b' || char(9) || 'c'), ('', 'x');",
-        )
-        .unwrap();
-    let mut view = crate::sqlite_view::open_database(&p).unwrap();
+    let p = PathBuf::from("/shop.db");
+    let cell = |text: &str| Some(text.to_string());
+    let tables = crate::ext_proto::Tables {
+        page_rows: 500,
+        tables: vec![crate::ext_proto::Table {
+            name: String::from("c"),
+            label: None,
+            error: None,
+            editable: false,
+            first: crate::ext_proto::TablePage {
+                columns: vec![String::from("country"), String::from("notes")],
+                rows: vec![vec![None, cell("a\nb\tc")], vec![cell(""), cell("x")]],
+                more: false,
+                stored: Vec::new(),
+            },
+        }],
+    };
+    let mut view = crate::ext_table::view("sqlite/tables", 0, tables).unwrap();
     // The cursor sits on row 2's first cell, so row 1 draws plainly.
     view.sheets[0].cur_row = 1;
     let area = Rect::new(0, 0, 40, 6);

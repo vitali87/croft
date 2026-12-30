@@ -1,5 +1,5 @@
 //! The tables an extension's program reads (#3095) as the grid shows them:
-//! one worksheet per table, a page at a time, as the SQLite browser's are.
+//! one worksheet per table, a page at a time.
 
 use std::collections::HashSet;
 
@@ -7,11 +7,35 @@ use crate::ext_proto::{TablePage, Tables};
 use crate::sheet::{
     SheetData, SheetKind, SheetView, TableProgram, sheet_data_from_parts, view_from_sheets,
 };
-use crate::sqlite_view::{mark_nulls, page_label};
 
 /// The most cells one answer may fill the grid with. A row with too few cells is
 /// filled up, so a small answer can stand for any number of them.
 const MAX_CELLS: usize = 2_000_000;
+
+/// What the grid shows for a missing value.
+pub const NULL_LABEL: &str = "NULL";
+
+/// Show the cells at `nulls` as [`NULL_LABEL`], in columns wide enough for it.
+fn mark_nulls(data: &mut SheetData, nulls: HashSet<(usize, usize)>) {
+    for &(_, col) in &nulls {
+        if let Some(w) = data.col_widths.get_mut(col) {
+            *w = (*w).max(NULL_LABEL.len() as u16);
+        }
+    }
+    data.null_cells = nulls;
+}
+
+/// The sheet name for a table page: honest about position, and about more
+/// rows following without claiming a total nobody counted.
+fn page_label(table: &str, page: usize, page_rows: usize, got: usize, more: bool) -> String {
+    if page == 0 && !more {
+        return format!("{table}: {got} rows");
+    }
+    let first = page * page_rows + 1;
+    let last = page * page_rows + got;
+    let tail = if more { ", more follow" } else { "" };
+    format!("{table}: rows {first}-{last}{tail}")
+}
 
 fn check_size<'a>(pages: impl Iterator<Item = &'a TablePage>) -> Result<(), String> {
     let cells = pages.fold(0usize, |sum, page| {
@@ -112,7 +136,7 @@ pub fn view(key: &str, byte_size: u64, read: Tables) -> Result<SheetView, String
         });
     }
     let mut view = view_from_sheets(SheetKind::Program, byte_size, sheets);
-    view.sqlite_pages = pages;
+    view.table_pages = pages;
     view.program = Some(program);
     Ok(view)
 }
@@ -163,7 +187,7 @@ mod tests {
             "missing values read apart from empty ones"
         );
         assert_eq!(view.sheets[1].name, "t2: it is damaged");
-        assert_eq!(view.sqlite_pages[1], (String::from("t2"), 0));
+        assert_eq!(view.table_pages[1], (String::from("t2"), 0));
 
         let last = TablePage {
             columns: vec![String::from("id")],

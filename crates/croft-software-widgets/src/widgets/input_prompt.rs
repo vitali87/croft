@@ -269,6 +269,11 @@ pub enum InputPurpose {
     StashMessage {
         kind: crate::git::StashKind,
     },
+    /// Offer the extension that shows the file just opened (#3095). Submitting
+    /// adds it; Esc leaves the file as its bytes.
+    AddViewer {
+        id: String,
+    },
     /// Confirm uninstalling an installed extension. Submitting (Enter) performs
     /// the removal; Esc keeps it. A Y/N confirm, with no value.
     ExtensionUninstall {

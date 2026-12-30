@@ -453,8 +453,8 @@ impl App {
         items
     }
 
-    /// What the poll stats for open tabs: each tab's file, and for a SQLite
-    /// tab its write-ahead log too, where a WAL-mode app's commits land
+    /// What the poll stats for open tabs: each tab's file, and for an
+    /// extension's tables, a SQLite file's write-ahead log too, where a WAL-mode app's commits land
     /// while the database file stays untouched (#1643). The log may not
     /// exist yet; its appearing is a change like any other.
     pub(super) fn polled_open_file_paths(&self) -> Vec<PathBuf> {
@@ -463,11 +463,7 @@ impl App {
             .editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
-            .filter(|e| {
-                e.sheet
-                    .as_ref()
-                    .is_some_and(|s| s.kind == crate::sheet::SheetKind::Sqlite)
-            })
+            .filter(|e| e.sheet.as_ref().is_some_and(|s| s.kind.paged()))
             .filter_map(|e| {
                 e.path
                     .as_deref()

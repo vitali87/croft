@@ -1037,14 +1037,14 @@ impl App {
                 // A database (#201 review): at the bottom of the loaded
                 // batch, fetch the NEXT page instead of stopping.
                 if sheet.kind.paged() && data.cur_row + visible.max(1) >= row_count {
-                    self.sqlite_page_step(1);
+                    self.table_page_step(1);
                     return;
                 }
                 data.cur_row = (data.cur_row + visible).min(row_count.saturating_sub(1));
             }
             KeyCode::PageUp => {
                 if sheet.kind.paged() && data.cur_row == 0 && data.scroll_row == 0 {
-                    self.sqlite_page_step(-1);
+                    self.table_page_step(-1);
                     return;
                 }
                 data.cur_row = data.cur_row.saturating_sub(visible);
@@ -1056,7 +1056,7 @@ impl App {
             {
                 // The table's first or last row, not the loaded batch's
                 // (#1222).
-                self.sqlite_jump(key.code == KeyCode::End, visible);
+                self.table_jump(key.code == KeyCode::End, visible);
                 return;
             }
             KeyCode::Home => {
@@ -1488,109 +1488,57 @@ impl App {
         }
     }
 
-    /// Step the active SQLite table to an adjacent page (#201 review),
+    /// Step the active table to an adjacent page (#201 review),
     /// replacing the sheet's rows and keeping the cursor sane.
-    pub(super) fn sqlite_page_step(&mut self, delta: i64) {
+    pub(super) fn table_page_step(&mut self, delta: i64) {
         let Some(view) = self.editor.sheet.as_ref() else {
             return;
         };
         let idx = view.current_sheet;
-        let Some(&(_, page)) = view.sqlite_pages.get(idx) else {
+        let Some(&(_, page)) = view.table_pages.get(idx) else {
             return;
         };
         let next = page.saturating_add_signed(delta as isize);
         if delta > 0 {
             // Do not run past the end: only step when a further page can
             // exist per the loaded batch being full.
-            let full = view
-                .program
-                .as_ref()
-                .map_or(crate::sqlite_view::ROW_CAP, |p| p.page_rows);
-            if view.sheets[idx].row_count() < full {
+            let full = view.program.as_ref().map(|p| p.page_rows);
+            if full.is_none_or(|full| view.sheets[idx].row_count() < full) {
                 self.status = String::from("Last page");
                 return;
             }
         } else if page == 0 {
             return;
         }
-        self.sqlite_load_page(next, delta < 0);
+        self.table_load_page(next, delta < 0);
     }
 
-    /// Ctrl+Home / Ctrl+End in a SQLite table (#1222): the table's first or
+    /// Ctrl+Home / Ctrl+End in a program's table (#1222): the table's first or
     /// last row, loading its page, not the loaded batch's.
-    pub(super) fn sqlite_jump(&mut self, to_end: bool, visible: usize) {
-        let Some(path) = self.editor.path.clone() else {
-            return;
-        };
-        let Some(view) = self.editor.sheet.as_ref() else {
-            return;
-        };
-        let idx = view.current_sheet;
-        let Some((table, page)) = view.sqlite_pages.get(idx).cloned() else {
-            return;
-        };
-        if to_end && view.program.is_some() {
+    pub(super) fn table_jump(&mut self, to_end: bool, visible: usize) {
+        if to_end {
             self.ask_last_table_page();
             return;
         }
-        let target = if to_end {
-            match crate::sqlite_view::last_page(&path, &table) {
-                Ok(last) => last,
-                Err(e) => {
-                    self.status = format!("Page fetch failed: {e}");
-                    return;
-                }
-            }
-        } else {
-            0
-        };
-        if target != page {
-            self.sqlite_load_page(target, to_end);
-        }
-        if let Some(view) = self.editor.sheet.as_mut() {
-            let data = &mut view.sheets[idx];
-            (data.cur_row, data.cur_col) = if to_end {
-                (
-                    data.row_count().saturating_sub(1),
-                    data.col_count().saturating_sub(1),
-                )
-            } else {
-                (0, 0)
-            };
-            sheet_follow_cursor(view, idx, visible);
-        }
-    }
-
-    /// Replace the current SQLite sheet with page `next` of its table, the
-    /// cursor on its last row when `at_end`.
-    pub(super) fn sqlite_load_page(&mut self, next: usize, at_end: bool) {
-        let Some(path) = self.editor.path.clone() else {
-            return;
-        };
         let Some(view) = self.editor.sheet.as_mut() else {
             return;
         };
         let idx = view.current_sheet;
-        let Some((table, _)) = view.sqlite_pages.get(idx).cloned() else {
+        let Some(&(_, page)) = view.table_pages.get(idx) else {
             return;
         };
-        if view.program.is_some() {
-            use super::ext_tables::Land;
-            self.ask_table_page(next, if at_end { Land::Bottom } else { Land::Top });
-            return;
+        (view.sheets[idx].cur_row, view.sheets[idx].cur_col) = (0, 0);
+        sheet_follow_cursor(view, idx, visible);
+        if page != 0 {
+            self.table_load_page(0, false);
         }
-        match crate::sqlite_view::table_page(&path, &table, next) {
-            Ok(page) if !page.rows.is_empty() || next == 0 => {
-                let mut data = page.into_sheet(&table, next);
-                if at_end {
-                    data.cur_row = data.row_count().saturating_sub(1);
-                }
-                view.sheets[idx] = data;
-                view.sqlite_pages[idx].1 = next;
-            }
-            Ok(_) => self.status = String::from("Last page"),
-            Err(e) => self.status = format!("Page fetch failed: {e}"),
-        }
+    }
+
+    /// Ask for page `next` of the current table, the cursor on its last row when
+    /// `at_end`.
+    pub(super) fn table_load_page(&mut self, next: usize, at_end: bool) {
+        use super::ext_tables::Land;
+        self.ask_table_page(next, if at_end { Land::Bottom } else { Land::Top });
     }
 
     /// F3 / "Hex: Find Next": repeat the stored query from just past the

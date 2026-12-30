@@ -360,7 +360,7 @@ pub enum CliCommand {
     // a shell prompt had no way to ask for one; this is that ask.
     /// Open a file in the croft that hosts this pane.
     ///
-    /// Opens croft's richer previews (paged PDFs, spreadsheets, SQLite) from
+    /// Opens croft's richer previews (paged PDFs, spreadsheets) from
     /// a shell prompt, over SSH too: the path is resolved against the
     /// shell's own cwd and handed to the running croft, which opens it
     /// exactly as an Explorer click would.

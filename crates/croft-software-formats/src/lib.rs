@@ -54,7 +54,6 @@ pub mod review_ops;
 pub mod review_threads;
 pub mod rewind;
 pub mod sheet;
-pub mod sqlite_view;
 pub mod startup_trace;
 pub mod svg;
 pub mod terminal_session;

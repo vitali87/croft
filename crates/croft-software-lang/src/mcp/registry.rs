@@ -171,7 +171,7 @@ pub struct ContributedViewer {
 }
 
 /// The ids of the viewers an extension's program is, beside its `[[viewers]]`.
-const TABLE_VIEWER: &str = "tables";
+pub const TABLE_VIEWER: &str = "tables";
 pub const DOCUMENT_VIEWER: &str = "documents";
 pub const TREE_VIEWER: &str = "trees";
 pub const CHECKER: &str = "problems";

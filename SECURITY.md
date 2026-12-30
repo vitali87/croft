@@ -150,8 +150,8 @@ Examples of what we want to hear about:
   or terminal output from a running program, that reads or writes files
   outside the workspace, escapes the pane, or corrupts memory in croft.
 - **Memory safety** in croft's own `unsafe` code or in its parsers for PDF,
-  images, DOCX, spreadsheets, SQLite, archives, asciicast and SARIF files,
-  reachable by opening a file.
+  images, DOCX, spreadsheets, archives, asciicast and SARIF files, or in the
+  extensions built here (`extensions/`), reachable by opening a file.
 - **Path traversal** when extracting archives, installing a marketplace
   theme or extension, or provisioning a remote host.
 

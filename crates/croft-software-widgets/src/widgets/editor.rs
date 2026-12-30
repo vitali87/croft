@@ -113,8 +113,8 @@ use typing::*;
 use undo::*;
 pub use viewers::delete_own_gunzip_copies;
 pub use viewers::format_bytes_human;
-pub use viewers::sqlite_wal_path;
 use viewers::*;
+pub use viewers::{WantedState, WantedViewer, sqlite_wal_path};
 pub use wrap::CommentBox;
 pub use wrap::CommentFocus;
 pub use wrap::CommentHit;
@@ -350,6 +350,8 @@ pub struct Editor {
     /// reach no fresh status line clear it too - `open_hex`'s same-path
     /// refresh, and a listing that succeeds and thereby disproves it.
     route_note: Option<(std::path::PathBuf, String)>,
+    /// Set while the tab shows the bytes of a file that an extension reads.
+    pub wanted_viewer: Option<WantedViewer>,
     /// Reason for opening this file as text (e.g. the CSV grid size cap).
     /// Kept apart from transient save and navigation messages (#1003).
     text_refusal: Option<String>,
@@ -1313,6 +1315,7 @@ impl Editor {
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
             route_note: None,
+            wanted_viewer: None,
             text_refusal: None,
             provenance_synced_seq: None,
             breakpoints: std::collections::HashMap::new(),
