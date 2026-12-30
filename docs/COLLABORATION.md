@@ -350,7 +350,7 @@ as repeatable as the server allows (a seed is best effort, not a guarantee).
 **Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
 the fence parser sees it, preceded by the request's last user message (question plus buffer), with the endpoint
 and the turn's outcome; the system prompt is written once per run. Use it to see how a model deviates from the
-`<<<NOTE>>>` / `<<<EDIT>>>` protocol.
+`«NOTE»` / `«EDIT»` protocol.
 
 **Context window.** A local model has a fixed window (whatever the server was started with) and
 croft cannot read it from every server, so declare it: `croft pair --provider local --model <m>

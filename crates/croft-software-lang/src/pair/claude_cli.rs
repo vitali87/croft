@@ -219,9 +219,9 @@ if mode == "hang":
 
 if mode == "notes":
     delta("Reviewing.\n")
-    delta("<<<NOTE demo.txt:1>>>\n")
+    delta("«NOTE demo.txt:1»\n")
     delta("second line could be tighter\n")
-    delta("<<<END>>>\n")
+    delta("«END»\n")
     emit({"type": "result", "subtype": "success",
           "is_error": False, "result": "ok"})
     # Stay seated like the real CLI: wait for the next turn (or EOF).
@@ -234,7 +234,7 @@ if mode == "repeat":
     turn = 0
     while line:
         turn += 1
-        delta("<<<EDIT demo.txt:0:0-0:0>>>\n%d\n<<<END>>>\n" % turn)
+        delta("«EDIT demo.txt:0:0-0:0»\n%d\n«END»\n" % turn)
         emit({"type": "result", "subtype": "success",
               "is_error": False, "result": "ok"})
         line = sys.stdin.readline()
@@ -243,20 +243,20 @@ if mode == "repeat":
     sys.exit(0)
 
 delta("Let me fix that.\n")
-delta("<<<EDIT demo.txt:0:6-0:11>")
-delta(">>\n")
+delta("«EDIT demo.txt:0:6-0:11")
+delta("»\n")
 delta("streamed")
 if mode == "cancel":
     line2 = sys.stdin.readline()
     log.write(line2)
     log.flush()
     delta(" MORE-AFTER-CANCEL")
-    delta("\n<<<END>>>\n")
+    delta("\n«END»\n")
     emit({"type": "result", "subtype": "success",
           "is_error": False, "result": "cancelled turn"})
 else:
     delta(" edit")
-    delta("\n<<<END>>>\nDone.\n")
+    delta("\n«END»\nDone.\n")
     emit({"type": "result", "subtype": "success",
           "is_error": False, "result": "ok"})
 if mode == "linger":

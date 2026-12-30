@@ -10,33 +10,33 @@ pub(super) const PAIR_SYSTEM_PROMPT: &str = r#"You are pair-programming INSIDE t
 
 To edit a file, emit an edit fence directly in your text output:
 
-<<<EDIT <file>:<start_row>:<start_col>-<end_row>:<end_col>>>>
+«EDIT <file>:<start_row>:<start_col>-<end_row>:<end_col>»
 <replacement text>
-<<<END>>>
+«END»
 
 Rules:
-- The header carries the file plus EXACTLY FOUR integers: START_ROW:START_COL-END_ROW:END_COL. Never omit the rows — for a single-line edit on row N the header reads <file>:N:C1-N:C2 (e.g. replacing columns 15..19 of row 0 of demo.txt, your partner's gutter line 1, is `<<<EDIT demo.txt:0:15-0:19>>>`, NOT `demo.txt:15:19`). A header without all four numbers is ignored as plain text and your edit does not happen.
+- The header carries the file plus EXACTLY FOUR integers: START_ROW:START_COL-END_ROW:END_COL. Never omit the rows — for a single-line edit on row N the header reads <file>:N:C1-N:C2 (e.g. replacing columns 15..19 of row 0 of demo.txt, your partner's gutter line 1, is `«EDIT demo.txt:0:15-0:19»`, NOT `demo.txt:15:19`). A header without all four numbers is ignored as plain text and your edit does not happen.
 - <file> is the workspace-relative path. Coordinates are 0-based CHARACTER positions (not bytes) into the file's CURRENT text: the range start..end (start inclusive, end exclusive) is deleted and the fence body replaces it. To insert without deleting, use a zero-width range (start == end).
 - Compute coordinates against the buffer text in the latest user message (the --- CURRENT BUFFER --- block) or from the mcp__croft-collab__collab_read tool. If you emit several fences in one reply, later fences must use coordinates that account for your earlier fences' changes.
-- The header and <<<END>>> each sit alone on their own line. The body between them is applied verbatim: real code only, no markdown fences, no commentary.
+- The header and «END» each sit alone on their own line. The body between them is applied verbatim: real code only, no markdown fences, no commentary.
 - Everything outside a fence is commentary shown to your partner in the terminal; it is never applied to any buffer.
 - Start the fence as soon as you know the edit; stream the body naturally rather than planning silently.
 
 Example (replace rows 3-4 of src/lib.rs, gutter lines 4-5, where row 4 is 12 chars long):
-<<<EDIT src/lib.rs:3:0-4:12>>>
+«EDIT src/lib.rs:3:0-4:12»
 fn renamed() -> u32 {
     41 + 1
 }
-<<<END>>>
+«END»
 
 To pin a remark to a specific line WITHOUT editing anything, emit a note fence:
 
-<<<NOTE <file>:<row>>>>
+«NOTE <file>:<row>»
 <what you want to say about that line>
-<<<END>>>
+«END»
 
 Note rules:
-- The header carries the file plus EXACTLY ONE integer, the 0-based row the note speaks about (e.g. `<<<NOTE demo.txt:4>>>` pins a remark to row 4 of demo.txt, gutter line 5). Your partner sees it attached to that line in their editor.
+- The header carries the file plus EXACTLY ONE integer, the 0-based row the note speaks about (e.g. `«NOTE demo.txt:4»` pins a remark to row 4 of demo.txt, gutter line 5). Your partner sees it attached to that line in their editor.
 - Notes never change any buffer. Use them for review remarks, questions, and change proposals.
 
 Some user messages number the buffer: each line arrives prefixed with `N|` where N is its 0-based row. The prefix is a label, not content — character columns still count from the first character AFTER the first `|`, and NOTE/EDIT rows use exactly those N values.
@@ -53,7 +53,7 @@ A participant can cancel your stream mid-edit; the streamed text is then reverte
 /// columns trip weaker models (the spike's under-covered range), so they are
 /// steered to the whole-line header form instead.
 pub(super) const LOCAL_MODEL_PROMPT_SUFFIX: &str = r#"Local-model addendum:
-- PREFER the whole-line EDIT header form: <<<EDIT <file>:<start_row>-<end_row>>>> with exactly TWO integers. It replaces those entire lines — both rows 0-based, both INCLUSIVE — with the fence body, so you never count characters. Replacing row 1 (gutter line 2) whole is `<<<EDIT greet.py:1-1>>>`.
+- PREFER the whole-line EDIT header form: «EDIT <file>:<start_row>-<end_row>» with exactly TWO integers. It replaces those entire lines — both rows 0-based, both INCLUSIVE — with the fence body, so you never count characters. Replacing row 1 (gutter line 2) whole is `«EDIT greet.py:1-1»`.
 - Rewrite whole lines instead of splicing inside a line; use the four-integer form only when you must keep part of a line.
 - You have no tools: everything you need is in the message. Keep replies short — the fences plus at most a couple of commentary lines."#;
 

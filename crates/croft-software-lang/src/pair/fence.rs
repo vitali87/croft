@@ -2,13 +2,13 @@
 //! from streamed text, the machine itself and its header parsers.
 
 /// Start of an edit-fence header line.
-pub(super) const EDIT_MARKER: &str = "<<<EDIT ";
+pub(super) const EDIT_MARKER: &str = "«EDIT ";
 
 /// Start of a note-fence header line (anchored commentary, never applied).
-pub(super) const NOTE_MARKER: &str = "<<<NOTE ";
+pub(super) const NOTE_MARKER: &str = "«NOTE ";
 
 /// The whole terminator line.
-pub(super) const END_MARKER: &str = "<<<END>>>";
+pub(super) const END_MARKER: &str = "«END»";
 
 /// What the fence machine resolved from a run of streamed text deltas, in
 /// stream order. Only text between a well-formed `EditStart` and its
@@ -42,6 +42,10 @@ pub enum FenceEvent {
     NoteEnd,
     /// The turn ended mid-note: nothing anchors.
     NoteAbort,
+    /// A line that looks like a fence marker (`«EDIT`, `«NOTE`, `«END`, or
+    /// the old `<<<` form) but is not well-formed: it stays commentary, and
+    /// the pilot says why nothing happened.
+    Malformed(String),
 }
 
 /// Where the machine is between pushes.
@@ -50,7 +54,7 @@ pub(super) enum FenceState {
     Outside,
     /// Inside a fence body. `held_newline`: a body '\n' was consumed but not
     /// emitted (it may turn out to be the newline that separates the body
-    /// from `<<<END>>>`, which is stripped). `at_line_start`: the unprocessed
+    /// from `«END»`, which is stripped). `at_line_start`: the unprocessed
     /// tail starts a fresh line, so it could still become the END marker.
     /// `is_note`: the fence opened with NOTE, so body/end/abort events use
     /// the note variants (same scanner, different consumer semantics).
@@ -105,6 +109,9 @@ impl FenceMachine {
                             is_note: true,
                         };
                     } else {
+                        if looks_like_marker(trimmed) {
+                            events.push(FenceEvent::Malformed(trimmed.to_string()));
+                        }
                         events.push(FenceEvent::Commentary(line));
                     }
                 }
@@ -131,6 +138,26 @@ impl FenceMachine {
                                         FenceEvent::EditEnd
                                     });
                                     self.state = FenceState::Outside;
+                                } else if looks_like_marker(&self.buf[..nl]) {
+                                    // A marker where the body should go on:
+                                    // the fence was not closed. Abort it. A
+                                    // valid header goes on to open its own
+                                    // block (the line stays for the Outside
+                                    // arm); anything else is reported and
+                                    // dropped.
+                                    let line = self.buf[..nl].trim_end_matches('\r').to_string();
+                                    if parse_header(&line).is_none()
+                                        && parse_note_header(&line).is_none()
+                                    {
+                                        events.push(FenceEvent::Malformed(line));
+                                        self.buf.drain(..=nl);
+                                    }
+                                    events.push(if is_note {
+                                        FenceEvent::NoteAbort
+                                    } else {
+                                        FenceEvent::EditAbort
+                                    });
+                                    self.state = FenceState::Outside;
                                 } else {
                                     // A complete body line: the held newline
                                     // is confirmed body, the line's own
@@ -146,9 +173,14 @@ impl FenceMachine {
                                 }
                             }
                             None => {
-                                if END_MARKER.starts_with(self.buf.as_str()) {
+                                if END_MARKER.starts_with(self.buf.as_str())
+                                    || looks_like_marker(&self.buf)
+                                    || MARKER_STARTS.iter().any(|m| m.starts_with(&self.buf))
+                                {
                                     // Could still become the terminator (or
-                                    // is it, pending its newline): wait.
+                                    // is it, pending its newline), or is a
+                                    // marker whose line must be judged whole:
+                                    // wait.
                                     break;
                                 }
                                 // Provably not the marker: stream it now.
@@ -207,6 +239,8 @@ impl FenceMachine {
                     let line = tail[last_start..].trim_end_matches('\r');
                     if parse_header(line).is_some() || parse_note_header(line).is_some() {
                         tail.truncate(last_start);
+                    } else if looks_like_marker(line) {
+                        events.push(FenceEvent::Malformed(line.to_string()));
                     }
                     if !tail.is_empty() {
                         events.push(FenceEvent::Commentary(tail));
@@ -237,6 +271,15 @@ impl FenceMachine {
     }
 }
 
+/// How a fence marker starts, current or old.
+const MARKER_STARTS: [&str; 6] = ["«EDIT", "«NOTE", "«END", "<<<EDIT", "<<<NOTE", "<<<END"];
+
+/// Whether `line` starts like a fence marker, current or old: such a line
+/// that did not parse is a protocol slip worth reporting, not prose.
+fn looks_like_marker(line: &str) -> bool {
+    MARKER_STARTS.iter().any(|m| line.starts_with(m))
+}
+
 /// Parse an EDIT header into its [`FenceEvent::EditStart`]. Two forms:
 /// four integers `<file>:SR:SC-ER:EC` (character range), or two integers
 /// `<file>:SR-ER` (whole rows, inclusive — start column 0, end column
@@ -245,7 +288,7 @@ impl FenceMachine {
 /// ':' or '-'. None = not a well-formed header (the line degrades to
 /// commentary).
 pub(super) fn parse_header(line: &str) -> Option<FenceEvent> {
-    let inner = line.strip_prefix(EDIT_MARKER)?.strip_suffix(">>>")?;
+    let inner = line.strip_prefix(EDIT_MARKER)?.strip_suffix('»')?;
     parse_char_range_header(inner).or_else(|| parse_whole_line_header(inner))
 }
 
@@ -288,11 +331,11 @@ pub(super) fn parse_whole_line_header(inner: &str) -> Option<FenceEvent> {
     })
 }
 
-/// Parse `<<<NOTE <file>:<row>>>>` into its [`FenceEvent::NoteStart`]. The
+/// Parse `«NOTE <file>:<row>»` into its [`FenceEvent::NoteStart`]. The
 /// row binds rightmost so the file name may itself contain ':'. None = not
 /// a well-formed header (the line degrades to commentary).
 pub(super) fn parse_note_header(line: &str) -> Option<FenceEvent> {
-    let inner = line.strip_prefix(NOTE_MARKER)?.strip_suffix(">>>")?;
+    let inner = line.strip_prefix(NOTE_MARKER)?.strip_suffix('»')?;
     let (file, row) = inner.rsplit_once(':')?;
     if file.is_empty() {
         return None;
