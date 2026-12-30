@@ -1162,11 +1162,11 @@ fn closing_or_quitting_waits_for_the_program_to_save() {
     assert!(app.status.contains("Saving data.tbl"), "{}", app.status);
     app.drain_table_asks();
     assert!(app.editor.sheet.is_some(), "it is not saved yet");
-    // Saved too, before the tab goes.
-    type_cell(&mut app, "TWO");
+    // Typed meanwhile, without Enter, it is saved too before the tab goes.
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     std::fs::remove_file(&wait).unwrap();
     settle(&mut app);
-    assert_eq!(read(), "ONE\nTWO\nthree\nfour\nfive\n");
+    assert_eq!(read(), "ONE\n2\nthree\nfour\nfive\n");
     assert!(app.editor.sheet.is_none() && !app.quit);
     assert_eq!(app.status, "Saved and closed tab");
 
@@ -1411,13 +1411,27 @@ fn unsaved_cells_of_a_program_outlive_a_kill() {
         [cell(0, "ONE"), cell(2, "THREE"), cell(3, "x")]
     );
 
+    // Of a table that is gone since, whose cell stays kept.
+    let mut tab = tab;
+    let gone = (String::from("gone"), 0, 0, String::from("lost"));
+    tab.sheet_cells.push(gone.clone());
     let (mut next, _other, _) = app_with_program(tmp.path());
     next.hot_exit_dir = Some(kept.clone());
     assert!(next.wait_for_tables(&tab, backup.buffers[0].disk_stamp));
     settle(&mut next);
     settle(&mut next);
     assert!(next.editor.dirty);
-    assert!(next.status.contains("restored"), "{}", next.status);
+    let why = "1 of its unsaved cells have no place in it now; they are kept";
+    assert!(next.status.contains(why), "{}", next.status);
+    let left = crate::hot_exit::orphaned(&kept, next.workspace_root());
+    let left = left
+        .iter()
+        .filter(|at| !next.hot_exit_consumed.contains(at));
+    let left: Vec<_> = left
+        .map(|at| crate::hot_exit::Backup::load(at).unwrap())
+        .collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].buffers[0].tab.sheet_cells, [gone]);
     assert_eq!(shown(&next).1, ["ONE", "two"]);
     assert_eq!(next.hot_exit_consumed.len(), 1);
     // The second app wrote the file anew, so saving asks first.

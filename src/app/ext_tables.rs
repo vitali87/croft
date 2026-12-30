@@ -382,9 +382,10 @@ pub(super) fn cells_to_save(
 /// Whether `table` of `view` has the cell at `row` and `column`, as far as its
 /// program says how large it is.
 fn holds_cell(view: &SheetView, table: &str, row: usize, column: usize) -> bool {
-    let at = (view.table_pages.iter()).position(|(name, _)| name == table);
-    let sizes = view.program.as_ref().map(|p| &p.sizes);
-    let size = at.zip(sizes).and_then(|(at, sizes)| *sizes.get(at)?);
+    let Some(at) = (view.table_pages.iter()).position(|(name, _)| name == table) else {
+        return false;
+    };
+    let size = (view.program.as_ref()).and_then(|p| *p.sizes.get(at)?);
     size.is_none_or(|(rows, columns)| row < rows && column < columns)
 }
 
@@ -810,10 +811,11 @@ impl App {
                 None => tab.sheet_cells.push((table, row, column, value)),
             }
         }
-        let untold = (tab.sheet_cells.iter()).any(|(table, ..)| {
-            view.table_pages.iter().any(|(name, _)| name == table)
-                && start_of(view, table).is_none()
-        });
+        let untold = tab.table_viewer.is_none()
+            && (tab.sheet_cells.iter()).any(|(table, ..)| {
+                view.table_pages.iter().any(|(name, _)| name == table)
+                    && start_of(view, table).is_none()
+            });
         if !back.is_empty() {
             view.restore_table_edits(back);
             self.editor.mark_dirty();

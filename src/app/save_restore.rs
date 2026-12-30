@@ -3400,6 +3400,8 @@ impl App {
         let mut asks: Vec<(u64, PathBuf)> = Vec::new();
         let table_asks = &self.table_asks;
         let mut save = |ed: &mut Editor| {
+            // A cell still being typed into makes the tab unsaved only now.
+            ed.commit_cell();
             if !holds_unsaved(ed) {
                 return;
             }
@@ -3438,7 +3440,6 @@ impl App {
             let outcome = if ed.hex.is_some() {
                 ed.hex_save(false)
             } else if ed.sheet.as_ref().is_some_and(|s| s.program.is_some()) {
-                ed.commit_cell();
                 match cells_to_save(table_asks, ed, false, false) {
                     CellSave::Refused(outcome) => outcome,
                     CellSave::Saving(id) => {
