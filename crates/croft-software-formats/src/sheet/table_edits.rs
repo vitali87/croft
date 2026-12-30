@@ -10,7 +10,7 @@ use crate::ext_proto::EditedCell;
 impl SheetView {
     /// Whether an edit is known by its cell, for a save that writes just those.
     pub(super) fn saves_by_cell(&self) -> bool {
-        matches!(self.kind, SheetKind::Xlsx | SheetKind::Program)
+        self.kind == SheetKind::Program
     }
 
     /// Whether any cell of such a view is unsaved, on the pages shown or not.

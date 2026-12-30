@@ -1,7 +1,7 @@
 //! Undo for one open grid (#1037). Entries retain changed values or row
 //! permutations, never full sheet snapshots.
 
-use super::{SavedFormula, SheetData, SheetKind, SheetView};
+use super::{SheetData, SheetKind, SheetView};
 use std::collections::{HashSet, VecDeque};
 
 pub enum StructureEdit {
@@ -28,7 +28,7 @@ struct Step {
     before: Cursor,
     after: Cursor,
     // On the other side of this edit, did the CSV differ from disk?
-    // For XLSX this applies to just the cell, since a save can be partial.
+    // For a program's table this applies to just the cell.
     pending: bool,
     cost: usize,
     change: Change,
@@ -39,7 +39,6 @@ enum Change {
     Cell {
         shown: String,
         raw: Option<String>,
-        formula: Option<SavedFormula>,
         /// Whether it was a missing value, not an empty one.
         null: bool,
         row_len: usize,
@@ -85,15 +84,7 @@ impl SheetView {
         }
     }
 
-    fn reset_consent(&mut self) {
-        self.confirm_formulas = false;
-        self.confirm_manual = false;
-        self.warning_revision = None;
-        self.conflict_revision = None;
-    }
-
     fn remember(&mut self, before: Cursor, change: Change, cost: usize) {
-        self.reset_consent();
         let sheet = self.current_sheet;
         let data = &self.sheets[sheet];
         let after = (data.cur_row, data.cur_col);
@@ -134,19 +125,14 @@ impl SheetView {
         let row_len = data.rows.get(r)?.len();
         let shown = data.cell(r, c).to_owned();
         let raw = data.raw_values.get(&(r, c)).cloned();
-        let formula = data.formulas.get(&(r, c)).cloned();
         let null = data.null_cells.contains(&(r, c));
-        let cost = shown.len()
-            + raw.as_ref().map_or(0, String::len)
-            + formula.as_ref().map_or(0, SavedFormula::byte_len)
-            + value.len();
+        let cost = shown.len() + raw.as_ref().map_or(0, String::len) + value.len();
         data.set_cell(r, c, value);
         self.remember(
             (r, c),
             Change::Cell {
                 shown,
                 raw,
-                formula,
                 null,
                 row_len,
             },
@@ -224,9 +210,9 @@ impl SheetView {
         ascending
     }
 
-    /// Called after a successful save with only the skipped cells still
-    /// queued. Each step leading away from a saved value now makes it dirty.
-    /// A skipped formula retains its previous clean point.
+    /// Called after a successful save with only the cells it did not write
+    /// still queued. Each step leading away from a saved value now makes it
+    /// dirty.
     pub fn saved_grid(&mut self) {
         self.dirty = self.has_cell_edits();
         for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
@@ -247,54 +233,6 @@ impl SheetView {
         }
     }
 
-    /// An XLSX save may invalidate cached results behind a still-pending
-    /// overwrite. Undo should then show the formula, not an obsolete total.
-    pub fn refresh_undo_formula(&mut self, cell: (usize, usize, usize), formula: &str) {
-        for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-            if !step.pending
-                && (step.sheet, step.before.0, step.before.1) == cell
-                && let Change::Cell { shown, raw, .. } = &mut step.change
-            {
-                *shown = super::formula_display(formula);
-                *raw = None;
-            }
-        }
-    }
-
-    /// An XLSX save replaced a formula cell on disk. Attach its original
-    /// `<f>` definition to the clean-side history step so undoing across the
-    /// save and saving again restores the formula instead of a constant or
-    /// inline string.
-    pub fn record_overwritten_formula(&mut self, cell: (usize, usize, usize), saved: SavedFormula) {
-        let display = super::formula_display(&saved.text);
-        for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
-            if !step.pending
-                && (step.sheet, step.before.0, step.before.1) == cell
-                && let Change::Cell {
-                    shown,
-                    raw,
-                    formula,
-                    ..
-                } = &mut step.change
-            {
-                let old_len = formula.as_ref().map_or(0, SavedFormula::byte_len);
-                let new_len = saved.byte_len();
-                step.cost = step.cost.saturating_sub(old_len).saturating_add(new_len);
-                self.history.bytes = self
-                    .history
-                    .bytes
-                    .saturating_sub(old_len)
-                    .saturating_add(new_len);
-                *shown = display.clone();
-                *raw = None;
-                *formula = Some(saved.clone());
-            }
-        }
-        while self.history.undo.len() > 1 && self.history.bytes > MAX_BYTES {
-            self.history.bytes -= self.history.undo.pop_front().unwrap().cost;
-        }
-    }
-
     /// Undo first cancels an unfinished entry. An existing redo never
     /// overwrites a cell being typed.
     pub fn step_history(&mut self, redo: bool) -> bool {
@@ -311,7 +249,6 @@ impl SheetView {
             self.history.undo.pop_back()
         };
         let Some(mut step) = step else { return false };
-        self.reset_consent();
         self.current_sheet = step.sheet;
         let data = &mut self.sheets[step.sheet];
         step.apply(data, redo);
@@ -345,7 +282,6 @@ impl Step {
             Change::Cell {
                 shown,
                 raw,
-                formula,
                 null,
                 row_len,
             } => {
@@ -362,11 +298,6 @@ impl Step {
                     data.raw_values.insert((r, c), value);
                 }
                 *raw = current;
-                let current_formula = data.formulas.remove(&(r, c));
-                if let Some(saved) = formula.take() {
-                    data.formulas.insert((r, c), saved);
-                }
-                *formula = current_formula;
                 let was_null = data.null_cells.remove(&(r, c));
                 if std::mem::replace(null, was_null) {
                     data.null_cells.insert((r, c));
@@ -476,8 +407,8 @@ mod tests {
     }
 
     #[test]
-    fn workbook_undo_follows_the_sheet_and_restores_raw_numbers_and_pending_cells() {
-        let mut v = grid(SheetKind::Xlsx);
+    fn undo_follows_the_sheet_and_restores_raw_numbers_and_pending_cells() {
+        let mut v = grid(SheetKind::Program);
         let mut second = v.sheets[0].clone();
         second.rows[0][1] = "21%".into();
         second.raw_values.insert((0, 1), "0.21".into());
@@ -487,12 +418,8 @@ mod tests {
         v.edit_cell("0.7".into());
         v.current_sheet = 0;
         v.edit_cell("West".into());
-        v.confirm_formulas = true;
-        v.confirm_manual = true;
-        v.warning_revision = Some([0; 32]);
         assert!(v.step_history(false));
         assert_eq!(v.cell_edits, [(1, 0, 1)]);
-        assert!(!v.confirm_formulas && !v.confirm_manual && v.warning_revision.is_none());
         assert!(v.step_history(false));
         assert_eq!(v.current_sheet, 1);
         assert!(!v.dirty);
@@ -514,7 +441,7 @@ mod tests {
 
     #[test]
     fn evicting_old_edits_keeps_an_unsaved_cell_pending() {
-        let mut v = grid(SheetKind::Xlsx);
+        let mut v = grid(SheetKind::Program);
         v.edit_cell("older".into());
         v.sheets[0].cur_col = 1;
         for i in 0..MAX_STEPS {

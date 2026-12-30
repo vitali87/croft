@@ -6257,7 +6257,7 @@ pub fn run(
             if !held {
                 // Kept: it holds the only copy of cells not put back.
                 app.status = format!(
-                    "Some unsaved xlsx cells could not be restored; the session is kept at {}",
+                    "Some unsaved cells could not be restored; the session is kept at {}",
                     session_path.display()
                 );
             }

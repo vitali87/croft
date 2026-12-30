@@ -23,9 +23,11 @@ use crate::jobs::{Job, Poll, Start};
 use crate::lsp::manager::DiagnosticSeverity;
 use crate::markdown::{PictureFolder, ViewProgram};
 use crate::mcp::registry::{CHECKER, COLORER, ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
-use crate::session_state::{OpenTabState, SheetCellEdit};
+use crate::session_state::OpenTabState;
 use crate::sheet::{ConfirmSave, SheetKind, SheetView, StagedFile, TableProgram};
-use crate::widgets::editor::{Editor, EditorTabs, SaveOutcome, write_protection};
+use crate::widgets::editor::{
+    Editor, EditorTabs, SaveOutcome, WORKBOOKS, WriteProtection, write_protection,
+};
 
 /// The most problems of one file that croft lists.
 const MAX_PROBLEMS: usize = 10_000;
@@ -93,9 +95,10 @@ enum Want {
 /// that program shows the table again.
 pub(super) struct UnopenedTables {
     path: PathBuf,
-    /// The viewer they were edited in, `<extension id>/<viewer id>`.
+    /// The viewer to show them in, `<extension id>/<viewer id>`.
     key: String,
-    cells: Vec<SheetCellEdit>,
+    /// The tab as it was kept.
+    tab: OpenTabState,
     /// The file as it was then.
     stamp: Option<(SystemTime, u64)>,
     /// Where they are kept meanwhile.
@@ -298,6 +301,13 @@ impl NodeTo {
             }
         }
     }
+}
+
+/// Where `table` of `view` starts in the file; `None` for one that is not there.
+fn start_of(view: &SheetView, table: &str) -> Option<(usize, usize)> {
+    let at = (view.table_pages.iter()).position(|(name, _)| name == table)?;
+    let start = view.program.as_ref()?.starts.get(at).copied().flatten();
+    Some(start.unwrap_or_default())
 }
 
 fn next_id() -> u64 {
@@ -547,6 +557,8 @@ impl App {
         let path = self.editor.path.clone()?;
         let changed = self.editor.disk_changed_externally();
         let stamp = Editor::disk_stamp_with_wal(&path, true);
+        let protection = write_protection(&path);
+        let overwrite = direct && self.editor.overwrite_protected_armed;
         let view = self.editor.sheet.as_mut()?;
         let cells = view.table_edits();
         let program = view.program.as_mut()?;
@@ -560,9 +572,15 @@ impl App {
             self.editor.disk_conflict = true;
             return Some(Ok(SaveOutcome::DiskConflict));
         }
-        if write_protection(&path).is_some() {
-            let name = self.status_path(&path);
-            return Some(Err(anyhow::anyhow!("{name} is write-protected")));
+        match protection {
+            Some(WriteProtection::Owned) if !overwrite => {
+                return Some(Ok(SaveOutcome::WriteProtected));
+            }
+            Some(WriteProtection::NotOwned) => {
+                let name = self.status_path(&path);
+                return Some(Err(anyhow::anyhow!("{name} is another user's to write")));
+            }
+            _ => {}
         }
         let confirm = ConfirmSave { cells, stamp };
         let confirmed = direct && program.confirm.as_ref() == Some(&confirm);
@@ -598,6 +616,7 @@ impl App {
         file.put()?;
         tab.set_disk_stamp(Editor::disk_stamp_with_wal(path, true));
         tab.disk_conflict = false;
+        tab.overwrite_protected_armed = false;
         let Some(view) = tab.sheet.as_mut() else {
             return Ok(());
         };
@@ -633,7 +652,17 @@ impl App {
         tab: &OpenTabState,
         stamp: Option<(SystemTime, u64)>,
     ) -> bool {
-        let (Some(path), Some(key)) = (&tab.path, &tab.table_viewer) else {
+        let of_workbook = tab.dirty
+            && !tab.sheet_cells.is_empty()
+            && tab.workbook_coordinates
+            && tab.sheet_formulas.is_empty();
+        let key = match &tab.table_viewer {
+            Some(key) => key.clone(),
+            // From a croft that read workbooks itself.
+            None if of_workbook => String::from(WORKBOOKS),
+            None => return false,
+        };
+        let Some(path) = &tab.path else {
             return false;
         };
         let Some(backup) = self.hold_unrestored(vec![(tab.clone(), stamp)]) else {
@@ -641,8 +670,8 @@ impl App {
         };
         self.unopened_tables.push(UnopenedTables {
             path: path.clone(),
-            key: key.clone(),
-            cells: tab.sheet_cells.clone(),
+            key,
+            tab: tab.clone(),
             stamp,
             backup,
             asked: false,
@@ -671,6 +700,8 @@ impl App {
             match viewer {
                 Some(viewer) => self.open_with_program(&viewer, &path),
                 None => {
+                    // Its tab offers the extension, if that is on offer.
+                    let _ = self.editor.open_pinned(&path);
                     let name = self.status_path(&path);
                     self.status = format!("{name} has unsaved cells that need {key} to show them");
                 }
@@ -688,18 +719,45 @@ impl App {
             return;
         };
         let waited = self.unopened_tables.remove(at);
-        let cells = waited.cells.into_iter();
-        view.restore_table_edits(cells.map(|(table, row, column, value)| EditedCell {
-            table,
-            row,
-            column,
-            value,
-        }));
-        self.editor.mark_dirty();
+        let mut tab = waited.tab;
+        let cells = std::mem::take(&mut tab.sheet_cells);
+        let mut back = Vec::new();
+        for (table, row, column, value) in cells {
+            // croft used to count a workbook's cells from the file's first.
+            let start = match tab.table_viewer {
+                Some(_) => Some((0, 0)),
+                None => start_of(view, &table),
+            };
+            let place = start.and_then(|s| Some((row.checked_sub(s.0)?, column.checked_sub(s.1)?)));
+            match place {
+                Some((row, column)) => back.push(EditedCell {
+                    table,
+                    row,
+                    column,
+                    value,
+                }),
+                None => tab.sheet_cells.push((table, row, column, value)),
+            }
+        }
+        if !back.is_empty() {
+            view.restore_table_edits(back);
+            self.editor.mark_dirty();
+        }
         self.status = format!(
             "{}: restored its unsaved cells",
             self.status_path(&ask.path)
         );
+        if !tab.sheet_cells.is_empty() {
+            let lost = tab.sheet_cells.len();
+            if self.hold_unrestored(vec![(tab, waited.stamp)]).is_none() {
+                self.status = String::from("Could not keep the unsaved cells it has no place for");
+                return;
+            }
+            self.status = format!(
+                "{}: {lost} of its unsaved cells have no place in it now; they are kept",
+                self.status_path(&ask.path)
+            );
+        }
         if waited.stamp.is_some() && waited.stamp != self.editor.disk_stamp() {
             // Its save asks before it overwrites the change.
             self.editor.set_disk_stamp(waited.stamp);

@@ -863,19 +863,11 @@ fn type_into_sheet(app: &mut App, text: &str) {
     }
 }
 
-/// `prices.xlsx` from #1141 open in the grid, drawn once so clicks land.
-fn prices_xlsx_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
+/// `prices.csv` open in the grid, drawn once so clicks land.
+fn prices_app() -> (tempfile::TempDir, std::path::PathBuf, App) {
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("prices.xlsx");
-    let mut book = crate::sheet::test_xlsx::new_file();
-    let ws = book.sheet_mut(0).unwrap();
-    ws.cell_mut((1u32, 1u32)).set_value("item");
-    ws.cell_mut((2u32, 1u32)).set_value("price");
-    for (row, (item, price)) in [("bolt", 4), ("nut", 9), ("washer", 25)].iter().enumerate() {
-        ws.cell_mut((1u32, row as u32 + 2)).set_value(*item);
-        ws.cell_mut((2u32, row as u32 + 2)).set_value_number(*price);
-    }
-    crate::sheet::test_xlsx::write(&book, &p).unwrap();
+    let p = tmp.path().join("prices.csv");
+    std::fs::write(&p, "item,price\nbolt,4\nnut,9\nwasher,25\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();
     assert!(app.editor.sheet.is_some());
@@ -890,16 +882,6 @@ fn sheet_cell_on_screen(app: &App, row: usize, col: usize) -> (u16, u16) {
         .flat_map(|y| (0..120).map(move |x| (x, y)))
         .find(|&(x, y)| sheet_cell_at(view, x, y) == Some((row, col)))
         .expect("the cell is on screen")
-}
-
-fn xlsx_value(p: &std::path::Path, col: u32, row: u32) -> String {
-    let book = crate::sheet::test_xlsx::read(p).unwrap();
-    book.sheet(0)
-        .unwrap()
-        .cell((col, row))
-        .unwrap()
-        .value()
-        .to_string()
 }
 
 fn press_ctrl_q(app: &mut App) {

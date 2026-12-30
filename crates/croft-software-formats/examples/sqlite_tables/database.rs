@@ -202,6 +202,7 @@ pub fn open(path: &Path) -> Result<Tables, String> {
             name,
             error,
             editable: false,
+            starts: None,
             first,
         }
     });

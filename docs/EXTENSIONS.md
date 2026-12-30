@@ -152,13 +152,15 @@ Why a separate process, rather than loading code into croft:
   that croft did not install.
 * **Tables:** a program that names file extensions in `tables` is offered for
   those files in the Explorer's menu and the Command Palette, and croft shows
-  what it reads in the grid that spreadsheets use.
-* **Files only an extension reads:** croft reads no SQLite file itself. It knows
-  one by its first bytes, whatever its name, shows those bytes and asks the SQLite
-  extension's program, whose tables take their place in the same tab. Without the
-  extension, croft offers it, once in a session.
+  what it reads in the grid that CSV files use.
+* **Files only an extension reads:** croft reads no SQLite file, no Word or
+  OpenDocument text and no workbook itself. It knows a SQLite file or an Excel
+  workbook by what is in it, whatever its name, and the others by their names too.
+  It shows such a file's bytes and asks the extension's program, whose tables or
+  text take their place in the same tab. Without the extension, croft offers it,
+  once in a session.
 * **Editing tables:** a program can say that a table is `editable`. Its cells are
-  then edited as a spreadsheet's are, on any page. Save has the program write
+  then edited as a CSV file's are, on any page. Save has the program write
   all of them to a new file, which croft puts in the place of the old one. If the
   file changed on disk meanwhile, croft asks first. Unsaved cells come back
   after a crash, as other unsaved edits do. Undo reaches back to the last save
@@ -175,8 +177,8 @@ Why a separate process, rather than loading code into croft:
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the extensions for SQLite files, archives, Word
-  and OpenDocument texts, and spreadsheets, for every target (below). Where croft
-  still opens the usual names itself, they add others: `.xltx`, `.ova`.
+  and OpenDocument texts, and spreadsheets, for every target (below). croft still
+  opens the usual archives itself, so that one adds others: `.ova`, `.cbz`.
   Arduino, CUDA, Cake and HiveQL code is colored by one more.
 * **Problems:** for the file extensions in `problems`, a program finds what is
   wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
@@ -229,7 +231,7 @@ program's whole `main`. In any language it is this:
 | Request | Params | Result |
 |---|---|---|
 | `initialize` | `protocol`, `croft` (its version) | `protocol` |
-| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label`, `error` and `editable` (whether its cells can be edited) |
+| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label`, `error`, `editable` (whether its cells can be edited) and `starts` (below) |
 | `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more`, and optionally `stored` (below) |
 | `tables/last_page` | `path`, `table` | `page` |
 | `tables/save` | `path`, `cells`: each `table`, `row` (from 0, over the whole table), `column` (from 0) and `value`; `to`, `confirmed` | `{}`, once the file with those cells changed is written to `to`; or only `confirm` (below) |
@@ -265,6 +267,11 @@ user saves the same cells again, asks with `confirmed` set to true.
 A page's `stored` has what the file holds for the cells it shows otherwise: each
 `[row, column, value]`, counted from 0 on that page, such as `[0, 1, "0.21"]` for a
 cell that shows `21%`. Editing the cell starts from that value.
+
+`starts` is `[row, column]`, from 0: where in the file a table's first header cell
+is, for one that begins elsewhere than in the first. A `first` page with no
+`columns` and `more` set to true is one not read yet: croft asks for it with
+`tables/page` when the reader comes to that table.
 
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
@@ -460,8 +467,8 @@ leaves first. Needs the crates.io setup above.
 
 ### Phase 4: File viewers out
 
-SQLite and the Word and OpenDocument texts are out. Next: spreadsheets (calamine
-and umya-spreadsheet), archives, log colouring, notebooks.
+SQLite, the Word and OpenDocument texts, and workbooks are out; CSV and TSV
+files stay. Next: archives, log colouring, notebooks.
 
 ### Phase 5: Grammars out
 

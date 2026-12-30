@@ -871,8 +871,8 @@ impl App {
     /// Sheet: Sort by Column (#578): sort the open CSV/TSV sheet's rows by
     /// the cursor's column, reversing when it is already sorted that way.
     /// A reorder is an edit, as in a spreadsheet: it marks the sheet
-    /// unsaved. xlsx is left out, since its edits are written back by
-    /// row, and so are the read-only kinds.
+    /// unsaved. An extension's tables are left out: their edits are written
+    /// back by row.
     pub(super) fn sort_sheet_by_column(&mut self) {
         let Some(sheet) = self.editor.sheet.as_mut() else {
             self.status = String::from("Open a CSV or TSV file to sort it");
@@ -914,10 +914,7 @@ impl App {
             return;
         };
         let editable = sheet.editable();
-        let read_only = match sheet.kind.paged() {
-            true => "This table is read-only",
-            false => "This workbook format is read-only (xls/ods/xlsb)",
-        };
+        let read_only = "This table is read-only";
         if editable && !key.modifiers.contains(KeyModifiers::ALT) {
             use crate::widgets::command_palette::Command;
             if is_editor_undo_key(key) {
@@ -1463,7 +1460,7 @@ impl App {
             crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv
         ) {
             self.status = String::from(
-                "Row/column structure edits are CSV/TSV only; xlsx supports cell edits",
+                "Row and column edits are for CSV and TSV files; this table takes cell edits",
             );
             return;
         }
@@ -1734,7 +1731,6 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
     let path = ed.path.clone()?;
     let (unsaved_text, sheet_cells) = ed.sheet_backup()?;
     let program = ed.sheet.as_ref().and_then(|s| s.program.as_ref());
-    let sheet_formulas = ed.sheet_formula_backup();
     Some(crate::session_state::OpenTabState {
         path: Some(path),
         cursor_row: 0,
@@ -1743,9 +1739,9 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         scroll_col: 0,
         dirty: true,
         unsaved_text,
-        workbook_coordinates: !sheet_cells.is_empty() && program.is_none(),
+        workbook_coordinates: false,
         table_viewer: program.map(|p| p.key.clone()),
         sheet_cells,
-        sheet_formulas,
+        sheet_formulas: Vec::new(),
     })
 }

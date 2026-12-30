@@ -491,7 +491,7 @@ impl App {
         }
     }
 
-    /// Returns the xlsx cells (#1593) it could not put back, as the tabs
+    /// Returns the cells (#1593) it could not put back, as the tabs
     /// they belong to: their workbook did not open in the grid, or lacks
     /// their worksheet or row. The caller keeps them for a later launch.
     pub(super) fn apply_session_state(
@@ -815,7 +815,7 @@ impl App {
         }
     }
 
-    /// Keep the xlsx cells an update relaunch could not put back (#1593)
+    /// Keep the cells an update relaunch could not put back (#1593)
     /// in a hot-exit backup of their own, which the next launch restores
     /// from as it would a killed croft's. Returns whether they are on disk.
     pub(super) fn hold_unrestored_tabs(
@@ -849,7 +849,7 @@ impl App {
 
     /// Reopen one captured tab, the update relaunch's or hot exit's (#862):
     /// its file at the saved cursor and scroll, with its unsaved text over
-    /// what the file holds now. Returns the tab, with the xlsx cells of
+    /// what the file holds now. Returns the tab, with the cells of
     /// `tab` it could not put back (#1593), or `None` when there was nothing
     /// to bring back.
     pub(super) fn restore_open_tab(
@@ -883,17 +883,14 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied = ed.restore_sheet_edits_with_formulas(
-                unsaved,
-                &tab.sheet_cells,
-                &tab.sheet_formulas,
-                tab.workbook_coordinates,
-            );
-            return Some((ed, unapplied));
+            if let Some(text) = unsaved {
+                ed.restore_sheet_text(text);
+            }
+            return Some((ed, tab.sheet_cells.clone()));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
-            // An xlsx that opened as text or hex (no longer readable as a
-            // workbook): none of its cells went back.
+            // The cells of a workbook, from a croft that read it itself, which
+            // `wait_for_tables` could not take.
             return Some((ed, tab.sheet_cells.clone()));
         }
         if let Some(text) = unsaved {
@@ -1632,7 +1629,7 @@ impl App {
     }
 
     /// Save only the active tab; its same-file siblings are left as they
-    /// are. Only the explicit Save command can confirm workbook warnings.
+    /// are. Only the explicit Save command can confirm a warning about it.
     fn save_active_tab(&mut self, direct_save: bool) {
         self.editor.commit_notebook_edit();
         // A hex tab with pending overwrites saves through its own byte
@@ -1685,7 +1682,7 @@ impl App {
                     None => return,
                 }
             } else {
-                self.editor.sheet_save(force, direct_save)
+                self.editor.sheet_save(force)
             };
             match saved {
                 Ok(SaveOutcome::Saved) => {
@@ -1708,7 +1705,7 @@ impl App {
                 Ok(SaveOutcome::WriteProtected) if direct_save => self.prompt_write_protected(),
                 Ok(SaveOutcome::WriteProtected) => {
                     self.status =
-                        String::from("Workbook is write-protected. Save it separately to confirm.");
+                        String::from("It is write-protected. Save it on its own to confirm.");
                 }
                 Ok(SaveOutcome::EncodingLoss) => unreachable!("sheet saves do not transcode text"),
                 Err(e) => self.status = format!("Save failed: {e}"),
@@ -2191,8 +2188,8 @@ impl App {
             .map(|p| self.status_path(p))
             .unwrap_or_default();
         if self.editor.sheet.is_some() {
-            // Save As is text-only. The workbook writer preserves the mode
-            // on its replacement without making the source writable.
+            // Save As is text-only. What a program writes takes the file's
+            // place with its permissions.
             let save = Self::save_chord_label();
             self.status = format!(
                 "{name} is write-protected - press {save} again to overwrite and keep it read-only"
@@ -3111,7 +3108,7 @@ impl App {
                 }
                 let has_cells = buffer.tab.dirty && !buffer.tab.sheet_cells.is_empty();
                 let Some((ed, unapplied)) = self.restore_open_tab(&buffer.tab) else {
-                    // An xlsx's cells whose workbook did not open (gone,
+                    // A workbook's cells whose file did not open (gone,
                     // unreadable, unmounted) are kept for a later launch
                     // rather than dropped with the backup (#1593).
                     if has_cells {
@@ -3354,7 +3351,7 @@ impl App {
             let outcome = if ed.hex.is_some() {
                 ed.hex_save(false)
             } else if ed.sheet.is_some() {
-                ed.sheet_save(false, false)
+                ed.sheet_save(false)
             } else {
                 ed.save_cleanup = save_cleanup_in(langs, cleanup, editor_scope_id(ed));
                 ed.save_to_disk()
@@ -3365,7 +3362,6 @@ impl App {
                     saved_texts.push(ed.document_text());
                     return;
                 }
-                // A workbook save that held formula cells back names them.
                 Ok(SaveOutcome::Saved) => ed.status.clone(),
                 Ok(SaveOutcome::DiskConflict) => String::from("changed on disk"),
                 Ok(SaveOutcome::EncodingLoss) => {
