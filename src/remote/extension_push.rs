@@ -202,7 +202,8 @@ fn note(
         })
 }
 
-/// How long a send waits for another one to the same host.
+/// How long a send waits for another one to the same host, or for the sends
+/// to all hosts to be numbered, which takes long only on a slow disk.
 const LOCK_LIMIT: Duration = Duration::from_secs(120);
 /// How long the remote may take to say what it has.
 const LOOK_LIMIT: Duration = Duration::from_secs(60);
@@ -241,7 +242,7 @@ fn host_file(state_path: &Path, host: &str) -> PathBuf {
 /// since two names can be one server, which has one count per [`sender`].
 fn next_number(state_path: &Path, now: u128) -> std::io::Result<u128> {
     let path = state_path.with_file_name("extension-sync.last");
-    let _alone = crate::config_sync::lock_file_within(&path, Duration::from_secs(10))?;
+    let _alone = crate::config_sync::lock_file_within(&path, LOCK_LIMIT)?;
     let last: Option<u128> = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text.trim().parse().map_err(std::io::Error::other)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

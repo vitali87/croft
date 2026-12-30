@@ -8,7 +8,8 @@ impl App {
     /// semantically meaningful range. Cached chain steps apply
     /// instantly; otherwise the LSP `selectionRange` chains are fetched
     /// (one request, all cursors), with tree-sitter node ancestry as the
-    /// serverless fallback — so the gesture works with no LSP at all.
+    /// serverless fallback — so the gesture works with no LSP at all. For a
+    /// language of an extension's program (#3095), that is who knows the nodes.
     pub(in crate::app) fn expand_selection(&mut self) {
         if !self.editor_is_text() {
             return;
@@ -17,6 +18,16 @@ impl App {
         if self.editor.expand_selection_from_stack() {
             return;
         }
+        // Reuse the pending request only when it was fired for these
+        // exact cursors; a caret move re-fires for the new spot.
+        if let Some(mut pending) = self.selection_range_request.take() {
+            let same = self.still_expanding(&pending);
+            pending.presses += usize::from(same);
+            self.selection_range_request = Some(pending);
+            if same {
+                return;
+            }
+        }
         let lang_known = self.editor_language().is_some();
         if lang_known
             && self.lsp.manager.is_some()
@@ -24,31 +35,91 @@ impl App {
         {
             let seq = self.editor.edit_seq;
             let positions = self.editor.cursor_positions_utf16();
-            // Reuse the pending request only when it was fired for these
-            // exact cursors; a caret move re-fires for the new spot.
-            if let Some(pending) = self.selection_range_request.as_mut()
-                && pending.path == path
-                && pending.seq == seq
-                && pending.positions == positions
-            {
-                pending.presses += 1;
-                return;
-            }
+            let selections = self.editor.cursor_selections();
             if let Some(lsp) = self.lsp.manager.as_mut() {
-                let id = lsp.request_selection_ranges(path.clone(), positions.clone());
+                let id = lsp.request_selection_ranges(path.clone(), positions);
                 self.selection_range_request = Some(PendingSelectionRanges {
                     id,
                     path,
                     seq,
                     presses: 1,
-                    positions,
+                    selections,
+                    program: None,
                 });
             }
             return;
         }
-        if !self.editor.expand_selection_syntax() {
+        if !self.expand_with_program(1) && !self.editor.expand_selection_syntax() {
             self.status = String::from("No larger range to select");
         }
+    }
+
+    /// Ask the program that reads the active buffer's language, if one does, for
+    /// the parts around each selection, to grow them by as many as `presses`.
+    fn expand_with_program(&mut self, presses: usize) -> bool {
+        let Some(crate::highlight::LangKind::Custom(language)) = self.editor.language() else {
+            return false;
+        };
+        let kind = crate::highlight::LangKind::Custom(language);
+        let (Some(program), Some(path)) = (
+            crate::highlight::program_for(kind),
+            self.editor.path.clone(),
+        ) else {
+            return false;
+        };
+        let lines = self.editor.lines.clone();
+        let selections = self.editor.selections_in_bytes();
+        let ask = move || program.parts_around(language, &lines.join("\n"), &selections);
+        let job = crate::jobs::Job::spawn("expand-selection", crate::jobs::Start::Now, ask);
+        let Ok(job) = job else {
+            return false;
+        };
+        self.selection_range_request = Some(PendingSelectionRanges {
+            id: u64::MAX,
+            path,
+            seq: self.editor.edit_seq,
+            presses,
+            selections: self.editor.cursor_selections(),
+            program: Some(job),
+        });
+        true
+    }
+
+    /// Whether `pending` was asked for what the editor still shows. A click leaves
+    /// `edit_seq` unchanged, but ranges for the old selection must not apply to the
+    /// new one, also when only its anchor changed.
+    fn still_expanding(&self, pending: &PendingSelectionRanges) -> bool {
+        self.editor.path.as_deref() == Some(pending.path.as_path())
+            && self.editor.edit_seq == pending.seq
+            && self.editor.cursor_selections() == pending.selections
+    }
+
+    /// Grow the selections by what the program answered. Without an answer, and
+    /// past its largest part, to the line and then the whole buffer.
+    fn drain_program_selection_ranges(&mut self) -> bool {
+        let job = (self.selection_range_request.as_ref()).and_then(|p| p.program.as_ref());
+        let around = match job.map(crate::jobs::Job::poll) {
+            None | Some(crate::jobs::Poll::Pending) => return false,
+            Some(crate::jobs::Poll::Done(around)) => around,
+            Some(crate::jobs::Poll::Died) => None,
+        };
+        let Some(pending) = self.selection_range_request.take() else {
+            return false;
+        };
+        if !self.still_expanding(&pending) {
+            return false;
+        }
+        if let Some(around) = around {
+            self.editor.install_selection_ranges(&around.ranges);
+        }
+        for _ in 0..pending.presses {
+            if !self.editor.expand_selection_from_stack() && !self.editor.expand_selection_syntax()
+            {
+                self.status = String::from("No larger range to select");
+                break;
+            }
+        }
+        true
     }
 
     /// Shrink Selection: retrace the expand stack one step. Purely
@@ -65,35 +136,27 @@ impl App {
     /// server's chains or resolve the queued presses via tree-sitter
     /// when the request came back unsupported/empty.
     pub(in crate::app) fn drain_lsp_selection_ranges(&mut self) -> bool {
+        let mut changed = self.drain_program_selection_ranges();
         let Some(lsp) = self.lsp.manager.as_ref() else {
-            return false;
+            return changed;
         };
         let mut results = Vec::new();
         while let Some(r) = lsp.drain_selection_ranges() {
             results.push(r);
         }
-        let mut changed = false;
         for r in results {
-            let Some(pending) = self.selection_range_request.as_ref() else {
+            let asked = |p: &mut PendingSelectionRanges| p.id == r.request_id;
+            let Some(pending) = self.selection_range_request.take_if(asked) else {
                 continue;
             };
-            // Gate on id + path + edit_seq AND the cursors the request
-            // was fired for: a click between request and reply leaves
-            // `edit_seq` unchanged, but the chains describe the OLD
-            // caret and must not apply at the new one.
-            if r.request_id != pending.id
-                || self.editor.path.as_deref() != Some(pending.path.as_path())
-                || self.editor.edit_seq != pending.seq
-                || self.editor.cursor_positions_utf16() != pending.positions
-            {
-                if r.request_id == pending.id {
-                    self.selection_range_request = None;
-                }
+            if !self.still_expanding(&pending) {
                 continue;
             }
             let presses = pending.presses;
-            self.selection_range_request = None;
             if r.unsupported || r.chains.is_empty() {
+                if self.expand_with_program(presses) {
+                    continue;
+                }
                 for _ in 0..presses {
                     if !self.editor.expand_selection_syntax() {
                         break;

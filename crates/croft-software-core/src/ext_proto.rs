@@ -11,8 +11,10 @@
 //! request is cancelled.
 //!
 //! A program says what to show and croft draws it, with the user's theme and
-//! shortcuts. It can show tables, documents and trees, report the problems in a
-//! file, and color the code of a language: it implements [`FileSource`] and hands it to [`serve`].
+//! shortcuts. It can show tables and save the cells the user edits, show
+//! documents and trees, report the problems in a file, and read the code of a
+//! language: its colors, its outline and its parts.
+//! It implements [`FileSource`] and hands it to [`serve`].
 //! docs/EXTENSIONS.md has the messages for programs not written in Rust.
 
 use std::io::{BufRead, Write};
@@ -29,11 +31,14 @@ pub const INITIALIZE: &str = "initialize";
 pub const TABLES_OPEN: &str = "tables/open";
 pub const TABLES_PAGE: &str = "tables/page";
 pub const TABLES_LAST_PAGE: &str = "tables/last_page";
+pub const TABLES_SAVE: &str = "tables/save";
 pub const DOCUMENTS_OPEN: &str = "documents/open";
 pub const TREES_OPEN: &str = "trees/open";
 pub const TREES_SAVE: &str = "trees/save";
 pub const PROBLEMS_CHECK: &str = "problems/check";
 pub const SYNTAX_HIGHLIGHT: &str = "syntax/highlight";
+pub const SYNTAX_OUTLINE: &str = "syntax/outline";
+pub const SYNTAX_SELECTION_RANGES: &str = "syntax/selection_ranges";
 
 /// The one message a program sends unasked, with [`Progress`] as its params and
 /// no id: how far it is with the request it is answering.
@@ -99,6 +104,9 @@ pub struct Table {
     /// Why this one table cannot be read, when the others can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether its cells can be edited, which [`TABLES_SAVE`] then writes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub editable: bool,
     #[serde(default)]
     pub first: TablePage,
 }
@@ -111,6 +119,46 @@ pub struct TablePage {
     pub rows: Vec<Vec<Option<String>>>,
     /// Whether rows follow this page.
     pub more: bool,
+    /// What the file holds for a cell shown otherwise, such as `0.21` for `21%`:
+    /// the row on this page, the column and the value. Editing the cell starts
+    /// from it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stored: Vec<(usize, usize, String)>,
+}
+
+/// The params of [`TABLES_SAVE`]: write the file at `path`, with `cells`
+/// changed, to `to`, a new file in a folder that exists. croft puts that in the
+/// place of `path`. Answered with [`SavedCells`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveCells {
+    pub path: PathBuf,
+    pub cells: Vec<EditedCell>,
+    pub to: PathBuf,
+    /// The user has seen what [`SavedCells::confirm`] said about these cells and
+    /// saved again.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// What the user typed in a cell.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EditedCell {
+    /// The [`Table::name`].
+    pub table: String,
+    /// Counted from 0 at the table's first row, whatever page it is on.
+    pub row: usize,
+    /// Counted from 0.
+    pub column: usize,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCells {
+    /// Something the user should know before this is saved, such as that a
+    /// formula will be lost. With it, nothing was written: croft shows it, and
+    /// asks again if the user saves once more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
 }
 
 /// The params of [`DOCUMENTS_OPEN`], answered with a [`Document`].
@@ -213,6 +261,53 @@ pub struct Highlights {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Highlight(pub usize, pub usize, pub std::borrow::Cow<'static, str>);
 
+/// The params of [`SYNTAX_OUTLINE`], answered with an [`Outline`]: a buffer as it
+/// is now, as in [`HighlightText`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineText {
+    pub language: String,
+    pub text: String,
+}
+
+/// What a text defines: its functions, types and the like.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outline {
+    /// Every symbol, each before those it holds.
+    pub symbols: Vec<Symbol>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Symbol {
+    pub name: String,
+    /// `function`, `method`, `class` and so on: what docs/EXTENSIONS.md lists.
+    pub kind: std::borrow::Cow<'static, str>,
+    /// The bytes of its name, where the reader is taken.
+    pub at: (usize, usize),
+    /// The bytes of all of it. The caret is in the symbol while it is in them.
+    pub range: (usize, usize),
+    /// How many symbols it is in.
+    #[serde(default)]
+    pub depth: u16,
+}
+
+/// The params of [`SYNTAX_SELECTION_RANGES`], answered with [`Around`]: what
+/// Expand Selection selects next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartsAround {
+    pub language: String,
+    pub text: String,
+    /// The bytes of each selection. A caret has none: its two numbers are the
+    /// same.
+    pub selections: Vec<(usize, usize)>,
+}
+
+/// For each selection, in their order, the parts of the code that hold it and
+/// more: their bytes, the smallest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Around {
+    pub ranges: Vec<Vec<(usize, usize)>>,
+}
+
 /// How far a program is with what it was asked: croft shows it in the status
 /// bar, and waits longer for a program that says it is still at work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +359,12 @@ pub trait FileSource {
         Err(String::from(NO_TABLES))
     }
 
+    /// Write the file with the cells changed to `ask.to`, or say what the user
+    /// should confirm first.
+    fn save_cells(&mut self, _ask: &SaveCells) -> Result<SavedCells, String> {
+        Err(String::from("this extension saves no tables"))
+    }
+
     /// `pictures` is where the document's pictures go, if croft has a place.
     fn document(&mut self, _path: &Path, _pictures: Option<&Path>) -> Result<Document, String> {
         Err(String::from("this extension shows no documents"))
@@ -280,6 +381,16 @@ pub trait FileSource {
     /// What the parts of the text are.
     fn highlight(&mut self, _ask: &HighlightText) -> Result<Highlights, String> {
         Err(String::from("this extension colors no code"))
+    }
+
+    /// What the text defines.
+    fn outline(&mut self, _ask: &OutlineText) -> Result<Outline, String> {
+        Err(String::from("this extension outlines no code"))
+    }
+
+    /// The parts of the text that hold each selection.
+    fn parts_around(&mut self, _ask: &PartsAround) -> Result<Around, String> {
+        Err(String::from("this extension knows no parts of code"))
     }
 
     /// Write the file that `node` holds to `to`.
@@ -358,6 +469,10 @@ fn answer(
             let page = source.last_page(&ask.path, &ask.table).map_err(failed)?;
             json!(LastPage { page })
         }
+        TABLES_SAVE => {
+            let ask: SaveCells = read(params)?;
+            json!(source.save_cells(&ask).map_err(failed)?)
+        }
         DOCUMENTS_OPEN => {
             let ask: OpenDocument = read(params)?;
             json!(
@@ -382,6 +497,14 @@ fn answer(
         SYNTAX_HIGHLIGHT => {
             let ask: HighlightText = read(params)?;
             json!(source.highlight(&ask).map_err(failed)?)
+        }
+        SYNTAX_OUTLINE => {
+            let ask: OutlineText = read(params)?;
+            json!(source.outline(&ask).map_err(failed)?)
+        }
+        SYNTAX_SELECTION_RANGES => {
+            let ask: PartsAround = read(params)?;
+            json!(source.parts_around(&ask).map_err(failed)?)
         }
         _ => return Err((METHOD_NOT_FOUND, format!("unknown request {method:?}"))),
     };
@@ -409,6 +532,7 @@ mod tests {
                     name: String::from("fruit"),
                     label: None,
                     error: None,
+                    editable: true,
                     first: self.page(path, "fruit", 0)?,
                 }],
             })
@@ -419,6 +543,17 @@ mod tests {
                 columns: vec![String::from("name")],
                 rows: vec![vec![Some(format!("row {page}"))], vec![None]],
                 more: page == 0,
+                stored: vec![(0, 0, format!("{page}"))],
+            })
+        }
+
+        fn save_cells(&mut self, ask: &SaveCells) -> Result<SavedCells, String> {
+            let [cell] = ask.cells.as_slice() else {
+                return Err(String::from("one cell at a time"));
+            };
+            let confirm = format!("{} {} is a sum", cell.table, cell.row);
+            Ok(SavedCells {
+                confirm: (!ask.confirmed).then_some(confirm),
             })
         }
 
@@ -564,6 +699,8 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":6,"method":"tables/page","params":{}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"charts/open","params":{}}"#,
             r#"{"jsonrpc":"2.0","id":8,"method":"documents/open","params":{"path":"/data/a.txt"}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tables/save","params":{"path":"/data/a.tbl","cells":[{"table":"fruit","row":3,"column":0,"value":"fig"}],"to":"/tmp/x"}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tables/save","params":{"path":"/data/a.tbl","cells":[{"table":"fruit","row":3,"column":0,"value":"fig"}],"to":"/tmp/x","confirmed":true}}"#,
         ]
         .join("\n");
         let mut out = Vec::new();
@@ -573,12 +710,13 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(replies.len(), 8, "{replies:#?}");
+        assert_eq!(replies.len(), 10, "{replies:#?}");
         assert_eq!(replies[0]["result"], json!({ "protocol": 2 }));
         assert_eq!(
             replies[1]["result"],
-            json!({ "page_rows": 2, "tables": [{ "name": "fruit", "first": {
-                "columns": ["name"], "rows": [["row 0"], [null]], "more": true
+            json!({ "page_rows": 2, "tables": [{ "name": "fruit", "editable": true, "first": {
+                "columns": ["name"], "rows": [["row 0"], [null]], "more": true,
+                "stored": [[0, 0, "0"]]
             }}]})
         );
         assert_eq!(
@@ -591,6 +729,11 @@ mod tests {
         assert_eq!(replies[6]["error"]["code"], METHOD_NOT_FOUND);
         let why = &replies[7]["error"]["message"];
         assert_eq!(*why, "this extension shows no documents");
+        assert_eq!(
+            replies[8]["result"],
+            json!({ "confirm": "fruit 3 is a sum" })
+        );
+        assert_eq!(replies[9]["result"], json!({}));
         for (i, reply) in replies.iter().enumerate() {
             assert_eq!(reply["id"], i + 1);
         }

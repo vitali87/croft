@@ -914,6 +914,10 @@ impl App {
             return;
         };
         let editable = sheet.editable();
+        let read_only = match sheet.kind.paged() {
+            true => "This table is read-only",
+            false => "This workbook format is read-only (xls/ods/xlsb)",
+        };
         if editable && !key.modifiers.contains(KeyModifiers::ALT) {
             use crate::widgets::command_palette::Command;
             if is_editor_undo_key(key) {
@@ -996,8 +1000,9 @@ impl App {
                     self.status = String::from("This view is read-only");
                     return;
                 }
-                let (r, c) = sheet.commit_edit().expect("checked");
-                self.editor.mark_dirty();
+                let Some((r, c)) = self.editor.commit_cell() else {
+                    return;
+                };
                 let data = &mut self.editor.sheet.as_mut().expect("checked").sheets[current];
                 data.cur_row = r
                     .saturating_add_signed(next.0 as isize)
@@ -1078,7 +1083,7 @@ impl App {
                         sheet.editing = Some(crate::sheet::CellEdit { value, cursor });
                     }
                 } else {
-                    self.status = String::from("This workbook format is read-only (xls/ods/xlsb)");
+                    self.status = String::from(read_only);
                 }
                 return;
             }
@@ -1093,8 +1098,7 @@ impl App {
                     value: String::new(),
                     cursor: 0,
                 });
-                sheet.commit_edit();
-                self.editor.mark_dirty();
+                self.editor.commit_cell();
                 return;
             }
             KeyCode::Tab if total_sheets > 1 => {
@@ -1117,7 +1121,7 @@ impl App {
                         });
                     }
                 } else {
-                    self.status = String::from("This workbook format is read-only (xls/ods/xlsb)");
+                    self.status = String::from(read_only);
                 }
                 return;
             }
@@ -1781,6 +1785,7 @@ pub(super) fn seed_log_highlight_default_at_startup(on: bool) {
 pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenTabState> {
     let path = ed.path.clone()?;
     let (unsaved_text, sheet_cells) = ed.sheet_backup()?;
+    let program = ed.sheet.as_ref().and_then(|s| s.program.as_ref());
     let sheet_formulas = ed.sheet_formula_backup();
     Some(crate::session_state::OpenTabState {
         path: Some(path),
@@ -1790,7 +1795,8 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         scroll_col: 0,
         dirty: true,
         unsaved_text,
-        workbook_coordinates: !sheet_cells.is_empty(),
+        workbook_coordinates: !sheet_cells.is_empty() && program.is_none(),
+        table_viewer: program.map(|p| p.key.clone()),
         sheet_cells,
         sheet_formulas,
     })

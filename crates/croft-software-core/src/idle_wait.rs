@@ -2,7 +2,7 @@
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
@@ -42,6 +42,14 @@ static ENDING_SINCE: AtomicU64 = AtomicU64::new(0);
 /// After this many seconds one more signal ends a croft that did not manage to.
 const END_IN: u64 = 3;
 
+/// The seconds croft still has once that signal is there. The clock runs on
+/// while the machine stands still (a paused virtual machine, a laptop's
+/// sleep), so by it alone a croft that had no time at all looks stuck.
+const LAST_CHANCE: libc::c_uint = 2;
+
+/// The signal that ends croft once its last chance is over, 0 before.
+static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
 /// The first never has anything to read, and never ends, for the second is
 /// open as long as croft runs.
 static SILENCE: OnceLock<(UnixStream, UnixStream)> = OnceLock::new();
@@ -55,10 +63,13 @@ extern "C" fn on_ending(signal: libc::c_int) {
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     let now = (now.tv_sec as u64).max(1);
     let since = ENDING_SINCE.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
-    if since.is_err_and(|since| now.saturating_sub(since) >= END_IN) {
+    // Only the first of them sets the alarm, or the next would put it off.
+    if since.is_err_and(|since| now.saturating_sub(since) >= END_IN)
+        && LAST_SIGNAL.swap(signal, Ordering::Relaxed) == 0
+    {
         unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-            libc::raise(signal);
+            libc::signal(libc::SIGALRM, on_last_chance_over as *const () as usize);
+            libc::alarm(LAST_CHANCE);
         }
     }
     if let Some((silence, _)) = SILENCE.get()
@@ -70,6 +81,15 @@ extern "C" fn on_ending(signal: libc::c_int) {
     }
     ENDING.store(true, Ordering::Relaxed);
     notify();
+}
+
+/// End croft as the signal would have.
+extern "C" fn on_last_chance_over(_: libc::c_int) {
+    let signal = LAST_SIGNAL.load(Ordering::Relaxed);
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
 }
 
 fn terminal_is_gone() -> bool {
@@ -86,7 +106,8 @@ fn terminal_is_gone() -> bool {
 /// terminate, in place of ending croft on the spot, unless whoever started
 /// croft had it ignored. Terminals send the signal again and again while
 /// croft ends, so those do no harm; one that comes three seconds after the
-/// first ends a croft too stuck to act on it.
+/// first, or later, gives a croft too stuck to act on it two more, then ends
+/// it.
 pub fn watch_for_the_end() {
     // With its input redirected, croft reads another file than the handler
     // can replace, and ends on the spot as before.

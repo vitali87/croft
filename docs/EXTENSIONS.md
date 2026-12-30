@@ -153,6 +153,12 @@ Why a separate process, rather than loading code into croft:
 * **Tables:** a program that names file extensions in `tables` is offered for
   those files in the Explorer's menu and the Command Palette, and croft shows
   what it reads in the grid that SQLite files use.
+* **Editing tables:** a program can say that a table is `editable`. Its cells are
+  then edited as a spreadsheet's are, on any page. Save has the program write
+  all of them to a new file, which croft puts in the place of the old one. If the
+  file changed on disk meanwhile, croft asks first. Unsaved cells come back
+  after a crash, as other unsaved edits do. Undo reaches back to the last save
+  or turned page.
 * **Documents:** the same for the file extensions in `documents`, which croft
   shows as formatted text with its pictures, as it does a Word file.
 * **Trees:** the same for the file extensions in `trees`: what the file is made
@@ -173,8 +179,8 @@ Why a separate process, rather than loading code into croft:
   Palette runs it; once the user has allowed it, each save does too.
 * **Progress:** a program that takes long says how far it is, and croft shows it
   in the status bar.
-* **Colors:** a program colors the code of the languages in `syntax` ("Adding a
-  syntax grammar" below).
+* **Colors:** a program colors the code of the languages in `syntax`, outlines it
+  and knows its parts for Expand Selection ("Adding a syntax grammar" below).
 * **Not yet:** an extension in the index that brings a program.
 
 ### Where extensions are built
@@ -218,14 +224,17 @@ program's whole `main`. In any language it is this:
 | Request | Params | Result |
 |---|---|---|
 | `initialize` | `protocol`, `croft` (its version) | `protocol` |
-| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label` and `error` |
-| `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more` |
+| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label`, `error` and `editable` (whether its cells can be edited) |
+| `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more`, and optionally `stored` (below) |
 | `tables/last_page` | `path`, `table` | `page` |
+| `tables/save` | `path`, `cells`: each `table`, `row` (from 0, over the whole table), `column` (from 0) and `value`; `to`, `confirmed` | `{}`, once the file with those cells changed is written to `to`; or only `confirm` (below) |
 | `documents/open` | `path`, and usually `pictures` | `markdown`, at most 4 MiB |
 | `trees/open` | `path` | `nodes`, each before what is under it: `id`, `label`, `depth` (0 at the top), and optionally `detail` (a few words, such as a size) and `file` |
 | `trees/save` | `path`, `node` (an `id`), `to` | `{}`, once what that node holds is written to `to` |
 | `problems/check` | `path` | `problems`, all of the file's: each `line` (from 1), `message`, and optionally `column` (from 1, in characters) and `severity` (`error`, `warning` or `info`) |
 | `syntax/highlight` | `language` (a `[[grammars]]` id), `text`, and in a long text `within`: `[start, end]`, the bytes in view | `spans`, in order and none over another: each `[start, end, name]`, in bytes of the text |
+| `syntax/outline` | `language`, `text` | `symbols`, each before those it holds: `name`, `kind`, `at` (`[start, end]`, the bytes of its name), `range` (the bytes of all of it) and `depth` (how many symbols it is in) |
+| `syntax/selection_ranges` | `language`, `text`, `selections`: each `[start, end]`, in bytes, the same number twice for a caret | `ranges`: for each selection the parts of the code that hold it and more, each `[start, end]`, the smallest first |
 
 croft asks `trees/save` only for a node with `file` set to true. `to` is a new
 file in a folder of croft's own; croft moves it to where the reader wants it,
@@ -240,6 +249,17 @@ While it works on a request, a program may send `progress`, a message without an
 `id`: `message` (a few words) and optionally `percent` (0 to 100). A program that
 says nothing for 60 seconds is stopped; one that reports progress has up to 30
 minutes.
+
+croft asks `tables/save` only for a table with `editable` set to true. The program
+leaves the file at `path` as it is and writes a whole new one to `to`, in a folder
+of croft's own; croft gives it the old one's permissions and its place. When the
+user should know something first, such as that a formula will be lost, the program
+writes nothing and answers with `confirm`, a sentence. croft shows it, and if the
+user saves the same cells again, asks with `confirmed` set to true.
+
+A page's `stored` has what the file holds for the cells it shows otherwise: each
+`[row, column, value]`, counted from 0 on that page, such as `[0, 1, "0.21"]` for a
+cell that shows `21%`. Editing the cell starts from that value.
 
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
@@ -293,6 +313,24 @@ typing path. The plan:
   the colours do not change.
 * **Measure keystroke-to-paint latency before and after.** The move lands only
   if typing in an extension-highlighted file stays inside the frame budget.
+
+`scripts/measure_typing.py` does that measurement in the real croft. It types a
+word in a C++ file and times its last letter, which makes the word a keyword:
+first until the letter shows, then until the word has its new color. On a Linux
+machine with 4 cores, in milliseconds (median, and what 95% stay within):
+
+| Lines | Colored by | Letter shown | Word colored |
+|---|---|---|---|
+| 200 | croft | 3.8, 4.4 | 3.8, 4.4 |
+| 200 | an extension | 4.9, 5.3 | 4.9, 5.3 |
+| 2,000 | croft | 2.1, 10.5 | 20.4, 26.9 |
+| 2,000 | an extension | 1.9, 2.4 | 19.6, 23.3 |
+| 20,000 | croft | 4.8, 5.6 | 94.4, 125.3 |
+| 20,000 | an extension | 4.9, 5.9 | 97.4, 146.9 |
+
+A frame at 60 Hz is 16.7 ms, so the letter shows in time either way. The color
+takes about as long from an extension as from croft itself. Both were built for
+release, without the profile-guided steps of a published version.
 
 Largest grammar sources today: C# (29 MB of C), SQL and C++ (17 MB each), Ruby
 (15 MB), Bash (10 MB), TypeScript (9 MB), Rust (7 MB).
@@ -357,6 +395,14 @@ syntax = ["gleam"]
   strings and comments: croft matches brackets with those.
 * croft asks again after each edit, with the whole text. It does so off the
   keyboard's path: typing never waits longer than for a built-in language, 8 ms.
+* For OUTLINE and the breadcrumbs croft asks `syntax/outline`, also after each
+  edit. A `kind` is `function`, `method`, `constructor`, `class`, `struct`,
+  `interface`, `enum`, `enum_member`, `field`, `property`, `variable`, `constant`,
+  `key`, `module` or `namespace`.
+* For **Expand Selection** it asks `syntax/selection_ranges`. A language server, if
+  there is one for the language, is asked first in both cases.
+* A program may answer these two with an error. The outline is then empty, and
+  Expand Selection selects the line and then the whole text.
 * The rules in the grammar's block color the code until the program is allowed,
   for files over 1 MB, and after the program crashed or took over 5 seconds.
   Choosing **Color code with** again starts it afresh.

@@ -21,12 +21,14 @@ use serde_json::json;
 use crate::ext_manifest::ExtensionManifest;
 use crate::ext_payload;
 use crate::ext_proto::{
-    self, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, HighlightText, Highlights,
-    INITIALIZE, Initialize, Initialized, LastPage, OpenDocument, OpenTables, OpenTree,
-    PROBLEMS_CHECK, PROGRESS, Problems, Progress, SYNTAX_HIGHLIGHT, SaveNode, Saved,
-    TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TREES_OPEN, TREES_SAVE, TablePage, Tables, Tree,
+    self, Around, CheckFile, DOCUMENTS_OPEN, Document, GetLastPage, GetPage, HighlightText,
+    Highlights, INITIALIZE, Initialize, Initialized, LastPage, OpenDocument, OpenTables, OpenTree,
+    Outline, OutlineText, PROBLEMS_CHECK, PROGRESS, PartsAround, Problems, Progress,
+    SYNTAX_HIGHLIGHT, SYNTAX_OUTLINE, SYNTAX_SELECTION_RANGES, SaveCells, SaveNode, Saved,
+    SavedCells, TABLES_LAST_PAGE, TABLES_OPEN, TABLES_PAGE, TABLES_SAVE, TREES_OPEN, TREES_SAVE,
+    TablePage, Tables, Tree,
 };
-use crate::highlight::Colorer;
+use crate::highlight::CodeReader;
 use crate::mcp::client::{request, response_result};
 use crate::mcp::transport::McpTransport;
 
@@ -37,13 +39,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many of those one that keeps saying how far it is gets for a request.
 const LONGEST_REQUEST: u32 = 30;
 
-/// How long a program gets to color a text, whatever it says about how far it is.
-/// The threads that color code are few,
+/// How long a program gets to read code, whatever it says about how far it is. The
+/// threads that color code are few,
 /// and they wait for it.
-const COLOR_TIMEOUT: Duration = Duration::from_secs(5);
+const CODE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The longest text a program is asked to color.
-const MAX_COLORED_BYTES: usize = 1024 * 1024;
+/// The longest code a program is asked about.
+const MAX_CODE_BYTES: usize = 1024 * 1024;
 
 /// The longest document croft lays out: that happens on the UI thread.
 const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
@@ -233,11 +235,22 @@ impl Program {
         self.ask(PROBLEMS_CHECK, CheckFile { path }, unwanted)
     }
 
-    /// This program for coloring code: see [`Colorer`].
-    pub fn for_coloring(mut self) -> Self {
-        self.timeout = COLOR_TIMEOUT;
+    /// This program for reading code: see [`CodeReader`].
+    pub fn for_code(mut self) -> Self {
+        self.timeout = CODE_TIMEOUT;
         self.brief = true;
         self
+    }
+
+    /// Have the file at `path` with `ask.cells` changed written to `ask.to`,
+    /// which is not there yet. It is there then unless the answer has something
+    /// to confirm.
+    pub fn save_cells(&self, ask: &SaveCells, unwanted: &AtomicBool) -> Result<SavedCells, String> {
+        let saved: SavedCells = self.ask(TABLES_SAVE, ask, unwanted)?;
+        if saved.confirm.is_none() {
+            is_written(&ask.to)?;
+        }
+        Ok(saved)
     }
 
     /// Have the file that `node` of the tree at `path` holds written to `to`,
@@ -255,11 +268,7 @@ impl Program {
             to: to.to_path_buf(),
         };
         let Saved {} = self.ask(TREES_SAVE, ask, unwanted)?;
-        // Not a link either: it would be followed to whatever it names.
-        match std::fs::symlink_metadata(to) {
-            Ok(meta) if meta.is_file() => Ok(()),
-            _ => Err(String::from("it says it wrote the file, but there is none")),
-        }
+        is_written(to)
     }
 
     fn ask<T: DeserializeOwned>(
@@ -417,46 +426,91 @@ impl Program {
     }
 }
 
-impl Colorer for Program {
+impl CodeReader for Program {
     /// One slot is one run of the program, and one approval one consent.
     fn key(&self) -> String {
         format!("{:p} {}", Arc::as_ptr(&self.slot), self.approval)
     }
 
-    /// What the parts of `text` are, which is written in `language`, or `None` if
-    /// it cannot say. One that crashed or hung is not asked again, on each key
-    /// typed, until something else gets an answer from it or it is let go.
     fn color(
         &self,
         language: &str,
         text: &str,
         within: Option<(usize, usize)>,
     ) -> Option<Highlights> {
+        self.ask_about_code(SYNTAX_HIGHLIGHT, language, text, |language, text| {
+            HighlightText {
+                language,
+                text,
+                within,
+            }
+        })
+    }
+
+    fn outline(&self, language: &str, text: &str) -> Option<Outline> {
+        self.ask_about_code(SYNTAX_OUTLINE, language, text, |language, text| {
+            OutlineText { language, text }
+        })
+    }
+
+    fn parts_around(
+        &self,
+        language: &str,
+        text: &str,
+        selections: &[(usize, usize)],
+    ) -> Option<Around> {
+        let selections = selections.to_vec();
+        self.ask_about_code(SYNTAX_SELECTION_RANGES, language, text, |language, text| {
+            PartsAround {
+                language,
+                text,
+                selections,
+            }
+        })
+    }
+}
+
+impl Program {
+    /// Ask about `text`, which is written in `language`. `None` if it cannot say.
+    /// One that crashed or hung is not asked again, on each key typed, until
+    /// something else gets an answer from it or it is let go.
+    fn ask_about_code<P: Serialize, T: DeserializeOwned>(
+        &self,
+        method: &str,
+        language: &str,
+        text: &str,
+        params: impl FnOnce(String, String) -> P,
+    ) -> Option<T> {
         let in_trouble = || {
             let trouble = self.slot.trouble.lock();
             trouble.unwrap_or_else(PoisonError::into_inner).is_some()
         };
-        if text.len() > MAX_COLORED_BYTES || in_trouble() {
+        if text.len() > MAX_CODE_BYTES || in_trouble() {
             return None;
         }
-        let ask = HighlightText {
-            language: language.to_string(),
-            text: text.to_string(),
-            within,
-        };
+        let ask = params(language.to_string(), text.to_string());
         // Never let go halfway: that would stop the program, and an edit follows
         // the last one within moments.
         let wanted = AtomicBool::new(false);
         let slot = self.turn(&wanted).ok()?;
-        let answer = self.ask_in_turn(slot, SYNTAX_HIGHLIGHT, ask, &wanted);
+        let answer = self.ask_in_turn(slot, method, ask, &wanted);
         if let Err(why) = &answer
             && in_trouble()
         {
             let id = &self.manifest.id;
-            let what = format!("{id} colors no more {language}: {why}");
+            let what = format!("{id} reads no more {language}: {why}");
             crate::output::push("Extensions", crate::output::OutputLevel::Error, &what);
         }
         answer.ok()
+    }
+}
+
+/// Whether the program wrote the file `to`, as it says. A link is none: it would
+/// be followed to whatever it names.
+fn is_written(to: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(to) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        _ => Err(String::from("it says it wrote the file, but there is none")),
     }
 }
 
@@ -688,7 +742,7 @@ mod tests {
         );
         let (manifest, sha256) = install_script_for_test(store.path(), "slow", &script);
         let approval = ext_payload::approval(store.path(), "slow", &sha256);
-        let mut program = programs.of(&manifest, &sha256, approval).for_coloring();
+        let mut program = programs.of(&manifest, &sha256, approval).for_code();
         program.timeout = Duration::from_millis(500);
         // Another croft is starting it, or replacing it.
         let held = ext_payload::hold(store.path(), "slow", None).unwrap();

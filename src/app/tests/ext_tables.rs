@@ -15,7 +15,16 @@ while read -r ask; do
   n=$(echo "$ask" | sed 's/.*"page":\([0-9]*\).*/\1/')
   case "$ask" in
     *initialize*) answer='{"protocol":2}';;
-    *tables/open*) answer="{\"page_rows\":2,\"tables\":[{\"name\":\"lines\",\"first\":$(shown 0)}]}";;
+    *tables/open*) answer="{\"page_rows\":2,\"tables\":[{\"name\":\"lines\",\"editable\":true,\"first\":$(shown 0)}]}";;
+    *'"value":"=sum'*'"confirmed":false'*) answer='{"confirm":"That is a sum."}';;
+    *tables/save*) to=$(echo "$ask" | sed 's/.*"to":"\([^"]*\)".*/\1/')
+      while [ -e "$file.wait" ]; do sleep 0.02; done
+      cp "$file" "$to"
+      echo "$ask" | grep -o '"row":[0-9]*,"table":"lines","value":"[^"]*"' | sed 's/"row":\([0-9]*\).*"value":"\(.*\)"/\1 \2/' |
+        while read -r row value; do
+          awk -v n="$((row + 1))" -v v="$value" 'NR == n { $0 = v } 1' "$to" > "$to.new" && mv "$to.new" "$to"
+        done
+      answer='{}';;
     *documents/open*) text=$(sed 's/$/\\n\\n/' "$file" | tr -d '\n')
       pictures=$(echo "$ask" | sed 's/.*"pictures":"\([^"]*\)".*/\1/')
       [ -e "$file.png" ] && cp "$file.png" "$pictures/a.png" && text="![a](a.png)\n\n$text"
@@ -35,6 +44,8 @@ while read -r ask; do
       answer='{}';;
     *syntax/highlight*) case "$ask" in *crash*) exit 9;; esac
       answer='{"spans":[[0,3,"keyword"],[2,4,"type"],[4,6,"string"],[6,900,"type"]]}';;
+    *syntax/outline*) answer='{"symbols":[{"name":"HEY","kind":"class","at":[0,3],"range":[0,11]},{"name":"yo","kind":"function","at":[4,6],"range":[4,6],"depth":1},{"name":"gone","kind":"class","at":[900,904],"range":[900,904]}]}';;
+    *syntax/selection_ranges*) answer='{"ranges":[[[4,6],[0,6],[900,901]]]}';;
     *tables/last_page*) answer="{\"page\":$((($(count) - 1) / 2))}";;
     *) answer=$(shown "$n");;
   esac
@@ -883,4 +894,422 @@ fn a_program_colors_code() {
     app.consented_extensions.clear();
     app.stop_program("lines");
     assert!(crate::highlight::program_for(kind).is_none());
+}
+
+/// The outline and Expand Selection of a language whose program reads it (#3095).
+#[test]
+fn a_program_knows_the_parts_of_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_program(tmp.path());
+    let sources = crate::ext_manifest::read_extension_sources_with_dirs(&app.extensions_dir());
+    crate::highlight::reload_enabled_grammars(&sources, &app.disabled_extensions);
+    let file = tmp.path().join("a.loud");
+    std::fs::write(&file, "HEY yo rule").unwrap();
+    app.open_at(&file, 0, 0).unwrap();
+    app.sync_outline();
+    assert!(app.outline.symbols().is_empty());
+
+    app.sync_coloring_programs();
+    let outlined = |app: &mut App| {
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the program's outline",
+            || {
+                app.sync_outline();
+                app.outline_parse.is_none() && app.outline_parsed_for == app.outline_synced
+            },
+        );
+        let symbols = app.outline.symbols().iter();
+        symbols
+            .map(|s| (s.name.clone(), s.line, s.character, s.depth))
+            .collect::<Vec<_>>()
+    };
+    let found = [
+        (String::from("HEY"), 0, 0, 0),
+        (String::from("yo"), 0, 4, 1),
+    ];
+    assert_eq!(outlined(&mut app), found);
+    // Asked again after an edit, though no language server counts them.
+    app.editor.insert_str("é ");
+    assert_eq!(outlined(&mut app)[1], (String::from("yo"), 0, 3, 1));
+    app.editor.undo();
+
+    let expand = |app: &mut App, presses: usize| {
+        for _ in 0..presses {
+            app.expand_selection();
+        }
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the program's ranges",
+            || {
+                app.drain_lsp_selection_ranges();
+                app.selection_range_request.is_none()
+            },
+        );
+        app.editor.selection_text()
+    };
+    app.editor.cursor_col = 5;
+    assert_eq!(expand(&mut app, 1), "yo");
+    app.editor.clear_selection();
+    app.editor.cursor_col = 5;
+    assert_eq!(expand(&mut app, 2), "HEY yo");
+    // Past the largest part it knows: the line.
+    assert_eq!(expand(&mut app, 1), "HEY yo rule");
+    expand(&mut app, 1);
+    assert_eq!(app.status, "No larger range to select");
+
+    // The caret moved on before the answer.
+    app.editor.clear_selection();
+    app.editor.cursor_col = 5;
+    app.expand_selection();
+    app.editor.cursor_col = 0;
+    assert_eq!(expand(&mut app, 0), "");
+    // The caret stayed, but what was selected up to it was dropped.
+    app.editor.cursor_col = 5;
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 4),
+        head: (0, 5),
+    });
+    app.expand_selection();
+    app.editor.clear_selection();
+    assert_eq!(app.editor.cursor_col, 5);
+    assert_eq!(expand(&mut app, 0), "");
+}
+
+/// Type `text` over the selected cell.
+fn type_cell(app: &mut App, text: &str) {
+    for c in text.chars() {
+        app.handle_sheet_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+}
+
+fn select_row(app: &mut App, row: usize) {
+    let view = app.editor.sheet.as_mut().unwrap();
+    (view.sheets[0].cur_row, view.sheets[0].cur_col) = (row, 0);
+}
+
+/// Edits on two pages, saved together by the program. Until then they are only in
+/// the tab, and turning the page keeps them.
+#[test]
+fn a_program_saves_the_cells_edited_on_every_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+
+    // Left as it was, a cell is not edited.
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.editor.dirty);
+
+    select_row(&mut app, 1);
+    type_cell(&mut app, "TWO");
+    assert!(app.editor.dirty);
+    app.sqlite_load_page(1, false);
+    settle(&mut app);
+    assert!(app.editor.dirty);
+    type_cell(&mut app, "THREE");
+    assert!(app.editor.undo());
+    assert_eq!(shown(&app).1, ["three", "four"]);
+    assert!(app.editor.dirty, "the other page's edit is still unsaved");
+    assert!(app.editor.redo());
+    app.sqlite_load_page(0, false);
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "TWO"]);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "one\ntwo\nthree\nfour\nfive\n"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    app.save();
+    // It is not saved twice, and no page is turned under it.
+    app.save();
+    assert!(app.status.contains("still saving"), "{}", app.status);
+    app.sqlite_load_page(1, false);
+    assert!(app.status.contains("Still saving"), "{}", app.status);
+    settle(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "one\nTWO\nTHREE\nfour\nfive\n"
+    );
+    assert_eq!(app.status, "Saved data.tbl (2 cells)");
+    assert!(!app.editor.dirty && !app.editor.disk_changed_externally());
+    assert_eq!(shown(&app).1, ["one", "TWO"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+    }
+    let there: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
+    assert_eq!(there.len(), 1, "nothing is left beside it: {there:?}");
+}
+
+/// What the program says about a save is shown, and saving again goes ahead, but
+/// only for the same cells.
+#[test]
+fn a_program_can_have_a_save_confirmed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "=sum");
+    let save = |app: &mut App| {
+        app.save();
+        settle(app);
+    };
+    save(&mut app);
+    assert!(
+        app.status.starts_with("That is a sum. Press"),
+        "{}",
+        app.status
+    );
+    assert!(app.editor.dirty);
+    type_cell(&mut app, "=sums");
+    save(&mut app);
+    assert!(
+        app.status.starts_with("That is a sum. Press"),
+        "{}",
+        app.status
+    );
+    app.save_all();
+    settle(&mut app);
+    assert!(app.status.contains("on its own"), "{}", app.status);
+    save(&mut app);
+    save(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "=sum\n=sums\nthree\nfour\nfive\n"
+    );
+    assert!(!app.editor.dirty);
+}
+
+/// A cell edited while the save is under way stays unsaved.
+#[test]
+fn an_edit_during_a_save_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "ONE");
+    let wait = tmp.path().join("data.tbl.wait");
+    std::fs::write(&wait, "").unwrap();
+    app.save();
+    type_cell(&mut app, "TWO");
+    select_row(&mut app, 0);
+    type_cell(&mut app, "First");
+    std::fs::remove_file(&wait).unwrap();
+    settle(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "ONE\ntwo\nthree\nfour\nfive\n"
+    );
+    assert!(app.editor.dirty);
+    assert_eq!(shown(&app).1, ["First", "TWO"]);
+    app.save();
+    settle(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "First\nTWO\nthree\nfour\nfive\n"
+    );
+    assert!(!app.editor.dirty);
+}
+
+/// Undoing an edit while it is saved leaves the old value to save, and reverting
+/// then leaves the file alone.
+#[test]
+fn an_edit_undone_or_reverted_during_a_save_stays_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    let text = || std::fs::read_to_string(&file).unwrap();
+    type_cell(&mut app, "ONE");
+    app.save();
+    assert!(app.editor.undo());
+    assert!(!app.editor.dirty);
+    settle(&mut app);
+    assert_eq!(text(), "ONE\ntwo\nthree\nfour\nfive\n");
+    assert!(app.editor.dirty);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    app.save();
+    settle(&mut app);
+    assert_eq!(text(), "one\ntwo\nthree\nfour\nfive\n");
+    assert!(!app.editor.dirty);
+
+    type_cell(&mut app, "ONE");
+    app.save();
+    let ask = &mut app.table_asks[0];
+    ask.job = Job::finished(ask.job.wait().expect("an answer"));
+    app.revert_file();
+    settle(&mut app);
+    assert_eq!(text(), "one\ntwo\nthree\nfour\nfive\n");
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    let there = std::fs::read_dir(tmp.path()).unwrap().count();
+    assert_eq!(there, 1, "what was not used is gone");
+}
+
+/// A cell edited once more while it is saved: undoing both edits, before the
+/// tables are read again, leaves a value that is not in the file.
+#[test]
+fn undo_past_a_save_with_a_later_edit_is_unsaved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "ONE");
+    app.save();
+    select_row(&mut app, 0);
+    type_cell(&mut app, "1");
+    let ask = &mut app.table_asks[0];
+    ask.job = Job::finished(ask.job.wait().expect("an answer"));
+    app.drain_table_asks();
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(saved, "ONE\ntwo\nthree\nfour\nfive\n");
+    assert!(app.editor.undo());
+    assert!(app.editor.undo());
+    assert!(app.editor.dirty);
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    assert!(app.editor.dirty);
+}
+
+/// A file that changes while a cell is typed into: what is typed is not put in
+/// whatever cell is there now.
+#[test]
+fn a_changed_file_does_not_move_the_cell_being_typed_into() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    let key = |app: &mut App, code| app.handle_sheet_key(KeyEvent::new(code, KeyModifiers::NONE));
+    let change = |app: &mut App, text: &str| {
+        std::fs::write(&file, text).unwrap();
+        app.reload_open_file_after_external_change();
+        app.drain_table_asks();
+        settle(app);
+    };
+    key(&mut app, KeyCode::Char('x'));
+    change(&mut app, "zero\none\ntwo\n");
+    assert!(app.status.contains("changed on disk"), "{}", app.status);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    key(&mut app, KeyCode::Enter);
+    app.save();
+    assert!(app.status.contains("changed on disk"), "{}", app.status);
+    assert!(app.table_asks.is_empty());
+
+    // Without the edit, the new tables come in.
+    assert!(app.editor.undo());
+    app.drain_table_asks();
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["zero", "one"]);
+    assert!(!app.editor.disk_conflict);
+
+    // An editor that was only opened closes with its cell.
+    select_row(&mut app, 0);
+    key(&mut app, KeyCode::F(2));
+    change(&mut app, "");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.editor.dirty);
+    change(&mut app, "a\nb\n");
+    key(&mut app, KeyCode::F(2));
+    change(&mut app, "b\nc\n");
+    key(&mut app, KeyCode::Enter);
+    assert!(!app.editor.dirty);
+    assert_eq!(shown(&app).1, ["b", "c"]);
+}
+
+/// A file that something else wrote is not overwritten without asking, whether it
+/// changed before the save or during it.
+#[test]
+fn a_changed_file_is_not_overwritten_by_saved_cells() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "ONE");
+    std::fs::write(&file, "a\nb\nc\nd\n").unwrap();
+    app.save();
+    assert!(app.status.contains("changed on disk"), "{}", app.status);
+    assert!(app.table_asks.is_empty());
+
+    app.save();
+    let ask = &mut app.table_asks[0];
+    ask.job = Job::finished(ask.job.wait().expect("an answer"));
+    std::fs::write(&file, "still\nmine\n").unwrap();
+    settle(&mut app);
+    assert!(app.status.contains("meanwhile"), "{}", app.status);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "still\nmine\n");
+    assert!(app.editor.dirty);
+    let there = std::fs::read_dir(tmp.path()).unwrap().count();
+    assert_eq!(there, 1, "what was not used is gone");
+
+    app.save();
+    app.save();
+    settle(&mut app);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "ONE\nmine\n");
+    assert_eq!(shown(&app).1, ["ONE", "mine"]);
+
+    // Reverting drops the edits and shows the file.
+    type_cell(&mut app, "two");
+    std::fs::write(&file, "new\nlines\n").unwrap();
+    app.reload_open_file_after_external_change();
+    app.drain_table_asks();
+    assert!(app.editor.disk_conflict && app.table_asks.is_empty());
+    app.revert_file();
+    assert!(!app.editor.dirty && !app.editor.disk_conflict);
+    settle(&mut app);
+    app.drain_table_asks();
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["new", "lines"]);
+}
+
+/// Edits kept by hot exit wait for the program, which croft asks by itself.
+#[test]
+fn unsaved_cells_of_a_program_outlive_a_kill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, scratch, file) = app_with_program(tmp.path());
+    let kept = scratch.path().join("hot-exit");
+    app.hot_exit_dir = Some(kept.clone());
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "ONE");
+    app.sqlite_load_page(1, false);
+    settle(&mut app);
+    type_cell(&mut app, "THREE");
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    let backup = app.capture_hot_exit();
+    let tab = backup.buffers[0].tab.clone();
+    assert_eq!(tab.table_viewer.as_deref(), Some("lines/tables"));
+    let cell = |row, value: &str| (String::from("lines"), row, 0, String::from(value));
+    assert_eq!(
+        tab.sheet_cells,
+        [cell(0, "ONE"), cell(2, "THREE"), cell(3, "x")]
+    );
+
+    let (mut next, _other, _) = app_with_program(tmp.path());
+    next.hot_exit_dir = Some(kept.clone());
+    assert!(next.wait_for_tables(&tab, backup.buffers[0].disk_stamp));
+    settle(&mut next);
+    settle(&mut next);
+    assert!(next.editor.dirty);
+    assert!(next.status.contains("restored"), "{}", next.status);
+    assert_eq!(shown(&next).1, ["ONE", "two"]);
+    assert_eq!(next.hot_exit_consumed.len(), 1);
+    // The second app wrote the file anew, so saving asks first.
+    assert!(next.status.contains("changed on disk"), "{}", next.status);
+    next.save();
+    assert!(next.table_asks.is_empty(), "{}", next.status);
+    next.save();
+    settle(&mut next);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "ONE\ntwo\nTHREE\nx\nfive\n"
+    );
 }

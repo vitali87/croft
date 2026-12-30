@@ -2,7 +2,7 @@
 //! permutations, never full sheet snapshots.
 
 use super::{SavedFormula, SheetData, SheetKind, SheetView};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 pub enum StructureEdit {
     InsertRow,
@@ -40,6 +40,8 @@ enum Change {
         shown: String,
         raw: Option<String>,
         formula: Option<SavedFormula>,
+        /// Whether it was a missing value, not an empty one.
+        null: bool,
         row_len: usize,
     },
     InsertRow(usize),
@@ -95,7 +97,7 @@ impl SheetView {
         let sheet = self.current_sheet;
         let data = &self.sheets[sheet];
         let after = (data.cur_row, data.cur_col);
-        let pending = if self.kind == SheetKind::Xlsx {
+        let pending = if self.saves_by_cell() {
             let cell = (sheet, before.0, before.1);
             if self.cell_edits.contains(&cell) {
                 true
@@ -133,6 +135,7 @@ impl SheetView {
         let shown = data.cell(r, c).to_owned();
         let raw = data.raw_values.get(&(r, c)).cloned();
         let formula = data.formulas.get(&(r, c)).cloned();
+        let null = data.null_cells.contains(&(r, c));
         let cost = shown.len()
             + raw.as_ref().map_or(0, String::len)
             + formula.as_ref().map_or(0, SavedFormula::byte_len)
@@ -144,6 +147,7 @@ impl SheetView {
                 shown,
                 raw,
                 formula,
+                null,
                 row_len,
             },
             cost,
@@ -224,7 +228,7 @@ impl SheetView {
     /// queued. Each step leading away from a saved value now makes it dirty.
     /// A skipped formula retains its previous clean point.
     pub fn saved_grid(&mut self) {
-        self.dirty = !self.cell_edits.is_empty();
+        self.dirty = self.has_cell_edits();
         for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
             if !self
                 .cell_edits
@@ -232,6 +236,14 @@ impl SheetView {
             {
                 step.pending = true;
             }
+        }
+    }
+
+    /// `cells` hold something else in the file now, also those edited once more
+    /// while they were saved: no step leads back to what was there.
+    pub(super) fn forget_clean_points(&mut self, cells: &HashSet<(usize, usize, usize)>) {
+        for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
+            step.pending |= cells.contains(&(step.sheet, step.before.0, step.before.1));
         }
     }
 
@@ -303,7 +315,7 @@ impl SheetView {
         self.current_sheet = step.sheet;
         let data = &mut self.sheets[step.sheet];
         step.apply(data, redo);
-        if self.kind == SheetKind::Xlsx {
+        if self.saves_by_cell() {
             let coord = (step.sheet, step.before.0, step.before.1);
             let was_pending = self.cell_edits.contains(&coord);
             if was_pending && !step.pending {
@@ -312,7 +324,7 @@ impl SheetView {
                 self.cell_edits.push(coord);
             }
             step.pending = was_pending;
-            self.dirty = !self.cell_edits.is_empty();
+            self.dirty = self.has_cell_edits();
         } else {
             std::mem::swap(&mut self.dirty, &mut step.pending);
         }
@@ -334,6 +346,7 @@ impl Step {
                 shown,
                 raw,
                 formula,
+                null,
                 row_len,
             } => {
                 let row = &mut data.rows[r];
@@ -354,6 +367,10 @@ impl Step {
                     data.formulas.insert((r, c), saved);
                 }
                 *formula = current_formula;
+                let was_null = data.null_cells.remove(&(r, c));
+                if std::mem::replace(null, was_null) {
+                    data.null_cells.insert((r, c));
+                }
             }
             Change::InsertRow(at) => {
                 if redo {

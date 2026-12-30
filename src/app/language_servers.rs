@@ -308,8 +308,17 @@ pub(super) enum CrumbTarget {
     Symbol(usize),
 }
 
-/// The file the OUTLINE shows and the edit seq it was synced at.
-pub(super) type OutlineKey = (PathBuf, Option<u64>);
+/// The file the OUTLINE shows and the text of it that it was synced at.
+pub(super) type OutlineKey = (PathBuf, OutlineSeq);
+
+/// An edit seq the OUTLINE was synced at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutlineSeq {
+    /// The one a language server last saw.
+    Server(u64),
+    /// The buffer's own: no language server tracks the file.
+    Buffer(u64),
+}
 
 /// An off-thread outline parse (#1150), the `outline-parse` job: a parse
 /// whose thread crashed reads as dead (#2587).

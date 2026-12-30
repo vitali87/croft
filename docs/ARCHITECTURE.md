@@ -130,7 +130,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── editor_tabs.rs   tabs and editor groups, tab menus and pickers, Go Back/Forward, bookmarks, shared split buffers, symbol tabs, and moving or copying an editor into a new window
     ├── explorer.rs      the file tree (keys, type-to-jump, preview and pin gestures, context actions for paths, search, terminals and side editors, cut, copy and paste, rename and move with server fixes, delete, drag targets), Explorer sections, workspace folders and .code-workspace files, re-rooting, file watching and outside changes, zoxide jump
 │   ├── explorer_undo.rs the last 50 Explorer file operations, undo and redo checks, multi-item confirmation and restoring the exact Trash entry
-    ├── ext_tables.rs   files an extension's program shows as tables, documents or trees, or checks for problems (#3095): its requests as jobs, one per tab, their answers put in the grid, the document view, the tree view or PROBLEMS, and the files of a tree's nodes written out
+    ├── ext_tables.rs   files an extension's program shows as tables, documents or trees, or checks for problems (#3095): its requests as jobs, one per tab, their answers put in the grid, the document view, the tree view or PROBLEMS, the cells edited in a table saved, and the files of a tree's nodes written out
     ├── frame.rs         drawing each frame (`render`), the status-bar text, caret visibility and the screen-reader descriptions
     ├── fs_watch.rs      filesystem watch + poll fallback feeding tree / editor / terminal refresh. The poll stats the file behind EVERY open tab, not just the focused one: a boundary dir carries no watch at all (see the storm rules — never root a stream at or above `target/`, `node_modules/`, `.git/`) and an in-place write does not move its parent dir's mtime, so for a file sitting directly in one this stat is the only thing that can notice a change; cost is one stat per open tab per (adaptively backed-off) tick
     ├── git_worker.rs    off-thread git status / changes worker
@@ -329,6 +329,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── review_threads.rs     GitHub review threads as the editor's comment boxes, behind "Review: Load PR Comments for This File"; distinguishes a thread's current `line` from `original_line`
 │       ├── sheet.rs             CSV / TSV / XLSX / XLS / XLSB / ODS parsing via the csv and calamine crates, delimiter detection and preservation of CSV records, BOM and Excel separator headers
 │       ├── sheet/
+│       │   ├── table_edits.rs   the unsaved cells of a table that an extension's program reads, kept while its other pages are shown (#3095)
 │       │   └── history.rs       per-tab undo and redo for grid edits and sorting, with per-cell save tracking in xlsx
 │       ├── sqlite_view.rs        read-only SQLite browser: each table and view becomes a worksheet in the existing sheet grid, rows capped at 500 with the true count in the name, opened `SQLITE_OPEN_READONLY` over bundled sqlite3 so a live database is never locked or mutated
 │       ├── startup_trace.rs      where a launch's time goes: each startup step's wall and CPU time, headed by when the terminal and login wrapper that started croft began, written to `~/.cache/croft/startup-trace.txt` once the first frame is up
@@ -1920,7 +1921,7 @@ Notification sinks, configured under the `notifications` config key: one deliver
 
 The tree-sitter outline provider. It extracts the OUTLINE panel's symbol tree — functions, structs, methods, fields and so on — directly from the buffer's syntax tree using hand-written per-language queries.
 
-**Tree-sitter first, LSP second.** The panel paints instantly instead of waiting for a cold language server to answer `documentSymbol`; the LSP reply supersedes the syntax-tree outline when it arrives. This is the same approach Zed and aerial.nvim take. Rust, Python, JS, TS, TSX, Go, Lua, CodeQL, Java, Ruby and C# are covered by queries; for Java, Ruby and C#, which croft bundles no language server for, the query is the only outline, so Go to Symbol, the OUTLINE panel, breadcrumbs and sticky scroll all read it. Other languages fall back to the LSP outline.
+**Tree-sitter first, LSP second.** The panel paints instantly instead of waiting for a cold language server to answer `documentSymbol`; the LSP reply supersedes the syntax-tree outline when it arrives. This is the same approach Zed and aerial.nvim take. Rust, Python, JS, TS, TSX, Go, Lua, CodeQL, C, C++, Java, Ruby and C# are covered by queries; for Java, Ruby and C#, which croft bundles no language server for, the query is the only outline, so Go to Symbol, the OUTLINE panel, breadcrumbs and sticky scroll all read it. For a language that an extension's program reads (#3095), the program is asked instead, on the `outline-parse` job. Other languages fall back to the LSP outline.
 
 ### src/output.rs
 
