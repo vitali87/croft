@@ -6,12 +6,23 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use croft_software_formats::ext_proto::{Table, TablePage, Tables};
+use croft_software_formats::ext_table::MAX_CELLS;
 use croft_software_formats::sheet::format_float;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
 /// Rows to a page.
 const PAGE_ROWS: usize = 500;
+
+/// The most bytes of cells in one answer, as it is sent: croft takes no answer
+/// over 64 MiB.
+const ANSWER_BYTES: usize = 48 * 1024 * 1024;
+
+/// What every cell of a page may take, however long the ones before it are.
+const CELL_BYTES: usize = 40;
+
+/// The most a cut text's note of its length takes.
+const CUT_BYTES: usize = 25;
 
 /// How long one query over a view may run before it is stopped (#1002). A
 /// view is a query the database file defines, and `LIMIT` bounds the rows
@@ -57,6 +68,43 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// How many bytes `c` takes in an answer, which is JSON.
+fn sent_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\0'..='\u{1f}' => 6,
+        _ => c.len_utf8(),
+    }
+}
+
+/// As much of `text` as fits in `room` bytes of the answer, and how many it takes.
+/// A text that is cut says so.
+fn fitted(text: &str, room: usize) -> (String, usize) {
+    let (mut taken, mut cut) = (0, 0);
+    for (at, c) in text.char_indices() {
+        taken += sent_len(c);
+        if taken + CUT_BYTES <= room {
+            cut = at + c.len_utf8();
+        }
+        if taken > room {
+            let note = format!("{}… ({} bytes)", &text[..cut], text.len());
+            return (note, room);
+        }
+    }
+    (text.to_string(), taken)
+}
+
+/// What a page takes of an answer, in cells and in bytes.
+fn size(page: &TablePage) -> (usize, usize) {
+    let sent = |cell: &Option<String>| {
+        3 + (cell.as_deref()).map_or(4, |text| text.chars().map(sent_len).sum())
+    };
+    (
+        page.columns.len() * page.rows.len().max(1),
+        page.rows.iter().flatten().map(sent).sum(),
+    )
+}
+
 /// Page `page` of a table or view.
 pub fn page(path: &Path, table: &str, page: usize) -> Result<TablePage, String> {
     let conn = open_for(path, table)?;
@@ -73,16 +121,26 @@ pub fn page(path: &Path, table: &str, page: usize) -> Result<TablePage, String> 
     let columns: Vec<String> = (stmt.column_names().into_iter())
         .map(str::to_string)
         .collect();
+    let mut cells_left = columns.len() * probe;
+    let mut room = ANSWER_BYTES;
     let mut rows = Vec::new();
     let mut found = stmt.query([]).map_err(query_error)?;
     while let Some(row) = found.next().map_err(query_error)? {
         let cells = (0..columns.len()).map(|i| {
+            cells_left -= 1;
             Ok(match row.get_ref(i)? {
                 ValueRef::Null => None,
                 ValueRef::Integer(v) => Some(v.to_string()),
                 // 1e-50 is not cut at the column width into a row of zeros (#1143).
                 ValueRef::Real(v) => Some(format_float(v)),
-                ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                ValueRef::Text(t) => {
+                    // Long texts are whole while there is room for the rest.
+                    let own = room.saturating_sub(cells_left * CELL_BYTES);
+                    let text = String::from_utf8_lossy(t);
+                    let (text, taken) = fitted(&text, own.max(CELL_BYTES));
+                    room = room.saturating_sub(taken);
+                    Some(text)
+                }
                 ValueRef::Blob(b) => Some(format!("<blob {} bytes>", b.len())),
             })
         });
@@ -110,7 +168,8 @@ pub fn last_page(path: &Path, table: &str) -> Result<usize, String> {
 }
 
 /// Every table and view with its first page. One that cannot be read, such as a
-/// view over a table that is gone, says why and leaves the others alone.
+/// view over a table that is gone, says why and leaves the others alone. Tables
+/// that no longer fit in the answer are read when croft asks for them.
 pub fn open(path: &Path) -> Result<Tables, String> {
     let conn = connect(path)?;
     let mut stmt = conn
@@ -123,10 +182,20 @@ pub fn open(path: &Path) -> Result<Tables, String> {
         .query_map([], |r| r.get::<_, String>(0))
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|e| e.to_string())?;
+    let (mut cells_left, mut room) = (MAX_CELLS, ANSWER_BYTES);
+    let mut full = false;
     let tables = names.into_iter().map(|name| {
-        let (first, error) = match page(path, &name, 0) {
-            Ok(first) => (first, None),
-            Err(why) => (TablePage::default(), Some(why)),
+        let read = (!full).then(|| page(path, &name, 0));
+        if let Some(Ok(first)) = &read {
+            let (cells, bytes) = size(first);
+            full = cells > cells_left || bytes > room;
+            cells_left = cells_left.saturating_sub(cells);
+            room = room.saturating_sub(bytes);
+        }
+        let (first, error) = match read {
+            Some(Err(why)) => (TablePage::default(), Some(why)),
+            Some(Ok(first)) if !full => (first, None),
+            _ => (TablePage::not_read(), None),
         };
         Table {
             label: is_view(&conn, &name).then(|| format!("{name} (view)")),
@@ -212,6 +281,48 @@ mod tests {
             values,
             ["6.62607015e-34", "6.02214076e23", "1e-50", "3.14159", "0"]
         );
+    }
+
+    /// Neither long texts nor many tables make an answer croft would refuse.
+    #[test]
+    fn every_answer_is_one_croft_takes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sent = |answer: &Tables| serde_json::to_vec(answer).unwrap().len();
+        let long = with(
+            &tmp,
+            "long.db",
+            "CREATE TABLE a (n, body TEXT, b BLOB); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL \
+             SELECT x+1 FROM c WHERE x < 500) INSERT INTO a SELECT x, \
+             replace(hex(zeroblob(70000)), '00', 'a' || char(10)), zeroblob(9) FROM c; \
+             CREATE TABLE b (n); INSERT INTO b VALUES (7);",
+        );
+        let first = page(&long, "a", 0).unwrap();
+        assert_eq!(cell(&first, 0, 1).unwrap().len(), 140_000, "whole");
+        assert_eq!(cell(&first, 499, 0), Some("500"));
+        let cut = cell(&first, 499, 1).unwrap();
+        assert!(
+            cut.starts_with("a\na") && cut.ends_with("… (140000 bytes)"),
+            "{cut}"
+        );
+        let all = open(&long).unwrap();
+        assert!(sent(&all) < 64 * 1024 * 1024);
+
+        let columns = (0..20)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let values = vec!["x"; 20].join(", ");
+        let many = (0..201).map(|t| {
+            format!(
+                "CREATE TABLE t{t:03} ({columns}); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL \
+                 SELECT x+1 FROM c WHERE x < 500) INSERT INTO t{t:03} SELECT {values} FROM c;"
+            )
+        });
+        let sql = format!("BEGIN; {} COMMIT;", many.collect::<String>());
+        let all = open(&with(&tmp, "many.db", &sql)).unwrap();
+        let unread: Vec<bool> = all.tables.iter().map(|t| t.first.unread()).collect();
+        assert_eq!(unread.iter().position(|u| *u), Some(200));
+        assert!(croft_software_formats::ext_table::view("sqlite/tables", 0, all).is_ok());
     }
 
     /// #1002: NULL reads apart from `''`, text keeps its newlines and tabs, and

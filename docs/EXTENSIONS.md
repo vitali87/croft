@@ -222,7 +222,9 @@ program's whole `main`. In any language it is this:
   croft cancels a request by stopping the program and starting it again for the
   next one. It does the same after a minute without an answer.
 * One answer is at most 64 MiB, and fills at most two million cells: its rows,
-  each as wide as `columns`, counted over every table in it.
+  each as wide as `columns`, counted over every table in it. Tables that do not
+  fit may come with a `first` that has no `columns` and `more` true: croft asks
+  for such a table's first page when the reader comes to it.
 
 | Request | Params | Result |
 |---|---|---|

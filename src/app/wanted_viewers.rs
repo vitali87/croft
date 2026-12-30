@@ -101,10 +101,11 @@ impl App {
         }
     }
 
-    /// The tabs that wait for the answer to question `id`.
-    pub(super) fn tabs_waiting_to_show(&mut self, id: u64) -> Vec<&mut Editor> {
+    /// The tabs that wait for the answer to question `id`, which was about `path`.
+    pub(super) fn tabs_waiting_to_show(&mut self, id: u64, path: &Path) -> Vec<&mut Editor> {
         let waits = |tab: &&mut Editor| {
-            (tab.wanted_viewer).is_some_and(|w| w.state == WantedState::Asked(id))
+            tab.path.as_deref() == Some(path)
+                && (tab.wanted_viewer).is_some_and(|w| w.state == WantedState::Asked(id))
         };
         self.every_tab().filter(waits).collect()
     }

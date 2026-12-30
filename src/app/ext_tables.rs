@@ -474,6 +474,21 @@ impl App {
         self.ask_page(Target::At(page), land);
     }
 
+    /// Ask for the table in front when its program has left it for later. A
+    /// request the tab waits for comes first.
+    fn read_table_in_front(&mut self) {
+        let Some(view) = self.editor.sheet.as_mut() else {
+            return;
+        };
+        let at = view.current_sheet;
+        let Some(program) = view.program.as_mut().filter(|p| p.waiting.is_none()) else {
+            return;
+        };
+        if (program.unread.get_mut(at)).is_some_and(std::mem::take) {
+            self.ask_table_page(0, Land::Top);
+        }
+    }
+
     /// Turn the active tab's table to its last page.
     pub(super) fn ask_last_table_page(&mut self) {
         self.ask_page(Target::Last, Land::End);
@@ -862,6 +877,7 @@ impl App {
         if answered {
             self.show_extension_states();
         }
+        self.read_table_in_front();
         // No program starts before the first frame.
         let seen_to = !self.coloring_due && self.see_to_wanted_viewer();
         changed || seen_to
@@ -889,7 +905,7 @@ impl App {
             return Err(String::from("it has unsaved changes now; save it first"));
         }
         let view = view_of(ask, tables.clone())?;
-        for tab in self.tabs_waiting_to_show(ask.id) {
+        for tab in self.tabs_waiting_to_show(ask.id, &ask.path) {
             tab.show_tables(&ask.path, view.clone());
             note_change_since(ask, tab);
         }

@@ -107,6 +107,8 @@ pub struct Table {
     /// Whether its cells can be edited, which [`TABLES_SAVE`] then writes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub editable: bool,
+    /// Left with no columns and `more`, it is not read yet: croft asks for it
+    /// when the reader comes to this table, so many tables fit in one answer.
     #[serde(default)]
     pub first: TablePage,
 }
@@ -124,6 +126,21 @@ pub struct TablePage {
     /// from it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stored: Vec<(usize, usize, String)>,
+}
+
+impl TablePage {
+    /// Whether this stands for a page the program has not read yet.
+    pub fn unread(&self) -> bool {
+        self.more && self.columns.is_empty() && self.rows.is_empty()
+    }
+
+    /// The page of a table that the program is to be asked for.
+    pub fn not_read() -> Self {
+        Self {
+            more: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// The params of [`TABLES_SAVE`]: write the file at `path`, with `cells`

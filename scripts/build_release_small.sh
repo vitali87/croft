@@ -326,7 +326,6 @@ with tempfile.TemporaryDirectory() as fx_dir:
         ("large_json", fx["large_json"], ["--zen"], scroll),
         ("large_go", fx["large_go"], ["--zen"], scroll),
         ("large_md", fx["large_md"], ["--zen"], interactive),
-        ("sqlite", fx["sqlite"], ["--zen"], None),
         ("csv", fx["csv"], ["--zen"], None),
         ("svg", fx["svg"], ["--zen"], None),
         ("tgz", fx["tgz"], ["--zen"], None),

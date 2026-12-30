@@ -185,6 +185,9 @@ pub struct TableProgram {
     /// The file changed on disk since these tables were read, whether or not
     /// they were asked for again.
     pub behind: bool,
+    /// Which tables have no page yet, by their place in the view: each is asked
+    /// for as the reader comes to it.
+    pub unread: Vec<bool>,
     /// The number of the request this view is waiting for.
     pub waiting: Option<u64>,
     /// Which tables the program saves edited cells of, by their place in the view.

@@ -10,7 +10,7 @@ use crate::sheet::{
 
 /// The most cells one answer may fill the grid with. A row with too few cells is
 /// filled up, so a small answer can stand for any number of them.
-const MAX_CELLS: usize = 2_000_000;
+pub const MAX_CELLS: usize = 2_000_000;
 
 /// What the grid shows for a missing value.
 pub const NULL_LABEL: &str = "NULL";
@@ -115,6 +115,9 @@ pub fn view(key: &str, byte_size: u64, read: Tables) -> Result<SheetView, String
         stale: false,
         behind: false,
         approval: String::new(),
+        unread: (read.tables.iter())
+            .map(|t| t.error.is_none() && t.first.unread())
+            .collect(),
         waiting: None,
         editable: (read.tables.iter())
             .map(|t| t.editable && t.error.is_none())
@@ -126,7 +129,8 @@ pub fn view(key: &str, byte_size: u64, read: Tables) -> Result<SheetView, String
     let mut sheets = Vec::new();
     for (idx, table) in read.tables.into_iter().enumerate() {
         pages.push((table.name, 0));
-        sheets.push(match table.error {
+        let unread = program.unread[idx].then(|| String::from("not read yet"));
+        sheets.push(match table.error.or(unread) {
             Some(why) => sheet_data_from_parts(
                 format!("{}: {why}", program.labels[idx]),
                 Vec::new(),
@@ -221,6 +225,14 @@ mod tests {
             (sheet.name.as_str(), sheet.row_base),
             ("Fruit: rows 3-3", 2)
         );
+
+        let read = Tables {
+            page_rows: 1,
+            tables: vec![table(TablePage::not_read())],
+        };
+        let later = super::view("lite/tables", 0, read).unwrap();
+        assert_eq!(later.sheets[0].name, "t: not read yet");
+        assert_eq!(later.program.unwrap().unread, [true]);
 
         let none = Tables {
             page_rows: 2,

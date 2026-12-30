@@ -1427,6 +1427,51 @@ fn tables_land_in_the_tab_that_waits_for_them_or_nowhere() {
     assert!(!app.editor.editors.iter().any(shows));
 }
 
+/// A file renamed while the program reads it keeps its tab, and what is typed
+/// there, when the answer about the old name comes.
+#[test]
+fn an_answer_about_an_old_name_does_not_land() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_database(tmp.path());
+    add_sqlite(&mut app);
+    allow(&mut app, "sqlite");
+    app.refresh_extensions();
+    app.coloring_due = false;
+    app.editor.open_pinned(&file).unwrap();
+    app.drain_table_asks();
+    let asked = app.table_asks[0].id;
+
+    let new = tmp.path().join("sold.db");
+    std::fs::rename(&file, &new).unwrap();
+    app.editor.rename_open_path(&file, &new);
+    assert!(app.tabs_waiting_to_show(asked, &file).is_empty());
+    assert!(app.tabs_waiting_to_show(asked, &new).is_empty());
+    app.editor.mark_dirty();
+    settle(&mut app);
+    assert_eq!(app.editor.path.as_deref(), Some(new.as_path()));
+    assert!(app.editor.dirty && app.editor.sheet.is_none());
+}
+
+/// A table that its program left for later is asked for when the reader comes
+/// to it, once.
+#[test]
+fn a_table_left_for_later_is_read_when_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    let view = app.editor.sheet.as_mut().unwrap();
+    let whole = view.sheets[0].rows.clone();
+    view.sheets[0].rows.clear();
+    view.program.as_mut().unwrap().unread[0] = true;
+    app.drain_table_asks();
+    assert_eq!(app.table_asks.len(), 1);
+    settle(&mut app);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].rows, whole);
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty());
+}
+
 /// Reopen as Hex and Reopen as Text show just that, and a file that is no
 /// database is not asked about, whatever its name.
 #[test]
