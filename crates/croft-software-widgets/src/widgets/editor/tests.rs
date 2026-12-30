@@ -16,87 +16,6 @@ fn dropping_the_symbol_clip_keeps_folding_the_siblings_burst() {
     assert_eq!(e.lines, lines(&["fn m() {}"]));
 }
 
-/// An over-cap document reaches the hex viewer WITH a reason (#506).
-///
-/// End to end rather than by inspection: this drives the real `open`
-/// and reads the status line the user sees, so it stays true if either
-/// side is reworded. The docx branch has no second route to explain
-/// itself -- `archive::kind_from_ext` does not claim `.docx` -- so
-/// without the note this open is a silent hex dump.
-#[test]
-fn an_over_cap_document_says_why_it_landed_in_hex() {
-    use std::io::Write as _;
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("huge.docx");
-    {
-        let f = std::fs::File::create(&p).unwrap();
-        let mut z = zip::ZipWriter::new(f);
-        let o = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        z.start_file("word/document.xml", o).unwrap();
-        z.write_all(b"<?xml version=\"1.0\"?><w:document/>")
-            .unwrap();
-        z.finish().unwrap();
-    }
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&p)
-        .unwrap()
-        .set_len(crate::docx::MAX_DOC_LISTING_BYTES + 1)
-        .unwrap();
-
-    let mut ed = Editor::new();
-    ed.open(&p)
-        .expect("an over-cap document still opens, as hex");
-    assert!(
-        ed.status.contains("hex viewer:"),
-        "the open must carry a reason, not land silently: {:?}",
-        ed.status
-    );
-    assert!(
-        crate::archive::is_list_cap_refusal(&ed.status),
-        "and the reason must be recognisable as a SIZE refusal by the \
-             predicate that owns that vocabulary, so a reword on either \
-             side cannot silently decouple them: {:?}",
-        ed.status
-    );
-}
-
-/// #1979 review: a docx saved under a `.doc` name takes the zip route and
-/// its listing cap, so past that cap it says why too. The cap follows the
-/// bytes, as the route does, not the name.
-#[test]
-fn an_over_cap_docx_named_doc_says_why_it_landed_in_hex() {
-    use std::io::Write as _;
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("huge.doc");
-    {
-        let f = std::fs::File::create(&p).unwrap();
-        let mut z = zip::ZipWriter::new(f);
-        let o = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        z.start_file("word/document.xml", o).unwrap();
-        z.write_all(b"<?xml version=\"1.0\"?><w:document/>")
-            .unwrap();
-        z.finish().unwrap();
-    }
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&p)
-        .unwrap()
-        .set_len(crate::docx::MAX_DOC_LISTING_BYTES + 1)
-        .unwrap();
-    assert!(crate::docx::is_past_listing_cap(&p));
-
-    let mut ed = Editor::new();
-    ed.open(&p).expect("it still opens, as hex");
-    assert!(
-        crate::archive::is_list_cap_refusal(&ed.status),
-        "the open says it was refused for its size: {:?}",
-        ed.status
-    );
-}
-
 use super::*;
 use std::io::Write;
 use tempfile::NamedTempFile;
@@ -20570,18 +20489,6 @@ fn every_route_opens_the_view_it_opens_today() {
             Box::new(|p| std::fs::write(p, "not a zip\n").unwrap()),
         ),
         (
-            "huge.docx",
-            Box::new(|p| {
-                zip_of(p, "word/document.xml", b"<w:document/>");
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(p)
-                    .unwrap()
-                    .set_len(crate::docx::MAX_DOC_LISTING_BYTES + 1)
-                    .unwrap();
-            }),
-        ),
-        (
             "app.log.gz",
             Box::new(|p| gzip_to(p, b"started\nstopped\n")),
         ),
@@ -20637,7 +20544,6 @@ fn every_route_opens_the_view_it_opens_today() {
         r#"bundle: ["hex"] Opened <dir>/bundle in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
         r#"big.tar: ["hex"] Opened <dir>/big.tar in the hex viewer: Archive open failed: tar archive too large to list (104857601 bytes)"#,
         r#"doc.docx: [] Opened <dir>/doc.docx"#,
-        r#"huge.docx: ["hex"] Opened <dir>/huge.docx in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
         r#"app.log.gz: ["log"] Opened <dir>/app.log.gz decompressed, read-only"#,
         r#"bomb.log.gz: ["hex"] Opened <dir>/bomb.log.gz in the hex viewer: Decompressed file too large to show (over 256 MiB)"#,
         r#"r.sarif: [] Opened <dir>/r.sarif as text: invalid JSON at 1:2: key must be a string at line 1 column 2"#,

@@ -65,7 +65,7 @@ pub fn is_compound_file(head: &[u8]) -> bool {
 /// from Word 6 or 95, comes back as a one-line note saying so, which tells the
 /// user more than a hex dump of it would.
 pub fn to_markdown(path: &Path) -> Option<String> {
-    if std::fs::metadata(path).ok()?.len() > crate::doc_markdown::MAX_DOC_BYTES {
+    if std::fs::metadata(path).ok()?.len() > croft_software_formats::doc_markdown::MAX_DOC_BYTES {
         return None;
     }
     let mut file = cfb::open(path).ok()?;
@@ -99,10 +99,10 @@ fn read_stream(file: &mut cfb::CompoundFile<std::fs::File>, name: &str) -> Optio
     let stream = file.open_stream(name).ok()?;
     let mut bytes = Vec::new();
     stream
-        .take(crate::doc_markdown::MAX_DOC_BYTES + 1)
+        .take(croft_software_formats::doc_markdown::MAX_DOC_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() as u64 <= crate::doc_markdown::MAX_DOC_BYTES).then_some(bytes)
+    (bytes.len() as u64 <= croft_software_formats::doc_markdown::MAX_DOC_BYTES).then_some(bytes)
 }
 
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
@@ -523,7 +523,7 @@ impl<'a> Markdown<'a> {
             // optional hyphen: nothing to show in the text itself.
             c if c < ' ' => {}
             c => {
-                if crate::doc_markdown::is_md_meta(c) {
+                if croft_software_formats::doc_markdown::is_md_meta(c) {
                     self.text.push('\\');
                 }
                 self.text.push(c);
@@ -547,7 +547,7 @@ impl<'a> Markdown<'a> {
             }
             // Counted before anything is stored: a mark is one byte of the
             // file, and the empty row or cell it would store is far more.
-            if self.table_marks >= crate::doc_markdown::MAX_TABLE_CELLS {
+            if self.table_marks >= croft_software_formats::doc_markdown::MAX_TABLE_CELLS {
                 self.cell.clear();
                 self.table_cut = true;
                 return;
@@ -591,7 +591,7 @@ impl<'a> Markdown<'a> {
         }
         if !self.rows.is_empty() {
             let rows = std::mem::take(&mut self.rows);
-            crate::doc_markdown::push_table(&mut self.md, rows, self.table_cut);
+            croft_software_formats::doc_markdown::push_table(&mut self.md, rows, self.table_cut);
         }
         self.table_marks = 0;
         self.table_cut = false;
@@ -613,7 +613,8 @@ mod tests {
     /// heading levels, a hyperlink field, a two-row table, a bulleted list,
     /// a line break, Greek and Japanese text, and markdown metacharacters.
     fn fixture() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/word97/testdata/report.doc")
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/word_document/word97/testdata/report.doc")
     }
 
     /// #1979: the body comes out as the structure it has in Word.

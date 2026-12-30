@@ -69,8 +69,10 @@ pub enum SaveOutcome {
 /// What a save of a scratch tab (#951) says instead of writing.
 pub const SCRATCH_SAVE_REFUSAL: &str = "This tab isn't a file: use File: Save As… to keep a copy";
 
-/// The extension that shows SQLite files (#3095).
-const SQLITE_EXTENSION: &str = "sqlite";
+/// The extensions' viewers (#3095) that show SQLite files, and Word and
+/// OpenDocument texts.
+const SQLITE: &str = "sqlite/tables";
+const DOCUMENTS: &str = "documents/documents";
 
 /// Why a file refuses this user's writes (#1379).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,26 +278,18 @@ impl Editor {
             if media_ext && self.open_media_preview(path).is_ok() {
                 return Ok(());
             }
-            // docx/odt (#181): a document that fails the walk falls
-            // through to content routing and, ultimately, hex.
-            if crate::docx::extension_is_doc(ext) {
-                if self.open_doc_preview(path).is_ok() {
-                    return Ok(());
-                }
-                // A SIZE refusal must say so here (#506). Unlike the archive
-                // branch below, this path has no second route to explain
-                // itself: `archive::kind_from_ext` does not claim .docx or
-                // .odt, so an over-cap document reaches hex with nothing
-                // said unless the reason is recorded now.
-                if crate::docx::is_past_listing_cap(path) {
-                    self.route_note = Some((
-                        path.to_path_buf(),
-                        format!(
-                            "document too large to list ({} bytes)",
-                            std::fs::metadata(path).map(|m| m.len()).unwrap_or_default()
-                        ),
-                    ));
-                }
+            // Word and OpenDocument texts (#181) by their name, as their bytes
+            // only tell a zip or a compound file: a `.doc` that is a web page
+            // or plain text opens as that.
+            let is_text = ["docx", "odt", "doc"]
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e));
+            if is_text
+                && read_file_head(path).is_ok_and(|head| {
+                    head.starts_with(b"PK\x03\x04") || head.starts_with(b"\xD0\xCF\x11\xE0")
+                })
+            {
+                return self.open_for_extension(path, DOCUMENTS);
             }
             // A corrupt archive falls through to content routing and,
             // ultimately, the hex fallback.
@@ -397,7 +391,7 @@ impl Editor {
                 return Ok(());
             }
             if !self.force_text && crate::magic::sniff(&head) == Some(crate::magic::Magic::Sqlite) {
-                return self.open_for_extension(path, SQLITE_EXTENSION);
+                return self.open_for_extension(path, SQLITE);
             }
             let head_bom = encoding_rs::Encoding::for_bom(&head).map(|(enc, _)| enc);
             let head_bom_text = head_bom.is_some();
@@ -519,7 +513,7 @@ impl Editor {
                 }
             }
             Some(crate::magic::Magic::Sqlite) => {
-                return self.open_for_extension(path, SQLITE_EXTENSION);
+                return self.open_for_extension(path, SQLITE);
             }
             Some(crate::magic::Magic::Tar) => {
                 match self.open_archive(path, crate::archive::ArchiveKind::Tar) {

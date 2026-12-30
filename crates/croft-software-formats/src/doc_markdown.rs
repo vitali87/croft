@@ -1,4 +1,4 @@
-//! What the Word and ODF previews (`docx`, `word97`) both need to write a
+//! What the Word and ODF readers (`examples/word_document`) both need to write a
 //! document as Markdown: the size caps, escaping, and pipe tables.
 
 /// Source cap: these parse fully in memory. This bounds the DECOMPRESSED

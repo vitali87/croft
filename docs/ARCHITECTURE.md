@@ -296,8 +296,12 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       └── workspace.rs          the workspace's root-folder set: `WorkspaceRoots` (ordered, never empty) with `primary`/`owning_root`/`replace_primary`, persisted per primary root, plus `.code-workspace` parsing
 ├── croft-software-formats/  document, spreadsheet, archive, media, SVG, inline-image, and utility format engines (Layer 1)
 │   ├── examples/
-│   │   └── sqlite_tables/
-│   │       └── database.rs       the SQLite reader of the `sqlite` extension's program: each table and view becomes a worksheet, rows read a page at a time with the true count beside them, opened `SQLITE_OPEN_READONLY` over bundled sqlite3 so a live database is never locked or mutated
+│   │   ├── sqlite_tables/
+│   │   │   └── database.rs       the SQLite reader of the `sqlite` extension's program: each table and view becomes a worksheet, rows read a page at a time with the true count beside them, opened `SQLITE_OPEN_READONLY` over bundled sqlite3 so a live database is never locked or mutated
+│   │   └── word_document/
+│   │       ├── docx.rs               docx/odt read-only preview: walks the zip and XML to emit Markdown headings, styled runs, links, lists, pipe tables and extracted images under a 50MB source cap
+│   │       ├── docx/styles.rs        resolves Word and OpenDocument style inheritance, direct formatting, list levels and numbering
+│   │       └── word97.rs             Word 97-2003 `.doc` read-only preview for docx.rs: reads the compound file's piece table for the body text (cp1252 or UTF-16 per piece) and the PAPX pages for each paragraph's heading style, list and table role; emits the same markdown, field codes dropped and results kept
 │   └── src/
 │       ├── clipboard.rs         native macOS clipboard read/write (NSPasteboard) with pbpaste fallback, wl-paste / xclip / xsel on Linux, and croft's own last copy, which a paste inside croft falls back to where the host clipboard can't be read (an SSH host with no clipboard tool); `osc52_copy_seq` builds the OSC 52 sequence that asks the host terminal to copy
 │       ├── dependencies.rs       the workspace's package dependencies: which ecosystems its root manifests name (Cargo.toml, pyproject.toml / requirements.txt, package.json, go.mod) and their packages, read through `cargo metadata` or straight from the manifest; the Explorer's DEPENDENCIES section (`widgets/dependencies.rs`) draws them
@@ -305,9 +309,6 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── gh.rs                the GitHub CLI: `Client`, the one way the review tab, its write side and code scanning start `gh` (program, folder, time limit; an error that says why, worded as each caller words it); what croft says when `gh` is missing or signed out, shared by every caller (`croft pr`, PR review, code scanning, CodeQL); and the installed-and-signed-in check `croft pr` runs before taking the terminal (offline `gh auth token` first)
 │       ├── ghostty.rs           Ghostty config keybinds (setup-ghostty): re-emit every croft chord as its CSI-u sequence so Ghostty's own binds don't swallow them
 │       ├── doc_markdown.rs       what docx.rs and word97.rs share to write a document as Markdown: size caps, escaping and pipe tables
-│       ├── docx.rs               docx/odt read-only preview: walks the zip and XML to emit Markdown headings, styled runs, links, lists, pipe tables and extracted images under a 50MB source cap
-│       ├── docx/styles.rs        resolves Word and OpenDocument style inheritance, direct formatting, list levels and numbering
-│       ├── word97.rs             Word 97-2003 `.doc` read-only preview for docx.rs: reads the compound file's piece table for the body text (cp1252 or UTF-16 per piece) and the PAPX pages for each paragraph's heading style, list and table role; emits the same markdown, field codes dropped and results kept
 │       ├── ext_table.rs         the tables an extension's program reads (#3095) as worksheets in the grid: labels, NULLs, page numbers, and tables that could not be read
 │       ├── file_ref.rs          `path:line[:col]` references detected in terminal text (rustc / grep / pytest / Python-traceback forms); backs Cmd/Ctrl+click-to-jump from any terminal pane with zero per-tool problem-matcher config
 │       ├── quickfix.rs           parses the last `grep`/`rg`/`git grep` command line into a pattern plus Search toggles and include/exclude globs, so "Search & Replace from Last grep/rg" seeds and runs the Search sidebar via `SearchPanel::seed`
@@ -1832,9 +1833,7 @@ A data-driven debug-adapter registry. It maps a file extension to an `AdapterKin
 
 ### docx.rs
 
-A read-only preview for docx and odt. Both are zip+XML, so the walker emits markdown — headings from styles and outline levels, bold/italic runs, list items, tables as pipe rows, and embedded pictures extracted hash-named into scratch — which the proven markdown builder then renders, reusing its styling, wrap, and inline-image overlay.
-
-**The preview stores its `doc_path`** so a theme switch can re-walk the file.
+How the program of the `documents` extension reads docx and odt. Both are zip+XML, so the walker emits markdown — headings from styles and outline levels, bold/italic runs, list items, tables as pipe rows, and embedded pictures extracted hash-named into scratch — which the proven markdown builder then renders, reusing its styling, wrap, and inline-image overlay.
 
 **The text side is a stub.** Reopen as Text routes the zip container onward to the archive browser, and then to hex.
 

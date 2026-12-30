@@ -2,7 +2,7 @@
 //! style tables once. A paragraph keeps only its resolved properties.
 
 use super::NORMALIZE_XML_VERSION;
-use crate::doc_markdown::md_escape;
+use croft_software_formats::doc_markdown::md_escape;
 use quick_xml::{
     Decoder, Reader,
     events::{BytesStart, Event},
