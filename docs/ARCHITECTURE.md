@@ -1438,7 +1438,7 @@ An SGR span parser for colour-bearing text. One pass turns a raw line into visib
 
 Whether a file is an archive, and one file out of a zip. What is in an archive is read by the program of the `archives` extension (see archive_tree/archive.rs); this stays in croft because the theme import takes files out of a `.vsix`.
 
-**A name or the content alone can mislead,** so `is_archive` takes both: a `notes.zip` may be plain text, a jar may open with a shell script, and a gzip is an archive only when the first block it decompresses to is a tar header (a rotated log is not). croft cannot look into xz, bzip2 or zstd, so `notes.txt.xz` is taken by its name for what it is, one compressed file. No call reads more than the head and the last 64 KB, as it runs on the frame loop.
+**A name or the content alone can mislead,** so `is_archive` takes both: a `notes.zip` may be plain text, a jar may open with a shell script, and a gzip is an archive only when the first block it decompresses to is a tar header (a rotated log is not). croft cannot look into xz, bzip2 or zstd, so `notes.txt.xz` is taken by its name for what it is, one compressed file. As it runs on the frame loop, it reads little: the head, the last 64 KB of a zip (and its ZIP64 record), and of a gzip as much as the first block takes, at most 1 MB.
 
 **Extraction is lexically contained.** `extract_zip_member` writes ONE member into a destination under a strictly LEXICAL containment check: absolute paths, drive prefixes and `..`-traversal are refused before anything is written, and zip-slip is tested. Extraction is capped at 100MB.
 
