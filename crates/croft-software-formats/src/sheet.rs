@@ -168,6 +168,8 @@ pub struct TableProgram {
     pub editable: Vec<bool>,
     /// Where each table starts in the file, if the program says so.
     pub starts: Vec<Option<(usize, usize)>>,
+    /// How many rows and columns each table has, if the program says so.
+    pub sizes: Vec<Option<(usize, usize)>>,
     /// The unsaved cells that are on no page shown.
     pub kept: Vec<crate::ext_proto::EditedCell>,
     /// What the program wanted confirmed before it saves.

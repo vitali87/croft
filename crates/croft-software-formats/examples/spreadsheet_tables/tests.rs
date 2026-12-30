@@ -207,10 +207,12 @@ fn a_large_workbook_comes_in_answers_croft_takes() {
     assert_eq!(small.page_rows, PAGE_ROWS);
     assert!(small.tables.iter().all(|t| !t.first.unread()));
     assert_eq!(small.tables[0].starts, Some((2, 1)));
+    assert_eq!(small.tables[0].size, Some((600, 2)));
 
     let wide = open(vec![sheet("a", 3000, 0), sheet("b", 3000, 0)]);
     assert_eq!(wide.page_rows, 250, "of 3000 cells each");
     assert!(!wide.tables[0].first.unread());
+    assert_eq!(wide.tables[1].size.map(|s| s.0), Some(600), "all its pages");
     assert!(wide.tables[1].first.unread(), "asked for later");
 
     let long = open(vec![sheet("a", 1, 100_000), sheet("b", 1, 1)]);

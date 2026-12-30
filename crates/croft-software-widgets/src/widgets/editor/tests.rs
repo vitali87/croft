@@ -3480,6 +3480,7 @@ fn the_sheet_grid_shows_null_and_control_characters() {
             error: None,
             editable: false,
             starts: None,
+            size: None,
             first: crate::ext_proto::TablePage {
                 columns: vec![String::from("country"), String::from("notes")],
                 rows: vec![vec![None, cell("a\nb\tc")], vec![cell(""), cell("x")]],

@@ -303,6 +303,91 @@ impl NodeTo {
     }
 }
 
+/// What saving the cells of a tab comes to.
+pub(super) enum CellSave {
+    Refused(anyhow::Result<SaveOutcome>),
+    /// This question is out for it already.
+    Saving(u64),
+    /// To be asked with [`App::ask_to_save`]; the tab waits for the answer.
+    Ask(Box<CellSaveAsk>),
+}
+
+pub(super) struct CellSaveAsk {
+    pub(super) id: u64,
+    pub(super) path: PathBuf,
+    key: String,
+    approval: String,
+    want: Want,
+    /// The question the tab waited for until now.
+    before: Option<u64>,
+}
+
+/// Prepare saving the unsaved cells of `tab`, which a program shows, `asks` being
+/// the questions that are out.
+pub(super) fn cells_to_save(
+    asks: &[TableAsk],
+    tab: &mut Editor,
+    force: bool,
+    direct: bool,
+) -> CellSave {
+    let refuse = |why: &str| CellSave::Refused(Err(anyhow::anyhow!("{why}")));
+    let Some(path) = tab.path.clone() else {
+        return refuse("no file to save to");
+    };
+    let changed = tab.disk_changed_externally();
+    let stamp = Editor::disk_stamp_with_wal(&path, true);
+    let protection = write_protection(&path);
+    let overwrite = direct && tab.overwrite_protected_armed;
+    let Some(view) = tab.sheet.as_mut() else {
+        return refuse("not a table");
+    };
+    let cells = view.table_edits();
+    let Some(program) = view.program.as_mut() else {
+        return refuse("no program shows it");
+    };
+    let saving = |a: &&TableAsk| Some(a.id) == program.waiting;
+    if let Some(ask) = asks.iter().find(saving)
+        && matches!(ask.want, Want::Save { .. })
+    {
+        return CellSave::Saving(ask.id);
+    }
+    if (changed || program.behind || program.stale) && !force {
+        tab.disk_conflict = true;
+        return CellSave::Refused(Ok(SaveOutcome::DiskConflict));
+    }
+    match protection {
+        Some(WriteProtection::Owned) if !overwrite => {
+            return CellSave::Refused(Ok(SaveOutcome::WriteProtected));
+        }
+        Some(WriteProtection::NotOwned) => return refuse("it is another user's to write"),
+        _ => {}
+    }
+    let confirm = ConfirmSave { cells, stamp };
+    let confirmed = direct && program.confirm.as_ref() == Some(&confirm);
+    let id = next_id();
+    CellSave::Ask(Box::new(CellSaveAsk {
+        id,
+        path,
+        key: program.key.clone(),
+        approval: program.approval.clone(),
+        want: Want::Save {
+            cells: confirm.cells,
+            confirmed,
+            direct,
+        },
+        before: program.waiting.replace(id),
+    }))
+}
+
+/// Whether `table` of `view` has the cell at `row` and `column`, as far as its
+/// program says how large it is.
+fn holds_cell(view: &SheetView, table: &str, row: usize, column: usize) -> bool {
+    let at = (view.table_pages.iter()).position(|(name, _)| name == table);
+    let sizes = view.program.as_ref().map(|p| &p.sizes);
+    let size = at.zip(sizes).and_then(|(at, sizes)| *sizes.get(at)?);
+    size.is_none_or(|(rows, columns)| row < rows && column < columns)
+}
+
 /// Where `table` of `view` starts in the file; `None` for one that is not there,
 /// or whose program does not say, as that of the spreadsheets extension before
 /// 0.2.0 does not.
@@ -556,47 +641,30 @@ impl App {
         direct: bool,
     ) -> Option<anyhow::Result<SaveOutcome>> {
         let path = self.editor.path.clone()?;
-        let changed = self.editor.disk_changed_externally();
-        let stamp = Editor::disk_stamp_with_wal(&path, true);
-        let protection = write_protection(&path);
-        let overwrite = direct && self.editor.overwrite_protected_armed;
-        let view = self.editor.sheet.as_mut()?;
-        let cells = view.table_edits();
-        let program = view.program.as_mut()?;
-        let waiting = program.waiting;
-        let saving = |a: &TableAsk| Some(a.id) == waiting && matches!(a.want, Want::Save { .. });
-        if self.table_asks.iter().any(saving) {
-            self.status = format!("{}: still saving", self.status_path(&path));
-            return None;
-        }
-        if (changed || program.behind || program.stale) && !force {
-            self.editor.disk_conflict = true;
-            return Some(Ok(SaveOutcome::DiskConflict));
-        }
-        match protection {
-            Some(WriteProtection::Owned) if !overwrite => {
-                return Some(Ok(SaveOutcome::WriteProtected));
+        match cells_to_save(&self.table_asks, &mut self.editor, force, direct) {
+            CellSave::Refused(why) => return Some(why),
+            CellSave::Saving(_) => {
+                self.status = format!("{}: still saving", self.status_path(&path));
             }
-            Some(WriteProtection::NotOwned) => {
-                let name = self.status_path(&path);
-                return Some(Err(anyhow::anyhow!("{name} is another user's to write")));
+            CellSave::Ask(ask) => {
+                self.status = format!("Saving {}\u{2026}", self.status_path(&path));
+                self.ask_to_save(*ask);
             }
-            _ => {}
         }
-        let confirm = ConfirmSave { cells, stamp };
-        let confirmed = direct && program.confirm.as_ref() == Some(&confirm);
-        let want = Want::Save {
-            cells: confirm.cells,
-            confirmed,
-            direct,
-        };
-        let id = next_id();
-        let before = program.waiting.replace(id);
-        let (key, approval) = (program.key.clone(), program.approval.clone());
-        self.table_asks.retain(|a| Some(a.id) != before);
-        self.status = format!("Saving {}\u{2026}", self.status_path(&path));
-        self.ask_viewer(&key, &path, want, id, &approval);
         None
+    }
+
+    /// Ask the program for a save that [`cells_to_save`] prepared. False when it
+    /// was not asked; the status says why.
+    pub(super) fn ask_to_save(&mut self, ask: CellSaveAsk) -> bool {
+        self.table_asks.retain(|a| Some(a.id) != ask.before);
+        self.ask_viewer(&ask.key, &ask.path, ask.want, ask.id, &ask.approval);
+        self.is_asked(ask.id)
+    }
+
+    /// Whether the program still has to answer question `id`.
+    pub(super) fn is_asked(&self, id: u64) -> bool {
+        self.table_asks.iter().any(|a| a.id == id)
     }
 
     /// Put the file with the cells that `ask` was to save in its place.
@@ -730,7 +798,9 @@ impl App {
                 None => start_of(view, &table),
             };
             let place = start.and_then(|s| Some((row.checked_sub(s.0)?, column.checked_sub(s.1)?)));
-            match place {
+            // The table may have shrunk since: one cell too many, and the program
+            // would refuse to save any.
+            match place.filter(|(row, column)| holds_cell(view, &table, *row, *column)) {
                 Some((row, column)) => back.push(EditedCell {
                     table,
                     row,
@@ -934,8 +1004,19 @@ impl App {
         }
         let answered = !answers.is_empty();
         for (ask, answer) in answers {
+            let mut unsaved = match &answer {
+                Ok(Got::Confirm(why)) => Some(format!(
+                    "{} Save it on its own to confirm",
+                    printable(why, 300)
+                )),
+                _ => None,
+            };
             if let Err(why) = answer.and_then(|got| self.land_answer(&ask, got)) {
                 self.status = format!("{}: {why}", self.status_path(&ask.path));
+                unsaved = Some(why);
+            }
+            if let Some(why) = unsaved {
+                self.note_failed_exit_save(ask.id, &why);
             }
         }
         self.ask_about_changed_files();
@@ -945,6 +1026,7 @@ impl App {
             self.show_extension_states();
         }
         self.read_table_in_front();
+        self.exit_once_saved();
         // No program starts before the first frame.
         let seen_to = !self.coloring_due && self.see_to_wanted_viewer();
         changed || seen_to

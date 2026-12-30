@@ -112,6 +112,10 @@ pub struct Table {
     /// unsaved cells of a workbook by their place in the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts: Option<(usize, usize)>,
+    /// How many rows, over all its pages, and columns it has; `None` when the
+    /// program does not say. croft puts back no unsaved cell beyond them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(usize, usize)>,
     /// Left with no columns and `more`, it is not read yet: croft asks for it
     /// when the reader comes to this table, so many tables fit in one answer.
     #[serde(default)]
@@ -556,6 +560,7 @@ mod tests {
                     error: None,
                     editable: true,
                     starts: None,
+                    size: None,
                     first: self.page(path, "fruit", 0)?,
                 }],
             })

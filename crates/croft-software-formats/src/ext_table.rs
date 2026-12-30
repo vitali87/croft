@@ -123,6 +123,7 @@ pub fn view(key: &str, byte_size: u64, read: Tables) -> Result<SheetView, String
             .map(|t| t.editable && t.error.is_none())
             .collect(),
         starts: read.tables.iter().map(|t| t.starts).collect(),
+        sizes: read.tables.iter().map(|t| t.size).collect(),
         kept: Vec::new(),
         confirm: None,
     };
@@ -166,6 +167,7 @@ mod tests {
                     error: None,
                     editable: false,
                     starts: None,
+                    size: None,
                     first: TablePage {
                         columns: vec![String::from("id"), String::from("name")],
                         rows: vec![row(&[Some("1"), None]), row(&[Some("2")])],
@@ -179,6 +181,7 @@ mod tests {
                     error: Some(String::from("it is damaged")),
                     editable: false,
                     starts: None,
+                    size: None,
                     first: TablePage::default(),
                 },
             ],
@@ -217,6 +220,7 @@ mod tests {
             error: None,
             editable: false,
             starts: None,
+            size: None,
             first,
         };
         let read = Tables {
@@ -261,6 +265,7 @@ mod tests {
             error: None,
             editable: true,
             starts: None,
+            size: None,
             first: page(&[Some("21%"), None]),
         };
         let read = Tables {

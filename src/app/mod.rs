@@ -2553,6 +2553,9 @@ pub struct App {
     /// An unsaved-changes prompt (#862) waiting on S / D / Esc, holding what
     /// it goes on to do. While `Some`, the modal eats every key and click.
     pending_unsaved: Option<UnsavedExit>,
+    /// An exit that goes ahead once extensions have saved the tables they show
+    /// (#3095). Work goes on meanwhile.
+    exit_after_saves: Option<save_restore::ExitAfterSaves>,
     /// A save that would lose characters or bytes to the file's encoding
     /// (#1053), waiting on S / Esc. While `Some`, the modal eats every key
     /// and click, so a second Cmd+S can no longer write it.
@@ -4587,6 +4590,7 @@ impl App {
             scm_after_format_save: None,
             pending_revert_hunk: None,
             pending_unsaved: None,
+            exit_after_saves: None,
             pending_lossy_save: None,
             remote_handoff_ok: None,
             hot_exit_dir: data_dir.as_deref().map(|dir| dir.join("hot-exit")),

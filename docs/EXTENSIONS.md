@@ -231,7 +231,7 @@ program's whole `main`. In any language it is this:
 | Request | Params | Result |
 |---|---|---|
 | `initialize` | `protocol`, `croft` (its version) | `protocol` |
-| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label`, `error`, `editable` (whether its cells can be edited) and `starts` (below) |
+| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label`, `error`, `editable` (whether its cells can be edited), `starts` and `size` (below) |
 | `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more`, and optionally `stored` (below) |
 | `tables/last_page` | `path`, `table` | `page` |
 | `tables/save` | `path`, `cells`: each `table`, `row` (from 0, over the whole table), `column` (from 0) and `value`; `to`, `confirmed` | `{}`, once the file with those cells changed is written to `to`; or only `confirm` (below) |
@@ -270,7 +270,9 @@ cell that shows `21%`. Editing the cell starts from that value.
 
 `starts` is `[row, column]`, from 0: where in the file a table's first header cell
 is. Without it croft does not know, and keeps back the unsaved cells that an older
-croft counted from the file's first cell. A `first` page with no
+croft counted from the file's first cell. `size` is `[rows, columns]`, over all of
+a table's pages: when a table has shrunk, croft keeps back the unsaved cells beyond
+it instead of having them saved. A `first` page with no
 `columns` and `more` set to true is one not read yet: croft asks for it with
 `tables/page` when the reader comes to that table.
 

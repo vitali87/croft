@@ -147,6 +147,7 @@ impl FileSource for Spreadsheets {
                 error: None,
                 editable,
                 starts: Some((row as usize, column as usize)),
+                size: Some((sheet.rows.len(), sheet.col_count())),
                 first,
             }
         };
