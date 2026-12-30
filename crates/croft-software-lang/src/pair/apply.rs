@@ -259,8 +259,7 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
         FenceEvent::NoteAbort => {
             let dropped = {
                 let mut st = state.lock().unwrap();
-                let dropped = st.note_in_flight.take().is_some() && !st.cancelled;
-                dropped
+                st.note_in_flight.take().is_some() && !st.cancelled
             };
             if dropped {
                 say(

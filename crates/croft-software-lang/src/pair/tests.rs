@@ -1055,6 +1055,55 @@ fn a_marker_that_is_not_well_formed_is_reported() {
     let events = run_chunks("«NOTE f.rs:1»\nbody\n«END\n", 4);
     assert!(events.iter().any(|e| matches!(e, FenceEvent::NoteAbort)));
     assert!(!events.iter().any(|e| matches!(e, FenceEvent::NoteEnd)));
+
+    // A broken closer followed by another block: the first edit is aborted
+    // and reported, the second one opens and closes on its own.
+    for chunk in [1, 4, 1000] {
+        let events = run_chunks(
+            "«EDIT a.cpp:3-3»\nint x;\n«END\nafter\n«EDIT a.cpp:9-9»\ntwo\n«END»\n",
+            chunk,
+        );
+        let starts = events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::EditStart { .. }))
+            .count();
+        let ends = events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::EditEnd))
+            .count();
+        let aborts = events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::EditAbort))
+            .count();
+        assert_eq!((starts, ends, aborts), (2, 1, 1), "chunk {chunk}");
+        assert_eq!(malformed(&events), 1, "chunk {chunk}");
+        let body: String = events
+            .iter()
+            .filter_map(|e| match e {
+                FenceEvent::EditBody(b) => Some(b.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(body, "int x;two", "chunk {chunk}: no marker text in a body");
+    }
+    // A new header straight after an unclosed one opens its block, with no
+    // malformed report (the header itself is fine).
+    let events = run_chunks("«NOTE f.rs:1»\nbody\n«NOTE f.rs:2»\nb2\n«END»\n", 3);
+    assert_eq!(malformed(&events), 0);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, FenceEvent::NoteAbort))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|e| matches!(e, FenceEvent::NoteEnd)));
+
+    // The last line of a reply, with no newline, is judged too.
+    let mut machine = FenceMachine::new();
+    let mut events = machine.push("fine\n«NOTE f.rs:1");
+    events.extend(machine.finish());
+    assert_eq!(malformed(&events), 1);
 }
 
 /// Anchor-shift math (`shift_offset`, sequence replay, `shift_notes`),
