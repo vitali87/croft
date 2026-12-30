@@ -105,115 +105,6 @@ fn media_magic_routes_renamed_files_and_preserves_typescript() {
     assert_eq!(e.lines[0], "export const count = 42;");
 }
 
-/// #179: archive browser lists & extracts members, sniffs misnamed zips by
-/// content, extracts same-named members from two archives separately with
-/// disambiguated tab labels, and re-opens read-only extracted copies.
-#[test]
-fn archive_browser_extraction_sniffing_and_disambiguation() {
-    use std::io::Write as _;
-    let tmp = tempfile::tempdir().unwrap();
-    let write_zip = |name: &str, member: &str, body: &[u8]| {
-        let p = tmp.path().join(name);
-        let f = std::fs::File::create(&p).unwrap();
-        let mut z = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        z.start_file(member, opts).unwrap();
-        z.write_all(body).unwrap();
-        z.finish().unwrap();
-        p
-    };
-
-    // Standard zip listing and member extraction.
-    let zp = write_zip("bundle.zip", "notes/inner.txt", b"member text");
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&zp).unwrap();
-
-    // It comes from the archive it was chosen in, also when another tab comes
-    // in front while the prompt is open.
-    app.handle_archive_key(key(KeyCode::Char('e'), KeyModifiers::NONE));
-    let prompt = app.input_prompt.take().expect("asks where to");
-    let other = write_zip("other.zip", "notes/inner.txt", b"another text");
-    app.editor.open(&other).unwrap();
-    let to = tmp.path().join("out");
-    app.input_prompt = Some(prompt.with_value(to.display().to_string()));
-    app.submit_input_prompt();
-    let got = std::fs::read_to_string(to.join("notes/inner.txt")).unwrap();
-    assert_eq!(got, "member text");
-    app.editor.open(&zp).unwrap();
-
-    let view = app.editor.archive.as_ref().expect("zip opens as a browser");
-    assert_eq!(view.entries.len(), 1);
-    assert_eq!(view.entries[0].path, "notes/inner.txt");
-    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(
-        app.editor.archive.is_none(),
-        "member opened: {}",
-        app.status
-    );
-    assert_eq!(app.editor.lines, ["member text"]);
-    assert!(app.status.contains("bundle.zip"), "{}", app.status);
-
-    // Misnamed zip routes to the archive browser by magic bytes.
-    let bin = write_zip("data.bin", "x.txt", b"in");
-    let mut ed = crate::widgets::editor::Editor::new();
-    ed.open(&bin).unwrap();
-    assert!(
-        ed.archive.is_some(),
-        "sniffed zip lands in browser, not hex"
-    );
-
-    // Same member path in two wheels extracts separately and disambiguates tabs.
-    let w1 = write_zip(
-        "pkg-1.0-py3-none-any.whl",
-        "pkg/__init__.py",
-        b"VERSION = \"1.0\"\n",
-    );
-    let w2 = write_zip(
-        "pkg-1.1-py3-none-any.whl",
-        "pkg/__init__.py",
-        b"VERSION = \"1.1\"\n",
-    );
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&w1).unwrap();
-    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    let p1 = app.editor.path.clone().expect("first extracted path");
-    assert_eq!(app.editor.lines, ["VERSION = \"1.0\""]);
-    #[cfg(unix)]
-    assert!(
-        app.editor.write_protected,
-        "extracted archive member should open read-only"
-    );
-
-    app.editor.open(&w2).unwrap();
-    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    let p2 = app.editor.path.clone().expect("second extracted path");
-    assert_eq!(app.editor.lines, ["VERSION = \"1.1\""]);
-    assert_ne!(p1, p2, "two archives must extract into separate paths");
-    assert_eq!(std::fs::read_to_string(&p1).unwrap(), "VERSION = \"1.0\"\n");
-    assert_eq!(std::fs::read_to_string(&p2).unwrap(), "VERSION = \"1.1\"\n");
-
-    let labels = app.editor.tab_display_labels();
-    assert!(
-        labels
-            .iter()
-            .any(|l| l.contains("pkg-1.0-py3-none-any.whl")),
-        "first member tab disambiguated: {labels:?}"
-    );
-    assert!(
-        labels
-            .iter()
-            .any(|l| l.contains("pkg-1.1-py3-none-any.whl")),
-        "second member tab disambiguated: {labels:?}"
-    );
-
-    // Re-opening the same read-only (0o444) member from the first archive works.
-    app.editor.open(&w1).unwrap();
-    app.handle_archive_key(key(KeyCode::Enter, KeyModifiers::NONE));
-    assert_eq!(app.editor.lines, ["VERSION = \"1.0\""]);
-    assert_eq!(app.editor.path.as_ref(), Some(&p1));
-}
-
 /// Whether poppler can render pages and read their links here; says why
 /// not when it cannot.
 fn pdf_links_readable() -> bool {
@@ -1010,26 +901,27 @@ fn oversized_csv_explains_text_fallback_on_each_open_route() {
     assert!(app.status.contains(why), "Quick Open: {:?}", app.status);
 }
 
-/// A zip past the listing cap opens as hex, and the status says why (#2711),
+/// A sheet past the size cap that is no text opens as hex, and the status says why (#2711),
 /// whichever way it was opened: Quick Open and `croft <file>` from croft's
-/// terminal wrote their own "Opened big.zip" over the reason the Explorer
+/// terminal wrote their own "Opened big.csv" over the reason the Explorer
 /// shows.
 #[test]
 fn every_open_route_says_why_a_file_landed_in_hex() {
     let tmp = tempfile::tempdir().unwrap();
-    let big = tmp.path().join("big.zip");
-    std::fs::write(&big, b"").unwrap();
+    let big = tmp.path().join("big.csv");
+    // Sparse, so what follows its first line is no text.
+    std::fs::write(&big, b"a,b\n").unwrap();
     std::fs::OpenOptions::new()
         .write(true)
         .open(&big)
         .unwrap()
-        .set_len(crate::archive::ZIP_LIST_CAP + 1)
+        .set_len(crate::sheet::CSV_BYTES_CAP + 1)
         .unwrap();
-    let why = "in the hex viewer: Archive open failed: zip too large to list";
+    let why = "in the hex viewer: Spreadsheet open failed: CSV/TSV too large";
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let _ = app.apply_view_request(&big);
-    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(app.editor.hex.is_some(), "staging: it opens as hex");
     assert!(app.status.contains(why), "croft <file>: {:?}", app.status);
     // Asking again only switches to the tab, whose status line has moved on
     // since (a hex save or undo writes there): the reason still comes back.
@@ -1044,23 +936,23 @@ fn every_open_route_says_why_a_file_landed_in_hex() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
         .unwrap();
-    type_keys(&mut app, "big.zip");
+    type_keys(&mut app, "big.csv");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(app.editor.hex.is_some(), "staging: it opens as hex");
     assert!(app.status.contains(why), "Quick Open: {:?}", app.status);
 
     // A line hint is for text: the reason wins over it too.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
         .unwrap();
-    type_keys(&mut app, "big.zip:1");
+    type_keys(&mut app, "big.csv:1");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.editor.hex.is_some(), "staging: the zip opens as hex");
+    assert!(app.editor.hex.is_some(), "staging: it opens as hex");
     assert!(
         app.status.contains(why),
-        "Quick Open big.zip:1: {:?}",
+        "Quick Open big.csv:1: {:?}",
         app.status
     );
 }

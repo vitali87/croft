@@ -479,18 +479,6 @@ impl App {
                     _ => self.status = format!("Not a repeat count: {}", value.trim()),
                 }
             }
-            InputPurpose::ArchiveExtract {
-                archive,
-                kind,
-                member,
-            } => {
-                self.close_input_prompt();
-                let dest = PathBuf::from(value.trim());
-                match crate::archive::extract_member(&archive, kind, &member, &dest) {
-                    Ok(p) => self.status = format!("Extracted to {}", p.display()),
-                    Err(e) => self.status = format!("Extract failed: {e}"),
-                }
-            }
             InputPurpose::ExtractNode {
                 from,
                 program,

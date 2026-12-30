@@ -61,8 +61,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 croft-software-core = { workspace = true, features = ["test-hooks"] }
 croft-software-formats = { workspace = true, features = ["test-hooks"] }
 croft-software-lang = { workspace = true, features = ["test-hooks"] }
-bzip2 = { workspace = true }
 lzma-rs = { workspace = true }
 pretty_assertions = { workspace = true }
-ruzstd = { workspace = true }
 tempfile = { workspace = true }

@@ -70,10 +70,11 @@ pub enum SaveOutcome {
 pub const SCRATCH_SAVE_REFUSAL: &str = "This tab isn't a file: use File: Save As… to keep a copy";
 
 /// The extensions' viewers (#3095) that show SQLite files, Word and OpenDocument
-/// texts, and workbooks.
+/// texts, workbooks, and archives.
 const SQLITE: &str = "sqlite/tables";
 const DOCUMENTS: &str = "documents/documents";
 pub const WORKBOOKS: &str = "spreadsheets/tables";
+const ARCHIVES: &str = "archives/trees";
 
 /// Why a file refuses this user's writes (#1379).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,20 +295,10 @@ impl Editor {
             {
                 return self.open_for_extension(path, viewer);
             }
-            // A corrupt archive falls through to content routing and,
-            // ultimately, the hex fallback.
-            if let Some(kind) = crate::archive::kind_from_ext(path) {
-                match self.open_archive(path, kind) {
-                    Ok(()) => return Ok(()),
-                    // A SIZE refusal is a deliberate cap, not a parse
-                    // failure (#493): the file still opens as hex, but the
-                    // reason rides along so the viewer can say why the
-                    // browser it expected was declined.
-                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                        self.route_note = Some((path.to_path_buf(), e.to_string()));
-                    }
-                    Err(_) => {}
-                }
+            // An archive by its name (#179). One that is not falls through to
+            // content routing and, ultimately, the hex fallback.
+            if crate::archive::kind_from_ext(path).is_some() && crate::archive::is_archive(path) {
+                return self.open_for_extension(path, ARCHIVES);
             }
             if extension_is_image(ext) {
                 // A DECODE failure means the extension lied (#174): fall
@@ -376,6 +367,9 @@ impl Editor {
                     .is_ok()
             {
                 return Ok(());
+            }
+            if !self.force_text && crate::archive::is_archive(path) {
+                return self.open_for_extension(path, ARCHIVES);
             }
             // A gzip is judged by what it decompresses to, not by its own
             // size (#1469): a 60 MiB rotated log can hold far less than
@@ -458,56 +452,30 @@ impl Editor {
                 if crate::sheet::is_workbook(path) {
                     return self.open_for_extension(path, WORKBOOKS);
                 }
-                // Not a workbook: browse it as the archive it is (#179).
-                match self.open_archive(path, crate::archive::ArchiveKind::Zip) {
-                    Ok(()) => return Ok(()),
-                    // The same deliberate cap as the extension route (#493).
-                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                        self.route_note = Some((path.to_path_buf(), e.to_string()));
-                    }
-                    Err(_) => {}
+                // Not a workbook: the archive it is (#179).
+                if crate::archive::is_archive(path) {
+                    return self.open_for_extension(path, ARCHIVES);
                 }
             }
-            // The remaining container kinds browse too when they parse.
-            // Same shape as the zip arm above: a SIZE refusal is policy,
-            // so its reason rides to the hex fallback rather than vanishing.
-            Some(crate::magic::Magic::Gzip) => {
+            // One compressed text file opens as its text (#1469).
+            Some(crate::magic::Magic::Gzip) if !crate::archive::is_archive(path) => {
                 if self.route_gzip(path) {
                     return Ok(());
                 }
             }
-            // A `.tar.xz`, `.tar.bz2` or `.tar.zst` under another name
-            // (#1645); a plain compressed file is not a tar and falls through
-            // to hex.
+            // The remaining containers, by whatever name; a plain compressed
+            // file is not one and falls through to hex.
             Some(
-                m @ (crate::magic::Magic::Xz
+                crate::magic::Magic::Gzip
+                | crate::magic::Magic::Xz
                 | crate::magic::Magic::Bzip2
-                | crate::magic::Magic::Zstd),
-            ) => {
-                let kind = match m {
-                    crate::magic::Magic::Xz => crate::archive::ArchiveKind::TarXz,
-                    crate::magic::Magic::Bzip2 => crate::archive::ArchiveKind::TarBz2,
-                    _ => crate::archive::ArchiveKind::TarZst,
-                };
-                match self.open_archive(path, kind) {
-                    Ok(()) => return Ok(()),
-                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                        self.route_note = Some((path.to_path_buf(), e.to_string()));
-                    }
-                    Err(_) => {}
-                }
+                | crate::magic::Magic::Zstd
+                | crate::magic::Magic::Tar,
+            ) if crate::archive::is_archive(path) => {
+                return self.open_for_extension(path, ARCHIVES);
             }
             Some(crate::magic::Magic::Sqlite) => {
                 return self.open_for_extension(path, SQLITE);
-            }
-            Some(crate::magic::Magic::Tar) => {
-                match self.open_archive(path, crate::archive::ArchiveKind::Tar) {
-                    Ok(()) => return Ok(()),
-                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                        self.route_note = Some((path.to_path_buf(), e.to_string()));
-                    }
-                    Err(_) => {}
-                }
             }
             _ => {}
         }

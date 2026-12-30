@@ -215,13 +215,14 @@ calamine = "0.40"
 # Decompression for the `Provision::Binary` LSP backend (lsp/install.rs):
 # release binaries ship as a single gzipped executable (taplo) or a zip with
 # sibling files (clangd). Both crates are already in the tree transitively
-# (flate2 via the png/gzip paths, zip via the archive browser), so promoting them to
+# (flate2 via the png/gzip paths, zip via the theme import), so promoting them to
 # direct deps adds no new version to the lock. zip needs only `deflate` (the
 # standard GitHub-release compression); its heavier default codecs are dropped.
 flate2 = "1"
 # xz for cargo-dist release archives (csvlens ships tar.xz only, #465).
 lzma-rs = "0.3"
-# zstd and bzip2 for the archive browser's `.tar.zst` and `.tar.bz2` (#1645).
+# zstd and bzip2 for the archives program's `.tar.zst` and `.tar.bz2` (#1645,
+# #3095).
 # Both decode in pure Rust, so the musl and Android cross builds need no C
 # compiler: ruzstd is decode-only (`std` for its `io::Read` decoder, frame
 # hashing dropped), and bzip2's one default feature is the libbz2-rs-sys port
@@ -229,8 +230,8 @@ lzma-rs = "0.3"
 # 2026-11-08 (ruzstd 0.9.1, bzip2 0.6.1).
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 bzip2 = "0.6"
-# Tar walking for the archive browser (#179): list members and extract
-# one on demand (tar/tar.gz/tgz); zip rides the existing zip crate.
+# Tar walking for the installers and the archives program (#179): list members
+# and extract one on demand (tar/tar.gz/tgz); zip rides the existing zip crate.
 # 0.4.46 verified current on crates.io 2026-08-18.
 tar = "0.4"
 # XML pull parsing for the spreadsheets and documents programs (#181): walk

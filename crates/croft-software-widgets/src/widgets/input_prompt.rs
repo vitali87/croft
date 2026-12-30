@@ -36,13 +36,6 @@ pub enum CodeqlDbSource {
 /// step needs (e.g. the base ref a new branch forks from).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
-    /// Extract one archive member (#179): the typed value is the
-    /// destination folder. Another tab may be in front by then.
-    ArchiveExtract {
-        archive: std::path::PathBuf,
-        kind: crate::archive::ArchiveKind,
-        member: String,
-    },
     /// Write the file a node of an extension's tree holds (#3095) to a folder,
     /// the typed value, as `name`.
     ExtractNode {

@@ -20,18 +20,17 @@ pub enum Magic {
     Tiff,
     Pdf,
     /// Any zip container — an Office document, a jar, or a plain
-    /// archive; the caller decides what to try (xlsx via the sheet
-    /// viewer first, hex otherwise).
+    /// archive; the caller decides which it is.
     Zip,
     Gzip,
     /// An xz stream (#1645): a `.tar.xz` under any name, or a plain
-    /// compressed file the tar listing then declines.
+    /// compressed file.
     Xz,
     /// A bzip2 stream (#1645): a `.tar.bz2` under any name, or a plain
-    /// compressed file the tar listing then declines.
+    /// compressed file.
     Bzip2,
     /// A zstd frame (#1645): a `.tar.zst` under any name, or a plain
-    /// compressed file the tar listing then declines.
+    /// compressed file.
     Zstd,
     Tar,
     Sqlite,

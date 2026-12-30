@@ -1866,3 +1866,48 @@ fn a_word_file_is_shown_by_its_extension() {
     assert!(app.table_asks.is_empty());
     assert_eq!(app.editor.lines[0], "<html><body>Hello</body></html>");
 }
+
+/// An archive is a tree of what is in it (#179), by its name or its content. The
+/// same member of two archives opens in two tabs, each named after its archive
+/// (#1063).
+#[test]
+fn an_archive_is_shown_by_its_extension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_database(tmp.path());
+    let nodes = r#"nodes='{"id":"pkg/","label":"pkg"},{"id":"pkg/init.py","label":"init.py","depth":1,"file":true},'"#;
+    let old = LINES
+        .split_once("nodes=$(")
+        .and_then(|(_, rest)| rest.split_once("done)\n"));
+    let (listing, _) = old.expect("how the program lists a tree");
+    let script = LINES.replace(&format!("nodes=$({listing}done)"), nodes);
+    assert_ne!(script, LINES);
+    add_program(&mut app, "archives", &script);
+    allow(&mut app, "archives");
+    app.refresh_extensions();
+    app.coloring_due = false;
+
+    let mut copies = Vec::new();
+    for name in ["pkg-1.0.whl", "pkg-1.1.whl", "download"] {
+        let path = tmp.path().join(name);
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("pkg/init.py", options).unwrap();
+        zip.finish().unwrap();
+        app.editor.open_pinned(&path).unwrap();
+        app.drain_table_asks();
+        settle(&mut app);
+        assert!(app.editor.tree.is_some(), "{name}: {}", app.status);
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            app.handle_editor_key(key(code, KeyModifiers::NONE));
+        }
+        settle(&mut app);
+        assert_eq!(app.editor.lines, ["text of pkg/init.py"], "{}", app.status);
+        copies.push(app.editor.path.clone().unwrap());
+    }
+    assert_ne!(copies[0], copies[1]);
+    let labels = app.editor.tab_display_labels();
+    for name in ["pkg-1.0.whl", "pkg-1.1.whl"] {
+        let of_member = |l: &&String| l.contains("init.py") && l.contains(name);
+        assert_eq!(labels.iter().filter(of_member).count(), 1, "{labels:?}");
+    }
+}

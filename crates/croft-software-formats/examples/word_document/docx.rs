@@ -71,12 +71,7 @@ const NORMALIZE_XML_VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Expl
 /// asymmetry of the two failures: a refused document is recoverable -- it
 /// opens in the hex viewer and says why -- and a frame loop frozen inside
 /// the parse is not.
-///
-/// Aliased to `archive::ZIP_LIST_CAP` rather than repeating its value: it
-/// is the same parse reached by a second route, the editor's docx/odt
-/// branch, which `croft view` (#362) makes reachable from any pane. One
-/// definition means the two cannot drift.
-pub const MAX_DOC_LISTING_BYTES: u64 = croft_software_formats::archive::ZIP_LIST_CAP;
+pub const MAX_DOC_LISTING_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Whether `path` is a compound file, the container of a Word 97-2003
 /// `.doc`, which [`crate::word97`] reads instead of the zip walker.
@@ -1703,11 +1698,6 @@ mod tests {
     /// clippy rejects and which would never have run as a check anyway --
     /// it fails the BUILD if the relationship is ever inverted, which is
     /// strictly earlier than a test could.
-    ///
-    /// The equality to `archive::ZIP_LIST_CAP` that stood here is gone
-    /// deliberately: `MAX_DOC_LISTING_BYTES` is now defined AS that
-    /// constant, so asserting they match compares a thing to itself and
-    /// can never fail. The alias is what enforces it.
     const _: () = assert!(
         MAX_DOC_LISTING_BYTES < MAX_DOC_BYTES,
         "the pre-parse cap must be tighter than the decompressed-member cap"

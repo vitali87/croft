@@ -1,10 +1,13 @@
-//! An extension program (#3095) that shows a zip or tar archive as a tree, with
-//! croft's own archive reader: the program of extensions/archives.
+//! An extension program (#3095) that shows a zip or tar archive as a tree: the
+//! program of extensions/archives.
+
+mod archive;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use croft_software_formats::archive::{self, ArchiveKind};
 use croft_software_formats::ext_proto::{FileSource, Node, Tree, serve};
 
 pub struct Archive;
@@ -48,24 +51,12 @@ impl Folder {
     }
 }
 
-/// An extension's manifest gives this program files of any name. All but one of
-/// those are zip files; a virtual machine's `.ova` is a tar.
-fn kind(path: &Path) -> ArchiveKind {
-    let ova = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ova"));
-    match archive::kind_from_ext(path) {
-        Some(kind) => kind,
-        None if ova => ArchiveKind::Tar,
-        None => ArchiveKind::Zip,
-    }
-}
-
 impl FileSource for Archive {
     fn tree(&mut self, path: &Path) -> Result<Tree, String> {
-        let view = archive::list(path, kind(path)).map_err(|e| e.to_string())?;
+        let kind = archive::kind(path).map_err(|e| e.to_string())?;
+        let entries = archive::list(path, kind).map_err(|e| format!("Archive open failed: {e}"))?;
         let mut top = Folder::default();
-        for entry in view.entries {
+        for entry in entries {
             if entry.dir {
                 top.at(&entry.path);
                 continue;
@@ -79,11 +70,9 @@ impl FileSource for Archive {
     }
 
     fn save_node(&mut self, path: &Path, node: &str, to: &Path) -> Result<(), String> {
-        let folder = to.with_extension("d");
-        let saved = archive::extract_member(path, kind(path), node, &folder)
-            .and_then(|file| std::fs::rename(file, to));
-        let _ = std::fs::remove_dir_all(&folder);
-        saved.map_err(|e| e.to_string())
+        archive::kind(path)
+            .and_then(|kind| archive::extract(path, kind, node, to))
+            .map_err(|e| e.to_string())
     }
 }
 

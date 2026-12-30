@@ -1208,10 +1208,6 @@ pub struct Editor {
     /// may lie past what the head pass reached, so it is settled again as
     /// the index grows. Dropped when the reader scrolls.
     log_reload_top: Option<usize>,
-    /// Archive browser (#179): the member list of a zip/jar/whl/tar
-    /// archive; Enter extracts one member to scratch and opens it
-    /// through the normal dispatch. Read-only.
-    pub archive: Option<crate::archive::ArchiveView>,
     /// The tree an extension's program shows of a file (#3095). Read-only.
     pub tree: Option<crate::ext_tree::TreeView>,
     /// A pull request under review (#365): its files, checks and viewed
@@ -1526,7 +1522,6 @@ impl Editor {
             hex: None,
             log: None,
             log_reload_top: None,
-            archive: None,
             tree: None,
             pr_review: None,
             fleet: None,

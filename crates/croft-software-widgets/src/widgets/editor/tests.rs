@@ -3850,7 +3850,7 @@ fn a_workbook_waits_for_its_extension() {
     assert_eq!(wanted("Old.XLS", &old), Some(WORKBOOKS));
     assert_eq!(wanted("page.xls", &page), None);
     let zip = |p: &Path| zip_of(p, "readme.txt", b"inside");
-    assert_eq!(wanted("bundle", &zip), None);
+    assert_eq!(wanted("bundle", &zip), Some("archives/trees"));
 }
 
 #[test]
@@ -3893,10 +3893,10 @@ fn extensionless_pdf_and_plain_zip_never_dead_end() {
     let mut e = Editor::new();
     e.open(&plain).unwrap();
     assert!(
-        e.archive.is_some(),
-        "a non-workbook zip lands in the archive browser (#179)"
+        e.wanted_viewer
+            .is_some_and(|w| w.viewer == "archives/trees"),
+        "a non-workbook zip is one for the archives extension (#179)"
     );
-    assert!(e.sheet.is_none() && e.hex.is_none());
 }
 
 /// A file sniffed as a PDF whose first page will not render goes to the hex
@@ -4027,7 +4027,7 @@ fn a_gunzipped_tab_is_never_saved_over_the_archive() {
 }
 
 /// #1469 negative: a gzip of binary data stays a hex dump, and a tar.gz
-/// still opens the archive browser.
+/// is still shown as an archive.
 #[test]
 fn binary_gzip_stays_hex_and_a_tar_gz_stays_an_archive() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4053,7 +4053,9 @@ fn binary_gzip_stays_hex_and_a_tar_gz_stays_an_archive() {
     t.into_inner().unwrap().finish().unwrap();
     let mut e = Editor::new();
     e.open(&tgz).unwrap();
-    assert!(e.archive.is_some() && e.log.is_none());
+    let wanted = e.wanted_viewer.expect("asks for its extension");
+    assert_eq!(wanted.viewer, "archives/trees");
+    assert!(e.log.is_none());
 }
 
 /// #1469 review: a UTF-16 payload, which the UTF-8 log view would
@@ -20218,27 +20220,9 @@ fn every_route_opens_the_view_it_opens_today() {
             "book",
             Box::new(|p| zip_of(p, "xl/workbook.xml", b"<workbook/>")),
         ),
-        (
-            "big.zip",
-            Box::new(|p| sized_file(p, b"", crate::archive::ZIP_LIST_CAP + 1)),
-        ),
-        (
-            "bundle",
-            Box::new(|p| {
-                zip_of(p, "readme.txt", b"inside");
-                let len = crate::archive::ZIP_LIST_CAP + 1;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(p)
-                    .unwrap()
-                    .set_len(len)
-                    .unwrap();
-            }),
-        ),
-        (
-            "big.tar",
-            Box::new(|p| sized_file(p, b"", crate::archive::TAR_LIST_CAP + 1)),
-        ),
+        ("junk.zip", Box::new(|p| sized_file(p, b"", 1024))),
+        ("bundle", Box::new(|p| zip_of(p, "readme.txt", b"inside"))),
+        ("junk.tar", Box::new(|p| sized_file(p, b"", 1024))),
         (
             "doc.docx",
             Box::new(|p| std::fs::write(p, "not a zip\n").unwrap()),
@@ -20291,9 +20275,9 @@ fn every_route_opens_the_view_it_opens_today() {
         r#"data.xlsx: [] Opened <dir>/data.xlsx"#,
         r#"big.csv: ["hex"] Opened <dir>/big.csv in the hex viewer: Spreadsheet open failed: CSV/TSV too large (26214401 bytes)"#,
         r#"book: ["hex"] Opened <dir>/book in the hex viewer"#,
-        r#"big.zip: ["hex"] Opened <dir>/big.zip in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
-        r#"bundle: ["hex"] Opened <dir>/bundle in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
-        r#"big.tar: ["hex"] Opened <dir>/big.tar in the hex viewer: Archive open failed: tar archive too large to list (104857601 bytes)"#,
+        r#"junk.zip: ["hex"] Opened <dir>/junk.zip in the hex viewer"#,
+        r#"bundle: ["hex"] Opened <dir>/bundle in the hex viewer"#,
+        r#"junk.tar: ["hex"] Opened <dir>/junk.tar in the hex viewer"#,
         r#"doc.docx: [] Opened <dir>/doc.docx"#,
         r#"app.log.gz: ["log"] Opened <dir>/app.log.gz decompressed, read-only"#,
         r#"bomb.log.gz: ["hex"] Opened <dir>/bomb.log.gz in the hex viewer: Decompressed file too large to show (over 256 MiB)"#,
@@ -20304,7 +20288,7 @@ fn every_route_opens_the_view_it_opens_today() {
 
 /// Every viewer starts from the same reset (#2062): a text tab with edits,
 /// history, selection, language, scroll, or `disk_expect_absent` keeps none of
-/// them once it switches to an image, sheet, archive, log, or hex viewer.
+/// them once it switches to an image, sheet, log, or hex viewer.
 #[test]
 fn a_tab_turned_viewer_keeps_nothing_of_its_text() {
     let tmp = tempfile::tempdir().unwrap();
@@ -20313,16 +20297,13 @@ fn a_tab_turned_viewer_keeps_nothing_of_its_text() {
     std::fs::write(&png, png_of(2, 2, |_, _| RED)).unwrap();
     let csv = dir.join("data.csv");
     std::fs::write(&csv, "a,b\n1,2\n").unwrap();
-    let zip = dir.join("bundle.zip");
-    zip_of(&zip, "readme.txt", b"inside");
     let log = dir.join("run.log");
     std::fs::write(&log, "\x1b[31mred\x1b[0m\n").unwrap();
     let bin = dir.join("blob.bin");
     std::fs::write(&bin, [0u8, 159, 146, 150, 0, 1]).unwrap();
-    let viewers: [(&Path, &str); 5] = [
+    let viewers: [(&Path, &str); 4] = [
         (&png, "image"),
         (&csv, "sheet"),
-        (&zip, "archive"),
         (&log, "log"),
         (&bin, "hex"),
     ];
@@ -20351,7 +20332,7 @@ fn a_tab_turned_viewer_keeps_nothing_of_its_text() {
     }
 
     // A viewer also forgets `disk_expect_absent` from an unsaved new-file tab.
-    for (target, view) in [(&zip, "archive"), (&log, "log")] {
+    for (target, view) in [(&csv, "sheet"), (&log, "log")] {
         let mut e = Editor::new();
         e.open_new_file(&dir.join("draft.md")).unwrap();
         assert!(e.disk_expect_absent, "staging: new file expected absent");

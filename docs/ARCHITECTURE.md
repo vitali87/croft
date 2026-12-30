@@ -190,7 +190,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── terminal_panes.rs terminal panes: split, layout, collapse, maximize and rail, reorder, profiles, rename, notes, close and undo, saving and restoring the panel, redraw tracking, recordings, bells and exits, labels and pane buttons
     ├── terminal_tools.rs typing into terminals (key encoding, broadcast, paste confirm, redaction, timestamps), find, quick select, copy mode, command history and decorations, CAPTURES, links and inline suggestions
     ├── tick.rs          the main loop's background pass: every poll and drain, in a fixed order of named steps, before anything is drawn, and whether the screen needs drawing; a test calls it to run one real pass
-    ├── viewers.rs       viewer controls, including spreadsheet edits, undo and redo shortcuts and consent resets, the CSV grid and that of an extension's tables, PDF, archives, hex, rendered logs, and the Markdown preview with its scroll sync
+    ├── viewers.rs       viewer controls, including spreadsheet edits, undo and redo shortcuts and consent resets, the CSV grid and that of an extension's tables, an extension's trees, PDF, hex, rendered logs, and the Markdown preview with its scroll sync
     ├── wanted_viewers.rs files only an extension's program can show, such as SQLite databases (#3095): asks it as such a file is opened, the tab showing the bytes until it answers, and offers the extension once to someone who does not have it
     ├── welcome.rs       welcome-screen state: the "IN THIS RELEASE" highlights, read synchronously from `release_notes::release_notes()` (no thread, no network)
     ├── welcome_screen.rs the welcome page (logo picture and its bake, wordmark, Start list, release-note card, Loch layout) and the guided tour
@@ -296,6 +296,8 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       └── workspace.rs          the workspace's root-folder set: `WorkspaceRoots` (ordered, never empty) with `primary`/`owning_root`/`replace_primary`, persisted per primary root, plus `.code-workspace` parsing
 ├── croft-software-formats/  document, spreadsheet, archive, media, SVG, inline-image, and utility format engines (Layer 1)
 │   ├── examples/
+│   │   ├── archive_tree/
+│   │   │   └── archive.rs        the archives of the `archives` extension's program: zip-based packages (zip/jar/whl/apk/vsix/epub/...) and tar/tar.gz/tar.xz/tar.bz2/tar.zst member listing without payload reads, gated before the parse, and one member written out on demand
 │   │   ├── spreadsheet_tables/
 │   │   │   └── workbook.rs       the workbooks of the `spreadsheets` extension's program: xlsx, xlsb, xls and ods read with calamine within cell and formula budgets, and an xlsx's edited cells written by patching its XML
 │   │   ├── sqlite_tables/
@@ -322,7 +324,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── ansi_backend.rs       custom zero-allocation ratatui ANSI compositor: independent fg/bg/modifier SGR delta tracking, relative cursor moves, allowlisted ECMA-48 REP, and single-syscall ?2026h/?2026l synchronized frame batching
 │       ├── live_run.rs           Python Live Run, its worker and its line-by-line report. `assets/live_run/instrument.py` records attribute and subscript assignments from the right-hand value after a successful store, without invoking a getter.
 │       ├── hex.rs                hex viewer/editor core and the routing fallback for files the text heuristic rejects; pure state + windowed file IO, never loads the file whole
-│       ├── archive.rs            archive browser core: zip-based packages (zip/jar/whl/apk/vsix/epub/...) and tar/tar.gz/tar.xz/tar.bz2/tar.zst member listing without payload reads, size-gated before the parse; extract_member writes one member under a strictly lexical containment check; the tab is read-only
+│       ├── archive.rs            whether a file is an archive, by its name and content (zip-based packages, tar and compressed tars), for the `archives` extension to show; extract_zip_member writes one member of a zip under a strictly lexical containment check
 │       ├── history.rs            local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
 │       ├── iterm2.rs             iTerm2 plist mutation helpers for fonts and Croft key mappings; forwarders are tracked in a `Croft User Keymap Forwarders` ledger and swept before inserts, only while still the exact croft forwarder
 │       ├── iterm2_inline.rs      inline-image baking pipeline and protocol dispatch (iTerm2 OSC 1337 / Kitty graphics / DEC sixel): wordmark, image and PDF previews, activity-bar icons, minimap
@@ -578,7 +580,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             │   ├── transforms.rs    text transforms: changing case, bumping the number at the caret, and transposing characters
             │   ├── typing.rs        typing and deleting: inserting and pasting text, overwrite mode, auto-closed pairs, quotes and tags, and what completion needs to know about the caret
             │   ├── undo.rs          undo and redo for text and spreadsheets: grid history, snapshots with shared text, undo groups and coalescing, the stack limits, and the history a closed tab keeps for when its file is opened again
-            │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet grids and those of an extension's tables (including edits and history across saves), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
+            │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet grids and those of an extension's tables (including edits and history across saves), an extension's trees, hex, logs and gzip, SARIF, and the Markdown and notebook previews
             │   ├── wrap.rs          soft wrap and comment boxes: global and per-language defaults, the Alt+Z tab override, the rows each line takes on screen, and drawing and clicking the comment boxes shown between lines
             ├── editor_find.rs        VS Code-style inline Find bar (`Cmd+F`) with match highlight, Enter/Shift+Enter walk, independent case/whole-word/regex controls, regex error messages and a Replace row (`Cmd+Opt+F`); Replace All runs through the same `split_for_highlight` as count and paint; the matching itself is `src/find.rs`
             ├── extensions.rs         Extensions sidebar widget: projects bundled and user manifests into a theme-aware list grouped under BUILT-IN/INSTALLED/AVAILABLE, with pill toggles, +Add, trash, a local filter box and clear/refresh; reports clicks back to App, which owns the state
@@ -1434,13 +1436,19 @@ An SGR span parser for colour-bearing text. One pass turns a raw line into visib
 
 ### archive.rs
 
-The archive browser core. It lists members without reading payloads: zip-based packages (zip, jar, whl, apk, aar, war, ear, nupkg, vsix, epub) through the central directory, tar, tar.gz, tar.xz, tar.bz2 and tar.zst through a header walk. The bzip2 and zstd decoders are pure Rust (`bzip2` on its libbz2-rs-sys backend, and `ruzstd`), so the musl and Android cross builds need no C toolchain for them.
+Whether a file is an archive, and one file out of a zip. What is in an archive is read by the program of the `archives` extension (see archive_tree/archive.rs); this stays in croft because the theme import takes files out of a `.vsix`.
 
-**Why the size gate comes before the parse.** Each branch is bounded by FILE SIZE before parsing. Tar is capped at `TAR_LIST_CAP`, with an additional decoded-byte cap while a `.tar.gz`, `.tar.bz2` or `.tar.zst` streams. The bzip2 and zstd readers take every stream or frame in the file, as `bzip2 -d` and `zstd -d` do, so a `pbzip2` or `pzstd` archive lists whole. A `.tar.xz` is decoded into memory under the same cap: its declared size is checked first, then the decoder stops at the cap, so an xz bomb is refused as a listing cap rather than inflated. Zip is capped at `ZIP_LIST_CAP`, because a zip's members cost ~87 bytes each, so a file under the editor's 50MB cap can declare 400k of them and take 1.65s to list on the frame loop. `ZipArchive::new` parses the whole central directory before any count exists, so the gate has to precede it.
+**A name or the content alone can mislead,** so `is_archive` takes both: a `notes.zip` may be plain text, a jar may open with a shell script, and a gzip is an archive only when the first block it decompresses to is a tar header (a rotated log is not). croft cannot look into xz, bzip2 or zstd, so `notes.txt.xz` is taken by its name for what it is, one compressed file. No call reads more than the head and the last 64 KB, as it runs on the frame loop.
 
-**Extraction is lexically contained.** `extract_member` writes ONE member into a destination under a strictly LEXICAL containment check: absolute paths, drive prefixes and `..`-traversal are refused before anything is written, and zip-slip is tested. Extraction is capped at 100MB.
+**Extraction is lexically contained.** `extract_zip_member` writes ONE member into a destination under a strictly LEXICAL containment check: absolute paths, drive prefixes and `..`-traversal are refused before anything is written, and zip-slip is tested. Extraction is capped at 100MB.
 
-**How it reaches the editor.** The editor holds the read-only browser tab with selection nav and click-select/click-open. Enter extracts to the session scratch dir and reopens the copy through the standard open dispatch, so every member renders with its real viewer. Sniffed zip, gzip, xz, bzip2, zstd and tar containers route here before the hex fallback.
+### archive_tree/archive.rs
+
+How the program of the `archives` extension reads an archive. It lists members without reading payloads: zip-based packages (zip, jar, whl, apk, aar, war, ear, nupkg, vsix, epub) through the central directory, tar, tar.gz, tar.xz, tar.bz2 and tar.zst through a header walk. The bzip2 and zstd decoders are pure Rust (`bzip2` on its libbz2-rs-sys backend, and `ruzstd`), so the musl and Android cross builds need no C toolchain for them.
+
+**Why the gate comes before the parse.** `ZipArchive::new` parses the whole central directory before any count exists, and a zip's members cost as little as 47 bytes each. So the directory's own size, from the record at the end of the file, is what is capped (`ZIP_LIST_CAP`, #493): a large zip of a few files lists, and one of 400k tiny members is refused. Tar is capped by file size at `TAR_LIST_CAP`, with an additional decoded-byte cap while a compressed one streams. The bzip2 and zstd readers take every stream or frame in the file, as `bzip2 -d` and `zstd -d` do, so a `pbzip2` or `pzstd` archive lists whole. A `.tar.xz` is decoded into memory under the same cap: its declared size is checked first, then the decoder stops at the cap, so an xz bomb is refused rather than inflated.
+
+**How it reaches the editor.** As the tree of an extension's program (`ext_tree.rs`). Enter has the program write the member to the session scratch dir, whose copy opens read-only through the standard open dispatch, so every member renders with its real viewer.
 
 ### captures.rs
 
@@ -1564,7 +1572,7 @@ Content-based format detection: a pure magic-byte signature table covering PNG, 
 
 **Second hint, not first.** It is consulted as the SECOND routing hint in `Editor::open`. The extension stays first, and sniffing decides when the extension gave no answer or lied — an image or sheet extension whose decode or parse fails falls through rather than failing the open.
 
-**Where sniffed types go.** Sniffed images and PDFs re-route to their viewers. A zip container with a workbook's parts in it goes to the `spreadsheets` extension (`is_workbook`), any other to the archive browser. Every failed attempt continues into the text/binary path, whose hex fallback guarantees the open never dead-ends.
+**Where sniffed types go.** Sniffed images and PDFs re-route to their viewers. A zip container with a workbook's parts in it goes to the `spreadsheets` extension (`is_workbook`), any other to the `archives` one, as does a tar, compressed or not (`is_archive`). Every failed attempt continues into the text/binary path, whose hex fallback guarantees the open never dead-ends.
 
 ### merge.rs
 
@@ -1837,7 +1845,7 @@ A data-driven debug-adapter registry. It maps a file extension to an `AdapterKin
 
 How the program of the `documents` extension reads docx and odt. Both are zip+XML, so the walker emits markdown — headings from styles and outline levels, bold/italic runs, list items, tables as pipe rows, and embedded pictures extracted hash-named into scratch — which the proven markdown builder then renders, reusing its styling, wrap, and inline-image overlay.
 
-**The text side is a stub.** Reopen as Text routes the zip container onward to the archive browser, and then to hex.
+**The text side is a stub.** Reopen as Text shows the zip's bytes in the hex viewer.
 
 **Structure fidelity, not layout**, with a 50MB source cap.
 

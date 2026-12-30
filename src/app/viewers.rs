@@ -1151,28 +1151,6 @@ impl App {
         true
     }
 
-    /// Archive browser keys (#179): selection movement, Enter extracts
-    /// the member to scratch and opens it through the normal dispatch,
-    /// E prompts for an extraction folder.
-    pub(super) fn handle_archive_key(&mut self, key: KeyEvent) {
-        let Some(view) = self.editor.archive.as_mut() else {
-            return;
-        };
-        let rows = (view.rows_visible as usize).max(1);
-        let last = view.entries.len().saturating_sub(1);
-        match key.code {
-            KeyCode::Down => view.selected = (view.selected + 1).min(last),
-            KeyCode::Up => view.selected = view.selected.saturating_sub(1),
-            KeyCode::PageDown => view.selected = (view.selected + rows).min(last),
-            KeyCode::PageUp => view.selected = view.selected.saturating_sub(rows),
-            KeyCode::Home => view.selected = 0,
-            KeyCode::End => view.selected = last,
-            KeyCode::Enter => self.open_selected_archive_member(),
-            KeyCode::Char('e') | KeyCode::Char('E') => self.open_archive_extract_prompt(),
-            _ => {}
-        }
-    }
-
     /// Keys of the tree an extension's program shows of a file (#3095), as in
     /// the Explorer; E prompts for a folder to extract a file to.
     pub(super) fn handle_tree_view_key(&mut self, key: KeyEvent) {
@@ -1244,88 +1222,6 @@ impl App {
         Ok(crate::paths::archive_scratch_dir()?
             .join(format!("{:016x}", h.finish()))
             .join(archive_name))
-    }
-
-    /// Extract the selected member into a per-archive scratch dir and open
-    /// the extracted FILE read-only through the standard dispatch, so text,
-    /// images, PDFs, sheets, and binaries all render with their real viewers
-    /// and members from different archives never overwrite each other (#1063).
-    pub(super) fn open_selected_archive_member(&mut self) {
-        let Some((path, kind, member, dir)) = self.editor.archive.as_ref().and_then(|v| {
-            let e = v.entries.get(v.selected)?;
-            Some((self.editor.path.clone()?, v.kind, e.path.clone(), e.dir))
-        }) else {
-            return;
-        };
-        if dir {
-            self.status = String::from("Directories only group members; open a file");
-            return;
-        }
-        let dest = match Self::archive_extract_dir(&path) {
-            Ok(d) => d,
-            Err(e) => {
-                self.status = format!("Member open failed: {e}");
-                return;
-            }
-        };
-        let archive_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        match crate::archive::extract_member(&path, kind, &member, &dest) {
-            Ok(extracted) => {
-                // Extracted copies live in temp scratch rather than the
-                // archive itself: mark them read-only and owner-only so
-                // accidental saves cannot silently write to a temp file and
-                // other local users cannot read them.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &extracted,
-                        std::fs::Permissions::from_mode(0o400),
-                    );
-                }
-                if let Err(e) = self.open_at(&extracted, 0, 0) {
-                    self.status = format!("Member open failed: {e}");
-                } else {
-                    // Pin the extracted member so opening a member from a
-                    // second archive keeps both versions open side by side.
-                    self.editor.pin_active();
-                    self.status = format!("Opened {member} from {archive_name} (read-only copy)");
-                }
-            }
-            Err(e) => self.status = format!("Member open failed: {e}"),
-        }
-    }
-
-    pub(super) fn open_archive_extract_prompt(&mut self) {
-        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-        let view = self.editor.archive.as_ref();
-        let selected = view.and_then(|v| Some((v.kind, v.entries.get(v.selected)?)));
-        let (Some((kind, entry)), Some(archive)) = (selected, self.editor.path.clone()) else {
-            return;
-        };
-        let (member, dir) = (entry.path.clone(), entry.dir);
-        if dir {
-            // extract_member extracts ONE member, not a subtree (#198
-            // review): the prompt would fail or write an empty folder.
-            self.status = String::from("Directories only group members; extract a file");
-            return;
-        }
-        let suggestion = self.workspace_root().display().to_string();
-        self.open_input_prompt(
-            InputPrompt::new(
-                InputPurpose::ArchiveExtract {
-                    archive,
-                    kind,
-                    member,
-                },
-                String::from("Extract Member To"),
-                "destination folder",
-            )
-            .with_value(&suggestion),
-        );
     }
 
     /// Hex-tab navigation (#172): cursor movement over bytes, Shift
