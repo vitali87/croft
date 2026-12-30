@@ -1446,6 +1446,16 @@ fn bytes_and_text_asked_for_stay() {
     app.drain_table_asks();
     assert!(app.table_asks.is_empty() && app.editor.hex.is_some());
 
+    // Asked for while the program is still reading.
+    let other = tmp.path().join("other.db");
+    std::fs::copy(&file, &other).unwrap();
+    app.editor.open_pinned(&other).unwrap();
+    app.drain_table_asks();
+    assert!(!app.table_asks.is_empty());
+    app.editor.open_hex(&other).unwrap();
+    settle(&mut app);
+    assert!(app.editor.sheet.is_none() && app.editor.hex.is_some());
+
     let named = tmp.path().join("notes.db");
     std::fs::write(&named, "just text\n").unwrap();
     app.editor.open_pinned(&named).unwrap();

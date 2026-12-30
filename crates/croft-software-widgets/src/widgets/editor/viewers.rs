@@ -2121,6 +2121,9 @@ impl Editor {
     /// the explicit "Reopen as Hex" command. `pub` for that command's
     /// dispatch; extension routing never needs to call it directly.
     pub fn open_hex(&mut self, path: &Path) -> Result<()> {
+        // Bytes someone asked for stay when an extension's answer comes;
+        // `open_for_extension` notes its wish after this.
+        self.wanted_viewer = None;
         // `open` is also the same-path reload behind the FS-sync sweep:
         // refresh the existing view in place so the reader keeps their
         // offset through an external rewrite (the PDF restore-page

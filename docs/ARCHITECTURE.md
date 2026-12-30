@@ -295,6 +295,9 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── program_status.rs     OSC 7501, the program status protocol: parses a program's idle / working / blocked / done / error reports per spec revision 0.4, keeps one record per id per pane with the spec's lifetimes, and holds the probe answer the pane reader sends back
 │       └── workspace.rs          the workspace's root-folder set: `WorkspaceRoots` (ordered, never empty) with `primary`/`owning_root`/`replace_primary`, persisted per primary root, plus `.code-workspace` parsing
 ├── croft-software-formats/  document, spreadsheet, archive, media, SVG, inline-image, and utility format engines (Layer 1)
+│   ├── examples/
+│   │   └── sqlite_tables/
+│   │       └── database.rs       the SQLite reader of the `sqlite` extension's program: each table and view becomes a worksheet, rows read a page at a time with the true count beside them, opened `SQLITE_OPEN_READONLY` over bundled sqlite3 so a live database is never locked or mutated
 │   └── src/
 │       ├── clipboard.rs         native macOS clipboard read/write (NSPasteboard) with pbpaste fallback, wl-paste / xclip / xsel on Linux, and croft's own last copy, which a paste inside croft falls back to where the host clipboard can't be read (an SSH host with no clipboard tool); `osc52_copy_seq` builds the OSC 52 sequence that asks the host terminal to copy
 │       ├── dependencies.rs       the workspace's package dependencies: which ecosystems its root manifests name (Cargo.toml, pyproject.toml / requirements.txt, package.json, go.mod) and their packages, read through `cargo metadata` or straight from the manifest; the Explorer's DEPENDENCIES section (`widgets/dependencies.rs`) draws them
@@ -1964,6 +1967,12 @@ User snippets loaded from `~/.config/croft/snippets.json` in VS Code format: pre
 **Variables resolve at expansion, from whoever knows them.** `parse_body` takes a resolver: the editor answers for its buffer (`TM_FILENAME`, `TM_CURRENT_LINE`, `LINE_COMMENT`, …), the App for the workspace and clipboard (`RELATIVE_FILEPATH`, `CLIPBOARD`), and `clock_var` for the date, time and random ids. A known variable with no value inserts its default, and an unknown one becomes a placeholder numbered after the body's own stops, as in VS Code (#914).
 
 **Snippets also reach the completion popup.** Matching snippets are injected as `CompletionItem.is_snippet` and expanded on accept — the same path LSP snippet completions take.
+
+### sqlite_tables/database.rs
+
+How the program of the `sqlite` extension reads a database. Every table and view becomes a worksheet of croft's sheet grid, so navigation, the cell cursor and Tab table-switching are all reused; a view's sheet is labelled `(view)`, and one over a dropped table names its error instead of failing the open. Rows come a page of 500 at a time with the true count beside them, and cells are typed (blobs summarised). A NULL is an empty cell that the answer marks as null, so the grid draws it as a dimmed `NULL` apart from `''`. croft asks the extension about a file by its first bytes, whatever its name (`src/app/wanted_viewers.rs`).
+
+**Read-only over the bundled sqlite3.** It opens with `SQLITE_OPEN_READONLY` over the BUNDLED sqlite3, so there is no system dependency, and a live application database is never locked, mutated, or created. Locked or corrupt files surface their error.
 
 ### startup_gate.rs
 
