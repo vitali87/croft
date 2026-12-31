@@ -984,6 +984,11 @@ commands! {
         title: "Preview: Open Interactive File",
         hint: "",
     }
+    PreviewStorybook {
+        id: "preview_storybook",
+        title: "Preview: Browse Storybook Components",
+        hint: "",
+    }
     ToggleMarkdownPreview {
         id: "toggle_markdown_preview",
         title: "Markdown: Toggle Preview",

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_QUESTION: AtomicU64 = AtomicU64::new(1);
 
-fn label(value: &Value) -> String {
+pub(super) fn label(value: &Value) -> String {
     value
         .as_str()
         .unwrap_or_default()

@@ -914,6 +914,10 @@ Run **Preview: Open Interactive File** on HTML or SVG to see animation, canvas a
 
 On Markdown, the same command renders tables, task lists, HTML and CSS. Install Mermaid below to interact with fenced `mermaid` blocks, `.mmd` and `.mermaid` files, and the Markdown document from CodeQL's **View CFG** command. Drag to pan, use **−** or **+** to zoom, **Fit** to reset and **Source** to see the original diagram. When a bundle is missing or a diagram is invalid, its source stays visible.
 
+For OpenAPI 3 or Swagger 2, open the JSON or YAML specification and run **Preview: Open Interactive File**. Browse operations in the split. Install the Swagger UI bundle below for filtering, schemas and **Try it out**. The online validator is disabled. Only trust specs whose references can be loaded. Executing a request contacts the chosen API and may change data.
+
+Run **Preview: Browse Storybook Components** and confirm the current PORTS address or type a trusted loopback server, including its base path. Croft reads `index.json` without redirects. Search by component or story name and press Enter to open the selected story in its own tab. A matching server restart keeps the component selected, even if the port changes.
+
 On `.eml` files, Croft decodes MIME and rebuilds the body from formatting tags, basic inline styles and raster attachments referenced by content ID. Links are inert. Scripts, forms, remote images and external stylesheets are excluded. For a trusted HTML template with CSS or scripts, preview its `.html` source instead.
 
 For GIFs and other images, the same command starts TGK playback from the selected file on disk. Opening an image normally keeps the existing still preview.
@@ -922,7 +926,8 @@ Jupyter HTML, JavaScript, SVG, raster images, streams and errors work without ex
 
 ```sh
 npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-scripts --no-audit --no-fund \
-    mermaid@13.0.0 plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
+    mermaid@13.0.0 swagger-ui-dist@5.36.0 \
+    plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
 
 ## Editor: previews

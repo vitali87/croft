@@ -1149,3 +1149,92 @@ fn an_invalid_spec_explains_itself_and_recovers_when_the_buffer_changes() {
     let spec = wait_open(&mut app, tmp.path(), 2);
     assert!(spec["html"].as_str().unwrap().contains("Recovered"));
 }
+
+#[test]
+fn storybook_uses_the_session_port_and_encodes_only_the_chosen_story() {
+    use std::io::{BufRead, BufReader, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "button.tsx", "// hello");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let port = addr.port();
+    app.ports.upsert(port, None, None, PortOrigin::Local);
+    preview_command(&mut app, "preview_storybook");
+    let initial = app.input_prompt.as_ref().expect("choose Storybook");
+    assert!(initial.value.contains(&format!(":{port}")));
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        assert_eq!(first.trim(), "GET /index.json HTTP/1.1");
+        for line in reader.lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        let body = r#"{"v":5,"entries":{"a":{"type":"story","id":"ui-button--primary&viewMode=docs","title":"UI/Button","name":"Primary"},"z":{"type":"docs","id":"intro","title":"Introduction","name":"Docs"}}}"#;
+        write!(
+            &mut stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    crate::test_budget::await_spawned(Duration::from_secs(3), "component index", || {
+        app.poll_web_preview();
+        app.list_picker.is_some()
+    });
+    worker.join().unwrap();
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.visible_count(), 1);
+    assert!(picker.selected_row().unwrap().label.contains("Primary"));
+    assert!(requests(tmp.path()).is_empty());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    let url = url::Url::parse(spec["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.port(), Some(port));
+    assert_eq!(url.path(), "/iframe.html");
+    let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(pairs["id"], "ui-button--primary&viewMode=docs");
+    assert_eq!(pairs["viewMode"], "story");
+}
+
+#[test]
+fn storybook_never_fetches_a_nonlocal_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "button.tsx", "x");
+    preview_command(&mut app, "preview_storybook");
+    app.input_prompt.as_mut().unwrap().value = "https://example.org/".into();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("loopback") && !app.editor_layout.is_split());
+}
+
+#[test]
+fn a_story_keeps_its_component_across_a_dynamic_server_restart() {
+    use crate::app::web_preview::Server;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "story.js", "x");
+    let path = "/demo/iframe.html?id=ui-button--primary&viewMode=story";
+    app.open_story(&format!("http://127.0.0.1:43201{path}"));
+    wait_open(&mut app, tmp.path(), 1);
+    let poll = |port, pid| PortPoll {
+        scoped_complete: true,
+        hits: vec![],
+        listening: Some([port].into_iter().collect()),
+        preview_servers: vec![Server {
+            shell: 7,
+            pid,
+            command: 9,
+            port,
+        }],
+    };
+    assert!(!app.follow_preview_restart(&poll(43201, 10)));
+    assert!(app.follow_preview_restart(&poll(43202, 11)));
+    let spec = wait_open(&mut app, tmp.path(), 2);
+    assert_eq!(spec["url"], format!("http://127.0.0.1:43202{path}"));
+}

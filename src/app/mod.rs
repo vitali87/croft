@@ -2744,6 +2744,7 @@ pub struct App {
     ports: crate::widgets::ports::PortsPanel,
     /// Each optional renderer follows its scratch tab across editor groups.
     web_previews: Vec<web_preview::WebPreview>,
+    storybook: Option<web_preview::StoryIndex>,
     /// The CAPTURES view: output lines collected by `capture` triggers
     /// (iTerm2's Capture Output); Enter / click jumps back to the line.
     pub captures: crate::widgets::captures::CapturesPanel,
@@ -4654,6 +4655,7 @@ impl App {
             output: crate::widgets::output::OutputPanel::new(),
             ports: crate::widgets::ports::PortsPanel::new(),
             web_previews: Vec::new(),
+            storybook: None,
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
             port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),

@@ -2,6 +2,7 @@
 //! Each view owns a lazily started renderer. Both pipes run off the UI thread.
 mod dialogs;
 mod documents;
+mod storybook;
 mod tools;
 mod transport;
 use super::*;
@@ -9,6 +10,8 @@ use crate::widgets::ports::{PortEntry, PortOrigin};
 use serde_json::{Value, json};
 use std::sync::{Arc, mpsc};
 use transport::Transport;
+
+pub(super) type StoryIndex = crate::jobs::Job<Result<Vec<crate::widgets::list_picker::ListRow>>>;
 
 /// A listener in a Croft shell's process tree. Read this in the socket poll
 /// worker. Banners alone must never retarget an already trusted preview.
@@ -45,6 +48,7 @@ enum Source {
         url: url::Url,
         server: Option<Server>,
         reuse: bool,
+        story: bool,
     },
     Browser(url::Url),
     Document(Box<documents::Document>),
@@ -249,6 +253,7 @@ impl App {
             url,
             server: None,
             reuse,
+            story: false,
         });
         self.port_poll_cadence.request();
     }
@@ -382,10 +387,11 @@ impl App {
     }
 
     pub(super) fn poll_web_preview(&mut self) -> bool {
+        let mut changed = self.poll_storybook();
         if self.web_previews.is_empty() {
-            return false;
+            return changed;
         }
-        let mut changed = self.poll_documents();
+        changed |= self.poll_documents();
         let visible = [
             self.group_on_side(0).map(|g| g.tab_id),
             self.group_on_side(1).map(|g| g.tab_id),
@@ -600,13 +606,19 @@ impl WebPreview {
     }
 
     fn replacement(&mut self, poll: &PortPoll, previous: Option<&PortPoll>) -> Option<Source> {
-        let Source::Port { url, server, reuse } = &mut self.source else {
+        let Source::Port {
+            url,
+            server,
+            reuse,
+            story,
+        } = &mut self.source
+        else {
             return None;
         };
         let live = poll.listening.as_ref()?;
         let port = url.port_or_known_default()?;
         if self.location.as_ref()?.origin() != url.origin()
-            || url.query().is_some()
+            || (!*story && url.query().is_some())
             || url.fragment().is_some()
         {
             return None;
@@ -643,6 +655,7 @@ impl WebPreview {
             url,
             server: Some(new),
             reuse: *reuse,
+            story: *story,
         })
     }
 

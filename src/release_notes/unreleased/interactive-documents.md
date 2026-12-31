@@ -1,1 +1,1 @@
-feature: Open interactive output beside a Jupyter notebook with TGK and follow the selected cell across reruns.
+feature: Use TGK to follow Jupyter outputs, preview interactive documents, diagrams and animations, read HTML email and explore OpenAPI or Storybook in a split.

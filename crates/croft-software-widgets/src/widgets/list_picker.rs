@@ -32,6 +32,8 @@ pub enum ListPurpose {
     WebMenu {
         id: u64,
     },
+    /// Components from one user-chosen Storybook index.
+    Storybook,
     /// Source Control: Review Pull Request (#365): the open PRs, `id` the
     /// PR's URL, or [`PR_BY_NUMBER`] for the typed-number prompt.
     ReviewPullRequest,
