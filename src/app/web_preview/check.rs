@@ -106,13 +106,15 @@ pub(crate) fn run(
     }
     let (tx, rx) = transport::launch();
     let result = Driver {
+        url,
+        located: false,
         tx,
         rx,
         deadline: Instant::now() + Duration::from_secs(timeout.into()),
         marker: format!("croft-check-{}:", crate::paths::random_hex_nonce()),
         console: Vec::new(),
     }
-    .drive(&url, &steps, screenshot, cols, rows);
+    .drive(&steps, screenshot, cols, rows);
     // Drop the sender and receiver first. Always reap the one-shot browser,
     // including on a failed assertion, renderer error or deadline.
     transport::join_teardowns();
@@ -126,6 +128,8 @@ pub(crate) fn run(
 }
 
 struct Driver {
+    url: Url,
+    located: bool,
     tx: Transport,
     rx: mpsc::Receiver<Update>,
     deadline: Instant,
@@ -142,12 +146,12 @@ impl Driver {
             .map_err(|_| anyhow::anyhow!("TGK is unavailable or its request queue is full"))
     }
 
-    fn start_steps(&self, url: &Url, steps: &[Step]) -> Result<()> {
+    fn start_steps(&self, steps: &[Step]) -> Result<()> {
         let budget = self
             .deadline
             .saturating_duration_since(Instant::now())
             .as_millis();
-        let data = json!({"steps":steps, "origin":url.origin().ascii_serialization(),
+        let data = json!({"steps":steps, "origin":self.url.origin().ascii_serialization(),
             "marker":self.marker, "timeout":budget.saturating_sub(400)});
         // Only serialized data enters the fixed runner. The CLI never accepts
         // raw browser requests, code, or a javascript: address.
@@ -184,22 +188,9 @@ impl Driver {
         Ok(None)
     }
 
-    fn drive(
-        mut self,
-        url: &Url,
-        steps: &[Step],
-        screenshot: Option<&Path>,
-        cols: u16,
-        rows: u16,
-    ) -> Result<Value> {
-        self.send(
-            json!({"op":"open","cols":cols,"rows":rows,"activity":"focused"}),
-            Some(json!({"url":url.as_str()})),
-        )?;
-        self.send(json!({"op":"credit"}), None)?;
-        let mut located = false;
-        let mut started = false;
-        let mut report = None;
+    // Both phases acknowledge frames, refuse dialogs and enforce the
+    // same origin. Only startup may pass through an initial blank page.
+    fn receive(&mut self) -> Result<Update> {
         loop {
             let remaining = self
                 .deadline
@@ -216,52 +207,83 @@ impl Driver {
                     json!({"op":"ack","frame":id,"shown":true,"credit":true}),
                     None,
                 )?,
-                Update::Page(page) => {
+                Update::Page(ref page) => {
                     if let Some(raw) = page["url"].as_str() {
-                        if raw == "about:blank" && !located {
+                        if raw == "about:blank" && !self.located {
                             continue;
                         }
                         ensure!(
-                            trusted_url(raw).is_some_and(|u| u.origin() == url.origin()),
+                            trusted_url(raw).is_some_and(|u| u.origin() == self.url.origin()),
                             "The preview left the selected origin"
                         );
-                        located = true;
+                        self.located = true;
                     }
-                    if located && !started && page["loading"] == false {
-                        self.start_steps(url, steps)?;
-                        started = true;
-                    }
-                }
-                Update::Console(event) if report.is_none() => {
-                    if let Some(data) = self.message(event)? {
-                        ensure!(started, "Unexpected preview response");
-                        if screenshot.is_none() {
-                            return Ok(data);
-                        }
-                        report = Some(data);
-                        self.send(json!({"op":"snapshot","request":1,"width":1600}), None)?;
-                    }
-                }
-                Update::Snapshot(1, png) if report.is_some() => {
-                    let bytes = png.context("Snapshot unavailable or too large")?;
-                    let dest = screenshot.context("Unexpected snapshot")?;
-                    let mut f = std::fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(dest)
-                        .context("Cannot create preview snapshot")?;
-                    f.write_all(&bytes)?;
-                    let mut report = report.take().unwrap();
-                    report["screenshot"] = json!(dest.display().to_string());
-                    return Ok(report);
+                    return Ok(event);
                 }
                 Update::Failed(reason) => bail!("TGK preview failed. {reason}"),
                 Update::Question(_) => {
                     bail!("Preview needs user input. Open the page interactively to answer it")
                 }
-                _ => {}
+                _ => return Ok(event),
             }
         }
+    }
+
+    fn snapshot(&mut self, dest: &Path) -> Result<()> {
+        // A timed-out assertion may leave very little of the step budget.
+        self.deadline = Instant::now() + Duration::from_secs(2);
+        self.send(json!({"op":"snapshot","request":1,"width":1600}), None)?;
+        loop {
+            if let Update::Snapshot(1, png) = self.receive()? {
+                let bytes = png.context("Snapshot unavailable or too large")?;
+                let mut f = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(dest)
+                    .context("Cannot create preview snapshot")?;
+                return f.write_all(&bytes).context("Cannot write preview snapshot");
+            }
+        }
+    }
+
+    fn drive(
+        mut self,
+        steps: &[Step],
+        screenshot: Option<&Path>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Value> {
+        self.send(
+            json!({"op":"open","cols":cols,"rows":rows,"activity":"focused"}),
+            Some(json!({"url":self.url.as_str()})),
+        )?;
+        self.send(json!({"op":"credit"}), None)?;
+        let mut started = false;
+        let mut report = loop {
+            match self.receive()? {
+                Update::Page(page) if self.located && !started && page["loading"] == false => {
+                    self.start_steps(steps)?;
+                    started = true;
+                }
+                Update::Console(event) => {
+                    if let Some(data) = self.message(event)? {
+                        ensure!(started, "Unexpected preview response");
+                        break data;
+                    }
+                }
+                _ => {}
+            }
+        };
+        if let Some(dest) = screenshot {
+            match self.snapshot(dest) {
+                Ok(()) => report["screenshot"] = json!(dest.display().to_string()),
+                Err(error) => {
+                    report["ok"] = json!(false);
+                    report["screenshot_error"] = json!(error.to_string());
+                }
+            }
+        }
+        Ok(report)
     }
 }

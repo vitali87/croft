@@ -968,9 +968,12 @@ from stdin. A plan is limited to 64 steps and 64 KiB. `--cols` and `--rows`
 set the TGK viewport in terminal cells. `--timeout` defaults to 15 seconds.
 
 A failed step produces a report with `ok` false and exits unsuccessfully.
-If requested, the check still attempts to save the page as a private PNG.
-Choose a new destination each time. A launch failure, timeout, blocked
-script, page dialog or change of origin can stop the check without a report.
+If requested, the check allows two more seconds to capture a private PNG,
+even after a failed step. Choose a new destination each time. If capture or
+writing fails, the check keeps the completed report and any step error,
+sets `ok` to false, includes `screenshot_error` and exits unsuccessfully.
+A launch failure, timeout, blocked script, page dialog or change of origin
+before the steps finish can stop the check without a report.
 
 Only run this on trusted local pages. It runs page scripts and can trigger
 real form submissions or network requests. Keep the steps within one document.

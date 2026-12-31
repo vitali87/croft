@@ -2962,10 +2962,14 @@ for raw in sys.stdin:
         say('console',level='warn',text='example warning')
         say('console',level='info',text='croft-check-wrong:'+json.dumps({'ok':True}))
         if mode=='silent': continue
-        say('console',level='info',text=marker+json.dumps(dict(ok=mode!='fail',title='Test app',text='Done',completed=3,error='assertion failed' if mode=='fail' else None)))
+        failed=mode in ('fail','failed-and-bad')
+        say('console',level='info',text=marker+json.dumps(dict(ok=not failed,title='Test app',text='Done',completed=3,error='assertion failed' if failed else None)))
     if obj.get('op')=='snapshot':
         picture="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-        say('snapshot',request=obj['request'],png='bad' if mode=='bad-png' else picture)
+        if mode=='late': continue
+        if mode=='lost': sys.exit(1)
+        if mode=='after-redirect': say('page',url='http://localhost:1234/')
+        say('snapshot',request=obj['request'],png='bad' if mode in ('bad-png','failed-and-bad') else picture)
 "#;
     std::fs::write(&path, script.replace("MODE", behaviour)).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -3096,5 +3100,61 @@ fn preview_check_reports_failed_assertions_and_stops_on_redirect_timeout_or_bad_
         if mode == "silent" {
             assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("Timed out"));
         }
+    }
+}
+
+#[test]
+fn preview_check_preserves_the_result_when_snapshot_capture_fails() {
+    for mode in [
+        "bad-png",
+        "lost",
+        "late",
+        "after-redirect",
+        "cannot-write",
+        "failed-and-bad",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let dest = tmp.path().join(if mode == "cannot-write" {
+            "missing/file.png"
+        } else {
+            "result.png"
+        });
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args([
+                "preview",
+                "check",
+                "http://127.0.0.1:4831/",
+                "--timeout",
+                "2",
+                "--screenshot",
+            ])
+            .arg(&dest)
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        let output = out.get_output();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+                panic!(
+                    "{mode} lost the finished report: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["completed"], 3);
+        assert_eq!(report["text"], "Done");
+        assert_eq!(report["console"].as_array().unwrap().len(), 1);
+        if mode == "failed-and-bad" {
+            assert_eq!(report["error"], "assertion failed");
+        }
+        assert!(
+            report["screenshot_error"]
+                .as_str()
+                .is_some_and(|why| !why.is_empty())
+        );
+        assert!(report["screenshot"].is_null());
+        assert!(!dest.exists());
     }
 }
