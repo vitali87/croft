@@ -253,6 +253,21 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Reopen the editor closed last",
                 handler: "",
             },
+            ShortcutEntry {
+                keys: "Cmd+K F6",
+                description: "Open a browser address in a new split",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F12",
+                description: "Show the focused browser console",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F10",
+                description: "Save the focused preview as PNG",
+                handler: "",
+            },
             WORKSPACE_SYMBOL_ENTRY,
             ShortcutEntry {
                 keys: "Cmd+K Cmd+O",

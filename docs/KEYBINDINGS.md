@@ -1445,6 +1445,10 @@ A port drops off the list when it stops listening. On a remote session, forwardi
 
 **Preview in split** uses [TGK 0.2.0](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with its Ladybird runtime. Set `CROFT_TG` to the absolute path of `bin/tg` or put it on your PATH. Open croft in its own window or a terminal with Kitty or iTerm2 images. Install TGK on the machine running Croft. In an SSH window the renderer connects to the server on the remote machine, even when you have forwarded the port to another number at home. The SSH session carries the frames. Previewing leaves existing forwards alone. Only preview servers you trust. A port opens on loopback, but the page runs JavaScript and can navigate or load resources over the network.
 
+* `Cmd+K` `F6` or `Ctrl+K` `F6` — Open a browser address in a new split.
+* `Cmd+K` `F12` or `Ctrl+K` `F12` — Show the focused browser console.
+* `Cmd+K` `F10` or `Ctrl+K` `F10` — Save the focused preview as PNG.
+
 For an address you enter yourself, run **Browser: Open Address in Split** in the command palette. Only HTTP and HTTPS URLs without embedded credentials are accepted. Each tab keeps its own page, history and zoom while hidden. Click or type in the page and drag the divider to resize it. The header hides the query and fragment. Click the address to edit the full URL.
 
 | In a browser tab | Action |

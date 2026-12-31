@@ -3111,11 +3111,11 @@ commands! {
         title: "File: Open Recent\u{2026}",
         hint: "Ctrl+R",
     }
-    /// Start a new browser from the palette without taking a global editor chord.
+    /// Start a new browser in its own split.
     BrowserOpen {
         id: "browser_open",
         title: "Browser: Open Address in Split",
-        hint: "",
+        hint: "Cmd+K F6",
     }
     BrowserInspect {
         id: "browser_inspect",
@@ -3125,12 +3125,12 @@ commands! {
     BrowserConsole {
         id: "browser_console",
         title: "Browser: Show Console",
-        hint: "",
+        hint: "Cmd+K F12",
     }
     BrowserSnapshot {
         id: "browser_snapshot",
         title: "Browser: Save Snapshot as PNG",
-        hint: "",
+        hint: "Cmd+K F10",
     }
 }
 

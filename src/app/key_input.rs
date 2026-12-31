@@ -91,6 +91,18 @@ impl App {
         // Linux `Ctrl+K Ctrl+S` is the Keyboard Shortcuts editor.
         let cmd_held = has_cmd_or_linux_ctrl(key.modifiers);
         match key.code {
+            KeyCode::F(6) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserOpen);
+                true
+            }
+            KeyCode::F(12) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserConsole);
+                true
+            }
+            KeyCode::F(10) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::BrowserSnapshot);
+                true
+            }
             // Cmd+K N in the editor: leave a sticky note on this line (#367).
             // In a terminal the same chord keeps its meaning (below).
             KeyCode::Char(c)

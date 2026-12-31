@@ -1976,7 +1976,11 @@ const PROOF_PLACES: &[ProofPlace] = &[
                 assert!(app.web_preview_focused());
             },
         },
-        commands: &[Command::BrowserInspect],
+        commands: &[
+            Command::BrowserInspect,
+            Command::BrowserConsole,
+            Command::BrowserSnapshot,
+        ],
     },
     ProofPlace {
         context: Context {

@@ -554,6 +554,39 @@ fn developer_tools_run_only_the_builtin_inspector_in_the_focused_page() {
     assert!(!url.contains("5173"));
 }
 
+fn preview_chord(app: &mut App, second: u8) {
+    let leader = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
+    app.handle_key(key(KeyCode::Char('k'), leader)).unwrap();
+    app.handle_key(key(KeyCode::F(second), KeyModifiers::NONE))
+        .unwrap();
+}
+
+#[test]
+fn browser_chords_open_address_console_and_snapshot_only_after_the_leader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    assert!(!app.handle_cmd_k_chord(key(KeyCode::F(6), KeyModifiers::ALT)));
+    assert!(app.input_prompt.is_none());
+    preview_chord(&mut app, 6);
+    assert_eq!(
+        app.input_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Open address")
+    );
+    app.close_input_prompt();
+    preview_chord(&mut app, 10);
+    assert_eq!(
+        app.input_prompt.as_ref().map(|p| p.value.as_str()),
+        Some("page.png")
+    );
+    app.close_input_prompt();
+    preview_chord(&mut app, 12);
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
+}
+
 #[test]
 fn console_view_shows_only_bounded_printable_messages_from_this_tab() {
     use crate::widgets::command_palette::Command;
