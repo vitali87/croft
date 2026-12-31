@@ -556,6 +556,7 @@ impl App {
     pub(super) fn stop_program(&mut self, id: &str) {
         self.table_asks
             .retain(|a| a.key.split_once('/').is_none_or(|(of, _)| of != id));
+        self.stop_extension_webviews(id);
         self.ext_programs.stop(id);
         self.drop_found_by(id);
         self.sync_coloring_programs();

@@ -278,8 +278,82 @@ it instead of having them saved. A `first` page with no
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
 
-**An extension describes what to show; croft owns how it looks,** so themes,
-shortcuts and accessibility stay consistent (tenets 5 and 6).
+Croft draws file viewers using the editor's themes, shortcuts and accessibility
+settings (tenets 5 and 6). Extension authors can also offer a webview and
+provide their own layout and keyboard controls.
+
+### Extension webviews
+
+A webview is an optional HTML, CSS and JavaScript panel in an editor split.
+Install [TGK with Ladybird](KEYBINDINGS.md#interactive-previews) alongside Croft.
+Choose **Extensions: Open Webview**, then select a panel. Croft shows the
+executable path and permissions before the first request in each tab.
+Cancelling starts nothing. Only approve extensions and content you trust.
+The program runs with your user permissions and the page can access the
+network. On SSH both run on the session host.
+
+Declare each panel in the program's manifest. The ID must be unique within
+the extension, up to 64 ASCII letters, digits, dots, underscores or hyphens.
+Give it a single-line title up to 80 characters.
+
+```toml
+[runtime]
+program = "bin/build_monitor"
+
+[[runtime.webviews]]
+id = "history"
+title = "Build history"
+messages = true
+```
+
+The usual version 2 handshake precedes any requests. The examples below show
+the JSON-RPC method, parameters and result. The instance is opaque. Each tab
+gets a fresh one and F5 requests a new document with a new instance.
+
+| Method | Example params | Example result |
+|---|---|---|
+| `webviews/open` | `{"panel":"history","instance":"a1"}` | `{"html":"<h1>Builds</h1>"}` |
+| `webviews/message` | `{"panel":"history","instance":"a1","body":818}` | `{"body":{"seconds":[102,42,9]}}` |
+
+Return up to 4 MiB of nonblank HTML. Inline styles and scripts can live
+in this document. A panel receives no editor path, selection or buffer.
+By default the page has no messaging API. With `messages = true`,
+`await window.croft.postMessage(value)` sends one JSON value to the
+extension and resolves to its reply body. Handle rejections from the host,
+timeouts and program errors. Each direction allows 8 KiB of encoded JSON.
+At most eight calls can be pending per page, served in order.
+
+Validate input in the program, including the panel ID. Keep operations
+narrow and treat scripts imported by the page as equally able to send
+messages. Croft supplies no JavaScript API for reading files, starting
+processes or calling other extensions. Navigating away ends the panel.
+Closing the tab cancels pending work. Disabling the extension stops its
+panels. Opening a panel grants no permission to run its other commands.
+
+#### Try the sample
+
+The [Build Monitor example](../crates/croft-software-formats/examples/build_monitor)
+shows how the Rust `FileSource` methods `open_webview` and `webview_message`
+serve an interactive view. Its sample data is local and needs no web server.
+Run these commands from the repository root to install a development copy
+in an unused extension directory.
+
+```sh
+cargo build -p croft-software-formats --example build_monitor
+sample=crates/croft-software-formats/examples/build_monitor
+config="${XDG_CONFIG_HOME:-$HOME/.config}/croft/extensions/build-monitor"
+mkdir -p "$config"
+cp "$sample/extension.toml" "$config/"
+hash=$(shasum -a 256 "$config/extension.toml" | cut -c1-16)
+dest="$HOME/.croft/extensions/build-monitor/0.1.0-$hash/bin"
+mkdir -p "$dest"
+cp target/debug/examples/build_monitor "$dest/"
+```
+
+Open **Extensions: Open Webview**, select **Build history** and review
+the prompt. Select **#819** or **#820**. The page sends the run number to
+Rust and redraws the duration and stage bars using the reply. To remove
+the example, close the tab and remove the sample's manifest and binary.
 
 ### Try a program of your own
 

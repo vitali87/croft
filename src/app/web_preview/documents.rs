@@ -231,6 +231,9 @@ impl App {
             let Source::Document(doc) = &mut p.source else {
                 continue;
             };
+            if p.panel.is_some() {
+                continue;
+            }
             let Some(binding) = &mut doc.source else {
                 if std::mem::take(&mut p.render.refresh) {
                     p.open_spec();

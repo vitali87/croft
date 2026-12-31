@@ -1751,3 +1751,271 @@ fn a_new_workspace_does_not_inherit_pending_visualization_requests() {
     );
     assert!(app.web_previews.is_empty());
 }
+
+fn panel_app(tmp: &Path, messages: bool) -> (App, PathBuf) {
+    let mut app = document_app(tmp, "private.rs", "unshared text");
+    let source = format!(
+        "id='board'\nname='Board'\nversion='1.0'\napi_version=2\n[runtime]\nprogram='run'\n[[runtime.webviews]]\nid='summary'\ntitle='Build history'\nmessages={messages}\n"
+    );
+    let manifest = crate::ext_manifest::parse(&source).unwrap();
+    let config = tmp.join("config");
+    let directory = config.join("extensions/board");
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("extension.toml");
+    std::fs::write(&path, &source).unwrap();
+    let script = br#"#!/bin/sh
+log="$(dirname "$0")/calls"
+n=0
+while IFS= read -r request; do
+    printf '%s\n' "$request" >> "$log"
+    n=$((n+1))
+    case "$request" in
+       *initialize*) result='{"protocol":2}' ;;
+       *webviews/open*) while [ -f "$log.block" ]; do sleep .01; done
+            result='{"html":"<p id=\"count\">3</p>"}' ;;
+       *webviews/message*) result='{"body":{"count":4}}' ;;
+       *) exit 1 ;;
+    esac
+    echo "{\"id\":$n,\"result\":$result}"
+done
+"#;
+    let store = tmp.join("store");
+    let (payload, bytes) = crate::ext_payload::payload_for_test(&[("run", script)]);
+    crate::ext_payload::install(&store, &manifest, source.as_bytes(), &payload, &bytes)
+        .unwrap()
+        .keep();
+    app.config_dir = config;
+    app.ext_programs = crate::ext_host::Programs::new(store);
+    (app, path)
+}
+
+fn select_panel(app: &mut App) {
+    preview_command(app, "open_extension_webview");
+    let picker = app.list_picker.as_ref().expect("a panel picker");
+    assert_eq!(picker.visible_count(), 1);
+    let row = picker.selected_row().unwrap();
+    assert!(row.label.contains("Build history") && row.label.contains("board"));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.input_prompt
+            .as_ref()
+            .unwrap()
+            .details
+            .iter()
+            .any(|d| d.ends_with("/run"))
+    );
+}
+
+#[test]
+fn extension_webview_never_runs_on_discovery_cancel_or_a_stale_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, path) = panel_app(tmp.path(), true);
+    select_panel(&mut app);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    select_panel(&mut app);
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, source.replace("history", "other")).unwrap();
+    confirm_preview(&mut app);
+    assert!(app.web_previews.is_empty() && app.status.contains("changed"));
+    std::fs::write(&path, &source).unwrap();
+    select_panel(&mut app);
+    let (payload, bytes) = crate::ext_payload::payload_for_test(&[("run", b"#!/bin/sh\nexit 3\n")]);
+    crate::ext_payload::install(
+        &app.ext_programs.store,
+        &crate::ext_manifest::parse(&source).unwrap(),
+        source.as_bytes(),
+        &payload,
+        &bytes,
+    )
+    .unwrap()
+    .keep();
+    confirm_preview(&mut app);
+    assert!(app.web_previews.is_empty() && app.status.contains("changed"));
+    select_panel(&mut app);
+    app.disabled_extensions.insert("board".into());
+    confirm_preview(&mut app);
+    assert!(app.web_previews.is_empty());
+    preview_command(&mut app, "open_extension_webview");
+    assert!(app.list_picker.is_none());
+    assert_eq!(app.status, "No enabled extension contributes a webview");
+    assert!(requests(tmp.path()).is_empty());
+    assert!(app.ext_programs.troubles().next().is_none());
+    assert!(!app.consented_extensions.contains("board"));
+}
+
+#[test]
+fn extension_webview_without_messages_is_plain_html_and_disable_stops_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = panel_app(tmp.path(), false);
+    select_panel(&mut app);
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    assert_eq!(spec["html"], "<p id=\"count\">3</p>");
+    assert!(!app.consented_extensions.contains("board"));
+    app.stop_program("board");
+    crate::test_budget::await_spawned(Duration::from_secs(3), "webview EOF", || {
+        app.poll_web_preview();
+        tmp.path().join("requests.closed").exists()
+    });
+    assert!(app.web_previews.is_empty());
+    assert!(
+        app.editor
+            .image
+            .as_ref()
+            .unwrap()
+            .live_header
+            .as_deref()
+            .unwrap()
+            .contains("stopped")
+    );
+}
+
+#[test]
+fn extension_webview_only_bridges_the_approved_instance_and_refresh_changes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, path) = panel_app(tmp.path(), true);
+    let stand_in = RECORD.replace(
+        "case \"$request\" in",
+        r#"case "$request" in
+            *'"op":"open"'*)
+                marker=$(printf '%s' "$request" | sed -n 's/.*\(croft-panel-[a-f0-9]*:\).*/\1/p')
+                echo '{"event":"page","view":"preview","url":"about:srcdoc"}'
+                echo '{"event":"console","view":"preview","text":"croft-panel-wrong:[1,true]"}'
+                echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[]\"}"
+                echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[1,42]\"}" ;;"#,
+    );
+    crate::proc::stand_in_script(tmp.path(), "tg", &stand_in);
+    select_panel(&mut app);
+    assert!(
+        app.input_prompt
+            .as_ref()
+            .unwrap()
+            .details
+            .iter()
+            .any(|d| d.contains("messages"))
+    );
+    confirm_preview(&mut app);
+    let first = wait_open(&mut app, tmp.path(), 1);
+    assert!(first["html"].as_str().unwrap().contains("postMessage"));
+    let calls = panel_log(&app, &path);
+    for i in 1..=2 {
+        crate::test_budget::await_spawned(Duration::from_secs(3), "panel reply", || {
+            app.poll_web_preview();
+            requests(tmp.path())
+                .iter()
+                .filter(|r| {
+                    r["op"] == "navigate"
+                        && r["url"].as_str().is_some_and(|url| {
+                            url.starts_with("javascript:") && url.contains("count")
+                        })
+                })
+                .count()
+                >= i
+        });
+        if i == 1 {
+            app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE))
+                .unwrap();
+            let second = wait_open(&mut app, tmp.path(), 2);
+            assert_ne!(first["html"], second["html"]);
+        }
+    }
+    let text = std::fs::read_to_string(calls).unwrap();
+    assert!(!text.contains("private.rs") && !text.contains("unshared text"));
+    let log: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &Value| v["method"] != "initialize")
+        .collect();
+    assert_eq!(log.len(), 4, "{text}");
+    for pair in log.chunks(2) {
+        assert_eq!(pair[0]["method"], "webviews/open");
+        assert_eq!(pair[1]["method"], "webviews/message");
+        assert_eq!(pair[1]["params"]["body"], 42);
+        assert_eq!(pair[1]["params"]["instance"], pair[0]["params"]["instance"]);
+    }
+    assert_ne!(log[0]["params"]["instance"], log[2]["params"]["instance"]);
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+}
+
+fn panel_log(app: &App, manifest: &Path) -> PathBuf {
+    let source = std::fs::read_to_string(manifest).unwrap();
+    crate::ext_payload::program(
+        &app.ext_programs.store,
+        &crate::ext_manifest::parse(&source).unwrap(),
+        &crate::net::sha256_hex(source.as_bytes()),
+    )
+    .unwrap()
+    .with_file_name("calls")
+}
+
+#[test]
+fn extension_webview_drops_a_late_page_when_the_manifest_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, path) = panel_app(tmp.path(), true);
+    let log = panel_log(&app, &path);
+    let hold = log.with_extension("block");
+    std::fs::write(&hold, "").unwrap();
+    select_panel(&mut app);
+    confirm_preview(&mut app);
+    crate::test_budget::await_spawned(Duration::from_secs(3), "start opening the panel", || {
+        draw(&mut app, 150, 45);
+        app.poll_web_preview();
+        std::fs::read_to_string(&log).is_ok_and(|l| l.contains("webviews/open"))
+    });
+    std::fs::write(path, "id='retired'\nname='Retired'").unwrap();
+    std::fs::remove_file(hold).unwrap();
+    crate::test_budget::await_spawned(Duration::from_secs(3), "react to the stale answer", || {
+        app.poll_web_preview();
+        app.web_previews.is_empty() || requests(tmp.path()).iter().any(|r| r["op"] == "open")
+    });
+    assert!(
+        app.web_previews.is_empty(),
+        "an answer from a removed panel must be discarded"
+    );
+    assert!(app.status.contains("changed"));
+    assert!(!requests(tmp.path()).iter().any(|r| r["op"] == "open"));
+}
+
+#[test]
+fn extension_webview_ignores_duplicate_requests_and_stops_on_navigation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, path) = panel_app(tmp.path(), true);
+    let log = panel_log(&app, &path);
+    let renderer = RECORD.replace(
+        "case \"$request\" in",
+        r#"case "$request" in
+            *'"op":"open"'*)
+                marker=$(printf '%s' "$request" | sed -n 's/.*\(croft-panel-[a-f0-9]*:\).*/\1/p')
+                echo '{"event":"page","view":"preview","url":"about:srcdoc"}'
+                echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[1,7]\"}" ;;
+            *'"op":"navigate"'*)
+                if [ -z "$sent" ]; then
+                    sent=yes
+                    echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[1,77]\"}"
+                    echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[2,8]\"}"
+                else
+                    echo '{"event":"page","view":"preview","url":"https://outside.invalid/"}'
+                    echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[3,9]\"}"
+                fi ;;"#,
+    );
+    crate::proc::stand_in_script(tmp.path(), "tg", &renderer);
+    select_panel(&mut app);
+    confirm_preview(&mut app);
+    wait_open(&mut app, tmp.path(), 1);
+    crate::test_budget::await_spawned(Duration::from_secs(3), "navigation stops the panel", || {
+        app.poll_web_preview();
+        app.web_previews.is_empty()
+    });
+    let log = std::fs::read_to_string(log).unwrap();
+    let bodies: Vec<_> = log
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .filter(|r| r["method"] == "webviews/message")
+        .map(|r| r["params"]["body"].as_i64().unwrap())
+        .collect();
+    assert_eq!(bodies, [7, 8]);
+}

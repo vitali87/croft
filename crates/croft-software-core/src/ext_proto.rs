@@ -13,7 +13,8 @@
 //! A program says what to show and croft draws it, with the user's theme and
 //! shortcuts. It can show tables and save the cells the user edits, show
 //! documents and trees, report the problems in a file, and read the code of a
-//! language: its colors, its outline and its parts.
+//! language: its colors, its outline and its parts. A webview can instead
+//! supply an HTML panel and answer JSON messages from it.
 //! It implements [`FileSource`] and hands it to [`serve`].
 //! docs/EXTENSIONS.md has the messages for programs not written in Rust.
 
@@ -28,6 +29,8 @@ use serde_json::{Value, json};
 pub const VERSION: u32 = 2;
 
 pub const INITIALIZE: &str = "initialize";
+pub const WEBVIEWS_OPEN: &str = "webviews/open";
+pub const WEBVIEWS_MESSAGE: &str = "webviews/message";
 pub const TABLES_OPEN: &str = "tables/open";
 pub const TABLES_PAGE: &str = "tables/page";
 pub const TABLES_LAST_PAGE: &str = "tables/last_page";
@@ -370,9 +373,44 @@ pub struct Node {
     pub file: bool,
 }
 
-/// What a program can show files as; it has the methods for what its manifest
+/// Open the panel declared in the manifest. Each tab gets an opaque instance id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenWebview {
+    pub panel: String,
+    pub instance: String,
+}
+
+/// A self-contained HTML document, including any styles and scripts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Webview {
+    pub html: String,
+}
+
+/// A JSON value from a panel with messaging enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebviewMessage {
+    pub panel: String,
+    pub instance: String,
+    pub body: Value,
+}
+
+/// A JSON value sent back to the same instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebviewReply {
+    pub body: Value,
+}
+
+/// What a program can show. It has the methods for what its manifest
 /// says. An error is the message the reader gets.
 pub trait FileSource {
+    fn open_webview(&mut self, _ask: &OpenWebview) -> Result<Webview, String> {
+        Err(String::from("this extension has no webviews"))
+    }
+
+    fn webview_message(&mut self, _ask: &WebviewMessage) -> Result<WebviewReply, String> {
+        Err(String::from("this extension takes no webview messages"))
+    }
+
     fn open(&mut self, _path: &Path) -> Result<Tables, String> {
         Err(String::from(NO_TABLES))
     }
@@ -478,6 +516,8 @@ fn answer(
     let failed = |why| (FAILED, why);
     let result = match method {
         INITIALIZE => json!(Initialized { protocol: VERSION }),
+        WEBVIEWS_OPEN => json!(source.open_webview(&read(params)?).map_err(failed)?),
+        WEBVIEWS_MESSAGE => json!(source.webview_message(&read(params)?).map_err(failed)?),
         TABLES_OPEN => {
             let ask: OpenTables = read(params)?;
             json!(source.open(&ask.path).map_err(failed)?)
@@ -544,6 +584,39 @@ fn read<T: DeserializeOwned>(params: &Value) -> Result<T, (i64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panels_get_only_a_name_an_instance_and_opt_in_json() {
+        struct Panel;
+        impl FileSource for Panel {
+            fn open_webview(&mut self, ask: &OpenWebview) -> Result<Webview, String> {
+                Ok(Webview {
+                    html: format!("<p>{}/{}</p>", ask.panel, ask.instance),
+                })
+            }
+
+            fn webview_message(&mut self, ask: &WebviewMessage) -> Result<WebviewReply, String> {
+                Ok(WebviewReply {
+                    body: json!([ask.panel, ask.instance, ask.body]),
+                })
+            }
+        }
+        let open = json!({"panel":"board", "instance":"one"});
+        let post = json!({"panel":"board", "instance":"two","body":{"x":1}});
+        let mut panel = Panel;
+        assert_eq!(
+            answer("webviews/open", &open, &mut panel).unwrap(),
+            json!({"html":"<p>board/one</p>"})
+        );
+        assert_eq!(
+            answer("webviews/message", &post, &mut panel).unwrap(),
+            json!({"body":["board","two",{"x":1}]})
+        );
+        assert!(answer("webviews/open", &json!({"panel":"name"}), &mut panel).is_err());
+        assert!(answer("webviews/message", &open, &mut panel).is_err());
+        assert!(answer("webviews/open", &open, &mut OneTable).is_err());
+        assert!(answer("webviews/message", &post, &mut OneTable).is_err());
+    }
 
     struct OneTable;
 

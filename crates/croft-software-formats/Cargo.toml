@@ -68,3 +68,7 @@ test = true
 [[example]]
 name = "spreadsheet_tables"
 test = true
+
+[[example]]
+name = "build_monitor"
+test = true

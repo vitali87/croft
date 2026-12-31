@@ -910,9 +910,12 @@ Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords a
 
 Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with Ladybird on the machine running Croft. Put `tg` on PATH or set `CROFT_TG` to its full path. Use the Croft app, Kitty, or an iTerm2 graphics terminal. Nothing starts until you open a preview. Press F5 to refresh, F12 to inspect the page, or Escape to return to the source. Close the tab to stop its renderer.
 
+* `Cmd+K` `F4` or `Ctrl+K` `F4` — Open an extension webview.
 * `Cmd+K` `F7` or `Ctrl+K` `F7` — Show interactive output from the selected notebook cell.
 * `Cmd+K` `F5` or `Ctrl+K` `F5` — Preview an interactive file in a split.
 * `Cmd+K` `F9` or `Ctrl+K` `F9` — Browse Storybook components.
+
+With **Extensions: Open Webview**, choose an enabled extension's panel. Review the program path, JavaScript and network access, and any request for messaging. Approval applies only to that tab. See [extension webviews](EXTENSIONS.md#extension-webviews) for a runnable sample.
 
 Run **Preview: Open Interactive File** on HTML or SVG to see animation, canvas and WebGL in an editor split. Review the trust prompt before running active content. The preview follows your unsaved edits and keeps the file on disk untouched. Direct scripts, stylesheets and images in the same directory or its subdirectories can be included. Press F5 after changing an asset. For module graphs and routing, start your development server and press `p` in PORTS.
 

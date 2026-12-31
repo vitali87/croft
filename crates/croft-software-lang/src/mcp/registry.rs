@@ -250,6 +250,40 @@ impl ContributedViewer {
     }
 }
 
+/// One explicitly opened panel. Keep the exact manifest behind a picker row
+/// even when two installed extensions contribute the same panel name.
+#[derive(Clone)]
+pub struct ContributedWebview {
+    pub manifest: std::sync::Arc<ExtensionManifest>,
+    pub manifest_sha256: String,
+    pub panel: manifest::WebviewDecl,
+}
+
+/// Enumerate enabled panels without loading or starting the programs.
+pub fn webviews_in_dir(config_dir: &Path, disabled: &BTreeSet<String>) -> Vec<ContributedWebview> {
+    let mut rows = Vec::new();
+    for source in all_sources_in_dir(config_dir) {
+        let Ok(manifest) = manifest::parse_shared(&source) else {
+            continue;
+        };
+        let Some(runtime) = &manifest.runtime else {
+            continue;
+        };
+        if disabled.contains(&manifest.id) || runtime.webviews.is_empty() {
+            continue;
+        }
+        let sha = crate::net::sha256_hex(source.as_bytes());
+        for panel in &runtime.webviews {
+            rows.push(ContributedWebview {
+                manifest: manifest.clone(),
+                manifest_sha256: sha.clone(),
+                panel: panel.clone(),
+            });
+        }
+    }
+    rows
+}
+
 /// Palette command id for a viewer: `viewer:<extension id>/<viewer id>`.
 pub const VIEWER_COMMAND_PREFIX: &str = "viewer:";
 
@@ -445,6 +479,15 @@ pub fn all_it_runs_in_dir(config_dir: &Path, sha256: &str, store: &Path) -> Vec<
         line(&program, args, v.provision.as_ref())
     });
     let mut all: Vec<String> = servers.chain(viewers).collect();
+    // A program may supply only webviews, with no file viewer.
+    if m.runtime.as_ref().is_some_and(|r| !r.webviews.is_empty())
+        && let Ok(path) = crate::ext_payload::place(store, &m, sha256)
+    {
+        let display = crate::paths::abbreviate_home(&path);
+        if !all.contains(&display) {
+            all.push(display);
+        }
+    }
     // A program that shows files in several ways is one program.
     all.dedup();
     all
@@ -613,6 +656,36 @@ server = "fetch"
 tool = "fetch"
 prompt = "URL"
 "#;
+
+    #[test]
+    fn webviews_follow_manifest_identity_and_disabled_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let ext = config.join("extensions/metrics");
+        std::fs::create_dir_all(&ext).unwrap();
+        let manifest = "id='metrics'\nname='Metrics'\nversion='1.0'\napi_version=2\n[runtime]\nprogram='run'\n[[runtime.webviews]]\nid='summary'\ntitle='Summary'\n[[runtime.webviews]]\nid='details'\ntitle='Details'\nmessages=true\n";
+        let sha = crate::net::sha256_hex(manifest.as_bytes());
+        std::fs::write(ext.join("extension.toml"), manifest).unwrap();
+        let found = webviews_in_dir(config, &BTreeSet::new());
+        let rows: Vec<_> = found
+            .iter()
+            .filter(|v| v.manifest.id == "metrics")
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].manifest_sha256, sha);
+        assert_eq!(rows[0].panel.id, "summary");
+        assert!(!rows[0].panel.messages);
+        assert!(rows[1].panel.messages);
+        let disabled = BTreeSet::from(["metrics".to_string()]);
+        assert!(
+            !webviews_in_dir(config, &disabled)
+                .iter()
+                .any(|v| v.manifest.id == "metrics")
+        );
+        let runs = all_it_runs_in_dir(config, &sha, &config.join("store"));
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].ends_with("/run"));
+    }
 
     fn sources() -> Vec<String> {
         vec![FETCH.to_string()]

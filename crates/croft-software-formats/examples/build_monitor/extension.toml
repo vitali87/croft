@@ -1,0 +1,12 @@
+id = "build-monitor"
+name = "Build Monitor"
+version = "0.1.0"
+api_version = 2
+
+[runtime]
+program = "bin/build_monitor"
+
+[[runtime.webviews]]
+id = "history"
+title = "Build history"
+messages = true

@@ -5,6 +5,7 @@ pub(super) mod check;
 mod dialogs;
 mod documents;
 mod messages;
+mod panel;
 mod plot;
 mod storybook;
 mod tools;
@@ -145,6 +146,7 @@ pub(super) struct WebPreview {
     location: Option<url::Url>,
     render: documents::Render,
     plot: Option<plot::Plot>,
+    panel: Option<panel::Panel>,
     loading: bool,
     zoom: u16,
     back: Option<bool>,
@@ -301,6 +303,10 @@ impl App {
             return;
         };
         let document = matches!(p.source, Source::Document(_));
+        if p.panel.is_some() && self.editor.tab_id != id {
+            self.status = "Focus the webview to change its address".into();
+            return;
+        }
         p.source = Source::Browser(url.clone());
         p.location = Some(url);
         if (document || p.tx.is_none()) && self.editor.tab_id == id {
@@ -434,6 +440,17 @@ impl App {
             }
             changed |= p.tools.poll(&mut self.status);
             changed |= p.poll(tab, activity, &mut self.status);
+            match p.poll_panel() {
+                Ok(update) => changed |= update,
+                Err(why) => {
+                    if p.tx.is_some() {
+                        self.status = format!("Webview: {why}");
+                    }
+                    tab.show_live_frame(self.status.clone(), Vec::new(), (0, 0));
+                    changed = true;
+                    return false;
+                }
+            }
             if let Some(question) = p.pending_question.take() {
                 questions.push((p.tab_id, question));
             }
@@ -766,7 +783,9 @@ impl WebPreview {
                     continue;
                 }
                 Ok(Update::Console(event)) => {
-                    self.tools.log(event);
+                    if !self.panel.as_mut().is_some_and(|p| p.receive(&event)) {
+                        self.tools.log(event);
+                    }
                     continue;
                 }
                 Ok(Update::Selection(text)) => {
@@ -775,6 +794,9 @@ impl WebPreview {
                 }
                 Ok(Update::Page(page)) => {
                     if let Some(address) = page.get("url") {
+                        if let Some(panel) = &mut self.panel {
+                            panel.page(address);
+                        }
                         self.selection.clear();
                         self.location = reported_address(address);
                     }
@@ -862,6 +884,7 @@ impl WebPreview {
             location,
             render: documents::Render::new(),
             plot: None,
+            panel: None,
             loading: false,
             back: None,
             forward: None,

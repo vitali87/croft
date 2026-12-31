@@ -58,6 +58,11 @@ pub enum InputPurpose {
         revision: u64,
         excerpt: std::sync::Arc<str>,
     },
+    /// Allow one panel of this precise extension installation to run.
+    ExtensionWebview {
+        key: String,
+        approval: String,
+    },
     /// The loopback Storybook whose component index the user wants.
     Storybook,
     /// An explicit user navigation. None creates a separate browser tab.

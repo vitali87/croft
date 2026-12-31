@@ -119,6 +119,10 @@ impl App {
                 self.run_command(crate::command_registry::Command::NavigatorVisualize);
                 true
             }
+            KeyCode::F(4) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::OpenExtensionWebview);
+                true
+            }
             // Cmd+K N in the editor: leave a sticky note on this line (#367).
             // In a terminal the same chord keeps its meaning (below).
             KeyCode::Char(c)

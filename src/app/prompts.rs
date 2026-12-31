@@ -451,6 +451,10 @@ impl App {
             } => {
                 self.submit_visualization(language, tab_id, revision, &excerpt, &value);
             }
+            InputPurpose::ExtensionWebview { key, approval } => {
+                self.close_input_prompt();
+                self.approve_extension_webview(&key, &approval);
+            }
             InputPurpose::Storybook => {
                 self.close_input_prompt();
                 self.list_stories(&value);
@@ -1103,6 +1107,7 @@ impl App {
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
             ListPurpose::NavigatorVisualizations => self.choose_visualization(&row.id),
+            ListPurpose::ExtensionWebview => self.ask_extension_webview(&row.id),
             ListPurpose::Storybook => self.open_story(&row.id),
             ListPurpose::WebMenu { id } => self.answer_page_menu(id, row.id.parse().ok()),
             ListPurpose::ServerQuestion => {

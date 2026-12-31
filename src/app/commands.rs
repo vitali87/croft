@@ -1549,6 +1549,7 @@ impl App {
             Cmd::PreviewInteractiveFile => self.interactive_file(),
             Cmd::PreviewStorybook => self.choose_storybook(),
             Cmd::NavigatorVisualize => self.visualize_navigator(),
+            Cmd::OpenExtensionWebview => self.choose_extension_webview(),
             Cmd::ToggleMarkdownPreview => self.toggle_markdown_preview(),
             Cmd::OpenMarkdownPreviewToSide => self.open_markdown_preview_to_side(),
             // Cmd+Enter's run from any terminal (#843): the same confirm popup.

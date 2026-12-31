@@ -288,6 +288,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Create a read-only Navigator visualization or review a fenced reply",
                 handler: "",
             },
+            ShortcutEntry {
+                keys: "Cmd+K F4",
+                description: "Open an extension webview",
+                handler: "",
+            },
             WORKSPACE_SYMBOL_ENTRY,
             ShortcutEntry {
                 keys: "Cmd+K Cmd+O",

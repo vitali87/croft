@@ -50,6 +50,9 @@ const MAX_CODE_BYTES: usize = 1024 * 1024;
 /// The longest document croft lays out: that happens on the UI thread.
 const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum encoded JSON value crossing a webview bridge, in either direction.
+pub const MAX_WEBVIEW_MESSAGE: usize = 8192;
+
 /// How often a waiting request looks whether it is still wanted.
 const WANTED_EVERY: Duration = Duration::from_millis(50);
 
@@ -236,10 +239,84 @@ impl Program {
     }
 
     /// This program for reading code: see [`CodeReader`].
-    pub fn for_code(mut self) -> Self {
+    pub fn for_code(self) -> Self {
+        self.for_interaction()
+    }
+
+    /// Use the shorter deadline for code and interactive webviews.
+    pub fn for_interaction(mut self) -> Self {
         self.timeout = CODE_TIMEOUT;
         self.brief = true;
         self
+    }
+
+    fn panel(&self, id: &str) -> Result<&crate::ext_manifest::WebviewDecl, String> {
+        self.manifest
+            .runtime
+            .as_ref()
+            .and_then(|r| r.webviews.iter().find(|v| v.id == id))
+            .ok_or_else(|| String::from("unknown webview"))
+    }
+
+    // A reply may have been in flight when an installation was replaced.
+    // Error strings are returned to the page too, so the same byte cap applies.
+    fn ask_panel<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        request: impl Serialize,
+        unwanted: &AtomicBool,
+    ) -> Result<T, String> {
+        let answer = self.ask(method, request, unwanted);
+        if self.approved().is_err() {
+            return Err(String::from(
+                "Extension was replaced or removed. Open the panel again",
+            ));
+        }
+        answer.map_err(|why| {
+            if why.len() > MAX_WEBVIEW_MESSAGE
+                || json!(&why).to_string().len() > MAX_WEBVIEW_MESSAGE
+            {
+                return String::from("webview error too large");
+            }
+            why
+        })
+    }
+
+    /// Open a named panel without disclosing the current file or selection.
+    pub fn open_webview(
+        &self,
+        ask: &ext_proto::OpenWebview,
+        unwanted: &AtomicBool,
+    ) -> Result<String, String> {
+        self.panel(&ask.panel)?;
+        let view: ext_proto::Webview = self.ask_panel(ext_proto::WEBVIEWS_OPEN, ask, unwanted)?;
+        if view.html.is_empty()
+            || view.html.len() > MAX_DOCUMENT_BYTES
+            || view.html.trim().is_empty()
+        {
+            return Err(String::from("expected nonempty HTML up to 4 MiB"));
+        }
+        Ok(view.html)
+    }
+
+    /// Exchange one bounded JSON value with a panel that opts in to messaging.
+    pub fn webview_message(
+        &self,
+        ask: &ext_proto::WebviewMessage,
+        unwanted: &AtomicBool,
+    ) -> Result<serde_json::Value, String> {
+        if !self.panel(&ask.panel)?.messages {
+            return Err(String::from("this webview takes no messages"));
+        }
+        if ask.body.to_string().len() > MAX_WEBVIEW_MESSAGE {
+            return Err(String::from("webview message too large"));
+        }
+        let reply: ext_proto::WebviewReply =
+            self.ask_panel(ext_proto::WEBVIEWS_MESSAGE, ask, unwanted)?;
+        if reply.body.to_string().len() > MAX_WEBVIEW_MESSAGE {
+            return Err(String::from("webview reply too large"));
+        }
+        Ok(reply.body)
     }
 
     /// Have the file at `path` with `ask.cells` changed written to `ask.to`,
@@ -636,6 +713,85 @@ mod tests {
         format!(
             "read -r _\necho '{{\"id\":1,\"result\":{{\"protocol\":2}}}}'\nn=1\nwhile read -r line; do n=$((n+1)); {each}; done\n"
         )
+    }
+
+    #[test]
+    fn webview_calls_stay_on_declared_panels_and_bound_both_sides() {
+        use crate::ext_proto::{OpenWebview, WebviewMessage};
+        let store = tempfile::tempdir().unwrap();
+        let source = r#"id = "board"
+name = "Board"
+version = "1.0"
+api_version = 2
+[runtime]
+program = "run"
+[[runtime.webviews]]
+id = "summary"
+title = "Summary"
+[[runtime.webviews]]
+id = "detail"
+title = "Detail"
+messages = true
+"#;
+        let script = answering(
+            r#"case "$line" in
+          *webviews/open*summary*) result='{"html":"<b>works</b>"}' ;;
+          *webviews/open*) result='{"html":" "}' ;;
+          *webviews/message*refusal*) printf '{"id":%s,"error":{"code":-32000,"message":"%09000d"}}\n' "$n" 0; continue ;;
+          *webviews/message*huge*) result=$(printf '{"body":"%09000d"}' 1) ;;
+          *webviews/message*replace*) echo other > "$(dirname "$0")/.croft-payload"; result='{"body":"late reply"}' ;;
+          *webviews/message*detail*) result='{"body":{"ok":true}}' ;;
+          *) exit 1 ;;
+        esac; echo "{\"id\":$n,\"result\":$result}""#,
+        );
+        let m = crate::ext_manifest::parse(source).unwrap();
+        let sha = crate::net::sha256_hex(source.as_bytes());
+        let (payload, bytes) =
+            ext_payload::payload_for_test(&[("run", format!("#!/bin/sh\n{script}").as_bytes())]);
+        ext_payload::install(store.path(), &m, source.as_bytes(), &payload, &bytes)
+            .unwrap()
+            .keep();
+        let approval = ext_payload::approval(store.path(), "board", &sha);
+        let program = Programs::new(store.path().into())
+            .of(&m, &sha, approval)
+            .for_interaction();
+        assert_eq!(program.patience(), Some(CODE_TIMEOUT));
+        let open = |panel: &str| {
+            program.open_webview(
+                &OpenWebview {
+                    panel: panel.into(),
+                    instance: "tab".into(),
+                },
+                &WANTED,
+            )
+        };
+        let post = |panel: &str, body| {
+            program.webview_message(
+                &WebviewMessage {
+                    panel: panel.into(),
+                    instance: "tab".into(),
+                    body,
+                },
+                &WANTED,
+            )
+        };
+        assert!(post("detail", json!("refusal")).unwrap_err().len() <= MAX_WEBVIEW_MESSAGE);
+        assert!(open("unknown").is_err());
+        assert!(post("summary", json!({})).unwrap_err().contains("messages"));
+        assert_eq!(open("summary").unwrap(), "<b>works</b>");
+        assert!(open("detail").unwrap_err().contains("HTML"));
+        assert!(
+            post("detail", json!("x".repeat(9000)))
+                .unwrap_err()
+                .contains("large")
+        );
+        assert!(post("detail", json!("huge")).unwrap_err().contains("large"));
+        assert_eq!(post("detail", json!({"a":1})).unwrap(), json!({"ok":true}));
+        assert!(
+            post("detail", json!("replace"))
+                .unwrap_err()
+                .contains("replaced")
+        );
     }
 
     static WANTED: AtomicBool = AtomicBool::new(false);
