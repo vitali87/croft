@@ -974,21 +974,6 @@ commands! {
         title: "Editor: Toggle Inlay Hints",
         hint: "",
     }
-    NotebookInteractive {
-        id: "notebook_interactive",
-        title: "Notebook: Show Interactive Cell Output",
-        hint: "",
-    }
-    PreviewInteractiveFile {
-        id: "preview_interactive_file",
-        title: "Preview: Open Interactive File",
-        hint: "",
-    }
-    PreviewStorybook {
-        id: "preview_storybook",
-        title: "Preview: Browse Storybook Components",
-        hint: "",
-    }
     ToggleMarkdownPreview {
         id: "toggle_markdown_preview",
         title: "Markdown: Toggle Preview",
@@ -3146,6 +3131,21 @@ commands! {
         id: "browser_snapshot",
         title: "Browser: Save Snapshot as PNG",
         hint: "Cmd+K F10",
+    }
+    NotebookInteractive {
+        id: "notebook_interactive",
+        title: "Notebook: Show Interactive Cell Output",
+        hint: "",
+    }
+    PreviewInteractiveFile {
+        id: "preview_interactive_file",
+        title: "Preview: Open Interactive File",
+        hint: "",
+    }
+    PreviewStorybook {
+        id: "preview_storybook",
+        title: "Preview: Browse Storybook Components",
+        hint: "",
     }
 }
 

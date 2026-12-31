@@ -539,6 +539,9 @@
 536 | BrowserInspect | browser_inspect | Browser: Toggle Page Inspector |  | F12 | F12 |
 537 | BrowserConsole | browser_console | Browser: Show Console |  | Cmd+K F12 | Ctrl+K F12 |
 538 | BrowserSnapshot | browser_snapshot | Browser: Save Snapshot as PNG |  | Cmd+K F10 | Ctrl+K F10 |
+539 | NotebookInteractive | notebook_interactive | Notebook: Show Interactive Cell Output |  |  |  |
+540 | PreviewInteractiveFile | preview_interactive_file | Preview: Open Interactive File |  |  |  |
+541 | PreviewStorybook | preview_storybook | Preview: Browse Storybook Components |  |  |  |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar
