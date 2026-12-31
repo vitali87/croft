@@ -602,9 +602,10 @@ impl WebPreview {
         let cell = |at: u16, start, extent: u16| {
             f64::from(at.saturating_sub(start).min(extent.saturating_sub(1))) + 0.5
         };
+        let area = self.surface();
         (
-            cell(m.column, self.area.x, self.area.width),
-            cell(m.row, self.area.y, self.area.height),
+            cell(m.column, area.x, area.width),
+            cell(m.row, area.y, area.height),
         )
     }
 
