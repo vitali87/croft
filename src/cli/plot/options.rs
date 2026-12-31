@@ -10,8 +10,13 @@ pub(super) fn build(args: &PlotArgs, input: &str) -> Result<Value> {
     if kind == "echarts" {
         return crate::view_ipc::chart_option(input.as_bytes());
     }
-    let mut data = crate::plot::parse_bounded(input, args.x.as_deref(), &args.y, 1_000_000)
+    let data = crate::plot::parse_bounded(input, args.x.as_deref(), &args.y, 1_000_000)
         .map_err(anyhow::Error::msg)?;
+    from_data(args, data)
+}
+
+pub(super) fn from_data(args: &PlotArgs, mut data: Dataset) -> Result<Value> {
+    let kind = args.kind.as_str();
     ensure!(
         !data.is_empty() && !data.series.is_empty(),
         "No data to plot"

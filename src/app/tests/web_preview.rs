@@ -1303,11 +1303,22 @@ fn a_story_keeps_its_component_across_a_dynamic_server_restart() {
 }
 
 fn plot_request(app: &mut App) -> (std::os::unix::net::UnixStream, crate::view_ipc::ViewReply) {
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
     let (mut producer, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    producer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     writeln!(producer, "{}", serde_json::json!({"path":[],"plot":true})).unwrap();
     let (reply, _) =
         app.answer_view_client(server, std::time::Instant::now() + Duration::from_secs(1));
+    // Like connect_plot, consume the handshake before writing samples.
+    // Dropping a Unix socket with unread bytes resets its peer on Linux.
+    let mut ack = String::new();
+    BufReader::new(&producer).read_line(&mut ack).unwrap();
+    assert_eq!(
+        serde_json::from_str::<crate::view_ipc::ViewReply>(&ack).unwrap(),
+        reply
+    );
     (producer, reply)
 }
 

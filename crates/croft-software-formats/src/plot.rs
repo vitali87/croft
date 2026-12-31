@@ -223,6 +223,72 @@ fn detect_delim(lines: &[&str]) -> Delim {
     best
 }
 
+/// A live window can lose its header and every populated cell in a
+/// column. Keep the initial schema separate from the rotating samples.
+#[derive(Default)]
+pub struct LiveColumns {
+    delimiter: Option<Delim>,
+    headers: Vec<String>,
+    series: Vec<usize>,
+    label: Option<usize>,
+}
+
+impl LiveColumns {
+    /// Delay only a possible header. Numeric samples and JSON are ready
+    /// immediately, including when the producer leaves the pipe open.
+    pub fn needs_lookahead(first: &str) -> bool {
+        !first.trim_start().starts_with('{')
+            && split_line(first, detect_delim(&[first]))
+                .iter()
+                .any(|f| !f.is_empty() && parse_number(f).is_none())
+    }
+
+    /// A mixed row such as "Jan,10" is data, but "time,2020" followed
+    /// by "1,10" names columns. Use the same transition as the static
+    /// parser, plus explicit names and all-text headers for sparse data.
+    pub fn take_header(&mut self, first: &str, next: &str, x: Option<&str>, y: &[String]) -> bool {
+        let delim = detect_delim(&[first, next]);
+        let fields = split_line(first, delim);
+        let named = x
+            .into_iter()
+            .chain(y.iter().map(String::as_str))
+            .any(|name| {
+                name.trim().parse::<usize>().is_err()
+                    && fields.iter().any(|f| f.eq_ignore_ascii_case(name.trim()))
+            });
+        if named
+            || fields.iter().all(|f| parse_number(f).is_none())
+            || header_transition(&fields, &split_line(next, delim))
+        {
+            self.delimiter = Some(delim);
+            self.headers = fields;
+            return true;
+        }
+        false
+    }
+
+    /// Parse a bounded window using the first window's column order.
+    pub fn parse(
+        &mut self,
+        input: &str,
+        x: Option<&str>,
+        y: &[String],
+        max_cells: usize,
+    ) -> Result<Dataset, String> {
+        parse_table(input, x, y, max_cells, Some(self))
+    }
+}
+
+fn header_transition(first: &[String], next: &[String]) -> bool {
+    first
+        .iter()
+        .any(|f| !f.is_empty() && parse_number(f).is_none())
+        && next
+            .iter()
+            .zip(first)
+            .any(|(v, h)| parse_number(v).is_some() && parse_number(h).is_none())
+}
+
 /// Parse stdin's text into a dataset. `x` names (or 0-based indexes) the
 /// label column; `y` names the series columns, in order. Errors name what
 /// was expected, since a bad pipe should say so rather than draw a blank.
@@ -239,9 +305,19 @@ pub fn parse_bounded(
     y: &[String],
     max_cells: usize,
 ) -> Result<Dataset, String> {
+    parse_table(input, x, y, max_cells, None)
+}
+
+fn parse_table(
+    input: &str,
+    x: Option<&str>,
+    y: &[String],
+    max_cells: usize,
+    live: Option<&mut LiveColumns>,
+) -> Result<Dataset, String> {
     let lines: Vec<&str> = input
         .lines()
-        .map(str::trim_end)
+        .map(|l| if live.is_some() { l } else { l.trim_end() })
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
         .collect();
     let Some(first) = lines.first() else {
@@ -263,7 +339,8 @@ pub fn parse_bounded(
 
     // JSON lines: one flat object per line.
     let (headers, rows): (Vec<String>, Vec<Vec<String>>) = if first.trim_start().starts_with('{') {
-        let mut headers: Vec<String> = Vec::new();
+        let mut headers = live.as_ref().map(|c| c.headers.clone()).unwrap_or_default();
+        check_width(headers.len())?;
         let mut rows: Vec<Vec<String>> = Vec::new();
         for l in &lines {
             let v: serde_json::Value =
@@ -294,25 +371,27 @@ pub fn parse_bounded(
         }
         (headers, rows)
     } else {
-        let delim = detect_delim(&lines);
+        let delim = live
+            .as_ref()
+            .and_then(|c| c.delimiter)
+            .unwrap_or_else(|| detect_delim(&lines));
         let mut rows: Vec<Vec<String>> = lines.iter().map(|l| split_line(l, delim)).collect();
-        let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let width = rows
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .max(live.as_ref().map_or(0, |c| c.headers.len()));
         check_width(width)?;
         for r in &mut rows {
             r.resize(width, String::new());
         }
-        // A header is a first row with at least one non-numeric field
-        // while the row after it is all numbers where the header is not.
-        let first_row = rows[0].clone();
-        let has_header = rows.len() > 1
-            && first_row
-                .iter()
-                .any(|f| !f.is_empty() && parse_number(f).is_none())
-            && rows[1]
-                .iter()
-                .zip(&first_row)
-                .any(|(v, h)| parse_number(v).is_some() && parse_number(h).is_none());
-        if has_header {
+        if let Some(state) = live.as_ref().filter(|s| !s.headers.is_empty()) {
+            let mut headers = state.headers.clone();
+            headers.resize_with(width, String::new);
+            (headers, rows)
+        } else if live.is_none() && rows.len() > 1 && header_transition(&rows[0], &rows[1]) {
+            let first_row = rows[0].clone();
             rows.remove(0);
             (first_row, rows)
         } else {
@@ -358,30 +437,56 @@ pub fn parse_bounded(
                 .all(|r| parse_number(&r[i]).is_some())
     };
 
-    let x_col = match x {
-        Some(name) => Some(column(name)?),
-        None => (0..headers.len()).find(|&i| !empty(i) && !numeric(i)),
+    let established = live.as_ref().filter(|s| !s.series.is_empty());
+    let x_col = if let Some(schema) = established {
+        schema.label
+    } else if let Some(name) = x {
+        Some(column(name)?)
+    } else {
+        (0..headers.len()).find(|&i| !empty(i) && !numeric(i))
     };
-    let y_cols: Vec<usize> = if y.is_empty() {
+    // Unlike a trailing delimiter, a named empty live field may contain
+    // measurements in the next sample. Keep its place with a null gap.
+    let live_field = |i: usize| {
+        live.as_ref().is_some_and(|s| {
+            !headers[i].is_empty() && (!s.headers.is_empty() || first.trim_start().starts_with('{'))
+        }) && empty(i)
+    };
+    let y_cols: Vec<usize> = if let Some(schema) = established {
+        schema.series.clone()
+    } else if y.is_empty() {
         (0..headers.len())
-            .filter(|&i| Some(i) != x_col && numeric(i))
+            .filter(|&i| Some(i) != x_col && (numeric(i) || live_field(i)))
             .collect()
     } else {
-        let cols = y.iter().map(|n| column(n)).collect::<Result<Vec<_>, _>>()?;
-        if let Some(&bad) = cols.iter().find(|&&i| !numeric(i)) {
-            return Err(format!(
-                "column {:?} is not numeric; the input has: {}",
-                headers[bad],
-                headers.join(", ")
-            ));
-        }
-        cols
+        y.iter().map(|n| column(n)).collect::<Result<Vec<_>, _>>()?
     };
+    if (established.is_some() || !y.is_empty())
+        && let Some(&bad) = y_cols
+            .iter()
+            .find(|&&i| !(numeric(i) || live.is_some() && empty(i)))
+    {
+        return Err(format!(
+            "column {:?} is not numeric; the input has: {}",
+            headers[bad],
+            headers.join(", ")
+        ));
+    }
     if y_cols.is_empty() {
         return Err(format!(
             "no numeric column to plot; the input has: {}",
             headers.join(", ")
         ));
+    }
+    if let Some(state) = live
+        && state.series.is_empty()
+    {
+        state.headers.clone_from(&headers);
+        state.series.clone_from(&y_cols);
+        state.label = x_col;
+        if !first.trim_start().starts_with('{') && state.delimiter.is_none() {
+            state.delimiter = Some(detect_delim(&lines));
+        }
     }
     let series = y_cols
         .iter()

@@ -2847,3 +2847,94 @@ fn interactive_plot_rejects_malformed_series_and_sparse_expansion() {
         assert!(output.stdout.is_empty());
     }
 }
+
+#[test]
+fn interactive_plot_preserves_tsv_positions_and_ignores_indented_comments() {
+    let data = chart_options(
+        &["--live", "--x", "time", "--y", "api"],
+        "  # latency\r\ntime\tapi\tweb\r\n\t8\t6\r\nnow\t5\t\r\n",
+    );
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[1]["xAxis"]["data"], serde_json::json!(["", "now"]));
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([8., 5.]));
+}
+
+#[test]
+fn interactive_plot_live_headers_may_include_numbers_and_never_rotate_out() {
+    let data = chart_options(
+        &["--live", "--x", "time", "--window", "1"],
+        "time,2020,2021\n1,5,6\n2,7,8\n",
+    );
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[0]["series"][0]["name"], "2020");
+    assert_eq!(data[1]["series"][1]["data"], serde_json::json!([8.]));
+    let data = chart_options(&["--live", "--window", "1"], "name,year\nJan,1\nFeb,2\n");
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[1]["series"][0]["name"], "year");
+    let raw = chart_options(&["--live"], "Jan,10\nFeb,20\n");
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[1]["series"][0]["data"], serde_json::json!([10., 20.]));
+    assert_eq!(
+        chart_options(&["--live"], "only,42\n")[0]["series"][0]["data"],
+        serde_json::json!([42.])
+    );
+}
+
+#[test]
+fn interactive_plot_live_missing_samples_keep_their_column_without_accepting_text() {
+    let args = ["--live", "--x", "time", "--y", "value", "--window", "1"];
+    for input in [
+        "time,value\na,\nb,8\nc,\nd,12",
+        "{\"time\":\"a\",\"value\":null}\n{\"time\":\"b\",\"value\":8}\n{\"time\":\"c\"}\n{\"time\":\"d\",\"value\":12}\n",
+    ] {
+        let data = chart_options(&args, input);
+        assert_eq!(data.len(), 4);
+        for (frame, expected) in data.iter().zip([None, Some(8.), None, Some(12.)]) {
+            assert_eq!(frame["series"][0]["name"], "value");
+            assert_eq!(frame["series"][0]["data"], serde_json::json!([expected]));
+        }
+    }
+    let data = chart_options(&["--live", "--window", "1"], "time,value\na,8\nb,\nc,3\n");
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([null]));
+    assert_eq!(data[2]["series"][0]["data"], serde_json::json!([3.]));
+    for input in [
+        "time,value\na,8\nb,broken\n",
+        "time,other\na,5\n",
+        "{\"time\":\"a\",\"value\":8}\n{invalid}\n",
+    ] {
+        Command::cargo_bin("croft")
+            .unwrap()
+            .args(["plot", "--print-option"])
+            .args(args)
+            .write_stdin(input.as_bytes().to_vec())
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn interactive_plot_sparse_first_row_preserves_the_header_delimiter_and_series() {
+    let data = chart_options(
+        &["--live", "--window", "1", "--x", "time", "--y", "value"],
+        "time,value\nJan\nFeb,10\n",
+    );
+    assert_eq!(data[0]["series"][0]["data"], serde_json::json!([null]));
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([10.]));
+    for samples in [
+        "time,api,web\na,,\nb,4,\nc,,9\n",
+        "{\"time\":\"a\",\"api\":null,\"web\":null}\n{\"time\":\"b\",\"api\":4}\n{\"time\":\"c\",\"web\":9}\n",
+    ] {
+        let frames = chart_options(&["--live", "--window", "1", "--x", "time"], samples);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1]["series"][0]["data"], serde_json::json!([4.]));
+        assert_eq!(frames[2]["series"][0]["data"], serde_json::json!([null]));
+        assert_eq!(frames[2]["series"][1]["data"], serde_json::json!([9.]));
+    }
+    // An auto-detected column containing real text is still not a numeric series.
+    let mixed = chart_options(
+        &["--live", "--x", "time"],
+        "time,name,value\n1,blue,9\n2,red,10\n",
+    );
+    assert_eq!(mixed[0]["series"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed[0]["series"][0]["name"], "value");
+}

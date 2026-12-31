@@ -1,6 +1,7 @@
 //! A single chart destination per invocation. Piped data in an integrated
 //! terminal belongs in the host's split, outside it TGK owns the terminal.
 use super::{PlotArgs, options};
+use crate::plot::LiveColumns;
 use crate::view_ipc::{self, MAX_CHART_BYTES};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -15,6 +16,7 @@ pub(super) fn render(args: &PlotArgs) -> Result<()> {
     let mut out = None;
     if args.live {
         let mut window = Window::default();
+        let mut candidate: Option<String> = None;
         loop {
             let mut line = String::new();
             let limit = if args.kind == "echarts" {
@@ -24,23 +26,34 @@ pub(super) fn render(args: &PlotArgs) -> Result<()> {
             };
             let read = input.by_ref().take(limit as u64 + 2).read_line(&mut line)?;
             if read == 0 {
+                if let Some(first) = candidate {
+                    emit(args, &mut out, window.push(args, &first)?)?;
+                }
                 break;
             }
             ensure!(
                 line.trim_end_matches('\n').len() <= limit,
                 "Live plot row exceeds {limit} bytes"
             );
-            let row = line.trim();
-            if row.is_empty() || row.starts_with('#') {
+            let row = line.trim_end_matches(['\r', '\n']);
+            if row.trim().is_empty() || row.trim_start().starts_with('#') {
                 continue;
             }
             let option = if args.kind == "echarts" {
                 options::build(args, row)?
             } else {
-                let Some(option) = window.push(args, row)? else {
+                if let Some(first) = candidate.take() {
+                    if !window
+                        .columns
+                        .take_header(&first, row, args.x.as_deref(), &args.y)
+                    {
+                        emit(args, &mut out, window.push(args, &first)?)?;
+                    }
+                } else if window.rows.is_empty() && LiveColumns::needs_lookahead(row) {
+                    candidate = Some(row.to_owned());
                     continue;
-                };
-                option
+                }
+                window.push(args, row)?
             };
             emit(args, &mut out, option)?;
         }
@@ -60,24 +73,13 @@ pub(super) fn render(args: &PlotArgs) -> Result<()> {
 
 #[derive(Default)]
 struct Window {
-    header: String,
+    columns: LiveColumns,
     rows: VecDeque<String>,
     bytes: usize,
 }
 
 impl Window {
-    fn push(&mut self, args: &PlotArgs, row: &str) -> Result<Option<Value>> {
-        // The parser needs a numeric second row to recognize a header.
-        // Keep that first row outside the sliding data window.
-        if self.rows.is_empty()
-            && self.header.is_empty()
-            && !row.starts_with('{')
-            && crate::plot::parse(row, None, &[]).is_err()
-        {
-            self.header = format!("{row}\n");
-            self.bytes = self.header.len();
-            return Ok(None);
-        }
+    fn push(&mut self, args: &PlotArgs, row: &str) -> Result<Value> {
         if self.rows.len() == usize::from(args.window)
             && let Some(old) = self.rows.pop_front()
         {
@@ -90,11 +92,14 @@ impl Window {
         );
         self.rows.push_back(format!("{row}\n"));
         let mut data = String::with_capacity(self.bytes);
-        data.push_str(&self.header);
         for item in &self.rows {
             data.push_str(item);
         }
-        options::build(args, &data).map(Some)
+        let data = self
+            .columns
+            .parse(&data, args.x.as_deref(), &args.y, 1_000_000)
+            .map_err(anyhow::Error::msg)?;
+        options::from_data(args, data)
     }
 }
 
