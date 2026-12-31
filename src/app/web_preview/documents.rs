@@ -43,9 +43,11 @@ enum Kind {
     Image,
 }
 
+type Build = Job<Result<(Kind, Value)>>;
+
 #[derive(Default)]
 pub(super) struct Render {
-    job: Option<(u64, Job<Result<(Kind, Value)>>)>,
+    job: Option<(u64, Build)>,
     debounce: Option<(u64, Instant)>,
     pub(super) refresh: bool,
 }
