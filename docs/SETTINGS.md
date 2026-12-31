@@ -799,23 +799,23 @@ User config only: a cloned repo cannot turn the warning off.
 
 ## Mouse pointer shape names
 
-In a terminal that answers the OSC 22 launch query, croft draws an I-beam over
-text, a double arrow over the seams that resize a split, and an arrow
-elsewhere. Terminals disagree on what the shapes are called, so the names are
-a setting:
+In kitty, Ghostty and any terminal that answers the OSC 22 launch query, croft
+draws an I-beam over text, a hand over a navigator's comment box, a double
+arrow over the seams that resize a split, and an arrow elsewhere. Terminals
+disagree on what the shapes are called, so the names are a setting:
 
 ```json
 {
-  "pointer_shape_names": "x11"
+  "pointer_shape_names": "css"
 }
 ```
 
-`"x11"` (the default) asks by X11 cursor-font name (`xterm`, `left_ptr`,
-`sb_h_double_arrow`, `sb_v_double_arrow`), as xterm's original proposal does.
-`"css"` asks by the CSS cursor names of [kitty's pointer-shapes
+`"css"` (the default) asks by the CSS cursor names of [kitty's pointer-shapes
 specification](https://sw.kovidgoyal.net/kitty/pointer-shapes/) (`text`,
-`default`, `ew-resize`, `ns-resize`). User config only. Takes effect without a
-restart.
+`default`, `pointer`, `ew-resize`, `ns-resize`), the only ones Ghostty knows.
+`"x11"` asks by X11 cursor-font name (`xterm`, `left_ptr`, `hand2`,
+`sb_h_double_arrow`, `sb_v_double_arrow`), as xterm's original proposal does.
+User config only. Takes effect without a restart.
 
 ## Notification sinks
 

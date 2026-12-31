@@ -10,12 +10,12 @@
 //! Two naming schemes exist for the shape and croft speaks both, chosen by the
 //! `pointer_shape_names` setting ([`PointerShapeNames`]):
 //!
-//! - `x11` (the default): X11 cursor-font names (`xterm` is `XC_xterm`,
-//!   `left_ptr` is `XC_left_ptr`), the names xterm's original proposal uses,
-//!   which a terminal resolves through its cursor theme.
-//! - `css`: the CSS `cursor` names (`text`, `default`, `ew-resize`,
-//!   `ns-resize`) of kitty's pointer-shapes specification, whose names are
-//!   limited to `a-z0-9_-` and do not include the X11 ones.
+//! - `css` (the default): the CSS `cursor` names (`text`, `default`,
+//!   `ew-resize`, `ns-resize`) of kitty's pointer-shapes specification. The
+//!   launch query asks for one of them, and they are all Ghostty knows.
+//! - `x11`: X11 cursor-font names (`xterm` is `XC_xterm`, `left_ptr` is
+//!   `XC_left_ptr`), the names xterm's original proposal uses, which a
+//!   terminal may also accept.
 //!
 //! References: <https://sw.kovidgoyal.net/kitty/pointer-shapes/>,
 //! <https://vtdn.dev/docs/osc/osc22/>, <https://docs.otty.sh/vt/osc/osc-22>.
@@ -23,7 +23,8 @@
 //! Support is asked for once at launch with `OSC 22 ; ?pointer ST`. In
 //! kitty's protocol a query answers `OSC 22 ; 1 ST` when the name is supported
 //! and `OSC 22 ; 0 ST` when it is not; a terminal that has never heard of the
-//! sequence says nothing. croft only sets a shape after a `1`.
+//! sequence says nothing. croft only sets a shape after a `1`, or in kitty and
+//! Ghostty, which it knows by their environment and does not ask.
 
 use serde::{Deserialize, Serialize};
 
@@ -33,10 +34,10 @@ use serde::{Deserialize, Serialize};
 pub enum PointerShapeNames {
     /// X11 cursor-font names: `left_ptr`, `xterm`, `sb_h_double_arrow`,
     /// `sb_v_double_arrow`.
-    #[default]
     X11,
     /// CSS cursor names (kitty's specification): `default`, `text`,
     /// `ew-resize`, `ns-resize`.
+    #[default]
     Css,
 }
 
@@ -79,6 +80,10 @@ impl PointerShape {
         format!("\x1b]22;{}\x1b\\", self.name(names)).into_bytes()
     }
 }
+
+/// `OSC 22 ; ST`: give the pointer back to the terminal, which picks its own
+/// shape again.
+pub const RESET_SEQUENCE: &[u8] = b"\x1b]22;\x1b\\";
 
 /// `OSC 22 ; ?pointer ST`: ask whether the terminal has the `pointer` shape.
 pub const QUERY_SEQUENCE: &[u8] = b"\x1b]22;?pointer\x1b\\";
@@ -163,10 +168,10 @@ mod tests {
     }
 
     #[test]
-    fn the_names_setting_parses_and_defaults_to_x11() {
-        let c: PointerShapeNames = serde_json::from_str("\"css\"").unwrap();
-        assert_eq!(c, PointerShapeNames::Css);
-        assert_eq!(PointerShapeNames::default(), PointerShapeNames::X11);
+    fn the_names_setting_parses_and_defaults_to_css() {
+        let c: PointerShapeNames = serde_json::from_str("\"x11\"").unwrap();
+        assert_eq!(c, PointerShapeNames::X11);
+        assert_eq!(PointerShapeNames::default(), PointerShapeNames::Css);
     }
 
     #[test]

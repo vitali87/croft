@@ -1714,8 +1714,6 @@ pub struct App {
     /// Where the mouse pointer last was, for re-deciding its shape after a
     /// redraw that moved things under it with no mouse event (`Ctrl+J`).
     pointer_pos: Option<(u16, u16)>,
-    /// Where the mouse pointer last was, for re-deciding its shape after a
-    /// redraw that moved things under it with no mouse event (`Ctrl+J`).
     /// The tab a tab-strip mouse binding was clicked on (#1427), set only
     /// for that dispatch and taken by `run_command` as it starts, so only
     /// the directly bound command sees it: a command it runs in turn (an
@@ -6495,12 +6493,9 @@ pub fn run(
         use std::io::Write;
         let mut out = stdout();
         out.write_all(&set_title_seq("")).ok();
-        // Hand the pointer back as the arrow it was before croft.
+        // Give the pointer back: an arrow set here would stay over the shell.
         if app.pointer_shapes {
-            out.write_all(
-                &crate::pointer_shape::PointerShape::Arrow.set_sequence(app.pointer_shape_names),
-            )
-            .ok();
+            out.write_all(crate::pointer_shape::RESET_SEQUENCE).ok();
         }
         // Revert the host terminal's default colors (OSC 110/111, plus the
         // iTerm2 sRGB override where present) so the user's shell after

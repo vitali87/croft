@@ -760,8 +760,8 @@ pub struct Prefs {
     #[serde(default)]
     pub terminal_multiline_paste_warning: MultilinePasteWarning,
     /// Which names the mouse pointer's shapes are asked for by (OSC 22):
-    /// `x11` (the default; `xterm`, `left_ptr`, ...) or `css` (kitty's
-    /// specification: `text`, `default`, `ew-resize`, ...). User layers
+    /// `css` (the default; kitty's specification: `text`, `default`,
+    /// `ew-resize`, ...) or `x11` (`xterm`, `left_ptr`, ...). User layers
     /// only.
     #[serde(default)]
     pub pointer_shape_names: crate::pointer_shape::PointerShapeNames,

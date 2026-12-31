@@ -679,6 +679,7 @@ fn client_ui_teardown_end_notes_and_mismatch_banner() {
         ("\x1b[?1004l", "focus reports"),
         ("\x1b[<1u", "kitty keyboard flags"),
         ("\x1b[?25h", "cursor visibility"),
+        ("\x1b]22;\x1b\\", "pointer shape"),
     ] {
         assert!(seq.contains(mode), "teardown must reset {what}: {seq:?}");
     }
