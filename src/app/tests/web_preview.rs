@@ -855,3 +855,128 @@ fn navigated_pages_never_keep_the_previous_origin_in_their_header_or_questions()
         }
     }
 }
+
+fn document_app(tmp: &Path, file: &str, text: &str) -> App {
+    crate::proc::stand_in_script(tmp, "tg", RECORD);
+    let path = tmp.join(file);
+    std::fs::write(&path, text).unwrap();
+    let mut app = App::new(tmp.into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+    draw(&mut app, 150, 45);
+    app
+}
+
+fn preview_command(app: &mut App, id: &str) {
+    let cmd = crate::widgets::command_palette::Command::from_id(id)
+        .unwrap_or_else(|| panic!("missing command {id}"));
+    app.run_command(cmd);
+}
+
+fn confirm_preview(app: &mut App) {
+    draw(app, 150, 45);
+    assert!(
+        app.input_prompt.as_ref().is_some_and(|p| p.confirm),
+        "{}",
+        app.status
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+}
+
+fn wait_open(app: &mut App, tmp: &Path, number: usize) -> Value {
+    crate::test_budget::await_spawned(Duration::from_secs(3), "TGK open request", || {
+        app.poll_web_preview();
+        draw(app, 150, 45);
+        requests(tmp).iter().filter(|r| r["op"] == "open").count() >= number
+    });
+    requests(tmp)
+        .iter()
+        .filter(|r| r["op"] == "open")
+        .nth(number - 1)
+        .unwrap()["spec"]
+        .clone()
+}
+
+fn rich_notebook() -> String {
+    serde_json::json!({"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[
+        {"cell_type":"code","id":"plot","execution_count":1,"source":["plot()"],"metadata":{},"outputs":[
+          {"output_type":"display_data","data":{"application/vnd.echarts+json":{"series":[{"type":"bar","data":[1,4,2]}]}},"metadata":{}}
+        ]},
+        {"cell_type":"code","id":"ui","execution_count":2,"source":["ui()"],"metadata":{},"outputs":[
+          {"output_type":"display_data","data":{"text/html":["<strong>","Active</strong>"],"text/plain":"ignored fallback"},"metadata":{}},
+          {"output_type":"display_data","data":{"application/javascript":"element.innerText = 'live';"},"metadata":{}},
+          {"output_type":"stream","name":"stdout","text":"<script>plain text</script>"}
+        ]}
+    ]}).to_string()
+}
+
+#[test]
+fn notebook_previews_only_the_approved_cell_and_follows_its_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "report.ipynb", &rich_notebook());
+    assert!(requests(tmp.path()).is_empty());
+    app.notebook_select_cell(1);
+    let source = app.editor.tab_id;
+    preview_command(&mut app, "notebook_interactive");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.poll_web_preview();
+    assert!(requests(tmp.path()).is_empty() && !app.editor_layout.is_split());
+    preview_command(&mut app, "notebook_interactive");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    let html = spec["html"].as_str().unwrap();
+    assert!(html.contains("<strong>Active</strong>") && html.contains("element.innerText"));
+    assert!(!html.contains("ignored fallback") && !html.contains("<script>plain text"));
+    assert!(!html.contains("\"type\":\"bar\""));
+    let view = app.editor.tab_id;
+    app.focus_editor_group(true);
+    assert_eq!(app.editor.tab_id, source);
+    app.editor.lines = vec![rich_notebook().replace("Active", "Updated")];
+    app.editor.edit_seq += 1;
+    let updated = wait_open(&mut app, tmp.path(), 2);
+    assert!(updated["html"].as_str().unwrap().contains("Updated"));
+    assert_eq!(app.editor.tab_id, source);
+    app.focus_editor_group(false);
+    assert_eq!(app.editor.tab_id, view);
+}
+
+#[test]
+fn notebook_charts_are_typed_specs_and_a_changed_cell_cannot_inherit_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "report.ipynb", &rich_notebook());
+    preview_command(&mut app, "notebook_interactive");
+    app.editor.edit_seq += 1;
+    confirm_preview(&mut app);
+    assert!(
+        !app.editor_layout.is_split() && app.status.contains("changed"),
+        "{}",
+        app.status
+    );
+    preview_command(&mut app, "notebook_interactive");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    assert_eq!(spec["chart"]["series"][0]["type"], "bar");
+    assert!(spec.get("feed").is_none() && spec.get("url").is_none());
+    app.focus_editor_group(true);
+    app.editor.lines = vec![rich_notebook().replace("\"id\":\"plot\"", "\"id\":\"other\"")];
+    app.editor.edit_seq += 1;
+    crate::test_budget::await_spawned(
+        Duration::from_secs(2),
+        "refuse unrelated replacement",
+        || {
+            app.poll_web_preview();
+            app.status.contains("cell") && app.status.contains("removed")
+        },
+    );
+    assert_eq!(
+        requests(tmp.path())
+            .iter()
+            .filter(|r| r["op"] == "open")
+            .count(),
+        1
+    );
+}

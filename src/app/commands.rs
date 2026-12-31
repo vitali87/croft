@@ -1545,6 +1545,7 @@ impl App {
             Cmd::BrowserInspect => self.inspect_browser(),
             Cmd::BrowserConsole => self.show_browser_console(),
             Cmd::BrowserSnapshot => self.prompt_browser_snapshot(),
+            Cmd::NotebookInteractive => self.interactive_cell(),
             Cmd::ToggleMarkdownPreview => self.toggle_markdown_preview(),
             Cmd::OpenMarkdownPreviewToSide => self.open_markdown_preview_to_side(),
             // Cmd+Enter's run from any terminal (#843): the same confirm popup.

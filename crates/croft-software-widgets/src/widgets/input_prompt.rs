@@ -44,6 +44,13 @@ pub enum InputPurpose {
     WebDialog {
         id: u64,
     },
+    /// Approval covers this source revision, never a different tab or cell.
+    TrustPreview {
+        tab_id: u64,
+        revision: u64,
+        path: std::path::PathBuf,
+        cell: Option<usize>,
+    },
     /// An explicit user navigation. None creates a separate browser tab.
     BrowserAddress {
         tab_id: Option<u64>,

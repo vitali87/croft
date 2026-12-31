@@ -196,6 +196,8 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── welcome_screen.rs the welcome page (logo picture and its bake, wordmark, Start list, release-note card, Loch layout) and the guided tour
     ├── web_preview.rs   PORTS and browser views on the session host. Each scratch tab owns its navigation state, input, geometry and optional renderer. The active views follow complete socket snapshots and keep their identity across editor group moves.
     ├── web_preview/
+    │   ├── documents.rs   binds a trusted document to its source tab, builds its contents off the UI thread and drops stale results
+    │   ├── documents/     notebook MIME bundles and user-installed browser libraries
     │   ├── dialogs.rs   page prompts and enabled menu choices, answered once by request id
     │   ├── tools.rs     per-tab, bounded console history and explicit PNG snapshots
     │   ├── inspector.js DOM picker and Resource Timing panel run inside the page on F12

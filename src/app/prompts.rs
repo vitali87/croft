@@ -434,6 +434,15 @@ impl App {
                 self.close_input_prompt();
                 self.save_browser_snapshot(tab_id, &value);
             }
+            InputPurpose::TrustPreview {
+                tab_id,
+                revision,
+                path,
+                cell,
+            } => {
+                self.close_input_prompt();
+                self.approve_preview(tab_id, revision, path, cell);
+            }
             InputPurpose::BrowserAddress { tab_id } => {
                 self.close_input_prompt();
                 self.navigate_browser(tab_id, &value);

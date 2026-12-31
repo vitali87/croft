@@ -974,6 +974,11 @@ commands! {
         title: "Editor: Toggle Inlay Hints",
         hint: "",
     }
+    NotebookInteractive {
+        id: "notebook_interactive",
+        title: "Notebook: Show Interactive Cell Output",
+        hint: "",
+    }
     ToggleMarkdownPreview {
         id: "toggle_markdown_preview",
         title: "Markdown: Toggle Preview",
