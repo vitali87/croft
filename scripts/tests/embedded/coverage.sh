@@ -15,10 +15,10 @@ python3 -m coverage combine "$scratch"
 python3 -m coverage report
 python3 -m coverage xml -o "$out/python.xml"
 
-node --experimental-test-coverage --test-coverage-include='crates/**' \
+node --experimental-test-coverage --test-coverage-include='crates/**' --test-coverage-include='src/app/web_preview/**' \
     --test-reporter=spec --test-reporter-destination=stdout \
     --test-reporter=lcov --test-reporter-destination="$out/web.lcov" \
-    --test scripts/tests/web_term_test.js "$suite/browser_test.cjs"
+    --test scripts/tests/web_term_test.js "$suite/browser_test.cjs" "$suite"/preview_*.cjs
 
 pager=crates/croft-software-ts-pack/src
 python3 "$suite/pager_vectors.py" "$scratch"
