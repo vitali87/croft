@@ -1,4 +1,4 @@
-function installPanel(marker, limit) {
+function installPanel(marker, limit, writeMessage) {
     "use strict";
     // Queue in the page. At most one request per tab is in the host at once.
     const write = console.info.bind(console);
@@ -8,7 +8,7 @@ function installPanel(marker, limit) {
         const item = queue[0];
         if (!item) return;
         item.timer = setTimeout(() => reply(item.id, false, 'Webview request timed out'), 15000);
-        write(marker + '[' + item.id + ',' + item.text + ']');
+        writeMessage(write, marker, '[' + item.id + ',' + item.text + ']');
     }
     function reply(id, ok, body) {
         const item = queue[0];

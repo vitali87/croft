@@ -7,6 +7,8 @@ const path = require('node:path');
 const filename = path.resolve(__dirname, '../../../src/app/web_preview/panel.js');
 const marker = 'croft-panel-local:';
 const source = fs.readFileSync(filename, 'utf8');
+const sender = path.resolve(path.dirname(filename), 'messages.js');
+const writeMessage = vm.runInNewContext('(' + fs.readFileSync(sender, 'utf8') + ')', {}, {filename:sender});
 
 test('parsing a bridge does not install it on an ordinary page', () => {
   const context = {window:{}};
@@ -15,7 +17,7 @@ test('parsing a bridge does not install it on an ordinary page', () => {
   assert.equal(typeof context.installPanel, 'function');
 });
 
-function page() {
+function page(limit = 48) {
   const sent = [];
   const timers = new Set();
   const window = {};
@@ -25,7 +27,7 @@ function page() {
     window, location, TextEncoder, console: {info:s => sent.push(s)},
     setTimeout(fn) { timers.add(fn); return fn; },
     clearTimeout(fn) { timers.delete(fn); }
-  })(marker, 48);
+  })(marker, limit, writeMessage);
   const post = value => window.croft.postMessage(value);
   return {window, location, sent, post, timers};
 }
@@ -86,4 +88,26 @@ test('fragment navigation keeps panel messages active only on the approved docum
     await assert.rejects(post(819), /navigat/);
   }
   assert.deepEqual(sent, [marker + '[1,818]']);
+});
+
+test('an 8 KiB Unicode message reaches the host in full and still counts as one call', async () => {
+  const {window, sent, post} = page(8192);
+  const text = 'x🌙'.repeat(1638);
+  assert.equal(Buffer.byteLength(JSON.stringify(text)), 8192);
+  const first = post(text);
+  await assert.rejects(post(text + 'x'), /large/);
+  const next = post(820);
+  assert.ok(sent.length > 1);
+  const parts = sent.map((line, i) => {
+    const prefix = marker + (i === sent.length - 1 ? '=' : '+') + i + ':';
+    assert.ok(line.length <= 1024 && line.startsWith(prefix));
+    assert.equal(Buffer.from(line).toString(), line);
+    return line.slice(prefix.length);
+  });
+  assert.deepEqual(JSON.parse(parts.join('')), [1, text]);
+  window[marker](1, true, text);
+  assert.equal(await first, text);
+  assert.equal(sent.at(-1), marker + '[2,820]');
+  window[marker](2, true, true);
+  assert.equal(await next, true);
 });

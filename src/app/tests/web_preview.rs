@@ -1993,7 +1993,12 @@ fn extension_webview_ignores_duplicate_requests_and_stops_on_navigation() {
                 marker=$(printf '%s' "$request" | sed -n 's/.*\(croft-panel-[a-f0-9]*:\).*/\1/p')
                 echo '{"event":"page","view":"preview","url":"about:srcdoc"}'
                 echo '{"event":"page","view":"preview","url":"about:srcdoc#runs/818"}'
-                echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[1,7]\"}" ;;
+                # A missing part must not run a different operation, consume the
+                # sequence number, or block a complete message that follows.
+                echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker+0:[1,\"}"
+                echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker=2:99]\"}"
+                echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker+0:[1,\"}"
+                echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker=1:7]\"}" ;;
             *'"op":"navigate"'*)
                 if [ -z "$sent" ]; then
                     sent=yes

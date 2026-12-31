@@ -108,6 +108,7 @@ impl App {
             },
             messages: v.panel.messages,
             marker: String::new(),
+            incoming: messages::Message::default(),
             sequence: 0,
             active: false,
             stopped: false,
@@ -141,6 +142,7 @@ pub(super) struct Panel {
     request: OpenWebview,
     messages: bool,
     marker: String,
+    incoming: messages::Message,
     sequence: u64,
     active: bool,
     stopped: bool,
@@ -213,8 +215,8 @@ impl Panel {
             && self.active
             && !self.stopped
             && self.job.is_none()
-            && raw.len() <= MAX_WEBVIEW_MESSAGE + 24
-            && let Ok((seq, body)) = serde_json::from_str::<(u64, Value)>(raw)
+            && let Ok(Some(payload)) = self.incoming.push(raw, MAX_WEBVIEW_MESSAGE + 24)
+            && let Ok((seq, body)) = serde_json::from_str::<(u64, Value)>(&payload)
             && seq > self.sequence
             && seq < (1 << 53)
         {
@@ -230,8 +232,9 @@ impl Panel {
             return html;
         }
         let script = include_str!("panel.js");
+        let sender = messages::SENDER;
         format!(
-            r#"<!doctype html><meta charset="utf-8"><script>({script})("{}",{MAX_WEBVIEW_MESSAGE})</script>{html}"#,
+            r#"<!doctype html><meta charset="utf-8"><script>({script})("{}",{MAX_WEBVIEW_MESSAGE},{sender})</script>{html}"#,
             self.marker
         )
     }
@@ -265,6 +268,7 @@ impl WebPreview {
             doc.spec = None;
             panel.active = false;
             panel.sequence = 0;
+            panel.incoming = messages::Message::default();
             panel.request.instance = crate::paths::random_hex_nonce();
             panel.marker = format!("croft-panel-{}:", crate::paths::random_hex_nonce());
             panel.start(None)?;
