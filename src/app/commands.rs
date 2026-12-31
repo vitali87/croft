@@ -1541,6 +1541,7 @@ impl App {
             Cmd::CycleLineNumbers => self.cycle_line_numbers(),
             Cmd::ToggleInlineValues => self.toggle_inline_values(),
             Cmd::ToggleInlayHints => self.toggle_inlay_hints(),
+            Cmd::BrowserOpen => self.browser_address(None),
             Cmd::ToggleMarkdownPreview => self.toggle_markdown_preview(),
             Cmd::OpenMarkdownPreviewToSide => self.open_markdown_preview_to_side(),
             // Cmd+Enter's run from any terminal (#843): the same confirm popup.

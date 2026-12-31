@@ -43,20 +43,72 @@ impl Server {
     }
 }
 
+#[derive(Clone)]
+enum Source {
+    Port {
+        url: url::Url,
+        server: Option<Server>,
+        reuse: bool,
+    },
+    Browser(url::Url),
+}
+
+impl Source {
+    fn address(&self) -> &url::Url {
+        match self {
+            Self::Port { url, .. } | Self::Browser(url) => url,
+        }
+    }
+
+    fn spec(&self) -> Value {
+        json!({"url":self.address()})
+    }
+
+    fn title(&self) -> String {
+        match self {
+            Self::Port { url, .. } => format!(
+                "Preview {}",
+                url.port_or_known_default().unwrap_or_default()
+            ),
+            Self::Browser(url) => format!("Browser · {}", url.host_str().unwrap_or_default()),
+        }
+    }
+
+    fn reuse(&self) -> bool {
+        matches!(self, Self::Port { reuse: true, .. })
+    }
+}
+
+fn web_address(address: &str) -> Option<url::Url> {
+    if address.len() > 8192 || address.chars().any(char::is_control) {
+        return None;
+    }
+    let url = url::Url::parse(address).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
 enum Update {
     Frame {
         id: u64,
         png: Vec<u8>,
         size: (u32, u32),
-        origin: Option<String>,
     },
+    Page(Value),
     Failed(String),
 }
 
 pub(super) struct WebPreview {
     pub(super) tab_id: u64,
-    url: url::Url,
-    server: Option<Server>,
+    source: Source,
+    location: url::Url,
+    loading: bool,
+    zoom: u16,
+    back: Option<bool>,
+    forward: Option<bool>,
     area: Rect,
     activity: &'static str,
     overloaded: bool,
@@ -99,10 +151,51 @@ fn session_url(entry: &PortEntry, origin: &PortOrigin) -> Option<url::Url> {
     Some(url)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Address,
+    History(i8),
+    Refresh,
+    Stop,
+    Zoom(i16),
+}
+
+fn shortcut(key: KeyEvent) -> Option<Action> {
+    let plain = key.modifiers.is_empty();
+    let command = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META)
+        && !key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::F(6) if plain => Some(Action::Address),
+        KeyCode::Char('l' | 'L') if command => Some(Action::Address),
+        KeyCode::F(5) if plain => Some(Action::Refresh),
+        KeyCode::Char('r' | 'R') if command => Some(Action::Refresh),
+        KeyCode::Char('.') if command => Some(Action::Stop),
+        KeyCode::Left if key.modifiers == KeyModifiers::ALT => Some(Action::History(-1)),
+        KeyCode::Right if key.modifiers == KeyModifiers::ALT => Some(Action::History(1)),
+        KeyCode::Char('=' | '+') if command => Some(Action::Zoom(10)),
+        KeyCode::Char('-') if command => Some(Action::Zoom(-10)),
+        KeyCode::Char('0') if command => Some(Action::Zoom(0)),
+        _ => None,
+    }
+}
+
+pub(super) fn is_browser_shortcut(key: KeyEvent) -> bool {
+    shortcut(key).is_some()
+}
+
 impl App {
     pub(super) fn preview_selected_port(&mut self) {
+        self.open_selected_port_preview(true);
+    }
+
+    pub(super) fn open_selected_port_preview(&mut self, reuse: bool) {
         let origin = self.port_origin();
-        self.preview_port(self.ports.selected().and_then(|e| session_url(e, &origin)));
+        self.preview_port(
+            self.ports.selected().and_then(|e| session_url(e, &origin)),
+            reuse,
+        );
     }
 
     pub(super) fn preview_announced_port(&mut self, port: u16) {
@@ -111,14 +204,67 @@ impl App {
             self.ports
                 .announced_entry(port, &origin)
                 .and_then(|e| session_url(e, &origin)),
+            true,
         );
     }
 
-    fn preview_port(&mut self, url: Option<url::Url>) {
+    fn preview_port(&mut self, url: Option<url::Url>, reuse: bool) {
         let Some(url) = url else {
             self.status = "Preview needs an HTTP or HTTPS loopback port on this host".into();
             return;
         };
+        self.open_web_view(Source::Port {
+            url,
+            server: None,
+            reuse,
+        });
+        self.port_poll_cadence.request();
+    }
+
+    pub(super) fn browser_address(&mut self, tab_id: Option<u64>) {
+        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+        let current = tab_id
+            .and_then(|id| self.web_previews.iter().find(|p| p.tab_id == id))
+            .map(|p| p.location.as_str())
+            .unwrap_or("");
+        let title = if self.session.is_remote {
+            "Open address on SSH host"
+        } else {
+            "Open address"
+        };
+        self.open_input_prompt(
+            InputPrompt::new(
+                InputPurpose::BrowserAddress { tab_id },
+                title,
+                "https://example.org",
+            )
+            .with_value(current)
+            .with_hint("Enter opens a trusted HTTP or HTTPS page · Esc cancels"),
+        );
+    }
+
+    pub(super) fn navigate_browser(&mut self, tab_id: Option<u64>, address: &str) {
+        let Some(url) = web_address(address) else {
+            self.status = "Enter an HTTP or HTTPS address without credentials".into();
+            return;
+        };
+        let Some(id) = tab_id else {
+            self.open_web_view(Source::Browser(url));
+            return;
+        };
+        let Some(p) = self.web_previews.iter_mut().find(|p| p.tab_id == id) else {
+            return;
+        };
+        p.source = Source::Browser(url.clone());
+        p.location = url;
+        if p.tx.is_none() && self.editor.tab_id == id {
+            *p = WebPreview::start(&mut self.editor, p.source.clone());
+        } else {
+            p.send(json!({"op":"navigate","url":p.location}));
+        }
+    }
+
+    fn open_web_view(&mut self, source: Source) {
         if self.cell_pixel.is_none()
             || !matches!(
                 self.inline_protocol,
@@ -130,17 +276,21 @@ impl App {
             return;
         }
         // Reuse the live tab, even when the user has since switched tabs.
-        let existing = self.web_preview.as_ref().and_then(|p| {
-            (0..self.editor_layout.leaf_count()).find_map(|idx| {
-                let group = if idx == self.editor_layout.active_dfs_index() {
-                    &self.editor
-                } else {
-                    self.editor_layout.group_ref_at_dfs(idx)?
-                };
-                let at = group.iter_tabs().position(|e| e.tab_id == p.tab_id)?;
-                Some((idx, at))
-            })
-        });
+        let existing = self
+            .web_previews
+            .iter()
+            .find(|p| source.reuse() && p.source.reuse())
+            .and_then(|p| {
+                (0..self.editor_layout.leaf_count()).find_map(|idx| {
+                    let group = if idx == self.editor_layout.active_dfs_index() {
+                        &self.editor
+                    } else {
+                        self.editor_layout.group_ref_at_dfs(idx)?
+                    };
+                    let at = group.iter_tabs().position(|e| e.tab_id == p.tab_id)?;
+                    Some((idx, at))
+                })
+            });
         if let Some((idx, at)) = existing {
             if idx != self.editor_layout.active_dfs_index() {
                 let current = std::mem::take(&mut self.editor);
@@ -150,7 +300,6 @@ impl App {
         } else {
             let mut tab = Editor::new();
             tab.scratch = true;
-            tab.path = Some(PathBuf::from("Web Preview"));
             tab.lines.push(String::new());
             if self.editor_layout.is_split() {
                 self.focus_editor_group(false);
@@ -161,144 +310,73 @@ impl App {
             }
             self.editor.push_editor(tab);
         }
+        let id = self.editor.tab_id;
+        self.web_previews.retain(|p| p.tab_id != id);
+        self.editor.path = Some(PathBuf::from(source.title()));
         self.focus_pane(Pane::Editor);
-        self.web_preview = Some(WebPreview::start(&mut self.editor, url, None));
-        self.port_poll_cadence.request();
-        self.status = "Web preview · F5 reload · Esc return to code".into();
+        self.web_previews
+            .push(WebPreview::start(&mut self.editor, source));
+        self.status = "Web preview · F6 address · F5 reload · Esc return to code".into();
     }
 
     /// Called only on complete listener snapshots. Follow a replacement
     /// process, never a second web server or another pane's announcement.
     pub(super) fn follow_preview_restart(&mut self, poll: &PortPoll) -> bool {
-        let Some(p) = &mut self.web_preview else {
-            return false;
-        };
-        let Some(live) = &poll.listening else {
-            return false;
-        };
-        let Some(port) = p.url.port_or_known_default() else {
-            return false;
-        };
-        if p.url.query().is_some() || p.url.fragment().is_some() {
-            return false;
-        }
-        let Some(old) = p.server else {
-            let mut here = poll
-                .preview_servers
-                .iter()
-                .filter(|s| s.port == port && live.contains(&port));
-            if let (Some(server), None) = (here.next(), here.next()) {
-                p.server = Some(*server);
+        let mut changed = false;
+        for p in &mut self.web_previews {
+            if let Some(source) = p.replacement(poll, self.port_poll_previous.as_ref())
+                && let Some(tab) = self
+                    .editor_layout
+                    .all_groups_mut(&mut self.editor)
+                    .flat_map(|g| &mut g.editors)
+                    .find(|e| e.tab_id == p.tab_id && e.scratch && e.image.is_some())
+            {
+                tab.path = Some(PathBuf::from(source.title()));
+                *p = WebPreview::start(tab, source);
+                changed = true;
             }
-            return false;
-        };
-        let mut matches = poll
-            .preview_servers
-            .iter()
-            .filter(|s| s.shell == old.shell && s.command == old.command && live.contains(&s.port));
-        let (Some(&new), None) = (matches.next(), matches.next()) else {
-            return false;
-        };
-        if new.pid == old.pid
-            || (new.port != port
-                && (live.contains(&port)
-                    || self
-                        .port_poll_previous
-                        .as_ref()
-                        .and_then(|p| p.listening.as_ref())
-                        .is_some_and(|last| last.contains(&new.port))))
-        {
-            return false;
         }
-        let mut url = p.url.clone();
-        if url.set_port(Some(new.port)).is_err() {
-            return false;
-        }
-        let Some(tab) = self
-            .editor_layout
-            .all_groups_mut(&mut self.editor)
-            .flat_map(|g| &mut g.editors)
-            .find(|e| e.tab_id == p.tab_id && e.scratch && e.image.is_some())
-        else {
-            return false;
-        };
-        *p = WebPreview::start(tab, url, Some(new));
-        true
+        changed
     }
 
     pub(super) fn web_preview_focused(&self) -> bool {
         self.focus == Pane::Editor
             && self
-                .web_preview
-                .as_ref()
-                .is_some_and(|p| p.tab_id == self.editor.tab_id)
+                .web_previews
+                .iter()
+                .any(|p| p.tab_id == self.editor.tab_id)
     }
 
     pub(super) fn poll_web_preview(&mut self) -> bool {
-        let Some(p) = self.web_preview.as_mut() else {
-            return false;
-        };
-        let activity = if self.focus == Pane::Editor && self.editor.tab_id == p.tab_id {
-            "focused"
-        } else if self.editor.tab_id == p.tab_id
-            || (self.editor_layout.leaf_count() == 2
-                && self
-                    .editor_layout
-                    .inactive_groups()
-                    .any(|g| g.tab_id == p.tab_id))
-        {
-            "visible"
-        } else {
-            "hidden"
-        };
-        let Some(tab) = self
-            .editor_layout
-            .all_groups_mut(&mut self.editor)
-            .flat_map(|g| &mut g.editors)
-            .find(|e| e.tab_id == p.tab_id && e.scratch && e.image.is_some())
-        else {
-            // Dropping the sender closes the child's stdin and reaps it off-thread.
-            self.web_preview = None;
-            return false;
-        };
-        if p.tx.is_none() {
+        if self.web_previews.is_empty() {
             return false;
         }
-        if p.activity != activity {
-            p.activity = activity;
-            if !p.area.is_empty() {
-                p.send(json!({"op":"activity", "activity":activity}));
-            }
-        }
-        let next = if p.overloaded {
-            Ok(Update::Failed(
-                "TGK is not keeping up. Reopen from Ports".into(),
-            ))
-        } else {
-            p.rx.try_recv()
-        };
-        let error = match next {
-            Ok(Update::Frame {
-                id,
-                png,
-                size,
-                origin,
-            }) => {
-                let origin = origin.unwrap_or_else(|| p.url.origin().ascii_serialization());
-                tab.show_live_frame(format!("{origin}  ·  F5 reload  ·  Esc back"), png, size);
-                // One credit per consumed frame bounds the backlog even when the
-                // host terminal is slower than the page's animation.
-                p.send(json!({"op":"ack","frame":id,"shown":activity != "hidden","credit":true}));
-                return true;
-            }
-            Ok(Update::Failed(e)) => e,
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => "TGK stopped".into(),
-        };
-        p.tx = None;
-        self.status = format!("Web preview: {error}");
-        tab.show_live_frame(format!("F5 retry · {}", self.status), Vec::new(), (0, 0));
-        true
+        let mut changed = false;
+        let visible = [
+            self.group_on_side(0).map(|g| g.tab_id),
+            self.group_on_side(1).map(|g| g.tab_id),
+        ];
+        let focused = (self.focus == Pane::Editor).then_some(self.editor.tab_id);
+        self.web_previews.retain_mut(|p| {
+            let Some(tab) = self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| &mut g.editors)
+                .find(|e| e.tab_id == p.tab_id && e.scratch && e.image.is_some())
+            else {
+                return false;
+            };
+            let activity = if focused == Some(p.tab_id) {
+                "focused"
+            } else if visible.contains(&Some(p.tab_id)) {
+                "visible"
+            } else {
+                "hidden"
+            };
+            changed |= p.poll(tab, activity, &mut self.status);
+            true
+        });
+        changed
     }
 
     pub(super) fn web_preview_key(&mut self, key: KeyEvent) {
@@ -306,18 +384,25 @@ impl App {
             self.focus_editor_group(true);
             return;
         }
-        let Some(p) = self.web_preview.as_mut() else {
+        let Some(p) = self
+            .web_previews
+            .iter_mut()
+            .find(|p| p.tab_id == self.editor.tab_id)
+        else {
             return;
         };
+        if let Some(action) = shortcut(key) {
+            if action == Action::Address {
+                self.browser_address(Some(self.editor.tab_id));
+            } else {
+                p.act(action, &mut self.editor);
+            }
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::SUPER) {
             return;
         }
         let name = match key.code {
-            KeyCode::F(5) if p.tx.is_none() => {
-                *p = WebPreview::start(&mut self.editor, p.url.clone(), p.server);
-                return;
-            }
-            KeyCode::F(5) => return p.send(json!({"op":"reload"})),
             KeyCode::Char(c) => &c.to_string(),
             KeyCode::Tab | KeyCode::BackTab => "tab",
             KeyCode::Enter => "return",
@@ -342,16 +427,48 @@ impl App {
     }
 
     pub(super) fn web_preview_paste(&mut self, text: &str) {
-        if let Some(p) = &mut self.web_preview {
+        if let Some(p) = self
+            .web_previews
+            .iter_mut()
+            .find(|p| p.tab_id == self.editor.tab_id)
+        {
             p.send(json!({"op":"text","text":text}));
         }
     }
 
     pub(super) fn web_preview_mouse(&mut self, m: MouseEvent) -> bool {
-        let Some(p) = self.web_preview.as_ref() else {
+        let Some(p) = self.web_previews.iter().find(|p| {
+            let area = p.area;
+            (0..2).any(|s| self.group_on_side(s).is_some_and(|g| g.tab_id == p.tab_id))
+                && (p.dragging
+                    || (m.column >= area.x
+                        && m.column < area.right()
+                        && m.row >= area.y.saturating_sub(1)
+                        && m.row < area.bottom()))
+        }) else {
             return false;
         };
         let area = p.area;
+        let id = p.tab_id;
+        if !area.is_empty()
+            && m.row + 1 == area.y
+            && matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+        {
+            let action = match m.column.saturating_sub(area.x) {
+                0..=3 => Action::History(-1),
+                4..=6 => Action::History(1),
+                7..=9 if p.loading => Action::Stop,
+                7..=9 => Action::Refresh,
+                _ => Action::Address,
+            };
+            self.focus_pane(Pane::Editor);
+            if action == Action::Address {
+                self.browser_address(Some(id));
+            } else if let Some(p) = self.web_previews.iter_mut().find(|p| p.tab_id == id) {
+                p.act(action, &mut self.editor);
+            }
+            return true;
+        }
         let from_page = matches!(
             m.kind,
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
@@ -380,7 +497,7 @@ impl App {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => "wheel",
             _ => return false,
         };
-        if let Some(p) = &mut self.web_preview {
+        if let Some(p) = self.web_previews.iter_mut().find(|p| p.tab_id == id) {
             if matches!(kind, "press" | "release") {
                 p.dragging = kind == "press";
             }
@@ -400,9 +517,156 @@ impl App {
 }
 
 impl WebPreview {
-    fn start(tab: &mut Editor, url: url::Url, server: Option<Server>) -> Self {
+    fn replacement(&mut self, poll: &PortPoll, previous: Option<&PortPoll>) -> Option<Source> {
+        let Source::Port { url, server, reuse } = &mut self.source else {
+            return None;
+        };
+        let live = poll.listening.as_ref()?;
+        let port = url.port_or_known_default()?;
+        if self.location.origin() != url.origin()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let Some(old) = *server else {
+            let mut here = poll
+                .preview_servers
+                .iter()
+                .filter(|s| s.port == port && live.contains(&port));
+            if let (Some(entry), None) = (here.next(), here.next()) {
+                *server = Some(*entry);
+            }
+            return None;
+        };
+        let mut matches = poll
+            .preview_servers
+            .iter()
+            .filter(|s| s.shell == old.shell && s.command == old.command && live.contains(&s.port));
+        let (Some(&new), None) = (matches.next(), matches.next()) else {
+            return None;
+        };
+        if new.pid == old.pid
+            || (new.port != port
+                && (live.contains(&port)
+                    || previous
+                        .and_then(|p| p.listening.as_ref())
+                        .is_some_and(|last| last.contains(&new.port))))
+        {
+            return None;
+        }
+        let mut url = url.clone();
+        url.set_port(Some(new.port)).ok()?;
+        Some(Source::Port {
+            url,
+            server: Some(new),
+            reuse: *reuse,
+        })
+    }
+
+    fn header(&self) -> String {
+        // The widget pads this by one cell. Controls are three cells each.
+        let back = if self.back == Some(false) {
+            "·"
+        } else {
+            "←"
+        };
+        let forward = if self.forward == Some(false) {
+            "·"
+        } else {
+            "→"
+        };
+        let refresh = if self.loading { "×" } else { "↻" };
+        let address = &self.location[..url::Position::AfterPath];
+        format!(
+            "{back}  {forward}  {refresh}  {address}  ·  {}%  ·  F6 address",
+            self.zoom
+        )
+    }
+
+    fn poll(&mut self, tab: &mut Editor, activity: &'static str, status: &mut String) -> bool {
+        if self.tx.is_none() {
+            return false;
+        }
+        if self.activity != activity {
+            self.activity = activity;
+            if !self.area.is_empty() {
+                self.send(json!({"op":"activity", "activity":activity}));
+                self.send(json!({"op":"focus","focused":activity=="focused"}));
+            }
+        }
+        let mut changed = false;
+        for _ in 0..16 {
+            let next = if self.overloaded {
+                Ok(Update::Failed(
+                    "TGK is not keeping up. Press F5 to retry".into(),
+                ))
+            } else {
+                self.rx.try_recv()
+            };
+            let error = match next {
+                Ok(Update::Frame { id, png, size }) => {
+                    tab.show_live_frame(self.header(), png, size);
+                    self.send(
+                        json!({"op":"ack","frame":id,"shown":activity != "hidden","credit":true}),
+                    );
+                    return true;
+                }
+                Ok(Update::Page(page)) => {
+                    if let Some(url) = page["url"].as_str().and_then(web_address) {
+                        self.location = url;
+                    }
+                    if let Some(loading) = page["loading"].as_bool() {
+                        self.loading = loading;
+                    }
+                    if let Some(z) = page["zoom"].as_f64() {
+                        self.zoom = (z * 100.).round() as u16;
+                    }
+                    self.back = page["back"].as_bool().or(self.back);
+                    self.forward = page["forward"].as_bool().or(self.forward);
+                    if let Some(image) = tab.image.as_mut() {
+                        image.live_header = Some(self.header());
+                    }
+                    changed = true;
+                    continue;
+                }
+                Ok(Update::Failed(e)) => e,
+                Err(mpsc::TryRecvError::Empty) => return changed,
+                Err(mpsc::TryRecvError::Disconnected) => "TGK stopped".into(),
+            };
+            self.tx = None;
+            *status = format!("Web preview: {error}");
+            tab.show_live_frame(format!("F5 retry · {status}"), Vec::new(), (0, 0));
+            return true;
+        }
+        changed
+    }
+
+    fn act(&mut self, action: Action, tab: &mut Editor) {
+        match action {
+            Action::Address => {}
+            Action::History(delta) => self.send(json!({"op":"history","delta":delta})),
+            Action::Refresh if self.tx.is_none() => *self = Self::start(tab, self.source.clone()),
+            Action::Refresh => self.send(json!({"op":"reload"})),
+            Action::Stop => self.send(json!({"op":"stop"})),
+            Action::Zoom(delta) => {
+                self.zoom = if delta == 0 {
+                    100
+                } else {
+                    self.zoom.saturating_add_signed(delta).clamp(30, 500)
+                };
+                self.send(json!({"op":"zoom","level":f64::from(self.zoom)/100.}));
+                if let Some(image) = tab.image.as_mut() {
+                    image.live_header = Some(self.header());
+                }
+            }
+        }
+    }
+
+    fn start(tab: &mut Editor, source: Source) -> Self {
+        let location = source.address().clone();
         tab.show_live_frame(
-            format!("Opening {}…", url.origin().ascii_serialization()),
+            format!("Opening {}…", location.origin().ascii_serialization()),
             Vec::new(),
             (0, 0),
         );
@@ -419,8 +683,12 @@ impl WebPreview {
         });
         Self {
             tab_id: tab.tab_id,
-            url,
-            server,
+            source,
+            location,
+            loading: false,
+            back: None,
+            forward: None,
+            zoom: 100,
             area: Rect::default(),
             activity: "focused",
             overloaded: false,
@@ -449,7 +717,7 @@ impl WebPreview {
         let old = std::mem::replace(&mut self.area, area);
         let (cols, rows) = (area.width, area.height);
         if old.is_empty() {
-            self.send(json!({"op":"open", "spec":{"url":self.url}, "cols":cols, "rows":rows, "activity":self.activity}));
+            self.send(json!({"op":"open", "spec":self.source.spec(), "cols":cols, "rows":rows, "activity":self.activity}));
             self.send(json!({"op":"credit"}));
         } else if old.width != cols || old.height != rows {
             self.send(json!({"op":"resize", "cols":cols, "rows":rows}));
@@ -529,7 +797,6 @@ fn serve(
 fn read_events(output: impl Read, updates: &mpsc::Sender<Update>) -> Result<()> {
     let mut input = BufReader::new(output);
     let mut line = Vec::new();
-    let mut origin = None;
     loop {
         line.clear();
         let len = input.by_ref().take(MAX_LINE).read_until(b'\n', &mut line)?;
@@ -541,13 +808,8 @@ fn read_events(output: impl Read, updates: &mpsc::Sender<Update>) -> Result<()> 
         let event: Value = serde_json::from_slice(&line)?;
         match event["event"].as_str() {
             Some("page") => {
-                // Reflect navigation in the header without displaying query strings.
-                if let Some(address) = event["url"].as_str() {
-                    origin = Some(
-                        url::Url::parse(address)
-                            .map(|u| u.origin().ascii_serialization())
-                            .unwrap_or_else(|_| "Web Preview".into()),
-                    );
+                if updates.send_to_ui(Update::Page(event)).is_err() {
+                    return Ok(());
                 }
             }
             Some("error") => {
@@ -572,15 +834,7 @@ fn read_events(output: impl Read, updates: &mpsc::Sender<Update>) -> Result<()> 
                     "Invalid TGK PNG"
                 );
                 let size = crate::iterm2_inline::validate_terminal_inline_image(&png)?;
-                if updates
-                    .send_to_ui(Update::Frame {
-                        id,
-                        png,
-                        size,
-                        origin: origin.clone(),
-                    })
-                    .is_err()
-                {
+                if updates.send_to_ui(Update::Frame { id, png, size }).is_err() {
                     return Ok(());
                 }
             }

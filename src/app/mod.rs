@@ -2742,8 +2742,8 @@ pub struct App {
     /// terminal output scrape and the periodic socket poll. Rendered into the
     /// panel content when its tab is active.
     ports: crate::widgets::ports::PortsPanel,
-    /// The optional renderer belongs to one scratch tab, even if the tab moves.
-    web_preview: Option<web_preview::WebPreview>,
+    /// Each optional renderer follows its scratch tab across editor groups.
+    web_previews: Vec<web_preview::WebPreview>,
     /// The CAPTURES view: output lines collected by `capture` triggers
     /// (iTerm2's Capture Output); Enter / click jumps back to the line.
     pub captures: crate::widgets::captures::CapturesPanel,
@@ -4653,7 +4653,7 @@ impl App {
             problems: crate::widgets::problems::ProblemsPanel::new(),
             output: crate::widgets::output::OutputPanel::new(),
             ports: crate::widgets::ports::PortsPanel::new(),
-            web_preview: None,
+            web_previews: Vec::new(),
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
             port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),

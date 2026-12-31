@@ -1860,7 +1860,7 @@ impl App {
             self.sync_run_debug_if_file_changed();
         }
         if self.gesture.is_none()
-            && self.web_preview.is_some()
+            && !self.web_previews.is_empty()
             && !self.popup_open()
             && self.web_preview_mouse(m)
         {

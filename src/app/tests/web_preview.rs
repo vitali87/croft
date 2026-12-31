@@ -47,7 +47,7 @@ fn requests(tmp: &Path) -> Vec<Value> {
 fn closed(app: &mut App, tmp: &Path) {
     app.poll_web_preview();
     assert!(
-        app.web_preview.is_none(),
+        app.web_previews.is_empty(),
         "closing must disconnect the view"
     );
     crate::test_budget::await_spawned(Duration::from_secs(2), "TGK EOF", || {
@@ -139,7 +139,7 @@ fn closing_a_stalled_renderer_interrupts_a_blocked_paste() {
         .unwrap();
     app.editor.close_active();
     app.poll_web_preview();
-    assert!(app.web_preview.is_none());
+    assert!(app.web_previews.is_empty());
     crate::test_budget::await_spawned(
         Duration::from_secs(2),
         "stalled renderer to be reaped",
@@ -203,7 +203,7 @@ fn ssh_toast_previews_its_own_port_and_refuses_a_local_row() {
     app.session.is_remote = true;
     app.ports.upsert(3000, None, None, PortOrigin::Local);
     app.preview_selected_port();
-    assert!(app.web_preview.is_none());
+    assert!(app.web_previews.is_empty());
     app.ports.upsert(5173, None, None, app.port_origin());
     app.show_port_toast(5173, None);
     draw(&mut app, 150, 45);
@@ -219,4 +219,155 @@ fn ssh_toast_previews_its_own_port_and_refuses_a_local_row() {
     assert!(app.web_preview_focused());
     assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:5173"));
     assert_eq!(app.ports.forwarded_count(), 0);
+}
+
+#[test]
+fn shift_p_keeps_each_page_alive_and_returns_to_its_own_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    let first = app.editor.tab_id;
+    app.ports.upsert(8123, None, None, PortOrigin::Local);
+    app.ports.select_index(1);
+    app.set_bottom_panel_tab(BottomPanelTab::Ports);
+    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(app.web_preview_focused(), "Shift+P opens a second tab");
+    assert_ne!(app.editor.tab_id, first);
+    assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:8123"));
+    crate::test_budget::await_spawned(Duration::from_secs(2), "both browser views", || {
+        app.poll_web_preview();
+        requests(tmp.path())
+            .iter()
+            .any(|r| r["activity"] == "hidden")
+            && app
+                .editor
+                .image
+                .as_ref()
+                .is_some_and(|i| !i.bytes.is_empty())
+    });
+    assert!(!tmp.path().join("requests.closed").exists());
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.poll_web_preview();
+    assert_eq!(app.editor.tab_id, first);
+    assert!(app.web_preview_focused());
+    assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:5173"));
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+}
+
+#[test]
+fn browser_location_accepts_only_explicit_web_addresses_and_retains_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    for bad in [
+        "file:///etc/hosts",
+        "javascript:alert(1)",
+        "https://user:pw@example.com/",
+        "data:text/html,hello",
+    ] {
+        app.handle_key(key(KeyCode::Char('l'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(app.input_prompt.is_some(), "address field");
+        app.handle_paste(bad);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.input_prompt.is_none());
+        assert!(app.status.contains("HTTP"), "{}", app.status);
+    }
+    let keys = [
+        (KeyCode::F(6), KeyModifiers::NONE),
+        (KeyCode::Enter, KeyModifiers::NONE),
+        (KeyCode::Left, KeyModifiers::ALT),
+        (KeyCode::Right, KeyModifiers::ALT),
+        (KeyCode::Char('='), KeyModifiers::CONTROL),
+        (KeyCode::Char('0'), KeyModifiers::CONTROL),
+        (KeyCode::Char('-'), KeyModifiers::CONTROL),
+    ];
+    for (code, mods) in keys {
+        app.handle_key(key(code, mods)).unwrap();
+        if code == KeyCode::F(6) {
+            assert!(
+                app.input_prompt
+                    .as_ref()
+                    .is_some_and(|p| p.selected && p.value.contains("5173"))
+            );
+            app.handle_paste("https://example.org/docs?q=private");
+        }
+    }
+    assert!(!draw_screen(&mut app, 150, 45).contains("q=private"));
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    let log = requests(tmp.path());
+    let select = |op: &str, field: &str| {
+        log.iter()
+            .filter(|r| r["op"] == op)
+            .map(|r| r[field].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        select("navigate", "url"),
+        [serde_json::json!("https://example.org/docs?q=private")]
+    );
+    assert_eq!(
+        select("history", "delta"),
+        [serde_json::json!(-1), serde_json::json!(1)]
+    );
+    assert_eq!(
+        select("zoom", "level"),
+        [
+            serde_json::json!(1.1),
+            serde_json::json!(1.0),
+            serde_json::json!(0.9)
+        ]
+    );
+    assert!(!log.iter().any(|r| r["op"] == "text" || r["op"] == "key"));
+}
+
+#[test]
+fn browser_toolbar_picks_the_page_location_and_can_stop_a_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = RECORD.replace("echo '{\"event\":\"frame", r#"echo '{"event":"page","url":"https://example.org/new?q=secret","loading":true,"back":true,"forward":false}'
+                echo '{"event":"frame"#);
+    let mut app = preview_app(tmp.path(), &script);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "page state", || {
+        app.poll_web_preview();
+        app.editor
+            .image
+            .as_ref()
+            .is_some_and(|i| !i.bytes.is_empty())
+    });
+    let screen = draw_screen(&mut app, 150, 45);
+    assert!(screen.contains("example.org/new") && !screen.contains("secret"));
+    let frame = app.editor_image_payload(1).unwrap().1;
+    let (x, y) = (frame.cell_x, frame.cell_y - 1);
+    left_click(&mut app, x + 8, y);
+    left_click(&mut app, x + 17, y);
+    let prompt = app.input_prompt.as_ref().expect("editable address");
+    assert_eq!(prompt.value, "https://example.org/new?q=secret");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(requests(tmp.path()).iter().any(|r| r["op"] == "stop"));
+}
+
+#[test]
+fn browser_palette_requires_an_explicit_url_and_does_not_launch_on_cancel() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", RECORD);
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.cell_pixel = Some((10, 20));
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    let cmd = Command::from_id("browser_open").expect("browser palette command");
+    app.run_command(cmd);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor_layout.is_split());
+    app.run_command(cmd);
+    app.handle_paste("https://example.org/docs");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.web_preview_focused(), "{}", app.status);
+    assert!(draw_screen(&mut app, 150, 45).contains("https://example.org"));
 }

@@ -2159,6 +2159,11 @@ impl App {
             KeyCode::Esc => self.focus_pane(Pane::Editor),
             KeyCode::Enter => self.ports_open_selected(),
             KeyCode::Char('p') if key.modifiers.is_empty() => self.preview_selected_port(),
+            KeyCode::Char('P' | 'p')
+                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
+            {
+                self.open_selected_port_preview(false);
+            }
             KeyCode::Char('f') => self.ports_forward_selected(),
             KeyCode::Char('c') => self.ports_copy_selected(),
             KeyCode::Char('x') => self.ports_stop_selected(),
@@ -2294,7 +2299,7 @@ impl App {
             self.port_poll_cadence.started(now);
             if !self.port_poll_pids.is_empty() {
                 let pids = self.port_poll_pids.clone();
-                let track_preview = self.web_preview.is_some();
+                let track_preview = !self.web_previews.is_empty();
                 // A poll that cannot start is tried again on the next
                 // cadence tick.
                 let job =

@@ -36,6 +36,10 @@ pub enum CodeqlDbSource {
 /// step needs (e.g. the base ref a new branch forks from).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
+    /// An explicit user navigation. None creates a separate browser tab.
+    BrowserAddress {
+        tab_id: Option<u64>,
+    },
     /// Write the file a node of an extension's tree holds (#3095) to a folder,
     /// the typed value, as `name`.
     ExtractNode {

@@ -974,6 +974,12 @@ commands! {
         title: "Editor: Toggle Inlay Hints",
         hint: "",
     }
+    /// Start a new browser from the palette without taking a global editor chord.
+    BrowserOpen {
+        id: "browser_open",
+        title: "Browser: Open Address in Split",
+        hint: "",
+    }
     ToggleMarkdownPreview {
         id: "toggle_markdown_preview",
         title: "Markdown: Toggle Preview",

@@ -1789,9 +1789,9 @@ impl App {
             .saturating_sub(tab_strip + 2 * border + header);
         let tab_id = self.group_on_side(side).map(|group| group.tab_id);
         let live = self
-            .web_preview
-            .as_mut()
-            .filter(|p| Some(p.tab_id) == tab_id);
+            .web_previews
+            .iter_mut()
+            .find(|p| Some(p.tab_id) == tab_id);
         let is_live = live.is_some();
         if let Some(preview) = live {
             preview.place(Rect::new(cell_x, cell_y, cell_w, cell_h));

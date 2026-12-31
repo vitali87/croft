@@ -667,7 +667,7 @@ fn web_preview_follows_only_a_matching_restart_without_stealing_focus() {
     app.collapse_split_if_empty();
     app.poll_web_preview();
     observe(&mut app, vec![old], true);
-    assert!(app.web_preview.is_none(), "a closed tab must stay closed");
+    assert!(app.web_previews.is_empty(), "a closed tab must stay closed");
 }
 
 #[test]
@@ -700,7 +700,7 @@ fn web_preview_toast_targets_the_announced_local_port_and_reuses_the_tab() {
         .collect();
     assert_eq!(label.trim(), "Preview in split");
     assert!(
-        app.web_preview.is_none(),
+        app.web_previews.is_empty(),
         "a banner alone never opens a page"
     );
     left_click(&mut app, button.x + 1, button.y);
@@ -814,7 +814,7 @@ fn web_preview_routes_input_resizes_and_closes_without_changing_the_source() {
     app.editor.close_active();
     app.collapse_split_if_empty();
     app.poll_web_preview();
-    assert!(app.web_preview.is_none());
+    assert!(app.web_previews.is_empty());
     assert_eq!(app.editor.tab_id, source);
     crate::test_budget::await_spawned(Duration::from_secs(2), "tg serve EOF", || {
         std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with("closed\n"))
@@ -858,7 +858,7 @@ fn web_preview_requires_local_loopback_and_an_image_host() {
         app.ports.upsert(5173, Some(url.into()), None, origin);
         app.preview_selected_port();
         assert!(
-            app.web_preview.is_none() && !app.editor_layout.is_split(),
+            app.web_previews.is_empty() && !app.editor_layout.is_split(),
             "{url}"
         );
     }
@@ -868,12 +868,12 @@ fn web_preview_requires_local_loopback_and_an_image_host() {
     app.ports.upsert(5173, None, None, PortOrigin::Local);
     app.preview_selected_port();
     assert!(app.status.contains("images"));
-    assert!(app.web_preview.is_none());
+    assert!(app.web_previews.is_empty());
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.cell_pixel = None;
     app.preview_selected_port();
     assert!(
-        app.web_preview.is_none(),
+        app.web_previews.is_empty(),
         "a host without a cell size cannot draw the preview"
     );
 }

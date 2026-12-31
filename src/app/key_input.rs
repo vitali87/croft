@@ -1410,7 +1410,8 @@ impl App {
             && matches!(self.bottom_panel_tab, BottomPanelTab::Terminal)
             && self.debug.sessions.is_empty()
             && key.modifiers.is_empty();
-        if key.code == KeyCode::F(5) && key.modifiers.is_empty() && self.web_preview_focused() {
+        if self.web_preview_focused() && !self.popup_open() && web_preview::is_browser_shortcut(key)
+        {
             self.web_preview_key(key);
             return Ok(());
         }

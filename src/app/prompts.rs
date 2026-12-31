@@ -406,6 +406,10 @@ impl App {
         };
         let purpose = prompt.purpose.clone();
         match purpose {
+            InputPurpose::BrowserAddress { tab_id } => {
+                self.close_input_prompt();
+                self.navigate_browser(tab_id, &value);
+            }
             InputPurpose::PythonInterpreterPath => {
                 self.close_input_prompt();
                 let path = self.resolve_entered_python_path(&value);
