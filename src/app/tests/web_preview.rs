@@ -1883,6 +1883,7 @@ fn extension_webview_only_bridges_the_approved_instance_and_refresh_changes_it()
             *'"op":"open"'*)
                 marker=$(printf '%s' "$request" | sed -n 's/.*\(croft-panel-[a-f0-9]*:\).*/\1/p')
                 echo '{"event":"page","view":"preview","url":"about:srcdoc"}'
+                echo '{"event":"page","view":"preview","url":"about:srcdoc#runs/818"}'
                 echo '{"event":"console","view":"preview","text":"croft-panel-wrong:[1,true]"}'
                 echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[]\"}"
                 echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[1,42]\"}" ;;"#,
@@ -1991,6 +1992,7 @@ fn extension_webview_ignores_duplicate_requests_and_stops_on_navigation() {
             *'"op":"open"'*)
                 marker=$(printf '%s' "$request" | sed -n 's/.*\(croft-panel-[a-f0-9]*:\).*/\1/p')
                 echo '{"event":"page","view":"preview","url":"about:srcdoc"}'
+                echo '{"event":"page","view":"preview","url":"about:srcdoc#runs/818"}'
                 echo "{\"event\":\"console\",\"view\":\"preview\",\"text\":\"$marker[1,7]\"}" ;;
             *'"op":"navigate"'*)
                 if [ -z "$sent" ]; then

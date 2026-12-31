@@ -74,3 +74,16 @@ test('a blocked reply times out and cannot grow the queue indefinitely', async (
   await Promise.all(requests);
   assert.equal(timers.size, 0);
 });
+
+test('fragment navigation keeps panel messages active only on the approved document', async () => {
+  const {window, sent, post, location} = page();
+  location.href = 'about:srcdoc#runs/818';
+  const response = post(818);
+  window[marker](1, true, 42);
+  assert.equal(await response, 42);
+  for (const address of ['about:srcdoc.evil#runs', 'about:srcdoc?other#runs', 'about:blank#runs']) {
+    location.href = address;
+    await assert.rejects(post(819), /navigat/);
+  }
+  assert.deepEqual(sent, [marker + '[1,818]']);
+});

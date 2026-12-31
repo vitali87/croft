@@ -194,7 +194,10 @@ impl Panel {
     }
 
     pub(super) fn page(&mut self, address: &Value) {
-        self.active = address.as_str() == Some("about:srcdoc");
+        // A fragment can change inside the approved document. Ignore only
+        // that part in the host, the page bridge and the reply script.
+        self.active =
+            address.as_str().and_then(|url| url.split('#').next()) == Some("about:srcdoc");
         if !self.active {
             self.stopped = true;
             self.job = None;
@@ -241,7 +244,7 @@ impl Panel {
         let data = json!(body.to_string());
         let receiver = json!(self.marker);
         let script = format!(
-            "void (location.href==='about:srcdoc' && window[{receiver}]?.({seq},{ok},JSON.parse({data})))"
+            "void (location.href.split('#',1)[0]==='about:srcdoc' && window[{receiver}]?.({seq},{ok},JSON.parse({data})))"
         );
         let encoded = url::form_urlencoded::byte_serialize(script.as_bytes())
             .collect::<String>()

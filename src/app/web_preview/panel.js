@@ -21,7 +21,7 @@ function installPanel(marker, limit) {
     }
     function postMessage(value) {
         return new Promise((resolve, reject) => {
-            if (location.href !== 'about:srcdoc') throw new Error('Webview navigated away');
+            if (location.href.split('#', 1)[0] !== 'about:srcdoc') throw new Error('Webview navigated away');
             if (queue.length >= 8) throw new Error('Webview busy');
             const text = JSON.stringify(value);
             if (text === undefined) throw new Error('Expected JSON');

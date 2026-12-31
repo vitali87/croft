@@ -326,7 +326,8 @@ At most eight calls can be pending per page, served in order.
 Validate input in the program, including the panel ID. Keep operations
 narrow and treat scripts imported by the page as equally able to send
 messages. Croft supplies no JavaScript API for reading files, starting
-processes or calling other extensions. Navigating away ends the panel.
+processes or calling other extensions. Fragment links such as `#history`
+keep messaging active. Navigating to a different document ends the panel.
 Closing the tab cancels pending work. Disabling the extension stops its
 panels. Opening a panel grants no permission to run its other commands.
 
