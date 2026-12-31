@@ -2930,6 +2930,7 @@ impl App {
         // torn down here; if this window had self-appointed the old root's
         // collab owner, that session goes too (a fresh activation
         // self-appoints against the new root).
+        self.clear_navigator_visuals();
         let (host, host_lock) = self.pair.rebind(&new_root);
         if let Some(_host) = host {
             self.status = String::from("Navigator unseated (workspace changed)");

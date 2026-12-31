@@ -31,7 +31,6 @@ const REQUESTS: [(&str, &str, &str); 3] = [
 pub(in crate::app) struct Visualizations {
     reply: Vec<Artifact>,
     local: Vec<Artifact>,
-    sources: Vec<u64>,
 }
 
 struct Artifact {
@@ -54,10 +53,6 @@ impl Visualizations {
         }
         self.reply = blocks;
         true
-    }
-
-    pub(in crate::app) fn is_source(&self, tab: u64) -> bool {
-        self.sources.contains(&tab)
     }
 }
 
@@ -233,20 +228,31 @@ impl App {
             self.status = "The visualization changed. Choose it again".into();
             return;
         };
-        let path =
-            self.scratch_buffer_path(&format!("Visualization-{}.{}", block.id, block.suffix));
-        if let Err(e) = self.editor.open_text_buffer(&path, &block.source) {
-            self.status = format!("Cannot show the visualization source · {e}");
-            return;
+        let existing =
+            self.web_tab_position(|tab| tab.scratch && tab.navigator_visual == Some(block.id));
+        if let Some((group, at)) = existing {
+            self.select_web_tab(group, at);
+        } else {
+            // open_text_buffer replaces a tab with a matching label. Even
+            // an unrelated unsaved file may already use this display name.
+            let label = |suffix: &str| {
+                self.scratch_buffer_path(&format!(
+                    "Visualization-{}{suffix}.{}",
+                    block.id, block.suffix
+                ))
+            };
+            let mut path = label("");
+            let mut n = 1;
+            while self.editor.find_any_tab_with_path(&path).is_some() {
+                n += 1;
+                path = label(&format!("-{n}"));
+            }
+            if let Err(e) = self.editor.open_text_buffer(&path, &block.source) {
+                self.status = format!("Cannot show the visualization source · {e}");
+                return;
+            }
+            self.editor.navigator_visual = Some(block.id);
         }
-        let tabs = &mut self.pair.visuals.sources;
-        tabs.retain(|id| {
-            self.editor_layout
-                .all_groups(&self.editor)
-                .flat_map(|g| g.iter_tabs())
-                .any(|e| e.tab_id == *id)
-        });
-        tabs.push(self.editor.tab_id);
         self.focus_pane(Pane::Editor);
         self.interactive_file();
     }

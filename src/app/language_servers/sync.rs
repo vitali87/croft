@@ -572,7 +572,7 @@ impl App {
                 // server or pass the generated draft to an existing one.
                 if tab.has_non_text_view()
                     || tab.path.is_none()
-                    || (tab.scratch && self.pair.visuals.is_source(tab.tab_id))
+                    || (tab.scratch && tab.navigator_visual.is_some())
                 {
                     return None;
                 }

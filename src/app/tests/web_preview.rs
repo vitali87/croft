@@ -1665,3 +1665,89 @@ fn navigator_visual_source_does_not_start_a_language_server_or_share_its_content
     );
     assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
 }
+
+#[test]
+fn reviewing_a_reply_again_preserves_the_edited_draft_and_real_files_with_the_same_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "notes.txt", "ready");
+    assert!(app.pair.visuals.receive("~~~html\n<h1>Original</h1>\n~~~"));
+    preview_chord(&mut app, 11);
+    let id = app.list_picker.as_ref().unwrap().rows[0].id.clone();
+    app.close_list_picker();
+    let real = dir.path().join(format!("Visualization-{id}.html"));
+    std::fs::write(&real, "on disk").unwrap();
+    app.editor.open(&real).unwrap();
+    app.editor.lines[0] = "edited project file".into();
+    app.editor.edit_seq += 1;
+    let original = app.editor.tab_id;
+    app.choose_visualization(&id);
+    let draft = app.editor.tab_id;
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.editor.lines[0] = "<h1>Mine</h1>".into();
+    app.editor.edit_seq += 1;
+    app.editor.select(0);
+    preview_chord(&mut app, 11);
+    choose_visual(&mut app, "HTML");
+    assert_eq!(app.editor.tab_id, draft);
+    assert_eq!(app.editor.lines[0], "<h1>Mine</h1>");
+    assert!(app.input_prompt.is_some());
+    assert!(
+        app.editor
+            .iter_tabs()
+            .any(|t| t.tab_id == original && t.lines[0] == "edited project file")
+    );
+    assert_eq!(std::fs::read_to_string(real).unwrap(), "on disk");
+    assert!(requests(dir.path()).is_empty());
+}
+
+#[test]
+fn a_workspace_change_keeps_generated_drafts_out_of_language_sync_and_reviewable() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "file.md",
+        "~~~html\n<strong>Review</strong>\n~~~",
+    );
+    preview_chord(&mut app, 11);
+    choose_visual(&mut app, "HTML");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    let path = app.editor.path.clone().unwrap();
+    app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
+    assert_eq!(app.editor.path.as_ref(), Some(&path));
+    app.sync_lsp();
+    assert!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&path)
+            .is_none()
+    );
+    preview_command(&mut app, "preview_interactive_file");
+    assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
+    assert!(app.web_previews.is_empty() && requests(dir.path()).is_empty());
+}
+
+#[test]
+fn a_new_workspace_does_not_inherit_pending_visualization_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "file.txt",
+        "only the original provider may see this",
+    );
+    app.choose_visualization("html");
+    assert!(app.input_prompt.is_some());
+    app.change_workspace_root(next.path().to_path_buf());
+    app.settle_workspace_load();
+    assert!(
+        app.input_prompt.is_none(),
+        "an unsent excerpt must not cross workspaces"
+    );
+    assert!(app.web_previews.is_empty());
+}

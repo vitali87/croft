@@ -108,7 +108,7 @@ impl App {
         if self.is_notebook_view() {
             return self.interactive_cell();
         }
-        let visual = self.pair.visuals.is_source(self.editor.tab_id);
+        let visual = self.editor.navigator_visual.is_some();
         let Some(path) = self
             .editor
             .path
