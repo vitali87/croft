@@ -3135,17 +3135,17 @@ commands! {
     NotebookInteractive {
         id: "notebook_interactive",
         title: "Notebook: Show Interactive Cell Output",
-        hint: "",
+        hint: "Cmd+K F7",
     }
     PreviewInteractiveFile {
         id: "preview_interactive_file",
         title: "Preview: Open Interactive File",
-        hint: "",
+        hint: "Cmd+K F5",
     }
     PreviewStorybook {
         id: "preview_storybook",
         title: "Preview: Browse Storybook Components",
-        hint: "",
+        hint: "Cmd+K F9",
     }
 }
 

@@ -268,6 +268,21 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Save the focused preview as PNG",
                 handler: "",
             },
+            ShortcutEntry {
+                keys: "Cmd+K F7",
+                description: "Show interactive output from the selected notebook cell",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F5",
+                description: "Preview an interactive file in a split",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K F9",
+                description: "Browse Storybook components",
+                handler: "",
+            },
             WORKSPACE_SYMBOL_ENTRY,
             ShortcutEntry {
                 keys: "Cmd+K Cmd+O",

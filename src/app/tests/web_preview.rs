@@ -914,6 +914,29 @@ fn rich_notebook() -> String {
 }
 
 #[test]
+fn document_chords_request_trust_and_never_auto_run_an_unapproved_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "example.html", "<button>Example</button>");
+    preview_chord(&mut app, 5);
+    assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
+    app.close_input_prompt();
+    assert!(app.web_previews.is_empty());
+    preview_chord(&mut app, 9);
+    assert_eq!(
+        app.input_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Browse Storybook on this host")
+    );
+    app.close_input_prompt();
+    preview_chord(&mut app, 7);
+    assert!(app.input_prompt.is_none());
+    assert!(app.status.contains("Jupyter"));
+    let mut app = document_app(tmp.path(), "example.ipynb", &rich_notebook());
+    preview_chord(&mut app, 7);
+    assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
+    assert!(app.web_previews.is_empty());
+}
+
+#[test]
 fn notebook_previews_only_the_approved_cell_and_follows_its_output() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = document_app(tmp.path(), "report.ipynb", &rich_notebook());

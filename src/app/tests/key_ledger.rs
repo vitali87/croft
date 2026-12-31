@@ -2008,6 +2008,8 @@ const PROOF_PLACES: &[ProofPlace] = &[
             setup: |app| notebook_at(app, 1),
         },
         commands: &[
+            Command::NotebookInteractive,
+            Command::PreviewInteractiveFile,
             Command::NotebookEditCell,
             Command::NotebookInsertCodeAbove,
             Command::NotebookInsertCodeBelow,
