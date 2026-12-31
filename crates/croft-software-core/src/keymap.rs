@@ -349,6 +349,16 @@ fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
         .mods
         .intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL);
     match key.code {
+        // Function-key sequences have no second-key aliases. Both accepted
+        // leaders own the same unmodified function keys in the router.
+        KeyCode::F(_) if key.mods.is_empty() => crate::command_registry::ALL_COMMANDS
+            .iter()
+            .copied()
+            .filter(|cmd| {
+                Shortcut::hint(cmd.keybinding_hint())
+                    .is_some_and(|s| s.leader.is_some_and(Chord::is_leader) && s.key == key)
+            })
+            .collect(),
         KeyCode::Char('n') if plain && !shifted => vec![Command::NoteAdd],
         KeyCode::Char('c') if shifted && plain => vec![Command::GitShowCommitActions],
         KeyCode::Char('s') if shifted && plain => Vec::new(),
@@ -1758,6 +1768,30 @@ mod tests {
                 [cmd],
                 "{key}"
             );
+        }
+    }
+
+    #[test]
+    fn browser_function_keys_require_an_unmodified_second_key() {
+        for (number, expected) in [
+            (6, Command::BrowserOpen),
+            (10, Command::BrowserSnapshot),
+            (12, Command::BrowserConsole),
+        ] {
+            for leader in ["cmd", "ctrl"] {
+                if leader == "ctrl" && cfg!(target_os = "macos") {
+                    continue;
+                }
+                let resolve = |modifier: &str| {
+                    builtin_commands_on(
+                        Shortcut::parse(&format!("{leader}+k {modifier}f{number}")).unwrap(),
+                    )
+                };
+                assert_eq!(resolve(""), [expected]);
+                for extra in ["shift+", "cmd+", "ctrl+", "alt+"] {
+                    assert!(resolve(extra).is_empty(), "{leader}+k {extra}f{number}");
+                }
+            }
         }
     }
 

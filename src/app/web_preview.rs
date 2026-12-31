@@ -489,6 +489,16 @@ impl App {
         }
     }
 
+    pub(super) fn end_web_preview_press(&mut self, m: MouseEvent) -> bool {
+        let Some(p) = self.web_previews.iter_mut().find(|p| p.dragging) else {
+            return false;
+        };
+        p.dragging = false;
+        let (x, y) = p.page_coords(m);
+        p.send(json!({"op":"pointer","kind":"release","button":"left","x":x,"y":y}));
+        true
+    }
+
     pub(super) fn web_preview_mouse(&mut self, m: MouseEvent) -> bool {
         let Some(p) = self.web_previews.iter().find(|p| {
             let area = p.area;
@@ -537,22 +547,19 @@ impl App {
         {
             return false;
         }
-        // TGK takes fractional cells relative to the image, not screen pixels.
-        let x = f64::from(m.column.saturating_sub(area.x).min(area.width - 1)) + 0.5;
-        let y = f64::from(m.row.saturating_sub(area.y).min(area.height - 1)) + 0.5;
+        let (x, y) = p.page_coords(m);
         let kind = match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.focus_pane(Pane::Editor);
                 "press"
             }
-            MouseEventKind::Up(MouseButton::Left) => "release",
             MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => "move",
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => "wheel",
             _ => return false,
         };
         if let Some(p) = self.web_previews.iter_mut().find(|p| p.tab_id == id) {
-            if matches!(kind, "press" | "release") {
-                p.dragging = kind == "press";
+            if kind == "press" {
+                p.dragging = true;
             }
             if kind == "wheel" {
                 let dy = if m.kind == MouseEventKind::ScrollUp {
@@ -570,6 +577,18 @@ impl App {
 }
 
 impl WebPreview {
+    // TGK takes fractional cells relative to the image, even if the tab
+    // was hidden or resized while holding the button.
+    fn page_coords(&self, m: MouseEvent) -> (f64, f64) {
+        let cell = |at: u16, start, extent: u16| {
+            f64::from(at.saturating_sub(start).min(extent.saturating_sub(1))) + 0.5
+        };
+        (
+            cell(m.column, self.area.x, self.area.width),
+            cell(m.row, self.area.y, self.area.height),
+        )
+    }
+
     fn replacement(&mut self, poll: &PortPoll, previous: Option<&PortPoll>) -> Option<Source> {
         let Source::Port { url, server, reuse } = &mut self.source else {
             return None;

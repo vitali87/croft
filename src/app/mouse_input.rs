@@ -1384,6 +1384,16 @@ impl App {
     #[cold]
     #[inline(never)]
     pub(super) fn handle_mouse_inner(&mut self, m: MouseEvent) {
+        // A page may open a modal during mousedown. Finish the original
+        // press before the modal takes the release or a new gesture starts.
+        if matches!(
+            m.kind,
+            MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Down(MouseButton::Left)
+        ) && self.end_web_preview_press(m)
+            && matches!(m.kind, MouseEventKind::Up(_))
+        {
+            return;
+        }
         // A press starts a new gesture (#2859). One still live here lost its
         // release (the button let go outside the window, or a terminal that
         // dropped it), so it ends now the way one a pop-up cut short does:

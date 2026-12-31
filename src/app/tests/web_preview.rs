@@ -112,6 +112,42 @@ fn page_drag_released_outside_the_preview_stays_with_the_page() {
 }
 
 #[test]
+fn a_popup_or_new_press_ends_the_page_press_without_stealing_a_source_drag() {
+    for popup in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = ready(tmp.path());
+        let frame = app.editor_image_payload(1).unwrap().1;
+        let (x, y) = (frame.cell_x + 3, frame.cell_y + 2);
+        left_click(&mut app, x, y);
+        if popup {
+            app.browser_address(Some(app.editor.tab_id));
+            draw(&mut app, 150, 45);
+            assert!(app.input_prompt.is_some());
+            app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+            assert!(app.input_prompt.is_some());
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap();
+        }
+        // A terminal can also drop the release entirely. Either way, the
+        // next gesture belongs to the source pane, including across the seam.
+        let source = app.editor_seams[0].pos - 5;
+        left_click(&mut app, source, y);
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x, y));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        app.web_previews.clear();
+        crate::test_budget::await_spawned(Duration::from_secs(2), "TGK EOF", || {
+            tmp.path().join("requests.closed").exists()
+        });
+        let events: Vec<_> = requests(tmp.path())
+            .into_iter()
+            .filter(|m| m["op"] == "pointer")
+            .map(|m| m["kind"].clone())
+            .collect();
+        assert_eq!(events, ["press", "release"], "popup = {popup}");
+    }
+}
+
+#[test]
 fn closing_a_stalled_renderer_interrupts_a_blocked_paste() {
     let tmp = tempfile::tempdir().unwrap();
     let started = tmp.path().join("started");
