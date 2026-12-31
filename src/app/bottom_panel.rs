@@ -1907,7 +1907,7 @@ impl App {
 
         let accent = self.theme.accent();
         let btn_bg = self.theme.button();
-        let actions: Vec<(String, PortToastAction)> = if origin_remote {
+        let mut actions: Vec<(String, PortToastAction)> = if origin_remote {
             vec![
                 (
                     " Forward & Open ".to_string(),
@@ -1923,6 +1923,17 @@ impl App {
                 (" \u{2715} ".to_string(), PortToastAction::Dismiss),
             ]
         };
+        if origin_remote
+            && self
+                .ports
+                .announced_entry(port, &self.port_origin())
+                .is_some()
+        {
+            actions.insert(
+                2,
+                (" Preview in split ".to_string(), PortToastAction::Preview),
+            );
+        }
         let buttons_w: u16 = actions
             .iter()
             .map(|(l, _)| l.chars().count() as u16 + 1)
@@ -2283,7 +2294,7 @@ impl App {
             self.port_poll_cadence.started(now);
             if !self.port_poll_pids.is_empty() {
                 let pids = self.port_poll_pids.clone();
-                let track_preview = self.web_preview.is_some() && !self.session.is_remote;
+                let track_preview = self.web_preview.is_some();
                 // A poll that cannot start is tried again on the next
                 // cadence tick.
                 let job =

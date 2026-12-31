@@ -149,3 +149,74 @@ fn closing_a_stalled_renderer_interrupts_a_blocked_paste() {
         },
     );
 }
+
+#[test]
+fn ssh_preview_uses_the_session_host_and_never_the_forwarded_port() {
+    for ipv6 in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::proc::stand_in_script(tmp.path(), "tg", RECORD);
+        let mut app = App::new(tmp.path().into()).unwrap();
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+        app.cell_pixel = Some((10, 20));
+        app.session.is_remote = true;
+        if !ipv6 {
+            app.ports.upsert(
+                5173,
+                Some("https://localhost:5173/docs".into()),
+                None,
+                app.port_origin(),
+            );
+        }
+        app.ports
+            .record_forwarded(5173, ipv6, 63111, app.port_origin());
+        app.set_bottom_panel_tab(BottomPanelTab::Ports);
+        app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.web_preview_focused(), "{}", app.status);
+        draw(&mut app, 150, 45);
+        crate::test_budget::await_spawned(Duration::from_secs(2), "the SSH preview", || {
+            app.poll_web_preview()
+        });
+        app.editor.close_active();
+        closed(&mut app, tmp.path());
+        let log = requests(tmp.path());
+        let open = log.iter().find(|r| r["op"] == "open").unwrap();
+        assert_eq!(
+            open["spec"]["url"],
+            if ipv6 {
+                "http://[::1]:5173/"
+            } else {
+                "https://localhost:5173/docs"
+            }
+        );
+        assert_eq!(app.ports.forwarded_local_port_for(5173, ipv6), Some(63111));
+    }
+}
+
+#[test]
+fn ssh_toast_previews_its_own_port_and_refuses_a_local_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", RECORD);
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.session.is_remote = true;
+    app.ports.upsert(3000, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    assert!(app.web_preview.is_none());
+    app.ports.upsert(5173, None, None, app.port_origin());
+    app.show_port_toast(5173, None);
+    draw(&mut app, 150, 45);
+    let button = app
+        .port_toast
+        .as_ref()
+        .unwrap()
+        .buttons
+        .iter()
+        .find_map(|&(area, action)| (action == super::PortToastAction::Preview).then_some(area))
+        .expect("preview button in an SSH window");
+    left_click(&mut app, button.x + 1, button.y);
+    assert!(app.web_preview_focused());
+    assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:5173"));
+    assert_eq!(app.ports.forwarded_count(), 0);
+}

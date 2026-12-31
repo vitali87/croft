@@ -1,4 +1,4 @@
-//! Local dev-server preview. Croft owns the terminal, the tab and the input.
+//! Dev-server preview. Croft owns the terminal, the tab and the input.
 //! One optional `tg serve` process owns the page. Both pipes run off the UI thread.
 use super::*;
 use crate::idle_wait::SendToUi as _;
@@ -71,11 +71,21 @@ struct Transport {
     _lifetime: mpsc::Sender<()>,
 }
 
-fn local_url(entry: &PortEntry) -> Option<url::Url> {
-    if entry.origin != PortOrigin::Local {
+fn session_url(entry: &PortEntry, origin: &PortOrigin) -> Option<url::Url> {
+    if &entry.origin != origin {
         return None;
     }
-    let mut url = url::Url::parse(&entry.open_url()?).ok()?;
+    // Croft and TGK run on the same machine as the terminal. A tunnel's
+    // local port belongs to the client and could be unrelated on this host.
+    let address = entry.url.clone().unwrap_or_else(|| {
+        let host = if entry.remote_ipv6 {
+            "[::1]"
+        } else {
+            "127.0.0.1"
+        };
+        format!("http://{host}:{}/", entry.port)
+    });
+    let mut url = url::Url::parse(&address).ok()?;
     let target = crate::port_detect::loopback_url_target(url.as_str())?;
     if target.port != entry.port || !url.username().is_empty() || url.password().is_some() {
         return None;
@@ -91,16 +101,22 @@ fn local_url(entry: &PortEntry) -> Option<url::Url> {
 
 impl App {
     pub(super) fn preview_selected_port(&mut self) {
-        self.preview_port(self.ports.selected().and_then(local_url));
+        let origin = self.port_origin();
+        self.preview_port(self.ports.selected().and_then(|e| session_url(e, &origin)));
     }
 
     pub(super) fn preview_announced_port(&mut self, port: u16) {
-        self.preview_port(self.ports.local_entry(port).and_then(local_url));
+        let origin = self.port_origin();
+        self.preview_port(
+            self.ports
+                .announced_entry(port, &origin)
+                .and_then(|e| session_url(e, &origin)),
+        );
     }
 
     fn preview_port(&mut self, url: Option<url::Url>) {
-        let Some(url) = url.filter(|_| !self.session.is_remote) else {
-            self.status = "Preview needs a local HTTP or HTTPS port".into();
+        let Some(url) = url else {
+            self.status = "Preview needs an HTTP or HTTPS loopback port on this host".into();
             return;
         };
         if self.cell_pixel.is_none()
@@ -163,7 +179,7 @@ impl App {
         let Some(port) = p.url.port_or_known_default() else {
             return false;
         };
-        if self.session.is_remote || p.url.query().is_some() || p.url.fragment().is_some() {
+        if p.url.query().is_some() || p.url.fragment().is_some() {
             return false;
         }
         let Some(old) = p.server else {

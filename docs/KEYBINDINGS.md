@@ -1435,15 +1435,15 @@ A port drops off the list when it stops listening. On a remote session, forwardi
 |------|--------|
 | `↑` / `↓` | Move the selection |
 | `⏎` | Open the selected port in your browser (forwarding it home first on a remote session) |
-| `p` | Preview a trusted local dev server in a split. In the preview, `F5` reloads and `Esc` focuses the left editor group. |
+| `p` | Preview a trusted dev server on the session host in a split. In the preview, `F5` reloads and `Esc` focuses the left editor group. |
 | `f` | Forward the selected remote port without opening |
 | `c` | Copy the selected port's address |
 | `x` | On a forwarded port, stop forwarding it; the row stays. Otherwise dismiss the row, which also stops croft re-detecting that port this session |
 | `r` | Request an immediate socket scan |
 | Click a port row | Select it; **double-click** opens it in your browser, same as `⏎` |
-| Click the toast buttons | Local ports offer `Open` and `Preview in split`. Remote ports offer `Forward & Open` and `Forward`. Click the cross to dismiss. |
+| Click the toast buttons | Local ports offer `Open` and `Preview in split`. Remote ports offer `Forward & Open`, `Forward` and `Preview in split`. Click the cross to dismiss. |
 
-**Preview in split** uses [TGK 0.2.0](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with its Ladybird runtime. Set `CROFT_TG` to the absolute path of `bin/tg` or put it on your PATH. Open croft in its own window or a terminal with Kitty or iTerm2 images. Only preview servers you trust. The initial URL must be local, but the page runs JavaScript and can navigate or load resources over the network.
+**Preview in split** uses [TGK 0.2.0](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with its Ladybird runtime. Set `CROFT_TG` to the absolute path of `bin/tg` or put it on your PATH. Open croft in its own window or a terminal with Kitty or iTerm2 images. Install TGK on the machine running Croft. In an SSH window the renderer connects to the server on the remote machine, even when you have forwarded the port to another number at home. The SSH session carries the frames. Previewing leaves existing forwards alone. Only preview servers you trust. A port opens on loopback, but the page runs JavaScript and can navigate or load resources over the network.
 
 Croft keeps one Web Preview tab. Click or type in it, drag the divider to resize the page, or press `F5` to reload or retry. Refresh on save depends on your dev server. If the same command restarts in the same terminal and folder, the open tab can follow its new listening port. When croft cannot identify a unique replacement, select the new port and press `p`. Closing the tab stops the renderer and ends automatic reconnection.
 

@@ -142,11 +142,12 @@ impl PortsPanel {
         self.entries.get(self.selected)
     }
 
-    /// A notification refers to its own local port, independent of the selection.
-    pub fn local_entry(&self, port: u16) -> Option<&PortEntry> {
+    /// A notification refers to the detected row, never an extra tunnel
+    /// for the same port number or a different selected row.
+    pub fn announced_entry(&self, port: u16, origin: &PortOrigin) -> Option<&PortEntry> {
         self.entries
             .iter()
-            .find(|e| e.port == port && e.origin == PortOrigin::Local)
+            .find(|e| e.port == port && !e.remote_ipv6 && &e.origin == origin)
     }
 
     /// Insert a freshly detected port, or refresh an existing one's metadata.
@@ -550,9 +551,9 @@ impl PortsPanel {
                 .map(|e| e.origin.is_remote() && !e.forwarded)
                 .unwrap_or(false);
             let hint = if forwarded {
-                "  ⏎ open in browser   ·   c copy address   ·   x stop forwarding"
+                "  ⏎ open in browser   ·   p preview in split   ·   c copy address   ·   x stop forwarding"
             } else if remote_pending {
-                "  f forward   ·   c copy address   ·   x dismiss"
+                "  f forward   ·   p preview in split   ·   c copy address   ·   x dismiss"
             } else {
                 "  ⏎ open in browser   ·   p preview in split   ·   c copy address   ·   x dismiss"
             };
