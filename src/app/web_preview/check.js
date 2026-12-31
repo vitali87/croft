@@ -1,4 +1,4 @@
-async options => {
+async function checkPage(options) {
     "use strict";
     const { origin, marker, steps, timeout } = options;
     // Runs in the selected app. This is a DOM smoke test, not a sandbox.
@@ -13,62 +13,72 @@ async options => {
         return box.width > 0 && box.height > 0 && style.visibility === "visible" && style.opacity !== "0";
     };
     const fail = message => { throw new Error(message); };
-    const find = async step => {
+    function query(selector) {
+        try {
+            return document.querySelectorAll(selector);
+        } catch {
+            fail("Invalid CSS selector");
+        }
+    }
+    function matchingElement(nodes, step) {
+        if (nodes.length > 1) fail("Selector matched multiple elements");
+        const el = nodes[0];
+        if (!el || !visible(el)) return;
+        if (step.action !== "expect" || el.innerText?.includes(step.text)) return el;
+    }
+    async function find(step) {
         for (;;) {
             if (!samePage()) fail("The page changed origin");
-            let nodes;
-            try {
-                nodes = document.querySelectorAll(step.selector);
-            } catch {
-                fail("Invalid CSS selector");
-            }
+            const nodes = query(step.selector);
             if (step.action === "count") {
                 if (nodes.length === step.count) return;
-            } else if (nodes.length > 1) {
-                fail("Selector matched multiple elements");
-            } else if (nodes.length && visible(nodes[0])) {
-                const element = nodes[0];
-                if (step.action !== "expect" || element.innerText?.includes(step.text)) return element;
+            } else {
+                const el = matchingElement(nodes, step);
+                if (el) return el;
             }
             if (performance.now() >= deadline) fail("Timed out waiting for " + step.action);
             await delay(45);
         }
-    };
-    const perform = async step => {
+    }
+    function click(el) {
+        const link = el.closest("a[href]");
+        if (link && new URL(link.href, location.href).origin !== origin) fail("Link leaves the selected origin");
+        el.click();
+    }
+    function check(el, checked) {
+        if (!el.matches('input[type="checkbox"]')) fail("Expected a checkbox");
+        if (el.checked !== checked) el.click();
+        if (el.checked !== checked) fail("Checkbox state did not change");
+    }
+    function fill(el, value) {
+        const text = el.tagName === "TEXTAREA";
+        const input = el.tagName === "INPUT" && ["text", "search", "url", "email", "tel", "number"].includes(el.type);
+        if (el.readOnly || !(text || input)) fail("Expected an editable text field");
+        el.focus();
+        const proto = text ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
+    }
+    function select(el, value) {
+        if (el.tagName !== "SELECT" || !Array.from(el.options).some(o => o.value === value && !o.disabled))
+            fail("Expected an enabled option");
+        el.value = value;
+    }
+    async function perform(step) {
         const el = await find(step);
         if (["count", "wait", "expect"].includes(step.action)) return;
         if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") fail("Control is disabled");
         el.scrollIntoView({ block: "nearest", inline: "nearest" });
-        if (step.action === "scroll") return;
-        if (step.action === "click") {
-            const link = el.closest("a[href]");
-            if (link && new URL(link.href, location.href).origin !== origin) fail("Link leaves the selected origin");
-            el.click();
-            return;
-        }
-        if (step.action === "check") {
-            if (!el.matches('input[type="checkbox"]')) fail("Expected a checkbox");
-            if (el.checked !== step.checked) el.click();
-            if (el.checked !== step.checked) fail("Checkbox state did not change");
-            return;
-        }
-        if (step.action === "select") {
-            if (el.tagName !== "SELECT" || !Array.from(el.options).some(o => o.value === step.value && !o.disabled))
-                fail("Expected an enabled option");
-            el.value = step.value;
-        } else if (step.action === "fill") {
-            const text = el.tagName === "TEXTAREA";
-            if (el.readOnly || !(text || (el.tagName === "INPUT" && ["text", "search", "url", "email", "tel", "number"].includes(el.type))))
-                fail("Expected an editable text field");
-            el.focus();
-            const proto = text ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-            Object.getOwnPropertyDescriptor(proto, "value").set.call(el, step.value);
-        } else {
-            fail("Unsupported action");
+        switch (step.action) {
+            case "scroll": return;
+            case "click": return click(el);
+            case "check": return check(el, step.checked);
+            case "select": select(el, step.value); break;
+            case "fill": fill(el, step.value); break;
+            default: fail("Unsupported action");
         }
         el.dispatchEvent(new Event("input", { bubbles: true }));
         el.dispatchEvent(new Event("change", { bubbles: true }));
-    };
+    }
 
     let completed = 0;
     let error = null;

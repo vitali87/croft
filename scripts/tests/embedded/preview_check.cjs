@@ -7,6 +7,12 @@ const path = require('node:path');
 const filename = path.resolve(__dirname, '../../../src/app/web_preview/check.js');
 const runner = fs.readFileSync(filename, 'utf8');
 
+test('the embedded runner declares a callable entry point and does nothing until invoked', () => {
+  const context = {};
+  assert.equal(vm.runInNewContext(runner, context, {filename}), undefined);
+  assert.equal(typeof context.checkPage, 'function');
+});
+
 class Element extends EventTarget {
   constructor(name, type = name) {
     super();
@@ -63,7 +69,7 @@ function page() {
     now:0, setTimeout(done,n){ context.now+=n; done(); },
     console:{info:s=>reports.push(JSON.parse(s.slice('sample:'.length)))}
   };
-  const run = vm.runInNewContext(runner,context,{filename});
+  const run = vm.runInNewContext('(' + runner + ')',context,{filename});
   async function check(steps,timeout=4000){
     await run({origin:'http://localhost:9010', marker:'sample:', steps, timeout});
     return reports.shift();
