@@ -460,6 +460,73 @@ fn page_dialog_responds_once_and_never_looks_like_a_croft_request() {
 }
 
 #[test]
+fn replacing_a_page_question_cancels_it_once_without_cancelling_the_new_picker() {
+    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+    use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+
+    for dialog in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let event = if dialog {
+            serde_json::json!({"event":"dialog","kind":"confirm","message":"Continue?"})
+        } else {
+            serde_json::json!({"event":"menu","items":[{"label":"Yes","id":11,"enabled":true}]})
+        };
+        let mut app = with_event(tmp.path(), event);
+        if dialog {
+            assert!(matches!(
+                app.input_prompt.as_ref().unwrap().purpose,
+                InputPurpose::WebDialog { .. }
+            ));
+            app.open_input_prompt(InputPrompt::new(
+                InputPurpose::BrowserAddress { tab_id: None },
+                "Address",
+                "",
+            ));
+            assert_eq!(app.input_prompt.as_ref().unwrap().title, "Address");
+            app.close_input_prompt();
+        } else {
+            assert!(matches!(
+                app.list_picker.as_ref().unwrap().purpose,
+                ListPurpose::WebMenu { .. }
+            ));
+            app.open_list_picker(
+                ListPicker::new(ListPurpose::OpenRecent, "Recent", vec![]),
+                "Nothing",
+            );
+            assert!(matches!(
+                app.list_picker.as_ref().unwrap().purpose,
+                ListPurpose::WebMenu { .. }
+            ));
+            app.open_list_picker(
+                ListPicker::new(
+                    ListPurpose::OpenRecent,
+                    "Recent",
+                    vec![ListRow {
+                        id: "0".into(),
+                        label: "Example".into(),
+                    }],
+                ),
+                "Nothing",
+            );
+            assert_eq!(app.list_picker.as_ref().unwrap().title, "Recent");
+            app.dismiss_list_picker();
+        }
+        app.editor.close_active();
+        closed(&mut app, tmp.path());
+        let responses: Vec<_> = requests(tmp.path())
+            .into_iter()
+            .filter(|r| r["op"] == "menu" || r["op"] == "dialog")
+            .collect();
+        assert_eq!(responses.len(), 1, "dialog={dialog}");
+        if dialog {
+            assert_eq!(responses[0]["accept"], false);
+        } else {
+            assert!(responses[0]["item"].is_null());
+        }
+    }
+}
+
+#[test]
 fn page_select_uses_enabled_ids_and_escape_cancels() {
     for accept in [true, false] {
         let tmp = tempfile::tempdir().unwrap();

@@ -320,7 +320,11 @@ impl App {
     /// rename, …).
     pub(super) fn open_input_prompt(&mut self, prompt: crate::widgets::input_prompt::InputPrompt) {
         self.close_scm_menus();
-        self.input_prompt = Some(prompt);
+        if let Some(previous) = self.input_prompt.replace(prompt)
+            && let crate::widgets::input_prompt::InputPurpose::WebDialog { id } = previous.purpose
+        {
+            self.answer_page_dialog(id, None);
+        }
         self.overlays.popup_clear.request();
     }
 
@@ -364,8 +368,18 @@ impl App {
             self.status = empty_msg.to_string();
             return;
         }
-        self.list_picker = Some(picker);
+        self.replace_list_picker(picker);
         self.overlays.popup_clear.request();
+    }
+
+    /// A picker can arrive asynchronously while a page is waiting for
+    /// the answer to its own menu. Cancel that question before moving on.
+    pub(super) fn replace_list_picker(&mut self, picker: crate::widgets::list_picker::ListPicker) {
+        if let Some(previous) = self.list_picker.replace(picker)
+            && let crate::widgets::list_picker::ListPurpose::WebMenu { id } = previous.purpose
+        {
+            self.answer_page_menu(id, None);
+        }
     }
 
     /// The list picker closed with no row chosen (Esc, a click outside).

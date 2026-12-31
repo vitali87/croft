@@ -617,13 +617,25 @@ fn web_preview_follows_only_a_matching_restart_without_stealing_focus() {
     let tab = app.editor.tab_id;
     app.focus_editor_group(true);
     let source = app.editor.tab_id;
-    let observe = |app: &mut App, servers: Vec<Server>, complete: bool| {
-        let snapshot = PortPoll {
+    let scan = |app: &mut App, servers: Vec<Server>, complete: bool, unknown: Option<u16>| {
+        let mut snapshot = PortPoll {
             scoped_complete: complete,
             hits: vec![],
             listening: Some(servers.iter().map(|s| s.port).collect()),
             preview_servers: servers,
         };
+        if let Some(port) = unknown {
+            snapshot.listening.as_mut().unwrap().insert(port);
+            snapshot.include_listener(
+                Some(1),
+                crate::port_detect::PortHit {
+                    port,
+                    url: None,
+                    process: Some("python".into()),
+                    listener_pid: None,
+                },
+            );
+        }
         app.port_poll = Some(
             crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, move || snapshot)
                 .unwrap(),
@@ -634,6 +646,7 @@ fn web_preview_follows_only_a_matching_restart_without_stealing_focus() {
         });
         draw_screen(app, 150, 45)
     };
+    let observe = |app: &mut App, servers, complete| scan(app, servers, complete, None);
     let old = Server {
         shell: 1,
         pid: 2,
@@ -656,6 +669,16 @@ fn web_preview_follows_only_a_matching_restart_without_stealing_focus() {
         assert!(observe(&mut app, candidates, true).contains(":62010"));
     }
     assert!(observe(&mut app, vec![new], false).contains(":62010"));
+    assert!(
+        scan(&mut app, vec![new], true, Some(62748)).contains(":62010"),
+        "an unidentified second listener could also be a match"
+    );
+    assert!(
+        app.ports
+            .announced_entry(62748, &PortOrigin::Local)
+            .is_some(),
+        "still show its row"
+    );
     assert!(
         observe(&mut app, vec![new], true).contains(":62747"),
         "the open tab should follow a new port"

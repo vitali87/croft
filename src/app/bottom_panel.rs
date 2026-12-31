@@ -83,6 +83,27 @@ pub(super) enum ProjectCheckOutcome {
     Ran(Vec<ProjectCheckToolResult>),
 }
 
+impl PortPoll {
+    pub(super) fn include_listener(
+        &mut self,
+        shell: Option<i32>,
+        hit: crate::port_detect::PortHit,
+    ) {
+        if let Some(shell) = shell {
+            // Still show the port. A missing identity could be a second
+            // match, so this scan must not redirect a preview or become
+            // the baseline for deciding which ports appeared next.
+            match web_preview::Server::observe(shell, &hit) {
+                Some(server) => self.preview_servers.push(server),
+                None => self.scoped_complete = false,
+            }
+        }
+        if !self.hits.iter().any(|h| h.port == hit.port) {
+            self.hits.push(hit);
+        }
+    }
+}
+
 impl App {
     /// Lints every open `.md` tab and folds the results into the same
     /// diagnostics store a real language server writes to (`lsp_diagnostics`,
@@ -2308,30 +2329,21 @@ impl App {
                         // SURFACE (a system daemon is not the user's dev server);
                         // the unscoped one says what is still UP, which the subtree
                         // cannot answer for a port nobody in it owns.
-                        let mut hits: Vec<crate::port_detect::PortHit> = Vec::new();
-                        let mut preview_servers = Vec::new();
-                        let mut scoped_complete = true;
+                        let mut poll = PortPoll {
+                            scoped_complete: true,
+                            hits: Vec::new(),
+                            preview_servers: Vec::new(),
+                            listening: None,
+                        };
                         for pid in pids {
                             let (scoped_hits, complete) = crate::port_detect::poll_listeners(pid);
-                            scoped_complete &= complete;
+                            poll.scoped_complete &= complete;
                             for hit in scoped_hits {
-                                if track_preview
-                                    && let Some(server) = web_preview::Server::observe(pid, &hit)
-                                {
-                                    preview_servers.push(server);
-                                }
-                                if !hits.iter().any(|h| h.port == hit.port) {
-                                    hits.push(hit);
-                                }
+                                poll.include_listener(track_preview.then_some(pid), hit);
                             }
                         }
-                        let listening = crate::port_detect::poll_all_listening();
-                        PortPoll {
-                            scoped_complete,
-                            hits,
-                            preview_servers,
-                            listening,
-                        }
+                        poll.listening = crate::port_detect::poll_all_listening();
+                        poll
                     });
                 if let Ok(job) = job {
                     self.port_poll = Some(job);
