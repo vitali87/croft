@@ -153,6 +153,39 @@ pub fn parse_mermaid(text: &str) -> Cfg {
     cfg
 }
 
+/// Older CodeQL packs give us a graph instead of a Mermaid program. Allocate
+/// our own node IDs and quote grammar characters in code and branch labels.
+fn diagram(cfg: &Cfg) -> String {
+    use std::fmt::Write as _;
+    fn label(s: &str) -> String {
+        let mut out = String::new();
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("#quot;"),
+                '<' | '>' | '#' | '&' | '|' | '`' | '\\' => {
+                    let _ = write!(out, "#{};", ch as u32);
+                }
+                c if c.is_control() => out.push(' '),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    let mut program = "flowchart TD\n".to_owned();
+    for (i, text) in cfg.nodes.iter().enumerate() {
+        let _ = writeln!(program, "    n{i}[\"{}\"]", label(text));
+    }
+    for (a, b, branch) in &cfg.edges {
+        let edge = if branch.is_empty() {
+            String::new()
+        } else {
+            format!("|\"{}\"|", label(branch))
+        };
+        let _ = writeln!(program, "    n{a} -->{edge} n{b}");
+    }
+    program
+}
+
 /// The document View CFG opens: each node once, in the order control
 /// reaches it from the entry, with where it goes next; then the Mermaid
 /// source, for a renderer that draws it.
@@ -208,9 +241,22 @@ pub fn render_document(cfg: &Cfg, title: &str) -> String {
             )),
         }
     }
-    if let Some(m) = &cfg.mermaid {
-        out.push_str(&format!("\n```mermaid\n{m}\n```\n"));
-    }
+    let generated;
+    let mermaid = match &cfg.mermaid {
+        Some(m) => m,
+        None => {
+            generated = diagram(cfg);
+            &generated
+        }
+    };
+    // Keep even a label containing a fence inside the diagram block.
+    let longest = mermaid
+        .lines()
+        .map(|line| line.trim_start().bytes().take_while(|c| *c == b'`').count())
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    out.push_str(&format!("\n{fence}mermaid\n{mermaid}\n{fence}\n"));
     out
 }
 
@@ -251,6 +297,30 @@ mod tests {
             [(0, 1, String::new()), (1, 2, String::from("normal"))]
         );
         assert!(parse_cfg("{}").is_err());
+    }
+
+    #[test]
+    fn old_packs_also_produce_an_interactive_diagram_with_quoted_labels() {
+        let cfg = Cfg {
+            nodes: vec!["Entry".into(), "check \"x\" <test>".into()],
+            edges: vec![(0, 1, "yes | ok".into())],
+            mermaid: None,
+        };
+        let doc = render_document(&cfg, "f");
+        let diagram = doc
+            .split("```mermaid\n")
+            .nth(1)
+            .expect("a graph for older packs");
+        assert!(
+            diagram.contains("flowchart TD")
+                && diagram.contains("n0 -->")
+                && diagram.contains("n1")
+        );
+        assert!(
+            diagram.contains("#quot;")
+                && !diagram.contains("<test>")
+                && !diagram.contains("yes | ok")
+        );
     }
 
     #[test]

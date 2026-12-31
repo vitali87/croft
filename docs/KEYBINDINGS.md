@@ -912,13 +912,15 @@ Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with
 
 Run **Preview: Open Interactive File** on HTML or SVG to see animation, canvas and WebGL in an editor split. Review the trust prompt before running active content. The preview follows your unsaved edits and keeps the file on disk untouched. Direct scripts, stylesheets and images in the same directory or its subdirectories can be included. Press F5 after changing an asset. For module graphs and routing, start your development server and press `p` in PORTS.
 
+On Markdown, the same command renders tables, task lists, HTML and CSS. Install Mermaid below to interact with fenced `mermaid` blocks, `.mmd` and `.mermaid` files, and the Markdown document from CodeQL's **View CFG** command. Drag to pan, use **−** or **+** to zoom, **Fit** to reset and **Source** to see the original diagram. When a bundle is missing or a diagram is invalid, its source stays visible.
+
 For GIFs and other images, the same command starts TGK playback from the selected file on disk. Opening an image normally keeps the existing still preview.
 
 Jupyter HTML, JavaScript, SVG, raster images, streams and errors work without extra libraries. A single `application/vnd.echarts+json` output uses TGK's chart renderer. For Plotly, Vega, Vega-Lite or charts mixed with other output, install the optional browser bundles once. Croft reads only the named packages from its preview directory or the absolute `node_modules` directory in `CROFT_PREVIEW_LIBS`. It never searches the open project or downloads a script from a CDN on your behalf.
 
 ```sh
 npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-scripts --no-audit --no-fund \
-    plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
+    mermaid@13.0.0 plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
 
 ## Editor: previews

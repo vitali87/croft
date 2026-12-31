@@ -1,0 +1,53 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+
+test('a failed fence preserves its source and the next diagram pans and zooms', async () => {
+  const wrappers = [];
+  const blocks = ['broken', 'flowchart TD\n a-->b'].map(textContent => ({
+    textContent, parentElement: {hidden:false, before(el) {wrappers.push(el);}}
+  }));
+  const svg = {style:{}};
+  const document = {
+    querySelectorAll: () => blocks,
+    createElement: () => ({
+      children:[], append(...nodes) { this.children.push(...nodes); },
+      querySelector(selector) {assert.equal(selector,'svg');return svg;},
+      setPointerCapture(id) {this.pointer = id;},
+      scrollTo(x,y) {this.scrollLeft=x;this.scrollTop=y;}
+    })
+  };
+  const mermaid = {
+    initialize(options) {assert.equal(options.securityLevel, 'strict');},
+    async render(id, source) {
+      if (source === 'broken') throw new Error('invalid graph');
+      assert.equal(id, 'croft-graph-1');
+      return {svg:'<svg></svg>'};
+    },
+  };
+  const filename=path.resolve('src/app/web_preview/documents/diagrams.js');
+  vm.runInNewContext(fs.readFileSync(filename,'utf8'),{document,mermaid},{filename});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wrappers[0].textContent,'Mermaid: invalid graph');
+  assert.equal(blocks[0].parentElement.hidden,false);
+  const [toolbar,pane] = wrappers[1].children;
+  assert.equal(blocks[1].parentElement.hidden,true);
+  const [shrink, enlarge, fit, source] = toolbar.children;
+  enlarge.onclick();
+  assert.equal(svg.style.width,'125%');
+  shrink.onclick();
+  assert.equal(svg.style.width,'100%');
+  fit.onclick();
+  pane.onpointerdown({button:2});
+  assert.equal(pane.pointer, undefined);
+  pane.onpointerdown({button:0,pointerId:4,clientX:25,clientY:35});
+  pane.onpointermove({clientX:10,clientY:15});
+  assert.equal(pane.pointer, 4);
+  pane.onpointerup();
+  pane.onpointermove({clientX:15,clientY:20});
+  assert.deepEqual([pane.scrollLeft,pane.scrollTop],[15,20]);
+  source.onclick();
+  assert.equal(blocks[1].parentElement.hidden,false);
+});

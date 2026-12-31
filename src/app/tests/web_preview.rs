@@ -1049,3 +1049,23 @@ fn unsupported_active_content_never_launches_a_renderer() {
             && requests(dir.path()).is_empty()
     );
 }
+
+#[test]
+fn styled_markdown_keeps_a_mermaid_source_fallback_and_does_not_execute_other_fences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "flow.md",
+        "# Build\n\n<style>h1 {color: teal}</style>\n\n| Step |\n| --- |\n| Check |\n\n```mermaid\nflowchart LR\n A-->B\n```\n\n```html\n<script>example()</script>\n```",
+    );
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, dir.path(), 1);
+    let html = spec["html"].as_str().unwrap();
+    assert!(
+        html.contains("<h1>Build</h1>") && html.contains("<table>") && html.contains("color: teal")
+    );
+    assert!(html.contains("flowchart LR") && html.contains("mermaid"));
+    assert!(html.contains("&lt;script") && !html.contains("<script>example()"));
+    assert!(!html.contains("https://cdn.jsdelivr.net/npm/mermaid"));
+}

@@ -3,6 +3,7 @@
 //! the latest result while both tabs still exist.
 mod assets;
 mod libraries;
+mod markdown;
 mod notebook;
 
 use super::*;
@@ -32,6 +33,8 @@ struct Binding {
 enum Kind {
     Notebook(notebook::Cell),
     Html,
+    Markdown,
+    Mermaid,
     Svg,
     Image,
 }
@@ -57,6 +60,8 @@ impl Kind {
         Some(
             match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
                 "html" | "htm" => Self::Html,
+                "md" | "markdown" | "mdown" | "mdx" => Self::Markdown,
+                "mmd" | "mermaid" => Self::Mermaid,
                 "svg" => Self::Svg,
                 "gif" | "png" | "apng" | "webp" | "jpeg" | "jpg" | "bmp" | "avif" => Self::Image,
                 _ => return None,
@@ -81,7 +86,10 @@ impl App {
             Some(_) => {
                 self.confirm_document(None, format!("Trust {} and its updates?", filename(path)))
             }
-            None => self.status = "Open HTML, SVG, an image or a notebook to preview".into(),
+            None => {
+                self.status =
+                    "Open Markdown, Mermaid, HTML, SVG, an image or a notebook to preview".into()
+            }
         }
     }
 
@@ -274,6 +282,8 @@ impl Render {
             Job::spawn("render document", Start::Now, move || {
                 let spec = match &mut kind {
                     Kind::Notebook(cell) => notebook::output(&text, cell)?,
+                    Kind::Markdown => markdown::page(&path, &text, false),
+                    Kind::Mermaid => markdown::page(&path, &text, true),
                     Kind::Html => json!({"html":assets::embed(&path,&text)}),
                     Kind::Svg => {
                         // The static viewer stores a raster, not the original

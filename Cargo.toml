@@ -84,7 +84,7 @@ tree-sitter-language = "0.1"
 streaming-iterator = "0.1"
 
 # CommonMark parser behind the rendered Markdown preview (Cmd+Shift+V).
-# rustdoc / mdBook's engine; parser only, no HTML output needed.
+# Only the TGK document preview in the root binary also needs HTML output.
 # 0.13.4 verified current on crates.io 2026-07-11.
 pulldown-cmark = { version = "0.13", default-features = false }
 # Tokenize README HTML fragments without executing or fetching anything.
@@ -316,6 +316,7 @@ lsp-types = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-full = { workspace = true }
 portable-pty = { workspace = true }
+pulldown-cmark = { workspace = true, features = ["html"] }
 ratatui = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true }
