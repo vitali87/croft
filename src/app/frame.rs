@@ -383,7 +383,7 @@ impl App {
         }
         // Any other pop-up has the keys: a pane's caret behind it would only
         // point at text it is not about to edit (#2669).
-        if self.popup_open() || self.thinking_popup.is_some() {
+        if self.popup_open() || self.thinking_popup.is_some() || self.find_bar_has_keys() {
             return false;
         }
         let editor_caret = if self.editor.diff.is_some() {
@@ -413,6 +413,13 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// Whether an editor or terminal Find bar is open: it takes the keys, and
+    /// paints its own caret block, so no pane's caret may blink through it.
+    pub(super) fn find_bar_has_keys(&self) -> bool {
+        (self.focus == Pane::Editor && self.editor_find.is_some())
+            || (self.focus == Pane::Terminal && self.terminal_find.is_some())
     }
 
     /// Whether a quick input (the Command Palette, Go to File, a list
@@ -1319,7 +1326,7 @@ impl App {
             // The panel's views draw with this frame's pointer, so the row
             // under the mouse lights up on every move and goes dark when the
             // pointer leaves (#2068), and with the panel's focus.
-            let panel_cx = self.view_cx(self.focus == Pane::Terminal);
+            let panel_cx = self.view_cx(self.focus == Pane::Terminal && !self.find_bar_has_keys());
             match self.bottom_panel_tab {
                 BottomPanelTab::Terminal => {
                     let n = self.terminals.len().max(1);
@@ -2579,6 +2586,7 @@ impl App {
         let pane_caret = self.context_menu.is_none()
             && !self.popup_open()
             && self.thinking_popup.is_none()
+            && !self.find_bar_has_keys()
             && self.cursor_visible_phase();
 
         // Show the host terminal's hardware caret when the editor is focused.
