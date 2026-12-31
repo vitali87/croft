@@ -2938,3 +2938,163 @@ fn interactive_plot_sparse_first_row_preserves_the_header_delimiter_and_series()
     assert_eq!(mixed[0]["series"].as_array().unwrap().len(), 1);
     assert_eq!(mixed[0]["series"][0]["name"], "value");
 }
+
+fn check_renderer(dir: &std::path::Path, behaviour: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("tg");
+    let script = r#"#!/usr/bin/env python3
+import sys, pathlib, json, urllib.parse, re
+folder=pathlib.Path(__file__).parent
+mode="MODE"
+def say(event,**fields):
+    print(json.dumps(dict(event=event,view='preview',**fields)),flush=True)
+for raw in sys.stdin:
+    with (folder/'trace').open('a') as out: out.write(raw)
+    obj=json.loads(raw)
+    if obj.get('op')=='open':
+        origin=obj['spec']['url']
+        if mode=='redirect': origin="https://outside.invalid/"
+        say('page',url=origin)
+        say('page',loading=False)
+    if obj.get('op')=='navigate':
+        script=urllib.parse.unquote(obj['url'])
+        marker=re.search(r"croft-check-[a-f0-9]+:", script)[0]
+        say('console',level='warn',text='example warning')
+        say('console',level='info',text='croft-check-wrong:'+json.dumps({'ok':True}))
+        if mode=='silent': continue
+        say('console',level='info',text=marker+json.dumps(dict(ok=mode!='fail',title='Test app',text='Done',completed=3,error='assertion failed' if mode=='fail' else None)))
+    if obj.get('op')=='snapshot':
+        picture="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        say('snapshot',request=obj['request'],png='bad' if mode=='bad-png' else picture)
+"#;
+    std::fs::write(&path, script.replace("MODE", behaviour)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[test]
+fn preview_check_reports_interactions_and_creates_a_private_png() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let picture = tmp.path().join("sample.png");
+    let tg = check_renderer(tmp.path(), "ok");
+    let steps = r##"[{"action":"fill","selector":"#task","value":"milk"},{"action":"click","selector":"#add"},{"action":"expect","selector":"li","text":"milk"}]"##;
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args([
+            "preview",
+            "check",
+            "http://127.0.0.1:5123/tasks",
+            "--steps",
+            "-",
+            "--screenshot",
+        ])
+        .arg(&picture)
+        .env("CROFT_TG", &tg)
+        .write_stdin(steps.as_bytes().to_vec())
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["title"], "Test app");
+    assert_eq!(report["completed"], 3);
+    assert!(report.to_string().contains("example warning"));
+    assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(
+        std::fs::metadata(&picture).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let trace = std::fs::read_to_string(tmp.path().join("trace")).unwrap();
+    assert!(trace.contains("javascript:") && trace.contains("milk"));
+}
+
+#[test]
+fn preview_check_refuses_remote_targets_scripts_and_overwrites_before_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let picture = tmp.path().join("sample.png");
+    let tg = check_renderer(tmp.path(), "ok");
+    std::fs::write(&picture, "unchanged").unwrap();
+    for (url, plan, existing) in [
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"evaluate","script":"alert(1)"}]"#,
+            false,
+        ),
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"click","selector":"a","other":true}]"#,
+            false,
+        ),
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"fill","selector":"input"}]"#,
+            false,
+        ),
+        ("https://outside.invalid/", "[]", false),
+        ("file:///tmp/a", "[]", false),
+        ("http://user:pw@127.0.0.1:3000/", "[]", false),
+        ("http://localhost:8123/", "[]", true),
+    ] {
+        let mut cmd = Command::cargo_bin("croft").unwrap();
+        cmd.args(["preview", "check", url, "--steps", "-"])
+            .env("CROFT_TG", &tg)
+            .write_stdin(plan.as_bytes().to_vec());
+        if existing {
+            cmd.arg("--screenshot").arg(&picture);
+        }
+        let out = cmd.assert().failure();
+        let error = String::from_utf8_lossy(&out.get_output().stderr);
+        let expected = if existing {
+            "already exists"
+        } else if plan == "[]" {
+            "loopback"
+        } else {
+            "Invalid preview steps"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("user:pw"));
+    }
+    assert!(!tmp.path().join("trace").exists());
+    assert_eq!(std::fs::read_to_string(&picture).unwrap(), "unchanged");
+}
+
+#[test]
+fn preview_check_reports_failed_assertions_and_stops_on_redirect_timeout_or_bad_png() {
+    for mode in ["fail", "redirect", "silent", "bad-png"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let picture = tmp.path().join("sample.png");
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args([
+                "preview",
+                "check",
+                "http://[::1]:4831/",
+                "--timeout",
+                "2",
+                "--screenshot",
+            ])
+            .arg(&picture)
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        let trace = std::fs::read_to_string(tmp.path().join("trace")).unwrap();
+        if mode == "fail" {
+            assert!(picture.is_file());
+            let report: serde_json::Value =
+                serde_json::from_slice(&out.get_output().stdout).unwrap();
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["error"], "assertion failed");
+        } else {
+            assert!(!picture.exists());
+        }
+        if mode == "redirect" {
+            assert!(
+                !trace.contains("javascript:"),
+                "origin change must stop actions"
+            );
+        }
+        if mode == "silent" {
+            assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("Timed out"));
+        }
+    }
+}

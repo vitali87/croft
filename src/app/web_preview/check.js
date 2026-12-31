@@ -1,0 +1,119 @@
+async options => {
+    "use strict";
+    const { origin, marker, steps, timeout } = options;
+    // Runs in the selected app. This is a DOM smoke test, not a sandbox.
+    const send = console.info.bind(console);
+    const delay = ms => new Promise(done => setTimeout(done, ms));
+    const deadline = performance.now() + timeout;
+    const samePage = () => location.origin === origin && !location.username && !location.password;
+    const compact = (s, n) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+    const visible = el => {
+        const box = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return box.width > 0 && box.height > 0 && style.visibility === "visible" && style.opacity !== "0";
+    };
+    const fail = message => { throw new Error(message); };
+    const find = async step => {
+        for (;;) {
+            if (!samePage()) fail("The page changed origin");
+            let nodes;
+            try {
+                nodes = document.querySelectorAll(step.selector);
+            } catch {
+                fail("Invalid CSS selector");
+            }
+            if (step.action === "count") {
+                if (nodes.length === step.count) return;
+            } else if (nodes.length > 1) {
+                fail("Selector matched multiple elements");
+            } else if (nodes.length && visible(nodes[0])) {
+                const element = nodes[0];
+                if (step.action !== "expect" || element.innerText?.includes(step.text)) return element;
+            }
+            if (performance.now() >= deadline) fail("Timed out waiting for " + step.action);
+            await delay(45);
+        }
+    };
+    const perform = async step => {
+        const el = await find(step);
+        if (["count", "wait", "expect"].includes(step.action)) return;
+        if (el.matches(":disabled") || el.getAttribute("aria-disabled") === "true") fail("Control is disabled");
+        el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        if (step.action === "scroll") return;
+        if (step.action === "click") {
+            const link = el.closest("a[href]");
+            if (link && new URL(link.href, location.href).origin !== origin) fail("Link leaves the selected origin");
+            el.click();
+            return;
+        }
+        if (step.action === "check") {
+            if (!el.matches('input[type="checkbox"]')) fail("Expected a checkbox");
+            if (el.checked !== step.checked) el.click();
+            if (el.checked !== step.checked) fail("Checkbox state did not change");
+            return;
+        }
+        if (step.action === "select") {
+            if (el.tagName !== "SELECT" || !Array.from(el.options).some(o => o.value === step.value && !o.disabled))
+                fail("Expected an enabled option");
+            el.value = step.value;
+        } else if (step.action === "fill") {
+            const text = el.tagName === "TEXTAREA";
+            if (el.readOnly || !(text || (el.tagName === "INPUT" && ["text", "search", "url", "email", "tel", "number"].includes(el.type))))
+                fail("Expected an editable text field");
+            el.focus();
+            const proto = text ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            Object.getOwnPropertyDescriptor(proto, "value").set.call(el, step.value);
+        } else {
+            fail("Unsupported action");
+        }
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+
+    let completed = 0;
+    let error = null;
+    try {
+        for (const step of steps) {
+            if (performance.now() > deadline) fail("Step deadline exceeded");
+            await perform(step);
+            completed++;
+            await delay(20);
+        }
+    } catch (e) {
+        error = "Step " + (completed + 1) + " · " + compact(e.message, 160);
+    }
+    // Allow layout and event handlers to settle before asking for the PNG.
+    await delay(80);
+    if (!samePage()) return;
+    const report = { ok: error === null, completed, error };
+    try {
+        report.title = compact(document.title, 256);
+        report.path = location.pathname.slice(0, 512);
+        report.text = compact(document.body?.innerText, 4096);
+        report.viewport = [innerWidth, innerHeight];
+        report.elements = [];
+        const controls = document.querySelectorAll('a[href],button,input,select,textarea,[role],[contenteditable]');
+        for (const el of controls) {
+            if (report.elements.length >= 48) break;
+            if (!visible(el)) continue;
+            const rect = el.getBoundingClientRect();
+            const label = el.getAttribute("aria-label") || el.labels?.[0]?.innerText ||
+                (el.matches("a,button") ? el.innerText : el.getAttribute("placeholder"));
+            report.elements.push({
+                tag: el.localName, id: compact(el.id, 128), label: compact(label, 160),
+                role: compact(el.getAttribute("role") || el.type, 48),
+                checked: el.matches("input[type=checkbox],input[type=radio]") ? el.checked : undefined,
+                disabled: el.matches(":disabled"), rect: [rect.x, rect.y, rect.width, rect.height].map(Math.round)
+            });
+        }
+        report.resources = performance.getEntriesByType("resource").slice(-24).map(r => {
+            const u = new URL(r.name, location.href);
+            return { path: u.origin === origin ? u.pathname.slice(0, 160) : "(external)",
+                type: r.initiatorType, ms: Math.round(r.duration) };
+        });
+    } catch {
+        report.ok = false;
+        report.error = error || "Could not inspect the page";
+    }
+    send(marker + JSON.stringify(report));
+}

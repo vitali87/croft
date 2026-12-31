@@ -1,6 +1,7 @@
 //! Dev-server preview. Croft owns the terminal, the tab and the input.
 //! Each view owns a lazily started renderer. Both pipes run off the UI thread.
 mod artifacts;
+pub(super) mod check;
 mod dialogs;
 mod documents;
 mod plot;

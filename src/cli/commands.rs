@@ -3,6 +3,31 @@
 
 use super::*;
 
+/// Non-interactive preview tools for developers and agents.
+#[derive(Subcommand, Debug)]
+pub enum PreviewAction {
+    /// Inspect a trusted local app through TGK. Emits a JSON report.
+    Check {
+        /// HTTP or HTTPS loopback page. Its scripts can make network requests.
+        url: String,
+        /// JSON array of actions, or - for stdin. Omit for read-only inspection.
+        #[arg(long, value_name = "FILE")]
+        steps: Option<PathBuf>,
+        /// Create a private PNG of the page, including on failed assertions.
+        #[arg(long, value_name = "PNG")]
+        screenshot: Option<PathBuf>,
+        /// Total seconds allowed for loading the page and completing the steps.
+        #[arg(long,default_value_t=15,value_parser=clap::value_parser!(u16).range(1..=120))]
+        timeout: u16,
+        /// TGK viewport width in character cells.
+        #[arg(long,default_value_t=80,value_parser=clap::value_parser!(u16).range(20..=200))]
+        cols: u16,
+        /// TGK viewport height in character cells.
+        #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u16).range(8..=90))]
+        rows: u16,
+    },
+}
+
 /// `croft hook ...`.
 #[derive(Subcommand, Debug)]
 pub enum HookAction {
@@ -173,6 +198,11 @@ pub enum CliCommand {
     /// (repeatable).
     /// Use `--interactive` for zoom, hover and streaming with TGK.
     Plot(PlotArgs),
+    /// Inspect and test a local web page with TGK.
+    Preview {
+        #[command(subcommand)]
+        action: PreviewAction,
+    },
     // Issue #694.
     /// Internal: hold one terminal pane's shell in a process of its own, so
     /// it outlives croft. croft starts it; not for manual use.
