@@ -1456,6 +1456,8 @@ For an address you enter yourself, run **Browser: Open Address in Split** in the
 | `Cmd/Ctrl++` / `Cmd/Ctrl+-` / `Cmd/Ctrl+0` | Zoom in / out / reset |
 | `Esc` / `Cmd/Ctrl+W` | Focus the left editor group / close this tab |
 
+The browser labels JavaScript questions and HTML dropdowns with their origin. Press `Esc` to cancel. Use `Cmd/Ctrl+C` to copy selected page text or `Cmd/Ctrl+V` to paste up to 1 MiB. Only an explicit copy can write to the clipboard.
+
 Refresh on save depends on your dev server. If the same command restarts in the same terminal and folder, the open tab can follow its new listening port. When croft cannot identify a unique replacement, select the new port and press `p`. Closing the tab stops the renderer and ends automatic reconnection.
 
 * Ports are found from `http://localhost:PORT` banners and `listening on :PORT` lines, and from a periodic poll of each pane's own processes. Quiet socket scans back off from 3 seconds to at most 30 seconds; terminal activity or pressing `r` restores the 3-second cadence. A port outside them (one a container publishes) is found from terminal output only.

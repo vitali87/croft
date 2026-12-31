@@ -36,6 +36,10 @@ pub enum CodeqlDbSource {
 /// step needs (e.g. the base ref a new branch forks from).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
+    /// A prompt, confirmation or alert from the named page request.
+    WebDialog {
+        id: u64,
+    },
     /// An explicit user navigation. None creates a separate browser tab.
     BrowserAddress {
         tab_id: Option<u64>,
@@ -641,7 +645,10 @@ impl InputPrompt {
         }
         // The kernel receives an exact line, including leading and trailing
         // spaces and an empty response.
-        if matches!(self.purpose, InputPurpose::NotebookInput { .. }) {
+        if matches!(
+            self.purpose,
+            InputPurpose::NotebookInput { .. } | InputPurpose::WebDialog { .. }
+        ) {
             return Some(self.value.clone());
         }
         let v = self.value.trim();

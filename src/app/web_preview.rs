@@ -1,18 +1,12 @@
 //! Dev-server preview. Croft owns the terminal, the tab and the input.
-//! One optional `tg serve` process owns the page. Both pipes run off the UI thread.
+//! Each view owns a lazily started renderer. Both pipes run off the UI thread.
+mod dialogs;
+mod transport;
 use super::*;
-use crate::idle_wait::SendToUi as _;
 use crate::widgets::ports::{PortEntry, PortOrigin};
-use base64::Engine as _;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::thread;
-
-const MAX_PNG: usize = 2 * 1024 * 1024;
-const MAX_LINE: u64 = 4 * 1024 * 1024;
+use transport::Transport;
 
 /// A listener in a Croft shell's process tree. Read this in the socket poll
 /// worker. Banners alone must never retarget an already trusted preview.
@@ -98,6 +92,8 @@ enum Update {
         size: (u32, u32),
     },
     Page(Value),
+    Question(Value),
+    Selection(String),
     Failed(String),
 }
 
@@ -113,14 +109,11 @@ pub(super) struct WebPreview {
     activity: &'static str,
     overloaded: bool,
     dragging: bool,
+    question: Option<u64>,
+    pending_question: Option<Value>,
+    selection: String,
     tx: Option<Transport>,
     rx: mpsc::Receiver<Update>,
-}
-
-struct Transport {
-    requests: mpsc::SyncSender<Value>,
-    // The supervisor observes disconnection even if the writer is blocked.
-    _lifetime: mpsc::Sender<()>,
 }
 
 fn session_url(entry: &PortEntry, origin: &PortOrigin) -> Option<url::Url> {
@@ -357,6 +350,7 @@ impl App {
             self.group_on_side(1).map(|g| g.tab_id),
         ];
         let focused = (self.focus == Pane::Editor).then_some(self.editor.tab_id);
+        let mut questions = Vec::new();
         self.web_previews.retain_mut(|p| {
             let Some(tab) = self
                 .editor_layout
@@ -374,8 +368,14 @@ impl App {
                 "hidden"
             };
             changed |= p.poll(tab, activity, &mut self.status);
+            if let Some(question) = p.pending_question.take() {
+                questions.push((p.tab_id, question));
+            }
             true
         });
+        for (tab, question) in questions {
+            self.offer_page_question(tab, question);
+        }
         changed
     }
 
@@ -391,6 +391,19 @@ impl App {
         else {
             return;
         };
+        if key_input::is_editor_copy_key(key) {
+            let text = p.selection.clone();
+            if !text.is_empty() {
+                self.deliver_copied_text(&text);
+            }
+            return;
+        }
+        if key_input::is_clipboard_paste_key(key) {
+            if let Some(text) = self.clipboard_text() {
+                self.web_preview_paste(&text);
+            }
+            return;
+        }
         if let Some(action) = shortcut(key) {
             if action == Action::Address {
                 self.browser_address(Some(self.editor.tab_id));
@@ -427,6 +440,10 @@ impl App {
     }
 
     pub(super) fn web_preview_paste(&mut self, text: &str) {
+        if text.len() > 1024 * 1024 {
+            self.status = "Browser paste is limited to 1 MiB".into();
+            return;
+        }
         if let Some(p) = self
             .web_previews
             .iter_mut()
@@ -612,8 +629,17 @@ impl WebPreview {
                     );
                     return true;
                 }
+                Ok(Update::Question(event)) => {
+                    self.pending_question = Some(event);
+                    return true;
+                }
+                Ok(Update::Selection(text)) => {
+                    self.selection = text;
+                    continue;
+                }
                 Ok(Update::Page(page)) => {
                     if let Some(url) = page["url"].as_str().and_then(web_address) {
+                        self.selection.clear();
                         self.location = url;
                     }
                     if let Some(loading) = page["loading"].as_bool() {
@@ -635,6 +661,9 @@ impl WebPreview {
                 Err(mpsc::TryRecvError::Disconnected) => "TGK stopped".into(),
             };
             self.tx = None;
+            // Release a reader waiting to send the next event even if the
+            // error tab stays open for retry.
+            self.rx = mpsc::channel().1;
             *status = format!("Web preview: {error}");
             tab.show_live_frame(format!("F5 retry · {status}"), Vec::new(), (0, 0));
             return true;
@@ -670,17 +699,7 @@ impl WebPreview {
             Vec::new(),
             (0, 0),
         );
-        let (tx, requests) = mpsc::sync_channel(128);
-        let (lifetime, cancelled) = mpsc::channel();
-        let (updates, rx) = mpsc::channel();
-        let tg = std::env::var_os("CROFT_TG").unwrap_or_else(|| crate::proc::program("tg"));
-        // Resolve on the caller so tests can use a thread-local stand-in.
-        let command = crate::proc::command_at("tg", tg);
-        thread::spawn(move || {
-            if let Err(e) = serve(command, requests, cancelled, &updates) {
-                let _ = updates.send_to_ui(Update::Failed(e.to_string()));
-            }
-        });
+        let (tx, rx) = transport::launch();
         Self {
             tab_id: tab.tab_id,
             source,
@@ -693,10 +712,10 @@ impl WebPreview {
             activity: "focused",
             overloaded: false,
             dragging: false,
-            tx: Some(Transport {
-                requests: tx,
-                _lifetime: lifetime,
-            }),
+            selection: String::new(),
+            question: None,
+            pending_question: None,
+            tx: Some(tx),
             rx,
         }
     }
@@ -721,125 +740,6 @@ impl WebPreview {
             self.send(json!({"op":"credit"}));
         } else if old.width != cols || old.height != rows {
             self.send(json!({"op":"resize", "cols":cols, "rows":rows}));
-        }
-    }
-}
-
-fn serve(
-    mut command: Command,
-    requests: mpsc::Receiver<Value>,
-    cancelled: mpsc::Receiver<()>,
-    updates: &mpsc::Sender<Update>,
-) -> Result<()> {
-    let cache = crate::marketplace::Scratch::new(std::env::temp_dir().join(format!(
-        "croft-preview-{}",
-        crate::paths::random_hex_nonce()
-    )))?;
-    command
-        .arg("serve")
-        .arg("--cache")
-        .arg(cache.path())
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = crate::proc::spawn_retrying_busy(&mut command)
-        .context("Cannot start tg serve. Install TGK or set CROFT_TG to its executable")?;
-    let output = child.stdout.take().unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let events = updates.clone();
-    let reader = thread::spawn(move || {
-        if let Err(e) = read_events(output, &events) {
-            let _ = events.send_to_ui(Update::Failed(e.to_string()));
-        }
-    });
-    let failures = updates.clone();
-    let writer = thread::spawn(move || {
-        let result = (|| -> std::io::Result<()> {
-            writeln!(
-                input,
-                "{}",
-                json!({"op":"frames","as":"png","limit":MAX_PNG})
-            )?;
-            for request in requests {
-                writeln!(input, "{request}")?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = failures.send_to_ui(Update::Failed(e.to_string()));
-        }
-    });
-    // Wait for the view to close independently of both pipe threads. The
-    // normal case drains the queue and closes stdin without a forced kill.
-    let _ = cancelled.recv();
-    // EOF asks TGK to shut down its browser hosts. Bound the grace period.
-    for _ in 0..40 {
-        if child.try_wait()?.is_some() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: the unreaped child leads its own process group. Kill its
-        // browser helpers too, so inherited pipe handles can't block shutdown.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = reader.join();
-    let _ = writer.join();
-    Ok(())
-}
-
-fn read_events(output: impl Read, updates: &mpsc::Sender<Update>) -> Result<()> {
-    let mut input = BufReader::new(output);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let len = input.by_ref().take(MAX_LINE).read_until(b'\n', &mut line)?;
-        anyhow::ensure!(
-            len > 0,
-            "tg serve exited. Check TGK and its Ladybird runtime"
-        );
-        anyhow::ensure!(line.ends_with(b"\n"), "Oversized or incomplete TGK event");
-        let event: Value = serde_json::from_slice(&line)?;
-        match event["event"].as_str() {
-            Some("page") => {
-                if updates.send_to_ui(Update::Page(event)).is_err() {
-                    return Ok(());
-                }
-            }
-            Some("error") => {
-                let message = event["message"].as_str().unwrap_or("TGK failed");
-                anyhow::bail!(
-                    "{}",
-                    message
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(180)
-                        .collect::<String>()
-                );
-            }
-            Some("frame") => {
-                let id = event["frame"].as_u64().context("Missing frame id")?;
-                let data = event["png"]
-                    .as_str()
-                    .context("TGK 0.2.0 or newer required for PNG frames")?;
-                let png = base64::engine::general_purpose::STANDARD.decode(data)?;
-                anyhow::ensure!(
-                    png.len() <= MAX_PNG && png.starts_with(b"\x89PNG\r\n\x1a\n"),
-                    "Invalid TGK PNG"
-                );
-                let size = crate::iterm2_inline::validate_terminal_inline_image(&png)?;
-                if updates.send_to_ui(Update::Frame { id, png, size }).is_err() {
-                    return Ok(());
-                }
-            }
-            // Page content, console and clipboard events carry no authority in Croft.
-            _ => {}
         }
     }
 }

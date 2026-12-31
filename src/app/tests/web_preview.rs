@@ -371,3 +371,158 @@ fn browser_palette_requires_an_explicit_url_and_does_not_launch_on_cancel() {
     assert!(app.web_preview_focused(), "{}", app.status);
     assert!(draw_screen(&mut app, 150, 45).contains("https://example.org"));
 }
+
+fn with_event(tmp: &Path, event: Value) -> App {
+    let script = RECORD.replace(
+        "echo '{\"event\":\"frame",
+        &format!("echo '{event}'\n                echo '{{\"event\":\"frame"),
+    );
+    let mut app = preview_app(tmp, &script);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "frame after the event", || {
+        app.poll_web_preview();
+        app.editor
+            .image
+            .as_ref()
+            .is_some_and(|i| !i.bytes.is_empty())
+    });
+    draw(&mut app, 150, 45);
+    app
+}
+
+#[test]
+fn page_dialog_responds_once_and_never_looks_like_a_croft_request() {
+    for accept in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = with_event(
+            tmp.path(),
+            serde_json::json!({"event":"dialog", "kind":"prompt","message":"Search","default":"old"}),
+        );
+        let prompt = app.input_prompt.as_ref().expect("page prompt");
+        assert!(prompt.title.contains("127.0.0.1:5173") && prompt.title.contains("Page"));
+        assert!(app.screencast_hides_typing());
+        app.handle_paste("  café  ");
+        app.handle_key(key(
+            if accept { KeyCode::Enter } else { KeyCode::Esc },
+            KeyModifiers::NONE,
+        ))
+        .unwrap();
+        assert!(app.input_prompt.is_none());
+        app.editor.close_active();
+        closed(&mut app, tmp.path());
+        let answers: Vec<_> = requests(tmp.path())
+            .into_iter()
+            .filter(|r| r["op"] == "dialog")
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["accept"], accept);
+        if accept {
+            assert_eq!(answers[0]["text"], "  café  ");
+        } else {
+            assert!(answers[0]["text"].is_null());
+        }
+    }
+}
+
+#[test]
+fn page_select_uses_enabled_ids_and_escape_cancels() {
+    for accept in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = with_event(
+            tmp.path(),
+            serde_json::json!({"event":"menu","items":[
+                {"label":"No","id":0,"enabled":false},{"label":"Yes","id":11,"enabled":true},
+                {"label":"Again","id":32,"enabled":true,"selected":true}
+            ]}),
+        );
+        assert_eq!(
+            app.list_picker
+                .as_ref()
+                .expect("HTML select")
+                .selected_row()
+                .unwrap()
+                .id,
+            "32"
+        );
+        app.handle_key(key(KeyCode::Up, KeyModifiers::NONE))
+            .unwrap();
+        app.handle_key(key(KeyCode::Up, KeyModifiers::NONE))
+            .unwrap();
+        assert_ne!(
+            app.list_picker.as_ref().unwrap().selected_row().unwrap().id,
+            "0"
+        );
+        if accept {
+            app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+                .unwrap();
+        }
+        app.handle_key(key(
+            if accept { KeyCode::Enter } else { KeyCode::Esc },
+            KeyModifiers::NONE,
+        ))
+        .unwrap();
+        app.editor.close_active();
+        closed(&mut app, tmp.path());
+        let answers: Vec<_> = requests(tmp.path())
+            .into_iter()
+            .filter(|r| r["op"] == "menu")
+            .collect();
+        assert_eq!(answers.len(), 1);
+        if accept {
+            assert_eq!(answers[0]["item"], 11);
+        } else {
+            assert!(answers[0]["item"].is_null());
+        }
+    }
+}
+
+#[test]
+fn browser_rejects_large_pastes_before_the_transport_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    app.handle_paste(&"b".repeat(1024 * 1024 + 1));
+    assert!(app.status.contains("1 MiB"), "{}", app.status);
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(!requests(tmp.path()).iter().any(|r| r["op"] == "text"));
+}
+
+#[test]
+fn only_an_explicit_copy_delivers_the_page_selection() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = with_event(
+        tmp.path(),
+        serde_json::json!({"event":"selection","text":"selected words"}),
+    );
+    let sent = relay_copied(&mut app, |app| {
+        app.handle_key(key(KeyCode::Char('c'), KeyModifiers::SUPER))
+            .unwrap();
+    });
+    assert_eq!(sent.as_deref(), Some("selected words"));
+    let second = tempfile::tempdir().unwrap();
+    let mut second_app = with_event(
+        second.path(),
+        serde_json::json!({"event":"clipboard","text":"unexpected"}),
+    );
+    let untrusted = relay_copied(&mut second_app, |app| {
+        app.handle_key(key(KeyCode::Char('c'), KeyModifiers::SUPER))
+            .unwrap();
+    });
+    assert!(untrusted.is_none());
+}
+
+#[test]
+fn browser_clipboard_paste_uses_the_text_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    app.clipboard_reader = || Some("two\nlines".into());
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::SUPER))
+        .unwrap();
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(
+        requests(tmp.path())
+            .iter()
+            .any(|r| r["op"] == "text" && r["text"] == "two\nlines")
+    );
+}
