@@ -782,97 +782,6 @@ pub(super) fn render_hex(
     );
 }
 
-/// Paint an archive browser tab (#179): header, member rows (selected
-/// highlighted, sizes right-aligned), and a hint row. Frame truth for
-/// the row band is written back for mouse hit-testing.
-pub(super) fn render_archive(
-    view: &mut crate::archive::ArchiveView,
-    path: Option<&Path>,
-    inner: Rect,
-    buf: &mut Buffer,
-    bg: Color,
-    theme: crate::theme::Theme,
-) {
-    let bg_style = Style::default().bg(bg);
-    for y in inner.y..inner.y + inner.height {
-        for x in inner.x..inner.x + inner.width {
-            buf[(x, y)].set_style(bg_style);
-            buf[(x, y)].set_symbol(" ");
-        }
-    }
-    view.rows_top = 0;
-    view.rows_visible = 0;
-    if inner.height < 4 || inner.width < 20 {
-        return;
-    }
-    let name = path
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| String::from("(archive)"));
-    let header = format!(
-        " {} · {} · {} members · {} bytes ",
-        name,
-        view.kind.label(),
-        view.entries.len(),
-        view.source_byte_size
-    );
-    buf.set_stringn(
-        inner.x,
-        inner.y,
-        &header,
-        inner.width as usize,
-        Style::default()
-            .fg(theme.ui(Color::White))
-            .bg(theme.ui(Color::Rgb(0x09, 0x4d, 0x77)))
-            .add_modifier(Modifier::BOLD),
-    );
-    let rows_top = inner.y + 1;
-    let rows = inner.height - 2;
-    view.rows_top = rows_top;
-    view.rows_visible = rows;
-    // Keep the selection visible.
-    if view.selected < view.scroll {
-        view.scroll = view.selected;
-    } else if view.selected >= view.scroll + rows as usize {
-        view.scroll = view.selected + 1 - rows as usize;
-    }
-    for r in 0..rows as usize {
-        let idx = view.scroll + r;
-        let Some(entry) = view.entries.get(idx) else {
-            break;
-        };
-        let y = rows_top + r as u16;
-        let marker = if entry.dir { "▸ " } else { "  " };
-        let size = if entry.dir {
-            String::new()
-        } else {
-            format!("{} ", entry.size)
-        };
-        let style = if idx == view.selected {
-            Style::default()
-                .fg(theme.accent_contrast_fg())
-                .bg(theme.accent())
-        } else if entry.dir {
-            Style::default().fg(Color::DarkGray).bg(bg)
-        } else {
-            Style::default().fg(theme.ui(Color::Gray)).bg(bg)
-        };
-        let name_w = (inner.width as usize).saturating_sub(size.len() + 3);
-        let line = format!(" {marker}{:<name_w$}{size}", entry.path, name_w = name_w);
-        buf.set_stringn(inner.x, y, &line, inner.width as usize, style);
-    }
-    let hint = " Enter: open member · E: extract member to a folder ";
-    buf.set_stringn(
-        inner.x,
-        inner.y + inner.height - 1,
-        hint,
-        inner.width as usize,
-        Style::default()
-            .fg(theme.ui(Color::Gray))
-            .bg(theme.ui(Color::Rgb(0x07, 0x33, 0x55))),
-    );
-}
-
 /// The tree an extension's program shows of a file (#3095).
 pub(super) fn render_tree(
     view: &mut crate::ext_tree::TreeView,
@@ -1140,7 +1049,7 @@ pub(super) fn render_sheet(
                         .add_modifier(Modifier::BOLD);
                     if sheet.null_cells.contains(&(row_idx, *c)) {
                         let null_style = cursor_style.add_modifier(Modifier::ITALIC);
-                        let null = crate::sqlite_view::NULL_LABEL;
+                        let null = crate::ext_table::NULL_LABEL;
                         write_cell(buf, body_x + *x_off, y, w, null, null_style);
                     } else {
                         write_cell(buf, body_x + *x_off, y, w, cell_text, cursor_style);
@@ -1151,7 +1060,7 @@ pub(super) fn render_sheet(
                 let null_style = style
                     .fg(theme.ui(Color::DarkGray))
                     .add_modifier(Modifier::ITALIC);
-                let null = crate::sqlite_view::NULL_LABEL;
+                let null = crate::ext_table::NULL_LABEL;
                 write_cell(buf, body_x + *x_off, y, w, null, null_style);
             } else {
                 write_cell(buf, body_x + *x_off, y, w, cell_text, style);
@@ -1214,7 +1123,7 @@ pub(super) fn render_sheet(
                         .map(super::render::visible_control)
                         .collect::<String>()
                 })
-                .unwrap_or_else(|| crate::sheet::column_letters_pub(sheet.cur_col as u32 + 1));
+                .unwrap_or_else(|| crate::sheet::column_letters(sheet.cur_col as u32 + 1));
             let shown: String = head.chars().map(super::render::visible_control).collect();
             Some(format!("{col_name}: {shown}"))
         } else {
@@ -1302,7 +1211,6 @@ impl Editor {
         self.sheet = None;
         self.hex = None;
         self.log = None;
-        self.archive = None;
         self.tree = None;
         self.markdown_preview = None;
         self.pr_review = None;
@@ -1311,6 +1219,7 @@ impl Editor {
         // A page or links landing after the tab moved on are not its.
         self.pdf_jobs = PdfJobs::default();
         self.media_probe = None;
+        self.wanted_viewer = None;
     }
 
     /// Turn this tab into a viewer of `path`, whose text side is an empty
@@ -1375,7 +1284,6 @@ impl Editor {
             ("sheet", self.sheet.is_some()),
             ("hex", self.hex.is_some()),
             ("log", self.log.is_some()),
-            ("archive", self.archive.is_some()),
             ("tree", self.tree.is_some()),
             ("markdown preview", self.markdown_preview.is_some()),
             ("PR review", self.pr_review.is_some()),
@@ -1571,25 +1479,23 @@ impl Editor {
         }
     }
 
-    /// Read-only SQLite browser (#182): tables as sheet-grid
-    /// worksheets, through the standard sheet install.
-    pub(super) fn open_sqlite(&mut self, path: &Path) -> Result<()> {
-        let view = crate::sqlite_view::open_database(path)
-            .map_err(|e| anyhow::anyhow!("SQLite open failed: {e}"))?;
-        self.install_sheet_view(path, view);
+    /// Show `path`, which only the extension's `viewer` can read (#3095), as its
+    /// bytes, and note that the app is to ask that program. A
+    /// tab that shows it so already keeps how far that got.
+    pub(super) fn open_for_extension(&mut self, path: &Path, viewer: &'static str) -> Result<()> {
+        let same = self.path.as_deref() == Some(path) && self.hex.is_some();
+        let before = self.wanted_viewer.take().filter(|_| same);
+        self.open_hex(path)?;
+        self.wanted_viewer = Some(before.unwrap_or(WantedViewer {
+            viewer,
+            state: WantedState::New,
+        }));
         Ok(())
     }
 
-    /// docx/odt read-only preview (#181): the document walks into
-    /// markdown and renders through the preview machinery; embedded
-    /// images extract to scratch and ride the inline-image overlay.
-    pub(super) fn open_doc_preview(&mut self, path: &Path) -> Result<()> {
-        let (md, scratch) = crate::docx::to_markdown_lazy(path, &mut || {
-            crate::paths::doc_images_scratch_dir().ok()
-        })
-        .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
-        self.show_document(path, md, scratch.as_deref());
-        Ok(())
+    /// Show the tables that a program read from `path` in this tab.
+    pub fn show_tables(&mut self, path: &Path, view: crate::sheet::SheetView) {
+        self.install_sheet_view(path, view);
     }
 
     /// Show what an extension's `program` read from `path` (#3095). In a tab
@@ -1604,12 +1510,8 @@ impl Editor {
         let scroll = there
             .filter(|md| md.program.is_some() && md.doc_path.as_deref() == Some(path))
             .map_or(0, |md| md.scroll);
-        // The pictures of the reading before go with it.
-        let before = there.and_then(|md| md.program.as_ref()?.pictures.clone());
-        self.show_document(path, markdown, program.pictures.as_deref());
-        if let Some(before) = before {
-            let _ = std::fs::remove_dir_all(before);
-        }
+        let pictures = program.pictures.as_ref().map(|folder| folder.path());
+        self.show_document(path, markdown, pictures);
         if let Some(md) = self.markdown_preview.as_mut() {
             md.program = Some(program);
             md.scroll = scroll;
@@ -1689,30 +1591,6 @@ impl Editor {
         self.status = format!("Opened document {}", path.display());
     }
 
-    /// Archive browser (#179): list the members read-only; Enter
-    /// extracts one to scratch and reopens it through the dispatch.
-    pub(super) fn open_archive(
-        &mut self,
-        path: &Path,
-        kind: crate::archive::ArchiveKind,
-    ) -> Result<()> {
-        let view = crate::archive::list(path, kind).map_err(|e| {
-            let reason = if crate::archive::is_list_cap_error(&e) {
-                Refusal::PastCap
-            } else {
-                Refusal::NotItsFormat
-            };
-            refused(reason, format!("Archive open failed: {e}"))
-        })?;
-        // A listing that succeeds positively disproves any refusal armed
-        // for this path, so it cannot be left to explain a later view.
-        self.route_note = None;
-        self.become_viewer(path, Self::disk_stamp_of(path));
-        self.archive = Some(view);
-        self.status = format!("Opened archive {}", path.display());
-        Ok(())
-    }
-
     /// Rendered SVG preview (#175): rasterise through resvg at a fixed
     /// quality (the PDF philosophy — one raster per open, no re-render
     /// on pane resize) and hand the PNG to the standard image pipeline.
@@ -1750,8 +1628,8 @@ impl Editor {
     /// by extension.
     pub(super) fn install_sheet_view(&mut self, path: &Path, view: crate::sheet::SheetView) {
         self.become_viewer(path, Self::disk_stamp_with_wal(path, view.kind.paged()));
-        self.write_protected =
-            view.kind == crate::sheet::SheetKind::Xlsx && write_protection(path).is_some();
+        let editable = (view.program.as_ref()).is_some_and(|p| p.editable.contains(&true));
+        self.write_protected = editable && write_protection(path).is_some();
         self.overwrite_protected_armed = false;
         self.status = format!("Opened {} ({})", path.display(), view.kind.label());
         self.sheet = Some(view);
@@ -1885,7 +1763,6 @@ impl Editor {
             || self.sheet.is_some()
             || self.image.is_some()
             || self.hex.is_some()
-            || self.archive.is_some()
             || self.tree.is_some()
             || self.pr_review.is_some()
             || self.fleet.is_some()
@@ -1893,7 +1770,7 @@ impl Editor {
             // A rendered log's text side is an empty stub, so a save would
             // write one blank line over the file — the #185 truncation class.
             || self.log.is_some()
-            // A docx/odt preview's text side is a STUB (#200 review):
+            // A document or media preview's text side is a STUB (#200 review):
             // letting a save through would overwrite the document with
             // the placeholder, the exact #185 class.
             || self
@@ -1902,21 +1779,11 @@ impl Editor {
                 .is_some_and(|md| md.doc_path.is_some())
     }
 
-    /// Route a gzip-magic file: a tar inside opens the archive browser, one
-    /// compressed text file opens as its text (#1469). `false` leaves the
-    /// caller to fall back to hex; a size refusal on either route rides
-    /// along as the route note so the viewer can say why.
+    /// Open a gzip that holds no tar as the text of the one file it compresses,
+    /// such as a rotated `app.log.1.gz` (#1469). `false`, for a binary one or one
+    /// too large once decompressed, leaves the caller to fall back to hex; a size
+    /// refusal rides along as the route note so the viewer can say why.
     pub(super) fn route_gzip(&mut self, path: &Path) -> bool {
-        match self.open_archive(path, crate::archive::ArchiveKind::TarGz) {
-            Ok(()) => return true,
-            Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                self.route_note = Some((path.to_path_buf(), e.to_string()));
-                return false;
-            }
-            Err(_) => {}
-        }
-        // Not a tar: one compressed file, such as a rotated `app.log.1.gz`.
-        // Its text opens; binary, or too large once decompressed, stays hex.
         match self.open_gunzipped(path) {
             Ok(()) => true,
             Err(e) => {
@@ -2110,6 +1977,9 @@ impl Editor {
     /// the explicit "Reopen as Hex" command. `pub` for that command's
     /// dispatch; extension routing never needs to call it directly.
     pub fn open_hex(&mut self, path: &Path) -> Result<()> {
+        // Bytes someone asked for stay when an extension's answer comes;
+        // `open_for_extension` notes its wish after this.
+        self.wanted_viewer = None;
         // `open` is also the same-path reload behind the FS-sync sweep:
         // refresh the existing view in place so the reader keeps their
         // offset through an external rewrite (the PDF restore-page
@@ -2194,246 +2064,48 @@ impl Editor {
         Ok(SaveOutcome::Saved)
     }
 
-    /// Save a CSV/TSV grid or patch an xlsx workbook. Only direct Save can
-    /// confirm a workbook warning, for the same edits and disk revision.
-    pub fn sheet_save(&mut self, force: bool, direct_save: bool) -> Result<SaveOutcome> {
+    /// Save a CSV/TSV grid.
+    pub fn sheet_save(&mut self, force: bool) -> Result<SaveOutcome> {
         let Some(path) = self.path.clone() else {
             anyhow::bail!("No file open");
         };
-        let Some(view) = self.sheet.as_ref() else {
+        let disk_changed = self.disk_changed_externally();
+        let Some(view) = self.sheet.as_mut() else {
             anyhow::bail!("Not a sheet tab");
         };
-        let delim = match view.kind {
-            crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv => Some(view.delim),
-            crate::sheet::SheetKind::Xlsx => None,
-            crate::sheet::SheetKind::Sqlite => {
-                anyhow::bail!("SQLite databases are read-only in the browser")
-            }
-            crate::sheet::SheetKind::Program => {
-                anyhow::bail!("Its extension saves it: save it on its own first")
-            }
-            _ => anyhow::bail!("This workbook format is read-only (xls/ods/xlsb)"),
-        };
-        let disk_changed = self.disk_changed_externally();
-        if delim.is_some() && !force && disk_changed {
+        if view.kind == crate::sheet::SheetKind::Program {
+            anyhow::bail!("Its extension saves it: save it on its own first");
+        }
+        if !force && disk_changed {
             self.disk_conflict = true;
             return Ok(SaveOutcome::DiskConflict);
         }
-        let view = self.sheet.as_mut().expect("checked above");
-        match delim {
-            Some(delim) => {
-                let data = match view.sheets.get(view.current_sheet) {
-                    Some(d) => d,
-                    None => anyhow::bail!("No worksheet"),
-                };
-                // The file's own line ending, read from its first line.
-                let original = std::fs::read(&path).unwrap_or_default();
-                let crlf = original
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .is_some_and(|i| i > 0 && original[i - 1] == b'\r');
-                // Unchanged rows go back as the file had them (#1375), keeping
-                // the detected delimiter, UTF-8 BOM, and Excel `sep=` line
-                // (#1003).
-                let bytes = crate::sheet::serialize_delimited_with_meta(
-                    data,
-                    delim,
-                    crlf,
-                    &original,
-                    view.has_utf8_bom,
-                    view.sep_header.as_deref(),
-                    view.kind == crate::sheet::SheetKind::Csv,
-                );
-                std::fs::write(&path, &bytes)
-                    .map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
-                view.cell_edits.clear();
-                self.status = format!("Saved {}", path.display());
-            }
-            None => {
-                // Disk changes, formula replacement and clearing manual
-                // results each require their own confirmation. Use the
-                // exact bytes about to be patched, even if the stamp was reused.
-                let stamp = Self::disk_stamp_of(&path);
-                let raw = std::fs::read(&path)?;
-                let revision = crate::sheet::workbook_revision(&raw);
-                if disk_changed
-                    || view.conflict_revision.is_some()
-                    || view.warning_revision.is_some_and(|old| old != revision)
-                {
-                    view.warning_revision = None;
-                    view.confirm_formulas = false;
-                    view.confirm_manual = false;
-                    if !(direct_save && force && view.conflict_revision == Some(revision)) {
-                        self.disk_conflict = true;
-                        view.conflict_revision = Some(revision);
-                        return Ok(SaveOutcome::DiskConflict);
-                    }
-                    view.conflict_revision = None;
-                    self.disk_stamp = stamp;
-                    self.disk_conflict = false;
-                }
-                // A sibling rename only needs directory access. Recheck the
-                // workbook itself even if it was writable when opened (#3118).
-                let protection = write_protection(&path);
-                self.write_protected = protection.is_some();
-                let confirmed = direct_save
-                    && self.overwrite_protected_armed
-                    && view.warning_revision == Some(revision);
-                if protection == Some(WriteProtection::NotOwned) {
-                    self.overwrite_protected_armed = false;
-                    anyhow::bail!(
-                        "Permission denied: cannot replace another user's read-only workbook"
-                    );
-                }
-                if protection == Some(WriteProtection::Owned) && !confirmed {
-                    self.overwrite_protected_armed = false;
-                    if direct_save {
-                        view.warning_revision = Some(revision);
-                    }
-                    return Ok(SaveOutcome::WriteProtected);
-                }
-                self.overwrite_protected_armed = confirmed && self.write_protected;
-                let overwrite_formulas = direct_save && view.confirm_formulas;
-                let allow_manual = direct_save && view.confirm_manual;
-                let report = match crate::sheet::save_xlsx_snapshot(
-                    &path,
-                    &view.sheets,
-                    &view.cell_edits,
-                    overwrite_formulas,
-                    allow_manual,
-                    &raw,
-                    &mut crate::sheet::FormulaBudget::new(),
-                ) {
-                    Ok(report) => report,
-                    Err(e) if e == crate::sheet::CONFIRM_MANUAL_RECALC => {
-                        view.confirm_manual = direct_save;
-                        view.confirm_formulas = overwrite_formulas;
-                        view.warning_revision = direct_save.then_some(revision);
-                        if direct_save {
-                            anyhow::bail!("{e} Save again to confirm.");
-                        }
-                        anyhow::bail!("{e} Save this workbook separately to confirm.");
-                    }
-                    Err(e) => anyhow::bail!("Workbook save failed: {e}"),
-                };
-                view.confirm_manual = false;
-                view.confirm_formulas = direct_save && !report.formula_skipped.is_empty();
-                view.warning_revision = view.confirm_formulas.then_some(report.revision);
-                if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
-                    view.cell_edits.clear();
-                    self.status = format!(
-                        "Saved {} ({} cell{})",
-                        path.display(),
-                        report.written,
-                        if report.written == 1 { "" } else { "s" }
-                    );
-                } else {
-                    // Keep ONLY the skipped formula cells pending.
-                    let names = &view.sheets;
-                    view.cell_edits.retain(|&(si, r, c)| {
-                        names.get(si).is_some_and(|d| {
-                            let address = format!(
-                                "{}!{}{}",
-                                d.name,
-                                crate::sheet::column_letters_pub(d.origin.1 + c as u32 + 1),
-                                d.origin.0 + r as u32 + 2
-                            );
-                            report.formula_skipped.contains(&address)
-                                || report.array_blocked.contains(&address)
-                        })
-                    });
-                    self.status = format!(
-                        "Saved {} cell{}; {} formula cell{} kept ({}) - Cmd+S again overwrites the formulas",
-                        report.written,
-                        if report.written == 1 { "" } else { "s" },
-                        report.formula_skipped.len(),
-                        if report.formula_skipped.len() == 1 {
-                            ""
-                        } else {
-                            "s"
-                        },
-                        report.formula_skipped.join(", ")
-                    );
-                }
-                if !report.array_blocked.is_empty() {
-                    self.status = format!(
-                        "Saved {} cells. Array or data table edits remain unsaved ({})",
-                        report.written,
-                        report.array_blocked.join(", ")
-                    );
-                    if !report.formula_skipped.is_empty() {
-                        self.status.push_str(&format!(
-                            ". Save again to replace formulas in {}",
-                            report.formula_skipped.join(", ")
-                        ));
-                    }
-                }
-                if report.manual_recalculation {
-                    self.status.push_str(" · Cached results cleared. Recalculate this manual workbook in your spreadsheet app.");
-                }
-                // The save dropped every formula's cached result (#1125):
-                // the grid shows those cells' formulas instead of totals
-                // that may no longer hold, header row included. A formula
-                // cell still holding a typed overwrite keeps it. One batch
-                // per sheet, so the columns are measured once.
-                let index: std::collections::HashMap<&str, usize> = view
-                    .sheets
-                    .iter()
-                    .enumerate()
-                    .map(|(si, s)| (s.name.as_str(), si))
-                    .collect();
-                let mut shown: std::collections::BTreeMap<usize, Vec<_>> = Default::default();
-                let mut skipped = Vec::new();
-                for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
-                    let Some(&si) = index.get(sheet_name.as_str()) else {
-                        continue;
-                    };
-                    let (top, left) = view.sheets[si].origin;
-                    // The header row is the file's row `top + 1`.
-                    let (Some(r), Some(c)) = (
-                        row_1based.checked_sub(top + 1).map(|v| v as usize),
-                        col_1based.checked_sub(left + 1).map(|v| v as usize),
-                    ) else {
-                        continue;
-                    };
-                    let row = r.checked_sub(1);
-                    if let Some(r) = row
-                        && view.cell_edits.contains(&(si, r, c))
-                    {
-                        skipped.push(((si, r, c), formula));
-                        continue;
-                    }
-                    let display = crate::sheet::formula_display(formula);
-                    shown.entry(si).or_default().push((row, c, display));
-                }
-                let mut overwritten = Vec::new();
-                for (sheet_name, row_1based, col_1based, formula) in report.overwritten_formulas {
-                    let Some(&si) = index.get(sheet_name.as_str()) else {
-                        continue;
-                    };
-                    let (top, left) = view.sheets[si].origin;
-                    let (Some(r), Some(c)) = (
-                        row_1based.checked_sub(top + 2).map(|v| v as usize),
-                        col_1based.checked_sub(left + 1).map(|v| v as usize),
-                    ) else {
-                        continue;
-                    };
-                    overwritten.push(((si, r, c), formula));
-                }
-                for (cell, formula) in skipped {
-                    view.refresh_undo_formula(cell, formula);
-                }
-                for (cell, formula) in overwritten {
-                    view.record_overwritten_formula(cell, formula);
-                }
-                for (si, cells) in shown {
-                    view.sheets[si].set_cells(cells);
-                }
-            }
-        }
+        let Some(data) = view.sheets.get(view.current_sheet) else {
+            anyhow::bail!("No worksheet");
+        };
+        // The file's own line ending, read from its first line.
+        let original = std::fs::read(&path).unwrap_or_default();
+        let crlf = original
+            .iter()
+            .position(|&c| c == b'\n')
+            .is_some_and(|i| i > 0 && original[i - 1] == b'\r');
+        // Unchanged rows go back as the file had them (#1375), keeping
+        // the detected delimiter, UTF-8 BOM, and Excel `sep=` line
+        // (#1003).
+        let bytes = crate::sheet::serialize_delimited_with_meta(
+            data,
+            view.delim,
+            crlf,
+            &original,
+            view.has_utf8_bom,
+            view.sep_header.as_deref(),
+            view.kind == crate::sheet::SheetKind::Csv,
+        );
+        std::fs::write(&path, &bytes).map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
         view.saved_grid();
+        let still_dirty = view.dirty;
+        self.status = format!("Saved {}", path.display());
         self.overwrite_protected_armed = false;
-        let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);
         self.disk_stamp = Self::disk_stamp_of(&path);
         self.disk_conflict = false;
         self.set_dirty(still_dirty);
@@ -2446,6 +2118,7 @@ impl Editor {
         let view = self.sheet.as_mut()?;
         let cell = view.commit_edit()?;
         let unsaved = view.dirty;
+        self.overwrite_protected_armed = false;
         self.set_dirty(unsaved);
         Some(cell)
     }
@@ -2468,9 +2141,8 @@ impl Editor {
 
     /// What hot exit and the update relaunch keep of a grid's unsaved
     /// edits (#1593), `None` when it has none: a CSV/TSV grid as the text a
-    /// save would write, an xlsx as its edited cells `(sheet, row, col,
-    /// value)` by worksheet name, the cells its save applies, and an extension's
-    /// tables the same way, by table name and with rows of the table. The cell being typed into
+    /// save would write, an extension's tables as their edited cells `(table,
+    /// row, col, value)`, with rows of the table. The cell being typed into
     /// counts as edited, as a save would commit it.
     pub fn sheet_backup(&self) -> Option<(Option<String>, Vec<SheetCellEdit>)> {
         let view = self.sheet.as_ref()?;
@@ -2505,36 +2177,9 @@ impl Editor {
                     Vec::new(),
                 ))
             }
-            crate::sheet::SheetKind::Xlsx => {
-                let mut cells: Vec<_> = view
-                    .cell_edits
-                    .iter()
-                    .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
-                    .filter_map(|&(s, r, c)| {
-                        let data = view.sheets.get(s)?;
-                        Some((
-                            data.name.clone(),
-                            r + data.origin.0 as usize,
-                            c + data.origin.1 as usize,
-                            data.cell_value(r, c).to_string(),
-                        ))
-                    })
-                    .collect();
-                if let Some((s, r, c, value)) = pending
-                    && let Some(data) = view.sheets.get(s)
-                {
-                    cells.push((
-                        data.name.clone(),
-                        r + data.origin.0 as usize,
-                        c + data.origin.1 as usize,
-                        value.to_string(),
-                    ));
-                }
-                (!cells.is_empty()).then_some((None, cells))
-            }
             crate::sheet::SheetKind::Program => {
                 let typed = pending.and_then(|(sheet, row, column, value)| {
-                    let table = view.sqlite_pages.get(sheet)?.0.clone();
+                    let table = view.table_pages.get(sheet)?.0.clone();
                     let row = view.sheets.get(sheet)?.row_base + row;
                     Some((table, row, column, value.to_string()))
                 });
@@ -2548,130 +2193,41 @@ impl Editor {
                 cells.extend(typed);
                 (!cells.is_empty()).then_some((None, cells))
             }
-            _ => None,
         }
     }
 
-    /// Restored xlsx formulas queued for save alongside [`Self::sheet_backup`],
-    /// so hot exit and update relaunch keep formula definitions and attributes
-    /// instead of saving them back as literal strings.
-    pub fn sheet_formula_backup(&self) -> Vec<crate::sheet::SheetFormulaEdit> {
-        let Some(view) = self.sheet.as_ref() else {
-            return Vec::new();
-        };
-        if view.kind != crate::sheet::SheetKind::Xlsx {
-            return Vec::new();
-        }
-        let pending = self.sheet_pending_cell();
-        view.cell_edits
-            .iter()
-            .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
-            .filter_map(|&(s, r, c)| {
-                let data = view.sheets.get(s)?;
-                let formula = data.formulas.get(&(r, c))?;
-                Some((
-                    data.name.clone(),
-                    r + data.origin.0 as usize,
-                    c + data.origin.1 as usize,
-                    formula.clone(),
-                ))
-            })
-            .collect()
-    }
-
-    /// Put a grid's backed-up edits (#1593) over the file just opened in
-    /// it, as unsaved edits: a CSV/TSV's text re-read into the grid, an
-    /// xlsx's cells set again and queued for its save. Returns the xlsx
-    /// cells it could not set (their worksheet or row is gone from the
-    /// workbook), which the caller keeps rather than lose. The tab turns
-    /// dirty only when something was put back.
-    pub fn restore_sheet_edits(
-        &mut self,
-        text: Option<&str>,
-        cells: &[SheetCellEdit],
-        workbook_coordinates: bool,
-    ) -> Vec<SheetCellEdit> {
-        self.restore_sheet_edits_with_formulas(text, cells, &[], workbook_coordinates)
-    }
-
-    /// Like [`Self::restore_sheet_edits`], also restoring any queued xlsx
-    /// [`crate::sheet::SavedFormula`] metadata attached to recovered cells.
-    pub fn restore_sheet_edits_with_formulas(
-        &mut self,
-        text: Option<&str>,
-        cells: &[SheetCellEdit],
-        formulas: &[crate::sheet::SheetFormulaEdit],
-        workbook_coordinates: bool,
-    ) -> Vec<SheetCellEdit> {
+    /// Put a CSV/TSV grid's backed-up edits (#1593) over the file just opened
+    /// in it, as unsaved edits: `text` is read into the grid anew. False when
+    /// this tab shows no such grid.
+    pub fn restore_sheet_text(&mut self, text: &str) -> bool {
         let Some(view) = self.sheet.as_mut() else {
-            return cells.to_vec();
+            return false;
         };
-        let mut unapplied = Vec::new();
-        match (view.kind, text) {
-            (crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv, Some(text)) => {
-                let name = view
-                    .sheets
-                    .first()
-                    .map_or_else(|| String::from("Sheet1"), |d| d.name.clone());
-                let (has_utf8_bom, delim, sep_header, parse_bytes) =
-                    crate::sheet::detect_delimited_format(text.as_bytes(), view.kind);
-                let Ok(data) = crate::sheet::parse_grid_records(
-                    parse_bytes,
-                    delim,
-                    &name,
-                    view.kind == crate::sheet::SheetKind::Csv,
-                ) else {
-                    return Vec::new();
-                };
-                view.has_utf8_bom = has_utf8_bom;
-                view.sep_header = sep_header;
-                view.delim = delim;
-                view.sheets = vec![data];
-                view.current_sheet = 0;
-            }
-            (crate::sheet::SheetKind::Xlsx, _) if !cells.is_empty() => {
-                for cell in cells {
-                    let (name, orig_r, orig_c, value) = cell;
-                    let Some((s, r, c)) = view.sheets.iter().enumerate().find_map(|(s, data)| {
-                        if data.name != *name {
-                            return None;
-                        }
-                        let old = if workbook_coordinates {
-                            (0, 0)
-                        } else {
-                            data.value_origin?
-                        };
-                        let r = orig_r
-                            .checked_add(old.0 as usize)?
-                            .checked_sub(data.origin.0 as usize)?;
-                        let c = orig_c
-                            .checked_add(old.1 as usize)?
-                            .checked_sub(data.origin.1 as usize)?;
-                        (r < data.rows.len() && c < data.col_widths.len()).then_some((s, r, c))
-                    }) else {
-                        unapplied.push(cell.clone());
-                        continue;
-                    };
-                    view.sheets[s].set_cell(r, c, value.clone());
-                    if let Some((_, _, _, saved)) = formulas
-                        .iter()
-                        .find(|(fnm, fr, fc, _)| fnm == name && fr == orig_r && fc == orig_c)
-                    {
-                        view.sheets[s].formulas.insert((r, c), saved.clone());
-                    }
-                    if !view.cell_edits.contains(&(s, r, c)) {
-                        view.cell_edits.push((s, r, c));
-                    }
-                }
-                if unapplied.len() == cells.len() {
-                    return unapplied;
-                }
-            }
-            _ => return cells.to_vec(),
+        if view.kind == crate::sheet::SheetKind::Program {
+            return false;
         }
+        let name = view
+            .sheets
+            .first()
+            .map_or_else(|| String::from("Sheet1"), |d| d.name.clone());
+        let (has_utf8_bom, delim, sep_header, parse_bytes) =
+            crate::sheet::detect_delimited_format(text.as_bytes(), view.kind);
+        let Ok(data) = crate::sheet::parse_grid_records(
+            parse_bytes,
+            delim,
+            &name,
+            view.kind == crate::sheet::SheetKind::Csv,
+        ) else {
+            return false;
+        };
+        view.has_utf8_bom = has_utf8_bom;
+        view.sep_header = sep_header;
+        view.delim = delim;
+        view.sheets = vec![data];
+        view.current_sheet = 0;
         view.dirty = true;
         self.mark_dirty();
-        unapplied
+        true
     }
 
     /// The page an open PDF preview is showing, if this tab is one.
@@ -3101,14 +2657,13 @@ impl Editor {
     }
 
     /// Re-render a preview when table fit width or inline-image capability
-    /// changes (#1056, #970), keeping side-preview and docx/media sources intact.
+    /// changes (#1056, #970), keeping side-preview, document and media sources intact.
     pub(super) fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
         let Some(md) = self.markdown_preview.as_ref() else {
             return;
         };
         let allow_inline_images = !self.cell_images;
         if md.doc_path.is_some() {
-            let is_media = md.media;
             let Some(source) = md.table_source.clone() else {
                 if let Some(md) = self.markdown_preview.as_mut() {
                     md.built_width = width;
@@ -3117,11 +2672,9 @@ impl Editor {
                 return;
             };
             let scratch = if let Some(program) = &md.program {
-                program.pictures.clone()
-            } else if is_media {
-                crate::paths::media_scratch_dir().ok()
+                (program.pictures.as_ref()).map(|folder| folder.path().to_path_buf())
             } else {
-                crate::paths::doc_images_scratch_dir().ok()
+                crate::paths::media_scratch_dir().ok()
             };
             let (lines, images, _, _, links, has_tables) =
                 crate::markdown::render_markdown_mapped_at_width(
@@ -3134,7 +2687,7 @@ impl Editor {
                 );
             if let Some(md) = self.markdown_preview.as_mut() {
                 md.lines = lines;
-                if !is_media {
+                if !md.media {
                     md.links = links;
                 }
                 md.images = images;
@@ -3613,7 +3166,7 @@ impl Editor {
     pub(super) fn table_place(&self) -> Option<TablePlace> {
         let view = self.sheet.as_ref().filter(|_| self.is_paged_view())?;
         let data = view.sheets.get(view.current_sheet)?;
-        let (table, page) = view.sqlite_pages.get(view.current_sheet)?.clone();
+        let (table, page) = view.table_pages.get(view.current_sheet)?.clone();
         Some(TablePlace {
             sheet: view.current_sheet,
             table,
@@ -3621,49 +3174,6 @@ impl Editor {
             cell: (data.cur_row, data.cur_col),
             scroll: (data.scroll_row, data.scroll_col),
         })
-    }
-
-    /// Put a reloaded SQLite view back where [`Self::table_place`] found
-    /// the reader: the same table (found by name, else the same position
-    /// clamped), the same page while the table still reaches it (else its
-    /// last), and the cell and scroll clamped to what that page now holds.
-    pub(super) fn restore_sqlite_place(&mut self, path: &Path, place: TablePlace) {
-        if !self.is_paged_view() {
-            return;
-        }
-        let Some(view) = self.sheet.as_mut() else {
-            return;
-        };
-        let Some(last) = view.sheets.len().checked_sub(1) else {
-            return;
-        };
-        let idx = view
-            .sqlite_pages
-            .iter()
-            .position(|(t, _)| *t == place.table)
-            .unwrap_or(place.sheet.min(last));
-        view.current_sheet = idx;
-        let table = view.sqlite_pages[idx].0.clone();
-        let same_table = table == place.table;
-        if same_table && place.page > 0 {
-            // The page as it was; when the table has shrunk short of it, its
-            // last page instead (counting only then, as Ctrl+End does).
-            let fetch = |page| crate::sqlite_view::table_page(path, &table, page).ok();
-            let found = match fetch(place.page) {
-                Some(got) if !got.rows.is_empty() => Some((place.page, got)),
-                _ => crate::sqlite_view::last_page(path, &table)
-                    .ok()
-                    .filter(|&l| l > 0 && l < place.page)
-                    .and_then(|l| fetch(l).map(|got| (l, got))),
-            };
-            if let Some((page, got)) = found {
-                view.sheets[idx] = got.into_sheet(&table, page);
-                view.sqlite_pages[idx].1 = page;
-            }
-        }
-        if same_table {
-            Self::settle_place(&mut view.sheets[idx], &place);
-        }
     }
 
     /// Put newly read tables where the old ones were (#3095), the reader kept
@@ -3678,11 +3188,12 @@ impl Editor {
         let Some(place) = self.table_place() else {
             return Ok(());
         };
-        let find = |name: &str| view.sqlite_pages.iter().position(|(t, _)| t == name);
+        let find = |name: &str| view.table_pages.iter().position(|(t, _)| t == name);
         let (paged, current) = (find(table), find(&place.table));
         if let (Some(idx), Some((page, got)), Some(program)) = (paged, page, &view.program) {
             view.sheets[idx] = crate::ext_table::sheet(program, idx, page, got)?;
-            view.sqlite_pages[idx].1 = page;
+            view.table_pages[idx].1 = page;
+            view.note_read(idx);
         }
         match current {
             Some(idx) => {
@@ -3692,7 +3203,7 @@ impl Editor {
             None => view.current_sheet = place.sheet.min(view.sheets.len().saturating_sub(1)),
         }
         let at = view.current_sheet;
-        let same_cell = view.sqlite_pages.get(at) == Some(&(place.table, place.page))
+        let same_cell = view.table_pages.get(at) == Some(&(place.table, place.page))
             && (view.sheets.get(at)).is_some_and(|s| (s.cur_row, s.cur_col) == place.cell);
         if let Some(mut old) = self.sheet.take() {
             // The cell being typed into stays open, unless the reader is taken
@@ -4142,6 +3653,33 @@ pub(super) struct TablePlace {
     page: usize,
     cell: (usize, usize),
     scroll: (usize, usize),
+}
+
+/// The extension whose program shows this tab's file, which croft itself only
+/// shows as bytes (#3095).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WantedViewer {
+    /// `<extension id>/<viewer id>`.
+    pub viewer: &'static str,
+    pub state: WantedState,
+}
+
+impl WantedViewer {
+    pub fn ext_id(&self) -> &'static str {
+        self.viewer
+            .split_once('/')
+            .map_or(self.viewer, |(id, _)| id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WantedState {
+    /// The app has yet to look for the extension.
+    New,
+    /// The program was asked this question, and its answer goes in this tab.
+    Asked(u64),
+    /// Whether to go on is up to the user.
+    Told,
 }
 
 /// Where SQLite keeps `path`'s write-ahead log, if `path` were a database

@@ -24,7 +24,6 @@ import re
 import select
 import shutil
 import signal
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -316,22 +315,6 @@ def make_fixtures(base_dir: str, repo_root: Path) -> dict[str, str]:
             for i in range(200):
                 f.write(f"## Section {i}\n\nParagraph text with `code_{i}` and **bold**.\n\n")
     paths["large_md"] = md_dst
-
-    db_path = os.path.join(base_dir, "bench.sqlite")
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL)")
-        conn.executemany(
-            "INSERT INTO items (name, score) VALUES (?, ?)",
-            [(f"row_{i}", i * 0.125) for i in range(2000)],
-        )
-        conn.execute(
-            "CREATE VIEW top_items AS SELECT id, name, score FROM items WHERE score > 100"
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    paths["sqlite"] = db_path
 
     csv_path = os.path.join(base_dir, "bench.csv")
     with open(csv_path, "w", encoding="utf-8") as f:
@@ -659,7 +642,6 @@ def cmd_train(args: argparse.Namespace) -> int:
             ("large_json", fx["large_json"], ["--zen"], SCROLL_KEYS),
             ("large_go", fx["large_go"], ["--zen"], SCROLL_KEYS),
             ("large_md", fx["large_md"], ["--zen"], INTERACTIVE_KEYS),
-            ("sqlite", fx["sqlite"], ["--zen"], None),
             ("csv", fx["csv"], ["--zen"], None),
             ("svg", fx["svg"], ["--zen"], None),
             ("tgz", fx["tgz"], ["--zen"], None),

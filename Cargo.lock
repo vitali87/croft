@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software"
-version = "0.2.351"
+version = "0.2.355"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -749,7 +749,6 @@ dependencies = [
  "ratatui",
  "regex",
  "ring",
- "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -766,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-app"
-version = "0.2.351"
+version = "0.2.355"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -785,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-core"
-version = "0.2.351"
+version = "0.2.355"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -816,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-formats"
-version = "0.2.351"
+version = "0.2.355"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -859,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-lang"
-version = "0.2.351"
+version = "0.2.355"
 dependencies = [
  "anyhow",
  "async-lsp",
@@ -921,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software-ts-pack"
-version = "0.2.351"
+version = "0.2.355"
 dependencies = [
  "cc",
  "tree-sitter-bash",
@@ -954,12 +953,11 @@ dependencies = [
 
 [[package]]
 name = "croft-software-widgets"
-version = "0.2.351"
+version = "0.2.355"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
  "base64 0.23.1",
- "bzip2",
  "croft-software-core",
  "croft-software-formats",
  "croft-software-lang",
@@ -980,8 +978,6 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "regex",
- "rusqlite",
- "ruzstd",
  "serde",
  "serde_json",
  "sha2",

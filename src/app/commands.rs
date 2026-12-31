@@ -283,7 +283,7 @@ impl App {
     /// the signed index is downloaded, its program included, so it is added off
     /// the main loop and its row says so meanwhile (#3095). An `update`
     /// leaves a disabled one disabled; an add turns it on.
-    fn add_extension(&mut self, id: String, update: bool) {
+    pub(super) fn add_extension(&mut self, id: String, update: bool) {
         let dir = self.extensions_dir();
         // Now, not once the download is under way: one that is disabled in
         // another window from here on stays so.
@@ -463,6 +463,9 @@ impl App {
                 "Added '{id}' — invoke it from the Command Palette (its server installs on first use)"
             )
         };
+        if !disabled {
+            self.ask_wanted_viewer_again(id);
+        }
         // After the confirmation, so a failed save is what shows.
         self.report_unsaved_setting(saved);
     }
@@ -823,6 +826,9 @@ impl App {
         self.reload_lsp_extensions();
         if id == "codeql" {
             self.codeql_availability_changed();
+        }
+        if enabled {
+            self.ask_wanted_viewer_again(id);
         }
     }
 

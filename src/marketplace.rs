@@ -698,9 +698,8 @@ fn gunzip_if_needed(bytes: Vec<u8>) -> Result<Vec<u8>> {
 /// Read one member of the `.vsix` as text, through the shared archive
 /// reader so the traversal guard and the size cap apply.
 pub fn read_member(vsix: &Path, member: &str, scratch: &Path) -> Result<String> {
-    let extracted =
-        crate::archive::extract_member(vsix, crate::archive::ArchiveKind::Zip, member, scratch)
-            .with_context(|| format!("extracting {member}"))?;
+    let extracted = crate::archive::extract_zip_member(vsix, member, scratch)
+        .with_context(|| format!("extracting {member}"))?;
     // Check the size on disk BEFORE reading: `read_to_string` on a member
     // the shared cap allowed (100 MB) would allocate all of it first.
     let len = std::fs::metadata(&extracted)

@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-formats"
-version = "0.2.351"
+version = "0.2.355"
 edition = "2024"
 description = "Document, spreadsheet, archive, media, SVG, inline-image, and utility format engines for croft-software"
 license = "MIT"
@@ -14,9 +14,6 @@ test-hooks = ["croft-software-core/test-hooks"]
 croft-software-core = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
-bzip2 = { workspace = true }
-calamine = { workspace = true }
-cfb = { workspace = true }
 color_quant = { workspace = true }
 crossterm = { workspace = true }
 csv = { workspace = true }
@@ -24,21 +21,16 @@ encoding_rs = { workspace = true }
 flate2 = { workspace = true }
 image = { workspace = true }
 libc = { workspace = true }
-lzma-rs = { workspace = true }
 plist = { workspace = true }
-quick-xml = { workspace = true }
 ratatui = { workspace = true }
 regex = { workspace = true }
 regex-syntax = { workspace = true }
 resvg = { workspace = true }
-rusqlite = { workspace = true }
-ruzstd = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 shlex = { workspace = true }
 similar = { workspace = true }
-tar = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
@@ -48,6 +40,31 @@ url = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
+bzip2 = { workspace = true }
+calamine = { workspace = true }
+cfb = { workspace = true }
 croft-software-lang = { workspace = true, features = ["test-hooks"] }
 croft-software-core = { workspace = true, features = ["test-hooks"] }
+lzma-rs = { workspace = true }
 pretty_assertions = { workspace = true }
+quick-xml = { workspace = true }
+rusqlite = { workspace = true }
+ruzstd = { workspace = true }
+tar = { workspace = true }
+
+# The programs of extensions that have tests of their own (#3095).
+[[example]]
+name = "archive_tree"
+test = true
+
+[[example]]
+name = "sqlite_tables"
+test = true
+
+[[example]]
+name = "word_document"
+test = true
+
+[[example]]
+name = "spreadsheet_tables"
+test = true

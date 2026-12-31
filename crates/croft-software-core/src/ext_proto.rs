@@ -107,6 +107,17 @@ pub struct Table {
     /// Whether its cells can be edited, which [`TABLES_SAVE`] then writes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub editable: bool,
+    /// The row and the column of its first header cell in the file, from 0;
+    /// `None` when the program does not say. croft before 0.2.354 kept the
+    /// unsaved cells of a workbook by their place in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts: Option<(usize, usize)>,
+    /// How many rows, over all its pages, and columns it has; `None` when the
+    /// program does not say. croft puts back no unsaved cell beyond them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(usize, usize)>,
+    /// Left with no columns and `more`, it is not read yet: croft asks for it
+    /// when the reader comes to this table, so many tables fit in one answer.
     #[serde(default)]
     pub first: TablePage,
 }
@@ -124,6 +135,21 @@ pub struct TablePage {
     /// from it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stored: Vec<(usize, usize, String)>,
+}
+
+impl TablePage {
+    /// Whether this stands for a page the program has not read yet.
+    pub fn unread(&self) -> bool {
+        self.more && self.columns.is_empty() && self.rows.is_empty()
+    }
+
+    /// The page of a table that the program is to be asked for.
+    pub fn not_read() -> Self {
+        Self {
+            more: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// The params of [`TABLES_SAVE`]: write the file at `path`, with `cells`
@@ -533,6 +559,8 @@ mod tests {
                     label: None,
                     error: None,
                     editable: true,
+                    starts: None,
+                    size: None,
                     first: self.page(path, "fruit", 0)?,
                 }],
             })

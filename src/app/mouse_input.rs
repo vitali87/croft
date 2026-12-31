@@ -3741,25 +3741,6 @@ impl App {
                         self.poke_cursor();
                         return;
                     }
-                    // Archive browser (#179): click selects; a second
-                    // click on the selected row opens the member.
-                    if let Some(view) = self.editor.archive.as_mut() {
-                        if view.rows_visible > 0
-                            && m.row >= view.rows_top
-                            && m.row < view.rows_top + view.rows_visible
-                        {
-                            let idx = view.scroll + (m.row - view.rows_top) as usize;
-                            if idx < view.entries.len() {
-                                if view.selected == idx {
-                                    self.open_selected_archive_member();
-                                } else {
-                                    view.selected = idx;
-                                }
-                            }
-                        }
-                        self.poke_cursor();
-                        return;
-                    }
                     // An extension's tree (#3095), as in the Explorer: a click
                     // opens or closes a branch, and a second one on a file
                     // opens it.

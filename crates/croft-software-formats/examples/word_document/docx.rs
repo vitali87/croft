@@ -7,7 +7,7 @@
 //! edits or saves; fidelity is document STRUCTURE, not layout.
 
 mod styles;
-use crate::doc_markdown::{MAX_DOC_BYTES, md_escape, push_table};
+use croft_software_formats::doc_markdown::{MAX_DOC_BYTES, md_escape, push_table};
 use quick_xml::events::Event;
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -71,35 +71,7 @@ const NORMALIZE_XML_VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Expl
 /// asymmetry of the two failures: a refused document is recoverable -- it
 /// opens in the hex viewer and says why -- and a frame loop frozen inside
 /// the parse is not.
-///
-/// Aliased to `archive::ZIP_LIST_CAP` rather than repeating its value: it
-/// is the same parse reached by a second route, the editor's docx/odt
-/// branch, which `croft view` (#362) makes reachable from any pane. One
-/// definition means the two cannot drift.
-pub const MAX_DOC_LISTING_BYTES: u64 = crate::archive::ZIP_LIST_CAP;
-
-/// Whether the preview declined this file only because of its SIZE (#506),
-/// as opposed to not recognising it. The cascade needs the distinction:
-/// `archive::kind_from_ext` claims `.zip`/`.jar`/`.whl` and NOT `.docx`
-/// or `.odt`, so an over-cap document does not reach the archive route
-/// and cannot pick up that route's cap refusal. Without this it falls
-/// past every viewer to hex with nothing said, which is the silent dump
-/// #504 added `route_note` to prevent.
-pub fn is_past_listing_cap(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
-    // The cap is the one the route reading these bytes applies, and the bytes
-    // pick the route, not the name: a Word 97 compound file is no zip, while
-    // a docx named `.doc` is one (#1979).
-    let cap = if is_word97(path) {
-        MAX_DOC_BYTES
-    } else {
-        MAX_DOC_LISTING_BYTES
-    };
-    extension_is_doc(ext) && std::fs::metadata(path).is_ok_and(|m| m.len() > cap)
-}
+pub const MAX_DOC_LISTING_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Whether `path` is a compound file, the container of a Word 97-2003
 /// `.doc`, which [`crate::word97`] reads instead of the zip walker.
@@ -109,10 +81,6 @@ fn is_word97(path: &Path) -> bool {
         .and_then(|mut f| f.read_exact(&mut head))
         .is_ok()
         && crate::word97::is_compound_file(&head)
-}
-
-pub fn extension_is_doc(ext: &str) -> bool {
-    matches!(ext.to_ascii_lowercase().as_str(), "docx" | "odt" | "doc")
 }
 
 fn read_member(z: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
@@ -158,7 +126,7 @@ fn extract_image(
         .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
         .unwrap_or("png");
     let path = dir.join(format!("doc-{:016x}.{ext}", h.finish()));
-    crate::paths::write_private_no_follow(&dir, &path, &bytes).ok()?;
+    croft_software_formats::paths::write_private_no_follow(&dir, &path, &bytes).ok()?;
     Some(path)
 }
 
@@ -198,8 +166,8 @@ pub fn to_markdown_lazy(
 /// Convert the document into markdown text plus the scratch dir images
 /// resolve against. `None` when the file is not a recognisable
 /// docx/odt/doc.
-#[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
-pub fn to_markdown(path: &Path, scratch: &Path) -> Option<String> {
+#[cfg(test)]
+fn to_markdown(path: &Path, scratch: &Path) -> Option<String> {
     to_markdown_lazy(path, &mut || Some(scratch.to_path_buf())).map(|(md, _)| md)
 }
 
@@ -1476,13 +1444,13 @@ mod tests {
 
         // End-to-end check through croft's markdown preview renderer: hard
         // breaks split into separate rendered lines and links are recorded.
-        let mut registry = crate::highlight::LangRegistry::new();
-        let (lines, _, _, _, links) = crate::markdown::render_markdown_mapped(
+        let mut registry = croft_software_lang::highlight::LangRegistry::new();
+        let (lines, _, _, _, links) = croft_software_lang::markdown::render_markdown_mapped(
             &md,
-            crate::theme::Theme::default(),
+            croft_software_lang::theme::Theme::default(),
             &mut registry,
             Some(tmp.path()),
-            crate::markdown::BlockOutputs::default(),
+            croft_software_lang::markdown::BlockOutputs::default(),
         );
         assert!(
             links
@@ -1595,10 +1563,10 @@ mod tests {
         let md = to_markdown(&path, tmp.path()).unwrap();
         assert!(md.contains("<u>~~before~~</u> after"), "{md}");
         assert!(md.contains("stay & read") && !md.contains("file:"), "{md}");
-        let lines = crate::markdown::render_markdown(
+        let lines = croft_software_lang::markdown::render_markdown(
             &md,
-            crate::theme::Theme::default(),
-            &mut crate::highlight::LangRegistry::new(),
+            croft_software_lang::theme::Theme::default(),
+            &mut croft_software_lang::highlight::LangRegistry::new(),
         );
         use ratatui::style::Modifier;
         let spans: Vec<_> = lines.iter().flat_map(|line| &line.spans).collect();
@@ -1637,7 +1605,7 @@ mod tests {
         let written = md.lines().filter(|l| l.starts_with('|')).count();
         assert_eq!(
             written,
-            crate::doc_markdown::MAX_TABLE_CELLS / 2_000 + 1,
+            croft_software_formats::doc_markdown::MAX_TABLE_CELLS / 2_000 + 1,
             "rows plus the --- rule"
         );
         assert!(md.ends_with("*The rest of this table is too large to preview.*\n\n"));
@@ -1724,53 +1692,12 @@ mod tests {
         assert!(to_markdown(&q, tmp.path()).is_some(), "under the cap opens");
     }
 
-    /// An over-cap document does NOT reach the archive route, and that is
-    /// why the size refusal has to be named here (#506).
-    /// `archive::kind_from_ext` claims `.zip`/`.jar`/`.whl` and not
-    /// `.docx`/`.odt`, so the cascade's archive branch is skipped and the
-    /// file would otherwise fall to hex with no reason shown. Pinning the
-    /// premise here means a later widening of `kind_from_ext` fails this
-    /// test rather than silently making the message redundant.
-    #[test]
-    fn an_over_cap_document_needs_its_own_refusal_because_the_archive_route_skips_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("big.docx");
-        docx_fixture(&p);
-        let f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
-        f.set_len(MAX_DOC_LISTING_BYTES + 1).unwrap();
-
-        assert!(
-            to_markdown(&p, tmp.path()).is_none(),
-            "the preview declines"
-        );
-        assert!(
-            crate::archive::kind_from_ext(&p).is_none(),
-            "premise: the archive route does not claim a .docx, so it cannot \
-             supply the refusal reason on this path"
-        );
-        // Control: the same call DOES claim a plain zip, so the assertion
-        // above is about .docx and not a broken call.
-        assert!(
-            crate::archive::kind_from_ext(&tmp.path().join("x.zip")).is_some(),
-            "control: kind_from_ext claims a .zip"
-        );
-        assert!(
-            is_past_listing_cap(&p),
-            "so the size refusal must be named by the doc path itself"
-        );
-    }
-
     /// The listing cap must stay the tighter of the two (#506). A
     /// `const` block rather than a runtime test: both are compile-time
     /// constants, so an assertion on them has a constant value, which
     /// clippy rejects and which would never have run as a check anyway --
     /// it fails the BUILD if the relationship is ever inverted, which is
     /// strictly earlier than a test could.
-    ///
-    /// The equality to `archive::ZIP_LIST_CAP` that stood here is gone
-    /// deliberately: `MAX_DOC_LISTING_BYTES` is now defined AS that
-    /// constant, so asserting they match compares a thing to itself and
-    /// can never fail. The alias is what enforces it.
     const _: () = assert!(
         MAX_DOC_LISTING_BYTES < MAX_DOC_BYTES,
         "the pre-parse cap must be tighter than the decompressed-member cap"
@@ -2370,14 +2297,14 @@ mod tests {
 
         // Render through markdown to confirm separate lists actually restart
         // at 1 instead of continuing as 4 and 5.
-        let theme = crate::theme::Theme::default();
-        let mut reg = crate::highlight::LangRegistry::new();
-        let (lines, ..) = crate::markdown::render_markdown_mapped_at_width(
+        let theme = croft_software_lang::theme::Theme::default();
+        let mut reg = croft_software_lang::highlight::LangRegistry::new();
+        let (lines, ..) = croft_software_lang::markdown::render_markdown_mapped_at_width(
             &md,
             theme,
             &mut reg,
             None,
-            crate::markdown::BlockOutputs::new(),
+            croft_software_lang::markdown::BlockOutputs::new(),
             Some(80),
         );
         let rendered: Vec<String> = lines
@@ -2409,5 +2336,101 @@ mod tests {
         first.finish(&mut st);
         assert_eq!(small, 0);
         assert!(Link::begin_prepared(&mut st, &safe, &mut small).is_none());
+    }
+
+    /// The preview's lines as plain text, through the same markdown renderer
+    /// croft uses.
+    fn rendered(md: &str) -> Vec<String> {
+        croft_software_lang::markdown::render_markdown(
+            md,
+            croft_software_lang::theme::Theme::default(),
+            &mut croft_software_lang::highlight::LangRegistry::new(),
+        )
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .map(|l| l.trim_end().to_string())
+        .collect()
+    }
+
+    /// #1146: footnotes, annotations, tracked deletions, tabs, line breaks,
+    /// repeated spaces, and nested text boxes must not lose outer heading or
+    /// paragraph text or leak deleted/comment metadata.
+    #[test]
+    fn odt_preserves_text_around_footnotes_comments_deletions_and_whitespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("report.odt");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("content.xml", o).unwrap();
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+  xmlns:dc="http://purl.org/dc/elements/1.1/"
+  office:version="1.2">
+<office:body><office:text>
+<text:tracked-changes><text:changed-region text:id="ct1"><text:deletion>
+  <office:change-info><dc:creator>Bob</dc:creator></office:change-info>
+  <text:p>Clause 4 is removed.</text:p>
+</text:deletion></text:changed-region></text:tracked-changes>
+<text:h text:outline-level="1">Quarterly results<text:note text:id="n1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>Draft.</text:p></text:note-body></text:note></text:h>
+<text:p>Revenue grew 12% in Q3<text:note text:id="n2" text:note-class="footnote"><text:note-citation>2</text:note-citation><text:note-body><text:p>Unaudited figures.</text:p></text:note-body></text:note> and margins held.</text:p>
+<text:p>The board approved the plan<office:annotation><dc:creator>Ann</dc:creator><dc:date>2026-09-30T10:00:00</dc:date><text:p>Check with legal</text:p></office:annotation> on Monday.</text:p>
+<text:p>Owner<text:tab/>Alice<text:line-break/>Due<text:tab/>Friday</text:p>
+<text:p>Keep<text:s text:c="3"/>gaps<text:s/>here.<draw:frame><draw:text-box><text:p>Side callout.</text:p></draw:text-box></draw:frame></text:p>
+<text:p/>
+<text:p>END</text:p>
+</office:text></office:body></office:document-content>"#;
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap();
+
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert!(md.contains("# Quarterly results\\[1\\]"), "{md}");
+        assert!(
+            md.contains("Revenue grew 12% in Q3\\[2\\] and margins held."),
+            "{md}"
+        );
+        assert!(
+            md.contains("The board approved the plan on Monday."),
+            "{md}"
+        );
+        assert!(md.contains("Owner    Alice  \nDue    Friday"), "{md}");
+        assert!(!md.contains("OwnerAliceDueFriday"), "{md}");
+        assert!(md.contains("Keep   gaps here."), "{md}");
+        assert!(md.contains("Side callout."), "{md}");
+        assert!(md.contains("END"), "{md}");
+        assert!(md.contains("\\[1\\] Draft."), "{md}");
+        assert!(md.contains("\\[2\\] Unaudited figures."), "{md}");
+        assert!(!md.contains("Clause 4 is removed."), "{md}");
+        assert!(!md.contains("Ann"), "{md}");
+        assert!(!md.contains("Bob"), "{md}");
+        assert!(!md.contains("Check with legal"), "{md}");
+
+        // What the preview shows, not just the markdown handed to it: the
+        // markers and the note text are both on screen.
+        let shown = rendered(&md);
+        assert!(
+            shown.iter().any(|l| l == "Quarterly results[1]"),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Revenue grew 12% in Q3[2] and margins held."),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|l| l == "[1] Draft."), "{shown:?}");
+        assert!(
+            shown.iter().any(|l| l == "[2] Unaudited figures."),
+            "{shown:?}"
+        );
     }
 }

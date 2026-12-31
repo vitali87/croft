@@ -1,0 +1,1 @@
+feature: Workbooks (`.xlsx`, `.xls`, `.xlsb`, `.ods` and Excel's templates and macro files) now open with the Spreadsheets extension, which croft offers to add when you open one. croft itself no longer contains their reader. CSV and TSV files open as before. Unsaved cells of a workbook from an older croft come back once version 0.2.0 of the extension is there.

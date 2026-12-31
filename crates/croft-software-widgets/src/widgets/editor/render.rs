@@ -720,10 +720,6 @@ impl Widget for &mut Editor {
             render_sheet(view, self.path.as_deref(), inner, buf, cbg, self.theme);
             return;
         }
-        if let Some(view) = self.archive.as_mut() {
-            render_archive(view, self.path.as_deref(), inner, buf, cbg, self.theme);
-            return;
-        }
         if let Some(view) = self.tree.as_mut() {
             render_tree(view, self.path.as_deref(), inner, buf, cbg, self.theme);
             return;

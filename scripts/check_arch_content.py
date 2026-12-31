@@ -20,6 +20,7 @@ Exit 0 when every shortened module has a home, 1 when one does not.
 """
 
 import collections
+import os
 import re
 import subprocess
 import sys
@@ -194,10 +195,19 @@ def renamed_files(base):
     return renamed
 
 
+def deleted(name, base):
+    """Whether the file of row `name` was there at `base` and is no more: a
+    module that is gone takes its row with it. One that moved keeps its row
+    where git can tell the two are the same file (`renamed_files`)."""
+    then = subprocess.run(["git", "cat-file", "-e", f"{base}:{name}"], stderr=subprocess.DEVNULL)
+    return then.returncode == 0 and not os.path.exists(name)
+
+
 def main():
     base = sys.argv[1] if len(sys.argv) > 1 else "origin/main"
     old = subprocess.check_output(["git", "show", f"{base}:{PATH}"], text=True)
     gutted, dropped = compare(old, open(PATH).read(), renamed_files(base))
+    dropped = [name for name in dropped if not deleted(name, base)]
 
     for name, was, now in gutted:
         print(f"{name}: {was} -> {now} chars, with no `### {name}` section")

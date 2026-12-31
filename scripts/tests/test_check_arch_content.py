@@ -15,7 +15,10 @@ the last of each and reports the wrong path - or nothing at all.
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -191,6 +194,26 @@ class Threshold(unittest.TestCase):
 
     def test_just_under_the_threshold_is_not(self):
         self.assertEqual(self.shrink_by(gate.SHRINK_THRESHOLD - 1), [])
+
+
+class Deletion(unittest.TestCase):
+    """A module that is gone may take its row with it."""
+
+    def test_only_a_file_gone_since_the_base_counts_as_deleted(self):
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                for name in ("gone.rs", "kept.rs"):
+                    open(name, "w").close()
+                git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+                for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "base"]):
+                    subprocess.run(git + args, check=True)
+                os.remove("gone.rs")
+                names = ("gone.rs", "kept.rs", "never.rs")
+                self.assertEqual([gate.deleted(n, "HEAD") for n in names], [True, False, False])
+            finally:
+                os.chdir(here)
 
 
 if __name__ == "__main__":

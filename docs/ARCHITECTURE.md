@@ -2,9 +2,9 @@
 
 Notes for maintainers and developers. For what croft does and how to use it, see the [README](../README.md); for the keyboard surface see [KEYBINDINGS.md](KEYBINDINGS.md).
 
-croft is built on [ratatui](https://ratatui.rs/) + [crossterm](https://github.com/crossterm-rs/crossterm), with [portable-pty](https://docs.rs/portable-pty/) for the embedded shell, [alacritty_terminal](https://docs.rs/alacritty_terminal/) for terminal-state parsing, [tree-sitter](https://tree-sitter.github.io/tree-sitter/) for incremental syntax highlighting, [calamine](https://docs.rs/calamine/) for spreadsheet parsing, and an inline-image protocol (iTerm2 OSC 1337, the Kitty graphics protocol on Ghostty / kitty, or DEC sixel on terminals whose DA1 reply advertises it) for image / PDF previews.
+croft is built on [ratatui](https://ratatui.rs/) + [crossterm](https://github.com/crossterm-rs/crossterm), with [portable-pty](https://docs.rs/portable-pty/) for the embedded shell, [alacritty_terminal](https://docs.rs/alacritty_terminal/) for terminal-state parsing, [tree-sitter](https://tree-sitter.github.io/tree-sitter/) for incremental syntax highlighting, and an inline-image protocol (iTerm2 OSC 1337, the Kitty graphics protocol on Ghostty / kitty, or DEC sixel on terminals whose DA1 reply advertises it) for image / PDF previews.
 
-Spreadsheets are editable, not just previewed. CSV and TSV grids get a cell cursor and an in-grid editor over `SheetData`, structure ops, and a save path that serialises with the source delimiter; `sheet.rs` holds the model, the app the keys, and the editor the paint plus the frame-truth grid layout for mouse hit-tests. xlsx cell edits track `(sheet, row, col)` touches and save through `umya-spreadsheet`, with calamine staying the read side. The used-range ORIGIN maps grid cells to absolute sheet coordinates, numbers write as numbers, and formula cells are held back until a second forced save consents.
+Spreadsheets are editable, not just previewed. CSV and TSV grids get a cell cursor and an in-grid editor over `SheetData`, structure ops, and a save path that serialises with the source delimiter; `sheet.rs` holds the model, the app the keys, and the editor the paint plus the frame-truth grid layout for mouse hit-tests. Workbooks are read and written by the program of the `spreadsheets` extension (#3095, see spreadsheet_tables/workbook.rs), which gets the edited cells by their place in its tables.
 
 ## How the embedded terminal works
 
@@ -179,7 +179,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── runners.rs       the Testing view, Tasks (Run Task, the build task, task inputs, problem matchers), runnable Markdown blocks, notebooks and kernels, Fleet, Live Run and .http requests
     ├── saved_marks.rs   per-workspace bookmark, breakpoint and watch persistence, idle writes and workspace changes (#1049)
     ├── task_chains.rs   prepare task commands from one editor snapshot, run dependencies in named panes and release waiting builds or debug launches on success
-    ├── save_restore.rs  saving (save all, auto save, format on save, sudo save, encoding loss, explicit confirmation for protected workbooks), unsaved prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the launch file
+    ├── save_restore.rs  saving (save all, auto save, format on save, sudo save, encoding loss, explicit confirmation for protected files), unsaved prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the launch file
     ├── scm.rs           Source Control: the panel and its keys, background git and its log, commits, push, pull and sync, stash, branches and pickers, hunks, mapping selected diff lines to Git, permalinks, the commit graph, its dialogs, change gutters and inline blame
     ├── screencast.rs    Screencast Mode (Ctrl+Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
     ├── search.rs        the Search view and Replace All, Search Editor tabs, the find/replace bar (including patch gutters, diffs and logs), Quick Open, and Switch Header/Source
@@ -190,7 +190,8 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── terminal_panes.rs terminal panes: split, layout, collapse, maximize and rail, reorder, profiles, rename, notes, close and undo, saving and restoring the panel, redraw tracking, recordings, bells and exits, labels and pane buttons
     ├── terminal_tools.rs typing into terminals (key encoding, broadcast, paste confirm, redaction, timestamps), find, quick select, copy mode, command history and decorations, CAPTURES, links and inline suggestions
     ├── tick.rs          the main loop's background pass: every poll and drain, in a fixed order of named steps, before anything is drawn, and whether the screen needs drawing; a test calls it to run one real pass
-    ├── viewers.rs       viewer controls, including spreadsheet edits, undo and redo shortcuts and consent resets, the CSV and SQLite grid, PDF, archives, hex, rendered logs, and the Markdown preview with its scroll sync
+    ├── viewers.rs       viewer controls, including spreadsheet edits, undo and redo shortcuts and consent resets, the CSV grid and that of an extension's tables, an extension's trees, PDF, hex, rendered logs, and the Markdown preview with its scroll sync
+    ├── wanted_viewers.rs files only an extension's program can show, such as SQLite databases (#3095): asks it as such a file is opened, the tab showing the bytes until it answers, and offers the extension once to someone who does not have it
     ├── welcome.rs       welcome-screen state: the "IN THIS RELEASE" highlights, read synchronously from `release_notes::release_notes()` (no thread, no network)
     ├── welcome_screen.rs the welcome page (logo picture and its bake, wordmark, Start list, release-note card, Loch layout) and the guided tour
     ├── workbench.rs     screen layout and Customize Layout, the activity bar and its badges, the Manage menu, side-bar auto-hide, splitter drags and screencast mode
@@ -294,6 +295,17 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── program_status.rs     OSC 7501, the program status protocol: parses a program's idle / working / blocked / done / error reports per spec revision 0.4, keeps one record per id per pane with the spec's lifetimes, and holds the probe answer the pane reader sends back
 │       └── workspace.rs          the workspace's root-folder set: `WorkspaceRoots` (ordered, never empty) with `primary`/`owning_root`/`replace_primary`, persisted per primary root, plus `.code-workspace` parsing
 ├── croft-software-formats/  document, spreadsheet, archive, media, SVG, inline-image, and utility format engines (Layer 1)
+│   ├── examples/
+│   │   ├── archive_tree/
+│   │   │   └── archive.rs        the archives of the `archives` extension's program: zip-based packages (zip/jar/whl/apk/vsix/epub/...) and tar/tar.gz/tar.xz/tar.bz2/tar.zst member listing without payload reads, gated before the parse, and one member written out on demand
+│   │   ├── spreadsheet_tables/
+│   │   │   └── workbook.rs       the workbooks of the `spreadsheets` extension's program: xlsx, xlsb, xls and ods read with calamine within cell and formula budgets, and an xlsx's edited cells written by patching its XML
+│   │   ├── sqlite_tables/
+│   │   │   └── database.rs       the SQLite reader of the `sqlite` extension's program: each table and view becomes a worksheet, rows read a page at a time with the true count beside them, opened `SQLITE_OPEN_READONLY` over bundled sqlite3 so a live database is never locked or mutated
+│   │   └── word_document/
+│   │       ├── docx.rs               docx/odt read-only preview: walks the zip and XML to emit Markdown headings, styled runs, links, lists, pipe tables and extracted images under a 50MB source cap
+│   │       ├── docx/styles.rs        resolves Word and OpenDocument style inheritance, direct formatting, list levels and numbering
+│   │       └── word97.rs             Word 97-2003 `.doc` read-only preview for docx.rs: reads the compound file's piece table for the body text (cp1252 or UTF-16 per piece) and the PAPX pages for each paragraph's heading style, list and table role; emits the same markdown, field codes dropped and results kept
 │   └── src/
 │       ├── clipboard.rs         native macOS clipboard read/write (NSPasteboard) with pbpaste fallback, wl-paste / xclip / xsel on Linux, and croft's own last copy, which a paste inside croft falls back to where the host clipboard can't be read (an SSH host with no clipboard tool); `osc52_copy_seq` builds the OSC 52 sequence that asks the host terminal to copy
 │       ├── dependencies.rs       the workspace's package dependencies: which ecosystems its root manifests name (Cargo.toml, pyproject.toml / requirements.txt, package.json, go.mod) and their packages, read through `cargo metadata` or straight from the manifest; the Explorer's DEPENDENCIES section (`widgets/dependencies.rs`) draws them
@@ -301,9 +313,6 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── gh.rs                the GitHub CLI: `Client`, the one way the review tab, its write side and code scanning start `gh` (program, folder, time limit; an error that says why, worded as each caller words it); what croft says when `gh` is missing or signed out, shared by every caller (`croft pr`, PR review, code scanning, CodeQL); and the installed-and-signed-in check `croft pr` runs before taking the terminal (offline `gh auth token` first)
 │       ├── ghostty.rs           Ghostty config keybinds (setup-ghostty): re-emit every croft chord as its CSI-u sequence so Ghostty's own binds don't swallow them
 │       ├── doc_markdown.rs       what docx.rs and word97.rs share to write a document as Markdown: size caps, escaping and pipe tables
-│       ├── docx.rs               docx/odt read-only preview: walks the zip and XML to emit Markdown headings, styled runs, links, lists, pipe tables and extracted images under a 50MB source cap
-│       ├── docx/styles.rs        resolves Word and OpenDocument style inheritance, direct formatting, list levels and numbering
-│       ├── word97.rs             Word 97-2003 `.doc` read-only preview for docx.rs: reads the compound file's piece table for the body text (cp1252 or UTF-16 per piece) and the PAPX pages for each paragraph's heading style, list and table role; emits the same markdown, field codes dropped and results kept
 │       ├── ext_table.rs         the tables an extension's program reads (#3095) as worksheets in the grid: labels, NULLs, page numbers, and tables that could not be read
 │       ├── file_ref.rs          `path:line[:col]` references detected in terminal text (rustc / grep / pytest / Python-traceback forms); backs Cmd/Ctrl+click-to-jump from any terminal pane with zero per-tool problem-matcher config
 │       ├── quickfix.rs           parses the last `grep`/`rg`/`git grep` command line into a pattern plus Search toggles and include/exclude globs, so "Search & Replace from Last grep/rg" seeds and runs the Search sidebar via `SearchPanel::seed`
@@ -315,7 +324,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── ansi_backend.rs       custom zero-allocation ratatui ANSI compositor: independent fg/bg/modifier SGR delta tracking, relative cursor moves, allowlisted ECMA-48 REP, and single-syscall ?2026h/?2026l synchronized frame batching
 │       ├── live_run.rs           Python Live Run, its worker and its line-by-line report. `assets/live_run/instrument.py` records attribute and subscript assignments from the right-hand value after a successful store, without invoking a getter.
 │       ├── hex.rs                hex viewer/editor core and the routing fallback for files the text heuristic rejects; pure state + windowed file IO, never loads the file whole
-│       ├── archive.rs            archive browser core: zip-based packages (zip/jar/whl/apk/vsix/epub/...) and tar/tar.gz/tar.xz/tar.bz2/tar.zst member listing without payload reads, size-gated before the parse; extract_member writes one member under a strictly lexical containment check; the tab is read-only
+│       ├── archive.rs            whether a file is an archive, by its name and content (zip-based packages, tar and compressed tars), for the `archives` extension to show; extract_zip_member writes one member of a zip under a strictly lexical containment check
 │       ├── history.rs            local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
 │       ├── iterm2.rs             iTerm2 plist mutation helpers for fonts and Croft key mappings; forwarders are tracked in a `Croft User Keymap Forwarders` ledger and swept before inserts, only while still the exact croft forwarder
 │       ├── iterm2_inline.rs      inline-image baking pipeline and protocol dispatch (iTerm2 OSC 1337 / Kitty graphics / DEC sixel): wordmark, image and PDF previews, activity-bar icons, minimap
@@ -328,11 +337,10 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── quick_select.rs       WezTerm-style quick-select pure core for the terminal pane (Ctrl+Shift+Space): a priority-ordered pattern set matched over soft-wrap-stitched logical lines, with home-row labels
 │       ├── review_ops.rs         the write side of review (#366): reply, resolve, submit a review, as `gh` jobs off the frame loop
 │       ├── review_threads.rs     GitHub review threads as the editor's comment boxes, behind "Review: Load PR Comments for This File"; distinguishes a thread's current `line` from `original_line`
-│       ├── sheet.rs             CSV / TSV / XLSX / XLS / XLSB / ODS parsing via the csv and calamine crates, delimiter detection and preservation of CSV records, BOM and Excel separator headers
+│       ├── sheet.rs             the grid of CSV and TSV files and of an extension's tables: parsing via the csv crate, delimiter detection and preservation of CSV records, BOM and Excel separator headers; knows an Excel workbook by the parts in its zip
 │       ├── sheet/
 │       │   ├── table_edits.rs   the unsaved cells of a table that an extension's program reads, kept while its other pages are shown (#3095)
-│       │   └── history.rs       per-tab undo and redo for grid edits and sorting, with per-cell save tracking in xlsx
-│       ├── sqlite_view.rs        read-only SQLite browser: each table and view becomes a worksheet in the existing sheet grid, rows capped at 500 with the true count in the name, opened `SQLITE_OPEN_READONLY` over bundled sqlite3 so a live database is never locked or mutated
+│       │   └── history.rs       per-tab undo and redo for grid edits and sorting, with per-cell save tracking in an extension's tables
 │       ├── startup_trace.rs      where a launch's time goes: each startup step's wall and CPU time, headed by when the terminal and login wrapper that started croft began, written to `~/.cache/croft/startup-trace.txt` once the first frame is up
 │       ├── svg.rs                SVG file-preview rasterisation: `usvg` parse plus resvg render into a PNG the standard image-overlay pipeline consumes; the vector render happens once per open, resizes refit the stored PNG, and a parse failure falls through to the XML source
 │       ├── terminal_session.rs   terminal session restore: pane order, per-pane cwd, names and active index persisted per workspace root in `~/.config/croft/terminal_sessions.json`
@@ -418,7 +426,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
 │       ├── net/cancel.rs         interruptible socket for a single HTTP request, below the shared TLS transport
 │       ├── vscode_settings.rs   VS Code's settings by croft's names: the table of keys croft understands and how each value converts, for the profile import and for `.vscode/settings.json` layers
 │       ├── vscode_theme.rs       VS Code colour theme import: converts a theme `.json` into a croft `[[themes]]` manifest under `~/.config/croft/extensions/`, behind `croft theme-import`
-│       ├── view_ipc.rs           `croft view <file>` (#362): the channel a pane uses to ask the croft hosting it to open a file, so a shell prompt can reach the paged-PDF / sheet / SQLite viewers that only exist as editor tabs. The pane's shell is a child of that croft, so both ends share a host and uid and a 0600 socket suffices; the CLIENT resolves the path (croft's idea of a pane cwd is a scraped approximation) and it travels as raw BYTES in a JSON line, since `to_string_lossy` would open a different file. Croft binds `view-<pid>-<nonce>.sock` under the cache dir, accepts non-blocking from the frame loop, and sweeps stale sockets by `kill(pid, 0)` on the pid in the NAME rather than by connecting, which would race a concurrent bind. `croft view -` stages piped bytes under a sniffed extension in `~/.cache/croft/view-stdin/`, 0600 under 0700, swept after 24h
+│       ├── view_ipc.rs           `croft view <file>` (#362): the channel a pane uses to ask the croft hosting it to open a file, so a shell prompt can reach the paged-PDF and sheet viewers that only exist as editor tabs. The pane's shell is a child of that croft, so both ends share a host and uid and a 0600 socket suffices; the CLIENT resolves the path (croft's idea of a pane cwd is a scraped approximation) and it travels as raw BYTES in a JSON line, since `to_string_lossy` would open a different file. Croft binds `view-<pid>-<nonce>.sock` under the cache dir, accepts non-blocking from the frame loop, and sweeps stale sockets by `kill(pid, 0)` on the pid in the NAME rather than by connecting, which would race a concurrent bind. `croft view -` stages piped bytes under a sniffed extension in `~/.cache/croft/view-stdin/`, 0600 under 0700, swept after 24h
 │       ├── voice.rs              voice input for the Termux OSK mic key: delegates to `termux-dialog speech`, auto-installs `termux-api`, and injects the transcript via handle_key; a tap opens the dialog, a second tap cancels
 │       ├── zoxide.rs            Explorer directory ranking through zoxide query, typo-tolerant fuzzy fallback (Damerau-Levenshtein), user consent in the jump popup, the shell hook and background installation status. Only an explicit y installs or retries. Launching croft never runs an installer or edits shell files.
 │       │   └── installer.rs     verified zoxide release archives on Linux and macOS, direct pkg install on Termux, failure notes per version and target
@@ -573,7 +581,7 @@ crates/                  workspace library crates (parallel Layer 0 -> Layer 1 -
             │   ├── transforms.rs    text transforms: changing case, bumping the number at the caret, and transposing characters
             │   ├── typing.rs        typing and deleting: inserting and pasting text, overwrite mode, auto-closed pairs, quotes and tags, and what completion needs to know about the caret
             │   ├── undo.rs          undo and redo for text and spreadsheets: grid history, snapshots with shared text, undo groups and coalescing, the stack limits, and the history a closed tab keeps for when its file is opened again
-            │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet and SQLite grids (including edits, history across saves and the xlsx write-protection check), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
+            │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet grids and those of an extension's tables (including edits and history across saves), an extension's trees, hex, logs and gzip, SARIF, and the Markdown and notebook previews
             │   ├── wrap.rs          soft wrap and comment boxes: global and per-language defaults, the Alt+Z tab override, the rows each line takes on screen, and drawing and clicking the comment boxes shown between lines
             ├── editor_find.rs        VS Code-style inline Find bar (`Cmd+F`) with match highlight, Enter/Shift+Enter walk, independent case/whole-word/regex controls, regex error messages and a Replace row (`Cmd+Opt+F`); Replace All runs through the same `split_for_highlight` as count and paint; the matching itself is `src/find.rs`
             ├── extensions.rs         Extensions sidebar widget: projects bundled and user manifests into a theme-aware list grouped under BUILT-IN/INSTALLED/AVAILABLE, with pill toggles, +Add, trash, a local filter box and clear/refresh; reports clicks back to App, which owns the state
@@ -1429,13 +1437,19 @@ An SGR span parser for colour-bearing text. One pass turns a raw line into visib
 
 ### archive.rs
 
-The archive browser core. It lists members without reading payloads: zip-based packages (zip, jar, whl, apk, aar, war, ear, nupkg, vsix, epub) through the central directory, tar, tar.gz, tar.xz, tar.bz2 and tar.zst through a header walk. The bzip2 and zstd decoders are pure Rust (`bzip2` on its libbz2-rs-sys backend, and `ruzstd`), so the musl and Android cross builds need no C toolchain for them.
+Whether a file is an archive, and one file out of a zip. What is in an archive is read by the program of the `archives` extension (see archive_tree/archive.rs); this stays in croft because the theme import takes files out of a `.vsix`.
 
-**Why the size gate comes before the parse.** Each branch is bounded by FILE SIZE before parsing. Tar is capped at `TAR_LIST_CAP`, with an additional decoded-byte cap while a `.tar.gz`, `.tar.bz2` or `.tar.zst` streams. The bzip2 and zstd readers take every stream or frame in the file, as `bzip2 -d` and `zstd -d` do, so a `pbzip2` or `pzstd` archive lists whole. A `.tar.xz` is decoded into memory under the same cap: its declared size is checked first, then the decoder stops at the cap, so an xz bomb is refused as a listing cap rather than inflated. Zip is capped at `ZIP_LIST_CAP`, because a zip's members cost ~87 bytes each, so a file under the editor's 50MB cap can declare 400k of them and take 1.65s to list on the frame loop. `ZipArchive::new` parses the whole central directory before any count exists, so the gate has to precede it.
+**A name or the content alone can mislead,** so `is_archive` takes both: a `notes.zip` may be plain text, a jar may open with a shell script, and a gzip is an archive only when the first block it decompresses to is a tar header (a rotated log is not). croft cannot look into xz, bzip2 or zstd, so `notes.txt.xz` is taken by its name for what it is, one compressed file. As it runs on the frame loop, it reads little: the head, the last 64 KB of a zip (and its ZIP64 record), and of a gzip as much as the first block takes, at most 1 MB.
 
-**Extraction is lexically contained.** `extract_member` writes ONE member into a destination under a strictly LEXICAL containment check: absolute paths, drive prefixes and `..`-traversal are refused before anything is written, and zip-slip is tested. Extraction is capped at 100MB.
+**Extraction is lexically contained.** `extract_zip_member` writes ONE member into a destination under a strictly LEXICAL containment check: absolute paths, drive prefixes and `..`-traversal are refused before anything is written, and zip-slip is tested. Extraction is capped at 100MB.
 
-**How it reaches the editor.** The editor holds the read-only browser tab with selection nav and click-select/click-open. Enter extracts to the session scratch dir and reopens the copy through the standard open dispatch, so every member renders with its real viewer. Sniffed zip, gzip, xz, bzip2, zstd and tar containers route here before the hex fallback.
+### archive_tree/archive.rs
+
+How the program of the `archives` extension reads an archive. It lists members without reading payloads: zip-based packages (zip, jar, whl, apk, aar, war, ear, nupkg, vsix, epub) through the central directory, tar, tar.gz, tar.xz, tar.bz2 and tar.zst through a header walk. The bzip2 and zstd decoders are pure Rust (`bzip2` on its libbz2-rs-sys backend, and `ruzstd`), so the musl and Android cross builds need no C toolchain for them.
+
+**Why the gate comes before the parse.** `ZipArchive::new` parses the whole central directory before any count exists, and a zip's members cost as little as 47 bytes each. So the directory's own size, from the record at the end of the file, is what is capped (`ZIP_LIST_CAP`, #493): a large zip of a few files lists, and one of 400k tiny members is refused. Tar is capped by file size at `TAR_LIST_CAP`, with an additional decoded-byte cap while a compressed one streams. The bzip2 and zstd readers take every stream or frame in the file, as `bzip2 -d` and `zstd -d` do, so a `pbzip2` or `pzstd` archive lists whole. A `.tar.xz` is decoded into memory under the same cap: its declared size is checked first, then the decoder stops at the cap, so an xz bomb is refused rather than inflated.
+
+**How it reaches the editor.** As the tree of an extension's program (`ext_tree.rs`). Enter has the program write the member to the session scratch dir, whose copy opens read-only through the standard open dispatch, so every member renders with its real viewer.
 
 ### captures.rs
 
@@ -1559,7 +1573,7 @@ Content-based format detection: a pure magic-byte signature table covering PNG, 
 
 **Second hint, not first.** It is consulted as the SECOND routing hint in `Editor::open`. The extension stays first, and sniffing decides when the extension gave no answer or lied — an image or sheet extension whose decode or parse fails falls through rather than failing the open.
 
-**Where sniffed types go.** Sniffed images and PDFs re-route to their viewers. A zip container gets one xlsx attempt through `open_sheet_with_kind`, which bypasses calamine's extension-resolved `open_workbook_auto`. Every failed attempt continues into the text/binary path, whose hex fallback guarantees the open never dead-ends.
+**Where sniffed types go.** Sniffed images and PDFs re-route to their viewers. A zip container with a workbook's parts in it goes to the `spreadsheets` extension (`is_workbook`), any other to the `archives` one, as does a tar, compressed or not (`is_archive`). Every failed attempt continues into the text/binary path, whose hex fallback guarantees the open never dead-ends.
 
 ### merge.rs
 
@@ -1830,11 +1844,9 @@ A data-driven debug-adapter registry. It maps a file extension to an `AdapterKin
 
 ### docx.rs
 
-A read-only preview for docx and odt. Both are zip+XML, so the walker emits markdown — headings from styles and outline levels, bold/italic runs, list items, tables as pipe rows, and embedded pictures extracted hash-named into scratch — which the proven markdown builder then renders, reusing its styling, wrap, and inline-image overlay.
+How the program of the `documents` extension reads docx and odt. Both are zip+XML, so the walker emits markdown — headings from styles and outline levels, bold/italic runs, list items, tables as pipe rows, and embedded pictures extracted hash-named into scratch — which the proven markdown builder then renders, reusing its styling, wrap, and inline-image overlay.
 
-**The preview stores its `doc_path`** so a theme switch can re-walk the file.
-
-**The text side is a stub.** Reopen as Text routes the zip container onward to the archive browser, and then to hex.
+**The text side is a stub.** Reopen as Text shows the zip's bytes in the hex viewer.
 
 **Structure fidelity, not layout**, with a 50MB source cap.
 
@@ -1966,9 +1978,19 @@ User snippets loaded from `~/.config/croft/snippets.json` in VS Code format: pre
 
 **Snippets also reach the completion popup.** Matching snippets are injected as `CompletionItem.is_snippet` and expanded on accept — the same path LSP snippet completions take.
 
-### sqlite_view.rs
+### spreadsheet_tables/workbook.rs
 
-A read-only SQLite browser. Every table and view becomes a worksheet in the existing sheet grid, so navigation, the cell cursor and Tab table-switching are all reused; a view's sheet is labelled `(view)`, and one over a dropped table names its error instead of failing the open. Rows are capped at 500 with the true count shown in the sheet name, and cells are typed (blobs summarised). A NULL is stored as an empty cell and marked in `SheetData::null_cells`, so the grid draws it as a dimmed `NULL` apart from `''`; the grid also shows a cell's control characters as glyphs (`⏎`, `→`) rather than dropping them. Files are routed both by extension and by the magic-byte sniff.
+How the program of the `spreadsheets` extension reads and writes workbooks. calamine reads the values, and quick-xml what it leaves out: an ODS's repeats before they expand, the result ranges of array formulas, number formats, and formulas with no cached result, which show as `=SUM(B3:B4)`.
+
+**A small file can ask for a huge grid.** Two values at opposite corners, a repeat attribute or a shared formula expand a few hundred bytes to gigabytes, so the extent is measured first and refused past 10 million cells, and formula text has a budget of its own (#1156).
+
+**A save patches, it does not rewrite.** Only the edited cells' XML changes; every other part of the zip is copied as it is. A formula cell is left alone until the reader confirms. Once a cell is written, every formula loses its cached result and the workbook is marked to recalculate, since croft cannot and an old total would read as current (#1125).
+
+**Where the table starts.** A table begins at the first used cell, not at A1. The program tells croft that place, which maps unsaved cells kept by a croft that read workbooks itself, by their place in the file, to rows of the table.
+
+### sqlite_tables/database.rs
+
+How the program of the `sqlite` extension reads a database. Every table and view becomes a worksheet of croft's sheet grid, so navigation, the cell cursor and Tab table-switching are all reused; a view's sheet is labelled `(view)`, and one over a dropped table names its error instead of failing the open. Rows come a page of 500 at a time with the true count beside them, and cells are typed (blobs summarised). A NULL is an empty cell that the answer marks as null, so the grid draws it as a dimmed `NULL` apart from `''`. croft asks the extension about a file by its first bytes, whatever its name (`src/app/wanted_viewers.rs`).
 
 **Read-only over the bundled sqlite3.** It opens with `SQLITE_OPEN_READONLY` over the BUNDLED sqlite3, so there is no system dependency, and a live application database is never locked, mutated, or created. Locked or corrupt files surface their error.
 

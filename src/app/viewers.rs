@@ -871,8 +871,8 @@ impl App {
     /// Sheet: Sort by Column (#578): sort the open CSV/TSV sheet's rows by
     /// the cursor's column, reversing when it is already sorted that way.
     /// A reorder is an edit, as in a spreadsheet: it marks the sheet
-    /// unsaved. xlsx is left out, since its edits are written back by
-    /// row, and so are the read-only kinds.
+    /// unsaved. An extension's tables are left out: their edits are written
+    /// back by row.
     pub(super) fn sort_sheet_by_column(&mut self) {
         let Some(sheet) = self.editor.sheet.as_mut() else {
             self.status = String::from("Open a CSV or TSV file to sort it");
@@ -914,10 +914,7 @@ impl App {
             return;
         };
         let editable = sheet.editable();
-        let read_only = match sheet.kind.paged() {
-            true => "This table is read-only",
-            false => "This workbook format is read-only (xls/ods/xlsb)",
-        };
+        let read_only = "This table is read-only";
         if editable && !key.modifiers.contains(KeyModifiers::ALT) {
             use crate::widgets::command_palette::Command;
             if is_editor_undo_key(key) {
@@ -1037,14 +1034,14 @@ impl App {
                 // A database (#201 review): at the bottom of the loaded
                 // batch, fetch the NEXT page instead of stopping.
                 if sheet.kind.paged() && data.cur_row + visible.max(1) >= row_count {
-                    self.sqlite_page_step(1);
+                    self.table_page_step(1);
                     return;
                 }
                 data.cur_row = (data.cur_row + visible).min(row_count.saturating_sub(1));
             }
             KeyCode::PageUp => {
                 if sheet.kind.paged() && data.cur_row == 0 && data.scroll_row == 0 {
-                    self.sqlite_page_step(-1);
+                    self.table_page_step(-1);
                     return;
                 }
                 data.cur_row = data.cur_row.saturating_sub(visible);
@@ -1056,7 +1053,7 @@ impl App {
             {
                 // The table's first or last row, not the loaded batch's
                 // (#1222).
-                self.sqlite_jump(key.code == KeyCode::End, visible);
+                self.table_jump(key.code == KeyCode::End, visible);
                 return;
             }
             KeyCode::Home => {
@@ -1154,28 +1151,6 @@ impl App {
         true
     }
 
-    /// Archive browser keys (#179): selection movement, Enter extracts
-    /// the member to scratch and opens it through the normal dispatch,
-    /// E prompts for an extraction folder.
-    pub(super) fn handle_archive_key(&mut self, key: KeyEvent) {
-        let Some(view) = self.editor.archive.as_mut() else {
-            return;
-        };
-        let rows = (view.rows_visible as usize).max(1);
-        let last = view.entries.len().saturating_sub(1);
-        match key.code {
-            KeyCode::Down => view.selected = (view.selected + 1).min(last),
-            KeyCode::Up => view.selected = view.selected.saturating_sub(1),
-            KeyCode::PageDown => view.selected = (view.selected + rows).min(last),
-            KeyCode::PageUp => view.selected = view.selected.saturating_sub(rows),
-            KeyCode::Home => view.selected = 0,
-            KeyCode::End => view.selected = last,
-            KeyCode::Enter => self.open_selected_archive_member(),
-            KeyCode::Char('e') | KeyCode::Char('E') => self.open_archive_extract_prompt(),
-            _ => {}
-        }
-    }
-
     /// Keys of the tree an extension's program shows of a file (#3095), as in
     /// the Explorer; E prompts for a folder to extract a file to.
     pub(super) fn handle_tree_view_key(&mut self, key: KeyEvent) {
@@ -1247,88 +1222,6 @@ impl App {
         Ok(crate::paths::archive_scratch_dir()?
             .join(format!("{:016x}", h.finish()))
             .join(archive_name))
-    }
-
-    /// Extract the selected member into a per-archive scratch dir and open
-    /// the extracted FILE read-only through the standard dispatch, so text,
-    /// images, PDFs, sheets, and binaries all render with their real viewers
-    /// and members from different archives never overwrite each other (#1063).
-    pub(super) fn open_selected_archive_member(&mut self) {
-        let Some((path, kind, member, dir)) = self.editor.archive.as_ref().and_then(|v| {
-            let e = v.entries.get(v.selected)?;
-            Some((self.editor.path.clone()?, v.kind, e.path.clone(), e.dir))
-        }) else {
-            return;
-        };
-        if dir {
-            self.status = String::from("Directories only group members; open a file");
-            return;
-        }
-        let dest = match Self::archive_extract_dir(&path) {
-            Ok(d) => d,
-            Err(e) => {
-                self.status = format!("Member open failed: {e}");
-                return;
-            }
-        };
-        let archive_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        match crate::archive::extract_member(&path, kind, &member, &dest) {
-            Ok(extracted) => {
-                // Extracted copies live in temp scratch rather than the
-                // archive itself: mark them read-only and owner-only so
-                // accidental saves cannot silently write to a temp file and
-                // other local users cannot read them.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &extracted,
-                        std::fs::Permissions::from_mode(0o400),
-                    );
-                }
-                if let Err(e) = self.open_at(&extracted, 0, 0) {
-                    self.status = format!("Member open failed: {e}");
-                } else {
-                    // Pin the extracted member so opening a member from a
-                    // second archive keeps both versions open side by side.
-                    self.editor.pin_active();
-                    self.status = format!("Opened {member} from {archive_name} (read-only copy)");
-                }
-            }
-            Err(e) => self.status = format!("Member open failed: {e}"),
-        }
-    }
-
-    pub(super) fn open_archive_extract_prompt(&mut self) {
-        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-        let view = self.editor.archive.as_ref();
-        let selected = view.and_then(|v| Some((v.kind, v.entries.get(v.selected)?)));
-        let (Some((kind, entry)), Some(archive)) = (selected, self.editor.path.clone()) else {
-            return;
-        };
-        let (member, dir) = (entry.path.clone(), entry.dir);
-        if dir {
-            // extract_member extracts ONE member, not a subtree (#198
-            // review): the prompt would fail or write an empty folder.
-            self.status = String::from("Directories only group members; extract a file");
-            return;
-        }
-        let suggestion = self.workspace_root().display().to_string();
-        self.open_input_prompt(
-            InputPrompt::new(
-                InputPurpose::ArchiveExtract {
-                    archive,
-                    kind,
-                    member,
-                },
-                String::from("Extract Member To"),
-                "destination folder",
-            )
-            .with_value(&suggestion),
-        );
     }
 
     /// Hex-tab navigation (#172): cursor movement over bytes, Shift
@@ -1463,7 +1356,7 @@ impl App {
             crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv
         ) {
             self.status = String::from(
-                "Row/column structure edits are CSV/TSV only; xlsx supports cell edits",
+                "Row and column edits are for CSV and TSV files; this table takes cell edits",
             );
             return;
         }
@@ -1488,109 +1381,57 @@ impl App {
         }
     }
 
-    /// Step the active SQLite table to an adjacent page (#201 review),
+    /// Step the active table to an adjacent page (#201 review),
     /// replacing the sheet's rows and keeping the cursor sane.
-    pub(super) fn sqlite_page_step(&mut self, delta: i64) {
+    pub(super) fn table_page_step(&mut self, delta: i64) {
         let Some(view) = self.editor.sheet.as_ref() else {
             return;
         };
         let idx = view.current_sheet;
-        let Some(&(_, page)) = view.sqlite_pages.get(idx) else {
+        let Some(&(_, page)) = view.table_pages.get(idx) else {
             return;
         };
         let next = page.saturating_add_signed(delta as isize);
         if delta > 0 {
             // Do not run past the end: only step when a further page can
             // exist per the loaded batch being full.
-            let full = view
-                .program
-                .as_ref()
-                .map_or(crate::sqlite_view::ROW_CAP, |p| p.page_rows);
-            if view.sheets[idx].row_count() < full {
+            let full = view.program.as_ref().map(|p| p.page_rows);
+            if full.is_none_or(|full| view.sheets[idx].row_count() < full) {
                 self.status = String::from("Last page");
                 return;
             }
         } else if page == 0 {
             return;
         }
-        self.sqlite_load_page(next, delta < 0);
+        self.table_load_page(next, delta < 0);
     }
 
-    /// Ctrl+Home / Ctrl+End in a SQLite table (#1222): the table's first or
+    /// Ctrl+Home / Ctrl+End in a program's table (#1222): the table's first or
     /// last row, loading its page, not the loaded batch's.
-    pub(super) fn sqlite_jump(&mut self, to_end: bool, visible: usize) {
-        let Some(path) = self.editor.path.clone() else {
-            return;
-        };
-        let Some(view) = self.editor.sheet.as_ref() else {
-            return;
-        };
-        let idx = view.current_sheet;
-        let Some((table, page)) = view.sqlite_pages.get(idx).cloned() else {
-            return;
-        };
-        if to_end && view.program.is_some() {
+    pub(super) fn table_jump(&mut self, to_end: bool, visible: usize) {
+        if to_end {
             self.ask_last_table_page();
             return;
         }
-        let target = if to_end {
-            match crate::sqlite_view::last_page(&path, &table) {
-                Ok(last) => last,
-                Err(e) => {
-                    self.status = format!("Page fetch failed: {e}");
-                    return;
-                }
-            }
-        } else {
-            0
-        };
-        if target != page {
-            self.sqlite_load_page(target, to_end);
-        }
-        if let Some(view) = self.editor.sheet.as_mut() {
-            let data = &mut view.sheets[idx];
-            (data.cur_row, data.cur_col) = if to_end {
-                (
-                    data.row_count().saturating_sub(1),
-                    data.col_count().saturating_sub(1),
-                )
-            } else {
-                (0, 0)
-            };
-            sheet_follow_cursor(view, idx, visible);
-        }
-    }
-
-    /// Replace the current SQLite sheet with page `next` of its table, the
-    /// cursor on its last row when `at_end`.
-    pub(super) fn sqlite_load_page(&mut self, next: usize, at_end: bool) {
-        let Some(path) = self.editor.path.clone() else {
-            return;
-        };
         let Some(view) = self.editor.sheet.as_mut() else {
             return;
         };
         let idx = view.current_sheet;
-        let Some((table, _)) = view.sqlite_pages.get(idx).cloned() else {
+        let Some(&(_, page)) = view.table_pages.get(idx) else {
             return;
         };
-        if view.program.is_some() {
-            use super::ext_tables::Land;
-            self.ask_table_page(next, if at_end { Land::Bottom } else { Land::Top });
-            return;
+        (view.sheets[idx].cur_row, view.sheets[idx].cur_col) = (0, 0);
+        sheet_follow_cursor(view, idx, visible);
+        if page != 0 {
+            self.table_load_page(0, false);
         }
-        match crate::sqlite_view::table_page(&path, &table, next) {
-            Ok(page) if !page.rows.is_empty() || next == 0 => {
-                let mut data = page.into_sheet(&table, next);
-                if at_end {
-                    data.cur_row = data.row_count().saturating_sub(1);
-                }
-                view.sheets[idx] = data;
-                view.sqlite_pages[idx].1 = next;
-            }
-            Ok(_) => self.status = String::from("Last page"),
-            Err(e) => self.status = format!("Page fetch failed: {e}"),
-        }
+    }
+
+    /// Ask for page `next` of the current table, the cursor on its last row when
+    /// `at_end`.
+    pub(super) fn table_load_page(&mut self, next: usize, at_end: bool) {
+        use super::ext_tables::Land;
+        self.ask_table_page(next, if at_end { Land::Bottom } else { Land::Top });
     }
 
     /// F3 / "Hex: Find Next": repeat the stored query from just past the
@@ -1786,7 +1627,6 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
     let path = ed.path.clone()?;
     let (unsaved_text, sheet_cells) = ed.sheet_backup()?;
     let program = ed.sheet.as_ref().and_then(|s| s.program.as_ref());
-    let sheet_formulas = ed.sheet_formula_backup();
     Some(crate::session_state::OpenTabState {
         path: Some(path),
         cursor_row: 0,
@@ -1795,9 +1635,9 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         scroll_col: 0,
         dirty: true,
         unsaved_text,
-        workbook_coordinates: !sheet_cells.is_empty() && program.is_none(),
+        workbook_coordinates: false,
         table_viewer: program.map(|p| p.key.clone()),
         sheet_cells,
-        sheet_formulas,
+        sheet_formulas: Vec::new(),
     })
 }

@@ -42,8 +42,29 @@ pub struct ViewProgram {
     pub stale: bool,
     /// The number of the request this view is waiting for.
     pub waiting: Option<u64>,
-    /// The folder with a document's pictures, this view's own.
-    pub pictures: Option<std::path::PathBuf>,
+    /// The folder with a document's pictures.
+    pub pictures: Option<std::sync::Arc<PictureFolder>>,
+}
+
+/// A folder of croft's own with the pictures of a document. It is deleted with
+/// the last view that shows them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PictureFolder(std::path::PathBuf);
+
+impl PictureFolder {
+    pub fn new(folder: std::path::PathBuf) -> Self {
+        Self(folder)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PictureFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The editor-held preview state: the built lines, the vertical scroll, and
@@ -97,8 +118,8 @@ pub struct MarkdownPreview {
     /// one's glyph line as a VISUAL row (same order, same `wrap_key`).
     pub runnables: Vec<MdRunnable>,
     pub run_rows: Vec<usize>,
-    /// Set when this preview renders a docx/odt document (#181): the
-    /// rebuild paths re-walk THIS file instead of the text buffer.
+    /// Set when this preview renders a file of its own, a media card or
+    /// what a program read (#181), instead of the text buffer.
     pub doc_path: Option<std::path::PathBuf>,
     /// Set when an extension's program made the document at `doc_path`: the
     /// rebuild paths lay `table_source` out again instead of reading the file.

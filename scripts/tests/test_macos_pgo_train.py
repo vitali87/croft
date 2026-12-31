@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -89,7 +88,6 @@ class Fixtures(unittest.TestCase):
             "large_json",
             "large_go",
             "large_md",
-            "sqlite",
             "csv",
             "svg",
             "tgz",
@@ -102,13 +100,6 @@ class Fixtures(unittest.TestCase):
         for key in ("large_rs", "large_md", "large_py", "large_ts", "large_json", "large_go"):
             self.assertTrue(fx[key].startswith(tmp), f"{key} should live inside temp dir")
             self.assertGreater(os.path.getsize(fx[key]), 1000)
-
-        conn = sqlite3.connect(fx["sqlite"])
-        try:
-            count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-        finally:
-            conn.close()
-        self.assertEqual(count, 2000)
 
         with tarfile.open(fx["tgz"], "r:gz") as tf:
             self.assertEqual(len(tf.getnames()), 500)
@@ -323,8 +314,8 @@ class TrainValidation(unittest.TestCase):
         def fake_merge(cmd, check=False):
             self.assertEqual(cmd[0], fake_profdata)
             self.assertEqual(cmd[1:3], ["merge", "-o"])
-            # 5 CLI + 15 TUI profraw inputs
-            self.assertEqual(len(cmd) - 4, 20)
+            # 5 CLI + 14 TUI profraw inputs
+            self.assertEqual(len(cmd) - 4, 19)
             Path(cmd[3]).write_bytes(b"merged-profdata")
             return subprocess.CompletedProcess(cmd, 0)
 

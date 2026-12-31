@@ -36,13 +36,6 @@ pub enum CodeqlDbSource {
 /// step needs (e.g. the base ref a new branch forks from).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
-    /// Extract one archive member (#179): the typed value is the
-    /// destination folder. Another tab may be in front by then.
-    ArchiveExtract {
-        archive: std::path::PathBuf,
-        kind: crate::archive::ArchiveKind,
-        member: String,
-    },
     /// Write the file a node of an extension's tree holds (#3095) to a folder,
     /// the typed value, as `name`.
     ExtractNode {
@@ -268,6 +261,11 @@ pub enum InputPurpose {
     /// `WIP on <branch>: <commit>`.
     StashMessage {
         kind: crate::git::StashKind,
+    },
+    /// Offer the extension that shows the file just opened (#3095). Submitting
+    /// adds it; Esc leaves the file as its bytes.
+    AddViewer {
+        id: String,
     },
     /// Confirm uninstalling an installed extension. Submitting (Enter) performs
     /// the removal; Esc keeps it. A Y/N confirm, with no value.

@@ -77,8 +77,8 @@ pub use disk::SaveCleanup;
 pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
-pub use disk::write_protection;
 use disk::*;
+pub use disk::{WORKBOOKS, WriteProtection, write_protection};
 pub use gutter::GitMark;
 pub use gutter::LineBlame;
 pub use gutter::LineNumbers;
@@ -113,8 +113,8 @@ use typing::*;
 use undo::*;
 pub use viewers::delete_own_gunzip_copies;
 pub use viewers::format_bytes_human;
-pub use viewers::sqlite_wal_path;
 use viewers::*;
+pub use viewers::{WantedState, WantedViewer, sqlite_wal_path};
 pub use wrap::CommentBox;
 pub use wrap::CommentFocus;
 pub use wrap::CommentHit;
@@ -350,6 +350,8 @@ pub struct Editor {
     /// reach no fresh status line clear it too - `open_hex`'s same-path
     /// refresh, and a listing that succeeds and thereby disproves it.
     route_note: Option<(std::path::PathBuf, String)>,
+    /// Set while the tab shows the bytes of a file that an extension reads.
+    pub wanted_viewer: Option<WantedViewer>,
     /// Reason for opening this file as text (e.g. the CSV grid size cap).
     /// Kept apart from transient save and navigation messages (#1003).
     text_refusal: Option<String>,
@@ -1183,7 +1185,7 @@ pub struct Editor {
     /// Cancellable post-frame job for extra header reads, optional stream
     /// metadata and the video poster (#1111, #1590).
     pub(super) media_probe: Option<crate::jobs::Job<(PathBuf, Option<crate::media::MediaInfo>)>>,
-    /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
+    /// The grid of a `.csv` or `.tsv` file, or of an extension's tables.
     /// Mutually exclusive with `image` and the text path; none of the
     /// editor's text fields are populated when this is `Some`.
     pub sheet: Option<crate::sheet::SheetView>,
@@ -1206,10 +1208,6 @@ pub struct Editor {
     /// may lie past what the head pass reached, so it is settled again as
     /// the index grows. Dropped when the reader scrolls.
     log_reload_top: Option<usize>,
-    /// Archive browser (#179): the member list of a zip/jar/whl/tar
-    /// archive; Enter extracts one member to scratch and opens it
-    /// through the normal dispatch. Read-only.
-    pub archive: Option<crate::archive::ArchiveView>,
     /// The tree an extension's program shows of a file (#3095). Read-only.
     pub tree: Option<crate::ext_tree::TreeView>,
     /// A pull request under review (#365): its files, checks and viewed
@@ -1313,6 +1311,7 @@ impl Editor {
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
             route_note: None,
+            wanted_viewer: None,
             text_refusal: None,
             provenance_synced_seq: None,
             breakpoints: std::collections::HashMap::new(),
@@ -1523,7 +1522,6 @@ impl Editor {
             hex: None,
             log: None,
             log_reload_top: None,
-            archive: None,
             tree: None,
             pr_review: None,
             fleet: None,

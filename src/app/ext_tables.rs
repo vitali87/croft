@@ -21,11 +21,13 @@ use crate::ext_tree::{TreeView, file_name};
 use crate::highlight::CodeReader;
 use crate::jobs::{Job, Poll, Start};
 use crate::lsp::manager::DiagnosticSeverity;
-use crate::markdown::ViewProgram;
+use crate::markdown::{PictureFolder, ViewProgram};
 use crate::mcp::registry::{CHECKER, COLORER, ContributedViewer, DOCUMENT_VIEWER, TREE_VIEWER};
-use crate::session_state::{OpenTabState, SheetCellEdit};
+use crate::session_state::OpenTabState;
 use crate::sheet::{ConfirmSave, SheetKind, SheetView, StagedFile, TableProgram};
-use crate::widgets::editor::{Editor, EditorTabs, SaveOutcome, write_protection};
+use crate::widgets::editor::{
+    Editor, EditorTabs, SaveOutcome, WORKBOOKS, WriteProtection, write_protection,
+};
 
 /// The most problems of one file that croft lists.
 const MAX_PROBLEMS: usize = 10_000;
@@ -40,6 +42,9 @@ pub(super) struct TableAsk {
     want: Want,
     /// What was allowed to answer it.
     approval: String,
+    /// Whether the answer goes in the tabs that wait for it with the file's bytes
+    /// ([`App::wait_in_tab`]), and nowhere once those are gone.
+    in_tab: bool,
     /// The file as it was when this was asked.
     pub(super) stamp: Option<(SystemTime, u64)>,
     pub(super) job: Job<Result<Got, String>>,
@@ -90,9 +95,10 @@ enum Want {
 /// that program shows the table again.
 pub(super) struct UnopenedTables {
     path: PathBuf,
-    /// The viewer they were edited in, `<extension id>/<viewer id>`.
+    /// The viewer to show them in, `<extension id>/<viewer id>`.
     key: String,
-    cells: Vec<SheetCellEdit>,
+    /// The tab as it was kept.
+    tab: OpenTabState,
     /// The file as it was then.
     stamp: Option<(SystemTime, u64)>,
     /// Where they are kept meanwhile.
@@ -129,7 +135,7 @@ pub(super) enum Got {
     Tables(Tables, Option<(usize, TablePage)>),
     Page(usize, TablePage),
     /// Its Markdown, and the folder with its pictures if it has any.
-    Document(String, Option<PathBuf>),
+    Document(String, Option<Arc<PictureFolder>>),
     Tree(Tree),
     Problems(Vec<Problem>),
     /// A node's file, written here.
@@ -179,18 +185,13 @@ impl Want {
                 let pictures = crate::paths::doc_images_scratch_dir().ok().and_then(|of| {
                     let folder = of.join(crate::paths::random_hex_nonce());
                     std::fs::create_dir(&folder).ok()?;
-                    Some(folder)
+                    Some(PictureFolder::new(folder))
                 });
-                let got = program.open_document(path, pictures.as_deref(), unwanted);
-                let pictures = pictures.filter(|folder| match &got {
-                    // This only removes an empty one.
-                    Ok(_) => std::fs::remove_dir(folder).is_err(),
-                    Err(_) => {
-                        let _ = std::fs::remove_dir_all(folder);
-                        false
-                    }
-                });
-                got.map(|markdown| Got::Document(markdown, pictures))
+                let to = pictures.as_ref().map(PictureFolder::path);
+                let markdown = program.open_document(path, to, unwanted)?;
+                // This only removes an empty one.
+                let used = |folder: &PictureFolder| std::fs::remove_dir(folder.path()).is_err();
+                Ok(Got::Document(markdown, pictures.filter(used).map(Arc::new)))
             }
             Want::Check { .. } => {
                 let found = program.check(path, unwanted)?;
@@ -239,7 +240,8 @@ impl Want {
             }
             Want::Again { table, page, .. } => {
                 let tables = program.open_tables(path, unwanted)?;
-                if *page == Target::At(0) || !tables.tables.iter().any(|t| t.name == *table) {
+                let listed = tables.tables.iter().find(|t| t.name == *table);
+                if listed.is_none_or(|t| *page == Target::At(0) && !t.first.unread()) {
                     return Ok(Got::Tables(tables, None));
                 }
                 let mut got = match page {
@@ -301,6 +303,100 @@ impl NodeTo {
     }
 }
 
+/// What saving the cells of a tab comes to.
+pub(super) enum CellSave {
+    Refused(anyhow::Result<SaveOutcome>),
+    /// This question is out for it already.
+    Saving(u64),
+    /// To be asked with [`App::ask_to_save`]; the tab waits for the answer.
+    Ask(Box<CellSaveAsk>),
+}
+
+pub(super) struct CellSaveAsk {
+    pub(super) id: u64,
+    pub(super) path: PathBuf,
+    key: String,
+    approval: String,
+    want: Want,
+    /// The question the tab waited for until now.
+    before: Option<u64>,
+}
+
+/// Prepare saving the unsaved cells of `tab`, which a program shows, `asks` being
+/// the questions that are out.
+pub(super) fn cells_to_save(
+    asks: &[TableAsk],
+    tab: &mut Editor,
+    force: bool,
+    direct: bool,
+) -> CellSave {
+    let refuse = |why: &str| CellSave::Refused(Err(anyhow::anyhow!("{why}")));
+    let Some(path) = tab.path.clone() else {
+        return refuse("no file to save to");
+    };
+    let changed = tab.disk_changed_externally();
+    let stamp = Editor::disk_stamp_with_wal(&path, true);
+    let protection = write_protection(&path);
+    let overwrite = direct && tab.overwrite_protected_armed;
+    let Some(view) = tab.sheet.as_mut() else {
+        return refuse("not a table");
+    };
+    let cells = view.table_edits();
+    let Some(program) = view.program.as_mut() else {
+        return refuse("no program shows it");
+    };
+    let saving = |a: &&TableAsk| Some(a.id) == program.waiting;
+    if let Some(ask) = asks.iter().find(saving)
+        && matches!(ask.want, Want::Save { .. })
+    {
+        return CellSave::Saving(ask.id);
+    }
+    if (changed || program.behind || program.stale) && !force {
+        tab.disk_conflict = true;
+        return CellSave::Refused(Ok(SaveOutcome::DiskConflict));
+    }
+    match protection {
+        Some(WriteProtection::Owned) if !overwrite => {
+            return CellSave::Refused(Ok(SaveOutcome::WriteProtected));
+        }
+        Some(WriteProtection::NotOwned) => return refuse("it is another user's to write"),
+        _ => {}
+    }
+    let confirm = ConfirmSave { cells, stamp };
+    let confirmed = direct && program.confirm.as_ref() == Some(&confirm);
+    let id = next_id();
+    CellSave::Ask(Box::new(CellSaveAsk {
+        id,
+        path,
+        key: program.key.clone(),
+        approval: program.approval.clone(),
+        want: Want::Save {
+            cells: confirm.cells,
+            confirmed,
+            direct,
+        },
+        before: program.waiting.replace(id),
+    }))
+}
+
+/// Whether `table` of `view` has the cell at `row` and `column`, as far as its
+/// program says how large it is.
+fn holds_cell(view: &SheetView, table: &str, row: usize, column: usize) -> bool {
+    let Some(at) = (view.table_pages.iter()).position(|(name, _)| name == table) else {
+        return false;
+    };
+    let size = (view.program.as_ref()).and_then(|p| *p.sizes.get(at)?);
+    size.is_none_or(|(rows, columns)| row < rows && column < columns)
+}
+
+/// Where `table` of `view` starts in the file; `None` for one that is not there,
+/// or whose program does not say, as that of the spreadsheets extension before
+/// 0.2.0 does not.
+fn start_of(view: &SheetView, table: &str) -> Option<(usize, usize)> {
+    let at = (view.table_pages.iter()).position(|(name, _)| name == table)?;
+    view.program.as_ref()?.starts.get(at).copied().flatten()
+}
+
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -337,7 +433,11 @@ impl App {
         };
         let is_open = |a: &TableAsk| opens(&a.want) && a.path == path;
         // The same choice made again while it is being answered.
-        if self.table_asks.iter().any(|a| is_open(a) && a.key == key) {
+        let asked = (self.table_asks.iter()).position(|a| is_open(a) && a.key == key);
+        if let Some(at) = asked {
+            let id = self.table_asks[at].id;
+            // Asked for elsewhere, it opens there.
+            self.table_asks[at].in_tab &= self.wait_in_tab(path, id);
             return;
         }
         self.table_asks.retain(|a| !is_open(a));
@@ -346,7 +446,16 @@ impl App {
             viewer.label,
             self.status_path(path)
         );
-        self.ask_program(viewer, path, want, next_id(), None);
+        let id = next_id();
+        self.ask_program(viewer, path, want, id, None);
+        // Cells that wait for these tables need a tab in any case.
+        let has_cells = self.unopened_tables.iter().any(|t| t.path == path);
+        if !has_cells
+            && let Some(at) = self.table_asks.iter().position(|a| a.id == id)
+            && matches!(self.table_asks[at].want, Want::Open | Want::Document { .. })
+        {
+            self.table_asks[at].in_tab = self.wait_in_tab(path, id);
+        }
     }
 
     /// Check `path`, which was just saved, with every program that checks such
@@ -458,6 +567,24 @@ impl App {
         self.ask_page(Target::At(page), land);
     }
 
+    /// Ask for the table in front when its program has left it for later. A
+    /// request the tab waits for comes first.
+    fn read_table_in_front(&mut self) {
+        let Some(view) = self.editor.sheet.as_mut() else {
+            return;
+        };
+        let at = view.current_sheet;
+        let Some(program) = view.program.as_mut() else {
+            return;
+        };
+        if (self.table_asks.iter()).any(|a| Some(a.id) == program.waiting) {
+            return;
+        }
+        if (program.unread.get_mut(at)).is_some_and(std::mem::take) {
+            self.ask_table_page(0, Land::Top);
+        }
+    }
+
     /// Turn the active tab's table to its last page.
     pub(super) fn ask_last_table_page(&mut self) {
         self.ask_page(Target::Last, Land::End);
@@ -471,7 +598,7 @@ impl App {
         };
         let (Some(program), Some((table, _))) = (
             view.program.as_mut(),
-            view.sqlite_pages.get(view.current_sheet),
+            view.table_pages.get(view.current_sheet),
         ) else {
             return;
         };
@@ -515,39 +642,30 @@ impl App {
         direct: bool,
     ) -> Option<anyhow::Result<SaveOutcome>> {
         let path = self.editor.path.clone()?;
-        let changed = self.editor.disk_changed_externally();
-        let stamp = Editor::disk_stamp_with_wal(&path, true);
-        let view = self.editor.sheet.as_mut()?;
-        let cells = view.table_edits();
-        let program = view.program.as_mut()?;
-        let waiting = program.waiting;
-        let saving = |a: &TableAsk| Some(a.id) == waiting && matches!(a.want, Want::Save { .. });
-        if self.table_asks.iter().any(saving) {
-            self.status = format!("{}: still saving", self.status_path(&path));
-            return None;
+        match cells_to_save(&self.table_asks, &mut self.editor, force, direct) {
+            CellSave::Refused(why) => return Some(why),
+            CellSave::Saving(_) => {
+                self.status = format!("{}: still saving", self.status_path(&path));
+            }
+            CellSave::Ask(ask) => {
+                self.status = format!("Saving {}\u{2026}", self.status_path(&path));
+                self.ask_to_save(*ask);
+            }
         }
-        if (changed || program.behind || program.stale) && !force {
-            self.editor.disk_conflict = true;
-            return Some(Ok(SaveOutcome::DiskConflict));
-        }
-        if write_protection(&path).is_some() {
-            let name = self.status_path(&path);
-            return Some(Err(anyhow::anyhow!("{name} is write-protected")));
-        }
-        let confirm = ConfirmSave { cells, stamp };
-        let confirmed = direct && program.confirm.as_ref() == Some(&confirm);
-        let want = Want::Save {
-            cells: confirm.cells,
-            confirmed,
-            direct,
-        };
-        let id = next_id();
-        let before = program.waiting.replace(id);
-        let (key, approval) = (program.key.clone(), program.approval.clone());
-        self.table_asks.retain(|a| Some(a.id) != before);
-        self.status = format!("Saving {}\u{2026}", self.status_path(&path));
-        self.ask_viewer(&key, &path, want, id, &approval);
         None
+    }
+
+    /// Ask the program for a save that [`cells_to_save`] prepared. False when it
+    /// was not asked; the status says why.
+    pub(super) fn ask_to_save(&mut self, ask: CellSaveAsk) -> bool {
+        self.table_asks.retain(|a| Some(a.id) != ask.before);
+        self.ask_viewer(&ask.key, &ask.path, ask.want, ask.id, &ask.approval);
+        self.is_asked(ask.id)
+    }
+
+    /// Whether the program still has to answer question `id`.
+    pub(super) fn is_asked(&self, id: u64) -> bool {
+        self.table_asks.iter().any(|a| a.id == id)
     }
 
     /// Put the file with the cells that `ask` was to save in its place.
@@ -568,13 +686,14 @@ impl App {
         file.put()?;
         tab.set_disk_stamp(Editor::disk_stamp_with_wal(path, true));
         tab.disk_conflict = false;
+        tab.overwrite_protected_armed = false;
         let Some(view) = tab.sheet.as_mut() else {
             return Ok(());
         };
         view.note_saved_cells(cells);
         let unsaved = view.dirty;
         // What it computes from them may have changed, and how it shows them.
-        let place = view.sqlite_pages.get(view.current_sheet).cloned();
+        let place = view.table_pages.get(view.current_sheet).cloned();
         let id = next_id();
         if let Some(program) = &mut view.program {
             program.waiting = Some(id);
@@ -603,7 +722,17 @@ impl App {
         tab: &OpenTabState,
         stamp: Option<(SystemTime, u64)>,
     ) -> bool {
-        let (Some(path), Some(key)) = (&tab.path, &tab.table_viewer) else {
+        let of_workbook = tab.dirty
+            && !tab.sheet_cells.is_empty()
+            && tab.workbook_coordinates
+            && tab.sheet_formulas.is_empty();
+        let key = match &tab.table_viewer {
+            Some(key) => key.clone(),
+            // From a croft that read workbooks itself.
+            None if of_workbook => String::from(WORKBOOKS),
+            None => return false,
+        };
+        let Some(path) = &tab.path else {
             return false;
         };
         let Some(backup) = self.hold_unrestored(vec![(tab.clone(), stamp)]) else {
@@ -611,8 +740,8 @@ impl App {
         };
         self.unopened_tables.push(UnopenedTables {
             path: path.clone(),
-            key: key.clone(),
-            cells: tab.sheet_cells.clone(),
+            key,
+            tab: tab.clone(),
             stamp,
             backup,
             asked: false,
@@ -641,6 +770,8 @@ impl App {
             match viewer {
                 Some(viewer) => self.open_with_program(&viewer, &path),
                 None => {
+                    // Its tab offers the extension, if that is on offer.
+                    let _ = self.editor.open_pinned(&path);
                     let name = self.status_path(&path);
                     self.status = format!("{name} has unsaved cells that need {key} to show them");
                 }
@@ -658,18 +789,57 @@ impl App {
             return;
         };
         let waited = self.unopened_tables.remove(at);
-        let cells = waited.cells.into_iter();
-        view.restore_table_edits(cells.map(|(table, row, column, value)| EditedCell {
-            table,
-            row,
-            column,
-            value,
-        }));
-        self.editor.mark_dirty();
+        let mut tab = waited.tab;
+        let cells = std::mem::take(&mut tab.sheet_cells);
+        let mut back = Vec::new();
+        for (table, row, column, value) in cells {
+            // croft used to count a workbook's cells from the file's first.
+            let start = match tab.table_viewer {
+                Some(_) => Some((0, 0)),
+                None => start_of(view, &table),
+            };
+            let place = start.and_then(|s| Some((row.checked_sub(s.0)?, column.checked_sub(s.1)?)));
+            // The table may have shrunk since: one cell too many, and the program
+            // would refuse to save any.
+            match place.filter(|(row, column)| holds_cell(view, &table, *row, *column)) {
+                Some((row, column)) => back.push(EditedCell {
+                    table,
+                    row,
+                    column,
+                    value,
+                }),
+                None => tab.sheet_cells.push((table, row, column, value)),
+            }
+        }
+        let untold = tab.table_viewer.is_none()
+            && (tab.sheet_cells.iter()).any(|(table, ..)| {
+                view.table_pages.iter().any(|(name, _)| name == table)
+                    && start_of(view, table).is_none()
+            });
+        if !back.is_empty() {
+            view.restore_table_edits(back);
+            self.editor.mark_dirty();
+        }
         self.status = format!(
             "{}: restored its unsaved cells",
             self.status_path(&ask.path)
         );
+        if !tab.sheet_cells.is_empty() {
+            let lost = tab.sheet_cells.len();
+            if self.hold_unrestored(vec![(tab, waited.stamp)]).is_none() {
+                self.status = String::from("Could not keep the unsaved cells it has no place for");
+                return;
+            }
+            let why = if untold {
+                "need a newer version of the extension"
+            } else {
+                "have no place in it now"
+            };
+            self.status = format!(
+                "{}: {lost} of its unsaved cells {why}; they are kept",
+                self.status_path(&ask.path)
+            );
+        }
         if waited.stamp.is_some() && waited.stamp != self.editor.disk_stamp() {
             // Its save asks before it overwrites the change.
             self.editor.set_disk_stamp(waited.stamp);
@@ -802,6 +972,7 @@ impl App {
                 key: viewer.key(),
                 want,
                 approval,
+                in_tab: false,
                 stamp,
                 job,
                 progress,
@@ -835,8 +1006,19 @@ impl App {
         }
         let answered = !answers.is_empty();
         for (ask, answer) in answers {
+            let mut unsaved = match &answer {
+                Ok(Got::Confirm(why)) => Some(format!(
+                    "{} Save it on its own to confirm",
+                    printable(why, 300)
+                )),
+                _ => None,
+            };
             if let Err(why) = answer.and_then(|got| self.land_answer(&ask, got)) {
                 self.status = format!("{}: {why}", self.status_path(&ask.path));
+                unsaved = Some(why);
+            }
+            if let Some(why) = unsaved {
+                self.note_failed_exit_save(ask.id, &why);
             }
         }
         self.ask_about_changed_files();
@@ -845,7 +1027,11 @@ impl App {
         if answered {
             self.show_extension_states();
         }
-        changed
+        self.read_table_in_front();
+        self.exit_once_saved();
+        // No program starts before the first frame.
+        let seen_to = !self.coloring_due && self.see_to_wanted_viewer();
+        changed || seen_to
     }
 
     /// Open the answer to `ask` in a tab, as `open` does.
@@ -864,9 +1050,34 @@ impl App {
         Ok(())
     }
 
+    /// Have the tabs that wait for the answer to `ask` `show` it, wherever the
+    /// reader is now.
+    fn fill_waiting_tabs(
+        &mut self,
+        ask: &TableAsk,
+        show: impl Fn(&mut Editor),
+    ) -> Result<(), String> {
+        if self.has_unsaved_tab(&ask.path) {
+            return Err(String::from("it has unsaved changes now; save it first"));
+        }
+        for tab in self.tabs_waiting_to_show(ask.id, &ask.path) {
+            show(tab);
+            note_change_since(ask, tab);
+        }
+        if self.editor.path.as_deref() == Some(&ask.path) {
+            self.status = format!("Opened {} ({})", self.status_path(&ask.path), ask.key);
+            self.editor.status.clone_from(&self.status);
+        }
+        Ok(())
+    }
+
     fn land_answer(&mut self, ask: &TableAsk, got: Got) -> Result<(), String> {
         let (path, key) = (ask.path.as_path(), ask.key.as_str());
         match (&ask.want, got) {
+            (Want::Open, Got::Tables(tables, _)) if ask.in_tab => {
+                let view = view_of(ask, tables)?;
+                self.fill_waiting_tabs(ask, |tab| tab.show_tables(&ask.path, view.clone()))?;
+            }
             (Want::Open, Got::Tables(tables, _)) => {
                 let view = view_of(ask, tables)?;
                 self.open_answer(ask, |tabs| tabs.open_tables(path, view))?;
@@ -889,6 +1100,15 @@ impl App {
                     true => format!("{why} Press {save} again to save it"),
                     false => format!("{why} Save it on its own to confirm"),
                 };
+            }
+            (Want::Document { again: false }, Got::Document(markdown, pictures)) if ask.in_tab => {
+                let program = ViewProgram {
+                    pictures,
+                    ..program_for(ask)
+                };
+                self.fill_waiting_tabs(ask, |tab| {
+                    tab.show_program_document(&ask.path, markdown.clone(), program.clone());
+                })?;
             }
             (Want::Document { again: false }, Got::Document(markdown, pictures)) => {
                 let program = ViewProgram {
@@ -1051,7 +1271,7 @@ impl App {
             let Some(view) = tab.sheet.as_mut().filter(|s| s.kind == SheetKind::Program) else {
                 continue;
             };
-            let place = view.sqlite_pages.get(view.current_sheet).cloned();
+            let place = view.table_pages.get(view.current_sheet).cloned();
             if let (Some(program), Some(path), Some(place)) =
                 (view.program.as_mut(), &tab.path, place)
                 && (std::mem::take(&mut program.stale) || (program.behind && settled))
@@ -1192,5 +1412,5 @@ fn land_cursor(view: &mut SheetView, table: &str, land: Land, visible: usize) {
 }
 
 fn place_of(view: &SheetView, table: &str) -> Option<usize> {
-    view.sqlite_pages.iter().position(|(t, _)| t == table)
+    view.table_pages.iter().position(|(t, _)| t == table)
 }

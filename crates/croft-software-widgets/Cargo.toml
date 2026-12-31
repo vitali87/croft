@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-widgets"
-version = "0.2.351"
+version = "0.2.355"
 edition = "2024"
 description = "Interactive ratatui UI widgets, test runner views, notebook controller, and terminal pane host for croft-software"
 license = "MIT"
@@ -35,7 +35,6 @@ portable-pty = { workspace = true }
 pulldown-cmark = { workspace = true }
 ratatui = { workspace = true }
 regex = { workspace = true }
-rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -62,8 +61,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 croft-software-core = { workspace = true, features = ["test-hooks"] }
 croft-software-formats = { workspace = true, features = ["test-hooks"] }
 croft-software-lang = { workspace = true, features = ["test-hooks"] }
-bzip2 = { workspace = true }
 lzma-rs = { workspace = true }
 pretty_assertions = { workspace = true }
-ruzstd = { workspace = true }
 tempfile = { workspace = true }

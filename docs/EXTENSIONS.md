@@ -152,15 +152,21 @@ Why a separate process, rather than loading code into croft:
   that croft did not install.
 * **Tables:** a program that names file extensions in `tables` is offered for
   those files in the Explorer's menu and the Command Palette, and croft shows
-  what it reads in the grid that SQLite files use.
+  what it reads in the grid that CSV files use.
+* **Files only an extension reads:** croft reads no SQLite file, no Word or
+  OpenDocument text, no workbook and no archive itself. It knows a SQLite file, an
+  Excel workbook or an archive by what is in it, whatever its name, and the others
+  by their names too. It shows such a file's bytes and asks the extension's
+  program, whose tables, text or tree take their place in the same tab. Without
+  the extension, croft offers it, once in a session.
 * **Editing tables:** a program can say that a table is `editable`. Its cells are
-  then edited as a spreadsheet's are, on any page. Save has the program write
+  then edited as a CSV file's are, on any page. Save has the program write
   all of them to a new file, which croft puts in the place of the old one. If the
   file changed on disk meanwhile, croft asks first. Unsaved cells come back
   after a crash, as other unsaved edits do. Undo reaches back to the last save
   or turned page.
 * **Documents:** the same for the file extensions in `documents`, which croft
-  shows as formatted text with its pictures, as it does a Word file.
+  shows as formatted text with its pictures.
 * **Trees:** the same for the file extensions in `trees`: what the file is made
   of, as branches that open and close. A node may hold a file, as an archive's
   members do. Enter opens it in a tab of its own, read-only, and E extracts it to
@@ -171,8 +177,7 @@ Why a separate process, rather than loading code into croft:
 * **Remotes:** `croft remote` sends the extensions croft added here to the
   server as bundles, each once (docs/SETTINGS.md, "Config sync to remotes").
 * **Built with each release:** the extensions for SQLite files, archives, Word
-  and OpenDocument texts, and spreadsheets, for every target (below). While croft
-  still opens the usual names itself, they add others: `.dotx`, `.xltx`, `.ova`.
+  and OpenDocument texts, and spreadsheets, for every target (below).
   Arduino, CUDA, Cake and HiveQL code is colored by one more.
 * **Problems:** for the file extensions in `problems`, a program finds what is
   wrong in a file, and croft lists it in PROBLEMS. "Check with" in the Command
@@ -181,7 +186,6 @@ Why a separate process, rather than loading code into croft:
   in the status bar.
 * **Colors:** a program colors the code of the languages in `syntax`, outlines it
   and knows its parts for Expand Selection ("Adding a syntax grammar" below).
-* **Not yet:** an extension in the index that brings a program.
 
 ### Where extensions are built
 
@@ -219,12 +223,14 @@ program's whole `main`. In any language it is this:
   croft cancels a request by stopping the program and starting it again for the
   next one. It does the same after a minute without an answer.
 * One answer is at most 64 MiB, and fills at most two million cells: its rows,
-  each as wide as `columns`, counted over every table in it.
+  each as wide as `columns`, counted over every table in it. Tables that do not
+  fit may come with a `first` that has no `columns` and `more` true: croft asks
+  for such a table's first page when the reader comes to it.
 
 | Request | Params | Result |
 |---|---|---|
 | `initialize` | `protocol`, `croft` (its version) | `protocol` |
-| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label`, `error` and `editable` (whether its cells can be edited) |
+| `tables/open` | `path` | `page_rows`, `tables`: each `name`, `first` (a page), and optionally `label`, `error`, `editable` (whether its cells can be edited), `starts` and `size` (below) |
 | `tables/page` | `path`, `table`, `page` (from 0) | a page: `columns`, `rows`, `more`, and optionally `stored` (below) |
 | `tables/last_page` | `path`, `table` | `page` |
 | `tables/save` | `path`, `cells`: each `table`, `row` (from 0, over the whole table), `column` (from 0) and `value`; `to`, `confirmed` | `{}`, once the file with those cells changed is written to `to`; or only `confirm` (below) |
@@ -261,6 +267,14 @@ A page's `stored` has what the file holds for the cells it shows otherwise: each
 `[row, column, value]`, counted from 0 on that page, such as `[0, 1, "0.21"]` for a
 cell that shows `21%`. Editing the cell starts from that value.
 
+`starts` is `[row, column]`, from 0: where in the file a table's first header cell
+is. Without it croft does not know, and keeps back the unsaved cells that an older
+croft counted from the file's first cell. `size` is `[rows, columns]`, over all of
+a table's pages: when a table has shrunk, croft keeps back the unsaved cells beyond
+it instead of having them saved. A `first` page with no
+`columns` and `more` set to true is one not read yet: croft asks for it with
+`tables/page` when the reader comes to that table.
+
 A cell is a string, or `null` for a missing value. An `error` answer's `message`
 is shown to the reader.
 
@@ -269,7 +283,7 @@ shortcuts and accessibility stay consistent (tenets 5 and 6).
 
 ### Try a program of your own
 
-`crates/croft-software-formats/examples/sqlite_tables.rs` is a complete program
+`crates/croft-software-formats/examples/sqlite_tables/` is a complete program
 that shows SQLite files. To run it from a checkout as an extension for
 `.gpkg` files:
 
@@ -455,12 +469,17 @@ leaves first. Needs the crates.io setup above.
 
 ### Phase 4: File viewers out
 
-SQLite, spreadsheets (calamine and umya-spreadsheet), Word and OpenDocument,
-archives, log colouring, notebooks.
+SQLite, the Word and OpenDocument texts, workbooks and archives are out; CSV and
+TSV files stay. So do log colouring, whose libraries croft uses anyway, and
+notebooks, which use no library of their own: taking them out would make croft
+no smaller.
 
 ### Phase 5: Grammars out
 
-Behind the latency check above.
+Programs can color, outline and select code, behind the latency check above, but
+no built-in grammar has left. Their tables are compressed (see
+`croft-software-ts-pack`), so C#, Ruby and SQL together take up about 0.7 MB of
+croft, less than the download of a program would be worth.
 
 ### Phase 6: Features with their own screens out
 
@@ -469,6 +488,9 @@ Behind the latency check above.
   edit approvals.
 * VS Code import, voice, `croft web`, and the rest that most sessions never
   open.
+
+In croft 0.2.354, a program of 51.5 MB on Linux, the code of CodeQL and SARIF is
+2.2 MB, that of the AI seats 0.75 MB, and the rest of the list 0.4 MB.
 
 Shared sessions and `--solo` viewports are not on this list. They are how
 `croft attach` works (see COLLABORATION.md), so they stay with the session host
@@ -485,8 +507,6 @@ in the core, and the AI seats keep joining them as guests.
 
 ## Open questions
 
-* **The core grammar set.** Which languages stay built in, decided from data
-  rather than taste.
 * **Where payloads are hosted.** GitHub release assets or croft's own domain;
   either works, since the signed hash, not the host, is what is trusted.
 * **Crates.io.** Publishing a library crate per area, or a smaller number of

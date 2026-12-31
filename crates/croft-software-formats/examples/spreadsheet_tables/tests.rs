@@ -1,5 +1,4 @@
-//! The programs of the extensions in extensions/ (#3095), asked as croft asks
-//! them.
+//! The program, asked as croft asks it.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -7,15 +6,8 @@ use std::path::Path;
 use croft_software_formats::ext_proto::{FileSource, serve};
 use serde_json::{Value, json};
 
-#[allow(dead_code)]
-#[path = "../examples/archive_tree.rs"]
-mod archive_tree;
-#[allow(dead_code)]
-#[path = "../examples/spreadsheet_tables.rs"]
-mod spreadsheet_tables;
-#[allow(dead_code)]
-#[path = "../examples/word_document.rs"]
-mod word_document;
+use crate::workbook::Sheet;
+use crate::{PAGE_ROWS, Read, Spreadsheets, page_rows};
 
 /// The program's answer to one request.
 fn ask(source: &mut impl FileSource, method: &str, params: Value) -> Value {
@@ -26,16 +18,11 @@ fn ask(source: &mut impl FileSource, method: &str, params: Value) -> Value {
 }
 
 fn zip_file(path: &Path, members: &[(&str, &str)]) {
-    let members: Vec<_> = members.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
-    zip_bytes(path, &members);
-}
-
-fn zip_bytes(path: &Path, members: &[(&str, &[u8])]) {
     let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
     for (name, text) in members {
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file(*name, options).unwrap();
-        zip.write_all(text).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
     }
     zip.finish().unwrap();
 }
@@ -98,7 +85,7 @@ fn a_workbook_is_tables_a_page_at_a_time() {
         ),
     };
     workbook(&path, (0..1202).map(row));
-    let mut program = spreadsheet_tables::Spreadsheets::default();
+    let mut program = Spreadsheets::default();
     let got = ask(&mut program, "tables/open", json!({ "path": path }));
     let table = &got["result"]["tables"][0];
     assert_eq!(table["name"], "Stock", "{got}");
@@ -142,7 +129,7 @@ fn a_workbook_is_saved_with_its_edited_cells() {
         i => format!("<c r=\"A{0}\"><v>{i}</v></c>", i + 1),
     };
     workbook(&path, (0..601).map(row));
-    let mut program = spreadsheet_tables::Spreadsheets::default();
+    let mut program = Spreadsheets::default();
     let got = ask(&mut program, "tables/open", json!({ "path": path }));
     let table = &got["result"]["tables"][0];
     assert_eq!(table["editable"], true, "{got}");
@@ -186,93 +173,48 @@ fn a_workbook_is_saved_with_its_edited_cells() {
     assert_eq!(why, "this kind of spreadsheet is read-only");
 }
 
+/// Pages get shorter for a workbook with wide sheets, and a sheet that doesn't
+/// fit in the answer is left for later.
 #[test]
-fn a_word_template_is_a_document() {
+fn a_large_workbook_comes_in_answers_croft_takes() {
+    let sheet = |name: &str, width: usize, text: usize| Sheet {
+        name: name.to_string(),
+        headers: vec![String::from("h"); width],
+        rows: vec![vec!["x".repeat(text); width]; 600],
+        origin: (2, 1),
+        ..Sheet::default()
+    };
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("letter.dotx");
-    let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-    let xml = format!(
-        "<w:document xmlns:w=\"{w}\"><w:body><w:p><w:r><w:t>Dear reader</w:t></w:r></w:p>\
-         </w:body></w:document>"
-    );
-    zip_file(&path, &[("word/document.xml", &xml)]);
-    let program = &mut word_document::Text;
-    let got = ask(program, "documents/open", json!({ "path": path }));
-    let text = got["result"]["markdown"].as_str().unwrap();
-    assert_eq!(text.trim(), "Dear reader");
+    let path = tmp.path().join("big.xlsx");
+    std::fs::write(&path, "read already").unwrap();
+    let open = |sheets: Vec<Sheet>| {
+        let meta = std::fs::metadata(&path).unwrap();
+        let mut program = Spreadsheets {
+            last: Some(Read {
+                stamp: (path.clone(), meta.len(), meta.modified().ok()),
+                page_rows: page_rows(&sheets),
+                sheets,
+            }),
+        };
+        let got = program.open(&path).unwrap();
+        let last = program.last_page(&path, "b").unwrap();
+        let page = program.page(&path, "b", last).unwrap();
+        assert_eq!(last * got.page_rows + page.rows.len(), 600);
+        assert!(!page.more);
+        got
+    };
+    let small = open(vec![sheet("a", 2, 1), sheet("b", 2, 1)]);
+    assert_eq!(small.page_rows, PAGE_ROWS);
+    assert!(small.tables.iter().all(|t| !t.first.unread()));
+    assert_eq!(small.tables[0].starts, Some((2, 1)));
+    assert_eq!(small.tables[0].size, Some((600, 2)));
 
-    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/word97/testdata/report.doc");
-    let template = tmp.path().join("report.dot");
-    std::fs::copy(old, &template).unwrap();
-    let got = ask(program, "documents/open", json!({ "path": template }));
-    assert!(got["result"]["markdown"].is_string(), "{got}");
+    let wide = open(vec![sheet("a", 3000, 0), sheet("b", 3000, 0)]);
+    assert_eq!(wide.page_rows, 250, "of 3000 cells each");
+    assert!(!wide.tables[0].first.unread());
+    assert_eq!(wide.tables[1].size.map(|s| s.0), Some(600), "all its pages");
+    assert!(wide.tables[1].first.unread(), "asked for later");
 
-    std::fs::write(&path, "a text").unwrap();
-    let got = ask(program, "documents/open", json!({ "path": path }));
-    let why = got["error"]["message"].as_str().unwrap();
-    assert!(why.starts_with("this is not a Word"), "{why}");
-}
-
-#[test]
-fn a_word_file_has_its_pictures() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (path, folder) = (tmp.path().join("logo.docm"), tmp.path().join("pictures"));
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::RgbImage::new(2, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let rels = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let xml = format!(
-        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
-         xmlns:r=\"{rels}\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
-         <w:body><w:p><w:r><w:drawing><a:blip r:embed=\"r1\"/></w:drawing></w:r></w:p></w:body>\
-         </w:document>"
-    );
-    let parts = format!(
-        "<Relationships><Relationship Id=\"r1\" Type=\"{rels}/image\" Target=\"media/a.png\"/>\
-         </Relationships>"
-    );
-    let members: [(&str, &[u8]); 3] = [
-        ("word/document.xml", xml.as_bytes()),
-        ("word/_rels/document.xml.rels", parts.as_bytes()),
-        ("word/media/a.png", png.get_ref()),
-    ];
-    zip_bytes(&path, &members);
-    std::fs::create_dir(&folder).unwrap();
-    let params = json!({ "path": path, "pictures": folder });
-    let got = ask(&mut word_document::Text, "documents/open", params);
-    let mut pictures = std::fs::read_dir(&folder).unwrap();
-    let picture = pictures.next().expect("a picture").unwrap().path();
-    let markdown = got["result"]["markdown"].as_str().unwrap();
-    assert!(markdown.contains(picture.to_str().unwrap()), "{markdown}");
-}
-
-#[test]
-fn an_archive_is_a_tree_its_files_come_out_of() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("comic.cbz");
-    zip_file(&path, &[("pages/1.txt", "one"), ("info.txt", "a comic")]);
-    let program = &mut archive_tree::Archive;
-    let got = ask(program, "trees/open", json!({ "path": path }));
-    let nodes = got["result"]["nodes"].as_array().unwrap();
-    let ids: Vec<_> = nodes.iter().map(|node| &node["id"]).collect();
-    assert_eq!(ids, ["pages/", "pages/1.txt", "info.txt"]);
-
-    let to = tmp.path().join("out");
-    let params = json!({ "path": path, "node": "pages/1.txt", "to": to });
-    assert_eq!(ask(program, "trees/save", params)["result"], json!({}));
-    assert_eq!(std::fs::read_to_string(&to).unwrap(), "one");
-
-    // A virtual machine's archive is a tar.
-    let machine = tmp.path().join("machine.ova");
-    let mut tar = tar::Builder::new(std::fs::File::create(&machine).unwrap());
-    let mut header = tar::Header::new_gnu();
-    header.set_size(2);
-    header.set_mode(0o600);
-    header.set_cksum();
-    let member = &b"vm"[..];
-    tar.append_data(&mut header, "machine.ovf", member).unwrap();
-    tar.finish().unwrap();
-    let got = ask(program, "trees/open", json!({ "path": machine }));
-    assert_eq!(got["result"]["nodes"][0]["id"], "machine.ovf");
+    let long = open(vec![sheet("a", 1, 100_000), sheet("b", 1, 1)]);
+    assert_eq!(long.page_rows, 250);
 }

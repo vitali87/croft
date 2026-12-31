@@ -464,18 +464,6 @@ impl App {
                     _ => self.status = format!("Not a repeat count: {}", value.trim()),
                 }
             }
-            InputPurpose::ArchiveExtract {
-                archive,
-                kind,
-                member,
-            } => {
-                self.close_input_prompt();
-                let dest = PathBuf::from(value.trim());
-                match crate::archive::extract_member(&archive, kind, &member, &dest) {
-                    Ok(p) => self.status = format!("Extracted to {}", p.display()),
-                    Err(e) => self.status = format!("Extract failed: {e}"),
-                }
-            }
             InputPurpose::ExtractNode {
                 from,
                 program,
@@ -893,6 +881,10 @@ impl App {
                         self.run_extension_command(&command_id);
                     }
                 }
+            }
+            InputPurpose::AddViewer { id } => {
+                self.close_input_prompt();
+                self.add_extension(id, false);
             }
             InputPurpose::ExtensionUninstall { id } => {
                 self.close_input_prompt();

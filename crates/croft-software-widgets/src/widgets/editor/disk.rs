@@ -69,6 +69,13 @@ pub enum SaveOutcome {
 /// What a save of a scratch tab (#951) says instead of writing.
 pub const SCRATCH_SAVE_REFUSAL: &str = "This tab isn't a file: use File: Save As… to keep a copy";
 
+/// The extensions' viewers (#3095) that show SQLite files, Word and OpenDocument
+/// texts, workbooks, and archives.
+const SQLITE: &str = "sqlite/tables";
+const DOCUMENTS: &str = "documents/documents";
+pub const WORKBOOKS: &str = "spreadsheets/tables";
+const ARCHIVES: &str = "archives/trees";
+
 /// Why a file refuses this user's writes (#1379).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteProtection {
@@ -273,57 +280,25 @@ impl Editor {
             if media_ext && self.open_media_preview(path).is_ok() {
                 return Ok(());
             }
-            // SQLite (#182): by extension here, by magic below.
-            let is_sqlite_ext = path
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(crate::sqlite_view::extension_is_sqlite);
-            if is_sqlite_ext {
-                // Propagate errors when the MAGIC confirms sqlite (#201
-                // review: a corrupt database must error, not fall to
-                // hex); a .db that is not sqlite at all falls through.
-                let magic = read_file_head(path)
-                    .map(|h| crate::magic::sniff(&h) == Some(crate::magic::Magic::Sqlite))
-                    .unwrap_or(false);
-                if magic {
-                    return self.open_sqlite(path).map_err(|e| anyhow::anyhow!("{e}"));
-                }
+            // Office files (#181) by their name, as their bytes only tell a zip
+            // or a compound file: a `.doc` or `.xls` that is a web page or plain
+            // text opens as that.
+            let viewer = match ext.to_ascii_lowercase().as_str() {
+                "docx" | "odt" | "doc" => Some(DOCUMENTS),
+                "xlsx" | "xls" | "xlsb" | "ods" => Some(WORKBOOKS),
+                _ => None,
+            };
+            if let Some(viewer) = viewer
+                && read_file_head(path).is_ok_and(|head| {
+                    head.starts_with(b"PK\x03\x04") || head.starts_with(b"\xD0\xCF\x11\xE0")
+                })
+            {
+                return self.open_for_extension(path, viewer);
             }
-            // docx/odt (#181): a document that fails the walk falls
-            // through to content routing and, ultimately, hex.
-            if crate::docx::extension_is_doc(ext) {
-                if self.open_doc_preview(path).is_ok() {
-                    return Ok(());
-                }
-                // A SIZE refusal must say so here (#506). Unlike the archive
-                // branch below, this path has no second route to explain
-                // itself: `archive::kind_from_ext` does not claim .docx or
-                // .odt, so an over-cap document reaches hex with nothing
-                // said unless the reason is recorded now.
-                if crate::docx::is_past_listing_cap(path) {
-                    self.route_note = Some((
-                        path.to_path_buf(),
-                        format!(
-                            "document too large to list ({} bytes)",
-                            std::fs::metadata(path).map(|m| m.len()).unwrap_or_default()
-                        ),
-                    ));
-                }
-            }
-            // A corrupt archive falls through to content routing and,
-            // ultimately, the hex fallback.
-            if let Some(kind) = crate::archive::kind_from_ext(path) {
-                match self.open_archive(path, kind) {
-                    Ok(()) => return Ok(()),
-                    // A SIZE refusal is a deliberate cap, not a parse
-                    // failure (#493): the file still opens as hex, but the
-                    // reason rides along so the viewer can say why the
-                    // browser it expected was declined.
-                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                        self.route_note = Some((path.to_path_buf(), e.to_string()));
-                    }
-                    Err(_) => {}
-                }
+            // An archive by its name (#179). One that is not falls through to
+            // content routing and, ultimately, the hex fallback.
+            if crate::archive::kind_from_ext(path).is_some() && crate::archive::is_archive(path) {
+                return self.open_for_extension(path, ARCHIVES);
             }
             if extension_is_image(ext) {
                 // A DECODE failure means the extension lied (#174): fall
@@ -356,20 +331,13 @@ impl Editor {
                 {
                     return Ok(());
                 }
-                // Same fall-through for a workbook/CSV that does not parse
-                // as its extension claims (#174). Binary workbooks keep their
-                // size refusal (#188 review); plain-text CSV/TSV files over
-                // the 25 MB grid cap fall through to the text editor with an
-                // explicit notice (#1003), still bounded by the 50 MB text cap.
+                // Same fall-through for a CSV that does not parse as its
+                // extension claims (#174). One over the 25 MB grid cap falls
+                // through to the text editor with an explicit notice (#1003),
+                // still bounded by the 50 MB text cap.
                 match self.open_sheet(path) {
                     Err(e) if refusal(&e) == Some(Refusal::NotItsFormat) => {}
-                    Err(e)
-                        if refusal(&e) == Some(Refusal::PastCap)
-                            && matches!(
-                                crate::sheet::sheet_kind_from_ext(ext),
-                                Some(crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv)
-                            ) =>
-                    {
+                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
                         let kind_label = if ext.eq_ignore_ascii_case("tsv") {
                             "TSV"
                         } else {
@@ -400,6 +368,9 @@ impl Editor {
             {
                 return Ok(());
             }
+            if !self.force_text && crate::archive::is_archive(path) {
+                return self.open_for_extension(path, ARCHIVES);
+            }
             // A gzip is judged by what it decompresses to, not by its own
             // size (#1469): a 60 MiB rotated log can hold far less than
             // the decompressed-size cap.
@@ -408,6 +379,9 @@ impl Editor {
                 && self.route_gzip(path)
             {
                 return Ok(());
+            }
+            if !self.force_text && crate::magic::sniff(&head) == Some(crate::magic::Magic::Sqlite) {
+                return self.open_for_extension(path, SQLITE);
             }
             let head_bom = encoding_rs::Encoding::for_bom(&head).map(|(enc, _)| enc);
             let head_bom_text = head_bom.is_some();
@@ -473,72 +447,35 @@ impl Editor {
                     return Ok(());
                 }
             }
-            // A zip container is an xlsx candidate (the only zip-backed
-            // format croft renders today); a plain archive fails the
-            // parse and falls through. Only the `.xlsx` extension is
-            // excluded — that exact route already ran and failed above;
-            // a workbook wearing `.csv` (or any other sheet extension)
-            // failed a DIFFERENT parser, so the xlsx retry is genuinely
-            // new information (#188 review).
+            // A workbook under another name goes to its extension too.
             Some(crate::magic::Magic::Zip) => {
-                if !ext.eq_ignore_ascii_case("xlsx")
-                    && self.csv_viewer_enabled
-                    && let Ok(view) =
-                        crate::sheet::open_sheet_with_kind(path, crate::sheet::SheetKind::Xlsx)
-                {
-                    self.install_sheet_view(path, view);
-                    return Ok(());
+                if crate::sheet::is_workbook(path) {
+                    return self.open_for_extension(path, WORKBOOKS);
                 }
-                // Not a workbook: browse it as the archive it is (#179).
-                match self.open_archive(path, crate::archive::ArchiveKind::Zip) {
-                    Ok(()) => return Ok(()),
-                    // The same deliberate cap as the extension route (#493).
-                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                        self.route_note = Some((path.to_path_buf(), e.to_string()));
-                    }
-                    Err(_) => {}
+                // Not a workbook: the archive it is (#179).
+                if crate::archive::is_archive(path) {
+                    return self.open_for_extension(path, ARCHIVES);
                 }
             }
-            // The remaining container kinds browse too when they parse.
-            // Same shape as the zip arm above: a SIZE refusal is policy,
-            // so its reason rides to the hex fallback rather than vanishing.
-            Some(crate::magic::Magic::Gzip) => {
+            // One compressed text file opens as its text (#1469).
+            Some(crate::magic::Magic::Gzip) if !crate::archive::is_archive(path) => {
                 if self.route_gzip(path) {
                     return Ok(());
                 }
             }
-            // A `.tar.xz`, `.tar.bz2` or `.tar.zst` under another name
-            // (#1645); a plain compressed file is not a tar and falls through
-            // to hex.
+            // The remaining containers, by whatever name; a plain compressed
+            // file is not one and falls through to hex.
             Some(
-                m @ (crate::magic::Magic::Xz
+                crate::magic::Magic::Gzip
+                | crate::magic::Magic::Xz
                 | crate::magic::Magic::Bzip2
-                | crate::magic::Magic::Zstd),
-            ) => {
-                let kind = match m {
-                    crate::magic::Magic::Xz => crate::archive::ArchiveKind::TarXz,
-                    crate::magic::Magic::Bzip2 => crate::archive::ArchiveKind::TarBz2,
-                    _ => crate::archive::ArchiveKind::TarZst,
-                };
-                match self.open_archive(path, kind) {
-                    Ok(()) => return Ok(()),
-                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                        self.route_note = Some((path.to_path_buf(), e.to_string()));
-                    }
-                    Err(_) => {}
-                }
+                | crate::magic::Magic::Zstd
+                | crate::magic::Magic::Tar,
+            ) if crate::archive::is_archive(path) => {
+                return self.open_for_extension(path, ARCHIVES);
             }
             Some(crate::magic::Magic::Sqlite) => {
-                return self.open_sqlite(path);
-            }
-            Some(crate::magic::Magic::Tar) => {
-                match self.open_archive(path, crate::archive::ArchiveKind::Tar) {
-                    Ok(()) => return Ok(()),
-                    Err(e) if refusal(&e) == Some(Refusal::PastCap) => {
-                        self.route_note = Some((path.to_path_buf(), e.to_string()));
-                    }
-                    Err(_) => {}
-                }
+                return self.open_for_extension(path, SQLITE);
             }
             _ => {}
         }
@@ -1077,7 +1014,7 @@ impl Editor {
     /// `<db>-wal` and leaves the database file alone until a checkpoint,
     /// which can wait until the writing app exits. The log is part of what a
     /// reader sees, so a commit moves the stamp and the tab reloads. Only a
-    /// SQLite view counts it: a plain file with a `<name>-wal` sibling keeps
+    /// program's tables count it: a plain file with a `<name>-wal` sibling keeps
     /// its own stamp, untouched by whatever that sibling is.
     pub fn disk_stamp_with_wal(path: &Path, sqlite: bool) -> Option<(SystemTime, u64)> {
         let stamp = Self::disk_stamp_of(path)?;
@@ -1228,10 +1165,6 @@ impl Editor {
         // A SARIF viewer keeps the reader's place, and the logs added to
         // it, across a rewrite of its log (#577).
         let old_sarif = self.sarif.take();
-        // A SQLite tab keeps its table, page, cell and scroll across a
-        // reload, which a WAL-mode app's every commit now triggers (#1643).
-        let sqlite_place = self.table_place();
-
         // A rendered log keeps its place too, and one viewed at its end
         // follows it, since a log grows while it is read (#1538). A place
         // an earlier reload is still settling is the one to keep: the scroll
@@ -1272,9 +1205,6 @@ impl Editor {
         }
         if let (Some(old), Some(view)) = (old_sarif.as_ref(), self.sarif.as_mut()) {
             view.carry_from(old);
-        }
-        if let (Some(place), true) = (sqlite_place, result.is_ok()) {
-            self.restore_sqlite_place(&path, place);
         }
         // Cleared even when the open bailed before reaching `open_pdf`, so
         // the request can never leak into an unrelated later open.

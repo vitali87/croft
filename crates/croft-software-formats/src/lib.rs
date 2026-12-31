@@ -22,7 +22,6 @@ pub mod code_lens;
 pub mod cpp_build;
 pub mod dependencies;
 pub mod doc_markdown;
-pub mod docx;
 pub mod emmet;
 pub mod ext_table;
 pub mod file_ref;
@@ -54,7 +53,6 @@ pub mod review_ops;
 pub mod review_threads;
 pub mod rewind;
 pub mod sheet;
-pub mod sqlite_view;
 pub mod startup_trace;
 pub mod svg;
 pub mod terminal_session;
@@ -64,7 +62,3 @@ pub mod undo_rebase;
 pub mod update_watch;
 pub mod user_menu;
 pub mod vim;
-pub mod word97;
-
-#[cfg(test)]
-use croft_software_lang::{highlight, markdown, theme};

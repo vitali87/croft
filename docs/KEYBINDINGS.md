@@ -939,13 +939,13 @@ Image tabs (`.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.ico`, `.tif`, `.
 
 **Spreadsheet (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.xlsb`, `.ods`)**
 
-CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd+S to confirm its overwrite. xls/ods/xlsb are read-only, and row/column structure commands are CSV/TSV only.
+CSV and TSV files open in croft itself. Workbooks need the Spreadsheets extension, which croft offers when you open one, and show 500 rows a page. CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd+S to confirm its overwrite. xls/ods/xlsb are read-only, and row/column structure commands are CSV/TSV only.
 
 | Keys | Action |
 |------|--------|
 | `↑` / `↓` / `←` / `→` | Move the cell cursor (viewport follows) |
 | `PageUp` / `PageDown` | Move a full viewport vertically |
-| `Home` / `End` | First / last column; with `Cmd`/`Ctrl` also first / last row (in a SQLite table, of the whole table) |
+| `Home` / `End` | First / last column; with `Cmd`/`Ctrl` also first / last row (in an extension's table, such as a worksheet or a SQLite file's, of the whole table) |
 | Type a character | Start editing the cell, replacing its value |
 | `Enter` / `F2` | Edit the cell in place (caret at the end) |
 | `Enter` (while editing) | Commit and move down; `Tab` commits and moves right; `Esc` cancels |
@@ -956,13 +956,15 @@ CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd
 | Click a cell | Select it; a second click on the selected cell opens the editor |
 | Palette: Sheet: Insert Row Below / Delete Row / Insert Column Right / Delete Column | Structure edits anchored on the selected cell |
 | Wheel down / up over the grid | Pan three rows |
-| `Tab` / `Shift+Tab` | Switch worksheet (multi-sheet workbooks) or table (SQLite databases, which browse read-only through this grid) |
+| `Tab` / `Shift+Tab` | Switch worksheet (multi-sheet workbooks) or table (SQLite databases, which the SQLite extension shows read-only in this grid) |
 
-* `Cmd+S` in a sheet: after an external change it refuses once and the next `Cmd+S` overwrites. To replace your own read-only xlsx, press Save again when prompted. This preserves the permissions. Save All cannot confirm. An xlsx formula cell is held back separately; the `Cmd+S` after its refusal replaces the formula. TSV is never quoted.
+* `Cmd+S` in a sheet: after an external change it refuses once and the next `Cmd+S` overwrites. To replace your own read-only xlsx, press Save again when prompted. This preserves the permissions. Save All cannot confirm. An xlsx edit that replaces a formula is refused once, with the others beside it; the next `Cmd+S` replaces the formula. TSV is never quoted.
 
 * xlsx edits preserve styles, widths and untouched formulas. A changed or added CSV row is quoted as the file is: every field, every field but numbers, or only cells that need it.
 
-* SQLite: `Cmd`/`Ctrl`+`Home` / `End` load the table's first or last 500-row page.
+* In a workbook, undo reaches back to the last save or turned page.
+
+* SQLite files need the SQLite extension; croft offers it when you open one. `Cmd`/`Ctrl`+`Home` / `End` load the table's first or last 500-row page.
 
 **Hex viewer (any binary file; `File: Reopen as Hex` for the rest)**
 
@@ -987,14 +989,17 @@ Binary files open here automatically, at any size. `File: Reopen as Text` switch
 
 * Hex find: the status line says whether hex or text was searched for.
 
-**Archive browser (`.zip`, `.jar`, `.whl` and other zip-based packages, `.tar`, `.tar.gz` / `.tgz`, `.tar.xz` / `.txz`, `.tar.bz2` / `.tbz2` / `.tbz`, `.tar.zst` / `.tzst`; misnamed containers detected by content)**
+**Archives (`.zip`, `.jar`, `.whl` and other zip-based packages, `.tar`, `.tar.gz` / `.tgz`, `.tar.xz` / `.txz`, `.tar.bz2` / `.tbz2` / `.tbz`, `.tar.zst` / `.tzst`; misnamed containers detected by content)**
+
+The `archives` extension shows them as a tree, and croft offers to add it when you open one without it.
 
 | Keys | Action |
 |------|--------|
-| `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Move the member selection |
-| `Enter` | Extract the selected member to a scratch copy and open it with its real viewer |
-| `E` | Extract the selected member to a folder you pick |
-| Click a member | Select it; a second click opens it |
+| `↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Move the selection |
+| `←` / `→` | Close or open a folder, or move to its parent or first item |
+| `Enter` | Open or close the selected folder; open the selected file with its real viewer, as a read-only copy |
+| `E` | Extract the selected file to a folder you pick |
+| Click a folder or file | Open or close the folder; select the file, and a second click opens it |
 
 **Audio / video (`.mp3`, `.wav`, `.flac`, `.m4a`, `.mp4`, `.m4v`, `.mov`)**
 
@@ -1002,7 +1007,7 @@ Open as a read-only info card: format, codec, duration, dimensions, sample rate,
 
 **Word documents (`.docx`, `.odt`, `.doc`)**
 
-Open as a rendered read-only document: headings, emphasis, lists, tables and embedded pictures. `File: Reopen as Text` moves on to the underlying container (archive browser / hex).
+The `documents` extension shows them, and croft offers to add it when you open one without it. They open as a rendered read-only document: headings, emphasis, lists, tables and embedded pictures. `File: Reopen as Text` shows the file's bytes.
 
 A Word 97-2003 `.doc` shows its text, headings, lists and tables, without emphasis or pictures. A password-protected or Word 95 document says so instead.
 

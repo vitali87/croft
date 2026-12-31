@@ -166,7 +166,7 @@ fn a_program_opens_a_file_as_pages_in_the_grid() {
     let (_, rows, at) = press(&mut app, KeyCode::Home, KeyModifiers::CONTROL);
     assert_eq!((rows, at), (vec!["one".into(), "two".into()], (0, 0)));
 
-    assert!(app.editor.sheet_save(false, true).is_err(), "read-only");
+    assert!(app.editor.sheet_save(false).is_err(), "read-only");
 }
 
 /// A change on disk is read again by the program, the reader kept in place;
@@ -177,7 +177,7 @@ fn a_changed_file_is_read_again_in_place() {
     let (mut app, _scratch, file) = app_with_program(tmp.path());
     open(&mut app, &file);
     settle(&mut app);
-    app.sqlite_load_page(1, true);
+    app.table_load_page(1, true);
     settle(&mut app);
 
     std::fs::write(&file, "one\ntwo\n3\n4\n5\nsix\n").unwrap();
@@ -210,7 +210,7 @@ fn an_open_tab_does_not_run_a_replaced_program_without_consent() {
     let manifest = app.config_dir.join("extensions/lines/extension.toml");
     let before = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(&manifest, format!("{before}# replaced\n")).unwrap();
-    app.sqlite_load_page(1, true);
+    app.table_load_page(1, true);
     assert!(app.table_asks.is_empty(), "a page");
     assert!(app.status.contains("was replaced"), "{}", app.status);
     std::fs::write(&file, "changed\n").unwrap();
@@ -232,7 +232,7 @@ fn a_consent_is_about_the_program_too() {
 
     let other = format!("{LINES}# another");
     crate::ext_host::install_script_for_test(&app.ext_programs.store, "lines", &other);
-    app.sqlite_load_page(1, true);
+    app.table_load_page(1, true);
     assert!(app.table_asks.is_empty());
     assert!(app.status.contains("was replaced"), "{}", app.status);
     open(&mut app, &file);
@@ -240,11 +240,11 @@ fn a_consent_is_about_the_program_too() {
     // The tab that is still open is not handed to the new one.
     say_yes(&mut app);
     app.table_asks.clear();
-    app.sqlite_load_page(1, true);
+    app.table_load_page(1, true);
     assert!(app.table_asks.is_empty() && app.status.contains("was replaced"));
     open(&mut app, &file);
     settle(&mut app);
-    app.sqlite_load_page(1, true);
+    app.table_load_page(1, true);
     settle(&mut app);
     assert_eq!(shown(&app).1, ["three", "four"]);
     let saved = crate::prefs::Prefs::load(&app.config_dir.join("config.json")).unwrap();
@@ -370,7 +370,7 @@ fn a_page_turned_after_a_change_comes_with_the_new_tables() {
     };
 
     // The page asked for is still where the reader is going.
-    app.sqlite_load_page(1, true);
+    app.table_load_page(1, true);
     change(&mut app, "1\n2\n3\n4\n5\n");
     app.drain_table_asks();
     settle(&mut app);
@@ -394,7 +394,7 @@ fn a_page_turned_after_a_change_comes_with_the_new_tables() {
     app.drain_table_asks();
     assert!(app.status.contains("no longer available"), "{}", app.status);
     app.disabled_extensions.clear();
-    app.sqlite_load_page(0, false);
+    app.table_load_page(0, false);
     settle(&mut app);
     let view = app.editor.sheet.as_ref().unwrap();
     assert!(!view.program.as_ref().unwrap().behind);
@@ -409,7 +409,7 @@ fn a_page_outlasts_a_file_read_half_written() {
     let (mut app, _scratch, file) = app_with_program(tmp.path());
     open(&mut app, &file);
     settle(&mut app);
-    app.sqlite_load_page(1, true);
+    app.table_load_page(1, true);
     settle(&mut app);
     std::fs::write(&file, "").unwrap();
     assert!(app.reload_open_file_after_external_change());
@@ -431,9 +431,9 @@ fn a_page_lands_in_the_tab_that_asked_for_it() {
     app.split_editor();
     open(&mut app, &file);
     settle(&mut app);
-    app.sqlite_load_page(1, false);
+    app.table_load_page(1, false);
     app.focus_editor_group(true);
-    app.sqlite_load_page(2, false);
+    app.table_load_page(2, false);
     settle(&mut app);
     assert_eq!(shown(&app).1, ["five"]);
     app.focus_editor_group(false);
@@ -580,7 +580,8 @@ fn a_document_has_its_pictures() {
     settle(&mut app);
     let shown = |app: &App| {
         let md = app.editor.markdown_preview.as_ref().expect("a document");
-        let folder = md.program.as_ref().unwrap().pictures.clone();
+        let folder = &md.program.as_ref().unwrap().pictures;
+        let folder = folder.as_ref().map(|f| f.path().to_path_buf());
         let images: Vec<_> = md.images.iter().map(|i| i.path.clone()).collect();
         (folder, images)
     };
@@ -600,6 +601,50 @@ fn a_document_has_its_pictures() {
     settle(&mut app);
     assert_eq!(shown(&app), (None, vec![]));
     assert!(!folder.exists(), "the pictures of the reading before");
+}
+
+/// Two tabs filled by one answer share the pictures: reading the file again in
+/// one of them leaves the other its own.
+#[test]
+fn two_tabs_of_a_document_both_keep_its_pictures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_database(tmp.path());
+    let script = LINES.replace(
+        "\"$file\" | tr -d '\\n')\n      pictures",
+        "\"$file\" | tr -dc a-z)\n      pictures",
+    );
+    add_program(&mut app, "documents", &script);
+    allow(&mut app, "documents");
+    app.refresh_extensions();
+    app.coloring_due = false;
+    let file = tmp.path().join("memo.docx");
+    std::fs::write(&file, b"PK\x03\x04\nhello\n").unwrap();
+    let picture = tmp.path().join("memo.docx.png");
+    image::RgbImage::new(8, 4).save(&picture).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.drain_table_asks();
+    app.split_editor();
+    app.drain_table_asks();
+    assert_eq!(app.table_asks.len(), 1, "both wait for the same answer");
+    settle(&mut app);
+    let image = |app: &App| {
+        let md = app.editor.markdown_preview.as_ref().expect("a document");
+        md.images[0].path.clone()
+    };
+    let first = image(&app);
+    let viewer = crate::mcp::registry::viewer_by_id_in_dir(
+        &app.config_dir,
+        &app.disabled_extensions,
+        "documents/documents",
+    );
+    app.open_in_viewer(&viewer.unwrap(), &file);
+    settle(&mut app);
+    assert_ne!(image(&app), first, "read again");
+    app.focus_editor_group(true);
+    assert_eq!(image(&app), first);
+    assert!(first.is_file(), "still shown here");
+    app.editor.close_active();
+    assert!(!first.exists(), "gone with its last tab");
 }
 
 /// A program shows a file as a tree: branches fold, a node's file opens
@@ -1006,7 +1051,7 @@ fn a_program_saves_the_cells_edited_on_every_page() {
     select_row(&mut app, 1);
     type_cell(&mut app, "TWO");
     assert!(app.editor.dirty);
-    app.sqlite_load_page(1, false);
+    app.table_load_page(1, false);
     settle(&mut app);
     assert!(app.editor.dirty);
     type_cell(&mut app, "THREE");
@@ -1014,7 +1059,7 @@ fn a_program_saves_the_cells_edited_on_every_page() {
     assert_eq!(shown(&app).1, ["three", "four"]);
     assert!(app.editor.dirty, "the other page's edit is still unsaved");
     assert!(app.editor.redo());
-    app.sqlite_load_page(0, false);
+    app.table_load_page(0, false);
     settle(&mut app);
     assert_eq!(shown(&app).1, ["one", "TWO"]);
     assert_eq!(
@@ -1031,7 +1076,7 @@ fn a_program_saves_the_cells_edited_on_every_page() {
     // It is not saved twice, and no page is turned under it.
     app.save();
     assert!(app.status.contains("still saving"), "{}", app.status);
-    app.sqlite_load_page(1, false);
+    app.table_load_page(1, false);
     assert!(app.status.contains("Still saving"), "{}", app.status);
     settle(&mut app);
     assert_eq!(
@@ -1088,6 +1133,79 @@ fn a_program_can_have_a_save_confirmed() {
         "=sum\n=sums\nthree\nfour\nfive\n"
     );
     assert!(!app.editor.dirty);
+}
+
+/// Saving from the question that closing a tab or quitting asks goes through the
+/// program too, and the tab or croft stays until its cells are in the file.
+#[test]
+fn closing_or_quitting_waits_for_the_program_to_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    let wait = tmp.path().join("data.tbl.wait");
+    let read = || std::fs::read_to_string(&file).unwrap();
+    open(&mut app, &file);
+    settle(&mut app);
+
+    type_cell(&mut app, "=sum");
+    app.request_close_tab(0);
+    app.answer_unsaved(true);
+    settle(&mut app);
+    assert!(app.editor.sheet.is_some() && app.editor.dirty);
+    let why = "Did not close: still unsaved - data.tbl (That is a sum.";
+    assert!(app.status.starts_with(why), "{}", app.status);
+
+    std::fs::write(&wait, "").unwrap();
+    select_row(&mut app, 0);
+    type_cell(&mut app, "ONE");
+    app.request_close_tab(0);
+    app.answer_unsaved(true);
+    assert!(app.status.contains("Saving data.tbl"), "{}", app.status);
+    app.drain_table_asks();
+    assert!(app.editor.sheet.is_some(), "it is not saved yet");
+    // Typed meanwhile, without Enter, it is saved too before the tab goes.
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    std::fs::remove_file(&wait).unwrap();
+    settle(&mut app);
+    assert_eq!(read(), "ONE\n2\nthree\nfour\nfive\n");
+    assert!(app.editor.sheet.is_none() && !app.quit);
+    assert_eq!(app.status, "Saved and closed tab");
+
+    // Not the tab in front, and with a cell still being typed into.
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "1");
+    app.handle_sheet_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    app.new_untitled_file();
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.answer_unsaved(true);
+    assert!(!app.quit);
+    settle(&mut app);
+    assert_eq!(read(), "1\n2\nthree\nfour\nfive\n");
+    assert!(app.quit);
+}
+
+/// A new question about unsaved changes takes the place of an exit that waits.
+#[test]
+fn an_exit_that_waits_for_a_save_can_be_called_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    open(&mut app, &file);
+    settle(&mut app);
+    type_cell(&mut app, "ONE");
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.answer_unsaved(true);
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.cancel_unsaved();
+    settle(&mut app);
+    assert!(!app.quit && !app.editor.dirty, "{}", app.status);
+
+    // A program that is gone keeps croft open, and says why.
+    type_cell(&mut app, "TWO");
+    app.consented_manifests.clear();
+    app.guard_unsaved(UnsavedExit::Quit);
+    app.answer_unsaved(true);
+    assert!(!app.quit && app.editor.dirty);
+    assert!(app.status.contains("not allowed"), "{}", app.status);
 }
 
 /// A cell edited while the save is under way stays unsaved.
@@ -1280,7 +1398,7 @@ fn unsaved_cells_of_a_program_outlive_a_kill() {
     open(&mut app, &file);
     settle(&mut app);
     type_cell(&mut app, "ONE");
-    app.sqlite_load_page(1, false);
+    app.table_load_page(1, false);
     settle(&mut app);
     type_cell(&mut app, "THREE");
     app.handle_sheet_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
@@ -1293,13 +1411,27 @@ fn unsaved_cells_of_a_program_outlive_a_kill() {
         [cell(0, "ONE"), cell(2, "THREE"), cell(3, "x")]
     );
 
+    // Of a table that is gone since, whose cell stays kept.
+    let mut tab = tab;
+    let gone = (String::from("gone"), 0, 0, String::from("lost"));
+    tab.sheet_cells.push(gone.clone());
     let (mut next, _other, _) = app_with_program(tmp.path());
     next.hot_exit_dir = Some(kept.clone());
     assert!(next.wait_for_tables(&tab, backup.buffers[0].disk_stamp));
     settle(&mut next);
     settle(&mut next);
     assert!(next.editor.dirty);
-    assert!(next.status.contains("restored"), "{}", next.status);
+    let why = "1 of its unsaved cells have no place in it now; they are kept";
+    assert!(next.status.contains(why), "{}", next.status);
+    let left = crate::hot_exit::orphaned(&kept, next.workspace_root());
+    let left = left
+        .iter()
+        .filter(|at| !next.hot_exit_consumed.contains(at));
+    let left: Vec<_> = left
+        .map(|at| crate::hot_exit::Backup::load(at).unwrap())
+        .collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].buffers[0].tab.sheet_cells, [gone]);
     assert_eq!(shown(&next).1, ["ONE", "two"]);
     assert_eq!(next.hot_exit_consumed.len(), 1);
     // The second app wrote the file anew, so saving asks first.
@@ -1312,4 +1444,470 @@ fn unsaved_cells_of_a_program_outlive_a_kill() {
         std::fs::read_to_string(&file).unwrap(),
         "ONE\ntwo\nTHREE\nx\nfive\n"
     );
+}
+
+/// The cells of a workbook that a croft before 0.2.354 kept, by their place in
+/// the file, wait for the extension that reads it now. One without a place in the
+/// table stays kept.
+#[test]
+fn a_workbooks_unsaved_cells_outlive_the_move_to_its_extension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, scratch, _) = app_with_program(tmp.path());
+    let kept = scratch.path().join("hot-exit");
+    app.hot_exit_dir = Some(kept.clone());
+    let file = tmp.path().join("stock.xlsx");
+    std::fs::write(&file, "PK\x03\x04\none\ntwo\nthree\n").unwrap();
+    // As it was written then.
+    let mut tab: crate::session_state::OpenTabState = serde_json::from_value(serde_json::json!({
+        "path": file, "cursor_row": 0, "cursor_col": 0, "scroll": 0, "scroll_col": 0,
+        "dirty": true, "unsaved_text": null, "workbook_coordinates": true,
+        "sheet_cells": [["lines", 4, 2, "ONE"], ["lines", 1, 2, "above"], ["gone", 5, 2, "x"],
+            ["lines", 6, 2, "THREE"], ["lines", 7, 2, "below"], ["lines", 3, 4, "beside"]],
+    }))
+    .unwrap();
+    assert!(app.wait_for_tables(&tab, Editor::disk_stamp_with_wal(&file, true)));
+    app.coloring_due = false;
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty());
+    assert_eq!(app.editor.path.as_ref(), Some(&file));
+    assert!(app.editor.wanted_viewer.is_some(), "its tab asks for it");
+
+    // The table starts at the file's fourth row and third column, and has four rows
+    // on two pages now.
+    let starts = r#"\"name\":\"lines\",\"starts\":[3,2],\"size\":[4,2],"#;
+    let script = LINES
+        .replace(r#"\"name\":\"lines\","#, starts)
+        .replace("p\" \"$file\" |", "p\" \"$file\" | tr -dc 'a-zA-Z\\n' |");
+    assert!(script.contains("starts") && script.contains("tr -dc"));
+    add_program(&mut app, "spreadsheets", &script);
+    allow(&mut app, "spreadsheets");
+    app.refresh_extensions();
+    app.ask_wanted_viewer_again("spreadsheets");
+    app.drain_table_asks();
+    settle(&mut app);
+    assert!(app.editor.dirty, "{}", app.status);
+    assert_eq!(shown(&app).1[1], "ONE");
+    assert!(
+        app.status.contains("4 of its unsaved cells"),
+        "{}",
+        app.status
+    );
+    let left = crate::hot_exit::orphaned(&kept, app.workspace_root());
+    let left: Vec<_> = (left.iter())
+        .filter(|at| !app.hot_exit_consumed.contains(at))
+        .map(|at| crate::hot_exit::Backup::load(at).unwrap())
+        .collect();
+    tab.sheet_cells.remove(3);
+    tab.sheet_cells.remove(0);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].buffers[0].tab.sheet_cells, tab.sheet_cells);
+
+    // A program that does not say where its tables start gets none of them: they
+    // would land in other cells.
+    let script = script.replace(starts, r#"\"name\":\"lines\","#);
+    add_program(&mut app, "spreadsheets", &script);
+    allow(&mut app, "spreadsheets");
+    app.refresh_extensions();
+    app.editor = Default::default();
+    assert!(app.wait_for_tables(&tab, None));
+    app.drain_table_asks();
+    settle(&mut app);
+    assert!(app.editor.sheet.is_some() && !app.editor.dirty);
+    let why = "4 of its unsaved cells need a newer version of the extension; they are kept";
+    assert!(app.status.contains(why), "{}", app.status);
+
+    // A formula put back by an undo is nothing the program can write.
+    let formula = crate::session_state::SavedFormula {
+        attrs: Vec::new(),
+        text: String::from("A1*2"),
+    };
+    tab.sheet_formulas = vec![(String::from("lines"), 1, 2, formula)];
+    assert!(!app.wait_for_tables(&tab, None));
+}
+
+/// A read-only file is saved when the reader has said yes to that, for the cells
+/// they had edited then, and stays read-only.
+#[cfg(unix)]
+#[test]
+fn a_write_protected_table_is_saved_once_confirmed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    open(&mut app, &file);
+    settle(&mut app);
+    assert!(app.editor.write_protected);
+    let refused = |app: &mut App| {
+        app.save();
+        assert!(app.table_asks.is_empty());
+        assert!(app.status.contains("write-protected"), "{}", app.status);
+        assert!(app.editor.dirty);
+    };
+    type_cell(&mut app, "ONE");
+    // Save All neither asks for consent nor uses it.
+    app.save_all();
+    assert!(!app.editor.overwrite_protected_armed);
+    refused(&mut app);
+    type_cell(&mut app, "TWO");
+    refused(&mut app);
+    app.save();
+    settle(&mut app);
+    assert!(!app.editor.dirty && !app.editor.overwrite_protected_armed);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(saved, "ONE\nTWO\nthree\nfour\nfive\n");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o444);
+}
+
+/// An app whose folder has a SQLite file with the rows `one`, `two` and `three`,
+/// as far as the program that [`add_sqlite`] installs is concerned.
+fn app_with_database(tmp: &Path) -> (App, tempfile::TempDir, PathBuf) {
+    let (scratch, croft) = scratch_config(&[]);
+    let file = tmp.join("shop.db");
+    std::fs::write(&file, "SQLite format 3\0\none\ntwo\nthree\n").unwrap();
+    let mut app = App::new(tmp.to_path_buf()).unwrap();
+    app.config_dir = croft;
+    app.ext_programs = crate::ext_host::Programs::new(scratch.path().join("store"));
+    app.ext_index_refresh = None;
+    app.refresh_extensions();
+    (app, scratch, file)
+}
+
+fn add_sqlite(app: &mut App) {
+    let rows = |command: &str, from: &str| LINES.replace(command, from);
+    let script = rows("sed -n \"$((2", "tail -n +2 \"$file\" | sed -n \"$((2")
+        .replace("p\" \"$file\" | sed", "p\" | sed")
+        .replace("grep -c '' \"$file\"", "tail -n +2 \"$file\" | grep -c ''");
+    add_program(app, "sqlite", &script);
+}
+
+fn add_program(app: &mut App, id: &str, script: &str) {
+    crate::ext_host::install_script_for_test(&app.ext_programs.store, id, script);
+    let folder = app.extensions_dir().join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = crate::ext_host::script_manifest_for_test(id);
+    std::fs::write(folder.join("extension.toml"), manifest).unwrap();
+}
+
+/// Croft reads no SQLite file itself: it shows the bytes and offers the
+/// extension, once. Added and allowed, that shows the tables in the same tab.
+#[test]
+fn a_file_only_an_extension_reads_has_it_offered() {
+    let cache = tempfile::tempdir().unwrap();
+    let _cache = crate::paths::CacheDirForThisTestThread::set(cache.path());
+    let manifest = crate::ext_host::script_manifest_for_test("sqlite");
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_database(tmp.path());
+
+    app.editor.open_preview(&file).unwrap();
+    assert!(app.editor.hex.is_some());
+    assert!(!app.drain_table_asks() || app.input_prompt.is_none());
+    app.coloring_due = false;
+    app.drain_table_asks();
+    assert!(app.input_prompt.is_none(), "there is nothing to offer");
+    assert!(app.status.contains("not on offer here"), "{}", app.status);
+
+    crate::mcp::registry_index::cache_index_for_test(&[&manifest]);
+    let other = tmp.path().join("other.sqlite");
+    std::fs::copy(&file, &other).unwrap();
+    app.editor.open_pinned(&other).unwrap();
+    app.drain_table_asks();
+    let asked = app.input_prompt.take().expect("the offer");
+    assert!(asked.title.contains("'sqlite'"), "{}", asked.title);
+    app.drain_table_asks();
+    app.editor.open_pinned(&file).unwrap();
+    app.drain_table_asks();
+    assert!(app.input_prompt.is_none(), "it is offered once");
+
+    // The download ends.
+    add_sqlite(&mut app);
+    app.ext_adds.push(super::extensions::extension_add(
+        "sqlite",
+        false,
+        Job::finished(Ok(())),
+    ));
+    app.drain_extension_adds();
+    app.drain_table_asks();
+    say_yes(&mut app);
+    let tabs = app.editor.editors.len();
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    assert_eq!(app.editor.path.as_deref(), Some(file.as_path()));
+    assert_eq!(app.editor.editors.len(), tabs, "in the tab that was there");
+
+    // The other tab needs no more questions, once it is looked at.
+    app.editor.open_pinned(&other).unwrap();
+    assert!(app.editor.hex.is_some());
+    app.drain_table_asks();
+    assert!(app.input_prompt.is_none());
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+}
+
+/// Someone who reads on while the program works is left where they are.
+#[test]
+fn tables_land_in_the_tab_that_waits_for_them_or_nowhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_database(tmp.path());
+    add_sqlite(&mut app);
+    allow(&mut app, "sqlite");
+    app.refresh_extensions();
+    app.coloring_due = false;
+    let text = tmp.path().join("notes.txt");
+    std::fs::write(&text, "x\n").unwrap();
+
+    app.editor.open_pinned(&file).unwrap();
+    app.drain_table_asks();
+    assert_eq!(app.table_asks.len(), 1);
+    app.editor.open_pinned(&text).unwrap();
+    settle(&mut app);
+    assert_eq!(app.editor.path.as_deref(), Some(text.as_path()));
+    app.editor.open_pinned(&file).unwrap();
+    assert_eq!(shown(&app).1, ["one", "two"]);
+
+    // The preview tab went on to another file before the answer.
+    let other = tmp.path().join("other.db");
+    std::fs::copy(&file, &other).unwrap();
+    app.editor.open_preview(&other).unwrap();
+    app.drain_table_asks();
+    app.editor.open_preview(&text).unwrap();
+    settle(&mut app);
+    let shows = |tab: &Editor| tab.path.as_deref() == Some(other.as_path());
+    assert!(!app.editor.editors.iter().any(shows));
+}
+
+/// A file renamed while the program reads it keeps its tab, and what is typed
+/// there, when the answer about the old name comes.
+#[test]
+fn an_answer_about_an_old_name_does_not_land() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_database(tmp.path());
+    add_sqlite(&mut app);
+    allow(&mut app, "sqlite");
+    app.refresh_extensions();
+    app.coloring_due = false;
+    app.editor.open_pinned(&file).unwrap();
+    app.drain_table_asks();
+
+    let new = tmp.path().join("sold.db");
+    std::fs::rename(&file, &new).unwrap();
+    app.editor.rename_open_path(&file, &new);
+    app.editor.mark_dirty();
+    settle(&mut app);
+    assert_eq!(app.editor.path.as_deref(), Some(new.as_path()));
+    assert!(app.editor.dirty && app.editor.sheet.is_none());
+}
+
+/// A table that its program left for later is asked for when the reader comes
+/// to it, once, and a changed file leaves the reader on their page of it.
+#[test]
+fn a_table_left_for_later_is_read_when_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_database(tmp.path());
+    // Two tables, neither with a page yet.
+    let first = r#"\"first\":$(shown 0)}"#;
+    let later = r#"\"first\":{\"columns\":[],\"rows\":[],\"more\":true}}"#;
+    let two = format!(r#"{later},{{\"name\":\"more lines\",{later}"#);
+    let script = LINES.replace(first, &two);
+    assert_ne!(script, LINES);
+    add_program(&mut app, "lines", &script);
+    allow(&mut app, "lines");
+    app.refresh_extensions();
+    let file = tmp.path().join("data.tbl");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    open(&mut app, &file);
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+
+    // One after another.
+    app.editor.sheet.as_mut().unwrap().current_sheet = 1;
+    app.drain_table_asks();
+    assert_eq!(app.table_asks.len(), 1);
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty());
+
+    for (page, rows, now) in [
+        (1, ["three", "four"], "one\ntwo\nthree\nfour\n5\n"),
+        (0, ["one", "two"], "one\ntwo\nthree\nfour\n55\n"),
+    ] {
+        app.table_load_page(page, true);
+        settle(&mut app);
+        std::fs::write(&file, now).unwrap();
+        assert!(app.reload_open_file_after_external_change());
+        app.drain_table_asks();
+        settle(&mut app);
+        app.drain_table_asks();
+        assert!(app.table_asks.is_empty(), "not asked for once more");
+        let (_, there, cursor) = shown(&app);
+        assert_eq!((there, cursor), (rows.map(String::from).to_vec(), (1, 0)));
+    }
+}
+
+/// Reopen as Hex and Reopen as Text show just that, and a file that is no
+/// database is not asked about, whatever its name.
+#[test]
+fn bytes_and_text_asked_for_stay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_database(tmp.path());
+    add_sqlite(&mut app);
+    allow(&mut app, "sqlite");
+    app.refresh_extensions();
+    app.coloring_due = false;
+    app.editor.open_pinned(&file).unwrap();
+    app.drain_table_asks();
+    settle(&mut app);
+    assert!(app.editor.sheet.is_some());
+
+    app.editor.open_hex(&file).unwrap();
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty() && app.editor.hex.is_some());
+
+    // Asked for while the program is still reading.
+    let other = tmp.path().join("other.db");
+    std::fs::copy(&file, &other).unwrap();
+    app.editor.open_pinned(&other).unwrap();
+    app.drain_table_asks();
+    assert!(!app.table_asks.is_empty());
+    app.editor.open_hex(&other).unwrap();
+    settle(&mut app);
+    assert!(app.editor.sheet.is_none() && app.editor.hex.is_some());
+
+    let named = tmp.path().join("notes.db");
+    std::fs::write(&named, "just text\n").unwrap();
+    app.editor.open_pinned(&named).unwrap();
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty());
+    assert_eq!(app.editor.lines[0], "just text");
+}
+
+/// #1643: a commit in WAL mode lands in the log beside the database, which may
+/// be behind a symlink, and leaves the database itself alone. Only a tab with
+/// tables has its log watched.
+#[test]
+fn a_commit_to_the_write_ahead_log_reads_the_tables_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, file) = app_with_program(tmp.path());
+    let folder = std::fs::canonicalize(tmp.path()).unwrap().join("real");
+    std::fs::create_dir(&folder).unwrap();
+    let real = folder.join("app.tbl");
+    std::fs::copy(&file, &real).unwrap();
+    let link = tmp.path().join("link.tbl");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let text = tmp.path().join("notes.txt");
+    std::fs::write(&text, "x\n").unwrap();
+    app.editor.open_pinned(&text).unwrap();
+    open(&mut app, &link);
+    settle(&mut app);
+
+    let log = folder.join("app.tbl-wal");
+    assert_eq!(
+        crate::widgets::editor::sqlite_wal_path(&link),
+        Some(log.clone())
+    );
+    let polled = app.polled_open_file_paths();
+    assert!(
+        polled.contains(&log) && polled.contains(&link),
+        "{polled:?}"
+    );
+    let wals = polled
+        .iter()
+        .filter(|p| p.to_string_lossy().ends_with("-wal"));
+    assert_eq!(wals.count(), 1, "{polled:?}");
+
+    assert!(!app.reload_open_file_after_external_change());
+    std::fs::write(&log, "a commit").unwrap();
+    assert!(app.reload_open_file_after_external_change());
+    app.drain_table_asks();
+    assert_eq!(app.table_asks.len(), 1, "read again");
+    settle(&mut app);
+    assert_eq!(shown(&app).1, ["one", "two"]);
+}
+
+/// Word and OpenDocument texts go to the documents extension, `.doc` files of
+/// another kind do not (#1979), and what its program read cannot be saved over
+/// the file.
+#[test]
+fn a_word_file_is_shown_by_its_extension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_database(tmp.path());
+    // Only the letters: an answer holds no raw control bytes.
+    let script = LINES.replace(
+        "\"$file\" | tr -d '\\n')\n      pictures",
+        "\"$file\" | tr -dc a-z)\n      pictures",
+    );
+    assert_ne!(script, LINES);
+    add_program(&mut app, "documents", &script);
+    allow(&mut app, "documents");
+    app.refresh_extensions();
+    app.coloring_due = false;
+    let put = |name: &str, bytes: &[u8]| {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let zip = b"PK\x03\x04\nhello\n";
+    for name in ["memo.docx", "Memo.ODT", "memo.doc"] {
+        let file = put(name, zip);
+        app.editor.open_preview(&file).unwrap();
+        app.drain_table_asks();
+        settle(&mut app);
+        let view = app.editor.markdown_preview.as_ref().expect(name);
+        assert!(view.program.is_some(), "{name}");
+        assert!(app.editor.preview, "still the preview tab");
+        assert!(app.editor.save_to_disk().is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), zip);
+    }
+
+    let page = put("page.doc", b"<html><body>Hello</body></html>\n");
+    app.editor.open_preview(&page).unwrap();
+    app.drain_table_asks();
+    assert!(app.table_asks.is_empty());
+    assert_eq!(app.editor.lines[0], "<html><body>Hello</body></html>");
+}
+
+/// An archive is a tree of what is in it (#179), by its name or its content. The
+/// same member of two archives opens in two tabs, each named after its archive
+/// (#1063).
+#[test]
+fn an_archive_is_shown_by_its_extension() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _scratch, _) = app_with_database(tmp.path());
+    let nodes = r#"nodes='{"id":"pkg/","label":"pkg"},{"id":"pkg/init.py","label":"init.py","depth":1,"file":true},'"#;
+    let old = LINES
+        .split_once("nodes=$(")
+        .and_then(|(_, rest)| rest.split_once("done)\n"));
+    let (listing, _) = old.expect("how the program lists a tree");
+    let script = LINES.replace(&format!("nodes=$({listing}done)"), nodes);
+    assert_ne!(script, LINES);
+    add_program(&mut app, "archives", &script);
+    allow(&mut app, "archives");
+    app.refresh_extensions();
+    app.coloring_due = false;
+
+    let mut copies = Vec::new();
+    for name in ["pkg-1.0.whl", "pkg-1.1.whl", "download"] {
+        let path = tmp.path().join(name);
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("pkg/init.py", options).unwrap();
+        zip.finish().unwrap();
+        app.editor.open_pinned(&path).unwrap();
+        app.drain_table_asks();
+        settle(&mut app);
+        assert!(app.editor.tree.is_some(), "{name}: {}", app.status);
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            app.handle_editor_key(key(code, KeyModifiers::NONE));
+        }
+        settle(&mut app);
+        assert_eq!(app.editor.lines, ["text of pkg/init.py"], "{}", app.status);
+        copies.push(app.editor.path.clone().unwrap());
+    }
+    assert_ne!(copies[0], copies[1]);
+    let labels = app.editor.tab_display_labels();
+    for name in ["pkg-1.0.whl", "pkg-1.1.whl"] {
+        let of_member = |l: &&String| l.contains("init.py") && l.contains(name);
+        assert_eq!(labels.iter().filter(of_member).count(), 1, "{labels:?}");
+    }
 }

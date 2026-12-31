@@ -1,6 +1,6 @@
 [package]
 name = "croft-software-app"
-version = "0.2.351"
+version = "0.2.355"
 edition = "2024"
 description = "Croft in a window of its own, without a terminal"
 license = "MIT"

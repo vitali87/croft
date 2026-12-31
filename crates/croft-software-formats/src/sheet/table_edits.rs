@@ -10,7 +10,7 @@ use crate::ext_proto::EditedCell;
 impl SheetView {
     /// Whether an edit is known by its cell, for a save that writes just those.
     pub(super) fn saves_by_cell(&self) -> bool {
-        matches!(self.kind, SheetKind::Xlsx | SheetKind::Program)
+        self.kind == SheetKind::Program
     }
 
     /// Whether any cell of such a view is unsaved, on the pages shown or not.
@@ -29,7 +29,7 @@ impl SheetView {
     fn edited_cell(&self, (sheet, row, column): (usize, usize, usize)) -> Option<EditedCell> {
         let data = self.sheets.get(sheet)?;
         Some(EditedCell {
-            table: self.sqlite_pages.get(sheet)?.0.clone(),
+            table: self.table_pages.get(sheet)?.0.clone(),
             row: data.row_base + row,
             column,
             value: data.cell_value(row, column).to_string(),
@@ -38,7 +38,7 @@ impl SheetView {
 
     /// Where `cell` is in the grid, if its row is on a page shown.
     fn place_of_cell(&self, cell: &EditedCell) -> Option<(usize, usize, usize)> {
-        let idx = (self.sqlite_pages.iter()).position(|(table, _)| *table == cell.table)?;
+        let idx = (self.table_pages.iter()).position(|(table, _)| *table == cell.table)?;
         let data = self.sheets.get(idx)?;
         let row = cell.row.checked_sub(data.row_base)?;
         let there = data.rows.get(row)?.len() > cell.column;
@@ -54,8 +54,17 @@ impl SheetView {
         self.keep_edits();
         data.revision = self.sheets[idx].revision + 1;
         self.sheets[idx] = data;
-        self.sqlite_pages[idx].1 = page;
+        self.table_pages[idx].1 = page;
+        self.note_read(idx);
         self.put_edits_back();
+    }
+
+    /// The table at `idx` has a page now.
+    pub fn note_read(&mut self, idx: usize) {
+        let unread = self.program.as_mut().and_then(|p| p.unread.get_mut(idx));
+        if let Some(unread) = unread {
+            *unread = false;
+        }
     }
 
     /// Take over what is unsaved in `old`, the view of the same file that this

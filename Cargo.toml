@@ -1,6 +1,6 @@
 [package]
 name = "croft-software"
-version = "0.2.351"
+version = "0.2.355"
 edition = "2024"
 description = "VSCode-style TUI written in Rust"
 license = "MIT"
@@ -48,11 +48,11 @@ members = [
 
 [workspace.dependencies]
 # Workspace crates (kept in lockstep with root `[package].version` by `scripts/release.py`).
-croft-software-ts-pack = { version = "=0.2.351", path = "crates/croft-software-ts-pack" }
-croft-software-core = { version = "=0.2.351", path = "crates/croft-software-core" }
-croft-software-formats = { version = "=0.2.351", path = "crates/croft-software-formats" }
-croft-software-lang = { version = "=0.2.351", path = "crates/croft-software-lang" }
-croft-software-widgets = { version = "=0.2.351", path = "crates/croft-software-widgets" }
+croft-software-ts-pack = { version = "=0.2.355", path = "crates/croft-software-ts-pack" }
+croft-software-core = { version = "=0.2.355", path = "crates/croft-software-core" }
+croft-software-formats = { version = "=0.2.355", path = "crates/croft-software-formats" }
+croft-software-lang = { version = "=0.2.355", path = "crates/croft-software-lang" }
+croft-software-widgets = { version = "=0.2.355", path = "crates/croft-software-widgets" }
 
 # Versions verified against crates.io max_stable_version on 2026-05-02.
 # Unix process control: `setsid` to detach a probe subprocess from croft's
@@ -209,19 +209,20 @@ regex-syntax = "0.8"
 # direct dep adds no new version to the lock.
 url = "2"
 csv = "1.4"
+# Reads workbooks for the spreadsheets program (#3095), which writes an xlsx's
+# edited cells by patching its XML through `zip` + `quick-xml`.
 calamine = "0.40"
-# xlsx WRITE path patches worksheet XML directly through `zip` + `quick-xml`
-# (see `sheet.rs`).
 # Decompression for the `Provision::Binary` LSP backend (lsp/install.rs):
 # release binaries ship as a single gzipped executable (taplo) or a zip with
 # sibling files (clangd). Both crates are already in the tree transitively
-# (flate2 via the png/gzip paths, zip via calamine), so promoting them to
+# (flate2 via the png/gzip paths, zip via the theme import), so promoting them to
 # direct deps adds no new version to the lock. zip needs only `deflate` (the
 # standard GitHub-release compression); its heavier default codecs are dropped.
 flate2 = "1"
 # xz for cargo-dist release archives (csvlens ships tar.xz only, #465).
 lzma-rs = "0.3"
-# zstd and bzip2 for the archive browser's `.tar.zst` and `.tar.bz2` (#1645).
+# zstd and bzip2 for the archives program's `.tar.zst` and `.tar.bz2` (#1645,
+# #3095).
 # Both decode in pure Rust, so the musl and Android cross builds need no C
 # compiler: ruzstd is decode-only (`std` for its `io::Read` decoder, frame
 # hashing dropped), and bzip2's one default feature is the libbz2-rs-sys port
@@ -229,11 +230,11 @@ lzma-rs = "0.3"
 # 2026-11-08 (ruzstd 0.9.1, bzip2 0.6.1).
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 bzip2 = "0.6"
-# Tar walking for the archive browser (#179): list members and extract
-# one on demand (tar/tar.gz/tgz); zip rides the existing zip crate.
+# Tar walking for the installers and the archives program (#179): list members
+# and extract one on demand (tar/tar.gz/tgz); zip rides the existing zip crate.
 # 0.4.46 verified current on crates.io 2026-08-18.
 tar = "0.4"
-# XML pull parsing for the docx/odt read-only preview (#181): walk
+# XML pull parsing for the spreadsheets and documents programs (#181): walk
 # word/document.xml / content.xml paragraph runs.
 quick-xml = "0.41"
 # OLE compound files for the Word 97-2003 `.doc` preview (#1979): a `.doc`
@@ -317,7 +318,6 @@ portable-pty = { workspace = true }
 ratatui = { workspace = true }
 regex = { workspace = true }
 ring = { workspace = true }
-rusqlite = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -22,12 +22,12 @@ pub(crate) use croft_software_core::{
 };
 #[allow(unused_imports)]
 pub(crate) use croft_software_formats::{
-    agent_lane, agents, ansi_backend, archive, clipboard, code_lens, cpp_build, dependencies, docx,
+    agent_lane, agents, ansi_backend, archive, clipboard, code_lens, cpp_build, dependencies,
     emmet, ext_table, file_ref, fleet, gh, ghostty, gui_path, header_source, hex, history, iterm2,
     iterm2_inline, live_run, macros, media, mem_relief, merge, merge_editor, notebook_kernel, pdf,
     plot, port_detect, pr_review, provenance, quick_select, quickfix, rebase_todo, review_ops,
-    review_threads, rewind, sheet, sqlite_view, startup_trace, svg, terminal_session, tour,
-    triggers, undo_rebase, update_watch, user_menu, vim, word97,
+    review_threads, rewind, sheet, startup_trace, svg, terminal_session, tour, triggers,
+    undo_rebase, update_watch, user_menu, vim,
 };
 #[allow(unused_imports)]
 pub(crate) use croft_software_lang::{

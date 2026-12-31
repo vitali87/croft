@@ -518,13 +518,12 @@ pub fn extension_for(magic: crate::magic::Magic) -> &'static str {
         Magic::Ico => "ico",
         Magic::Tiff => "tiff",
         Magic::Pdf => "pdf",
-        // A zip is most often an xlsx/docx here; the sheet and docx openers
-        // both fail soft to the archive view, so this is the useful guess.
+        // Whatever the zip is, a workbook too, is known by what is in it.
         Magic::Zip => "zip",
         Magic::Gzip => "gz",
         // `txz`, not `xz`: `archive::kind_from_ext` claims it, so a stream
-        // past the text-size guard still reaches the tar.xz browser rather
-        // than hex. A plain xz that is not a tar falls through to hex anyway.
+        // past the text-size guard still reaches the archives extension
+        // rather than hex. For a plain xz that is not a tar, that says so.
         // Likewise for bzip2 and zstd.
         Magic::Xz => "txz",
         Magic::Bzip2 => "tbz2",
@@ -659,7 +658,7 @@ pub const HELD_PREFIX: &str = "held-";
 /// `stage_stdin` runs inside the short-lived `croft view` CLIENT and the pid
 /// baked into the name is dead by construction. Age alone was the fallback,
 /// and age alone deletes a file a croft still has open once the session
-/// outlives the retention window: `sqlite_view::table_page` re-opens by path
+/// outlives the retention window: an extension's program re-opens by path
 /// on every page turn, so the tab breaks, and piped input cannot be produced
 /// again by re-running anything.
 ///
