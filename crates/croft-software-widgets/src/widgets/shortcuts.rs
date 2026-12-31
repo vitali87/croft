@@ -283,6 +283,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Browse Storybook components",
                 handler: "",
             },
+            ShortcutEntry {
+                keys: "Cmd+K F11",
+                description: "Create a read-only Navigator visualization or review a fenced reply",
+                handler: "",
+            },
             WORKSPACE_SYMBOL_ENTRY,
             ShortcutEntry {
                 keys: "Cmd+K Cmd+O",

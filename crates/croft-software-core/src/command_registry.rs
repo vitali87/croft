@@ -3147,6 +3147,11 @@ commands! {
         title: "Preview: Browse Storybook Components",
         hint: "Cmd+K F9",
     }
+    NavigatorVisualize {
+        id: "navigator_visualize",
+        title: "Navigator: Visualize Selection or Reply",
+        hint: "Cmd+K F11",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

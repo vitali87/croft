@@ -542,6 +542,7 @@
 539 | NotebookInteractive | notebook_interactive | Notebook: Show Interactive Cell Output |  | Cmd+K F7 | Ctrl+K F7 |
 540 | PreviewInteractiveFile | preview_interactive_file | Preview: Open Interactive File |  | Cmd+K F5 | Ctrl+K F5 |
 541 | PreviewStorybook | preview_storybook | Preview: Browse Storybook Components |  | Cmd+K F9 | Ctrl+K F9 |
+542 | NavigatorVisualize | navigator_visualize | Navigator: Visualize Selection or Reply |  | Cmd+K F11 | Ctrl+K F11 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

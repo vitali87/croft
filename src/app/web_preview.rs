@@ -1,5 +1,6 @@
 //! Dev-server preview. Croft owns the terminal, the tab and the input.
 //! Each view owns a lazily started renderer. Both pipes run off the UI thread.
+mod artifacts;
 mod dialogs;
 mod documents;
 mod plot;
@@ -8,6 +9,7 @@ mod tools;
 mod transport;
 use super::*;
 use crate::widgets::ports::{PortEntry, PortOrigin};
+pub(super) use artifacts::Visualizations;
 use serde_json::{Value, json};
 use std::sync::{Arc, mpsc};
 use transport::Transport;
