@@ -603,3 +603,71 @@ fn saving_a_browser_snapshot_is_explicit_and_never_overwrites_a_file() {
     });
     assert_eq!(std::fs::read(&path).unwrap(), b"keep");
 }
+
+#[test]
+fn a_nonfatal_poster_error_keeps_the_interactive_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = with_event(
+        tmp.path(),
+        serde_json::json!({"event":"error","fatal":false,"message":"poster write failed"}),
+    );
+    assert!(app.status.contains("poster write failed"), "{}", app.status);
+    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(
+        requests(tmp.path())
+            .iter()
+            .any(|r| r["op"] == "key" && r["key"] == "q")
+    );
+}
+
+#[test]
+fn paste_command_targets_the_live_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    app.clipboard_reader = || Some("command text".into());
+    app.run_command(crate::widgets::command_palette::Command::EditorPaste);
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(
+        requests(tmp.path())
+            .iter()
+            .any(|r| r["op"] == "text" && r["text"] == "command text")
+    );
+}
+
+#[test]
+fn exit_reaps_visible_and_recently_closed_renderers_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = preview_app(
+        tmp.path(),
+        r#"
+       echo "$$" >> "$(dirname "$0")/pids"
+       exec sleep 15
+    "#,
+    );
+    app.open_selected_port_preview(false);
+    let pids = || {
+        std::fs::read_to_string(tmp.path().join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect::<Vec<_>>()
+    };
+    crate::test_budget::await_spawned(Duration::from_secs(2), "both TGK instances", || {
+        pids().len() == 2
+    });
+    app.editor.close_active();
+    app.poll_web_preview();
+    app.shutdown_web_previews();
+    for pid in pids() {
+        // SAFETY: signal zero only checks for the child we started.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "renderer {pid} survived exit"
+        );
+    }
+}

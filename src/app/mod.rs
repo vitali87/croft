@@ -6498,6 +6498,7 @@ pub fn run(
     // that dies mid-grace-kill leaves the claude child running.
     crate::pair_host::join_teardowns();
     crate::dap::transport::join_teardowns();
+    app.shutdown_web_previews();
 
     if let Err(error) = app.recent_saver.finish(Duration::from_secs(2)) {
         app.exit_notes

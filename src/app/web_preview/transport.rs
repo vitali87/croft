@@ -10,6 +10,20 @@ use std::thread;
 const MAX_PNG: usize = 2 * 1024 * 1024;
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 
+thread_local! {
+    // Each UI loop joins only its own workers, including tabs which closed
+    // during the grace period. Tests may run independent loops concurrently.
+    static SUPERVISORS: std::cell::RefCell<Vec<thread::JoinHandle<()>>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+pub(super) fn join_teardowns() {
+    for worker in SUPERVISORS.take() {
+        let _ = worker.join();
+    }
+}
+
 pub(super) struct Transport {
     pub(super) requests: mpsc::SyncSender<Value>,
     // The supervisor observes disconnection even if the writer is blocked.
@@ -35,10 +49,14 @@ pub(super) fn launch() -> (Transport, mpsc::Receiver<Update>) {
     let tg = std::env::var_os("CROFT_TG").unwrap_or_else(|| crate::proc::program("tg"));
     // Resolve on the caller so tests can use a thread-local stand-in.
     let command = crate::proc::command_at("tg", tg);
-    thread::spawn(move || {
+    let supervisor = thread::spawn(move || {
         if let Err(e) = serve(command, requests, cancelled, &updates) {
             let _ = updates.send_to_ui(Update::Failed(e.to_string()));
         }
+    });
+    SUPERVISORS.with_borrow_mut(|workers| {
+        workers.retain(|h| !h.is_finished());
+        workers.push(supervisor);
     });
 
     (
@@ -177,14 +195,17 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
             }
             Some("error") => {
                 let message = event["message"].as_str().unwrap_or("TGK failed");
-                anyhow::bail!(
-                    "{}",
-                    message
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(180)
-                        .collect::<String>()
-                );
+                let message = message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(180)
+                    .collect::<String>();
+                if event["fatal"] != false {
+                    anyhow::bail!("{message}");
+                }
+                if updates.send_to_ui(Update::Warning(message)).is_err() {
+                    return Ok(());
+                }
             }
             Some("frame") => {
                 let id = event["frame"].as_u64().context("Missing frame id")?;

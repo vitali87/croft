@@ -1930,6 +1930,10 @@ impl App {
             Cmd::Undo => self.undo_active_editor(),
             Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
             Cmd::Redo => self.redo_active_editor(),
+            Cmd::EditorCopy | Cmd::EditorPaste if self.web_preview_focused() => {
+                let c = if cmd == Cmd::EditorCopy { 'c' } else { 'v' };
+                self.web_preview_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+            }
             Cmd::EditorCopy => self.copy_editor_selection(),
             Cmd::EditorCut | Cmd::EditorPaste => {
                 if self.editor_blocked_by_history() {

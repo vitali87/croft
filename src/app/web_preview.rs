@@ -96,6 +96,7 @@ enum Update {
     Question(Value),
     Selection(String),
     Console(Value),
+    Warning(String),
     Snapshot(u64, Option<Vec<u8>>),
     Failed(String),
 }
@@ -183,6 +184,11 @@ pub(super) fn is_browser_shortcut(key: KeyEvent) -> bool {
 }
 
 impl App {
+    pub(super) fn shutdown_web_previews(&mut self) {
+        self.web_previews.clear();
+        transport::join_teardowns();
+    }
+
     pub(super) fn preview_selected_port(&mut self) {
         self.open_selected_port_preview(true);
     }
@@ -672,6 +678,13 @@ impl WebPreview {
                         image.live_header = Some(self.header());
                     }
                     changed = true;
+                    continue;
+                }
+                Ok(Update::Warning(message)) => {
+                    if activity == "focused" {
+                        *status = format!("Web preview: {message}");
+                        changed = true;
+                    }
                     continue;
                 }
                 Ok(Update::Failed(e)) => e,
