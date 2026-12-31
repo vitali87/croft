@@ -64,6 +64,10 @@ pub struct ViewRequest {
     /// the same to an older croft.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe: bool,
+    /// Upgrade the connection to a stream of data-only ECharts options.
+    /// The empty path ensures older hosts refuse the handshake.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plot: bool,
     /// Where to put the caret once the file is open, as a 0-based (line,
     /// column), from a `path:line[:col]` argument (#1606). Omitted from the
     /// wire when absent, so an older croft still reads the request.
@@ -97,6 +101,7 @@ impl ViewRequest {
         Self {
             path: path.as_os_str().as_bytes().to_vec(),
             probe: false,
+            plot: false,
             at: None,
             wait: false,
             pane_uid: None,
@@ -299,10 +304,54 @@ fn retryable_refusal() -> ViewReply {
 }
 
 fn send_once(socket: &Path, req: &ViewRequest) -> std::io::Result<ViewReply> {
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    exchange(&mut connect(socket)?, req)
+}
+
+fn connect(socket: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let stream = std::os::unix::net::UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
-    exchange(&mut stream, req)
+    Ok(stream)
+}
+
+/// Upper bound per chart update, excluding the terminating newline.
+pub const MAX_CHART_BYTES: usize = 8 * 1024 * 1024;
+
+/// Keep the socket after acceptance. A refused or legacy host must never
+/// receive the data itself. Use the same single deadline retry as `send`.
+pub fn connect_plot(socket: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let req = ViewRequest {
+        plot: true,
+        ..ViewRequest::new(Path::new(""))
+    };
+    let mut stream = connect(socket)?;
+    let mut reply = exchange(&mut stream, &req)?;
+    if reply == retryable_refusal() {
+        stream = connect(socket)?;
+        reply = exchange(&mut stream, &req)?;
+    }
+    match reply {
+        ViewReply::Ok => Ok(stream),
+        ViewReply::Err { message } => Err(std::io::Error::other(message)),
+    }
+}
+
+/// Decode a chart option, never a TGK request, JavaScript source or file.
+pub fn chart_option(bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!(
+        bytes.len() <= MAX_CHART_BYTES,
+        "ECharts option exceeds 8 MiB"
+    );
+    let option: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| anyhow::anyhow!("Expected ECharts JSON. {e}"))?;
+    anyhow::ensure!(
+        option["series"].as_array().is_some_and(
+            |series| !series.is_empty() && series.iter().all(serde_json::Value::is_object)
+        ) || option["series"].is_object()
+            || option["baseOption"].is_object(),
+        "Expected an ECharts option with series or baseOption"
+    );
+    Ok(option)
 }
 
 /// Write one request on a connected stream and read croft's answer.

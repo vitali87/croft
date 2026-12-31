@@ -227,6 +227,18 @@ fn detect_delim(lines: &[&str]) -> Delim {
 /// label column; `y` names the series columns, in order. Errors name what
 /// was expected, since a bad pipe should say so rather than draw a blank.
 pub fn parse(input: &str, x: Option<&str>, y: &[String]) -> Result<Dataset, String> {
+    parse_bounded(input, x, y, usize::MAX)
+}
+
+/// Like `parse`, with a ceiling on the rectangular table before padding.
+/// A single wide row or many disjoint JSON keys can otherwise turn a short
+/// pipe into a very large matrix even when only one column was requested.
+pub fn parse_bounded(
+    input: &str,
+    x: Option<&str>,
+    y: &[String],
+    max_cells: usize,
+) -> Result<Dataset, String> {
     let lines: Vec<&str> = input
         .lines()
         .map(str::trim_end)
@@ -237,6 +249,17 @@ pub fn parse(input: &str, x: Option<&str>, y: &[String]) -> Result<Dataset, Stri
             "no input: pipe numbers, CSV/TSV, or JSON lines into croft plot",
         ));
     };
+
+    let check_width = |width: usize| {
+        if width.saturating_mul(lines.len()) > max_cells {
+            Err(format!(
+                "Input table exceeds {max_cells} cells after padding"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_width(1)?;
 
     // JSON lines: one flat object per line.
     let (headers, rows): (Vec<String>, Vec<Vec<String>>) = if first.trim_start().starts_with('{') {
@@ -250,6 +273,7 @@ pub fn parse(input: &str, x: Option<&str>, y: &[String]) -> Result<Dataset, Stri
             };
             for k in obj.keys() {
                 if !headers.iter().any(|h| h == k) {
+                    check_width(headers.len() + 1)?;
                     headers.push(k.clone());
                 }
             }
@@ -273,6 +297,7 @@ pub fn parse(input: &str, x: Option<&str>, y: &[String]) -> Result<Dataset, Stri
         let delim = detect_delim(&lines);
         let mut rows: Vec<Vec<String>> = lines.iter().map(|l| split_line(l, delim)).collect();
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        check_width(width)?;
         for r in &mut rows {
             r.resize(width, String::new());
         }

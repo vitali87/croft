@@ -106,7 +106,16 @@ fn serve(
             )?;
             for (mut request, spec) in requests {
                 if let Some(spec) = spec {
-                    request["spec"] = Arc::unwrap_or_clone(spec);
+                    if request["op"] == "update" {
+                        let mut option = Arc::unwrap_or_clone(spec)["chart"].take();
+                        // Don't reset the user's current zoom as samples arrive.
+                        if let Some(fields) = option.as_object_mut() {
+                            fields.remove("dataZoom");
+                        }
+                        request["update"] = option;
+                    } else {
+                        request["spec"] = Arc::unwrap_or_clone(spec);
+                    }
                 }
                 writeln!(input, "{request}")?;
             }

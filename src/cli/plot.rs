@@ -1,7 +1,77 @@
-//! `croft plot`: a chart of what arrives on stdin, printed as an inline image where the
-//! terminal shows one and as text otherwise, in the active theme's colours.
+//! `croft plot` draws piped data as inline images, text or interactive TGK charts.
 
 use super::*;
+
+mod live;
+mod options;
+
+#[derive(clap::Args, Debug)]
+pub struct PlotArgs {
+    /// Chart shape. Inline supports line, bar, spark and hist.
+    /// Scatter, area, heatmap, candlestick (OHLC), dashboard and echarts
+    /// (a JSON option) automatically open an interactive chart.
+    #[arg(long = "type", default_value = "line")]
+    kind: String,
+    /// Label column name or zero-based index.
+    #[arg(long)]
+    x: Option<String>,
+    /// Series column. Repeat to select several. Defaults to every numeric column.
+    #[arg(long)]
+    y: Vec<String>,
+    #[arg(long)]
+    title: Option<String>,
+    /// Inline width in terminal columns.
+    #[arg(long, default_value_t = 60)]
+    width: u16,
+    /// Inline height in terminal rows.
+    #[arg(long, default_value_t = 15)]
+    height: u16,
+    /// Always print the text chart, even where an image would render.
+    #[arg(long, conflicts_with_all = ["interactive", "live", "print_option"])]
+    text: bool,
+    /// Open an interactive TGK chart in a Croft split or the current terminal.
+    #[arg(short, long)]
+    interactive: bool,
+    /// Stream rows into an interactive chart. For echarts, pass one option per line.
+    #[arg(long)]
+    live: bool,
+    /// Number of rows to retain with --live (1 to 4096).
+    #[arg(long, requires="live", default_value_t = 256, value_parser=clap::value_parser!(u16).range(1..=4096))]
+    window: u16,
+    /// Write ECharts JSON to stdout instead of starting a renderer.
+    #[arg(long, conflicts_with = "interactive")]
+    print_option: bool,
+}
+
+/// Parse and draw stdin. The original shapes keep their inline or text
+/// output by default. Only interactive shapes and flags use TGK, and
+/// `--print-option` exports that data without launching a renderer.
+pub(super) fn plot(mut args: PlotArgs) -> Result<()> {
+    args.kind = args.kind.trim().to_ascii_lowercase();
+    if args.kind == "bars" {
+        args.kind = "bar".into();
+    }
+    if !args.text
+        && (args.interactive
+            || args.live
+            || args.print_option
+            || matches!(
+                args.kind.as_str(),
+                "scatter" | "area" | "heatmap" | "candlestick" | "ohlc" | "dashboard" | "echarts"
+            ))
+    {
+        return live::render(&args);
+    }
+    static_plot(
+        &args.kind,
+        args.x.as_deref(),
+        &args.y,
+        args.title.as_deref(),
+        args.width,
+        args.height,
+        args.text,
+    )
+}
 
 /// `croft plot` (#361): parse stdin, draw, and print either an inline image
 /// or the text chart. The image path is taken only when the terminal
@@ -10,7 +80,7 @@ use super::*;
 /// pipe here, so sixel hosts get the text chart. Everything else, and
 /// `--text`, gets braille/blocks.
 /// Exit 1 with the parse error on bad input rather than drawing a blank.
-pub(super) fn plot(
+fn static_plot(
     kind: &str,
     x: Option<&str>,
     y: &[String],

@@ -934,6 +934,24 @@ npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-
     plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
 
+### Interactive charts
+
+Pipe data into `croft plot -i` in the integrated terminal. Hover for values, scroll to zoom or drag the slider. Choose Restore to reset. In Croft the chart stays in a split when the command finishes. From another terminal the same command starts TGK's full-screen chart. The inline chart and `--text` work without TGK.
+
+```sh
+printf 'day,api,web\nMon,8,6\nTue,3,7\nWed,9,4\n' | croft plot -i --x day --title Requests
+croft plot --type heatmap --x day < weekly.csv
+croft plot --type dashboard --x time --y latency --y requests < traces.csv
+croft plot --type candlestick --x day < prices.csv
+tail -f samples.jsonl | croft plot --live --window 120 --x time --y value
+```
+
+Use line, bar, spark, hist, scatter or area for a numeric series. A heatmap maps each numeric column to a row. A dashboard links up to eight plots along the same horizontal axis. Candlesticks take `open,high,low,close` columns or four `--y` selections in that order.
+
+`--live` accepts numbers, delimited rows with an optional header, or one flat JSON object per line. It keeps 256 samples by default, adjustable from 1 to 4096 with `--window`. Each row can be up to 64 KiB. The window and the rendered option must each fit in 8 MiB. The input table is limited to one million cells after padding, with up to 128 displayed series and 250,000 displayed values. Closing the tab disconnects the producer.
+
+For a custom chart, pass a trusted ECharts JSON option to `croft plot --type echarts` or use **Preview: Open Interactive File** on a `.chart.json` or `.echarts.json` file. Options can reference remote resources. With `--live --type echarts`, send a complete option per line with a consistent set of series. Merges preserve the current zoom. F5 and periodic resets of a long stream redraw the latest window. `--print-option` exports the generated JSON without starting TGK.
+
 ## Editor: previews
 
 Image tabs (`.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.ico`, `.tif`, `.tiff`) are read-only; every keystroke is swallowed.

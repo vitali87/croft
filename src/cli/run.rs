@@ -71,23 +71,7 @@ impl Cli {
                 crate::session_record::record(path, out, stop)
             }
             Some(CliCommand::Ls) => crate::session_cli::list(),
-            Some(CliCommand::Plot {
-                kind,
-                x,
-                y,
-                title,
-                width,
-                height,
-                text,
-            }) => plot(
-                &kind,
-                x.as_deref(),
-                &y,
-                title.as_deref(),
-                width,
-                height,
-                text,
-            ),
+            Some(CliCommand::Plot(args)) => plot(args),
             Some(CliCommand::PaneHost {
                 socket,
                 size,

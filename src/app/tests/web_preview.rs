@@ -1301,3 +1301,100 @@ fn a_story_keeps_its_component_across_a_dynamic_server_restart() {
     let spec = wait_open(&mut app, tmp.path(), 2);
     assert_eq!(spec["url"], format!("http://127.0.0.1:43202{path}"));
 }
+
+fn plot_request(app: &mut App) -> (std::os::unix::net::UnixStream, crate::view_ipc::ViewReply) {
+    use std::io::Write;
+    let (mut producer, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    writeln!(producer, "{}", serde_json::json!({"path":[],"plot":true})).unwrap();
+    let (reply, _) =
+        app.answer_view_client(server, std::time::Instant::now() + Duration::from_secs(1));
+    (producer, reply)
+}
+
+#[test]
+fn plot_stream_opens_once_merges_updates_and_reloads_latest_after_eof() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "readme.txt", "keep this");
+    let (mut producer, reply) = plot_request(&mut app);
+    assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
+    let option = |v| serde_json::json!({"series":[{"type":"line","data":[v]}],"dataZoom":[{"type":"inside"}]});
+    writeln!(producer, "{}", option(1)).unwrap();
+    assert_eq!(wait_open(&mut app, tmp.path(), 1)["chart"], option(1));
+    writeln!(producer, "{}", option(2)).unwrap();
+    drop(producer);
+    crate::test_budget::await_spawned(Duration::from_secs(3), "chart update", || {
+        app.poll_web_preview();
+        requests(tmp.path()).iter().any(|r| {
+            r["op"] == "update"
+                && r["update"]["series"] == option(2)["series"]
+                && r["update"].get("dataZoom").is_none()
+        })
+    });
+    assert_eq!(
+        requests(tmp.path())
+            .iter()
+            .filter(|r| r["op"] == "open")
+            .count(),
+        1
+    );
+    app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(wait_open(&mut app, tmp.path(), 2)["chart"], option(2));
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+}
+
+#[test]
+fn plot_stream_refuses_unsupported_terminals_and_never_opens_a_raw_spec() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "readme.txt", "test");
+    app.cell_pixel = None;
+    let (_, reply) = plot_request(&mut app);
+    assert!(matches!(reply,crate::view_ipc::ViewReply::Err{message} if message.contains("Kitty")));
+    assert!(app.web_previews.is_empty());
+    app.cell_pixel = Some((10, 20));
+    let (mut producer, reply) = plot_request(&mut app);
+    assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
+    writeln!(
+        producer,
+        "{}",
+        serde_json::json!({"html":"<script>bad()</script>"})
+    )
+    .unwrap();
+    crate::test_budget::await_spawned(Duration::from_secs(3), "non-chart refused", || {
+        app.poll_web_preview();
+        app.status.contains("ECharts")
+    });
+    assert!(
+        requests(tmp.path())
+            .iter()
+            .all(|r| r["spec"]["html"].is_null())
+    );
+}
+
+#[test]
+fn chart_files_open_as_echarts_only_on_explicit_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chart = serde_json::json!({"series":[{"type":"pie","data":[1,2]}]});
+    let mut app = document_app(tmp.path(), "totals.echarts.json", &chart.to_string());
+    preview_command(&mut app, "preview_interactive_file");
+    assert!(app.web_previews.is_empty());
+    confirm_preview(&mut app);
+    assert_eq!(wait_open(&mut app, tmp.path(), 1)["chart"], chart);
+}
+
+#[test]
+fn plot_stream_keeps_a_single_frame_when_the_producer_exits_before_first_draw() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "readme.txt", "test");
+    let (mut producer, reply) = plot_request(&mut app);
+    assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
+    let chart = serde_json::json!({"series":[{"type":"heatmap","data":[[0,0,9]]}]});
+    writeln!(producer, "{chart}").unwrap();
+    drop(producer);
+    assert_eq!(wait_open(&mut app, tmp.path(), 1)["chart"], chart);
+    assert!(!app.status.starts_with("Plot ·"), "{}", app.status);
+}

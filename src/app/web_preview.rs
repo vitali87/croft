@@ -2,6 +2,7 @@
 //! Each view owns a lazily started renderer. Both pipes run off the UI thread.
 mod dialogs;
 mod documents;
+mod plot;
 mod storybook;
 mod tools;
 mod transport;
@@ -139,6 +140,7 @@ pub(super) struct WebPreview {
     source: Source,
     location: Option<url::Url>,
     render: documents::Render,
+    plot: Option<plot::Plot>,
     loading: bool,
     zoom: u16,
     back: Option<bool>,
@@ -305,7 +307,7 @@ impl App {
         }
     }
 
-    fn open_web_view(&mut self, source: Source) {
+    fn open_web_view(&mut self, source: Source) -> bool {
         if self.cell_pixel.is_none()
             || !matches!(
                 self.inline_protocol,
@@ -314,7 +316,7 @@ impl App {
             )
         {
             self.status = "Web preview needs Croft.app, Kitty graphics or iTerm2 images".into();
-            return;
+            return false;
         }
         // Reuse the live tab, even when the user has since switched tabs.
         let existing = self
@@ -358,6 +360,7 @@ impl App {
         self.web_previews
             .push(WebPreview::start(&mut self.editor, source));
         self.status = "Web preview · F6 address · F5 reload · Esc return to code".into();
+        true
     }
 
     /// Called only on complete listener snapshots. Follow a replacement
@@ -416,6 +419,9 @@ impl App {
             } else {
                 "hidden"
             };
+            if activity != "hidden" {
+                changed |= p.poll_plot(&mut self.status);
+            }
             changed |= p.tools.poll(&mut self.status);
             changed |= p.poll(tab, activity, &mut self.status);
             if let Some(question) = p.pending_question.take() {
@@ -802,7 +808,11 @@ impl WebPreview {
         match action {
             Action::Address => {}
             Action::History(delta) => self.send(json!({"op":"history","delta":delta})),
-            Action::Refresh if self.tx.is_none() => *self = Self::start(tab, self.source.clone()),
+            Action::Refresh if self.tx.is_none() => {
+                let plot = self.plot.take();
+                *self = Self::start(tab, self.source.clone());
+                self.plot = plot;
+            }
             Action::Refresh if matches!(self.source, Source::Document(_)) => {
                 self.render.refresh = true;
             }
@@ -841,6 +851,7 @@ impl WebPreview {
             source,
             location,
             render: documents::Render::new(),
+            plot: None,
             loading: false,
             back: None,
             forward: None,
