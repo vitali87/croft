@@ -92,6 +92,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 html5gum = "0.8"
 # MIME decoding for the interactive email preview.
 mail-parser = { version = "0.11.3", features = ["full_encoding"] }
+# OpenAPI specifications can be written in YAML or JSON.
+serde_yaml_ng = "0.10"
 # Display width of a char (CJK and most emoji take two cells) for the
 # rendered-log painter and its cell-to-column mapping (#404). Already in the
 # tree transitively via ratatui.
@@ -326,6 +328,7 @@ ring = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
 similar = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }

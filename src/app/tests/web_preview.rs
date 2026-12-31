@@ -1109,3 +1109,43 @@ fn email_previews_decoded_content_and_inline_images_without_scripts_or_remote_be
         assert!(!html.contains(forbidden), "allowed {forbidden}");
     }
 }
+
+#[test]
+fn api_docs_render_yaml_and_json_from_the_buffer_without_an_external_validator() {
+    for (file, body) in [
+        (
+            "openapi.yaml",
+            "openapi: 3.0.3\ninfo:\n  title: Animals\n  version: '1'\npaths:\n  /pets:\n    get:\n      summary: 'Read </script><script>attack()</script>'",
+        ),
+        (
+            "api.json",
+            r#"{"swagger":"2.0","info":{"title":"Animals","version":"1"},"paths":{"/pets":{"get":{}}}}"#,
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = document_app(tmp.path(), file, body);
+        preview_command(&mut app, "preview_interactive_file");
+        confirm_preview(&mut app);
+        let spec = wait_open(&mut app, tmp.path(), 1);
+        let html = spec["html"].as_str().unwrap();
+        assert!(html.contains("Animals") && html.contains("/pets") && html.contains("GET"));
+        assert!(!html.contains("<script>attack()"));
+        assert!(!html.contains("https://cdn.jsdelivr.net/npm/swagger"));
+    }
+}
+
+#[test]
+fn an_invalid_spec_explains_itself_and_recovers_when_the_buffer_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "openapi.yaml", "openapi: [");
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    let html = spec["html"].as_str().unwrap();
+    assert!(html.contains("Invalid YAML") && !html.contains("<script>"));
+    app.focus_editor_group(true);
+    app.editor.lines = vec!["openapi: 3.0.3".into(), "info: {title: Recovered}".into()];
+    app.editor.edit_seq += 1;
+    let spec = wait_open(&mut app, tmp.path(), 2);
+    assert!(spec["html"].as_str().unwrap().contains("Recovered"));
+}

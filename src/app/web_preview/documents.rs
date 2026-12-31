@@ -1,6 +1,7 @@
 //! Interactive documents use the same split, input and lifecycle as a URL.
 //! Capture the approved buffer, build away from the UI thread, and publish only
 //! the latest result while both tabs still exist.
+mod api;
 mod assets;
 mod libraries;
 mod mail;
@@ -34,6 +35,7 @@ struct Binding {
 enum Kind {
     Notebook(notebook::Cell),
     Html,
+    Api,
     Markdown,
     Mail,
     Mermaid,
@@ -63,6 +65,7 @@ impl Kind {
             match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
                 "html" | "htm" => Self::Html,
                 "eml" => Self::Mail,
+                "json" | "yaml" | "yml" | "openapi" => Self::Api,
                 "md" | "markdown" | "mdown" | "mdx" => Self::Markdown,
                 "mmd" | "mermaid" => Self::Mermaid,
                 "svg" => Self::Svg,
@@ -91,7 +94,7 @@ impl App {
             }
             None => {
                 self.status =
-                    "Open Markdown, Mermaid, HTML, email, SVG, an image or a notebook to preview"
+                    "Open Markdown, Mermaid, HTML, email, OpenAPI, SVG, an image or a notebook to preview"
                         .into()
             }
         }
@@ -216,8 +219,19 @@ impl App {
                     self.status = format!("Preview · {e}");
                     // An invalid initial selection must never transfer trust to a
                     // new occupant of the same index on the next edit.
-                    if doc.spec.is_none() {
+                    if doc.spec.is_none() && matches!(binding.kind, Kind::Notebook(_)) {
                         doc.source = None;
+                    }
+                    // Don't leave the initial split on "Opening…" forever.
+                    // Once there is a good frame, keep it through temporary
+                    // syntax errors while the user is editing.
+                    if doc.spec.is_none() {
+                        let message = escape(&e.to_string());
+                        let html = format!(
+                            r#"<!doctype html><meta charset="utf-8"><style>body{{font:16px system-ui;background:white;color:#743520;padding:1em}}</style><p>{message}</p>"#
+                        );
+                        doc.spec = Some(Arc::new(json!({"html":html})));
+                        p.open_spec();
                     }
                     changed = true;
                 }
@@ -288,6 +302,7 @@ impl Render {
                     Kind::Notebook(cell) => notebook::output(&text, cell)?,
                     Kind::Markdown => markdown::page(&path, &text, false),
                     Kind::Mermaid => markdown::page(&path, &text, true),
+                    Kind::Api => api::page(&text)?,
                     Kind::Mail => mail::page(&text)?,
                     Kind::Html => json!({"html":assets::embed(&path,&text)}),
                     Kind::Svg => {
