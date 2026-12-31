@@ -1069,3 +1069,43 @@ fn styled_markdown_keeps_a_mermaid_source_fallback_and_does_not_execute_other_fe
     assert!(html.contains("&lt;script") && !html.contains("<script>example()"));
     assert!(!html.contains("https://cdn.jsdelivr.net/npm/mermaid"));
 }
+#[test]
+fn email_previews_decoded_content_and_inline_images_without_scripts_or_remote_beacons() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "mail.eml",
+        concat!(
+            "Subject: Build summary\nMIME-Version: 1.0\nContent-Type: multipart/related; boundary=\"croft\"\n\n",
+            "--croft\nContent-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\n",
+            "<strong style=3D\"color: green\">=E2=9C=93 ready</strong><script>evil()</script>\n",
+            "<img src=3D\"cid:badge\"><img src=3D\"https://tracker.test/open\" onerror=3Devil()>\n",
+            "<meta http-equiv=3Drefresh content=3D\"0;url=3Dhttps://tracker.test\">\n",
+            "<p style=3D\"background:url(//tracker.test)\">done</p><form action=3D//tracker.test>Send</form>\n",
+            "--croft\nContent-Type: image/png\nContent-ID: <badge>\nContent-Transfer-Encoding: base64\n\n",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\n--croft--\n"
+        ),
+    );
+    preview_command(&mut app, "preview_interactive_file");
+    let spec = wait_open(&mut app, dir.path(), 1);
+    let html = spec["html"].as_str().unwrap();
+    for present in [
+        "Build summary",
+        "✓ ready",
+        "green",
+        "data:image/png;base64,iVB",
+        "default-src 'none'",
+    ] {
+        assert!(html.contains(present), "missing {present}");
+    }
+    for forbidden in [
+        "evil",
+        "<script",
+        "onerror",
+        "tracker.test",
+        "<form",
+        "refresh",
+    ] {
+        assert!(!html.contains(forbidden), "allowed {forbidden}");
+    }
+}

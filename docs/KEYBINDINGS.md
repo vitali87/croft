@@ -914,6 +914,8 @@ Run **Preview: Open Interactive File** on HTML or SVG to see animation, canvas a
 
 On Markdown, the same command renders tables, task lists, HTML and CSS. Install Mermaid below to interact with fenced `mermaid` blocks, `.mmd` and `.mermaid` files, and the Markdown document from CodeQL's **View CFG** command. Drag to pan, use **−** or **+** to zoom, **Fit** to reset and **Source** to see the original diagram. When a bundle is missing or a diagram is invalid, its source stays visible.
 
+On `.eml` files, Croft decodes MIME and rebuilds the body from formatting tags, basic inline styles and raster attachments referenced by content ID. Links are inert. Scripts, forms, remote images and external stylesheets are excluded. For a trusted HTML template with CSS or scripts, preview its `.html` source instead.
+
 For GIFs and other images, the same command starts TGK playback from the selected file on disk. Opening an image normally keeps the existing still preview.
 
 Jupyter HTML, JavaScript, SVG, raster images, streams and errors work without extra libraries. A single `application/vnd.echarts+json` output uses TGK's chart renderer. For Plotly, Vega, Vega-Lite or charts mixed with other output, install the optional browser bundles once. Croft reads only the named packages from its preview directory or the absolute `node_modules` directory in `CROFT_PREVIEW_LIBS`. It never searches the open project or downloads a script from a CDN on your behalf.

@@ -3,6 +3,7 @@
 //! the latest result while both tabs still exist.
 mod assets;
 mod libraries;
+mod mail;
 mod markdown;
 mod notebook;
 
@@ -34,6 +35,7 @@ enum Kind {
     Notebook(notebook::Cell),
     Html,
     Markdown,
+    Mail,
     Mermaid,
     Svg,
     Image,
@@ -60,6 +62,7 @@ impl Kind {
         Some(
             match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
                 "html" | "htm" => Self::Html,
+                "eml" => Self::Mail,
                 "md" | "markdown" | "mdown" | "mdx" => Self::Markdown,
                 "mmd" | "mermaid" => Self::Mermaid,
                 "svg" => Self::Svg,
@@ -80,7 +83,7 @@ impl App {
             return;
         };
         match Kind::file(path) {
-            Some(Kind::Image) => {
+            Some(Kind::Image | Kind::Mail) => {
                 self.approve_preview(self.editor.tab_id, self.editor.edit_seq, path.clone(), None)
             }
             Some(_) => {
@@ -88,7 +91,8 @@ impl App {
             }
             None => {
                 self.status =
-                    "Open Markdown, Mermaid, HTML, SVG, an image or a notebook to preview".into()
+                    "Open Markdown, Mermaid, HTML, email, SVG, an image or a notebook to preview"
+                        .into()
             }
         }
     }
@@ -284,6 +288,7 @@ impl Render {
                     Kind::Notebook(cell) => notebook::output(&text, cell)?,
                     Kind::Markdown => markdown::page(&path, &text, false),
                     Kind::Mermaid => markdown::page(&path, &text, true),
+                    Kind::Mail => mail::page(&text)?,
                     Kind::Html => json!({"html":assets::embed(&path,&text)}),
                     Kind::Svg => {
                         // The static viewer stores a raster, not the original
