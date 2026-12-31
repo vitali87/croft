@@ -3490,7 +3490,7 @@ impl App {
     /// unless croft blinks it itself (`software_cursor_blink`) or a screen
     /// reader wants it steady. Emitted only when the wanted style changes.
     pub(super) fn sync_caret_style_to(&mut self, out: &mut impl std::io::Write) {
-        let block = self.overwrite_mode && self.focus == Pane::Editor;
+        let block = (self.overwrite_mode && self.focus == Pane::Editor) || self.find_bar_has_keys();
         let blinking = !self.software_cursor_blink && !self.screen_reader;
         if (block, blinking) == self.caret_style_sent {
             return;

@@ -2362,16 +2362,34 @@ fn clicking_another_comment_box_keeps_the_first_boxs_draft() {
     assert_eq!(app.editor.focus_for_comment(1).reply, "unsent");
 }
 
-/// The Find bar paints its own caret block, so the terminal's caret must not
-/// blink through it from the editor underneath.
+/// The Find bar has the terminal's caret, as a block on the cell where its
+/// typing lands: no pane's caret shows behind it, and none is painted in it.
 #[test]
-fn an_open_find_bar_hides_the_editors_hardware_caret() {
+fn an_open_find_bar_takes_the_terminals_caret() {
     let (mut app, _tmp, _, _) = app_with_open_file_and_editor_cell();
     app.focus_pane(Pane::Editor);
     draw(&mut app, 100, 30);
-    assert!(app.cursor_should_be_visible(), "the caret shows before");
+    let editor_caret = app.last_frame_cursor;
+    assert!(editor_caret.is_some(), "the editor's caret shows before");
     app.open_editor_find();
-    draw(&mut app, 100, 30);
-    assert!(!app.cursor_should_be_visible(), "no caret behind the bar");
-    assert_eq!(app.last_frame_cursor, None, "the frame places no caret");
+    {
+        let bar = app.editor_find.as_mut().unwrap();
+        bar.query = String::from("ab");
+        bar.query_selected = false;
+        bar.set_caret(2);
+    }
+    let buf = draw_buffer(&mut app, 100, 30);
+    let bar = app.editor_find.as_ref().unwrap();
+    let (cx, cy) = bar.last_caret.expect("the bar places the caret");
+    assert_eq!(cy, bar.last_rect.y + 1, "on the query row");
+    assert_eq!(cx, bar.last_rect.x + 1 + 2 + 2, "after `> ab`");
+    assert_eq!(
+        app.last_frame_cursor.map(|p| (p.x, p.y)),
+        Some((cx, cy)),
+        "the terminal's caret is the bar's"
+    );
+    assert_ne!(app.last_frame_cursor, editor_caret);
+    let cell = &buf[(cx, cy)];
+    assert_ne!(cell.symbol(), "_", "no painted caret");
+    assert!(!cell.modifier.contains(ratatui::style::Modifier::SLOW_BLINK));
 }
