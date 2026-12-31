@@ -16,6 +16,7 @@ test('a failed fence preserves its source and the next diagram pans and zooms', 
       clientWidth:400,children:[], append(...nodes) { this.children.push(...nodes); },
       querySelector(selector) {assert.equal(selector,'svg');return svg;},
       setPointerCapture(id) {this.pointer = id;},
+      scrollIntoView({block}) {this.align = block;},
       scrollTo(x,y) {this.scrollLeft=x;this.scrollTop=y;}
     })
   };
@@ -43,7 +44,9 @@ test('a failed fence preserves its source and the next diagram pans and zooms', 
   resize();
   shrink.onclick();
   assert.equal(svg.style.width,'175px');
+  assert.equal(wrappers[1].align, undefined);
   fit.onclick();
+  assert.equal(wrappers[1].align, 'nearest');
   pane.onpointerdown({button:2});
   assert.equal(pane.pointer, undefined);
   pane.onpointerdown({button:0,pointerId:4,clientX:25,clientY:35});

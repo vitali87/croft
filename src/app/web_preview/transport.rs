@@ -153,6 +153,16 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
         anyhow::ensure!(line.ends_with(b"\n"), "Oversized or incomplete TGK event");
         let event: Value = serde_json::from_slice(&line)?;
         match event["event"].as_str() {
+            Some("layout") if matches!(event["kind"].as_str(), Some("image" | "svg")) => {
+                let cells = |key: &str| u16::try_from(event[key].as_u64()?).ok();
+                if let (Some(cols), Some(rows)) = (cells("cols"), cells("rows"))
+                    && updates
+                        .send_to_ui(Update::PictureLayout(cols, rows))
+                        .is_err()
+                {
+                    return Ok(());
+                }
+            }
             Some("dialog" | "menu") => {
                 if updates.send_to_ui(Update::Question(event)).is_err() {
                     return Ok(());

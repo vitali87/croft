@@ -124,6 +124,7 @@ enum Update {
         png: Vec<u8>,
         size: (u32, u32),
     },
+    PictureLayout(u16, u16),
     Page(Value),
     Question(Value),
     Selection(String),
@@ -143,6 +144,7 @@ pub(super) struct WebPreview {
     back: Option<bool>,
     forward: Option<bool>,
     area: Rect,
+    picture: Option<(u16, u16)>,
     activity: &'static str,
     overloaded: bool,
     dragging: bool,
@@ -548,6 +550,7 @@ impl App {
             }
             return true;
         }
+        let area = p.surface();
         let from_page = matches!(
             m.kind,
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
@@ -725,6 +728,17 @@ impl WebPreview {
                     );
                     return true;
                 }
+                Ok(Update::PictureLayout(cols, rows)) => {
+                    if (1..=self.area.width).contains(&cols)
+                        && (1..=self.area.height).contains(&rows)
+                        && matches!(&self.source,Source::Document(doc) if doc.spec.as_ref().is_some_and(|s|
+                            s["image"].is_string() || s["svg"].is_string()))
+                    {
+                        self.picture = Some((cols, rows));
+                        changed = true;
+                    }
+                    continue;
+                }
                 Ok(Update::Question(event)) => {
                     self.pending_question = Some(event);
                     return true;
@@ -831,6 +845,7 @@ impl WebPreview {
             forward: None,
             zoom: 100,
             area: Rect::default(),
+            picture: None,
             activity: "focused",
             overloaded: false,
             dragging: false,
@@ -870,8 +885,24 @@ impl WebPreview {
         }
     }
 
+    // TGK fits pictures *inside* the requested cells. Use its actual
+    // dimensions for both the terminal blit and local pointer coordinates.
+    fn surface(&self) -> Rect {
+        let Some((cols, rows)) = self.picture else {
+            return self.area;
+        };
+        let w = self.area.width.min(cols);
+        let h = self.area.height.min(rows);
+        Rect::new(
+            self.area.x + (self.area.width - w) / 2,
+            self.area.y + (self.area.height - h) / 2,
+            w,
+            h,
+        )
+    }
+
     /// Wait for the first actual layout so the page opens at the split's size.
-    pub(super) fn place(&mut self, area: Rect) {
+    pub(super) fn place(&mut self, area: Rect) -> Rect {
         let old = std::mem::replace(&mut self.area, area);
         let (cols, rows) = (area.width, area.height);
         if old.is_empty() {
@@ -879,5 +910,6 @@ impl WebPreview {
         } else if old.width != cols || old.height != rows {
             self.send(json!({"op":"resize", "cols":cols, "rows":rows}));
         }
+        self.surface()
     }
 }

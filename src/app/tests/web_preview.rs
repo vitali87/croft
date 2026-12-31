@@ -1039,6 +1039,46 @@ fn interactive_html_uses_unsaved_edits_and_refreshes_without_touching_the_source
 }
 
 #[test]
+fn picture_layout_centers_the_reported_cells_and_ignores_invalid_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="180" height="100"><circle cx="40" cy="40" r="30"/></svg>"#;
+    let mut app = document_app(dir.path(), "motion.svg", svg);
+    let script = RECORD.replace(
+        "echo '{\"event\":\"frame\"",
+        r#"echo '{"event":"layout","view":"preview","kind":"svg","cols":18,"rows":5}'
+                echo '{"event":"layout","view":"preview","kind":"svg","cols":0,"rows":99999}'
+                echo '{"event":"frame""#,
+    );
+    crate::proc::stand_in_script(dir.path(), "tg", &script);
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, dir.path(), 1);
+    assert_eq!(spec["svg"], svg);
+    crate::test_budget::await_spawned(Duration::from_secs(3), "picture frame", || {
+        app.poll_web_preview();
+        draw(&mut app, 150, 45);
+        app.editor_image_payload(1).is_some()
+    });
+    let (_, layout) = app.editor_image_payload(1).unwrap();
+    assert_eq!((layout.cell_w, layout.cell_h), (18, 5));
+    let (left, top) = (layout.cell_x, layout.cell_y);
+    assert!(!app.web_preview_mouse(mouse(MouseEventKind::Moved, left - 1, top)));
+    assert!(app.web_preview_mouse(mouse(MouseEventKind::Moved, left, top)));
+    crate::test_budget::await_spawned(Duration::from_secs(2), "local pointer origin", || {
+        requests(dir.path())
+            .iter()
+            .any(|r| r["op"] == "pointer" && r["x"] == 0.5 && r["y"] == 0.5)
+    });
+    assert_eq!(
+        requests(dir.path())
+            .iter()
+            .filter(|r| r["op"] == "resize")
+            .count(),
+        0
+    );
+}
+
+#[test]
 fn animated_svg_uses_original_markup_and_raster_playback_uses_only_the_selected_path() {
     let dir = tempfile::tempdir().unwrap();
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="8" height="8"><animate attributeName="x" values="0;20" dur="2s" repeatCount="indefinite"/></rect></svg>"#;

@@ -37,7 +37,11 @@ void (async () => {
       };
       button('−', () => scale(zoom / 1.25));
       button('+', () => scale(zoom * 1.25));
-      button('Fit', () => { scale(1); pane.scrollTo(0, 0); });
+      button('Fit', () => {
+        scale(1);
+        pane.scrollTo(0, 0);
+        wrapper.scrollIntoView({block: 'nearest'});
+      });
       button('Source', () => { source.hidden = !source.hidden; });
       source.hidden = true;
       let drag;
