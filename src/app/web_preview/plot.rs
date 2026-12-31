@@ -115,14 +115,33 @@ impl App {
 }
 
 impl WebPreview {
+    #[cfg(test)]
+    pub(in crate::app) fn set_test_plot_deadline(&mut self, at: Instant) -> bool {
+        let plot = self.plot.as_mut().unwrap();
+        plot.next = at;
+        plot.latest.lock().unwrap().is_some()
+    }
+
+    // The reader wakes Croft only for the transition from empty to full.
+    // A coalesced frame therefore needs its own wakeup, even after EOF.
+    pub(in crate::app) fn pending_plot_deadline(&self) -> Option<Instant> {
+        let plot = self.plot.as_ref()?;
+        (self.tx.is_some() && self.activity != "hidden" && plot.latest.lock().unwrap().is_some())
+            .then_some(plot.next)
+    }
+
     pub(super) fn poll_plot(&mut self, status: &mut String) -> bool {
         let (Some(plot), Source::Document(doc)) = (&mut self.plot, &mut self.source) else {
             return false;
         };
-        if self.tx.is_none()
-            || Instant::now() < plot.next
-            || doc.spec.as_ref().is_some_and(|v| Arc::strong_count(v) > 1)
-        {
+        let now = Instant::now();
+        if self.tx.is_none() || now < plot.next {
+            return false;
+        }
+        // The writer can still be serializing the previous frame. Retry
+        // with a delay so that an overdue deadline cannot spin the UI.
+        if doc.spec.as_ref().is_some_and(|v| Arc::strong_count(v) > 1) {
+            plot.next = now + Duration::from_millis(16);
             return false;
         }
         let Some(update) = plot.latest.lock().unwrap().take() else {

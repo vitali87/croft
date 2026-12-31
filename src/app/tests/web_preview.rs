@@ -1312,6 +1312,48 @@ fn plot_request(app: &mut App) -> (std::os::unix::net::UnixStream, crate::view_i
 }
 
 #[test]
+fn plot_wait_tracks_the_final_sample_without_polling_empty_or_hidden_tabs() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "notes", "source");
+    let (mut producer, reply) = plot_request(&mut app);
+    assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
+    let chart = r#"{"animation":false,"series":[{"type":"line","data":[4]}]}"#;
+    writeln!(producer, "{chart}").unwrap();
+    wait_open(&mut app, tmp.path(), 1);
+    let now = std::time::Instant::now();
+    assert!(!app.web_previews[0].set_test_plot_deadline(now));
+    assert!(!app.next_idle_wait(0).is_zero(), "no pending frame");
+    writeln!(producer, "{chart}").unwrap();
+    drop(producer);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "last sample", || {
+        app.web_previews[0].set_test_plot_deadline(now + Duration::from_millis(50))
+    });
+    assert!(app.next_idle_wait(0) <= Duration::from_millis(50));
+    assert!(app.web_previews[0].set_test_plot_deadline(now));
+    assert!(
+        app.next_idle_wait(0).is_zero(),
+        "draw the due frame on the next tick"
+    );
+    app.editor
+        .open_text_buffer(&tmp.path().join("other.txt"), "switch")
+        .unwrap();
+    app.poll_web_preview();
+    assert!(app.web_previews[0].set_test_plot_deadline(now));
+    assert!(
+        !app.next_idle_wait(0).is_zero(),
+        "hidden plots must not busy-loop"
+    );
+    app.editor.close_active();
+    app.poll_web_preview();
+    assert!(!app.web_previews[0].set_test_plot_deadline(now));
+    assert!(
+        !app.next_idle_wait(0).is_zero(),
+        "an idle producer costs no ticks"
+    );
+}
+
+#[test]
 fn plot_stream_opens_once_merges_updates_and_reloads_latest_after_eof() {
     use std::io::Write;
     let tmp = tempfile::tempdir().unwrap();
