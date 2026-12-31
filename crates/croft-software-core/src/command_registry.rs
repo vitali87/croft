@@ -979,6 +979,11 @@ commands! {
         title: "Notebook: Show Interactive Cell Output",
         hint: "",
     }
+    PreviewInteractiveFile {
+        id: "preview_interactive_file",
+        title: "Preview: Open Interactive File",
+        hint: "",
+    }
     ToggleMarkdownPreview {
         id: "toggle_markdown_preview",
         title: "Markdown: Toggle Preview",

@@ -308,6 +308,7 @@ crossterm = { workspace = true }
 encoding_rs = { workspace = true }
 flate2 = { workspace = true }
 globset = { workspace = true }
+html5gum = { workspace = true }
 ignore = { workspace = true }
 image = { workspace = true }
 libc = { workspace = true }

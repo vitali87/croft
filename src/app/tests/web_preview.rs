@@ -980,3 +980,72 @@ fn notebook_charts_are_typed_specs_and_a_changed_cell_cannot_inherit_approval() 
         1
     );
 }
+
+#[test]
+fn interactive_html_uses_unsaved_edits_and_refreshes_without_touching_the_source_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "demo.html", "<p>saved</p>");
+    let unsaved =
+        "<canvas></canvas><script>document.querySelector('canvas').getContext('webgl')</script>";
+    app.editor.lines = vec![unsaved.into()];
+    app.editor.edit_seq += 1;
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    assert!(
+        wait_open(&mut app, dir.path(), 1)["html"]
+            .as_str()
+            .unwrap()
+            .contains(unsaved)
+    );
+    app.web_preview_key(key(KeyCode::F(5), KeyModifiers::NONE));
+    assert!(
+        wait_open(&mut app, dir.path(), 2)["html"]
+            .as_str()
+            .unwrap()
+            .contains(unsaved)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("demo.html")).unwrap(),
+        "<p>saved</p>"
+    );
+    app.focus_editor_group(true);
+    app.editor.lines = vec!["<p>changed</p>".to_string()];
+    app.editor.edit_seq += 1;
+    let spec = wait_open(&mut app, dir.path(), 3);
+    assert!(spec["html"].as_str().unwrap().contains("<p>changed</p>"));
+}
+
+#[test]
+fn animated_svg_uses_original_markup_and_raster_playback_uses_only_the_selected_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="8" height="8"><animate attributeName="x" values="0;20" dur="2s" repeatCount="indefinite"/></rect></svg>"#;
+    let mut app = document_app(dir.path(), "motion.svg", svg);
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    assert!(
+        wait_open(&mut app, dir.path(), 1)["svg"]
+            .as_str()
+            .unwrap()
+            .contains("<animate")
+    );
+    app.focus_editor_group(true);
+    let path = dir.path().join("motion.gif");
+    image::RgbaImage::new(2, 2).save(&path).unwrap();
+    app.editor.open(&path).unwrap();
+    preview_command(&mut app, "preview_interactive_file");
+    let spec = wait_open(&mut app, dir.path(), 2);
+    assert_eq!(spec["image"], path.to_string_lossy().as_ref());
+    assert!(spec.get("url").is_none() && spec.get("html").is_none());
+}
+
+#[test]
+fn unsupported_active_content_never_launches_a_renderer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "demo.txt", "<script>alert(1)</script>");
+    preview_command(&mut app, "preview_interactive_file");
+    assert!(
+        app.input_prompt.is_none()
+            && !app.editor_layout.is_split()
+            && requests(dir.path()).is_empty()
+    );
+}

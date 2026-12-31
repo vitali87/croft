@@ -737,6 +737,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "globset",
+ "html5gum",
  "ignore",
  "image",
  "libc",

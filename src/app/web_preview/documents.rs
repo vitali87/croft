@@ -1,6 +1,7 @@
 //! Interactive documents use the same split, input and lifecycle as a URL.
 //! Capture the approved buffer, build away from the UI thread, and publish only
 //! the latest result while both tabs still exist.
+mod assets;
 mod libraries;
 mod notebook;
 
@@ -30,6 +31,9 @@ struct Binding {
 #[derive(Clone)]
 enum Kind {
     Notebook(notebook::Cell),
+    Html,
+    Svg,
+    Image,
 }
 
 #[derive(Default)]
@@ -48,7 +52,39 @@ impl Render {
     }
 }
 
+impl Kind {
+    fn file(path: &std::path::Path) -> Option<Self> {
+        Some(
+            match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+                "html" | "htm" => Self::Html,
+                "svg" => Self::Svg,
+                "gif" | "png" | "apng" | "webp" | "jpeg" | "jpg" | "bmp" | "avif" => Self::Image,
+                _ => return None,
+            },
+        )
+    }
+}
+
 impl App {
+    pub(in crate::app) fn interactive_file(&mut self) {
+        if self.is_notebook_view() {
+            return self.interactive_cell();
+        }
+        let Some(path) = self.editor.path.as_ref().filter(|_| !self.editor.scratch) else {
+            self.status = "Open a file before starting an interactive preview".into();
+            return;
+        };
+        match Kind::file(path) {
+            Some(Kind::Image) => {
+                self.approve_preview(self.editor.tab_id, self.editor.edit_seq, path.clone(), None)
+            }
+            Some(_) => {
+                self.confirm_document(None, format!("Trust {} and its updates?", filename(path)))
+            }
+            None => self.status = "Open HTML, SVG, an image or a notebook to preview".into(),
+        }
+    }
+
     pub(in crate::app) fn interactive_cell(&mut self) {
         let Some(md) = self.editor.markdown_preview.as_ref().filter(|m| m.notebook) else {
             self.status = "Select a cell in a Jupyter notebook first".into();
@@ -79,7 +115,11 @@ impl App {
             )
             .with_details(vec![
                 "This content can run JavaScript and make network requests.".into(),
-                "Updates run until you close the preview or its source.".into(),
+                if cell.is_some() {
+                    "Updates run until you close the preview or its source.".into()
+                } else {
+                    "Updates can include scripts, CSS and images in this folder.".into()
+                },
             ]),
         );
     }
@@ -105,9 +145,18 @@ impl App {
             self.status = "Source changed. Review it and open the preview again".into();
             return;
         }
-        let Some(idx) = cell else { return };
-        let kind = Kind::Notebook(notebook::Cell::Index(idx));
-        let title = format!("Cell {} · {}", idx + 1, filename(&path));
+        let (kind, title) = match cell {
+            Some(idx) => (
+                Kind::Notebook(notebook::Cell::Index(idx)),
+                format!("Cell {} · {}", idx + 1, filename(&path)),
+            ),
+            None => {
+                let Some(kind) = Kind::file(&path) else {
+                    return;
+                };
+                (kind, format!("Preview · {}", filename(&path)))
+            }
+        };
         self.open_web_view(Source::Document(Box::new(Document {
             title,
             spec: None,
@@ -218,11 +267,28 @@ impl Render {
         }
         let text = editor.lines.join("\n");
         let mut kind = source.kind.clone();
+        let path = source.path.clone();
+        let original_svg = matches!(kind, Kind::Svg) && editor.image.is_some();
         self.job = Some((
             revision,
             Job::spawn("render document", Start::Now, move || {
                 let spec = match &mut kind {
                     Kind::Notebook(cell) => notebook::output(&text, cell)?,
+                    Kind::Html => json!({"html":assets::embed(&path,&text)}),
+                    Kind::Svg => {
+                        // The static viewer stores a raster, not the original
+                        // markup. A text tab may have unsaved edits instead.
+                        let svg = if original_svg {
+                            assets::read_text(&path)?
+                        } else {
+                            text
+                        };
+                        json!({"svg":svg})
+                    }
+                    Kind::Image => {
+                        ensure!(path.is_absolute() && path.is_file(), "Image not found");
+                        json!({"image":path.to_str().context("Image path needs UTF-8")?})
+                    }
                 };
                 Ok((kind, spec))
             })?,
