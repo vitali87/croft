@@ -366,7 +366,11 @@ impl App {
             return;
         }
         if self.web_preview_focused() {
-            self.web_preview_key(key);
+            if is_close_tab_key(key) {
+                self.request_close_tab(self.editor.active_index());
+            } else {
+                self.web_preview_key(key);
+            }
             return;
         }
         // F7 / Shift+F7 in a buffer with merge conflicts: jump between the

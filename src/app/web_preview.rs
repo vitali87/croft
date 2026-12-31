@@ -6,6 +6,7 @@ use crate::widgets::ports::{PortEntry, PortOrigin};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -59,8 +60,15 @@ pub(super) struct WebPreview {
     area: Rect,
     activity: &'static str,
     overloaded: bool,
-    tx: Option<mpsc::SyncSender<Value>>,
+    dragging: bool,
+    tx: Option<Transport>,
     rx: mpsc::Receiver<Update>,
+}
+
+struct Transport {
+    requests: mpsc::SyncSender<Value>,
+    // The supervisor observes disconnection even if the writer is blocked.
+    _lifetime: mpsc::Sender<()>,
 }
 
 fn local_url(entry: &PortEntry) -> Option<url::Url> {
@@ -328,7 +336,13 @@ impl App {
             return false;
         };
         let area = p.area;
-        if !rect_contains(area, m.column, m.row)
+        let from_page = matches!(
+            m.kind,
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+        );
+        if area.is_empty()
+            || (from_page && !p.dragging)
+            || (!from_page && !rect_contains(area, m.column, m.row))
             || !(0..2).any(|side| {
                 self.group_on_side(side)
                     .is_some_and(|g| g.tab_id == p.tab_id)
@@ -338,8 +352,8 @@ impl App {
             return false;
         }
         // TGK takes fractional cells relative to the image, not screen pixels.
-        let x = f64::from(m.column - area.x) + 0.5;
-        let y = f64::from(m.row - area.y) + 0.5;
+        let x = f64::from(m.column.saturating_sub(area.x).min(area.width - 1)) + 0.5;
+        let y = f64::from(m.row.saturating_sub(area.y).min(area.height - 1)) + 0.5;
         let kind = match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.focus_pane(Pane::Editor);
@@ -351,6 +365,9 @@ impl App {
             _ => return false,
         };
         if let Some(p) = &mut self.web_preview {
+            if matches!(kind, "press" | "release") {
+                p.dragging = kind == "press";
+            }
             if kind == "wheel" {
                 let dy = if m.kind == MouseEventKind::ScrollUp {
                     -3
@@ -374,12 +391,13 @@ impl WebPreview {
             (0, 0),
         );
         let (tx, requests) = mpsc::sync_channel(128);
+        let (lifetime, cancelled) = mpsc::channel();
         let (updates, rx) = mpsc::channel();
         let tg = std::env::var_os("CROFT_TG").unwrap_or_else(|| crate::proc::program("tg"));
         // Resolve on the caller so tests can use a thread-local stand-in.
         let command = crate::proc::command_at("tg", tg);
         thread::spawn(move || {
-            if let Err(e) = serve(command, requests, &updates) {
+            if let Err(e) = serve(command, requests, cancelled, &updates) {
                 let _ = updates.send_to_ui(Update::Failed(e.to_string()));
             }
         });
@@ -390,7 +408,11 @@ impl WebPreview {
             area: Rect::default(),
             activity: "focused",
             overloaded: false,
-            tx: Some(tx),
+            dragging: false,
+            tx: Some(Transport {
+                requests: tx,
+                _lifetime: lifetime,
+            }),
             rx,
         }
     }
@@ -398,7 +420,7 @@ impl WebPreview {
     fn send(&mut self, mut request: Value) {
         request["view"] = json!("preview");
         if let Some(tx) = &self.tx
-            && let Err(mpsc::TrySendError::Full(request)) = tx.try_send(request)
+            && let Err(mpsc::TrySendError::Full(request)) = tx.requests.try_send(request)
             && request["kind"] != "move"
         {
             // A wedged child must never block input or grow an unbounded queue.
@@ -422,6 +444,7 @@ impl WebPreview {
 fn serve(
     mut command: Command,
     requests: mpsc::Receiver<Value>,
+    cancelled: mpsc::Receiver<()>,
     updates: &mpsc::Sender<Update>,
 ) -> Result<()> {
     let cache = crate::marketplace::Scratch::new(std::env::temp_dir().join(format!(
@@ -432,6 +455,7 @@ fn serve(
         .arg("serve")
         .arg("--cache")
         .arg(cache.path())
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -445,29 +469,45 @@ fn serve(
             let _ = events.send_to_ui(Update::Failed(e.to_string()));
         }
     });
-    let result = (|| -> Result<()> {
-        writeln!(
-            input,
-            "{}",
-            json!({"op":"frames","as":"png","limit":MAX_PNG})
-        )?;
-        for request in requests {
-            writeln!(input, "{request}")?;
+    let failures = updates.clone();
+    let writer = thread::spawn(move || {
+        let result = (|| -> std::io::Result<()> {
+            writeln!(
+                input,
+                "{}",
+                json!({"op":"frames","as":"png","limit":MAX_PNG})
+            )?;
+            for request in requests {
+                writeln!(input, "{request}")?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = failures.send_to_ui(Update::Failed(e.to_string()));
         }
-        Ok(())
-    })();
-    drop(input);
+    });
+    // Wait for the view to close independently of both pipe threads. The
+    // normal case drains the queue and closes stdin without a forced kill.
+    let _ = cancelled.recv();
     // EOF asks TGK to shut down its browser hosts. Bound the grace period.
     for _ in 0..40 {
         if child.try_wait()?.is_some() {
-            break;
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(25));
+    }
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: the unreaped child leads its own process group. Kill its
+        // browser helpers too, so inherited pipe handles can't block shutdown.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader.join();
-    result
+    let _ = writer.join();
+    Ok(())
 }
 
 fn read_events(output: impl Read, updates: &mpsc::Sender<Update>) -> Result<()> {

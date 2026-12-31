@@ -53,6 +53,7 @@ mod tick;
 mod updates;
 mod viewers;
 mod vim;
+mod web_preview;
 mod welcome;
 
 impl App {

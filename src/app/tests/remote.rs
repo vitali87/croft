@@ -604,7 +604,7 @@ fn ports_panel_and_toast_rendering_and_mouse_interactions() {
 
 #[test]
 fn web_preview_follows_only_a_matching_restart_without_stealing_focus() {
-    use super::web_preview::Server;
+    use crate::app::web_preview::Server;
     use crate::widgets::ports::PortOrigin;
     let tmp = tempfile::tempdir().unwrap();
     crate::proc::stand_in_script(tmp.path(), "tg", "cat >/dev/null");
