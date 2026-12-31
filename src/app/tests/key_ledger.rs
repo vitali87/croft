@@ -1964,6 +1964,22 @@ fn notebook_at(app: &mut App, selected: usize) {
 const PROOF_PLACES: &[ProofPlace] = &[
     ProofPlace {
         context: Context {
+            name: "focused browser tab",
+            repo: false,
+            setup: |app| {
+                crate::proc::stand_in_script(app.workspace_root(), "tg", "cat >/dev/null");
+                app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+                app.cell_pixel = Some((10, 20));
+                app.ports
+                    .upsert(5173, None, None, crate::widgets::ports::PortOrigin::Local);
+                app.preview_selected_port();
+                assert!(app.web_preview_focused());
+            },
+        },
+        commands: &[Command::BrowserInspect],
+    },
+    ProofPlace {
+        context: Context {
             name: "build problems on either side of the caret",
             repo: false,
             setup: |app| {

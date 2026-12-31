@@ -126,11 +126,7 @@ impl App {
         for p in &mut self.web_previews {
             p.tools.streaming = p.tab_id == id;
             if p.tools.streaming {
-                output::push(
-                    CONSOLE,
-                    Level::Info,
-                    &format!("Browser · {}", p.location.origin().ascii_serialization()),
-                );
+                output::push(CONSOLE, Level::Info, &format!("Browser · {}", p.origin()));
                 for (level, line) in &p.tools.console {
                     output::push(CONSOLE, *level, line);
                 }

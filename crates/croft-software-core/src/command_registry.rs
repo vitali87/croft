@@ -974,27 +974,6 @@ commands! {
         title: "Editor: Toggle Inlay Hints",
         hint: "",
     }
-    /// Start a new browser from the palette without taking a global editor chord.
-    BrowserOpen {
-        id: "browser_open",
-        title: "Browser: Open Address in Split",
-        hint: "",
-    }
-    BrowserInspect {
-        id: "browser_inspect",
-        title: "Browser: Toggle Page Inspector",
-        hint: "F12",
-    }
-    BrowserConsole {
-        id: "browser_console",
-        title: "Browser: Show Console",
-        hint: "",
-    }
-    BrowserSnapshot {
-        id: "browser_snapshot",
-        title: "Browser: Save Snapshot as PNG",
-        hint: "",
-    }
     ToggleMarkdownPreview {
         id: "toggle_markdown_preview",
         title: "Markdown: Toggle Preview",
@@ -3131,6 +3110,27 @@ commands! {
         id: "open_recent",
         title: "File: Open Recent\u{2026}",
         hint: "Ctrl+R",
+    }
+    /// Start a new browser from the palette without taking a global editor chord.
+    BrowserOpen {
+        id: "browser_open",
+        title: "Browser: Open Address in Split",
+        hint: "",
+    }
+    BrowserInspect {
+        id: "browser_inspect",
+        title: "Browser: Toggle Page Inspector",
+        hint: "F12",
+    }
+    BrowserConsole {
+        id: "browser_console",
+        title: "Browser: Show Console",
+        hint: "",
+    }
+    BrowserSnapshot {
+        id: "browser_snapshot",
+        title: "Browser: Save Snapshot as PNG",
+        hint: "",
     }
 }
 

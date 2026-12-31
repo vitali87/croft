@@ -86,6 +86,27 @@ fn web_address(address: &str) -> Option<url::Url> {
     .then_some(url)
 }
 
+/// A page may navigate somewhere the address field would reject. Never
+/// attribute its prompts to the previous site or display embedded credentials.
+fn reported_address(value: &Value) -> Option<url::Url> {
+    let raw = value.as_str()?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return None;
+    }
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    if url.as_str().len() > 8192 {
+        url.set_path("/");
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    Some(url)
+}
+
 enum Update {
     Frame {
         id: u64,
@@ -104,7 +125,7 @@ enum Update {
 pub(super) struct WebPreview {
     pub(super) tab_id: u64,
     source: Source,
-    location: url::Url,
+    location: Option<url::Url>,
     loading: bool,
     zoom: u16,
     back: Option<bool>,
@@ -228,7 +249,7 @@ impl App {
         use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
         let current = tab_id
             .and_then(|id| self.web_previews.iter().find(|p| p.tab_id == id))
-            .map(|p| p.location.as_str())
+            .and_then(|p| p.location.as_ref().map(|url| url.as_str()))
             .unwrap_or("");
         let title = if self.session.is_remote {
             "Open address on SSH host"
@@ -259,7 +280,7 @@ impl App {
             return;
         };
         p.source = Source::Browser(url.clone());
-        p.location = url;
+        p.location = Some(url);
         if p.tx.is_none() && self.editor.tab_id == id {
             *p = WebPreview::start(&mut self.editor, p.source.clone());
         } else {
@@ -555,7 +576,7 @@ impl WebPreview {
         };
         let live = poll.listening.as_ref()?;
         let port = url.port_or_known_default()?;
-        if self.location.origin() != url.origin()
+        if self.location.as_ref()?.origin() != url.origin()
             || url.query().is_some()
             || url.fragment().is_some()
         {
@@ -596,6 +617,13 @@ impl WebPreview {
         })
     }
 
+    fn origin(&self) -> String {
+        self.location
+            .as_ref()
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|| "Unverified page".into())
+    }
+
     fn header(&self) -> String {
         // The widget pads this by one cell. Controls are three cells each.
         let back = if self.back == Some(false) {
@@ -609,7 +637,11 @@ impl WebPreview {
             "→"
         };
         let refresh = if self.loading { "×" } else { "↻" };
-        let address = &self.location[..url::Position::AfterPath];
+        let address = self
+            .location
+            .as_ref()
+            .map(|url| &url[..url::Position::AfterPath])
+            .unwrap_or("Unverified page");
         format!(
             "{back}  {forward}  {refresh}  {address}  ·  {}%  ·  F6 address",
             self.zoom
@@ -662,9 +694,9 @@ impl WebPreview {
                     continue;
                 }
                 Ok(Update::Page(page)) => {
-                    if let Some(url) = page["url"].as_str().and_then(web_address) {
+                    if let Some(address) = page.get("url") {
                         self.selection.clear();
-                        self.location = url;
+                        self.location = reported_address(address);
                     }
                     if let Some(loading) = page["loading"].as_bool() {
                         self.loading = loading;
@@ -734,7 +766,7 @@ impl WebPreview {
         Self {
             tab_id: tab.tab_id,
             source,
-            location,
+            location: Some(location),
             loading: false,
             back: None,
             forward: None,

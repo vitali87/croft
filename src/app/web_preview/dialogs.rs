@@ -38,7 +38,7 @@ impl App {
             return;
         }
         let id = NEXT_QUESTION.fetch_add(1, Ordering::Relaxed);
-        let origin = p.location.origin().ascii_serialization();
+        let origin = p.origin();
         if dialog {
             let title = format!("Page · {origin} · {}", label(&event["message"]));
             let purpose = InputPurpose::WebDialog { id };

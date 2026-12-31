@@ -726,6 +726,9 @@ fn web_preview_f5_recovers_after_a_renderer_failure() {
         "tg",
         r#"
         echo '{"event":"frame","frame":1,"png":"bm90IHBuZw=="}'
+        # Stay connected until Croft rejects the frame. Closing stdin here
+        # would race the writer's first open request with a broken pipe.
+        cat >/dev/null
     "#,
     );
     let mut app = App::new(tmp.path().into()).unwrap();

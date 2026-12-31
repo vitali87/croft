@@ -671,3 +671,51 @@ fn exit_reaps_visible_and_recently_closed_renderers_before_returning() {
         );
     }
 }
+
+#[test]
+fn navigated_pages_never_keep_the_previous_origin_in_their_header_or_questions() {
+    for (reported, shown) in [
+        (
+            "https://secret:password@other.example/site",
+            "https://other.example",
+        ),
+        ("data:text/html,secret", "Unverified page"),
+        ("about:blank", "Unverified page"),
+        ("not a URL", "Unverified page"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = RECORD.replace(
+            "echo '{\"event\":\"frame",
+            &format!(
+                r#"echo '{{"event":"page","url":"{reported}"}}'
+                echo '{{"event":"dialog","kind":"confirm","message":"Continue?"}}'
+                echo '{{"event":"frame"#
+            ),
+        );
+        let mut app = preview_app(tmp.path(), &script);
+        crate::test_budget::await_spawned(
+            Duration::from_secs(2),
+            "question after navigation",
+            || {
+                app.poll_web_preview();
+                app.input_prompt.is_some()
+            },
+        );
+        let title = &app.input_prompt.as_ref().unwrap().title;
+        let header = app
+            .editor
+            .image
+            .as_ref()
+            .unwrap()
+            .live_header
+            .as_ref()
+            .unwrap();
+        for text in [title, header] {
+            assert!(text.contains(shown), "{text}");
+            assert!(
+                !text.contains("secret") && !text.contains("127.0.0.1"),
+                "{text}"
+            );
+        }
+    }
+}
