@@ -1450,11 +1450,16 @@ For an address you enter yourself, run **Browser: Open Address in Split** in the
 | In a browser tab | Action |
 |---|---|
 | `F6` or `Cmd/Ctrl+L` | Edit the current address |
+| `F12` | Toggle the page inspector, where page scripts are allowed |
 | `Alt+←` / `Alt+→` | Back / forward |
 | `F5` or `Cmd/Ctrl+R` | Reload or retry |
 | `Cmd/Ctrl+.` | Stop loading |
 | `Cmd/Ctrl++` / `Cmd/Ctrl+-` / `Cmd/Ctrl+0` | Zoom in / out / reset |
 | `Esc` / `Cmd/Ctrl+W` | Focus the left editor group / close this tab |
+
+Use **Elements** to filter the DOM or **Pick** to highlight an element and see its box and computed styles. **Network** reads navigation and resource timings. Refresh the list after an interaction. The page may restrict which sizes, timings and statuses are visible. The inspector runs inside the page. It cannot see private request headers or response bodies.
+
+**Browser: Show Console** opens the current tab’s recent console messages in Output and follows new ones. **Browser: Save Snapshot as PNG** saves the rendered view to a new file on the session host, relative to the workspace unless you enter an absolute path. Existing files are left alone.
 
 The browser labels JavaScript questions and HTML dropdowns with their origin. Press `Esc` to cancel. Use `Cmd/Ctrl+C` to copy selected page text or `Cmd/Ctrl+V` to paste up to 1 MiB. Only an explicit copy can write to the clipboard.
 

@@ -416,6 +416,10 @@ impl App {
                 self.answer_page_dialog(id, Some(&value));
                 self.close_input_prompt();
             }
+            InputPurpose::BrowserSnapshot { tab_id } => {
+                self.close_input_prompt();
+                self.save_browser_snapshot(tab_id, &value);
+            }
             InputPurpose::BrowserAddress { tab_id } => {
                 self.close_input_prompt();
                 self.navigate_browser(tab_id, &value);

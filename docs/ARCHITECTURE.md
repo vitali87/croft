@@ -197,6 +197,8 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── web_preview.rs   PORTS and browser views on the session host. Each scratch tab owns its navigation state, input, geometry and optional renderer. The active views follow complete socket snapshots and keep their identity across editor group moves.
     ├── web_preview/
     │   ├── dialogs.rs   page prompts and enabled menu choices, answered once by request id
+    │   ├── tools.rs     per-tab, bounded console history and explicit PNG snapshots
+    │   ├── inspector.js DOM picker and Resource Timing panel run inside the page on F12
     │   └── transport.rs on-demand tg serve processes, bounded JSON lines, PNG validation, frame credit and independent shutdown
     ├── workbench.rs     screen layout and Customize Layout, the activity bar and its badges, the Manage menu, side-bar auto-hide, splitter drags and screencast mode
     ├── workspace_load.rs preparing root changes, new folders and restores on a bounded worker, keeping the current workspace live until the newest listing arrives or Escape cancels it (#3121)

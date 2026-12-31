@@ -36,6 +36,10 @@ pub enum CodeqlDbSource {
 /// step needs (e.g. the base ref a new branch forks from).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputPurpose {
+    /// A new PNG chosen by the user for a single browser tab.
+    BrowserSnapshot {
+        tab_id: u64,
+    },
     /// A prompt, confirmation or alert from the named page request.
     WebDialog {
         id: u64,

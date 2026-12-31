@@ -149,6 +149,27 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
                     return Ok(());
                 }
             }
+            Some("console" | "notice") => {
+                if updates.send_to_ui(Update::Console(event)).is_err() {
+                    return Ok(());
+                }
+            }
+            Some("snapshot") => {
+                let Some(request) = event["request"].as_u64() else {
+                    continue;
+                };
+                let png = event["png"]
+                    .as_str()
+                    .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+                    .filter(|bytes| {
+                        bytes.len() <= MAX_PNG
+                            && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                            && crate::iterm2_inline::validate_terminal_inline_image(bytes).is_ok()
+                    });
+                if updates.send_to_ui(Update::Snapshot(request, png)).is_err() {
+                    return Ok(());
+                }
+            }
             Some("page") => {
                 if updates.send_to_ui(Update::Page(event)).is_err() {
                     return Ok(());

@@ -526,3 +526,80 @@ fn browser_clipboard_paste_uses_the_text_channel() {
             .any(|r| r["op"] == "text" && r["text"] == "two\nlines")
     );
 }
+
+#[test]
+fn developer_tools_run_only_the_builtin_inspector_in_the_focused_page() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    assert!(!requests(tmp.path()).iter().any(|r| r["op"] == "navigate"));
+    app.handle_key(key(KeyCode::F(12), KeyModifiers::NONE))
+        .unwrap();
+    let inspector = Command::from_id("browser_inspect").expect("inspector command");
+    app.run_command(inspector);
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    let ops: Vec<_> = requests(tmp.path())
+        .into_iter()
+        .filter(|r| r["op"] == "navigate")
+        .collect();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0], ops[1]);
+    let url = ops[0]["url"].as_str().unwrap();
+    assert!(
+        url.starts_with("javascript:")
+            && url.contains("getEntriesByType")
+            && url.contains("getComputedStyle")
+    );
+    assert!(!url.contains("5173"));
+}
+
+#[test]
+fn console_view_shows_only_bounded_printable_messages_from_this_tab() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = with_event(
+        tmp.path(),
+        serde_json::json!({"event":"console","level":"error","text":"task unavailable"}),
+    );
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+    let console = Command::from_id("browser_console").expect("browser console command");
+    app.run_command(console);
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
+    let screen = draw_screen(&mut app, 150, 45);
+    assert!(
+        screen.contains("task unavailable") && screen.contains("Browser"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn saving_a_browser_snapshot_is_explicit_and_never_overwrites_a_file() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = RECORD.replace("case \"$request\" in",r#"case "$request" in
+          *'"op":"snapshot"'*)
+             id=$(printf '%s' "$request" | sed -E 's/.*"request":([0-9]+).*/\1/')
+             echo '{"event":"snapshot","request":'"$id"',"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}' ;;"#);
+    let mut app = preview_app(tmp.path(), &script);
+    let cmd = Command::from_id("browser_snapshot").expect("snapshot command");
+    let path = tmp.path().join("page.png");
+    app.run_command(cmd);
+    app.handle_paste(path.to_str().unwrap());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    crate::test_budget::await_spawned(Duration::from_secs(2), "saved PNG", || {
+        app.poll_web_preview();
+        std::fs::read(&path).is_ok_and(|bytes| bytes.starts_with(b"\x89PNG"))
+    });
+    std::fs::write(&path, b"keep").unwrap();
+    app.run_command(cmd);
+    app.handle_paste(path.to_str().unwrap());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    crate::test_budget::await_spawned(Duration::from_secs(2), "existing file refusal", || {
+        app.poll_web_preview();
+        app.status.contains("already exists")
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+}

@@ -1,6 +1,7 @@
 //! Dev-server preview. Croft owns the terminal, the tab and the input.
 //! Each view owns a lazily started renderer. Both pipes run off the UI thread.
 mod dialogs;
+mod tools;
 mod transport;
 use super::*;
 use crate::widgets::ports::{PortEntry, PortOrigin};
@@ -94,6 +95,8 @@ enum Update {
     Page(Value),
     Question(Value),
     Selection(String),
+    Console(Value),
+    Snapshot(u64, Option<Vec<u8>>),
     Failed(String),
 }
 
@@ -112,6 +115,7 @@ pub(super) struct WebPreview {
     question: Option<u64>,
     pending_question: Option<Value>,
     selection: String,
+    tools: tools::Tools,
     tx: Option<Transport>,
     rx: mpsc::Receiver<Update>,
 }
@@ -175,7 +179,7 @@ fn shortcut(key: KeyEvent) -> Option<Action> {
 }
 
 pub(super) fn is_browser_shortcut(key: KeyEvent) -> bool {
-    shortcut(key).is_some()
+    shortcut(key).is_some() || (key.code == KeyCode::F(12) && key.modifiers.is_empty())
 }
 
 impl App {
@@ -367,6 +371,7 @@ impl App {
             } else {
                 "hidden"
             };
+            changed |= p.tools.poll(&mut self.status);
             changed |= p.poll(tab, activity, &mut self.status);
             if let Some(question) = p.pending_question.take() {
                 questions.push((p.tab_id, question));
@@ -380,6 +385,10 @@ impl App {
     }
 
     pub(super) fn web_preview_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::F(12) && key.modifiers.is_empty() {
+            self.inspect_browser();
+            return;
+        }
         if key.code == KeyCode::Esc {
             self.focus_editor_group(true);
             return;
@@ -633,6 +642,15 @@ impl WebPreview {
                     self.pending_question = Some(event);
                     return true;
                 }
+                Ok(Update::Snapshot(id, png)) => {
+                    self.tools.captured(id, png, status);
+                    changed = true;
+                    continue;
+                }
+                Ok(Update::Console(event)) => {
+                    self.tools.log(event);
+                    continue;
+                }
                 Ok(Update::Selection(text)) => {
                     self.selection = text;
                     continue;
@@ -713,6 +731,7 @@ impl WebPreview {
             overloaded: false,
             dragging: false,
             selection: String::new(),
+            tools: tools::Tools::default(),
             question: None,
             pending_question: None,
             tx: Some(tx),
