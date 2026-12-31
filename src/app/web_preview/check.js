@@ -1,4 +1,4 @@
-async function checkPage(options) {
+async function checkPage(options, writeMessage) {
     "use strict";
     const { origin, marker, steps, timeout } = options;
     // Runs in the selected app. This is a DOM smoke test, not a sandbox.
@@ -6,7 +6,9 @@ async function checkPage(options) {
     const delay = ms => new Promise(done => setTimeout(done, ms));
     const deadline = performance.now() + timeout;
     const samePage = () => location.origin === origin && !location.username && !location.password;
-    const compact = (s, n) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+    // A cut through a surrogate pair would produce invalid Unicode in the report.
+    const compact = (s, n) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n)
+        .replace(/[\uD800-\uDFFF]/gu, "");
     const visible = el => {
         const box = el.getBoundingClientRect();
         const style = getComputedStyle(el);
@@ -125,5 +127,5 @@ async function checkPage(options) {
         report.ok = false;
         report.error = error || "Could not inspect the page";
     }
-    send(marker + JSON.stringify(report));
+    writeMessage(send, marker, JSON.stringify(report));
 }

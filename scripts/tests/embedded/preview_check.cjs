@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const filename = path.resolve(__dirname, '../../../src/app/web_preview/check.js');
 const runner = fs.readFileSync(filename, 'utf8');
+const sender = path.resolve(path.dirname(filename), 'messages.js');
+const writeMessage = vm.runInNewContext('(' + fs.readFileSync(sender, 'utf8') + ')', {}, {filename:sender});
 
 test('the embedded runner declares a callable entry point and does nothing until invoked', () => {
   const context = {};
@@ -58,7 +60,7 @@ function page() {
       return elements[q] ? [elements[q]] : [];
     }
   };
-  const reports = [];
+  const lines = [];
   const context = {
     document, location, URL, Event, HTMLInputElement:Element, HTMLTextAreaElement:Element,
     innerWidth:800, innerHeight:600, getComputedStyle:()=>({visibility:'visible',opacity:'1'}),
@@ -67,14 +69,23 @@ function page() {
       getEntriesByType:()=>[{name:'/data?q=SECRET',duration:23},{name:'https://outside.invalid/test',duration:7}]
     },
     now:0, setTimeout(done,n){ context.now+=n; done(); },
-    console:{info:s=>reports.push(JSON.parse(s.slice('sample:'.length)))}
+    console:{info:s=>lines.push(s)}
   };
   const run = vm.runInNewContext('(' + runner + ')',context,{filename});
   async function check(steps,timeout=4000){
-    await run({origin:'http://localhost:9010', marker:'sample:', steps, timeout});
-    return reports.shift();
+    const start = lines.length;
+    await run({origin:'http://localhost:9010', marker:'sample:', steps, timeout}, writeMessage);
+    const sent = lines.slice(start);
+    if (!sent.length) return;
+    const output = sent.map((line, i) => {
+      let prefix = 'sample:';
+      if (sent.length > 1) prefix += (i === sent.length - 1 ? '=' : '+') + i + ':';
+      assert.ok(line.startsWith(prefix));
+      return line.slice(prefix.length);
+    });
+    return JSON.parse(output.join(''));
   }
-  return {check, context, elements};
+  return {check, context, elements, lines};
 }
 
 test('steps produce a bounded visual report without values or query strings', async () => {
@@ -134,4 +145,25 @@ test('a changed origin cancels actions and a failed report cannot look successfu
   context.location.href='https://outside.invalid/';
   assert.equal(await check([{action:'click',selector:'add'}]),undefined);
   assert.equal(elements.add.checked,false);
+});
+
+test('large reports cross the console in order without splitting Unicode characters', async () => {
+  const {check, context, lines} = page();
+  const text = 'x🌙'.repeat(1100);
+  context.document.body.innerText = text;
+  assert.equal((await check([])).text, text);
+  assert.ok(lines.length > 1);
+  for (const line of lines) {
+    assert.ok(line.length <= 1024, 'TGK truncates long console entries');
+    assert.equal(Buffer.from(line).toString(), line);
+  }
+});
+
+test('report field limits never leave an unpaired surrogate in JSON', async () => {
+  const {check, context} = page();
+  context.document.title = 'A'.repeat(255) + '🌙';
+  context.document.body.innerText = 'x'.repeat(4095) + '🌙';
+  const report = await check([]);
+  assert.equal(report.title, 'A'.repeat(255));
+  assert.equal(report.text, 'x'.repeat(4095));
 });

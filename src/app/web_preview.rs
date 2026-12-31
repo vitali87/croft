@@ -4,6 +4,7 @@ mod artifacts;
 pub(super) mod check;
 mod dialogs;
 mod documents;
+mod messages;
 mod plot;
 mod storybook;
 mod tools;

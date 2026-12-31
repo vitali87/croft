@@ -2962,6 +2962,15 @@ for raw in sys.stdin:
         say('console',level='warn',text='example warning')
         say('console',level='info',text='croft-check-wrong:'+json.dumps({'ok':True}))
         if mode=='silent': continue
+        if mode.startswith('parts-'):
+            size=40000 if mode=='parts-big' else 1500
+            report=json.dumps(dict(ok=True,text='x🌙'*size,completed=3),ensure_ascii=False)
+            parts=[report[i:i+480] for i in range(0,len(report),480)]
+            for i,part in enumerate(parts):
+                if i==1 and mode=='parts-missing': continue
+                tag='=' if i==len(parts)-1 else '+'
+                say('console',level='info',text=marker+tag+str(i)+':'+part)
+            continue
         failed=mode in ('fail','failed-and-bad')
         say('console',level='info',text=marker+json.dumps(dict(ok=not failed,title='Test app',text='Done',completed=3,error='assertion failed' if failed else None)))
     if obj.get('op')=='snapshot':
@@ -3156,5 +3165,37 @@ fn preview_check_preserves_the_result_when_snapshot_capture_fails() {
         );
         assert!(report["screenshot"].is_null());
         assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn preview_check_preserves_long_unicode_reports_across_console_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tg = check_renderer(tmp.path(), "parts-ok");
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["preview", "check", "http://127.0.0.1:4831/"])
+        .env("CROFT_TG", &tg)
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["text"], "x🌙".repeat(1500));
+    assert_eq!(report["console"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn preview_check_rejects_missing_or_unbounded_console_parts() {
+    for (mode, reason) in [("parts-missing", "sequence"), ("parts-big", "too large")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args(["preview", "check", "http://127.0.0.1:4831/"])
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        assert!(out.get_output().stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains(reason), "{mode} {stderr}");
     }
 }

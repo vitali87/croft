@@ -1,6 +1,6 @@
 //! One trusted local page, one bounded set of DOM actions and one report.
 //! The page never selects a file, a host command or a second navigation.
-use super::{Transport, Update, transport};
+use super::{Transport, Update, messages, transport};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -112,6 +112,7 @@ pub(crate) fn run(
         rx,
         deadline: Instant::now() + Duration::from_secs(timeout.into()),
         marker: format!("croft-check-{}:", crate::paths::random_hex_nonce()),
+        report: messages::Message::default(),
         console: Vec::new(),
     }
     .drive(&steps, screenshot, cols, rows);
@@ -134,6 +135,7 @@ struct Driver {
     rx: mpsc::Receiver<Update>,
     deadline: Instant,
     marker: String,
+    report: messages::Message,
     console: Vec<Value>,
 }
 
@@ -155,7 +157,11 @@ impl Driver {
             "marker":self.marker, "timeout":budget.saturating_sub(400)});
         // Only serialized data enters the fixed runner. The CLI never accepts
         // raw browser requests, code, or a javascript: address.
-        let js = format!("void ({})({data})", include_str!("check.js"));
+        let js = format!(
+            "void ({})({data},{})",
+            include_str!("check.js"),
+            messages::SENDER
+        );
         let encoded = url::form_urlencoded::byte_serialize(js.as_bytes())
             .collect::<String>()
             .replace('+', "%20");
@@ -167,10 +173,12 @@ impl Driver {
 
     fn message(&mut self, event: Value) -> Result<Option<Value>> {
         let text = event["text"].as_str().unwrap_or_default();
-        if let Some(payload) = text.strip_prefix(&self.marker) {
-            ensure!(payload.len() <= 128 * 1024, "Preview report is too large");
+        if let Some(part) = text.strip_prefix(&self.marker) {
+            let Some(payload) = self.report.push(part, 128 * 1024)? else {
+                return Ok(None);
+            };
             let mut report: Value =
-                serde_json::from_str(payload).context("Invalid preview report")?;
+                serde_json::from_str(&payload).context("Invalid preview report")?;
             ensure!(
                 report["ok"].is_boolean() && report["completed"].is_u64(),
                 "Invalid preview result"
