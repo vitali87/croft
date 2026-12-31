@@ -21,9 +21,13 @@ void (async () => {
       const scale = factor => {
         zoom = Math.min(8, Math.max(0.25, factor));
         graph.style.maxWidth = 'none';
-        graph.style.width = Math.round(100 * zoom) + '%';
+        const box = graph.viewBox.baseVal;
+        const width = Math.min(pane.clientWidth, 0.7 * innerHeight * box.width / box.height);
+        graph.style.width = Math.round(width * zoom) + 'px';
         graph.style.height = 'auto';
       };
+      scale(1);
+      addEventListener('resize', () => scale(zoom));
       const button = (label, onClick) => {
         const b = document.createElement('button');
         b.type = 'button';

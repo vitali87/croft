@@ -9,11 +9,11 @@ test('a failed fence preserves its source and the next diagram pans and zooms', 
   const blocks = ['broken', 'flowchart TD\n a-->b'].map(textContent => ({
     textContent, parentElement: {hidden:false, before(el) {wrappers.push(el);}}
   }));
-  const svg = {style:{}};
+  const svg = {style:{},viewBox:{baseVal:{width:400,height:800}}};
   const document = {
     querySelectorAll: () => blocks,
     createElement: () => ({
-      children:[], append(...nodes) { this.children.push(...nodes); },
+      clientWidth:400,children:[], append(...nodes) { this.children.push(...nodes); },
       querySelector(selector) {assert.equal(selector,'svg');return svg;},
       setPointerCapture(id) {this.pointer = id;},
       scrollTo(x,y) {this.scrollLeft=x;this.scrollTop=y;}
@@ -27,18 +27,22 @@ test('a failed fence preserves its source and the next diagram pans and zooms', 
       return {svg:'<svg></svg>'};
     },
   };
+  let resize;
+  const addEventListener = (name, fn) => { assert.equal(name, 'resize'); resize = fn; };
   const filename=path.resolve('src/app/web_preview/documents/diagrams.js');
-  vm.runInNewContext(fs.readFileSync(filename,'utf8'),{document,mermaid},{filename});
+  vm.runInNewContext(fs.readFileSync(filename,'utf8'),{document,mermaid,innerHeight:500,addEventListener},{filename});
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(wrappers[0].textContent,'Mermaid: invalid graph');
   assert.equal(blocks[0].parentElement.hidden,false);
   const [toolbar,pane] = wrappers[1].children;
   assert.equal(blocks[1].parentElement.hidden,true);
   const [shrink, enlarge, fit, source] = toolbar.children;
+  assert.equal(svg.style.width, '175px');
   enlarge.onclick();
-  assert.equal(svg.style.width,'125%');
+  assert.equal(svg.style.width,'219px');
+  resize();
   shrink.onclick();
-  assert.equal(svg.style.width,'100%');
+  assert.equal(svg.style.width,'175px');
   fit.onclick();
   pane.onpointerdown({button:2});
   assert.equal(pane.pointer, undefined);
