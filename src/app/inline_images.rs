@@ -1787,6 +1787,15 @@ impl App {
         let cell_h = editor_area
             .height
             .saturating_sub(tab_strip + 2 * border + header);
+        let tab_id = self.group_on_side(side).map(|group| group.tab_id);
+        let live = self
+            .web_preview
+            .as_mut()
+            .filter(|p| Some(p.tab_id) == tab_id);
+        let is_live = live.is_some();
+        if let Some(preview) = live {
+            preview.place(Rect::new(cell_x, cell_y, cell_w, cell_h));
+        }
         let desired = EditorImageLayout {
             cell_x,
             cell_y,
@@ -1824,7 +1833,15 @@ impl App {
         if self.overlays.editor[side].layout_matches(&desired) {
             return;
         }
-        self.overlays.editor[side].request_clear_if_displayed();
+        // A new web frame replaces the same placement. Clearing every image
+        // in the workspace on every animation frame makes the UI blink.
+        if !is_live
+            || !self.overlays.editor[side].layout().is_some_and(|old| {
+                (old.cell_x, old.cell_y, old.cell_w, old.cell_h) == (cell_x, cell_y, cell_w, cell_h)
+            })
+        {
+            self.overlays.editor[side].request_clear_if_displayed();
+        }
         let canvas_w = cell_w as u32 * cw_px;
         let canvas_h = cell_h as u32 * ch_px;
         let bg = self.theme_bg_pixel();
@@ -1832,30 +1849,38 @@ impl App {
         // and the layout key above used, so all three always describe one
         // group; the borrow ends at the last use inside the bake, before we
         // store into the slot.
-        let baked = {
+        let raw = {
             let Some(image) = self.group_on_side(side).and_then(|g| g.image.as_ref()) else {
                 return;
             };
-            crate::iterm2_inline::fit_image_auto(&image.bytes, canvas_w, canvas_h, bg)
+            // TGK already sized the PNG in cells. A second decode, resize
+            // and encode would block typing and skew pointer coordinates.
+            let fitted;
+            let png = if is_live {
+                (!image.bytes.is_empty()).then_some(image.bytes.as_slice())
+            } else {
+                fitted = crate::iterm2_inline::fit_image_auto(&image.bytes, canvas_w, canvas_h, bg);
+                fitted.as_deref().ok()
+            };
+            png.and_then(|png| {
+                crate::iterm2_inline::build_inline_image_z(
+                    self.inline_protocol,
+                    png,
+                    cell_w,
+                    cell_h,
+                    false,
+                    crate::iterm2_inline::KITTY_ID_EDITOR_BASE + side as u32,
+                    // Below text and below non-default background cells, so a
+                    // right-click menu or any other opaque popup paints fully on
+                    // top. The preview still shows: on Kitty the editor widget
+                    // keeps its canvas at the DEFAULT bg (`image_canvas_bg`),
+                    // which this z stays above — an explicit canvas fill would
+                    // paint over the picture. Same placement the sidebar
+                    // illustrations use.
+                    crate::iterm2_inline::KITTY_Z_BELOW_TEXT_AND_BG,
+                )
+            })
         };
-        let raw = baked.ok().and_then(|baked| {
-            crate::iterm2_inline::build_inline_image_z(
-                self.inline_protocol,
-                &baked,
-                cell_w,
-                cell_h,
-                false,
-                crate::iterm2_inline::KITTY_ID_EDITOR_BASE + side as u32,
-                // Below text and below non-default background cells, so a
-                // right-click menu or any other opaque popup paints fully on
-                // top. The preview still shows: on Kitty the editor widget
-                // keeps its canvas at the DEFAULT bg (`image_canvas_bg`),
-                // which this z stays above — an explicit canvas fill would
-                // paint over the picture. Same placement the sidebar
-                // illustrations use.
-                crate::iterm2_inline::KITTY_Z_BELOW_TEXT_AND_BG,
-            )
-        });
         match raw {
             Some(raw) => {
                 let osc = self.wrap_for_terminal(raw);
@@ -2695,7 +2720,16 @@ impl App {
     /// raster image occupies `image_rect` (aligned to the editor's text rows).
     pub(super) fn carve_minimap(&mut self, editor_area: Rect) -> Option<(Rect, Rect, Rect)> {
         self.minimap.room = editor_area.width >= MINIMAP_WIDTH_CELLS + MINIMAP_MIN_EDITOR_WIDTH;
-        if !self.minimap.visible || !self.minimap.room {
+        // A live page has no source minimap. Reserving the strip on focus
+        // changes its width halfway through the click that focused it.
+        if !self.minimap.visible
+            || !self.minimap.room
+            || self
+                .editor
+                .image
+                .as_ref()
+                .is_some_and(|image| image.live_header.is_some())
+        {
             return None;
         }
         let w = MINIMAP_WIDTH_CELLS;

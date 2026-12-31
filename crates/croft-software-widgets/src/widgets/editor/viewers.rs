@@ -71,6 +71,9 @@ pub(super) const IMAGE_EXTENSIONS: &[&str] = &[
 pub struct ImageView {
     pub bytes: Vec<u8>,
     pub format_label: String,
+    /// A live view already renders at the size of its cells. Its header
+    /// describes the page and its controls instead of a file on disk.
+    pub live_header: Option<String>,
     pub pixel_w: u32,
     pub pixel_h: u32,
     /// The drawing's own size, as the header shows it, when the raster is a
@@ -275,7 +278,9 @@ pub(super) fn render_image_placeholder(
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| String::from("(unnamed image)"));
-    let header = if let Some(pdf) = image.pdf.as_ref() {
+    let header = if let Some(header) = &image.live_header {
+        format!(" {header} ")
+    } else if let Some(pdf) = image.pdf.as_ref() {
         let page_label = match pdf.page_count {
             Some(total) => format!("page {} / {}", pdf.current_page, total),
             None => format!("page {}", pdf.current_page),
@@ -1313,6 +1318,7 @@ impl Editor {
         self.image = Some(ImageView {
             bytes,
             format_label,
+            live_header: None,
             pixel_w,
             pixel_h,
             natural_size: None,
@@ -1322,6 +1328,27 @@ impl Editor {
         });
         self.status = format!("Opened image {}", path.display());
         Ok(())
+    }
+
+    /// Replace a scratch tab's frame without touching the filesystem or undo history.
+    pub fn show_live_frame(
+        &mut self,
+        header: String,
+        bytes: Vec<u8>,
+        (pixel_w, pixel_h): (u32, u32),
+    ) {
+        debug_assert!(self.scratch);
+        self.image = Some(ImageView {
+            byte_size: bytes.len() as u64,
+            bytes,
+            format_label: "PNG".into(),
+            live_header: Some(header),
+            pixel_w,
+            pixel_h,
+            natural_size: None,
+            generation: next_image_generation(),
+            pdf: None,
+        });
     }
 
     pub(super) fn open_sheet(&mut self, path: &Path) -> Result<()> {
@@ -1609,6 +1636,7 @@ impl Editor {
         self.image = Some(ImageView {
             bytes: png,
             format_label: String::from("SVG"),
+            live_header: None,
             pixel_w,
             pixel_h,
             natural_size: Some(match natural {
@@ -1700,6 +1728,7 @@ impl Editor {
         self.image = Some(ImageView {
             bytes: Vec::new(),
             format_label: String::from("PDF"),
+            live_header: None,
             pixel_w: 0,
             pixel_h: 0,
             natural_size: None,

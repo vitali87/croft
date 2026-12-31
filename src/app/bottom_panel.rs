@@ -21,6 +21,7 @@ pub(super) enum PortToastAction {
     ForwardAndOpen,
     ForwardOnly,
     Open,
+    Preview,
     Dismiss,
 }
 
@@ -1918,6 +1919,7 @@ impl App {
         } else {
             vec![
                 (" Open ".to_string(), PortToastAction::Open),
+                (" Preview in split ".to_string(), PortToastAction::Preview),
                 (" \u{2715} ".to_string(), PortToastAction::Dismiss),
             ]
         };
@@ -2129,7 +2131,7 @@ impl App {
     }
 
     /// Keys while the PORTS tab owns the panel pane. `⏎` opens (forwarding first
-    /// on a remote port), `f` forwards without opening, `c` copies the address,
+    /// on a remote port), `p` previews a local server, `f` forwards without opening, `c` copies the address,
     /// `x` stops watching (and tears the tunnel down), `r` requests an
     /// immediate socket scan.
     pub(super) fn handle_ports_key(&mut self, key: KeyEvent) {
@@ -2145,6 +2147,7 @@ impl App {
             KeyCode::Down => self.ports.move_selection(1),
             KeyCode::Esc => self.focus_pane(Pane::Editor),
             KeyCode::Enter => self.ports_open_selected(),
+            KeyCode::Char('p') if key.modifiers.is_empty() => self.preview_selected_port(),
             KeyCode::Char('f') => self.ports_forward_selected(),
             KeyCode::Char('c') => self.ports_copy_selected(),
             KeyCode::Char('x') => self.ports_stop_selected(),
@@ -2248,6 +2251,7 @@ impl App {
             let unchanged = complete && self.port_poll_previous.as_ref() == Some(&poll);
             self.port_poll_cadence.completed(unchanged);
             if complete {
+                changed |= self.follow_preview_restart(&poll);
                 self.port_poll_previous = Some(poll.clone());
             }
             for hit in poll.hits {
@@ -2279,6 +2283,7 @@ impl App {
             self.port_poll_cadence.started(now);
             if !self.port_poll_pids.is_empty() {
                 let pids = self.port_poll_pids.clone();
+                let track_preview = self.web_preview.is_some() && !self.session.is_remote;
                 // A poll that cannot start is tried again on the next
                 // cadence tick.
                 let job =
@@ -2288,11 +2293,17 @@ impl App {
                         // the unscoped one says what is still UP, which the subtree
                         // cannot answer for a port nobody in it owns.
                         let mut hits: Vec<crate::port_detect::PortHit> = Vec::new();
+                        let mut preview_servers = Vec::new();
                         let mut scoped_complete = true;
                         for pid in pids {
                             let (scoped_hits, complete) = crate::port_detect::poll_listeners(pid);
                             scoped_complete &= complete;
                             for hit in scoped_hits {
+                                if track_preview
+                                    && let Some(server) = web_preview::Server::observe(pid, &hit)
+                                {
+                                    preview_servers.push(server);
+                                }
                                 if !hits.iter().any(|h| h.port == hit.port) {
                                     hits.push(hit);
                                 }
@@ -2302,6 +2313,7 @@ impl App {
                         PortPoll {
                             scoped_complete,
                             hits,
+                            preview_servers,
                             listening,
                         }
                     });

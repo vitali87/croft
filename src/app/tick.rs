@@ -158,6 +158,7 @@ fn tick_agents_and_collaborators(app: &mut App) -> bool {
     let kernel_changed = app.poll_notebook_kernels();
     let python_changed = app.poll_python_interpreters();
     let ports_changed = app.drain_ports_and_poll();
+    let preview_changed = app.poll_web_preview();
     let session_presence_changed = app.poll_session_presence();
     let session_typing_changed = app.poll_session_typing();
     let collab_changed = app.poll_collab();
@@ -165,6 +166,7 @@ fn tick_agents_and_collaborators(app: &mut App) -> bool {
     kernel_changed
         || python_changed
         || ports_changed
+        || preview_changed
         || session_presence_changed
         || session_typing_changed
         || collab_changed

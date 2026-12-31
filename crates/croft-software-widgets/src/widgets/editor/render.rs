@@ -2422,7 +2422,13 @@ impl Editor {
     /// or `None` if the cursor is outside the visible viewport. Used by
     /// `App::render` to position the host terminal's hardware caret.
     pub fn cursor_screen_pos(&self) -> Option<(u16, u16)> {
-        if self.last_inner.height == 0 {
+        // Live pages paint their own caret, including in text input fields.
+        if self.last_inner.height == 0
+            || self
+                .image
+                .as_ref()
+                .is_some_and(|image| image.live_header.is_some())
+        {
             return None;
         }
         // A focused comment-box reply field owns the caret: showing it in

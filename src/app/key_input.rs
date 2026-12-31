@@ -1410,6 +1410,10 @@ impl App {
             && matches!(self.bottom_panel_tab, BottomPanelTab::Terminal)
             && self.debug.sessions.is_empty()
             && key.modifiers.is_empty();
+        if key.code == KeyCode::F(5) && key.modifiers.is_empty() && self.web_preview_focused() {
+            self.web_preview_key(key);
+            return Ok(());
+        }
         if matches!(key.code, KeyCode::F(5)) && !terminal_owns_fkeys {
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             let cmd = key.modifiers.contains(KeyModifiers::SUPER)

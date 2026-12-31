@@ -77,6 +77,7 @@ mod vim_marks;
 mod vim_ops;
 mod vim_repeat;
 mod wanted_viewers;
+mod web_preview;
 mod welcome;
 mod welcome_screen;
 mod workbench;
@@ -2741,6 +2742,8 @@ pub struct App {
     /// terminal output scrape and the periodic socket poll. Rendered into the
     /// panel content when its tab is active.
     ports: crate::widgets::ports::PortsPanel,
+    /// The optional renderer belongs to one scratch tab, even if the tab moves.
+    web_preview: Option<web_preview::WebPreview>,
     /// The CAPTURES view: output lines collected by `capture` triggers
     /// (iTerm2's Capture Output); Enter / click jumps back to the line.
     pub captures: crate::widgets::captures::CapturesPanel,
@@ -3809,6 +3812,7 @@ pub struct MinimapLayout {
 struct PortPoll {
     scoped_complete: bool,
     hits: Vec<crate::port_detect::PortHit>,
+    preview_servers: Vec<web_preview::Server>,
     listening: Option<std::collections::HashSet<u16>>,
 }
 
@@ -4649,6 +4653,7 @@ impl App {
             problems: crate::widgets::problems::ProblemsPanel::new(),
             output: crate::widgets::output::OutputPanel::new(),
             ports: crate::widgets::ports::PortsPanel::new(),
+            web_preview: None,
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
             port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),

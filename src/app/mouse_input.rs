@@ -1859,6 +1859,9 @@ impl App {
             self.focus_pane(Pane::Editor);
             self.sync_run_debug_if_file_changed();
         }
+        if self.web_preview.is_some() && !self.popup_open() && self.web_preview_mouse(m) {
+            return;
+        }
 
         // Hit-test the side panel against the ACTIVE widget's last_area
         // rather than always against `self.tree.last_area`. The tree is

@@ -1389,7 +1389,7 @@ impl App {
                 .connect_dialog
                 .as_ref()
                 .is_some_and(|d| d.input_is_secret())
-            || (self.focus == Pane::Terminal && !self.popup_open())
+            || ((self.focus == Pane::Terminal || self.web_preview_focused()) && !self.popup_open())
     }
 
     /// Screencast Mode's keys, over everything else, in the workspace above
