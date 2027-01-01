@@ -385,6 +385,7 @@ fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
         KeyCode::Char('q') if cmd_held => vec![Command::GoToLastEditLocation],
         KeyCode::Char('q') if shifted && plain => vec![Command::SessionDetach],
         KeyCode::Char('q') if plain => vec![Command::AskNavigator],
+        KeyCode::Char('y') if shifted && plain => vec![Command::CodeqlRunVariantPack],
         KeyCode::Char('y') if plain => vec![Command::YieldToNavigator],
         KeyCode::Char('\\' | '|') if shifted => vec![Command::SplitEditorInGroup],
         KeyCode::Char('\\') if plain => vec![Command::SplitEditorUp],

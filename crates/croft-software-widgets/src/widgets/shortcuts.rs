@@ -1055,6 +1055,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
         title: "Editor: code navigation",
         entries: &[
             ShortcutEntry {
+                keys: "Cmd/Ctrl+K Shift+Y",
+                description: "CodeQL: run a variant analysis with a published pack",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+K Shift+V",
                 description: "Open the symbol at the caret in its own tab: it shows only that function or class and follows it as the file changes",
                 handler: "",

@@ -2471,6 +2471,7 @@ impl App {
             Cmd::CodeqlOpenVariantConfig => self.open_codeql_variant_config(),
             Cmd::CodeqlOpenVariantOnGithub => self.open_codeql_variant_on_github(),
             Cmd::CodeqlRunVariantAnalysis => self.run_codeql_variant_analysis(),
+            Cmd::CodeqlRunVariantPack => self.prompt_run_codeql_variant_pack(),
             Cmd::CodeqlExportVariantResults => {
                 self.prompt_export_codeql_variant_results(self.codeql.selected_variant_run())
             }

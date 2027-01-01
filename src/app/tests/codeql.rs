@@ -5014,6 +5014,144 @@ echo '{{"id": 4242, "actions_workflow_run_id": 99, "skipped_repositories": {{"no
     });
 }
 
+/// #578: "CodeQL: Run Variant Analysis with Published Pack" downloads the pack,
+/// posts its alert queries to the controller, and names the run after the pack.
+#[test]
+fn codeql_run_variant_analysis_with_a_published_pack_posts_its_alert_queries() {
+    use crate::codeql_submit::load_submitted;
+    use crate::codeql_variant::{Item, VariantConfig};
+    use crate::widgets::command_palette::Command;
+    use base64::Engine;
+
+    with_codeql_env(|_home, tmp| {
+        let pack = tmp.join("packages/codeql/python-queries/1.8.11");
+        std::fs::create_dir_all(pack.join("Security")).unwrap();
+        std::fs::write(
+            pack.join("qlpack.yml"),
+            "name: codeql/python-queries\nextractor: python\n",
+        )
+        .unwrap();
+        for (name, kind) in [
+            ("Security/Inject.ql", "path-problem"),
+            ("Lines.ql", "metric"),
+        ] {
+            std::fs::write(pack.join(name), format!("/**\n * @kind {kind}\n */")).unwrap();
+        }
+        let queries =
+            serde_json::to_string(&[pack.join("Security/Inject.ql"), pack.join("Lines.ql")])
+                .unwrap();
+        let log = tmp.join("log");
+        let codeql = write_script(
+            tmp,
+            "codeql",
+            &format!(
+                r#"#!/bin/sh
+echo "codeql $*" >> '{log}'
+case "$1 $2 $3" in
+  "pack download acme/missing") echo "A fatal error occurred: no such pack" >&2; exit 2 ;;
+  "resolve queries"*) echo '{queries}' ;;
+  "pack bundle"*) cp "$5/qlpack.yml" "${{3#--output=}}" ;;
+esac
+"#,
+                log = log.display()
+            ),
+        );
+        let body = tmp.join("body.json");
+        let gh = write_script(
+            tmp,
+            "gh",
+            &format!(
+                r#"#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --input ] && cp "$2" '{}'; shift; done
+echo '{{"id": 7}}'
+"#,
+                body.display()
+            ),
+        );
+        std::fs::create_dir(tmp.join("ws")).unwrap();
+        let mut app = codeql_app(tmp.join("ws"));
+        app.gh_program = gh;
+        app.set_codeql_program(codeql);
+        let run = |app: &mut App, reference: &str| {
+            app.run_command(Command::CodeqlRunVariantPack);
+            app.input_prompt.as_mut().expect("which pack").value = String::from(reference);
+            app.submit_input_prompt();
+        };
+
+        run(&mut app, "python-queries");
+        assert!(
+            app.status.ends_with("is not a pack: write scope/name"),
+            "{}",
+            app.status
+        );
+        run(&mut app, "codeql/python-queries");
+        assert!(
+            app.status.contains("controller repository"),
+            "{}",
+            app.status
+        );
+
+        let mut config = VariantConfig::default();
+        config.set_controller("me/ctl").unwrap();
+        config.add_repo(None, "a/b").unwrap();
+        config.select(Item::Repo(None, 0)).unwrap();
+        config.save(&App::codeql_variant_path()).unwrap();
+
+        run(&mut app, "acme/missing");
+        wait_until(20, 10, "a pack that is not there", || {
+            app.drain_codeql_variant_submit()
+        });
+        assert!(
+            app.status.contains("downloading the pack failed"),
+            "{}",
+            app.status
+        );
+        assert!(load_submitted(&App::codeql_variant_runs_path()).is_empty());
+
+        app.codeql.language = crate::codeql_db::LANGUAGE_IDS
+            .iter()
+            .position(|l| *l == "python");
+        for code in ['Y', 'y'] {
+            assert!(app.handle_cmd_k_chord(key(KeyCode::Char(code), KeyModifiers::SHIFT)));
+            let offered = app.input_prompt.take().expect("the prompt").value;
+            assert_eq!(offered, "codeql/python-queries", "{code}");
+        }
+        run(&mut app, "codeql/python-queries@1.8.11:Security");
+        assert_eq!(
+            app.status,
+            "Submitting codeql/python-queries@1.8.11:Security as a variant analysis against a/b\u{2026}"
+        );
+        wait_until(20, 10, "variant submission", || {
+            app.drain_codeql_variant_submit()
+        });
+        assert_eq!(
+            app.status,
+            "Variant analysis 7 of codeql/python-queries@1.8.11:Security submitted: https://github.com/me/ctl/actions"
+        );
+        assert_eq!(
+            app.codeql.variant_runs,
+            ["codeql/python-queries@1.8.11:Security \u{b7} submitted"]
+        );
+        let asked = std::fs::read_to_string(&log).unwrap();
+        for call in [
+            "codeql pack download codeql/python-queries@1.8.11\n",
+            "codeql resolve queries --format=json codeql/python-queries@1.8.11:Security\n",
+        ] {
+            assert!(asked.contains(call), "{asked}");
+        }
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&body).unwrap()).unwrap();
+        assert_eq!(sent["language"], "python");
+        let bundled = base64::engine::general_purpose::STANDARD
+            .decode(sent["query_pack"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(bundled).unwrap(),
+            "name: codeql/python-queries\nextractor: python\ndefaultSuite:\n  - query: \"Security/Inject.ql\"\n"
+        );
+    });
+}
+
 /// #578: Variant analysis results download each repository's artifact once,
 /// merge SARIF alerts and decoded CSV tables, open cross-repo findings on
 /// GitHub, reuse downloads on reopen, and export to Markdown folders or gists.

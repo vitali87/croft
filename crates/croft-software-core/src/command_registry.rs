@@ -1757,6 +1757,12 @@ commands! {
         hint: "",
         group: CodeQl,
     }
+    CodeqlRunVariantPack {
+        id: "codeql_run_variant_analysis_published_pack",
+        title: "CodeQL: Run Variant Analysis with Published Pack",
+        hint: "Cmd+K Shift+Y",
+        group: CodeQl,
+    }
     CodeqlOpenVariantResults {
         id: "codeql_open_variant_analysis_results",
         title: "CodeQL: Open Variant Analysis Results",

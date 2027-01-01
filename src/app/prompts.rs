@@ -595,6 +595,10 @@ impl App {
                 self.close_input_prompt();
                 self.run_codeql_published_pack(&value);
             }
+            InputPurpose::CodeqlRunVariantPack => {
+                self.close_input_prompt();
+                self.run_codeql_variant_pack(&value);
+            }
             InputPurpose::CodeqlExportVariantResults { index } => {
                 self.close_input_prompt();
                 self.start_export_codeql_variant_results(index, &value);
