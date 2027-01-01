@@ -568,7 +568,12 @@ impl App {
                     .map(|(_, tab)| tab)
             })
             .filter_map(|tab| {
-                if tab.has_non_text_view() || tab.path.is_none() {
+                // Reviewing an untrusted answer must not start a language
+                // server or pass the generated draft to an existing one.
+                if tab.has_non_text_view()
+                    || tab.path.is_none()
+                    || (tab.scratch && tab.navigator_visual.is_some())
+                {
                     return None;
                 }
                 tab_lsp_language(tab).map(|lang| (tab, lang))

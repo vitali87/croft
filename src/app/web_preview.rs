@@ -1,5 +1,6 @@
 //! Dev-server preview. Croft owns the terminal, the tab and the input.
 //! Each view owns a lazily started renderer. Both pipes run off the UI thread.
+mod artifacts;
 mod dialogs;
 mod documents;
 mod plot;
@@ -8,6 +9,7 @@ mod tools;
 mod transport;
 use super::*;
 use crate::widgets::ports::{PortEntry, PortOrigin};
+pub(super) use artifacts::Visualizations;
 use serde_json::{Value, json};
 use std::sync::{Arc, mpsc};
 use transport::Transport;
@@ -307,6 +309,26 @@ impl App {
         }
     }
 
+    fn web_tab_position(&self, matches: impl Fn(&Editor) -> bool) -> Option<(usize, usize)> {
+        (0..self.editor_layout.leaf_count()).find_map(|idx| {
+            let group = if idx == self.editor_layout.active_dfs_index() {
+                &self.editor
+            } else {
+                self.editor_layout.group_ref_at_dfs(idx)?
+            };
+            let at = group.iter_tabs().position(&matches)?;
+            Some((idx, at))
+        })
+    }
+
+    fn select_web_tab(&mut self, idx: usize, at: usize) {
+        if idx != self.editor_layout.active_dfs_index() {
+            let current = std::mem::take(&mut self.editor);
+            self.editor = self.editor_layout.refocus_to_dfs(current, idx);
+        }
+        self.editor.select(at);
+    }
+
     fn open_web_view(&mut self, source: Source) -> bool {
         if self.cell_pixel.is_none()
             || !matches!(
@@ -323,23 +345,9 @@ impl App {
             .web_previews
             .iter()
             .find(|p| source.reuse() && p.source.reuse())
-            .and_then(|p| {
-                (0..self.editor_layout.leaf_count()).find_map(|idx| {
-                    let group = if idx == self.editor_layout.active_dfs_index() {
-                        &self.editor
-                    } else {
-                        self.editor_layout.group_ref_at_dfs(idx)?
-                    };
-                    let at = group.iter_tabs().position(|e| e.tab_id == p.tab_id)?;
-                    Some((idx, at))
-                })
-            });
+            .and_then(|p| self.web_tab_position(|e| e.tab_id == p.tab_id));
         if let Some((idx, at)) = existing {
-            if idx != self.editor_layout.active_dfs_index() {
-                let current = std::mem::take(&mut self.editor);
-                self.editor = self.editor_layout.refocus_to_dfs(current, idx);
-            }
-            self.editor.select(at);
+            self.select_web_tab(idx, at);
         } else {
             let mut tab = Editor::new();
             tab.scratch = true;

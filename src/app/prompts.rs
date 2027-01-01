@@ -428,6 +428,14 @@ impl App {
                 self.close_input_prompt();
                 self.approve_preview(tab_id, revision, path, cell);
             }
+            InputPurpose::NavigatorVisualization {
+                language,
+                tab_id,
+                revision,
+                excerpt,
+            } => {
+                self.submit_visualization(language, tab_id, revision, &excerpt, &value);
+            }
             InputPurpose::Storybook => {
                 self.close_input_prompt();
                 self.list_stories(&value);
@@ -1079,6 +1087,7 @@ impl App {
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
+            ListPurpose::NavigatorVisualizations => self.choose_visualization(&row.id),
             ListPurpose::Storybook => self.open_story(&row.id),
             ListPurpose::WebMenu { id } => self.answer_page_menu(id, row.id.parse().ok()),
             ListPurpose::ServerQuestion => {

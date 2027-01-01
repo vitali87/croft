@@ -32,6 +32,8 @@ pub enum ListPurpose {
     WebMenu {
         id: u64,
     },
+    /// Visualization templates and complete code blocks in the current reply.
+    NavigatorVisualizations,
     /// Components from one user-chosen Storybook index.
     Storybook,
     /// Source Control: Review Pull Request (#365): the open PRs, `id` the

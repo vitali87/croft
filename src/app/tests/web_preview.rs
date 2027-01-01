@@ -1451,3 +1451,303 @@ fn plot_stream_keeps_a_single_frame_when_the_producer_exits_before_first_draw() 
     assert_eq!(wait_open(&mut app, tmp.path(), 1)["chart"], chart);
     assert!(!app.status.starts_with("Plot ·"), "{}", app.status);
 }
+
+fn choose_visual(app: &mut App, item: &str) {
+    let picker = app.list_picker.as_mut().expect("visualization picker");
+    picker.selected = picker
+        .rows
+        .iter()
+        .position(|row| row.label.contains(item))
+        .unwrap_or_else(|| panic!("{item}: {:?}", picker.rows));
+    app.confirm_list_picker();
+}
+
+#[test]
+fn navigator_visualizations_open_reviewable_source_and_require_consent() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("secret.js"), "NOT_FOR_THE_PREVIEW").unwrap();
+    let sample = "Documentation\n\n~~~html\n<script src=\"secret.js\"></script><button>Run</button>\n~~~\n\n~~~rust\npanic!()\n~~~\n~~~html\nincomplete";
+    let mut app = document_app(tmp.path(), "reply.md", sample);
+    preview_command(&mut app, "navigator_visualize");
+    let rows = &app.list_picker.as_ref().unwrap().rows;
+    assert_eq!(rows.iter().filter(|r| r.label.contains("HTML")).count(), 1);
+    choose_visual(&mut app, "HTML");
+    assert!(app.editor.scratch);
+    assert!(app.editor.lines.join("\n").contains("Run"));
+    assert!(!app.editor.lines.join("\n").contains("incomplete"));
+    assert!(app.input_prompt.as_ref().unwrap().confirm);
+    app.handle_input_prompt_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.web_previews.is_empty());
+    assert!(requests(tmp.path()).is_empty());
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    assert!(spec["html"].as_str().unwrap().contains("<button>Run"));
+    assert!(!spec.to_string().contains("NOT_FOR_THE_PREVIEW"));
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("reply.md")).unwrap(),
+        sample
+    );
+}
+
+#[test]
+fn navigator_visualizations_reject_unfinished_or_unrelated_code_and_render_each_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        tmp.path(),
+        "reply.md",
+        "~~~rust\n~~~html\n~~~\n~~~mermaid\nunfinished",
+    );
+    preview_chord(&mut app, 11);
+    assert!(app.list_picker.is_none());
+    assert!(app.status.contains("croft pair"), "{}", app.status);
+    let sample = "~~~mermaid\ngraph LR\nA-->B\n~~~\n~~~echarts\n{\"series\":[{\"type\":\"bar\",\"data\":[2,3]}]}\n~~~";
+    let mut app = document_app(tmp.path(), "diagram.md", sample);
+    preview_chord(&mut app, 11);
+    choose_visual(&mut app, "Mermaid");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    assert!(spec["html"].as_str().unwrap().contains("language-mermaid"));
+    let mut app = document_app(tmp.path(), "bench.md", sample);
+    preview_chord(&mut app, 11);
+    choose_visual(&mut app, "ECharts");
+    confirm_preview(&mut app);
+    assert_eq!(
+        wait_open(&mut app, tmp.path(), 2)["chart"]["series"][0]["data"],
+        serde_json::json!([2, 3])
+    );
+}
+
+#[test]
+fn navigator_visual_request_is_selection_only_read_only_and_never_runs_the_reply() {
+    if !crate::lsp::manager::is_on_path("python3") {
+        return;
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix("nav")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("pair.sock");
+    let relay = socket.clone();
+    std::thread::spawn(move || {
+        let _ = crate::collab::relay_serve(&relay);
+    });
+    crate::test_budget::await_spawned(Duration::from_secs(5), "pair relay", || {
+        crate::session::is_alive(&socket)
+    });
+    let sample = "private-before\nserver -> store\nprivate-after";
+    let mut app = document_app(dir, "demo.txt", sample);
+    let script = dir.join("reply.py");
+    let log = dir.join("request.json");
+    let provider = crate::pair::FAKE_CLAUDE.replace(
+        r#"delta("Reviewing.\n")"#,
+        r#"delta("~~~mermaid\ngraph LR\nserver-->store\n~~~\n")
+    delta("«EDIT demo.txt:0:0-0:0»\nREJECTED\n«END»\n")"#,
+    );
+    std::fs::write(&script, provider).unwrap();
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg(script).arg(&log).arg("notes");
+    app.pair.host =
+        Some(crate::pair_host::PairHost::spawn_cmd(&socket, "visual", None, cmd).unwrap());
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (1, 0),
+        head: (1, 15),
+    });
+    preview_command(&mut app, "navigator_visualize");
+    choose_visual(&mut app, "Architecture");
+    assert!(!log.exists() || std::fs::read(&log).unwrap().is_empty());
+    app.handle_input_prompt_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    crate::test_budget::await_spawned(Duration::from_secs(8), "visual response", || {
+        app.poll_pair();
+        app.status.contains("visualization ready")
+    });
+    let sent = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        sent.contains("server -> store") && sent.contains("mermaid"),
+        "{sent}"
+    );
+    assert!(!sent.contains("private-before") && !sent.contains("private-after"));
+    assert_eq!(app.editor.lines.join("\n"), sample);
+    assert!(app.web_previews.is_empty() && requests(dir).is_empty());
+    preview_chord(&mut app, 11);
+    choose_visual(&mut app, "Mermaid");
+    assert!(app.input_prompt.as_ref().unwrap().confirm);
+    assert!(app.editor.lines.join("\n").contains("server-->store"));
+    assert!(!app.editor.lines.join("\n").contains("REJECTED"));
+}
+
+#[test]
+fn navigator_visuals_forget_pending_prompts_when_the_conversation_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "demo.txt", "first provider");
+    let code = "~~~html\n<button>test</button>\n~~~";
+    assert!(app.pair.visuals.receive(code));
+    preview_chord(&mut app, 11);
+    let old = app.list_picker.as_ref().unwrap().rows[0].id.clone();
+    app.clear_navigator_notes();
+    assert!(
+        app.list_picker.is_none(),
+        "old artifacts must leave with the conversation"
+    );
+    app.choose_visualization(&old);
+    assert!(app.input_prompt.is_none());
+    assert!(app.status.contains("changed"));
+    app.choose_visualization("html");
+    assert!(app.input_prompt.is_some());
+    app.clear_navigator_notes();
+    assert!(
+        app.input_prompt.is_none(),
+        "a new provider must never inherit pending prompts"
+    );
+    app.browser_address(None);
+    app.clear_navigator_notes();
+    assert!(
+        app.input_prompt.is_some(),
+        "do not dismiss unrelated prompts"
+    );
+    assert!(requests(tmp.path()).is_empty());
+}
+
+#[test]
+fn navigator_visual_requests_reject_large_excerpts_and_changed_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "huge.md", &"x".repeat(65537));
+    app.choose_visualization("mermaid");
+    assert!(app.input_prompt.is_none());
+    assert!(app.status.contains("64 KiB"));
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 0),
+        head: (0, 65537),
+    });
+    app.choose_visualization("html");
+    assert!(app.input_prompt.is_none());
+    assert!(
+        !app.pair
+            .visuals
+            .receive(&("~~~html\n".to_string() + &"x".repeat(1024 * 1024) + "\n~~~"))
+    );
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 7),
+        head: (0, 19),
+    });
+    app.choose_visualization("echarts");
+    assert!(app.input_prompt.is_some());
+    app.editor.edit_seq += 1;
+    app.handle_input_prompt_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.input_prompt.is_none());
+    assert!(app.status.contains("Source changed"));
+    assert!(app.web_previews.is_empty() && requests(tmp.path()).is_empty());
+}
+
+#[test]
+fn navigator_visual_source_does_not_start_a_language_server_or_share_its_contents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "project.html", "<main>workspace</main>");
+    let original = app.editor.path.clone().unwrap();
+    assert!(
+        app.pair
+            .visuals
+            .receive("~~~html\n<h1>Private draft</h1>\n~~~")
+    );
+    preview_chord(&mut app, 11);
+    choose_visual(&mut app, "HTML");
+    let artifact = app.editor.path.clone().unwrap();
+    app.sync_lsp();
+    let synced = app.lsp.manager.as_ref().unwrap();
+    assert!(
+        synced.synced_text_for_test(&original).is_some(),
+        "workspace language sync"
+    );
+    assert!(
+        synced.synced_text_for_test(&artifact).is_none(),
+        "a preview scratch buffer must not auto-install or activate an HTML server"
+    );
+    assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
+}
+
+#[test]
+fn reviewing_a_reply_again_preserves_the_edited_draft_and_real_files_with_the_same_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "notes.txt", "ready");
+    assert!(app.pair.visuals.receive("~~~html\n<h1>Original</h1>\n~~~"));
+    preview_chord(&mut app, 11);
+    let id = app.list_picker.as_ref().unwrap().rows[0].id.clone();
+    app.close_list_picker();
+    let real = dir.path().join(format!("Visualization-{id}.html"));
+    std::fs::write(&real, "on disk").unwrap();
+    app.editor.open(&real).unwrap();
+    app.editor.lines[0] = "edited project file".into();
+    app.editor.edit_seq += 1;
+    let original = app.editor.tab_id;
+    app.choose_visualization(&id);
+    let draft = app.editor.tab_id;
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.editor.lines[0] = "<h1>Mine</h1>".into();
+    app.editor.edit_seq += 1;
+    app.editor.select(0);
+    preview_chord(&mut app, 11);
+    choose_visual(&mut app, "HTML");
+    assert_eq!(app.editor.tab_id, draft);
+    assert_eq!(app.editor.lines[0], "<h1>Mine</h1>");
+    assert!(app.input_prompt.is_some());
+    assert!(
+        app.editor
+            .iter_tabs()
+            .any(|t| t.tab_id == original && t.lines[0] == "edited project file")
+    );
+    assert_eq!(std::fs::read_to_string(real).unwrap(), "on disk");
+    assert!(requests(dir.path()).is_empty());
+}
+
+#[test]
+fn a_workspace_change_keeps_generated_drafts_out_of_language_sync_and_reviewable() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "file.md",
+        "~~~html\n<strong>Review</strong>\n~~~",
+    );
+    preview_chord(&mut app, 11);
+    choose_visual(&mut app, "HTML");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    let path = app.editor.path.clone().unwrap();
+    app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
+    assert_eq!(app.editor.path.as_ref(), Some(&path));
+    app.sync_lsp();
+    assert!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&path)
+            .is_none()
+    );
+    preview_command(&mut app, "preview_interactive_file");
+    assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
+    assert!(app.web_previews.is_empty() && requests(dir.path()).is_empty());
+}
+
+#[test]
+fn a_new_workspace_does_not_inherit_pending_visualization_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "file.txt",
+        "only the original provider may see this",
+    );
+    app.choose_visualization("html");
+    assert!(app.input_prompt.is_some());
+    app.change_workspace_root(next.path().to_path_buf());
+    app.settle_workspace_load();
+    assert!(
+        app.input_prompt.is_none(),
+        "an unsent excerpt must not cross workspaces"
+    );
+    assert!(app.web_previews.is_empty());
+}

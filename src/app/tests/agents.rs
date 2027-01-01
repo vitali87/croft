@@ -692,6 +692,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         proactive_scanned,
         spawn_override,
         thinking: _,
+        visuals: _,
     } = &app.pair;
     assert!(host.is_none());
     assert!(models_rx.is_none());

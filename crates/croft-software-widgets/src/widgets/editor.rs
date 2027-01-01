@@ -816,6 +816,9 @@ pub struct Editor {
     /// its label (#951). No save writes it: written, the label became a
     /// junk file in croft's working directory. Save As gives it a path.
     pub scratch: bool,
+    /// The originating Navigator block while this tab is a generated draft.
+    /// Tabs can outlive both the conversation and its workspace root.
+    pub navigator_visual: Option<u64>,
     /// The selection Add Selection to Next Find Match last made from the
     /// word at the caret (#1558). While the primary selection is that one,
     /// further matches are whole words, as in VS Code; a selection made by
@@ -1429,6 +1432,7 @@ impl Editor {
             preview: false,
             untitled: None,
             scratch: false,
+            navigator_visual: None,
             occurrence_word_sel: None,
             pinned: false,
             undo_stack: Vec::new(),

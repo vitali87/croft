@@ -934,6 +934,28 @@ npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-
     plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
 
+### Navigator visualizations
+
+Select code, measurements or prose and choose **Navigator: Visualize Selection or Reply**
+(`Cmd+K` `F11` or `Ctrl+K` `F11`). With [Pair](MULTIPLAYER.md) active, choose an
+architecture diagram, benchmark comparison or interactive explanation. Edit the
+request and press Enter to send the selection to the current Navigator. With no
+selection the prompt offers the entire buffer. The limit is 64 KiB. Esc cancels.
+The request uses the current conversation and Croft refuses edits in this turn.
+
+When the reply arrives, use the same command to review a block. You can also
+review a selection or Markdown file containing complete `mermaid`, `echarts`
+(JSON option) or `html` fences without a provider. The picker shows up to eight
+blocks from each source and skips replies or local Markdown over 1 MiB.
+Clearing Navigator comments also clears the saved reply.
+
+Croft opens the code in a scratch tab. Press Esc to inspect and edit it, then
+choose **Preview: Open Interactive File** when ready. Only confirm code you
+trust. HTML and charts can run scripts or load remote resources. Later edits
+also run until the preview closes. Generated HTML should include its CSS and
+JavaScript inline. Croft does not bundle files from the workspace for it.
+Rendering uses the optional TGK setup above, including Mermaid for diagrams.
+
 ### Interactive charts
 
 Pipe data into `croft plot -i` in the integrated terminal. Hover for values, scroll to zoom or drag the slider. Choose Restore to reset. In Croft the chart stays in a split when the command finishes. From another terminal the same command starts TGK's full-screen chart. The inline chart and `--text` work without TGK.

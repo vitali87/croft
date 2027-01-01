@@ -45,6 +45,7 @@ struct Binding {
 enum Kind {
     Notebook(notebook::Cell),
     Html,
+    InlineHtml,
     Chart,
     Api,
     Markdown,
@@ -107,7 +108,13 @@ impl App {
         if self.is_notebook_view() {
             return self.interactive_cell();
         }
-        let Some(path) = self.editor.path.as_ref().filter(|_| !self.editor.scratch) else {
+        let visual = self.editor.navigator_visual.is_some();
+        let Some(path) = self
+            .editor
+            .path
+            .as_ref()
+            .filter(|_| !self.editor.scratch || visual)
+        else {
             self.status = "Open a file before starting an interactive preview".into();
             return;
         };
@@ -158,6 +165,8 @@ impl App {
                 "This content can run JavaScript and make network requests.".into(),
                 if cell.is_some() {
                     "Updates run until you close the preview or its source.".into()
+                } else if self.editor.scratch {
+                    "Review the source first. Esc keeps the code without running it.".into()
                 } else {
                     "Updates can include scripts, CSS and images in this folder.".into()
                 },
@@ -194,6 +203,11 @@ impl App {
             None => {
                 let Some(kind) = Kind::file(&path) else {
                     return;
+                };
+                let kind = if self.editor.scratch && matches!(kind, Kind::Html) {
+                    Kind::InlineHtml
+                } else {
+                    kind
                 };
                 (kind, format!("Preview · {}", filename(&path)))
             }
@@ -331,6 +345,8 @@ impl Render {
                     Kind::Api => api::page(&text)?,
                     Kind::Chart => json!({"chart":crate::view_ipc::chart_option(text.as_bytes())?}),
                     Kind::Mail => mail::page(&text)?,
+                    // Generated HTML never gets a workspace folder to embed from.
+                    Kind::InlineHtml => json!({"html":text}),
                     Kind::Html => json!({"html":assets::embed(&path,&text)}),
                     Kind::Svg => {
                         // The static viewer stores a raster, not the original
