@@ -1568,6 +1568,29 @@ fn build_sticky_lines_pins_a_header_hidden_under_the_band() {
     assert_eq!(app.build_sticky_lines(), [0]);
 }
 
+/// Scopes that end on the same line stay pinned on their last rows: the rows
+/// their own headers cover are not a reason to unpin them.
+#[test]
+fn build_sticky_lines_keeps_scopes_that_end_under_the_band() {
+    use crate::lsp::manager::OutlineKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("m.py");
+    std::fs::write(&f, "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.outline.set_symbols(
+        f,
+        vec![
+            sym("Widget", OutlineKind::Class, 0, 0, 30),
+            sym("build", OutlineKind::Method, 1, 10, 30),
+        ],
+    );
+    for top in [28, 29, 30] {
+        app.editor.scroll = top;
+        assert_eq!(app.build_sticky_lines(), [0, 10], "top row {top}");
+    }
+}
+
 /// #1486: dropping onto a pinned row in the Explorer sticky band targets the
 /// pinned ancestor directory rather than the scrolled row covered behind it.
 #[test]

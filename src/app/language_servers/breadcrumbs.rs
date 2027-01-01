@@ -345,6 +345,12 @@ impl App {
                 .filter(|&l| l < first)
                 .take(STICKY_SCROLL_MAX)
                 .collect();
+            // Measured lower, a chain can lose scopes that end under the band.
+            // They are still in view, so keep them instead of flipping between
+            // the two bands.
+            if next.len() < lines.len() {
+                break;
+            }
             let settled = next.len() == lines.len();
             lines = next;
             if settled {

@@ -1414,12 +1414,14 @@ impl Widget for &mut Editor {
                 self.paint_highlighted_line(buf, text_x, y, text_w, line as usize);
                 self.sticky_click_rows.push((y, line));
             }
-            // The band just overpainted those rows, so any [Accept …] span
-            // recorded there no longer matches what is on screen — a click
-            // on a sticky header must never resolve an unseen conflict.
+            // The band just overpainted those rows, so any [Accept …] or code
+            // lens span recorded there no longer matches what is on screen: a
+            // click on a sticky header must never resolve an unseen conflict
+            // or run an unseen command.
             let band_end = inner.y + sticky_count as u16;
             self.merge_action_spans
                 .retain(|(y, _, _, _)| *y >= band_end);
+            self.code_lens_spans.retain(|(y, _, _)| *y >= band_end);
         }
 
         if let Some(metrics) = scrollbar_metrics {

@@ -2138,6 +2138,35 @@ fn snippets_reload_status_reports_broken_warnings_and_clean_reloads() {
 
 // ---- Code lenses -------------------------------------------------------------
 
+/// The sticky band covers a lens on its rows, so a click there is the header's.
+#[test]
+fn a_code_lens_under_the_sticky_header_takes_no_clicks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text: String = (0..60).map(|i| format!("line {i}\n")).collect();
+    let mut app = app_with_open_file(tmp.path(), "a.rs", &text);
+    app.editor.scroll = 20;
+    app.editor.cursor_row = 28;
+    app.editor.code_lenses = vec![
+        lens_at(20, "line 20", "Run", "vendor.run"),
+        lens_at(22, "line 22", "Run", "vendor.run"),
+    ];
+    let lens_rows = |app: &mut App| -> Vec<u16> {
+        let area = ratatui::layout::Rect::new(0, 0, 80, 15);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(
+            &mut *app.editor as &mut crate::widgets::editor::Editor,
+            area,
+            &mut buf,
+        );
+        let top = app.editor.last_inner.y;
+        let spans = app.editor.code_lens_spans.iter();
+        spans.map(|(y, _, _)| y - top).collect()
+    };
+    assert_eq!(lens_rows(&mut app), [0, 2]);
+    app.editor.sticky_lines = vec![0];
+    assert_eq!(lens_rows(&mut app), [2], "the header covers the first row");
+}
+
 /// #1639: painted code lenses hit-test and dispatch (explaining unmappable
 /// commands), hide once their line is edited, and save unsaved buffers before
 /// running a rust-analyzer test lens.
