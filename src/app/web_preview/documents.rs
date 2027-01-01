@@ -3,6 +3,7 @@
 //! the latest result while both tabs still exist.
 mod api;
 mod assets;
+mod data;
 mod grid;
 mod libraries;
 mod mail;
@@ -69,6 +70,7 @@ enum Kind {
     Html,
     InlineHtml,
     Chart,
+    Data(data::Format),
     Api,
     Markdown,
     Mail,
@@ -114,7 +116,10 @@ impl Kind {
                 {
                     Self::Chart
                 }
-                "json" | "yaml" | "yml" | "openapi" => Self::Api,
+                "json" => Self::Data(data::Format::Json),
+                "jsonc" => Self::Data(data::Format::Comments),
+                "jsonl" | "ndjson" => Self::Data(data::Format::Lines),
+                "yaml" | "yml" | "openapi" => Self::Api,
                 "md" | "markdown" | "mdown" | "mdx" => Self::Markdown,
                 "mmd" | "mermaid" => Self::Mermaid,
                 "svg" => Self::Svg,
@@ -144,7 +149,7 @@ impl App {
             return;
         };
         match Kind::file(path) {
-            Some(Kind::Image | Kind::Mail) => {
+            Some(Kind::Image | Kind::Mail | Kind::Data(data::Format::Comments | data::Format::Lines)) => {
                 self.approve_preview(self.editor.tab_id, self.editor.edit_seq, path.clone(), None)
             }
             Some(_) => {
@@ -152,7 +157,7 @@ impl App {
             }
             None => {
                 self.status =
-                    "Open Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
+                    "Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
                         .into()
             }
         }
@@ -291,13 +296,13 @@ impl App {
                     self.status = format!("Preview · {e}");
                     // An invalid initial selection must never transfer trust to a
                     // new occupant of the same index on the next edit.
-                    let grid = matches!(binding.kind, Kind::Sheet(_));
+                    let data = matches!(binding.kind, Kind::Sheet(_) | Kind::Data(_));
                     if doc.spec.is_none() && matches!(binding.kind, Kind::Notebook(_)) {
                         doc.source = None;
                     }
-                    // Keep a good frame through temporary syntax errors. A chart
-                    // for the previous page would misrepresent the current grid.
-                    if doc.spec.is_none() || grid {
+                    // Superseded measurements and response values can be
+                    // misleading. Clear them even on a temporary syntax error.
+                    if doc.spec.is_none() || data {
                         let message = escape(&e.to_string());
                         let html = format!(
                             r#"<!doctype html><meta charset="utf-8"><style>body{{font:16px system-ui;background:white;color:#743520;padding:1em}}</style><p>{message}</p>"#
@@ -386,6 +391,7 @@ impl Render {
                     Kind::Markdown => markdown::page(&path, &text, false),
                     Kind::Mermaid => markdown::page(&path, &text, true),
                     Kind::Api => api::page(&text)?,
+                    Kind::Data(format) => data::page(&text, *format)?,
                     Kind::Chart => json!({"chart":crate::view_ipc::chart_option(text.as_bytes())?}),
                     Kind::Mail => mail::page(&text)?,
                     // Generated HTML never gets a workspace folder to embed from.
@@ -419,6 +425,21 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+/// Only the two compiled resources may run on a data viewer. Hash the exact
+/// bytes embedded in the page, excluding the untrusted data block.
+fn viewer_policy(style: &'static str, controls: &'static str) -> String {
+    use base64::Engine as _;
+    use ring::digest::{SHA256, digest};
+    let hash = |text: &str| {
+        base64::engine::general_purpose::STANDARD.encode(digest(&SHA256, text.as_bytes()).as_ref())
+    };
+    format!(
+        "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; base-uri 'none'; form-action 'none'",
+        hash(controls),
+        hash(style)
+    )
 }
 
 fn script_value(value: &Value) -> String {

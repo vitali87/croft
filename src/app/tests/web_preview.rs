@@ -1392,6 +1392,163 @@ fn email_previews_decoded_content_and_inline_images_without_scripts_or_remote_be
     }
 }
 
+fn assert_fixed_viewer_policy(html: &str) {
+    use base64::Engine as _;
+    use ring::digest::{SHA256, digest};
+    let policy = html
+        .split_once("Content-Security-Policy\" content=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(policy.contains("default-src 'none'") && !policy.contains("'unsafe-inline'"));
+    for tag in ["script", "style"] {
+        let source = html
+            .split_once(&format!("<{tag}>"))
+            .unwrap()
+            .1
+            .split_once(&format!("</{tag}>"))
+            .unwrap()
+            .0;
+        let hash = base64::engine::general_purpose::STANDARD
+            .encode(digest(&SHA256, source.as_bytes()).as_ref());
+        assert!(policy.contains(&format!("{tag}-src 'sha256-{hash}'")));
+    }
+}
+
+fn json_nodes(page: &Value) -> Vec<Value> {
+    let html = page["html"].as_str().expect("an explorer document");
+    assert_fixed_viewer_policy(html);
+    let (_, data) = html
+        .split_once(r#"<script id="tree-data" type="application/json">"#)
+        .expect("a data-only JSON payload");
+    serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap()
+}
+
+#[test]
+fn json_explorer_reads_http_bodies_without_the_request_or_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let response = crate::http_file::HttpResponse {
+        status: 200, status_text: "OK".into(), http_version: "1.1".into(), elapsed_ms: 42,
+        headers: vec![("Content-Type".into(), "application/vnd.store+json; charset=utf-8".into()),
+                      ("Set-Cookie".into(),"DO_NOT_SEND_THIS".into())],
+        body: br#"{"openapi":"3.1.0","note":"</script><script>poison()</script>","items":[{"a~/b":9007199254740993}]}"#.to_vec(),
+        truncated:false,
+    };
+    let (ext, body) = crate::http_file::response_doc_bytes(
+        "GET https://private.invalid/DO_NOT_REPEAT",
+        &response,
+    );
+    assert_eq!(ext, "jsonc");
+    let mut app = document_app(
+        tmp.path(),
+        "reply.jsonc",
+        std::str::from_utf8(&body).unwrap(),
+    );
+    preview_chord(&mut app, 5);
+    assert!(!app.web_previews.is_empty(), "{}", app.status);
+    let page = wait_open(&mut app, tmp.path(), 1);
+    let html = page["html"].as_str().unwrap();
+    for bad in [
+        "DO_NOT_SEND_THIS",
+        "DO_NOT_REPEAT",
+        "private.invalid",
+        "<script>poison",
+        "SwaggerUI",
+        "innerHTML",
+        "http://",
+    ] {
+        assert!(!html.contains(bad), "leaked {bad}");
+    }
+    let nodes = json_nodes(&page);
+    assert_eq!(nodes[2]["text"], "</script><script>poison()</script>");
+    assert_eq!(nodes[5]["key"], "a~/b");
+    assert_eq!(nodes[5]["text"], "9007199254740993");
+    assert_eq!(nodes[5]["parent"], 4);
+    assert!(app.http_run.is_none());
+}
+
+#[test]
+fn json_explorer_follows_edits_preserves_order_and_clears_invalid_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "order.JSON", r#"{"z":4.20,"a":false,"b":null}"#);
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    let nodes = json_nodes(&wait_open(&mut app, tmp.path(), 1));
+    assert_eq!(nodes[1]["key"], "z");
+    assert_eq!(nodes[1]["text"], "4.20");
+    assert_eq!(nodes[2]["kind"], "boolean");
+    assert_eq!(nodes[3]["kind"], "null");
+    app.focus_editor_group(true);
+    app.editor.lines = vec![r#"{"x":]"#.into()];
+    app.editor.edit_seq += 1;
+    let page = wait_open(&mut app, tmp.path(), 2);
+    let html = page["html"].as_str().unwrap();
+    assert!(html.contains("Invalid JSON") && !html.contains("tree-data"));
+    app.editor.lines = vec![r#"{"item":"changed"}"#.into()];
+    app.editor.edit_seq += 1;
+    let nodes = json_nodes(&wait_open(&mut app, tmp.path(), 3));
+    assert_eq!(nodes[1]["text"], "changed");
+    assert!(
+        !std::fs::read_to_string(tmp.path().join("order.JSON"))
+            .unwrap()
+            .contains("changed")
+    );
+}
+
+#[test]
+fn json_explorer_distinguishes_json_lines_and_jsonc() {
+    for file in ["samples.jsonl", "samples.ndjson"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = document_app(tmp.path(), file, "{\"x\":1}\n\n{\"x\":3}\n");
+        preview_chord(&mut app, 5);
+        assert!(!app.web_previews.is_empty(), "{}", app.status);
+        let nodes = json_nodes(&wait_open(&mut app, tmp.path(), 1));
+        assert_eq!(nodes[0]["kind"], "array");
+        assert_eq!(nodes[4]["text"], "3");
+        app.focus_editor_group(true);
+        app.editor.lines.push("{".into());
+        app.editor.edit_seq += 1;
+        let page = wait_open(&mut app, tmp.path(), 2);
+        assert!(page["html"].as_str().unwrap().contains("line 4"));
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        tmp.path(),
+        "settings.jsonc",
+        r#"{"link":"https://example.org/a//b", /*REMOVED*/}"#,
+    );
+    preview_chord(&mut app, 5);
+    assert!(!app.web_previews.is_empty(), "{}", app.status);
+    let page = wait_open(&mut app, tmp.path(), 1);
+    assert_eq!(json_nodes(&page)[1]["text"], "https://example.org/a//b");
+    assert!(!page.to_string().contains("REMOVED"));
+}
+
+#[test]
+fn json_explorer_rejects_duplicate_keys_deep_documents_and_huge_node_counts() {
+    for (source, reason) in [
+        (r#"{"a":1,"\u0061":2}"#.to_owned(), "Duplicate"),
+        (
+            format!("{}1{}", "[".repeat(120), "]".repeat(120)),
+            "nesting",
+        ),
+        (format!("[{}1]", "1,".repeat(30_000)), "30,000"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = document_app(tmp.path(), "bad.jsonc", &source);
+        preview_chord(&mut app, 5);
+        assert!(!app.web_previews.is_empty(), "{}", app.status);
+        let page = wait_open(&mut app, tmp.path(), 1);
+        let html = page["html"].as_str().unwrap();
+        assert!(
+            html.contains(reason) && !html.contains("tree-data"),
+            "{reason} expected"
+        );
+    }
+}
+
 #[test]
 fn api_docs_render_yaml_and_json_from_the_buffer_without_an_external_validator() {
     for (file, body) in [

@@ -197,7 +197,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── web_preview.rs   PORTS and browser views on the session host. Each scratch tab owns its navigation state, input, geometry and optional renderer. The active views follow complete socket snapshots and keep their identity across editor group moves.
     ├── web_preview/
     │   ├── documents.rs   binds a trusted document to its source tab, builds its contents off the UI thread and drops stale results
-    │   ├── documents/     sheet charts, notebook outputs, local assets, Markdown, diagram controls, email, OpenAPI and user-installed browser libraries
+    │   ├── documents/     sheet charts, JSON explorer, notebook outputs, local assets, Markdown, diagram controls, email, OpenAPI and user-installed browser libraries
     │   ├── dialogs.rs   page prompts and enabled menu choices, answered once by request id
     │   ├── storybook.rs  fetch a bounded loopback story index and build component URLs from a chosen story ID
     │   ├── tools.rs     per-tab, bounded console history and explicit PNG snapshots
@@ -1539,6 +1539,8 @@ Support for `.http` and `.rest` request files. The REST-Client format is parsed 
 **What counts as an error.** A non-2xx status is a response, not an error. Bodies are capped at 8 MiB.
 
 **The response is an ordinary tab.** The result renders as a response document the editor opens like any other tab: `.jsonc` with the status and headers as `//` comments and the body pretty-printed, or `.xml`, `.txt`, or the image bytes themselves.
+
+**Explore a response.** `src/app/web_preview/documents/data.rs` uses the same editor binding and worker as other document previews. JSONC stripping removes the commented request line and headers from the existing response. The worker walks borrowed JSON tokens in source order, preserves number text and builds a bounded list of typed values with parent indices. `data.js` builds text nodes and calculates JSON Pointers on demand. Tables use the union of field names across all rows. An invalid edit replaces the previous data with a diagnostic. Only an explicitly trusted `.json` file can be routed to the existing OpenAPI renderer. JSONC and JSON Lines always stay in the data viewer.
 
 **Secrets never leave substitution.** History and the response document carry the RAW request line with variables unresolved, and a `{{name}}` with no value refuses to send rather than leak the hole to a server.
 

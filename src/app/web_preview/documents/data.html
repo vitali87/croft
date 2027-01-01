@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{policy}">
+<title>Explore JSON</title>
+<style>{style}</style></head><body>
+<header>
+<div class="line"><h1>JSON</h1><span id="count"></span><button id="up" disabled>Parent</button><button id="mode" hidden>Table</button></div>
+<input id="query" type="search" autocomplete="off" spellcheck="false" aria-label="Search keys and values" placeholder="Search keys and values">
+<nav id="crumbs" aria-label="Path"></nav>
+<input id="pointer" readonly aria-label="JSON Pointer" placeholder="Root">
+</header>
+<main id="view"></main>
+<footer><span id="range" aria-live="polite"></span><button id="prev">Previous</button><button id="next">Next</button></footer>
+<script id="tree-data" type="application/json">{data}</script>
+<script>{controls}</script>
+</body></html>
