@@ -1,9 +1,11 @@
 //! Capture a bounded copy of the loaded grid, including unsaved edits. No
 //! reader is reopened, no formula is evaluated and no extra pages are fetched.
-use super::*;
+use super::{App, Editor, Kind, MAX_SOURCE, filename};
 use crate::plot::{Dataset, Series};
 use crate::sheet::{SheetData, SheetView, column_letters};
 use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
 pub(super) struct Chart {
