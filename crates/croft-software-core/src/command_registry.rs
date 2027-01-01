@@ -3171,7 +3171,7 @@ commands! {
     PreviewDoctor {
         id: "preview_doctor",
         title: "Preview: Check Setup",
-        hint: "",
+        hint: "Cmd+K F2",
     }
 }
 

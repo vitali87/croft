@@ -910,6 +910,7 @@ Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords a
 
 Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with Ladybird on the machine running Croft. Put `tg` on PATH or set `CROFT_TG` to its full path. Use the Croft app, Kitty, or an iTerm2 graphics terminal. Nothing starts until you open a preview. Press F5 to refresh, F12 to inspect the page, or Escape to return to the source. Close the tab to stop its renderer.
 
+* `Cmd+K` `F2` or `Ctrl+K` `F2` — Check preview setup and rendering.
 * `Cmd+K` `F3` or `Ctrl+K` `F3` — Compare Git image versions.
 * `Cmd+K` `F4` or `Ctrl+K` `F4` — Open an extension webview.
 * `Cmd+K` `F8` or `Ctrl+K` `F8` — Chart spreadsheet or table columns.

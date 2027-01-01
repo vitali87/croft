@@ -123,6 +123,10 @@ impl App {
                 self.run_command(crate::command_registry::Command::NavigatorVisualize);
                 true
             }
+            KeyCode::F(2) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewDoctor);
+                true
+            }
             KeyCode::F(3) if key.modifiers.is_empty() => {
                 self.run_command(crate::command_registry::Command::GitCompareImage);
                 true

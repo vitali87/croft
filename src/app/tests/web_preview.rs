@@ -691,6 +691,29 @@ fn browser_chords_open_address_console_and_snapshot_only_after_the_leader() {
 }
 
 #[test]
+fn preview_doctor_uses_plain_f2_only_after_the_leader() {
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", "cat >/dev/null");
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.preview_setup.is_none());
+    for modified in [
+        KeyModifiers::ALT,
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+    ] {
+        assert!(!app.handle_cmd_k_chord(key(KeyCode::F(2), modified)));
+    }
+    assert!(app.preview_setup.is_none());
+    preview_chord(&mut app, 2);
+    assert!(app.preview_setup.is_some());
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
+    app.shutdown_web_previews();
+}
+
+#[test]
 fn preview_doctor_reports_a_missing_display_without_opening_a_tab_or_trusting_renderer_text() {
     use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
