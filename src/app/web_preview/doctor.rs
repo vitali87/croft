@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -79,14 +80,15 @@ fn matches_sample(bytes: &[u8], colors: [[u8; 3]; 2]) -> bool {
             })
 }
 
-struct Probe {
+struct Probe<'a> {
+    stop: &'a AtomicBool,
     tx: Transport,
     rx: mpsc::Receiver<Update>,
     version: Option<String>,
     timeout: Duration,
 }
 
-impl Probe {
+impl Probe<'_> {
     fn send(&self, request: Value, spec: Option<Value>) -> bool {
         self.tx
             .requests
@@ -95,6 +97,9 @@ impl Probe {
     }
 
     fn sample(&mut self, spec: Value, colors: [[u8; 3]; 2]) -> Outcome {
+        if self.stop.load(Ordering::Relaxed) {
+            return Outcome::Failed;
+        }
         let deadline = Instant::now() + self.timeout;
         let open = json!({"op":"open","view":"preview","cols":40,"rows":14,"activity":"focused"});
         if !self.send(open, Some(spec)) || !self.send(json!({"op":"credit","view":"preview"}), None)
@@ -107,7 +112,11 @@ impl Probe {
         }
         let mut outcome = Outcome::TimedOut;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            match self.rx.recv_timeout(left) {
+            // Shutdown can interrupt a silent renderer without waiting out both samples.
+            if self.stop.load(Ordering::Relaxed) {
+                return Outcome::Failed;
+            }
+            match self.rx.recv_timeout(left.min(Duration::from_millis(50))) {
                 Ok(Update::Hello(version)) => self.version = Some(version),
                 Ok(Update::Unavailable) => return Outcome::Unavailable,
                 Ok(Update::Frame { id, png, .. }) => {
@@ -123,8 +132,7 @@ impl Probe {
                 }
                 Ok(Update::Failed(_) | Update::Question(_))
                 | Err(mpsc::RecvTimeoutError::Disconnected) => return Outcome::Failed,
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) | Ok(_) => {}
             }
         }
         outcome
@@ -164,9 +172,10 @@ impl Probe {
     }
 }
 
-fn inspect(command: Command, timeout: u16) -> Report {
+fn inspect(command: Command, timeout: u16, stop: &AtomicBool) -> Report {
     let (tx, rx) = transport::launch_with(command);
     let report = Probe {
+        stop,
         tx,
         rx,
         version: None,
@@ -218,7 +227,7 @@ impl Report {
 }
 
 pub(crate) fn run(json: bool, timeout: u16) -> Result<()> {
-    let report = inspect(transport::renderer(), timeout);
+    let report = inspect(transport::renderer(), timeout, &AtomicBool::new(false));
     let mut out = std::io::stdout().lock();
     if json {
         writeln!(out, "{}", serde_json::to_string(&report)?)?;
@@ -244,7 +253,9 @@ impl App {
                 "Checking two built-in samples on this host…",
             );
             let command = transport::renderer();
-            match Job::spawn("Preview setup", Start::Now, move || inspect(command, 5)) {
+            match Job::spawn_stoppable("Preview setup", Start::Now, move |stop| {
+                inspect(command, 5, stop)
+            }) {
                 Ok(job) => self.preview_setup = Some(job),
                 Err(_) => output::push(CHANNEL, Level::Error, "Could not start the preview check"),
             }
@@ -298,6 +309,7 @@ mod tests {
         // Force the supervisor to finish before the probe queues its first message.
         transport::join_teardowns();
         let report = Probe {
+            stop: &AtomicBool::new(false),
             tx,
             rx,
             version: None,

@@ -232,6 +232,12 @@ pub(super) fn is_browser_shortcut(key: KeyEvent) -> bool {
 impl App {
     pub(super) fn shutdown_web_previews(&mut self) {
         self.web_previews.clear();
+        // Setup owns its supervisor on the worker thread. Its result is
+        // sent only after that thread has reaped the renderer and cache.
+        if let Some(check) = self.preview_setup.take() {
+            check.request_stop();
+            let _ = check.wait();
+        }
         transport::join_teardowns();
     }
 

@@ -806,6 +806,34 @@ fn paste_command_targets_the_live_page() {
 }
 
 #[test]
+fn exit_cancels_preview_doctor_and_reaps_its_renderer_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(
+        tmp.path(),
+        "tg",
+        r#"
+        work=$(dirname "$0")
+        printf '%s\n' "$3" > "$work/cache"
+        cat > "$work/requests"
+        touch "$work/closed"
+    "#,
+    );
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    app.check_preview_setup();
+    let requests = || std::fs::read_to_string(tmp.path().join("requests")).unwrap_or_default();
+    crate::test_budget::await_spawned(Duration::from_secs(3), "first setup sample", || {
+        requests().contains("\"html\"")
+    });
+    let cache = std::fs::read_to_string(tmp.path().join("cache")).unwrap();
+    assert!(Path::new(cache.trim()).is_dir());
+    app.shutdown_web_previews();
+    assert!(app.preview_setup.is_none());
+    assert!(tmp.path().join("closed").exists());
+    assert!(!Path::new(cache.trim()).exists());
+    assert!(!requests().contains("\"chart\""));
+}
+
+#[test]
 fn exit_reaps_visible_and_recently_closed_renderers_before_returning() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = preview_app(
