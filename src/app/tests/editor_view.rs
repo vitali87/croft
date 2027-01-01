@@ -1621,6 +1621,13 @@ fn build_sticky_lines_counts_painted_rows_past_a_collapsed_method() {
     // One row of band covers `a`'s header; `b` is the first painted row left,
     // so the band must not grow to pin `a` and cover `b` as well.
     assert_eq!(app.build_sticky_lines(), [0]);
+    // Folding alone, without a scroll, measures the band again.
+    app.editor.toggle_fold(10);
+    app.sync_breadcrumbs_and_sticky();
+    assert_eq!(app.editor.sticky_lines, [0, 10], "a is open");
+    app.editor.toggle_fold(10);
+    app.sync_breadcrumbs_and_sticky();
+    assert_eq!(app.editor.sticky_lines, [0], "a is folded again");
 }
 
 /// #1486: dropping onto a pinned row in the Explorer sticky band targets the

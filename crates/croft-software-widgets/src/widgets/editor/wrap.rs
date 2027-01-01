@@ -431,9 +431,9 @@ impl Editor {
         self.line_segments(line, width).len()
     }
 
-    /// Fingerprint of the current collapsed-fold state so `WrapFenwick`
-    /// automatically rebuilds whenever folds open or close.
-    pub(super) fn wrap_fold_sig(&self) -> u64 {
+    /// Fingerprint of the current collapsed-fold state so `WrapFenwick` and
+    /// the sticky headers are rebuilt whenever folds open or close.
+    pub fn wrap_fold_sig(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         if self.hidden_ranges.is_empty() {
             return 0;
