@@ -84,7 +84,9 @@ pub fn enclosing_pack(query: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// `text`, a pack file, with any top-level `defaultSuite` or
 /// `defaultSuiteFile` (and the lines nested under it) replaced by one naming
-/// only `queries`, paths relative to the pack. A line scan, like the other
+/// only `queries`, paths relative to the pack. `buildMetadata` goes too: it
+/// marks a published pack as compiled, and the CLI then refuses to install
+/// the dependencies of a copy of its sources. A line scan, like the other
 /// pack-file readers: top-level keys start in column 0.
 pub fn with_default_suite(text: &str, queries: &[String]) -> String {
     let mut out = String::new();
@@ -93,7 +95,7 @@ pub fn with_default_suite(text: &str, queries: &[String]) -> String {
         let top_level = !line.starts_with([' ', '\t', '-', '#']) && !line.trim().is_empty();
         if top_level {
             let key = line.split(':').next().unwrap_or("").trim();
-            skipping = key == "defaultSuite" || key == "defaultSuiteFile";
+            skipping = matches!(key, "defaultSuite" | "defaultSuiteFile" | "buildMetadata");
         }
         if !skipping {
             out.push_str(line);
@@ -1009,7 +1011,7 @@ mod tests {
     fn a_published_pack_is_sent_with_its_alert_queries() {
         let tmp = tempfile::tempdir().unwrap();
         let pack = tmp.path().join("packages/codeql/go-queries/1.0.0");
-        let file = "name: codeql/go-queries\nextractor: go\ndefaultSuiteFile: suites/go.qls\n";
+        let file = "name: codeql/go-queries\nextractor: go\ndefaultSuiteFile: suites/go.qls\nbuildMetadata:\n  sha: abc\n  cliVersion: 2.27.7\n";
         let mut paths = Vec::new();
         std::fs::create_dir_all(pack.join("Security")).unwrap();
         std::fs::write(pack.join("qlpack.yml"), file).unwrap();

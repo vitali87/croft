@@ -5632,15 +5632,15 @@ fn real_published_pack_brings_its_unpublished_library_along() {
                 .is_file()
         );
 
-        // The real CLI, but for the two steps that ask the registry by name.
+        // The real CLI, but for asking the registry for this pack by name.
         let wrapped = write_script(
             tmp,
             "codeql",
             &format!(
                 r#"#!/bin/sh
 case "$1 $2" in
-  "pack download") exit 0 ;;
-  "resolve queries") exec '{codeql}' resolve queries --format=json '{published}' ;;
+  "pack download") [ "$3" = acme/app-queries ] && exit 0 ;;
+  "resolve queries") [ "$4" = acme/app-queries ] && exec '{codeql}' resolve queries --format=json '{published}' ;;
 esac
 exec '{codeql}' "$@"
 "#,
@@ -5670,30 +5670,33 @@ echo '{{"id": 7}}'
         app.gh_program = gh;
         app.set_codeql_program(wrapped);
 
-        app.run_codeql_variant_pack("acme/app-queries");
-        wait_until(900, 200, "variant submission", || {
-            app.drain_codeql_variant_submit()
-        });
-        assert!(app.status.contains("submitted"), "{}", app.status);
-        let sent: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&body).unwrap()).unwrap();
-        let bundle = tmp.join("sent.tgz");
-        std::fs::write(
-            &bundle,
-            base64::engine::general_purpose::STANDARD
+        let mut send = |reference: &str| {
+            app.run_codeql_variant_pack(reference);
+            wait_until(1500, 200, reference, || app.drain_codeql_variant_submit());
+            assert!(app.status.contains("submitted"), "{}", app.status);
+            let sent: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&body).unwrap()).unwrap();
+            assert_eq!(sent["language"], "python");
+            let bundle = tmp.join("sent.tgz");
+            let bytes = base64::engine::general_purpose::STANDARD
                 .decode(sent["query_pack"].as_str().unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        let listing = std::process::Command::new("tar")
-            .arg("-tzf")
-            .arg(&bundle)
-            .output()
-            .unwrap();
-        let listing = String::from_utf8_lossy(&listing.stdout);
+                .unwrap();
+            std::fs::write(&bundle, bytes).unwrap();
+            let listing = std::process::Command::new("tar")
+                .arg("-tzf")
+                .arg(&bundle)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&listing.stdout).into_owned()
+        };
+        let listing = send("acme/app-queries");
         for file in ["Files.ql", "acme/shared/0.0.1/AcmeShared.qll"] {
             assert!(listing.lines().any(|l| l.ends_with(file)), "{listing}");
         }
+        // One of GitHub's own, from the registry.
+        let query = "Security/CWE-078/CommandInjection.ql";
+        let listing = send(&format!("codeql/python-queries:{query}"));
+        assert!(listing.lines().any(|l| l.ends_with(query)), "{listing}");
     });
 }
 
