@@ -5031,6 +5031,11 @@ fn the_thinking_popup_hides_the_caret_and_jumps_to_the_end() {
     popup.scroll = 0;
     draw(&mut app, 120, 40);
     let popup = app.thinking_popup.as_ref().unwrap();
+    let area = popup.last_area;
+    assert_eq!(
+        app.pointer_shape_at(area.x + 3, area.y + 2),
+        crate::pointer_shape::PointerShape::Arrow
+    );
     let note = popup.more_note_rect().expect("more lines below");
     left_click(&mut app, note.x + 2, note.y);
     draw(&mut app, 120, 40);

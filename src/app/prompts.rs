@@ -135,25 +135,10 @@ impl App {
     pub(super) fn render_prompt(&self, frame: &mut ratatui::Frame) {
         let Some(p) = &self.prompt else { return };
         let area = frame.area();
-        let width = area.width.saturating_sub(8).clamp(40, 80).min(area.width);
+        let rect = prompt_rect(area, p.error.as_deref());
         // The error in full, on as many rows as it needs: cut at the edge, a
         // long path hid the reason that followed it (#3309).
-        let error = p.error.as_ref().map_or_else(Vec::new, |err| {
-            crate::widgets::message_card::wrap(
-                &format!("Error: {err}"),
-                usize::from(width.saturating_sub(4)),
-            )
-        });
-        let height = 5u16.saturating_add(error.len() as u16).min(area.height);
-        let x = (area.width.saturating_sub(width)) / 2 + area.x;
-        let y = (area.height.saturating_sub(height)) / 2 + area.y;
-        let rect = Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let rect = rect.intersection(area);
+        let error = prompt_error_rows(rect.width, p.error.as_deref());
         let grad = self.popup_gradient();
         // A `surfaces` theme: the title in the strong ink on the card (no
         // chip), the caret and the prompt mark in the accent (the field has

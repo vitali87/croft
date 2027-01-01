@@ -1712,6 +1712,9 @@ pub struct App {
     /// `None` everywhere else, so a keyboard invocation of the same command
     /// can never act on a stale click.
     last_mouse_pos: Option<(u16, u16)>,
+    /// Where the mouse pointer last was, for re-deciding its shape after a
+    /// redraw that moved things under it with no mouse event (`Ctrl+J`).
+    pointer_pos: Option<(u16, u16)>,
     /// The tab a tab-strip mouse binding was clicked on (#1427), set only
     /// for that dispatch and taken by `run_command` as it starts, so only
     /// the directly bound command sees it: a command it runs in turn (an
@@ -2355,6 +2358,14 @@ pub struct App {
     /// is true, and preserves it across the theme-switch re-detect that would
     /// otherwise reset to `None` (sixel has no env signal to re-derive from).
     sixel_supported: bool,
+    /// The host terminal draws the pointer shapes croft asks for (OSC 22,
+    /// answered `1` to the launch probe). Off until it says so.
+    pointer_shapes: bool,
+    /// The `pointer_shape_names` setting: which names the shapes go by.
+    pointer_shape_names: crate::pointer_shape::PointerShapeNames,
+    /// The shape last requested of the terminal, so one is sent only when it
+    /// changes.
+    pointer_shape: crate::pointer_shape::PointerShape,
     /// One-shot: a WINCH arrived, so the next frame must wipe and repaint every
     /// cell on EVERY protocol. A dtach reattach fires WINCH (`-r winch`) against
     /// a blank physical screen while ratatui's buffer still says everything is
@@ -4023,6 +4034,44 @@ fn remote_host_label() -> String {
     .clone()
 }
 
+/// The error line of the `Prompt` popup wrapped to a popup `width`: as many
+/// rows as it needs, so a long path does not hide the reason after it (#3309).
+fn prompt_error_rows(width: u16, error: Option<&str>) -> Vec<String> {
+    error.map_or_else(Vec::new, |err| {
+        crate::widgets::message_card::wrap(
+            &format!("Error: {err}"),
+            usize::from(width.saturating_sub(4)),
+        )
+    })
+}
+
+/// Where the single-line `Prompt` popup sits on a screen of `area`: centred,
+/// a row taller for each row its error needs.
+fn prompt_rect(area: Rect, error: Option<&str>) -> Rect {
+    let width = area.width.saturating_sub(8).clamp(40, 80).min(area.width);
+    let rows = prompt_error_rows(width, error).len();
+    let height = 5u16.saturating_add(rows as u16).min(area.height);
+    let x = (area.width.saturating_sub(width)) / 2 + area.x;
+    let y = (area.height.saturating_sub(height)) / 2 + area.y;
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+    .intersection(area)
+}
+
+/// The resize pointer for an editor seam: a vertical line between side-by-side
+/// groups drags left and right.
+fn seam_shape(dir: editor_layout::SplitDir) -> crate::pointer_shape::PointerShape {
+    use crate::pointer_shape::PointerShape;
+    match dir {
+        editor_layout::SplitDir::Horizontal => PointerShape::ResizeCols,
+        editor_layout::SplitDir::Vertical => PointerShape::ResizeRows,
+    }
+}
+
 /// Set by [`run`] immediately before [`App::new`] on `--zen` launches so the
 /// hidden startup terminal pane starts deferred without moving socket/pane
 /// initialization out of `App::new`.
@@ -4247,6 +4296,7 @@ impl App {
             // reported once, in OUTPUT · Keybindings.
             keymap: loaded_keymap,
             last_mouse_pos: None,
+            pointer_pos: None,
             tab_click_target: None,
             macro_recording: None,
             macro_last: None,
@@ -4517,6 +4567,9 @@ impl App {
             problems_badge_cell: None,
             inline_protocol: crate::iterm2_inline::detect_inline_image_protocol(),
             sixel_supported: false,
+            pointer_shapes: false,
+            pointer_shape_names: Default::default(),
+            pointer_shape: crate::pointer_shape::PointerShape::Arrow,
             resize_repaint_needed: false,
             minimap: inline_images::MinimapState::new(layout_prefs.minimap),
             picture_cover: popups::PictureCover::default(),
@@ -6332,6 +6385,7 @@ pub fn run(
                 .store(app.sixel_supported, std::sync::atomic::Ordering::Relaxed);
         }
         app.legacy_ctrl_punct = host.answered && !host.kitty_keyboard;
+        app.pointer_shapes = host.pointer_shapes;
         (host.declrmm, host.kitty_keyboard)
     };
     crate::startup_trace::mark("host terminal answered");
@@ -6447,6 +6501,10 @@ pub fn run(
         use std::io::Write;
         let mut out = stdout();
         out.write_all(&set_title_seq("")).ok();
+        // Give the pointer back: an arrow set here would stay over the shell.
+        if app.pointer_shapes {
+            out.write_all(crate::pointer_shape::RESET_SEQUENCE).ok();
+        }
         // Revert the host terminal's default colors (OSC 110/111, plus the
         // iTerm2 sRGB override where present) so the user's shell after
         // croft exits doesn't keep our forced theme colours.
@@ -7056,6 +7114,7 @@ fn main_loop(
                     app.last_frame_cursor,
                 )
             })?;
+            app.resync_pointer_shape();
             crate::startup_trace::mark("frame drawn");
             let mut underlays = app.image_underlays(drawn);
             frames_in_window += 1;

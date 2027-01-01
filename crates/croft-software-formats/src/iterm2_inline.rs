@@ -537,6 +537,9 @@ pub struct HostProbe {
     /// protocol pushed it reports Ctrl+/ and Ctrl+7 apart; without it both
     /// are the byte 0x1F (#1007).
     pub kitty_keyboard: bool,
+    /// It answered `OSC 22 ; ?pointer ST` with `1`: it draws the pointer
+    /// shape croft asks for (see [`crate::pointer_shape`]).
+    pub pointer_shapes: bool,
     /// It answered DECRQM for DEC mode 69 (`\x1b[?69;1$y` or `\x1b[?69;2$y`),
     /// proving support for `DECLRMM` left/right scroll margins on split panes.
     pub declrmm: bool,
@@ -546,7 +549,10 @@ impl HostProbe {
     /// Read the replies in `reply`, ignoring bytes around them.
     pub fn parse(reply: &[u8]) -> Self {
         let text = String::from_utf8_lossy(reply);
-        let mut probe = HostProbe::default();
+        let mut probe = HostProbe {
+            pointer_shapes: crate::pointer_shape::reply_says_supported(reply),
+            ..HostProbe::default()
+        };
         for (at, _) in text.match_indices("\x1b[?") {
             let tail = &text[at + 3..];
             let params = tail
@@ -613,6 +619,9 @@ fn known_host_probe_from_env() -> Option<HostProbe> {
         // Ghostty implements DEC mode 69 (DECLRMM); Kitty keeps full-width
         // DECSTBM only so split panes never emit unsupported DECSLRM.
         declrmm: is_ghostty,
+        // Both set pointer shapes on request. Ghostty never answers the query,
+        // and a kitty older than 0.31 ignores the sequence.
+        pointer_shapes: true,
     })
 }
 
@@ -645,7 +654,12 @@ pub fn ask_host() -> PendingHostProbe {
     use std::io::Write;
     let mut out = std::io::stdout();
     PendingHostProbe {
-        sent: out.write_all(b"\x1b[?u\x1b[?69$p\x1b[c").is_ok() && out.flush().is_ok(),
+        // The OSC 22 query sits before DA1, so a terminal that answers it
+        // does so ahead of DA1's `c` that ends the read.
+        sent: out.write_all(b"\x1b[?u\x1b[?69$p").is_ok()
+            && out.write_all(crate::pointer_shape::QUERY_SEQUENCE).is_ok()
+            && out.write_all(b"\x1b[c").is_ok()
+            && out.flush().is_ok(),
         known: None,
         partial: Vec::with_capacity(48),
         started: std::time::Instant::now(),
@@ -2246,6 +2260,7 @@ mod tests {
                 answered: true,
                 sixel: false,
                 kitty_keyboard: true,
+                pointer_shapes: false,
                 declrmm: false,
             }
         );
@@ -2255,6 +2270,7 @@ mod tests {
                 answered: true,
                 sixel: true,
                 kitty_keyboard: false,
+                pointer_shapes: false,
                 declrmm: false,
             }
         );
@@ -2264,6 +2280,7 @@ mod tests {
                 answered: true,
                 sixel: true,
                 kitty_keyboard: true,
+                pointer_shapes: false,
                 declrmm: true,
             }
         );

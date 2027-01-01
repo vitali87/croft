@@ -203,6 +203,7 @@ pub static SETTINGS: &[Setting] = &[
     user("screen_reader"),
     user("screen_reader_command").values(Values::OptionalText),
     user("software_cursor_blink"),
+    user("pointer_shape_names").values(Values::OneOf(&["x11", "css"])),
     user("codeql_cli_path").values(Values::OptionalText),
     user("python_interpreter").values(Values::OptionalText),
     user("locale")
@@ -287,6 +288,7 @@ review_ai_prefix | Review AI prefix | Set the marker for AI review comments. Lea
 screen_reader | Screen reader mode | Keep a steady caret and describe changes in the status bar.
 screen_reader_command | Speech command | Set the program that reads screen reader messages aloud.
 software_cursor_blink | Blink software cursor | Blink the caret drawn by Croft.
+pointer_shape_names | Pointer shape names | Choose the names Croft sends to the terminal to change the mouse pointer: X11 or CSS.
 codeql_cli_path | CodeQL executable | Choose the path to the CodeQL CLI.
 python_interpreter | Python interpreter | Set the path to the Python executable to use when a workspace has no interpreter selected.
 locale | Language | Choose the display language for menus and messages or follow the system.
@@ -378,7 +380,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 76);
+        assert_eq!(seen.len(), 77);
     }
 
     /// An optional setting is `null` by default and a declared optional

@@ -105,11 +105,12 @@ pub fn attach_client(socket: &Path) -> Result<PumpOutcome> {
 
 /// The escape bytes that hand a terminal back to the shell after the inner
 /// croft owned it: the same modes croft's own exit undoes (keyboard flags,
-/// cursor shape, alternate screen, mouse capture, bracketed paste, host
-/// colours), plus a visible cursor and plain SGR. Every sequence is a no-op
-/// on a terminal that never had the mode on.
+/// cursor and pointer shapes, alternate screen, mouse capture, bracketed
+/// paste, host colours), plus a visible cursor and plain SGR. Every sequence
+/// is a no-op on a terminal that never had the mode on.
 pub(super) fn client_teardown_seq() -> Vec<u8> {
     let mut seq = b"\x1b[0m\x1b]110\x07\x1b]111\x07\x1b[=0;1u".to_vec();
+    seq.extend_from_slice(crate::pointer_shape::RESET_SEQUENCE);
     let _ = crossterm::execute!(
         seq,
         crossterm::event::PopKeyboardEnhancementFlags,

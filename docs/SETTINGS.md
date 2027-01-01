@@ -162,7 +162,7 @@ which croft runs only when it has it), `tab_size`, `insert_spaces`, `detect_inde
 per-language editor keys; see below), `files_encoding`, `json_schemas` and `yaml_schemas`.
 
 Everything else — `disabled_extensions`, `push_follow_tags`, `mcp_consented`, `mcp_consented_manifests`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
-`mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
+`mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `pointer_shape_names`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
 `python_interpreter`, `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
@@ -796,6 +796,26 @@ straight away, since nothing in it runs until you press Enter.
 - `"never"` never asks.
 
 User config only: a cloned repo cannot turn the warning off.
+
+## Mouse pointer shape names
+
+In kitty, Ghostty and any terminal that answers the OSC 22 launch query, croft
+draws an I-beam over text, a hand over a navigator's comment box, a double
+arrow over the seams that resize a split, and an arrow elsewhere. Terminals
+disagree on what the shapes are called, so the names are a setting:
+
+```json
+{
+  "pointer_shape_names": "css"
+}
+```
+
+`"css"` (the default) asks by the CSS cursor names of [kitty's pointer-shapes
+specification](https://sw.kovidgoyal.net/kitty/pointer-shapes/) (`text`,
+`default`, `pointer`, `ew-resize`, `ns-resize`), the only ones Ghostty knows.
+`"x11"` asks by X11 cursor-font name (`xterm`, `left_ptr`, `hand2`,
+`sb_h_double_arrow`, `sb_v_double_arrow`), as xterm's original proposal does.
+User config only. Takes effect without a restart.
 
 ## Notification sinks
 

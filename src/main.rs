@@ -15,10 +15,10 @@ pub(crate) use croft_software_core::{
     asciicast, cell_map, collab, color_depth, command_history, command_registry, deep_link,
     default_formatter, diff, editorconfig, ext_proto, file_encoding, file_index, git, glob_list,
     gradient, hot_exit, idle_wait, io_cap, jobs, jsonc, jsonc_edit, keymap, layout_prefs,
-    line_edit, magic, oom, output, packed_lines, paths, permalink, private_file, proc, profiles,
-    program_status, python_env, recent, session, session_host, session_record, session_state,
-    shell_integration, snippets, ssh_hosts, startup_gate, sticky_notes, tex_text, text_edit,
-    workspace,
+    line_edit, magic, oom, output, packed_lines, paths, permalink, pointer_shape, private_file,
+    proc, profiles, program_status, python_env, recent, session, session_host, session_record,
+    session_state, shell_integration, snippets, ssh_hosts, startup_gate, sticky_notes, tex_text,
+    text_edit, workspace,
 };
 #[allow(unused_imports)]
 pub(crate) use croft_software_formats::{

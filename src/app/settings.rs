@@ -1864,6 +1864,7 @@ impl App {
         self.fleet_timeout_secs = p.fleet_timeout_secs;
         self.code_scanning = p.code_scanning;
         self.multiline_paste_warning = p.terminal_multiline_paste_warning;
+        self.pointer_shape_names = p.pointer_shape_names;
         self.http_request_timeout_secs = p.http_request_timeout_secs;
         let was_excluded = std::mem::replace(
             &mut self.remote_offer_excluded,

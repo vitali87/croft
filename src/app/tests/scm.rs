@@ -8610,6 +8610,24 @@ fn initialize_repository_palette_guards_existing_nested_and_parent_repos() {
     assert!(app.status.contains("subfolders"), "{}", app.status);
 }
 
+/// The pointer is an I-beam over the commit message box, as over editor text,
+/// and an arrow elsewhere in the Source Control view.
+#[test]
+fn the_pointer_is_an_i_beam_over_the_commit_message_box() {
+    let (_tmp, mut app) = scm_ready_to_commit();
+    draw(&mut app, 120, 40);
+    let input = app.source_control.last_input_area;
+    assert!(input.width > 0);
+    assert_eq!(
+        app.pointer_shape_at(input.x + 2, input.y + 1),
+        crate::pointer_shape::PointerShape::Text
+    );
+    assert_eq!(
+        app.pointer_shape_at(input.x + 2, input.bottom() + 3),
+        crate::pointer_shape::PointerShape::Arrow
+    );
+}
+
 /// A normalized match with an insertion and a deletion can add a display
 /// row. A later selection must still stage only the file line shown (#1014).
 #[test]

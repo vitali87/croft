@@ -203,6 +203,25 @@ impl EditorFind {
         crate::widgets::line_edit::clamp(&self.query, self.caret)
     }
 
+    /// Whether `(col, row)` is on one of the bar's input rows, past the marker
+    /// and clear of the mode chips: where the pointer is an I-beam.
+    pub fn input_at(&self, col: u16, row: u16) -> bool {
+        let r = self.last_rect;
+        if r.width < 3 || r.height < 3 || col < r.x || col >= r.x + r.width {
+            return false;
+        }
+        let inner_h = r.height.saturating_sub(2);
+        let on_input = match row.checked_sub(r.y + 1) {
+            Some(0) => true,
+            Some(1) => self.replace_visible && inner_h >= 2,
+            _ => false,
+        };
+        on_input
+            && col >= r.x + 1 + FIND_MARKER_CELLS
+            && col < r.x + r.width - 1
+            && self.chip_layout().hit(col, row).is_none()
+    }
+
     /// A left click at `(col, row)`. Returns `Some` when it landed on the bar,
     /// which then owns it: a click on a mode chip returns that toggle without
     /// moving the caret; a click on an input row focuses that row and puts its

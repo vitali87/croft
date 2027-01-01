@@ -352,6 +352,32 @@ impl Editor {
         self.caret_scroll_allowed = false;
     }
 
+    /// Whether the cell `(col, row)` lies over the text itself: inside the
+    /// pane, right of the gutter and off the scrollbars. Where the pointer is
+    /// an I-beam.
+    pub fn over_text(&self, col: u16, row: u16) -> bool {
+        let inner = self.last_inner;
+        let text_x = inner.x.saturating_add(self.last_gutter_width + 1);
+        col >= text_x
+            && col < inner.x.saturating_add(inner.width)
+            && row >= inner.y
+            && row < inner.y.saturating_add(inner.height)
+            && !(self.last_scrollbar.width > 0
+                && col >= self.last_scrollbar.x
+                && col
+                    < self
+                        .last_scrollbar
+                        .x
+                        .saturating_add(self.last_scrollbar.width))
+            && !(self.last_hscrollbar.height > 0
+                && row >= self.last_hscrollbar.y
+                && row
+                    < self
+                        .last_hscrollbar
+                        .y
+                        .saturating_add(self.last_hscrollbar.height))
+    }
+
     /// Recompute the visible text width from `last_inner` / `last_gutter_width`
     /// (set during the most recent render) and use it to decide whether the
     /// current cursor column is on-screen. This is the same arithmetic the
