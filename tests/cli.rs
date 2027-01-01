@@ -2643,6 +2643,248 @@ fn chart_options(args: &[&str], input: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn plot_exporter(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let tg = dir.join("tg");
+    image::RgbImage::from_pixel(320, 160, image::Rgb([45, 88, 128]))
+        .save(dir.join("sample.png"))
+        .unwrap();
+    std::fs::write(
+        &tg,
+        r#"#!/usr/bin/env python3
+import json,os,pathlib,sys
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+spec = json.load(sys.stdin)
+(root/'trace').write_text(json.dumps([args,spec]))
+mode = os.environ.get('TEST_TG_PNG')
+if mode == 'fail':
+    print('private chart data',file=sys.stderr)
+    sys.exit(3)
+if mode == 'race': (root/'result.png').write_bytes(b'keep me')
+png = (root/'sample.png').read_bytes()
+if mode == 'invalid': png = png[:32]
+if mode == 'incomplete': png = png[:-12]
+if mode == 'trailing': png += b'unexpected output'
+if mode == 'oversize': png = b'x' * (2 * 1024 * 1024)
+assert args[args.index('--output')+1] == '/dev/stdout'
+sys.stdout.buffer.write(png)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    tg
+}
+
+#[test]
+fn plot_export_creates_a_private_png_or_writes_to_a_pipe_without_opening_a_split() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let tg = plot_exporter(root);
+    let expected = std::fs::read(root.join("sample.png")).unwrap();
+    for destination in ["result.png", "-"] {
+        let result = Command::cargo_bin("croft")
+            .unwrap()
+            .current_dir(root)
+            .env("CROFT_TG", &tg)
+            .env("CROFT_VIEW_SOCK", root.join("absent"))
+            .args([
+                "plot",
+                "--x",
+                "Day",
+                "--viewport",
+                "320x160",
+                "--renderer",
+                "svg",
+                "-o",
+                destination,
+            ])
+            .write_stdin("Day,Online,Store\nMon,11,18\nTue,19,22\n")
+            .assert()
+            .success();
+        if destination == "-" {
+            assert_eq!(result.get_output().stdout, expected);
+        } else {
+            let file = root.join(destination);
+            assert!(result.get_output().stdout.is_empty());
+            assert_eq!(std::fs::read(&file).unwrap(), expected);
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let trace: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("trace")).unwrap()).unwrap();
+        assert!(trace[1].get("toolbox").is_none());
+        assert!(trace[1].get("dataZoom").is_none());
+        assert_eq!(trace[1]["series"][1]["data"], serde_json::json!([18., 22.]));
+        let args = trace[0].as_array().unwrap();
+        for word in ["chart", "--output", "320x160", "svg"] {
+            assert!(args.contains(&serde_json::json!(word)), "{args:?}");
+        }
+        assert!(!args.contains(&serde_json::json!("result.png")));
+    }
+}
+
+#[test]
+fn plot_export_uses_a_still_color_key_for_heatmaps() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    Command::cargo_bin("croft")
+        .unwrap()
+        .env("CROFT_TG", plot_exporter(root))
+        .args([
+            "plot",
+            "--type",
+            "heatmap",
+            "--x",
+            "Day",
+            "-o",
+            "-",
+            "--viewport",
+            "320x160",
+        ])
+        .write_stdin("Day,Online,Store\nMon,11,18\nTue,19,22\n")
+        .assert()
+        .success();
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("trace")).unwrap()).unwrap();
+    assert_eq!(trace[1]["visualMap"]["calculable"], false);
+    assert_eq!(
+        trace[1]["visualMap"]["text"],
+        serde_json::json!(["22", "11"])
+    );
+    assert!(trace[1].get("dataZoom").is_none());
+}
+
+#[test]
+fn plot_export_preserves_custom_echarts_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let option = serde_json::json!({"series":{"type":"line","data":[1,4]},"toolbox":{"show":true},"dataZoom":[{"start":50}]});
+    Command::cargo_bin("croft")
+        .unwrap()
+        .env("CROFT_TG", plot_exporter(root))
+        .args([
+            "plot",
+            "--type",
+            "echarts",
+            "-o",
+            "-",
+            "--viewport",
+            "320x160",
+        ])
+        .write_stdin(option.to_string())
+        .assert()
+        .success();
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("trace")).unwrap()).unwrap();
+    assert_eq!(trace[1], option);
+}
+
+#[test]
+fn plot_export_refuses_conflicts_and_unsafe_sizes_before_launching_tg() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let tg = plot_exporter(root);
+    for flags in [
+        &["--live"][..],
+        &["--interactive"],
+        &["--text"],
+        &["--print-option"],
+        &["--width", "80"],
+        &["--height", "40"],
+        &["--viewport", "0x0"],
+        &["--viewport", "4096x4096"],
+        &["--viewport", "1280x"],
+        &["--viewport", "6000x240"],
+        &["--renderer", "unknown"],
+    ] {
+        let result = Command::cargo_bin("croft")
+            .unwrap()
+            .current_dir(root)
+            .env("CROFT_TG", &tg)
+            .args(["plot", "--output", "result.png"])
+            .args(flags)
+            .write_stdin("2\n5\n7\n")
+            .assert()
+            .failure();
+        let error = String::from_utf8_lossy(&result.get_output().stderr);
+        assert_eq!(result.get_output().status.code(), Some(2), "{flags:?}");
+        assert!(
+            error.contains("cannot be used with") || error.contains("invalid value"),
+            "{flags:?}: {error}"
+        );
+    }
+    assert!(!root.join("trace").exists());
+    assert!(!root.join("result.png").exists());
+}
+
+#[test]
+fn plot_export_checks_the_png_and_never_replaces_a_destination() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let tg = plot_exporter(root);
+    let file = root.join("result.png");
+    let export = |mode: &str| {
+        let size = if mode == "wrong" {
+            "640x320"
+        } else {
+            "320x160"
+        };
+        let result = Command::cargo_bin("croft")
+            .unwrap()
+            .env("CROFT_TG", &tg)
+            .env("TEST_TG_PNG", mode)
+            .current_dir(root)
+            .args([
+                "plot",
+                "--type",
+                "bar",
+                "--output",
+                "result.png",
+                "--viewport",
+                size,
+            ])
+            .write_stdin("1\n2\n")
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "Accepted {mode}");
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!error.contains("private chart data"));
+        if matches!(mode, "incomplete" | "trailing") {
+            assert!(error.contains("Incomplete PNG"), "{mode}: {error}");
+        }
+    };
+    for mode in [
+        "invalid",
+        "fail",
+        "wrong",
+        "oversize",
+        "incomplete",
+        "trailing",
+    ] {
+        export(mode);
+        assert!(
+            root.join("trace").exists(),
+            "{mode} did not exercise the renderer"
+        );
+        std::fs::remove_file(root.join("trace")).unwrap();
+        assert!(!file.exists());
+    }
+    export("race");
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    std::fs::remove_file(root.join("trace")).unwrap();
+    export("existing");
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep me");
+    std::fs::remove_file(&file).unwrap();
+    symlink("absent.png", &file).unwrap();
+    export("symlink");
+    assert!(file.is_symlink());
+    assert!(!root.join("absent.png").exists());
+    assert!(!root.join("trace").exists());
+}
+
 #[test]
 fn interactive_plot_line_heatmap_and_candlestick_export_real_options() {
     let csv = "day,one,two\nMon,1,3\nTue,2,4\n";

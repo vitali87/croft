@@ -205,7 +205,8 @@ pub enum CliCommand {
     /// iTerm2 / Kitty terminals and a braille or block chart anywhere else.
     /// Headers are detected; `--x` names the label column, `--y` the series
     /// (repeatable).
-    /// Use `--interactive` for zoom, hover and streaming with TGK.
+    /// Use `--interactive` for zoom, hover and streaming or `--output` to
+    /// save a PNG with TGK.
     Plot(PlotArgs),
     /// Inspect and test a local web page with TGK.
     Preview {

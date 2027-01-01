@@ -62,11 +62,12 @@ pub(super) fn render(args: &PlotArgs) -> Result<()> {
         input
             .take(MAX_CHART_BYTES as u64 + 1)
             .read_to_string(&mut data)?;
-        ensure!(
-            data.len() <= MAX_CHART_BYTES,
-            "Interactive plot input exceeds 8 MiB"
-        );
-        emit(args, &mut out, options::build(args, &data)?)?;
+        ensure!(data.len() <= MAX_CHART_BYTES, "Plot input exceeds 8 MiB");
+        let option = options::build(args, &data)?;
+        if let Some(path) = &args.output {
+            return super::png::save(args, path, option);
+        }
+        emit(args, &mut out, option)?;
     }
     out.context("No data to plot")?.finish()
 }
@@ -114,11 +115,7 @@ fn emit(args: &PlotArgs, out: &mut Option<Output>, mut option: Value) -> Result<
         // Retain the user's current zoom when merging new rows.
         option.as_object_mut().unwrap().remove("dataZoom");
     }
-    let mut bytes = serde_json::to_vec(&option)?;
-    ensure!(
-        bytes.len() <= MAX_CHART_BYTES,
-        "ECharts option exceeds 8 MiB"
-    );
+    let mut bytes = options::encode(&option)?;
     if out.is_none() {
         *out = Some(if args.print_option {
             Output::Print(io::stdout())

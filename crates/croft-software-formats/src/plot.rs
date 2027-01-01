@@ -582,7 +582,7 @@ pub fn format_num(v: f64) -> String {
 /// values never collapse to identical labels. Keeps [`format_num`] when it
 /// already separates every distinct adjacent pair; otherwise steps up decimal
 /// or scientific precision uniformly across the axis.
-fn format_axis(values: &[f64]) -> Vec<String> {
+pub fn format_axis(values: &[f64]) -> Vec<String> {
     let initial: Vec<String> = values.iter().map(|&v| format_num(v)).collect();
     let has_collision = |labels: &[String]| {
         values.windows(2).zip(labels.windows(2)).any(|(vs, ls)| {
