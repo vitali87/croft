@@ -1395,7 +1395,11 @@ impl Widget for &mut Editor {
                 let line = self.sticky_lines[i];
                 let y = inner.y + i as u16;
                 for x in inner.x..inner.x + inner.width {
-                    buf[(x, y)].set_symbol(" ");
+                    // A reset, not a patch: the content row underneath keeps
+                    // its bold and italic otherwise, which then show through
+                    // the header at the columns the text below happens to
+                    // have them.
+                    buf[(x, y)].reset();
                     buf[(x, y)].set_style(Style::default().bg(bg));
                 }
                 paint_gutter_number(
