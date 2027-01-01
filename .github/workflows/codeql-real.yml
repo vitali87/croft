@@ -1,0 +1,20 @@
+# Temporary: runs the real-CLI test of #578's published packs. Removed before merging.
+name: real CodeQL CLI
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the published pack tests with the runner's CodeQL
+        run: |
+          set -euo pipefail
+          CROFT_TEST_CODEQL="$(ls -d /opt/hostedtoolcache/CodeQL/*/x64/codeql/codeql | sort -V | tail -1)"
+          export CROFT_TEST_CODEQL
+          "$CROFT_TEST_CODEQL" version
+          cargo test --locked --bin croft -- --ignored --nocapture --test-threads=1 real_published_pack
