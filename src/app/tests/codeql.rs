@@ -4836,7 +4836,7 @@ fn codeql_run_variant_analysis_bundles_the_query_and_posts_it_to_the_controller(
 echo "codeql $*" >> '{log}'
 case "$1 $2" in
   "pack install") exit 0 ;;
-  "pack bundle") out="${{3#--output=}}"; dir="$5"
+  "pack bundle") out="${{4#--output=}}"; dir="$6"
      {{ cat "$dir/qlpack.yml"; (cd "$dir" && find . -type f | sort); }} > "$out" ;;
 esac
 "#,
@@ -5054,7 +5054,7 @@ echo "codeql $*" >> '{log}'
 case "$1 $2 $3" in
   "pack download acme/missing") echo "A fatal error occurred: no such pack" >&2; exit 2 ;;
   "resolve queries"*) echo '{queries}' ;;
-  "pack bundle"*) cp "$6/qlpack.yml" "${{4#--output=}}" ;;
+  "pack bundle"*) cp "$7/qlpack.yml" "${{5#--output=}}" ;;
 esac
 "#,
                 log = log.display()

@@ -132,7 +132,15 @@ fn is_pack_source(path: &Path) -> bool {
 /// inside a huge checkout cannot fill the disk.
 pub const PACK_FILE_CAP: usize = 20_000;
 
-fn copy_pack_sources(from: &Path, to: &Path, copied: &mut usize) -> Result<(), String> {
+/// Copy the pack sources under `from` to `to`. Of the queries only those in
+/// `queries` go along: no other file can use one, and the CLI compiles every
+/// query of a pack it bundles, which takes very long for GitHub's own packs.
+fn copy_pack_sources(
+    from: &Path,
+    to: &Path,
+    queries: &[PathBuf],
+    copied: &mut usize,
+) -> Result<(), String> {
     let entries = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -146,7 +154,9 @@ fn copy_pack_sources(from: &Path, to: &Path, copied: &mut usize) -> Result<(), S
             continue;
         };
         if kind.is_dir() {
-            copy_pack_sources(&path, &to.join(&name), copied)?;
+            copy_pack_sources(&path, &to.join(&name), queries, copied)?;
+        } else if path.extension().is_some_and(|e| e == "ql") && !queries.contains(&path) {
+            continue;
         } else if kind.is_file() && is_pack_source(&path) {
             *copied += 1;
             if *copied > PACK_FILE_CAP {
@@ -173,7 +183,7 @@ fn copy_pack(dir: &Path, file: &Path, queries: &[PathBuf], pack: &Path) -> Resul
                 .map_err(|_| format!("{} is outside its pack", query.display()))
         })
         .collect::<Result<Vec<String>, String>>()?;
-    copy_pack_sources(dir, pack, &mut 0)?;
+    copy_pack_sources(dir, pack, queries, &mut 0)?;
     // The lock file of a published pack says that it is compiled. Left so,
     // the CLI refuses to install what this copy of its sources depends on.
     let lock = pack.join("codeql-pack.lock.yml");
@@ -268,11 +278,13 @@ pub fn prepare_pack(query: &Path, language: &str, dest: &Path) -> Result<PathBuf
     Ok(pack)
 }
 
-/// `codeql` arguments bundling the pack in `dir` into the archive `out`.
+/// `codeql` arguments bundling the pack in `dir` into the archive `out`,
+/// compiling its queries on every core.
 pub fn pack_bundle_args(dir: &Path, out: &Path) -> Vec<String> {
     vec![
         String::from("pack"),
         String::from("bundle"),
+        String::from("--threads=0"),
         format!("--output={}", out.display()),
         String::from("--"),
         dir.display().to_string(),
@@ -1048,6 +1060,7 @@ mod tests {
             "name: codeql/go-queries\nextractor: go\ndefaultSuite:\n  - query: \"Security/A.ql\"\n  - query: \"Security/B.ql\"\n"
         );
         assert!(sent.join("Security/B.ql").is_file());
+        assert!(!sent.join("Lines.ql").exists());
         assert!(!sent.join("Security/A.qlx").exists());
         assert_eq!(
             std::fs::read_to_string(sent.join("codeql-pack.lock.yml")).unwrap(),
