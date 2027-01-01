@@ -72,6 +72,24 @@ impl Cli {
             }
             Some(CliCommand::Ls) => crate::session_cli::list(),
             Some(CliCommand::Plot(args)) => plot(args),
+            Some(CliCommand::Preview {
+                action:
+                    PreviewAction::Check {
+                        url,
+                        steps,
+                        screenshot,
+                        timeout,
+                        cols,
+                        rows,
+                    },
+            }) => crate::app::check_preview(
+                &url,
+                steps.as_deref(),
+                screenshot.as_deref(),
+                timeout,
+                cols,
+                rows,
+            ),
             Some(CliCommand::PaneHost {
                 socket,
                 size,

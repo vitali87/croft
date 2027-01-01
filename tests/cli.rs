@@ -2938,3 +2938,264 @@ fn interactive_plot_sparse_first_row_preserves_the_header_delimiter_and_series()
     assert_eq!(mixed[0]["series"].as_array().unwrap().len(), 1);
     assert_eq!(mixed[0]["series"][0]["name"], "value");
 }
+
+fn check_renderer(dir: &std::path::Path, behaviour: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("tg");
+    let script = r#"#!/usr/bin/env python3
+import sys, pathlib, json, urllib.parse, re
+folder=pathlib.Path(__file__).parent
+mode="MODE"
+def say(event,**fields):
+    print(json.dumps(dict(event=event,view='preview',**fields)),flush=True)
+for raw in sys.stdin:
+    with (folder/'trace').open('a') as out: out.write(raw)
+    obj=json.loads(raw)
+    if obj.get('op')=='open':
+        origin=obj['spec']['url']
+        if mode=='redirect': origin="https://outside.invalid/"
+        say('page',url=origin)
+        say('page',loading=False)
+    if obj.get('op')=='navigate':
+        script=urllib.parse.unquote(obj['url'])
+        marker=re.search(r"croft-check-[a-f0-9]+:", script)[0]
+        say('console',level='warn',text='example warning')
+        say('console',level='info',text='croft-check-wrong:'+json.dumps({'ok':True}))
+        if mode=='silent': continue
+        if mode.startswith('parts-'):
+            size=40000 if mode=='parts-big' else 1500
+            report=json.dumps(dict(ok=True,text='x🌙'*size,completed=3),ensure_ascii=False)
+            parts=[report[i:i+480] for i in range(0,len(report),480)]
+            for i,part in enumerate(parts):
+                if i==1 and mode=='parts-missing': continue
+                tag='=' if i==len(parts)-1 else '+'
+                say('console',level='info',text=marker+tag+str(i)+':'+part)
+            continue
+        failed=mode in ('fail','failed-and-bad')
+        say('console',level='info',text=marker+json.dumps(dict(ok=not failed,title='Test app',text='Done',completed=3,error='assertion failed' if failed else None)))
+    if obj.get('op')=='snapshot':
+        picture="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        if mode=='late': continue
+        if mode=='lost': sys.exit(1)
+        if mode=='after-redirect': say('page',url='http://localhost:1234/')
+        say('snapshot',request=obj['request'],png='bad' if mode in ('bad-png','failed-and-bad') else picture)
+"#;
+    std::fs::write(&path, script.replace("MODE", behaviour)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[test]
+fn preview_check_reports_interactions_and_creates_a_private_png() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let picture = tmp.path().join("sample.png");
+    let tg = check_renderer(tmp.path(), "ok");
+    let steps = r##"[{"action":"fill","selector":"#task","value":"milk"},{"action":"click","selector":"#add"},{"action":"expect","selector":"li","text":"milk"}]"##;
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args([
+            "preview",
+            "check",
+            "http://127.0.0.1:5123/tasks",
+            "--steps",
+            "-",
+            "--screenshot",
+        ])
+        .arg(&picture)
+        .env("CROFT_TG", &tg)
+        .write_stdin(steps.as_bytes().to_vec())
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["title"], "Test app");
+    assert_eq!(report["completed"], 3);
+    assert!(report.to_string().contains("example warning"));
+    assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(
+        std::fs::metadata(&picture).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let trace = std::fs::read_to_string(tmp.path().join("trace")).unwrap();
+    assert!(trace.contains("javascript:") && trace.contains("milk"));
+}
+
+#[test]
+fn preview_check_refuses_remote_targets_scripts_and_overwrites_before_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let picture = tmp.path().join("sample.png");
+    let tg = check_renderer(tmp.path(), "ok");
+    std::fs::write(&picture, "unchanged").unwrap();
+    for (url, plan, existing) in [
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"evaluate","script":"alert(1)"}]"#,
+            false,
+        ),
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"click","selector":"a","other":true}]"#,
+            false,
+        ),
+        (
+            "http://localhost:8123/",
+            r#"[{"action":"fill","selector":"input"}]"#,
+            false,
+        ),
+        ("https://outside.invalid/", "[]", false),
+        ("file:///tmp/a", "[]", false),
+        ("http://user:pw@127.0.0.1:3000/", "[]", false),
+        ("http://localhost:8123/", "[]", true),
+    ] {
+        let mut cmd = Command::cargo_bin("croft").unwrap();
+        cmd.args(["preview", "check", url, "--steps", "-"])
+            .env("CROFT_TG", &tg)
+            .write_stdin(plan.as_bytes().to_vec());
+        if existing {
+            cmd.arg("--screenshot").arg(&picture);
+        }
+        let out = cmd.assert().failure();
+        let error = String::from_utf8_lossy(&out.get_output().stderr);
+        let expected = if existing {
+            "already exists"
+        } else if plan == "[]" {
+            "loopback"
+        } else {
+            "Invalid preview steps"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("user:pw"));
+    }
+    assert!(!tmp.path().join("trace").exists());
+    assert_eq!(std::fs::read_to_string(&picture).unwrap(), "unchanged");
+}
+
+#[test]
+fn preview_check_reports_failed_assertions_and_stops_on_redirect_timeout_or_bad_png() {
+    for mode in ["fail", "redirect", "silent", "bad-png"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let picture = tmp.path().join("sample.png");
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args([
+                "preview",
+                "check",
+                "http://[::1]:4831/",
+                "--timeout",
+                "2",
+                "--screenshot",
+            ])
+            .arg(&picture)
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        let trace = std::fs::read_to_string(tmp.path().join("trace")).unwrap();
+        if mode == "fail" {
+            assert!(picture.is_file());
+            let report: serde_json::Value =
+                serde_json::from_slice(&out.get_output().stdout).unwrap();
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["error"], "assertion failed");
+        } else {
+            assert!(!picture.exists());
+        }
+        if mode == "redirect" {
+            assert!(
+                !trace.contains("javascript:"),
+                "origin change must stop actions"
+            );
+        }
+        if mode == "silent" {
+            assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("Timed out"));
+        }
+    }
+}
+
+#[test]
+fn preview_check_preserves_the_result_when_snapshot_capture_fails() {
+    for mode in [
+        "bad-png",
+        "lost",
+        "late",
+        "after-redirect",
+        "cannot-write",
+        "failed-and-bad",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let dest = tmp.path().join(if mode == "cannot-write" {
+            "missing/file.png"
+        } else {
+            "result.png"
+        });
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args([
+                "preview",
+                "check",
+                "http://127.0.0.1:4831/",
+                "--timeout",
+                "2",
+                "--screenshot",
+            ])
+            .arg(&dest)
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        let output = out.get_output();
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+                panic!(
+                    "{mode} lost the finished report: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["completed"], 3);
+        assert_eq!(report["text"], "Done");
+        assert_eq!(report["console"].as_array().unwrap().len(), 1);
+        if mode == "failed-and-bad" {
+            assert_eq!(report["error"], "assertion failed");
+        }
+        assert!(
+            report["screenshot_error"]
+                .as_str()
+                .is_some_and(|why| !why.is_empty())
+        );
+        assert!(report["screenshot"].is_null());
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn preview_check_preserves_long_unicode_reports_across_console_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tg = check_renderer(tmp.path(), "parts-ok");
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["preview", "check", "http://127.0.0.1:4831/"])
+        .env("CROFT_TG", &tg)
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["text"], "x🌙".repeat(1500));
+    assert_eq!(report["console"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn preview_check_rejects_missing_or_unbounded_console_parts() {
+    for (mode, reason) in [("parts-missing", "sequence"), ("parts-big", "too large")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tg = check_renderer(tmp.path(), mode);
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args(["preview", "check", "http://127.0.0.1:4831/"])
+            .env("CROFT_TG", &tg)
+            .assert()
+            .failure();
+        assert!(out.get_output().stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+        assert!(stderr.contains(reason), "{mode} {stderr}");
+    }
+}

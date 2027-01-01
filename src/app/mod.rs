@@ -78,6 +78,7 @@ mod vim_ops;
 mod vim_repeat;
 mod wanted_viewers;
 mod web_preview;
+pub(crate) use web_preview::check::run as check_preview;
 mod welcome;
 mod welcome_screen;
 mod workbench;

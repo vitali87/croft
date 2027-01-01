@@ -934,6 +934,54 @@ npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-
     plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
 
+### Check a local app from a script or agent
+
+Run `croft preview check http://127.0.0.1:3000/` to print a JSON report.
+It includes visible page text, a sample of controls and their rectangles,
+recent resource timing entries and console warnings and errors.
+Use the actual URL from your development server. The check starts a fresh TGK
+browser and needs no graphical terminal. It does not reuse cookies or other
+state from an open editor tab.
+
+To exercise a page, save an array of steps as `smoke.json`. This example
+adds an item and checks its label.
+
+```json
+[
+  {"action":"fill","selector":"#task","value":"Record the demo"},
+  {"action":"click","selector":"#add"},
+  {"action":"expect","selector":"li:last-child","text":"Record the demo"}
+]
+```
+
+```sh
+croft preview check "$APP" --steps smoke.json --screenshot result.png
+croft view result.png
+```
+
+Each selector should match one visible element. `wait` waits for that element,
+`scroll` brings it into view, `click` calls its DOM click handler, and `expect`
+waits for a substring of its visible text. `fill` and `select` set a `value`.
+`check` takes a boolean `checked` for a checkbox. `count` waits for an exact
+`count` of matching nodes, including hidden nodes. Use `--steps -` to read
+from stdin. A plan is limited to 64 steps and 64 KiB. `--cols` and `--rows`
+set the TGK viewport in terminal cells. `--timeout` defaults to 15 seconds.
+
+A failed step produces a report with `ok` false and exits unsuccessfully.
+If requested, the check allows two more seconds to capture a private PNG,
+even after a failed step. Choose a new destination each time. If capture or
+writing fails, the check keeps the completed report and any step error,
+sets `ok` to false, includes `screenshot_error` and exits unsuccessfully.
+A launch failure, timeout, blocked script, page dialog or change of origin
+before the steps finish can stop the check without a report.
+
+Only run this on trusted local pages. It runs page scripts and can trigger
+real form submissions or network requests. Keep the steps within one document.
+Cross-document navigation can interrupt the check. A page controls its
+own output. Treat reports and screenshots as untrusted and potentially
+sensitive. This is a DOM smoke test, and it does not simulate physical
+keyboard or mouse events.
+
 ### Navigator visualizations
 
 Select code, measurements or prose and choose **Navigator: Visualize Selection or Reply**
