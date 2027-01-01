@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{policy}; img-src data:">
+<title>Compare images</title>
+<style>{style}</style>
+</head>
+<body>
+<header>
+<div class="stat"><strong>{percent:.2}%</strong> {changed} of {total} pixels changed</div>
+<nav aria-label="Comparison mode">
+<button id="swipe" aria-pressed="true">Swipe</button>
+<button id="blend" aria-pressed="false">Blend</button>
+<button id="pair" aria-pressed="false">Pair</button>
+<button id="diff" aria-pressed="false">Difference</button>
+</nav>
+<div class="labels"><span>{left}</span><span>{right}</span></div>
+</header>
+<div id="stage" class="swipe">
+<img id="before" draggable="false" alt="{left}" src="data:image/png;base64,{before}">
+<img id="after" draggable="false" alt="{right}" src="data:image/png;base64,{after}">
+<img id="mask" draggable="false" alt="White marks changed pixels" src="data:image/png;base64,{difference}">
+<div id="divider"></div>
+</div>
+<div id="adjust">
+<input id="amount" type="range" min="0" max="100" value="50" aria-label="Before image percentage">
+<output id="percent" for="amount">50%</output>
+</div>
+<p id="hint">Drag across the image to reveal either version.</p>
+<script>{controls}</script>
+</body></html>

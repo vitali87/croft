@@ -41,6 +41,8 @@ impl Drop for CatFileWorker {
 
 enum BatchOutcome {
     Blob(Vec<u8>),
+    /// The caller must drop this worker. Its stdout still holds the blob.
+    TooLarge,
     Missing,
     /// Non-blob object (tree/commit/tag), ambiguous spec, or protocol mismatch:
     /// fall back to `show_blob` (`git show`).
@@ -49,11 +51,15 @@ enum BatchOutcome {
 
 impl CatFileWorker {
     fn spawn(root: &Path, key: (PathBuf, std::ffi::OsString)) -> Option<Self> {
-        let mut cmd = Git::new()
+        let cmd = Git::new()
             .at(root)
             .without_optional_locks()
             .args(["cat-file", "--batch"])
             .into_command();
+        Self::start(cmd, key)
+    }
+
+    fn start(mut cmd: Command, key: (PathBuf, std::ffi::OsString)) -> Option<Self> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -70,7 +76,7 @@ impl CatFileWorker {
         })
     }
 
-    fn query(&mut self, spec: &str) -> Result<BatchOutcome, ()> {
+    fn query(&mut self, spec: &str, limit: usize) -> Result<BatchOutcome, ()> {
         let stdin = self.stdin.as_mut().ok_or(())?;
         stdin.write_all(spec.as_bytes()).map_err(|_| ())?;
         stdin.write_all(b"\n").map_err(|_| ())?;
@@ -96,6 +102,9 @@ impl CatFileWorker {
         let size: usize = parts.next().ok_or(())?.parse().map_err(|_| ())?;
         if parts.next().is_some() {
             return Err(());
+        }
+        if size > limit {
+            return Ok(BatchOutcome::TooLarge);
         }
         let mut data = vec![0u8; size];
         self.stdout.read_exact(&mut data).map_err(|_| ())?;
@@ -179,7 +188,7 @@ fn query_cat_file_batch(root: &Path, spec: &str) -> BatchOutcome {
         if uses_index && w.index_stamp.is_none() {
             w.index_stamp = cur_index_stamp;
         }
-        match w.query(spec) {
+        match w.query(spec, usize::MAX) {
             Ok(outcome) => {
                 let mut pool = cat_file_pool().lock().unwrap_or_else(|e| e.into_inner());
                 if pool.len() >= MAX_CAT_FILE_WORKERS {
@@ -253,6 +262,7 @@ fn read_blob_bytes(root: &Path, spec: &str, rel_path: &str) -> Result<Vec<u8>, S
             BatchOutcome::Missing => {
                 return Err(format!("path '{rel_path}' does not exist in {spec}"));
             }
+            BatchOutcome::TooLarge => return Err("Git blob exceeds size limit".into()),
             BatchOutcome::Fallback => {}
         }
     }
@@ -294,6 +304,58 @@ pub fn read_bytes_at_head(root: &Path, rel_path: &str) -> Result<Vec<u8>, String
         .ok_or_else(|| "non-utf8 workspace path".to_string())?;
     let spec = format!("HEAD:{rel_path}");
     read_blob_bytes(Path::new(path_str), &spec, rel_path)
+}
+
+/// A stored Git version. Previewing it must never run a checkout filter.
+#[derive(Clone, Copy)]
+pub enum BlobRevision {
+    Head,
+    Index,
+}
+
+/// Read a single local blob for a binary preview. A private batch worker
+/// checks the advertised size before allocating. Dropping it also discards
+/// the unread bytes on an oversized reply. It never caches the index.
+pub fn read_preview_blob(
+    root: &Path,
+    relative: &str,
+    rev: BlobRevision,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    if relative.is_empty()
+        || relative.contains(['\n', '\r', '\0'])
+        || !Path::new(relative)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("Invalid Git preview path".into());
+    }
+    let prefix = match rev {
+        BlobRevision::Head => "HEAD",
+        BlobRevision::Index => ":0",
+    };
+    let spec = format!("{prefix}:./{relative}");
+    let mut cmd = Git::new()
+        .at(root)
+        .outside_inherited_repo()
+        .without_optional_locks()
+        .never_prompting()
+        .args(["cat-file", "--batch"])
+        .into_command();
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
+    let key = (root.to_path_buf(), cmd.get_program().to_owned());
+    let mut reader =
+        CatFileWorker::start(cmd, key).ok_or("Could not start Git to read the image")?;
+    match reader
+        .query(&spec, limit)
+        .map_err(|()| "Unable to read the image from the local Git repository")?
+    {
+        BatchOutcome::Blob(data) => Ok(Some(data)),
+        BatchOutcome::Missing => Ok(None),
+        BatchOutcome::TooLarge => Err("Git image exceeds the preview size limit".into()),
+        BatchOutcome::Fallback => Err("Expected a Git image blob".into()),
+    }
 }
 
 /// The `git` command that prints the blob `spec` names.

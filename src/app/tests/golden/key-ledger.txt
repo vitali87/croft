@@ -215,6 +215,7 @@ editor | ctrl+k f | status="Format on Save: on"
 editor | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 editor | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
 editor | ctrl+k f12 | status="Focus a browser tab to see its console"
+editor | ctrl+k f3 | status="Open an image or select one in Source Control"
 editor | ctrl+k f4 | status="No enabled extension contributes a webview"
 editor | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 editor | ctrl+k f6 | +input("Open address" "" @0)
@@ -299,7 +300,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 464 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 465 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -547,6 +548,7 @@ selection | ctrl+k f | status="Format on Save: on"
 selection | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 selection | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
 selection | ctrl+k f12 | status="Focus a browser tab to see its console"
+selection | ctrl+k f3 | status="Open an image or select one in Source Control"
 selection | ctrl+k f4 | status="No enabled extension contributes a webview"
 selection | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 selection | ctrl+k f6 | +input("Open address" "" @0)
@@ -631,7 +633,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 464 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 465 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -878,6 +880,7 @@ explorer | ctrl+k f | status="Format on Save: on"
 explorer | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 explorer | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
 explorer | ctrl+k f12 | status="Focus a browser tab to see its console"
+explorer | ctrl+k f3 | status="Open an image or select one in Source Control"
 explorer | ctrl+k f4 | status="No enabled extension contributes a webview"
 explorer | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 explorer | ctrl+k f6 | +input("Open address" "" @0)
@@ -962,7 +965,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 464 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 465 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -1197,7 +1200,7 @@ terminal | ctrl+k ctrl+s | status="Saved <root>/main.rs" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+\ | typed=0:"\u{b}\u{1c}"
 terminal | ctrl+k ctrl+shift+c | status="Nothing selected: drag to select first" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" typed=0:"\u{b}" +go_to_symbol("" @0 > "")
-terminal | ctrl+k ctrl+shift+p | status="Command Palette: 464 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
+terminal | ctrl+k ctrl+shift+p | status="Command Palette: 465 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
 terminal | ctrl+k ctrl+shift+x | focus=side side=Extensions typed=0:"\u{b}"
 terminal | ctrl+k ctrl+t | typed=0:"\u{b}\u{14}"
 terminal | ctrl+k ctrl+u | typed=0:"\u{b}\u{15}"
@@ -1209,6 +1212,7 @@ terminal | ctrl+k f | typed=0:"\u{b}f"
 terminal | ctrl+k f10 | typed=0:"\u{b}\u{1b}[21~"
 terminal | ctrl+k f11 | typed=0:"\u{b}\u{1b}[23~"
 terminal | ctrl+k f12 | typed=0:"\u{b}\u{1b}[24~"
+terminal | ctrl+k f3 | typed=0:"\u{b}\u{1b}OR"
 terminal | ctrl+k f4 | typed=0:"\u{b}\u{1b}OS"
 terminal | ctrl+k f5 | typed=0:"\u{b}\u{1b}[15~"
 terminal | ctrl+k f6 | focus=side typed=0:"\u{b}"
@@ -1293,7 +1297,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 464 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 465 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1541,6 +1545,7 @@ search | ctrl+k f | status="Format on Save: on"
 search | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 search | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
 search | ctrl+k f12 | status="Focus a browser tab to see its console"
+search | ctrl+k f3 | status="Open an image or select one in Source Control"
 search | ctrl+k f4 | status="No enabled extension contributes a webview"
 search | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 search | ctrl+k f6 | +input("Open address" "" @0)
@@ -1625,7 +1630,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 464 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 465 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1873,6 +1878,7 @@ scm | ctrl+k f | status="Format on Save: on"
 scm | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 scm | ctrl+k f11 | status="Run croft pair or select a fenced HTML, Mermaid or ECharts block"
 scm | ctrl+k f12 | status="Focus a browser tab to see its console"
+scm | ctrl+k f3 | status="Open an image or select one in Source Control"
 scm | ctrl+k f4 | status="No enabled extension contributes a webview"
 scm | ctrl+k f5 | status="Open JSON, Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 scm | ctrl+k f6 | +input("Open address" "" @0)
@@ -1957,7 +1963,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 464 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 465 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -2206,6 +2212,7 @@ palette | ctrl+k f | ~palette("f" @1 > "Quick Fix")
 palette | ctrl+k f10 | -
 palette | ctrl+k f11 | -
 palette | ctrl+k f12 | -
+palette | ctrl+k f3 | -
 palette | ctrl+k f4 | -
 palette | ctrl+k f5 | -
 palette | ctrl+k f6 | -
@@ -2541,6 +2548,7 @@ confirm | ctrl+k f | -
 confirm | ctrl+k f10 | -
 confirm | ctrl+k f11 | -
 confirm | ctrl+k f12 | -
+confirm | ctrl+k f3 | -
 confirm | ctrl+k f4 | -
 confirm | ctrl+k f5 | -
 confirm | ctrl+k f6 | -

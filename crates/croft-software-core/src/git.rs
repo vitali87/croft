@@ -79,6 +79,7 @@ pub use contents::read_file_at_rev;
 pub use contents::read_file_at_stage;
 pub use contents::remerge_diff3;
 use contents::*;
+pub use contents::{BlobRevision, read_preview_blob};
 pub use diffs::diff_against_branch;
 pub use diffs::diff_previous_commit;
 pub use diffs::diff_staged;

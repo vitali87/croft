@@ -3162,6 +3162,12 @@ commands! {
         title: "Sheet: Chart Columns",
         hint: "Cmd+K F8",
     }
+    /// Compare the active image with HEAD or inspect one Source Control row.
+    GitCompareImage {
+        id: "git_compare_image",
+        title: "Git: Compare Image Versions",
+        hint: "Cmd+K F3",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

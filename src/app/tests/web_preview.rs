@@ -1417,6 +1417,194 @@ fn assert_fixed_viewer_policy(html: &str) {
     }
 }
 
+fn write_pixels(path: &Path, w: u32, h: u32, changed: usize) {
+    let mut bitmap = image::RgbaImage::from_pixel(w, h, image::Rgba([20, 30, 40, 255]));
+    for pixel in bitmap.pixels_mut().take(changed) {
+        *pixel = image::Rgba([20, 30, 40, 156]);
+    }
+    bitmap.save(path).unwrap();
+}
+
+fn image_repo(root: &Path) -> PathBuf {
+    git_init_with_identity(root);
+    let file = "art files/icon 2.png";
+    let path = root.join(file);
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    write_pixels(&path, 4, 3, 0);
+    git_ok(root, &["add", file]);
+    git_ok(root, &["commit", "-q", "-m", "icon"]);
+    write_pixels(&path, 4, 3, 3);
+    git_ok(root, &["add", file]);
+    write_pixels(&path, 4, 3, 5);
+    path
+}
+
+fn select_image_change(app: &mut App, kind: crate::git::ChangeKind, name: &str) {
+    app.sidebar_view = SidebarView::SourceControl;
+    app.focus_pane(Pane::Tree);
+    app.source_control.keys = crate::widgets::source_control::KeyStop::List;
+    app.source_control.entries = vec![crate::git::ChangeEntry {
+        path: name.into(),
+        kind,
+        ..Default::default()
+    }];
+    app.source_control.selected_change = Some(0);
+}
+
+#[test]
+fn compare_image_from_the_editor_counts_alpha_changes_and_refreshes_both_sides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = image_repo(tmp.path());
+    let mut app = document_app(tmp.path(), "info.txt", "editor");
+    app.editor.open_pinned(&path).unwrap();
+    assert!(!app.handle_cmd_k_chord(key(KeyCode::F(3), KeyModifiers::SHIFT)));
+    preview_chord(&mut app, 3);
+    assert!(!app.web_previews.is_empty(), "{}", app.status);
+    let page = wait_open(&mut app, tmp.path(), 1);
+    let html = page["html"].as_str().unwrap();
+    assert!(html.contains("HEAD") && html.contains("Working tree") && html.contains("5 of 12"));
+    assert_fixed_viewer_policy(html);
+    assert_eq!(html.matches("data:image/png;base64,").count(), 3);
+    assert!(!html.contains("file://") && !html.contains("art files"));
+    write_pixels(&path, 4, 3, 0);
+    app.web_preview_key(key(KeyCode::F(5), KeyModifiers::NONE));
+    let page = wait_open(&mut app, tmp.path(), 2);
+    assert!(page["html"].as_str().unwrap().contains("0 of 12"));
+    git_ok(tmp.path(), &["commit", "-q", "-m", "staged icon"]);
+    app.web_preview_key(key(KeyCode::F(5), KeyModifiers::NONE));
+    let page = wait_open(&mut app, tmp.path(), 3);
+    assert!(page["html"].as_str().unwrap().contains("3 of 12"));
+}
+
+#[test]
+fn compare_image_from_source_control_respects_partially_staged_files() {
+    use crate::git::ChangeKind;
+    for (kind, labels, count) in [
+        (ChangeKind::StagedModified, ["HEAD", "Index"], "3 of 12"),
+        (ChangeKind::Modified, ["Index", "Working tree"], "2 of 12"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = image_repo(tmp.path());
+        let mut app = document_app(tmp.path(), "info.txt", "a different file");
+        let on_disk = std::fs::read(&path).unwrap();
+        let staged = crate::git::read_bytes_at_index(tmp.path(), "art files/icon 2.png").unwrap();
+        select_image_change(&mut app, kind, "art files/icon 2.png");
+        preview_command(&mut app, "git_compare_image");
+        let page = wait_open(&mut app, tmp.path(), 1);
+        let html = page["html"].as_str().unwrap();
+        assert!(
+            labels.iter().all(|s| html.contains(s)) && html.contains(count),
+            "{kind:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+        assert_eq!(
+            crate::git::read_bytes_at_index(tmp.path(), "art files/icon 2.png").unwrap(),
+            staged
+        );
+    }
+}
+
+#[test]
+fn compare_image_reports_size_changes_without_stretching_and_clears_stale_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = image_repo(tmp.path());
+    write_pixels(&path, 3, 4, 0);
+    let mut app = document_app(tmp.path(), "info.txt", "sample");
+    app.editor.open_pinned(&path).unwrap();
+    preview_chord(&mut app, 3);
+    let page = wait_open(&mut app, tmp.path(), 1);
+    let html = page["html"].as_str().unwrap();
+    assert!(html.contains("4 × 3") && html.contains("3 × 4") && html.contains("6 of 15"));
+    std::fs::write(&path, b"<script>invalid()</script>").unwrap();
+    app.web_preview_key(key(KeyCode::F(5), KeyModifiers::NONE));
+    let page = wait_open(&mut app, tmp.path(), 2);
+    let html = page["html"].as_str().unwrap();
+    assert!(html.contains("image") && !html.contains("<script") && !html.contains("data:image"));
+}
+
+#[test]
+fn compare_image_rejects_a_non_image_and_panel_paths_outside_the_repository() {
+    use crate::git::ChangeKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "info.txt", "sample");
+    preview_chord(&mut app, 3);
+    assert!(
+        app.status.contains("image") && app.web_previews.is_empty(),
+        "{}",
+        app.status
+    );
+    select_image_change(&mut app, ChangeKind::Modified, "../icon.png");
+    preview_command(&mut app, "git_compare_image");
+    assert!(
+        app.web_previews.is_empty(),
+        "an invalid row cannot open a preview"
+    );
+    assert!(requests(tmp.path()).is_empty());
+}
+
+#[test]
+fn compare_image_treats_added_and_deleted_images_as_one_sided_changes() {
+    use crate::git::ChangeKind;
+    for kind in [ChangeKind::StagedDeleted, ChangeKind::StagedAdded] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = image_repo(tmp.path());
+        let name = if kind == ChangeKind::StagedAdded {
+            let name = "new.png";
+            std::fs::copy(&path, tmp.path().join(name)).unwrap();
+            git_ok(tmp.path(), &["add", name]);
+            name
+        } else {
+            git_ok(tmp.path(), &["rm", "-fq", "art files/icon 2.png"]);
+            "art files/icon 2.png"
+        };
+        let mut app = document_app(tmp.path(), "info.txt", "sample");
+        select_image_change(&mut app, kind, name);
+        preview_chord(&mut app, 3);
+        let page = wait_open(&mut app, tmp.path(), 1);
+        let html = page["html"].as_str().unwrap();
+        assert!(
+            html.contains("12 of 12") && html.contains("Absent"),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn compare_image_never_follows_a_working_tree_link_or_renders_a_pointer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = image_repo(tmp.path());
+    let other = tempfile::tempdir().unwrap();
+    write_pixels(&other.path().join("example.png"), 4, 3, 1);
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(other.path().join("example.png"), &path).unwrap();
+    let mut app = document_app(tmp.path(), "info.txt", "sample");
+    select_image_change(
+        &mut app,
+        crate::git::ChangeKind::Modified,
+        "art files/icon 2.png",
+    );
+    preview_chord(&mut app, 3);
+    let page = wait_open(&mut app, tmp.path(), 1);
+    let html = page["html"].as_str().unwrap();
+    assert!(html.contains("Cannot read working tree image") && !html.contains("data:image"));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "version https://git-lfs.github.com/spec/v1\n").unwrap();
+    app.web_preview_key(key(KeyCode::F(5), KeyModifiers::NONE));
+    let page = wait_open(&mut app, tmp.path(), 2);
+    let html = page["html"].as_str().unwrap();
+    assert!(html.contains("Git LFS pointer") && !html.contains("https://"));
+    std::fs::write(&path, b"").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(8 * 1024 * 1024 + 1)
+        .unwrap();
+    app.web_preview_key(key(KeyCode::F(5), KeyModifiers::NONE));
+    let page = wait_open(&mut app, tmp.path(), 3);
+    assert!(!page.to_string().contains("data:image"));
+}
+
 fn json_nodes(page: &Value) -> Vec<Value> {
     let html = page["html"].as_str().expect("an explorer document");
     assert_fixed_viewer_policy(html);

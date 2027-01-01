@@ -3,6 +3,7 @@
 //! the latest result while both tabs still exist.
 mod api;
 mod assets;
+mod compare;
 mod data;
 mod grid;
 mod libraries;
@@ -36,7 +37,13 @@ impl Document {
 }
 
 #[derive(Clone)]
-struct Binding {
+enum Binding {
+    Tab(Buffer),
+    Compare(compare::Target),
+}
+
+#[derive(Clone)]
+struct Buffer {
     tab_id: u64,
     path: PathBuf,
     revision: Revision,
@@ -84,6 +91,7 @@ type Build = Job<Result<(Kind, Value)>>;
 #[derive(Default)]
 pub(super) struct Render {
     job: Option<(Revision, Build)>,
+    comparison: Option<Job<Result<Value>>>,
     debounce: Option<(Revision, Instant)>,
     pub(super) refresh: bool,
 }
@@ -249,12 +257,12 @@ impl App {
         self.open_web_view(Source::Document(Box::new(Document {
             title,
             spec: None,
-            source: Some(Binding {
+            source: Some(Binding::Tab(Buffer {
                 tab_id: self.editor.tab_id,
                 path,
                 revision: Revision::of(&self.editor),
                 kind,
-            }),
+            })),
         })));
         self.poll_documents();
     }
@@ -275,17 +283,25 @@ impl App {
                 }
                 continue;
             };
-            let tab = self
-                .editor_layout
-                .all_groups(&self.editor)
-                .flat_map(|g| g.iter_tabs())
-                .find(|t| t.tab_id == binding.tab_id && t.path.as_ref() == Some(&binding.path));
-            let Some(tab) = tab else {
-                doc.source = None;
-                p.render = Render::default();
-                continue;
+            let result = match binding {
+                Binding::Compare(target) => p.render.poll_compare(target),
+                Binding::Tab(buffer) => {
+                    let tab = self
+                        .editor_layout
+                        .all_groups(&self.editor)
+                        .flat_map(|g| g.iter_tabs())
+                        .find(|t| {
+                            t.tab_id == buffer.tab_id && t.path.as_ref() == Some(&buffer.path)
+                        });
+                    let Some(tab) = tab else {
+                        doc.source = None;
+                        p.render = Render::default();
+                        continue;
+                    };
+                    p.render.poll(buffer, tab)
+                }
             };
-            match p.render.poll(binding, tab) {
+            match result {
                 Ok(Some(spec)) => {
                     doc.spec = Some(Arc::new(spec));
                     p.open_spec();
@@ -296,8 +312,23 @@ impl App {
                     self.status = format!("Preview · {e}");
                     // An invalid initial selection must never transfer trust to a
                     // new occupant of the same index on the next edit.
-                    let data = matches!(binding.kind, Kind::Sheet(_) | Kind::Data(_));
-                    if doc.spec.is_none() && matches!(binding.kind, Kind::Notebook(_)) {
+                    let data = matches!(
+                        binding,
+                        Binding::Compare(_)
+                            | Binding::Tab(Buffer {
+                                kind: Kind::Sheet(_) | Kind::Data(_),
+                                ..
+                            })
+                    );
+                    if doc.spec.is_none()
+                        && matches!(
+                            binding,
+                            Binding::Tab(Buffer {
+                                kind: Kind::Notebook(_),
+                                ..
+                            })
+                        )
+                    {
                         doc.source = None;
                     }
                     // Superseded measurements and response values can be
@@ -329,7 +360,7 @@ fn filename(path: &std::path::Path) -> String {
 }
 
 impl Render {
-    fn poll(&mut self, source: &mut Binding, editor: &Editor) -> Result<Option<Value>> {
+    fn poll(&mut self, source: &mut Buffer, editor: &Editor) -> Result<Option<Value>> {
         let revision = Revision::of(editor);
         if let Some((seq, job)) = self.job.as_ref() {
             let built = match job.poll() {
