@@ -1,12 +1,15 @@
 # Temporary: runs the real-CLI test of #578's published packs. Removed before merging.
 name: real CodeQL CLI
 on: pull_request
+concurrency:
+  group: codeql-real
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

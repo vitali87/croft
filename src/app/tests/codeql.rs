@@ -5697,6 +5697,11 @@ echo '{{"id": 7}}'
         let query = "Security/CWE-078/CommandInjection.ql";
         let listing = send(&format!("codeql/python-queries:{query}"));
         assert!(listing.lines().any(|l| l.ends_with(query)), "{listing}");
+        let started = std::time::Instant::now();
+        let listing = send("codeql/python-queries");
+        let count = listing.lines().filter(|l| l.ends_with(".ql")).count();
+        let size = std::fs::metadata(&body).unwrap().len();
+        eprintln!("whole pack: {count} queries, {size} bytes, {:?}", started.elapsed());
     });
 }
 
