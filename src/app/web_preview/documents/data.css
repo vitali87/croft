@@ -1,0 +1,37 @@
+*{box-sizing:border-box}
+html,body{min-height:100%;background:#17191e}
+body{margin:0;color:#e3e7ed;font:14px/1.5 system-ui,sans-serif}
+button,input{color:inherit;font:inherit;border:1px solid #3a414d;background:#22262e;border-radius:5px;padding:4px 9px;min-width:0}
+button{cursor:pointer}
+button:hover,button:focus-visible,input:focus{background:#293542;outline:1px solid #61cbbf}
+button:disabled{opacity:.4;cursor:default}
+[hidden]{display:none!important}
+header{padding:12px 14px 8px;border-bottom:1px solid #313745}
+.line,nav,footer{display:flex;gap:7px;align-items:center}
+h1{font-weight:600;font-size:17px;line-height:1.4;margin:0}
+#count{margin-right:auto;color:#aeb8cb;font-size:12px}
+#mode{color:#84e1d6}
+#query{display:block;width:100%;margin:10px 0 6px;padding:7px 10px;background:#101217}
+#query::placeholder{color:#9faabe}
+nav{white-space:nowrap;overflow-x:auto;min-height:32px;color:#97a2b5}
+nav button{border:0;background:none;color:#86d9d2;padding:4px 3px;max-width:190px;text-overflow:ellipsis;overflow:hidden;flex:none}
+nav button:last-child{color:#f8faff;font-weight:600}
+#pointer{padding:3px 0;border:0;background:transparent;width:100%;color:#b5bfd0;font:12px ui-monospace,monospace}
+#view{overflow-x:auto}
+.row{width:100%;display:flex;align-items:center;gap:9px;border:0;border-radius:0;border-bottom:1px solid #2a303b;padding:10px 14px;text-align:left;background:none}
+.row:hover{outline:none;background:#26323d}
+.key,.value,pre,td{font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
+.key,.value{overflow:hidden;text-overflow:ellipsis;white-space:pre}
+.key{flex:0 1 40%;color:#e6e9f0}
+.value{flex:1;text-align:right}
+.kind{font-size:11px;color:#b1bfd0}
+.object,.array{color:#95bbfd}.string{color:#95d6ad}.number{color:#f7c378}.boolean{color:#d2afff}.null{color:#b0b7c9;font-style:italic}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:0 14px}
+table{width:100%;border-collapse:collapse}
+th,td{padding:0;border-bottom:1px solid #303744;text-align:left;white-space:nowrap}
+th{padding:8px;background:#21262e;font-weight:600;max-width:200px;overflow:hidden;text-overflow:ellipsis}
+td button{display:block;text-align:left;padding:9px 8px;border:0;background:none;max-width:240px;text-overflow:ellipsis;overflow:hidden}
+td:first-child button{color:#a4b5cd}
+p{margin:13px 14px;color:#aeb8cb}
+footer{padding:12px 14px 16px;color:#bac6d7;font-size:13px}
+#range{margin-right:auto}

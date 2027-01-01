@@ -75,7 +75,7 @@ function navigate() {
     crumbs.scrollLeft = crumbs.scrollWidth;
     // RFC 6901: escape the tilde before escaping path separators.
     el('pointer').value = path.slice(1).map(id =>
-        '/' + nodes[id].key.replace(/~/g, '~0').replace(/\//g, '~1')
+        '/' + nodes[id].key.replaceAll('~', '~0').replaceAll('/', '~1')
     ).join('');
     el('pointer').hidden = page.id === 0;
     el('up').disabled = page.id === 0;
@@ -145,6 +145,20 @@ function matches(term) {
     return ids;
 }
 
+function renderItems(items, group, term, columns) {
+    if (term && !items.length) {
+        view.append(create('p', 'No matches. Try a key or a value.'));
+    } else if (!term && group.kind !== 'array' && group.kind !== 'object') {
+        view.append(create('pre', group.kind === 'string' ? JSON.stringify(group.text) : group.text, group.kind));
+    } else if (!items.length) {
+        view.append(create('p', 'Empty ' + group.kind));
+    } else if (page.table && columns.length) {
+        view.append(table(items, columns));
+    } else {
+        for (const id of items) view.append(row(id, !!term));
+    }
+}
+
 function render() {
     const group = nodes[page.id];
     const term = query.value.trim().toLowerCase();
@@ -157,17 +171,7 @@ function render() {
     view.replaceChildren();
     view.scrollLeft = 0;
     const items = ids.slice(page.offset, page.offset + pageSize);
-    if (term && !items.length) {
-        view.append(create('p', 'No matches. Try a key or a value.'));
-    } else if (!term && group.kind !== 'array' && group.kind !== 'object') {
-        view.append(create('pre', group.kind === 'string' ? JSON.stringify(group.text) : group.text, group.kind));
-    } else if (!items.length) {
-        view.append(create('p', 'Empty ' + group.kind));
-    } else if (page.table && columns.length) {
-        view.append(table(items, columns));
-    } else {
-        for (const id of items) view.append(row(id, !!term));
-    }
+    renderItems(items, group, term, columns);
     el('range').textContent = items.length
         ? (page.offset + 1) + '–' + (page.offset + items.length) + ' of ' + ids.length
         : group.kind;

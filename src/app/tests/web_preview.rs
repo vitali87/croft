@@ -1392,8 +1392,34 @@ fn email_previews_decoded_content_and_inline_images_without_scripts_or_remote_be
     }
 }
 
+fn assert_fixed_viewer_policy(html: &str) {
+    use base64::Engine as _;
+    use ring::digest::{SHA256, digest};
+    let policy = html
+        .split_once("Content-Security-Policy\" content=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(policy.contains("default-src 'none'") && !policy.contains("'unsafe-inline'"));
+    for tag in ["script", "style"] {
+        let source = html
+            .split_once(&format!("<{tag}>"))
+            .unwrap()
+            .1
+            .split_once(&format!("</{tag}>"))
+            .unwrap()
+            .0;
+        let hash = base64::engine::general_purpose::STANDARD
+            .encode(digest(&SHA256, source.as_bytes()).as_ref());
+        assert!(policy.contains(&format!("{tag}-src 'sha256-{hash}'")));
+    }
+}
+
 fn json_nodes(page: &Value) -> Vec<Value> {
     let html = page["html"].as_str().expect("an explorer document");
+    assert_fixed_viewer_policy(html);
     let (_, data) = html
         .split_once(r#"<script id="tree-data" type="application/json">"#)
         .expect("a data-only JSON payload");

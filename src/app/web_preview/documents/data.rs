@@ -1,9 +1,11 @@
 //! Send typed JSON data to a fixed, offline viewer. No document string is
 //! interpreted as markup, JavaScript, an ECharts option or a URL.
-use super::*;
+use super::{MAX_SOURCE, api, viewer_policy};
+use anyhow::{Context, Result, ensure};
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
@@ -169,10 +171,14 @@ pub(super) fn page(text: &str, format: Format) -> Result<Value> {
     }
     let tree = Tree::parse(text, format)?;
     let data = serde_json::to_string(&tree.0)?.replace('<', r"\u003c");
+    let style = include_str!("data.css");
+    let controls = include_str!("data.js");
     let html = format!(
-        r#"{}<script id="tree-data" type="application/json">{data}</script><script>{}</script></body></html>"#,
         include_str!("data.html"),
-        include_str!("data.js")
+        policy = viewer_policy(style, controls),
+        style = style,
+        data = data,
+        controls = controls
     );
     ensure!(html.len() <= MAX_SOURCE, "JSON preview exceeds 8 MiB");
     Ok(json!({"html":html}))

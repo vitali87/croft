@@ -427,6 +427,21 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Only the two compiled resources may run on a data viewer. Hash the exact
+/// bytes embedded in the page, excluding the untrusted data block.
+fn viewer_policy(style: &'static str, controls: &'static str) -> String {
+    use base64::Engine as _;
+    use ring::digest::{SHA256, digest};
+    let hash = |text: &str| {
+        base64::engine::general_purpose::STANDARD.encode(digest(&SHA256, text.as_bytes()).as_ref())
+    };
+    format!(
+        "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; base-uri 'none'; form-action 'none'",
+        hash(controls),
+        hash(style)
+    )
+}
+
 fn script_value(value: &Value) -> String {
     value.to_string().replace('<', r"\u003c")
 }
