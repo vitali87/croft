@@ -10,8 +10,8 @@ use crate::jobs::{Job, Poll, Start};
 use crate::widgets::source_control::KeyStop;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::path::PathBuf;
-use std::path::{Component, Path};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy)]
 enum Pair {
@@ -67,7 +67,7 @@ impl Target {
             let root = path.parent().context(CHOOSE_IMAGE)?.to_path_buf();
             let name = path
                 .file_name()
-                .and_then(|s| s.to_str())
+                .and_then(OsStr::to_str)
                 .context(CHOOSE_IMAGE)?
                 .to_owned();
             Self {
@@ -84,7 +84,7 @@ impl Target {
         );
         let extension = path
             .extension()
-            .and_then(|s| s.to_str())
+            .and_then(OsStr::to_str)
             .unwrap_or_default()
             .to_ascii_lowercase();
         ensure!(
