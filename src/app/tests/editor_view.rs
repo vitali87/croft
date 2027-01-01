@@ -1591,6 +1591,38 @@ fn build_sticky_lines_keeps_scopes_that_end_under_the_band() {
     }
 }
 
+/// The band's rows are painted rows: with a method folded under it, the row
+/// after its header is the next sibling, not a line the fold hides.
+#[test]
+fn build_sticky_lines_counts_painted_rows_past_a_collapsed_method() {
+    use crate::lsp::manager::OutlineKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("m.py");
+    let mut text = String::from("class Widget:\n");
+    text.push_str(&"    x = 1\n".repeat(9));
+    text.push_str("    def a(self):\n");
+    text.push_str(&"        y = 1\n".repeat(10));
+    text.push_str("    def b(self):\n");
+    text.push_str(&"        z = 1\n".repeat(10));
+    std::fs::write(&f, &text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.outline.set_symbols(
+        f,
+        vec![
+            sym("Widget", OutlineKind::Class, 0, 0, 40),
+            sym("a", OutlineKind::Method, 1, 10, 20),
+            sym("b", OutlineKind::Method, 1, 21, 31),
+        ],
+    );
+    app.editor.toggle_fold(10);
+    assert_eq!(app.editor.line_painted_at_row(10, 1), 21, "a is folded");
+    app.editor.scroll = 10;
+    // One row of band covers `a`'s header; `b` is the first painted row left,
+    // so the band must not grow to pin `a` and cover `b` as well.
+    assert_eq!(app.build_sticky_lines(), [0]);
+}
+
 /// #1486: dropping onto a pinned row in the Explorer sticky band targets the
 /// pinned ancestor directory rather than the scrolled row covered behind it.
 #[test]

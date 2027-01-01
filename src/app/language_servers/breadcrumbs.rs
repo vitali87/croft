@@ -338,7 +338,8 @@ impl App {
         // and that row agree.
         let mut lines: Vec<u32> = Vec::new();
         for _ in 0..=STICKY_SCROLL_MAX {
-            let first = top + lines.len() as u32;
+            // A row is the next line no fold hides, not the next buffer line.
+            let first = self.editor.line_painted_at_row(top as usize, lines.len()) as u32;
             let next: Vec<u32> = breadcrumb_symbol_chain(symbols, first, 0)
                 .into_iter()
                 .map(|i| symbols[i].line)
