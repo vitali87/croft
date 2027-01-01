@@ -855,3 +855,449 @@ fn navigated_pages_never_keep_the_previous_origin_in_their_header_or_questions()
         }
     }
 }
+
+fn document_app(tmp: &Path, file: &str, text: &str) -> App {
+    crate::proc::stand_in_script(tmp, "tg", RECORD);
+    let path = tmp.join(file);
+    std::fs::write(&path, text).unwrap();
+    let mut app = App::new(tmp.into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+    draw(&mut app, 150, 45);
+    app
+}
+
+fn preview_command(app: &mut App, id: &str) {
+    let cmd = crate::widgets::command_palette::Command::from_id(id)
+        .unwrap_or_else(|| panic!("missing command {id}"));
+    app.run_command(cmd);
+}
+
+fn confirm_preview(app: &mut App) {
+    draw(app, 150, 45);
+    assert!(
+        app.input_prompt.as_ref().is_some_and(|p| p.confirm),
+        "{}",
+        app.status
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+}
+
+fn wait_open(app: &mut App, tmp: &Path, number: usize) -> Value {
+    crate::test_budget::await_spawned(Duration::from_secs(3), "TGK open request", || {
+        app.poll_web_preview();
+        draw(app, 150, 45);
+        requests(tmp).iter().filter(|r| r["op"] == "open").count() >= number
+    });
+    requests(tmp)
+        .iter()
+        .filter(|r| r["op"] == "open")
+        .nth(number - 1)
+        .unwrap()["spec"]
+        .clone()
+}
+
+fn rich_notebook() -> String {
+    serde_json::json!({"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[
+        {"cell_type":"code","id":"plot","execution_count":1,"source":["plot()"],"metadata":{},"outputs":[
+          {"output_type":"display_data","data":{"application/vnd.echarts+json":{"series":[{"type":"bar","data":[1,4,2]}]}},"metadata":{}}
+        ]},
+        {"cell_type":"code","id":"ui","execution_count":2,"source":["ui()"],"metadata":{},"outputs":[
+          {"output_type":"display_data","data":{"text/html":["<strong>","Active</strong>"],"text/plain":"ignored fallback"},"metadata":{}},
+          {"output_type":"display_data","data":{"application/javascript":"element.innerText = 'live';"},"metadata":{}},
+          {"output_type":"stream","name":"stdout","text":"<script>plain text</script>"}
+        ]}
+    ]}).to_string()
+}
+
+#[test]
+fn document_chords_request_trust_and_never_auto_run_an_unapproved_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "example.html", "<button>Example</button>");
+    preview_chord(&mut app, 5);
+    assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
+    app.close_input_prompt();
+    assert!(app.web_previews.is_empty());
+    preview_chord(&mut app, 9);
+    assert_eq!(
+        app.input_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Browse Storybook on this host")
+    );
+    app.close_input_prompt();
+    preview_chord(&mut app, 7);
+    assert!(app.input_prompt.is_none());
+    assert!(app.status.contains("Jupyter"));
+    let mut app = document_app(tmp.path(), "example.ipynb", &rich_notebook());
+    preview_chord(&mut app, 7);
+    assert!(app.input_prompt.as_ref().is_some_and(|p| p.confirm));
+    assert!(app.web_previews.is_empty());
+}
+
+#[test]
+fn notebook_previews_only_the_approved_cell_and_follows_its_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "report.ipynb", &rich_notebook());
+    assert!(requests(tmp.path()).is_empty());
+    app.notebook_select_cell(1);
+    let source = app.editor.tab_id;
+    preview_command(&mut app, "notebook_interactive");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.poll_web_preview();
+    assert!(requests(tmp.path()).is_empty() && !app.editor_layout.is_split());
+    preview_command(&mut app, "notebook_interactive");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    let html = spec["html"].as_str().unwrap();
+    assert!(html.contains("<strong>Active</strong>") && html.contains("element.innerText"));
+    assert!(!html.contains("ignored fallback") && !html.contains("<script>plain text"));
+    assert!(!html.contains("\"type\":\"bar\""));
+    let view = app.editor.tab_id;
+    app.focus_editor_group(true);
+    assert_eq!(app.editor.tab_id, source);
+    app.editor.lines = vec![rich_notebook().replace("Active", "Updated")];
+    app.editor.edit_seq += 1;
+    let updated = wait_open(&mut app, tmp.path(), 2);
+    assert!(updated["html"].as_str().unwrap().contains("Updated"));
+    assert_eq!(app.editor.tab_id, source);
+    app.focus_editor_group(false);
+    assert_eq!(app.editor.tab_id, view);
+}
+
+#[test]
+fn notebook_charts_are_typed_specs_and_a_changed_cell_cannot_inherit_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "report.ipynb", &rich_notebook());
+    preview_command(&mut app, "notebook_interactive");
+    app.editor.edit_seq += 1;
+    confirm_preview(&mut app);
+    assert!(
+        !app.editor_layout.is_split() && app.status.contains("changed"),
+        "{}",
+        app.status
+    );
+    preview_command(&mut app, "notebook_interactive");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    assert_eq!(spec["chart"]["series"][0]["type"], "bar");
+    assert!(spec.get("feed").is_none() && spec.get("url").is_none());
+    app.focus_editor_group(true);
+    app.editor.lines = vec![rich_notebook().replace("\"id\":\"plot\"", "\"id\":\"other\"")];
+    app.editor.edit_seq += 1;
+    crate::test_budget::await_spawned(
+        Duration::from_secs(2),
+        "refuse unrelated replacement",
+        || {
+            app.poll_web_preview();
+            app.status.contains("cell") && app.status.contains("removed")
+        },
+    );
+    assert_eq!(
+        requests(tmp.path())
+            .iter()
+            .filter(|r| r["op"] == "open")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn interactive_html_uses_unsaved_edits_and_refreshes_without_touching_the_source_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "demo.html", "<p>saved</p>");
+    let unsaved =
+        "<canvas></canvas><script>document.querySelector('canvas').getContext('webgl')</script>";
+    app.editor.lines = vec![unsaved.into()];
+    app.editor.edit_seq += 1;
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    assert!(
+        wait_open(&mut app, dir.path(), 1)["html"]
+            .as_str()
+            .unwrap()
+            .contains(unsaved)
+    );
+    app.web_preview_key(key(KeyCode::F(5), KeyModifiers::NONE));
+    assert!(
+        wait_open(&mut app, dir.path(), 2)["html"]
+            .as_str()
+            .unwrap()
+            .contains(unsaved)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("demo.html")).unwrap(),
+        "<p>saved</p>"
+    );
+    app.focus_editor_group(true);
+    app.editor.lines = vec!["<p>changed</p>".to_string()];
+    app.editor.edit_seq += 1;
+    let spec = wait_open(&mut app, dir.path(), 3);
+    assert!(spec["html"].as_str().unwrap().contains("<p>changed</p>"));
+}
+
+#[test]
+fn picture_layout_centers_the_reported_cells_and_ignores_invalid_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="180" height="100"><circle cx="40" cy="40" r="30"/></svg>"#;
+    let mut app = document_app(dir.path(), "motion.svg", svg);
+    let script = RECORD.replace(
+        "echo '{\"event\":\"frame\"",
+        r#"echo '{"event":"layout","view":"preview","kind":"svg","cols":18,"rows":5}'
+                echo '{"event":"layout","view":"preview","kind":"svg","cols":0,"rows":99999}'
+                echo '{"event":"frame""#,
+    );
+    crate::proc::stand_in_script(dir.path(), "tg", &script);
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, dir.path(), 1);
+    assert_eq!(spec["svg"], svg);
+    crate::test_budget::await_spawned(Duration::from_secs(3), "picture frame", || {
+        app.poll_web_preview();
+        draw(&mut app, 150, 45);
+        app.editor_image_payload(1).is_some()
+    });
+    let (_, layout) = app.editor_image_payload(1).unwrap();
+    assert_eq!((layout.cell_w, layout.cell_h), (18, 5));
+    let (left, top) = (layout.cell_x, layout.cell_y);
+    assert!(!app.web_preview_mouse(mouse(MouseEventKind::Moved, left - 1, top)));
+    assert!(app.web_preview_mouse(mouse(MouseEventKind::Moved, left, top)));
+    crate::test_budget::await_spawned(Duration::from_secs(2), "local pointer origin", || {
+        requests(dir.path())
+            .iter()
+            .any(|r| r["op"] == "pointer" && r["x"] == 0.5 && r["y"] == 0.5)
+    });
+    assert_eq!(
+        requests(dir.path())
+            .iter()
+            .filter(|r| r["op"] == "resize")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn animated_svg_uses_original_markup_and_raster_playback_uses_only_the_selected_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="8" height="8"><animate attributeName="x" values="0;20" dur="2s" repeatCount="indefinite"/></rect></svg>"#;
+    let mut app = document_app(dir.path(), "motion.svg", svg);
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    assert!(
+        wait_open(&mut app, dir.path(), 1)["svg"]
+            .as_str()
+            .unwrap()
+            .contains("<animate")
+    );
+    app.focus_editor_group(true);
+    let path = dir.path().join("motion.gif");
+    image::RgbaImage::new(2, 2).save(&path).unwrap();
+    app.editor.open(&path).unwrap();
+    preview_command(&mut app, "preview_interactive_file");
+    let spec = wait_open(&mut app, dir.path(), 2);
+    assert_eq!(spec["image"], path.to_string_lossy().as_ref());
+    assert!(spec.get("url").is_none() && spec.get("html").is_none());
+}
+
+#[test]
+fn unsupported_active_content_never_launches_a_renderer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "demo.txt", "<script>alert(1)</script>");
+    preview_command(&mut app, "preview_interactive_file");
+    assert!(
+        app.input_prompt.is_none()
+            && !app.editor_layout.is_split()
+            && requests(dir.path()).is_empty()
+    );
+}
+
+#[test]
+fn styled_markdown_keeps_a_mermaid_source_fallback_and_does_not_execute_other_fences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "flow.md",
+        "# Build\n\n<style>h1 {color: teal}</style>\n\n| Step |\n| --- |\n| Check |\n\n```mermaid\nflowchart LR\n A-->B\n```\n\n```html\n<script>example()</script>\n```",
+    );
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, dir.path(), 1);
+    let html = spec["html"].as_str().unwrap();
+    assert!(
+        html.contains("<h1>Build</h1>") && html.contains("<table>") && html.contains("color: teal")
+    );
+    assert!(html.contains("flowchart LR") && html.contains("mermaid"));
+    assert!(html.contains("&lt;script") && !html.contains("<script>example()"));
+    assert!(!html.contains("https://cdn.jsdelivr.net/npm/mermaid"));
+}
+#[test]
+fn email_previews_decoded_content_and_inline_images_without_scripts_or_remote_beacons() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "mail.eml",
+        concat!(
+            "Subject: Build summary\nMIME-Version: 1.0\nContent-Type: multipart/related; boundary=\"croft\"\n\n",
+            "--croft\nContent-Type: text/html; charset=utf-8\nContent-Transfer-Encoding: quoted-printable\n\n",
+            "<strong style=3D\"color: green\">=E2=9C=93 ready</strong><script>evil()</script>\n",
+            "<img src=3D\"cid:badge\"><img src=3D\"https://tracker.test/open\" onerror=3Devil()>\n",
+            "<meta http-equiv=3Drefresh content=3D\"0;url=3Dhttps://tracker.test\">\n",
+            "<p style=3D\"background:url(//tracker.test)\">done</p><form action=3D//tracker.test>Send</form>\n",
+            "--croft\nContent-Type: image/png\nContent-ID: <badge>\nContent-Transfer-Encoding: base64\n\n",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\n--croft--\n"
+        ),
+    );
+    preview_command(&mut app, "preview_interactive_file");
+    let spec = wait_open(&mut app, dir.path(), 1);
+    let html = spec["html"].as_str().unwrap();
+    for present in [
+        "Build summary",
+        "✓ ready",
+        "green",
+        "data:image/png;base64,iVB",
+        "default-src 'none'",
+    ] {
+        assert!(html.contains(present), "missing {present}");
+    }
+    for forbidden in [
+        "evil",
+        "<script",
+        "onerror",
+        "tracker.test",
+        "<form",
+        "refresh",
+    ] {
+        assert!(!html.contains(forbidden), "allowed {forbidden}");
+    }
+}
+
+#[test]
+fn api_docs_render_yaml_and_json_from_the_buffer_without_an_external_validator() {
+    for (file, body) in [
+        (
+            "openapi.yaml",
+            "openapi: 3.0.3\ninfo:\n  title: Animals\n  version: '1'\npaths:\n  /pets:\n    get:\n      summary: 'Read </script><script>attack()</script>'",
+        ),
+        (
+            "api.json",
+            r#"{"swagger":"2.0","info":{"title":"Animals","version":"1"},"paths":{"/pets":{"get":{}}}}"#,
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = document_app(tmp.path(), file, body);
+        preview_command(&mut app, "preview_interactive_file");
+        confirm_preview(&mut app);
+        let spec = wait_open(&mut app, tmp.path(), 1);
+        let html = spec["html"].as_str().unwrap();
+        assert!(html.contains("Animals") && html.contains("/pets") && html.contains("GET"));
+        assert!(!html.contains("<script>attack()"));
+        assert!(!html.contains("https://cdn.jsdelivr.net/npm/swagger"));
+    }
+}
+
+#[test]
+fn an_invalid_spec_explains_itself_and_recovers_when_the_buffer_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "openapi.yaml", "openapi: [");
+    preview_command(&mut app, "preview_interactive_file");
+    confirm_preview(&mut app);
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    let html = spec["html"].as_str().unwrap();
+    assert!(html.contains("Invalid YAML") && !html.contains("<script>"));
+    app.focus_editor_group(true);
+    app.editor.lines = vec!["openapi: 3.0.3".into(), "info: {title: Recovered}".into()];
+    app.editor.edit_seq += 1;
+    let spec = wait_open(&mut app, tmp.path(), 2);
+    assert!(spec["html"].as_str().unwrap().contains("Recovered"));
+}
+
+#[test]
+fn storybook_uses_the_session_port_and_encodes_only_the_chosen_story() {
+    use std::io::{BufRead, BufReader, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "button.tsx", "// hello");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let port = addr.port();
+    app.ports.upsert(port, None, None, PortOrigin::Local);
+    preview_command(&mut app, "preview_storybook");
+    let initial = app.input_prompt.as_ref().expect("choose Storybook");
+    assert!(initial.value.contains(&format!(":{port}")));
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        assert_eq!(first.trim(), "GET /index.json HTTP/1.1");
+        for line in reader.lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        let body = r#"{"v":5,"entries":{"a":{"type":"story","id":"ui-button--primary&viewMode=docs","title":"UI/Button","name":"Primary"},"z":{"type":"docs","id":"intro","title":"Introduction","name":"Docs"}}}"#;
+        write!(
+            &mut stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    crate::test_budget::await_spawned(Duration::from_secs(3), "component index", || {
+        app.poll_web_preview();
+        app.list_picker.is_some()
+    });
+    worker.join().unwrap();
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.visible_count(), 1);
+    assert!(picker.selected_row().unwrap().label.contains("Primary"));
+    assert!(requests(tmp.path()).is_empty());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    let spec = wait_open(&mut app, tmp.path(), 1);
+    let url = url::Url::parse(spec["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.port(), Some(port));
+    assert_eq!(url.path(), "/iframe.html");
+    let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(pairs["id"], "ui-button--primary&viewMode=docs");
+    assert_eq!(pairs["viewMode"], "story");
+}
+
+#[test]
+fn storybook_never_fetches_a_nonlocal_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "button.tsx", "x");
+    preview_command(&mut app, "preview_storybook");
+    app.input_prompt.as_mut().unwrap().value = "https://example.org/".into();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("loopback") && !app.editor_layout.is_split());
+}
+
+#[test]
+fn a_story_keeps_its_component_across_a_dynamic_server_restart() {
+    use crate::app::web_preview::Server;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = document_app(tmp.path(), "story.js", "x");
+    let path = "/demo/iframe.html?id=ui-button--primary&viewMode=story";
+    app.open_story(&format!("http://127.0.0.1:43201{path}"));
+    wait_open(&mut app, tmp.path(), 1);
+    let poll = |port, pid| PortPoll {
+        scoped_complete: true,
+        hits: vec![],
+        listening: Some([port].into_iter().collect()),
+        preview_servers: vec![Server {
+            shell: 7,
+            pid,
+            command: 9,
+            port,
+        }],
+    };
+    assert!(!app.follow_preview_restart(&poll(43201, 10)));
+    assert!(app.follow_preview_restart(&poll(43202, 11)));
+    let spec = wait_open(&mut app, tmp.path(), 2);
+    assert_eq!(spec["url"], format!("http://127.0.0.1:43202{path}"));
+}

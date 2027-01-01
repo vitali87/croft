@@ -419,6 +419,19 @@ impl App {
                 self.close_input_prompt();
                 self.save_browser_snapshot(tab_id, &value);
             }
+            InputPurpose::TrustPreview {
+                tab_id,
+                revision,
+                path,
+                cell,
+            } => {
+                self.close_input_prompt();
+                self.approve_preview(tab_id, revision, path, cell);
+            }
+            InputPurpose::Storybook => {
+                self.close_input_prompt();
+                self.list_stories(&value);
+            }
             InputPurpose::BrowserAddress { tab_id } => {
                 self.close_input_prompt();
                 self.navigate_browser(tab_id, &value);
@@ -1066,6 +1079,7 @@ impl App {
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
+            ListPurpose::Storybook => self.open_story(&row.id),
             ListPurpose::WebMenu { id } => self.answer_page_menu(id, row.id.parse().ok()),
             ListPurpose::ServerQuestion => {
                 if let Some(q) = question

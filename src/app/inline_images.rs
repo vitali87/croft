@@ -1793,9 +1793,13 @@ impl App {
             .iter_mut()
             .find(|p| Some(p.tab_id) == tab_id);
         let is_live = live.is_some();
-        if let Some(preview) = live {
-            preview.place(Rect::new(cell_x, cell_y, cell_w, cell_h));
-        }
+        let full = Rect::new(cell_x, cell_y, cell_w, cell_h);
+        let Rect {
+            x: cell_x,
+            y: cell_y,
+            width: cell_w,
+            height: cell_h,
+        } = live.map_or(full, |preview| preview.place(full));
         let desired = EditorImageLayout {
             cell_x,
             cell_y,

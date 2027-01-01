@@ -906,6 +906,34 @@ A mode pill (`NORMAL` blue, `INSERT` green, `VISUAL`, `V-LINE` or `V-BLOCK` purp
 
 Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords again.
 
+## Interactive previews
+
+Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with Ladybird on the machine running Croft. Put `tg` on PATH or set `CROFT_TG` to its full path. Use the Croft app, Kitty, or an iTerm2 graphics terminal. Nothing starts until you open a preview. Press F5 to refresh, F12 to inspect the page, or Escape to return to the source. Close the tab to stop its renderer.
+
+* `Cmd+K` `F7` or `Ctrl+K` `F7` — Show interactive output from the selected notebook cell.
+* `Cmd+K` `F5` or `Ctrl+K` `F5` — Preview an interactive file in a split.
+* `Cmd+K` `F9` or `Ctrl+K` `F9` — Browse Storybook components.
+
+Run **Preview: Open Interactive File** on HTML or SVG to see animation, canvas and WebGL in an editor split. Review the trust prompt before running active content. The preview follows your unsaved edits and keeps the file on disk untouched. Direct scripts, stylesheets and images in the same directory or its subdirectories can be included. Press F5 after changing an asset. For module graphs and routing, start your development server and press `p` in PORTS.
+
+On Markdown, the same command renders tables, task lists, HTML and CSS. Install Mermaid below to interact with fenced `mermaid` blocks, `.mmd` and `.mermaid` files, and the Markdown document from CodeQL's **View CFG** command. Drag to pan, use **−** or **+** to zoom, **Fit** to reset and **Source** to see the original diagram. When a bundle is missing or a diagram is invalid, its source stays visible.
+
+For OpenAPI 3 or Swagger 2, open the JSON or YAML specification and run **Preview: Open Interactive File**. Browse operations in the split. Install the Swagger UI bundle below for filtering, schemas and **Try it out**. The online validator is disabled. Only trust specs whose references can be loaded. Executing a request contacts the chosen API and may change data.
+
+Run **Preview: Browse Storybook Components** and confirm the current PORTS address or type a trusted loopback server, including its base path. Croft reads `index.json` without redirects. Search by component or story name and press Enter to open the selected story in its own tab. A matching server restart keeps the component selected, even if the port changes.
+
+On `.eml` files, Croft decodes MIME and rebuilds the body from formatting tags, basic inline styles and raster attachments referenced by content ID. Links are inert. Scripts, forms, remote images and external stylesheets are excluded. For a trusted HTML template with CSS or scripts, preview its `.html` source instead.
+
+For GIFs and other images, the same command starts TGK playback from the selected file on disk. Opening an image normally keeps the existing still preview.
+
+Jupyter HTML, JavaScript, SVG, raster images, streams and errors work without extra libraries. A single `application/vnd.echarts+json` output uses TGK's chart renderer. For Plotly, Vega, Vega-Lite or charts mixed with other output, install the optional browser bundles once. Croft reads only the named packages from its preview directory or the absolute `node_modules` directory in `CROFT_PREVIEW_LIBS`. It never searches the open project or downloads a script from a CDN on your behalf.
+
+```sh
+npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-scripts --no-audit --no-fund \
+    mermaid@13.0.0 swagger-ui-dist@5.36.0 \
+    plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
+```
+
 ## Editor: previews
 
 Image tabs (`.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.ico`, `.tif`, `.tiff`) are read-only; every keystroke is swallowed.
@@ -1028,6 +1056,8 @@ The notebook's `metadata.kernelspec.name` picks the kernel. If this machine does
 A running cell can ask for input. In **Notebook input**, `Enter` sends the exact line (including an empty line). `Esc` or a click outside interrupts the cell. Password prompts mask what you type. Progress bars that overwrite a line update in place, including in the saved output.
 
 A running or queued cell shows `In [*]`. Cell edits and outputs are edits to the notebook: `Cmd+S` saves them and `Cmd+Z` takes them back.
+
+**Notebook: Show Interactive Cell Output** opens the selected code cell beside its source in a [TGK preview](#interactive-previews). Trust the cell only if its HTML and JavaScript, including future runs, may make network requests. Select a different cell and run the command again for another tab. A moved cell is tracked by ID. With older notebooks, the code must stay unique and unchanged.
 
 Palette: `Notebook: Edit Cell`, `Notebook: Insert Code Cell Above/Below`, `Notebook: Insert Markdown Cell Above/Below`, `Notebook: Delete Cell`, `Notebook: Move Cell Up/Down`, `Notebook: Change Cell to Code/Markdown`, `Notebook: Clear Cell Outputs`, `Notebook: Clear All Outputs`, `Notebook: Run All Cells`, `Notebook: Interrupt Kernel` (stops the running cell and keeps the kernel), `Notebook: Restart Kernel` and `Notebook: Select Kernel`. Closing croft shuts the kernels down.
 

@@ -103,6 +103,18 @@ impl App {
                 self.run_command(crate::command_registry::Command::BrowserSnapshot);
                 true
             }
+            KeyCode::F(7) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::NotebookInteractive);
+                true
+            }
+            KeyCode::F(5) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewInteractiveFile);
+                true
+            }
+            KeyCode::F(9) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::PreviewStorybook);
+                true
+            }
             // Cmd+K N in the editor: leave a sticky note on this line (#367).
             // In a terminal the same chord keeps its meaning (below).
             KeyCode::Char(c)

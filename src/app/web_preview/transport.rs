@@ -25,7 +25,7 @@ pub(super) fn join_teardowns() {
 }
 
 pub(super) struct Transport {
-    pub(super) requests: mpsc::SyncSender<Value>,
+    pub(super) requests: mpsc::SyncSender<(Value, Option<Arc<Value>>)>,
     // The supervisor observes disconnection even if the writer is blocked.
     _lifetime: mpsc::Sender<()>,
 }
@@ -70,7 +70,7 @@ pub(super) fn launch() -> (Transport, mpsc::Receiver<Update>) {
 
 fn serve(
     mut command: Command,
-    requests: mpsc::Receiver<Value>,
+    requests: mpsc::Receiver<(Value, Option<Arc<Value>>)>,
     cancelled: mpsc::Receiver<()>,
     updates: &Events,
 ) -> Result<()> {
@@ -104,7 +104,10 @@ fn serve(
                 "{}",
                 json!({"op":"frames","as":"png","limit":MAX_PNG})
             )?;
-            for request in requests {
+            for (mut request, spec) in requests {
+                if let Some(spec) = spec {
+                    request["spec"] = Arc::unwrap_or_clone(spec);
+                }
                 writeln!(input, "{request}")?;
             }
             Ok(())
@@ -150,6 +153,16 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
         anyhow::ensure!(line.ends_with(b"\n"), "Oversized or incomplete TGK event");
         let event: Value = serde_json::from_slice(&line)?;
         match event["event"].as_str() {
+            Some("layout") if matches!(event["kind"].as_str(), Some("image" | "svg")) => {
+                let cells = |key: &str| u16::try_from(event[key].as_u64()?).ok();
+                if let (Some(cols), Some(rows)) = (cells("cols"), cells("rows"))
+                    && updates
+                        .send_to_ui(Update::PictureLayout(cols, rows))
+                        .is_err()
+                {
+                    return Ok(());
+                }
+            }
             Some("dialog" | "menu") => {
                 if updates.send_to_ui(Update::Question(event)).is_err() {
                     return Ok(());

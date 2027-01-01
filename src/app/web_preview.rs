@@ -1,13 +1,17 @@
 //! Dev-server preview. Croft owns the terminal, the tab and the input.
 //! Each view owns a lazily started renderer. Both pipes run off the UI thread.
 mod dialogs;
+mod documents;
+mod storybook;
 mod tools;
 mod transport;
 use super::*;
 use crate::widgets::ports::{PortEntry, PortOrigin};
 use serde_json::{Value, json};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use transport::Transport;
+
+pub(super) type StoryIndex = crate::jobs::Job<Result<Vec<crate::widgets::list_picker::ListRow>>>;
 
 /// A listener in a Croft shell's process tree. Read this in the socket poll
 /// worker. Banners alone must never retarget an already trusted preview.
@@ -44,19 +48,25 @@ enum Source {
         url: url::Url,
         server: Option<Server>,
         reuse: bool,
+        story: bool,
     },
     Browser(url::Url),
+    Document(Box<documents::Document>),
 }
 
 impl Source {
-    fn address(&self) -> &url::Url {
+    fn address(&self) -> Option<&url::Url> {
         match self {
-            Self::Port { url, .. } | Self::Browser(url) => url,
+            Self::Port { url, .. } | Self::Browser(url) => Some(url),
+            Self::Document(_) => None,
         }
     }
 
-    fn spec(&self) -> Value {
-        json!({"url":self.address()})
+    fn spec(&self) -> Option<Arc<Value>> {
+        match self {
+            Self::Document(doc) => doc.spec.clone(),
+            _ => Some(Arc::new(json!({"url":self.address()}))),
+        }
     }
 
     fn title(&self) -> String {
@@ -65,6 +75,7 @@ impl Source {
                 "Preview {}",
                 url.port_or_known_default().unwrap_or_default()
             ),
+            Self::Document(doc) => doc.title.clone(),
             Self::Browser(url) => format!("Browser · {}", url.host_str().unwrap_or_default()),
         }
     }
@@ -113,6 +124,7 @@ enum Update {
         png: Vec<u8>,
         size: (u32, u32),
     },
+    PictureLayout(u16, u16),
     Page(Value),
     Question(Value),
     Selection(String),
@@ -126,11 +138,13 @@ pub(super) struct WebPreview {
     pub(super) tab_id: u64,
     source: Source,
     location: Option<url::Url>,
+    render: documents::Render,
     loading: bool,
     zoom: u16,
     back: Option<bool>,
     forward: Option<bool>,
     area: Rect,
+    picture: Option<(u16, u16)>,
     activity: &'static str,
     overloaded: bool,
     dragging: bool,
@@ -241,6 +255,7 @@ impl App {
             url,
             server: None,
             reuse,
+            story: false,
         });
         self.port_poll_cadence.request();
     }
@@ -279,9 +294,11 @@ impl App {
         let Some(p) = self.web_previews.iter_mut().find(|p| p.tab_id == id) else {
             return;
         };
+        let document = matches!(p.source, Source::Document(_));
         p.source = Source::Browser(url.clone());
         p.location = Some(url);
-        if p.tx.is_none() && self.editor.tab_id == id {
+        if (document || p.tx.is_none()) && self.editor.tab_id == id {
+            self.editor.path = Some(p.source.title().into());
             *p = WebPreview::start(&mut self.editor, p.source.clone());
         } else {
             p.send(json!({"op":"navigate","url":p.location}));
@@ -372,10 +389,11 @@ impl App {
     }
 
     pub(super) fn poll_web_preview(&mut self) -> bool {
+        let mut changed = self.poll_storybook();
         if self.web_previews.is_empty() {
-            return false;
+            return changed;
         }
-        let mut changed = false;
+        changed |= self.poll_documents();
         let visible = [
             self.group_on_side(0).map(|g| g.tab_id),
             self.group_on_side(1).map(|g| g.tab_id),
@@ -532,6 +550,7 @@ impl App {
             }
             return true;
         }
+        let area = p.surface();
         let from_page = matches!(
             m.kind,
             MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
@@ -583,20 +602,27 @@ impl WebPreview {
         let cell = |at: u16, start, extent: u16| {
             f64::from(at.saturating_sub(start).min(extent.saturating_sub(1))) + 0.5
         };
+        let area = self.surface();
         (
-            cell(m.column, self.area.x, self.area.width),
-            cell(m.row, self.area.y, self.area.height),
+            cell(m.column, area.x, area.width),
+            cell(m.row, area.y, area.height),
         )
     }
 
     fn replacement(&mut self, poll: &PortPoll, previous: Option<&PortPoll>) -> Option<Source> {
-        let Source::Port { url, server, reuse } = &mut self.source else {
+        let Source::Port {
+            url,
+            server,
+            reuse,
+            story,
+        } = &mut self.source
+        else {
             return None;
         };
         let live = poll.listening.as_ref()?;
         let port = url.port_or_known_default()?;
         if self.location.as_ref()?.origin() != url.origin()
-            || url.query().is_some()
+            || (!*story && url.query().is_some())
             || url.fragment().is_some()
         {
             return None;
@@ -633,6 +659,7 @@ impl WebPreview {
             url,
             server: Some(new),
             reuse: *reuse,
+            story: *story,
         })
     }
 
@@ -656,11 +683,18 @@ impl WebPreview {
             "→"
         };
         let refresh = if self.loading { "×" } else { "↻" };
-        let address = self
-            .location
-            .as_ref()
-            .map(|url| &url[..url::Position::AfterPath])
-            .unwrap_or("Unverified page");
+        let Some(location) = &self.location else {
+            return format!(
+                "{back}  {forward}  {refresh}  {}  ·  {}%",
+                if matches!(self.source, Source::Document(_)) {
+                    self.source.title()
+                } else {
+                    "Unverified page".into()
+                },
+                self.zoom
+            );
+        };
+        let address = &location[..url::Position::AfterPath];
         format!(
             "{back}  {forward}  {refresh}  {address}  ·  {}%  ·  F6 address",
             self.zoom
@@ -694,6 +728,17 @@ impl WebPreview {
                         json!({"op":"ack","frame":id,"shown":activity != "hidden","credit":true}),
                     );
                     return true;
+                }
+                Ok(Update::PictureLayout(cols, rows)) => {
+                    if (1..=self.area.width).contains(&cols)
+                        && (1..=self.area.height).contains(&rows)
+                        && matches!(&self.source,Source::Document(doc) if doc.spec.as_ref().is_some_and(|s|
+                            s["image"].is_string() || s["svg"].is_string()))
+                    {
+                        self.picture = Some((cols, rows));
+                        changed = true;
+                    }
+                    continue;
                 }
                 Ok(Update::Question(event)) => {
                     self.pending_question = Some(event);
@@ -758,6 +803,9 @@ impl WebPreview {
             Action::Address => {}
             Action::History(delta) => self.send(json!({"op":"history","delta":delta})),
             Action::Refresh if self.tx.is_none() => *self = Self::start(tab, self.source.clone()),
+            Action::Refresh if matches!(self.source, Source::Document(_)) => {
+                self.render.refresh = true;
+            }
             Action::Refresh => self.send(json!({"op":"reload"})),
             Action::Stop => self.send(json!({"op":"stop"})),
             Action::Zoom(delta) => {
@@ -775,9 +823,15 @@ impl WebPreview {
     }
 
     fn start(tab: &mut Editor, source: Source) -> Self {
-        let location = source.address().clone();
+        let location = source.address().cloned();
         tab.show_live_frame(
-            format!("Opening {}…", location.origin().ascii_serialization()),
+            format!(
+                "Opening {}…",
+                location
+                    .as_ref()
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_else(|| source.title())
+            ),
             Vec::new(),
             (0, 0),
         );
@@ -785,12 +839,14 @@ impl WebPreview {
         Self {
             tab_id: tab.tab_id,
             source,
-            location: Some(location),
+            location,
+            render: documents::Render::new(),
             loading: false,
             back: None,
             forward: None,
             zoom: 100,
             area: Rect::default(),
+            picture: None,
             activity: "focused",
             overloaded: false,
             dragging: false,
@@ -803,10 +859,15 @@ impl WebPreview {
         }
     }
 
-    fn send(&mut self, mut request: Value) {
+    fn send(&mut self, request: Value) {
+        self.queue(request, None);
+    }
+
+    fn queue(&mut self, mut request: Value, spec: Option<Arc<Value>>) {
         request["view"] = json!("preview");
         if let Some(tx) = &self.tx
-            && let Err(mpsc::TrySendError::Full(request)) = tx.requests.try_send(request)
+            && let Err(mpsc::TrySendError::Full((request, _))) =
+                tx.requests.try_send((request, spec))
             && request["kind"] != "move"
         {
             // A wedged child must never block input or grow an unbounded queue.
@@ -814,15 +875,42 @@ impl WebPreview {
         }
     }
 
+    fn open_spec(&mut self) {
+        if !self.area.is_empty()
+            && let Some(spec) = self.source.spec()
+        {
+            self.location = self.source.address().cloned();
+            self.selection.clear();
+            self.queue(json!({"op":"open", "cols":self.area.width, "rows":self.area.height, "activity":self.activity}), Some(spec));
+            self.send(json!({"op":"credit"}));
+        }
+    }
+
+    // TGK fits pictures *inside* the requested cells. Use its actual
+    // dimensions for both the terminal blit and local pointer coordinates.
+    fn surface(&self) -> Rect {
+        let Some((cols, rows)) = self.picture else {
+            return self.area;
+        };
+        let w = self.area.width.min(cols);
+        let h = self.area.height.min(rows);
+        Rect::new(
+            self.area.x + (self.area.width - w) / 2,
+            self.area.y + (self.area.height - h) / 2,
+            w,
+            h,
+        )
+    }
+
     /// Wait for the first actual layout so the page opens at the split's size.
-    pub(super) fn place(&mut self, area: Rect) {
+    pub(super) fn place(&mut self, area: Rect) -> Rect {
         let old = std::mem::replace(&mut self.area, area);
         let (cols, rows) = (area.width, area.height);
         if old.is_empty() {
-            self.send(json!({"op":"open", "spec":self.source.spec(), "cols":cols, "rows":rows, "activity":self.activity}));
-            self.send(json!({"op":"credit"}));
+            self.open_spec();
         } else if old.width != cols || old.height != rows {
             self.send(json!({"op":"resize", "cols":cols, "rows":rows}));
         }
+        self.surface()
     }
 }

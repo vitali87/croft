@@ -3132,6 +3132,21 @@ commands! {
         title: "Browser: Save Snapshot as PNG",
         hint: "Cmd+K F10",
     }
+    NotebookInteractive {
+        id: "notebook_interactive",
+        title: "Notebook: Show Interactive Cell Output",
+        hint: "Cmd+K F7",
+    }
+    PreviewInteractiveFile {
+        id: "preview_interactive_file",
+        title: "Preview: Open Interactive File",
+        hint: "Cmd+K F5",
+    }
+    PreviewStorybook {
+        id: "preview_storybook",
+        title: "Preview: Browse Storybook Components",
+        hint: "Cmd+K F9",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,
