@@ -1,9 +1,10 @@
-//! `croft plot` draws piped data as inline images, text or interactive TGK charts.
+//! `croft plot` turns piped data into inline images, text, interactive charts or PNGs.
 
 use super::*;
 
 mod live;
 mod options;
+mod png;
 
 #[derive(clap::Args, Debug)]
 pub struct PlotArgs {
@@ -41,11 +42,22 @@ pub struct PlotArgs {
     /// Write ECharts JSON to stdout instead of starting a renderer.
     #[arg(long, conflicts_with = "interactive")]
     print_option: bool,
+    /// Save a PNG with TGK. Use a new filename or - for piped output.
+    #[arg(short, long, value_name = "PNG", conflicts_with_all = [
+        "interactive", "live", "text", "print_option", "width", "height"
+    ])]
+    output: Option<PathBuf>,
+    /// PNG size in pixels. Defaults to 1280x720, up to 4096 per edge and 8,388,608 pixels.
+    #[arg(long, requires = "output", value_name = "WIDTHxHEIGHT", value_parser = png::viewport)]
+    viewport: Option<(u32, u32)>,
+    /// ECharts drawing backend for PNG export. Defaults to canvas.
+    #[arg(long, requires = "output", value_parser = ["canvas", "svg"])]
+    renderer: Option<String>,
 }
 
 /// Parse and draw stdin. The original shapes keep their inline or text
-/// output by default. Only interactive shapes and flags use TGK, and
-/// `--print-option` exports that data without launching a renderer.
+/// output by default. Interactive charts and PNGs use TGK. `--print-option`
+/// exports the data without launching a renderer.
 pub(super) fn plot(mut args: PlotArgs) -> Result<()> {
     args.kind = args.kind.trim().to_ascii_lowercase();
     if args.kind == "bars" {
@@ -55,6 +67,7 @@ pub(super) fn plot(mut args: PlotArgs) -> Result<()> {
         && (args.interactive
             || args.live
             || args.print_option
+            || args.output.is_some()
             || matches!(
                 args.kind.as_str(),
                 "scatter" | "area" | "heatmap" | "candlestick" | "ohlc" | "dashboard" | "echarts"

@@ -12,63 +12,69 @@ use std::path::PathBuf;
 use std::process::{Child, Stdio};
 
 pub(super) fn render(args: &PlotArgs) -> Result<()> {
-    let mut input = io::stdin().lock();
+    let input = io::stdin().lock();
     let mut out = None;
     if args.live {
-        let mut window = Window::default();
-        let mut candidate: Option<String> = None;
-        loop {
-            let mut line = String::new();
-            let limit = if args.kind == "echarts" {
-                MAX_CHART_BYTES
-            } else {
-                64 * 1024
-            };
-            let read = input.by_ref().take(limit as u64 + 2).read_line(&mut line)?;
-            if read == 0 {
-                if let Some(first) = candidate {
-                    emit(args, &mut out, window.push(args, &first)?)?;
-                }
-                break;
-            }
-            ensure!(
-                line.trim_end_matches('\n').len() <= limit,
-                "Live plot row exceeds {limit} bytes"
-            );
-            let row = line.trim_end_matches(['\r', '\n']);
-            if row.trim().is_empty() || row.trim_start().starts_with('#') {
-                continue;
-            }
-            let option = if args.kind == "echarts" {
-                options::build(args, row)?
-            } else {
-                if let Some(first) = candidate.take() {
-                    if !window
-                        .columns
-                        .take_header(&first, row, args.x.as_deref(), &args.y)
-                    {
-                        emit(args, &mut out, window.push(args, &first)?)?;
-                    }
-                } else if window.rows.is_empty() && LiveColumns::needs_lookahead(row) {
-                    candidate = Some(row.to_owned());
-                    continue;
-                }
-                window.push(args, row)?
-            };
-            emit(args, &mut out, option)?;
-        }
+        stream(args, input, &mut out)?;
     } else {
         let mut data = String::new();
         input
             .take(MAX_CHART_BYTES as u64 + 1)
             .read_to_string(&mut data)?;
-        ensure!(
-            data.len() <= MAX_CHART_BYTES,
-            "Interactive plot input exceeds 8 MiB"
-        );
-        emit(args, &mut out, options::build(args, &data)?)?;
+        ensure!(data.len() <= MAX_CHART_BYTES, "Plot input exceeds 8 MiB");
+        let option = options::build(args, &data)?;
+        if let Some(path) = &args.output {
+            return super::png::save(args, path, option);
+        }
+        emit(args, &mut out, option)?;
     }
     out.context("No data to plot")?.finish()
+}
+
+fn stream(args: &PlotArgs, mut input: impl BufRead, out: &mut Option<Output>) -> Result<()> {
+    let limit = if args.kind == "echarts" {
+        MAX_CHART_BYTES
+    } else {
+        64 * 1024
+    };
+    let mut window = Window::default();
+    let mut candidate: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        let read = input.by_ref().take(limit as u64 + 2).read_line(&mut line)?;
+        if read == 0 {
+            if let Some(first) = candidate {
+                emit(args, out, window.push(args, &first)?)?;
+            }
+            break;
+        }
+        ensure!(
+            line.trim_end_matches('\n').len() <= limit,
+            "Live plot row exceeds {limit} bytes"
+        );
+        let row = line.trim_end_matches(['\r', '\n']);
+        if row.trim().is_empty() || row.trim_start().starts_with('#') {
+            continue;
+        }
+        let option = if args.kind == "echarts" {
+            options::build(args, row)?
+        } else {
+            if let Some(first) = candidate.take() {
+                if !window
+                    .columns
+                    .take_header(&first, row, args.x.as_deref(), &args.y)
+                {
+                    emit(args, out, window.push(args, &first)?)?;
+                }
+            } else if window.rows.is_empty() && LiveColumns::needs_lookahead(row) {
+                candidate = Some(row.to_owned());
+                continue;
+            }
+            window.push(args, row)?
+        };
+        emit(args, out, option)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -114,11 +120,7 @@ fn emit(args: &PlotArgs, out: &mut Option<Output>, mut option: Value) -> Result<
         // Retain the user's current zoom when merging new rows.
         option.as_object_mut().unwrap().remove("dataZoom");
     }
-    let mut bytes = serde_json::to_vec(&option)?;
-    ensure!(
-        bytes.len() <= MAX_CHART_BYTES,
-        "ECharts option exceeds 8 MiB"
-    );
+    let mut bytes = options::encode(&option)?;
     if out.is_none() {
         *out = Some(if args.print_option {
             Output::Print(io::stdout())

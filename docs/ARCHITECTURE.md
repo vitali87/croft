@@ -29,7 +29,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
 │   ├── launcher_install.rs `croft install-launcher`: the macOS Croft.app that opens croft in a new Ghostty window
 │   ├── links.rs          `croft open-link` and `croft install-link-handler`: following a link into a session, and handling the links
 │   ├── pair_provider.rs  `croft pair`'s provider flags: `--base-url` alone means ollama, which defaults to its local port
-│   ├── plot.rs           `croft plot` draws inline, text and interactive charts from stdin
+│   ├── plot.rs           `croft plot` draws inline, text and interactive charts or exports a PNG from stdin
 │   ├── run.rs            running what was parsed: each subcommand handed to its code, or the workspace opened
 │   ├── terminal_setup.rs `croft setup-terminal`, `setup-iterm2` and `setup-ghostty`: setting up macOS terminals and Linux Ghostty for croft
 │   ├── tests.rs          the command line's own tests
@@ -1969,6 +1969,8 @@ The in-process OUTPUT bus behind the panel group's OUTPUT tab. It holds named ch
 **Long series are bucketed to the pixel/dot width.** That keeps 10k rows linear.
 
 **Interactive charts.** `crates/croft-software-formats/src/plot/interactive.rs` translates datasets into ECharts options for the grid and `src/cli/plot/options.rs`. The grid picker in `src/app/web_preview/documents/grid.rs` binds a choice to the source tab, worksheet, page, revision and column. The editor copies a bounded snapshot of the loaded cells. A render job classifies numeric columns and preserves gaps for null cells. The preview tracks the sheet revision and page offset alongside the editor's edit sequence. A failed render replaces stale numbers with a diagnostic. No file or database is reopened.
+
+**PNG chart export.** `src/cli/plot/png.rs` sends one bounded ECharts option to `tg chart` over stdin. The child's stdout is a private pipe. Croft checks the exit status, decodes the PNG within the requested size and verifies its dimensions before publishing a new owner-only file or writing to redirected stdout. This path bypasses the editor socket. Generated charts omit the toolbox and zoom slider. A static heatmap uses the same number formatting as axis ticks.
 
 **Streaming plots.** `live.rs` sends them over the existing view socket after the host accepts a plot request. The renderer receives only chart data. A reader coalesces updates off the UI thread and closes with the tab. The first window opens a chart, subsequent windows merge without resetting zoom, and a full redraw bounds TGK's replay history. Outside Croft, `tg chart` reads the initial option from an owner-only staging file and live updates from a pipe.
 

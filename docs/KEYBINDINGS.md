@@ -1109,6 +1109,33 @@ Use line, bar, spark, hist, scatter or area for a numeric series. A heatmap maps
 
 For a custom chart, pass a trusted ECharts JSON option to `croft plot --type echarts` or use **Preview: Open Interactive File** on a `.chart.json` or `.echarts.json` file. Options can reference remote resources. With `--live --type echarts`, send a complete option per line with a consistent set of series. Merges preserve the current zoom. F5 and periodic resets of a long stream redraw the latest window. `--print-option` exports the generated JSON without starting TGK.
 
+### Save charts as PNGs
+
+Use `croft plot -o sales.png` to save a chart without opening a split.
+The renderer runs on the machine where you run the command. It works
+without a graphical terminal, including over SSH and in CI.
+
+```sh
+croft plot --type bar --x day --title Sales -o sales.png < weekly.csv
+croft plot --type heatmap --x day --viewport 960x540 -o heat.png < weekly.csv
+croft plot --type dashboard --x day -o - < weekly.csv | croft view -
+```
+
+Choose a new filename. Croft writes a complete, owner-only file and refuses
+to replace an existing file or link. Use `-o -` to pipe PNG bytes to another
+program. The last example opens the image in the Croft hosting the terminal.
+
+The default is 1280×720 pixels. `--viewport WIDTHxHEIGHT` accepts up to
+4096 pixels per edge and 8,388,608 pixels in total. `--renderer svg`
+selects the SVG drawing backend in ECharts. The default backend is canvas.
+Both produce PNGs. For text and inline charts, use `--width` and `--height`
+in terminal cells.
+
+PNG export uses one complete dataset or trusted ECharts JSON option.
+Croft removes interactive controls from its own charts and leaves custom
+options intact. The renderer has 20 seconds to finish. Export is separate
+from `--live`, `--interactive`, `--text` and `--print-option`.
+
 ## Editor: previews
 
 Image tabs (`.png`, `.jpg`, `.jpeg`, `.gif`, `.bmp`, `.webp`, `.ico`, `.tif`, `.tiff`) are read-only; every keystroke is swallowed.

@@ -5,6 +5,15 @@ use crate::plot::Dataset;
 use anyhow::Result;
 use serde_json::Value;
 
+pub(super) fn encode(option: &Value) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(option)?;
+    anyhow::ensure!(
+        bytes.len() <= crate::view_ipc::MAX_CHART_BYTES,
+        "ECharts option exceeds 8 MiB"
+    );
+    Ok(bytes)
+}
+
 pub(super) fn build(args: &PlotArgs, input: &str) -> Result<Value> {
     let kind = args.kind.as_str();
     if kind == "echarts" {
