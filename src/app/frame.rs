@@ -381,14 +381,14 @@ impl App {
         if self.quick_input_owns_caret() {
             return self.quick_input_caret().is_some();
         }
+        // Any other pop-up has the keys: a pane's or Find bar's caret behind it
+        // would only point at text it is not about to edit (#2669).
+        if self.popup_open() || self.thinking_popup.is_some() {
+            return false;
+        }
         // A Find bar lends the terminal's caret to its field.
         if self.find_bar_has_keys() {
             return self.find_bar_caret().is_some();
-        }
-        // Any other pop-up has the keys: a pane's caret behind it would only
-        // point at text it is not about to edit (#2669).
-        if self.popup_open() || self.thinking_popup.is_some() {
-            return false;
         }
         let editor_caret = if self.editor.diff.is_some() {
             self.editor.diff_caret_screen_pos()
