@@ -214,7 +214,7 @@ editor | ctrl+k enter | status="No test runner detected in this workspace (suppo
 editor | ctrl+k f | status="Format on Save: on"
 editor | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 editor | ctrl+k f12 | status="Focus a browser tab to see its console"
-editor | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, SVG, an image or a notebook to preview"
+editor | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 editor | ctrl+k f6 | +input("Open address" "" @0)
 editor | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
 editor | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
@@ -543,7 +543,7 @@ selection | ctrl+k enter | status="No test runner detected in this workspace (su
 selection | ctrl+k f | status="Format on Save: on"
 selection | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 selection | ctrl+k f12 | status="Focus a browser tab to see its console"
-selection | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, SVG, an image or a notebook to preview"
+selection | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 selection | ctrl+k f6 | +input("Open address" "" @0)
 selection | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
 selection | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
@@ -871,7 +871,7 @@ explorer | ctrl+k enter | status="No test runner detected in this workspace (sup
 explorer | ctrl+k f | status="Format on Save: on"
 explorer | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 explorer | ctrl+k f12 | status="Focus a browser tab to see its console"
-explorer | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, SVG, an image or a notebook to preview"
+explorer | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 explorer | ctrl+k f6 | +input("Open address" "" @0)
 explorer | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
 explorer | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
@@ -1528,7 +1528,7 @@ search | ctrl+k enter | status="No test runner detected in this workspace (suppo
 search | ctrl+k f | status="Format on Save: on"
 search | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 search | ctrl+k f12 | status="Focus a browser tab to see its console"
-search | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, SVG, an image or a notebook to preview"
+search | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 search | ctrl+k f6 | +input("Open address" "" @0)
 search | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
 search | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)
@@ -1857,7 +1857,7 @@ scm | ctrl+k enter | status="No test runner detected in this workspace (supporte
 scm | ctrl+k f | status="Format on Save: on"
 scm | ctrl+k f10 | status="Focus a live preview to take a snapshot"
 scm | ctrl+k f12 | status="Focus a browser tab to see its console"
-scm | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, SVG, an image or a notebook to preview"
+scm | ctrl+k f5 | status="Open Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
 scm | ctrl+k f6 | +input("Open address" "" @0)
 scm | ctrl+k f7 | status="Select a cell in a Jupyter notebook first"
 scm | ctrl+k f9 | +input("Browse Storybook on this host" "" @0)

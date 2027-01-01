@@ -2627,3 +2627,314 @@ fn pair_record_moves_from_the_cache_to_the_state_directory() {
     assert!(text.contains("http://localhost:9999") && text.contains("\"api\":\"openai\""));
     reap_pair_relays(home.path());
 }
+
+fn chart_options(args: &[&str], input: &str) -> Vec<serde_json::Value> {
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["plot", "--print-option"])
+        .args(args)
+        .write_stdin(input.as_bytes().to_vec())
+        .assert()
+        .success();
+    std::str::from_utf8(&out.get_output().stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn interactive_plot_line_heatmap_and_candlestick_export_real_options() {
+    let csv = "day,one,two\nMon,1,3\nTue,2,4\n";
+    let line = &chart_options(&["--title", "Counts", "--x", "day"], csv)[0];
+    assert_eq!(line["title"]["text"], "Counts");
+    assert_eq!(line["tooltip"]["trigger"], "axis");
+    assert_eq!(line["series"][0]["type"], "line");
+    assert_eq!(line["dataZoom"][0]["type"], "inside");
+    let heat = &chart_options(&["--type", "heatmap", "--x", "day"], csv)[0];
+    assert_eq!(heat["series"][0]["type"], "heatmap");
+    assert_eq!(heat["series"][0]["data"].as_array().unwrap().len(), 4);
+    assert_eq!(heat["yAxis"]["data"][1], "two");
+    assert_eq!(heat["visualMap"]["max"], 4.0);
+    let days = "day,open,high,low,close\nMon,5,9,2,7\nTue,7,10,4,6\n";
+    let prices = &chart_options(&["--type", "candlestick", "--x", "day"], days)[0];
+    assert_eq!(prices["series"][0]["type"], "candlestick");
+    assert_eq!(
+        prices["series"][0]["data"][0],
+        serde_json::json!([5., 7., 2., 9.])
+    );
+    let dashboard = &chart_options(&["--type", "dashboard", "--x", "day"], csv)[0];
+    assert_eq!(dashboard["grid"].as_array().unwrap().len(), 2);
+    assert_eq!(dashboard["series"][1]["xAxisIndex"], 1);
+}
+
+#[test]
+fn interactive_plot_bounds_live_windows_and_rejects_invalid_charts() {
+    let series = chart_options(
+        &["--live", "--window", "2", "--x", "time", "--y", "events"],
+        "{\"time\":\"a\",\"events\":3}\n{\"time\":\"b\",\"events\":1}\n{\"time\":\"c\",\"events\":8}\n",
+    );
+    assert_eq!(
+        series.last().unwrap()["series"][0]["data"],
+        serde_json::json!([1., 8.])
+    );
+    assert_eq!(
+        series.last().unwrap()["xAxis"]["data"],
+        serde_json::json!(["b", "c"])
+    );
+    for (kind, bad) in [
+        ("candlestick", "open,high,low,close\n2,1,0,3\n"),
+        ("heatmap", "name\nblank\n"),
+        ("echarts", r#"{"url":"file:///tmp/other"}"#),
+    ] {
+        Command::cargo_bin("croft")
+            .unwrap()
+            .args(["plot", "--print-option", "--type", kind])
+            .write_stdin(bad.as_bytes().to_vec())
+            .assert()
+            .failure();
+    }
+    let text = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["plot", "--text", "--type", "bar"])
+        .write_stdin(b"1\n3\n2\n".to_vec())
+        .assert()
+        .success();
+    assert!(!text.get_output().stdout.is_empty());
+}
+
+#[test]
+fn interactive_plot_outside_croft_supplies_private_initial_file_and_live_json() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tg = dir.path().join("tg");
+    std::fs::write(
+        &tg,
+        r#"#!/bin/sh
+set -eu
+test "$1" = chart && test "$2" = --interactive && test "$3" = --live || exit 2
+echo "$4"
+cat "$4"
+echo
+cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["plot", "--live", "--window", "2", "--x", "time"])
+        .env("CROFT_TG", tg)
+        .env("XDG_CACHE_HOME", dir.path())
+        .env_remove("CROFT_VIEW_SOCK")
+        .write_stdin(b"time,value\nMon,1\nTue,2\nWed,3\n".to_vec())
+        .assert()
+        .success();
+    let mut lines = std::str::from_utf8(&output.get_output().stdout)
+        .unwrap()
+        .lines();
+    let file = std::path::Path::new(lines.next().unwrap());
+    assert!(!file.exists(), "staged chart left behind");
+    let charts: Vec<serde_json::Value> = lines
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        charts.first().unwrap()["series"][0]["data"],
+        serde_json::json!([1.])
+    );
+    assert_eq!(
+        charts.last().unwrap()["series"][0]["data"],
+        serde_json::json!([2., 3.])
+    );
+    assert!(charts.last().unwrap().get("dataZoom").is_none());
+}
+
+#[test]
+fn interactive_plot_does_not_send_options_to_a_refusing_host_or_run_tg() {
+    use std::io::{BufRead, Read, Write};
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::Builder::new()
+        .prefix("plot")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = tmp.path().join("view");
+    let server = UnixListener::bind(&socket).unwrap();
+    server.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let mut conn = loop {
+            match server.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && start.elapsed().as_secs() < 5 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => panic!("plot client never connected: {e}"),
+            }
+        };
+        // Accepted sockets inherit O_NONBLOCK on macOS.
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&conn).read_line(&mut line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["plot"],
+            true
+        );
+        conn.write_all(b"{\"status\":\"err\",\"message\":\"plot unavailable\"}\n")
+            .unwrap();
+        assert_eq!(conn.read(&mut [0; 1]).unwrap(), 0);
+    });
+    let output = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["plot", "--interactive"])
+        .env("CROFT_VIEW_SOCK", &socket)
+        .env("CROFT_TG", "/usr/bin/true")
+        .write_stdin(b"1\n2\n3\n".to_vec())
+        .assert()
+        .failure();
+    let error = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(error.contains("plot unavailable"), "{error}");
+    server.join().unwrap();
+}
+
+#[test]
+fn interactive_plot_dashboard_keeps_axis_names_clear_of_the_title() {
+    let chart = &chart_options(
+        &["--type", "dashboard", "--title", "Latency", "--x", "day"],
+        "day,API,Web\nMon,11,16\nTue,22,19\n",
+    )[0];
+    for i in 0..2 {
+        assert_eq!(chart["yAxis"][i]["nameLocation"], "middle");
+        assert!(chart["grid"][i]["left"].as_u64().unwrap() >= 60);
+    }
+    assert!(chart["axisPointer"]["link"][0]["xAxisIndex"] == "all");
+}
+
+#[test]
+fn interactive_plot_rejects_malformed_series_and_sparse_expansion() {
+    let sparse = format!("1{}\n{}", ",".repeat(256), "1\n".repeat(4096));
+    for (args, input, message) in [
+        (&["--y", "0"][..], sparse.as_str(), "cells"),
+        (
+            &["--type", "echarts"][..],
+            r#"{"series":["wrong",1]}"#,
+            "ECharts",
+        ),
+        (&["--type", "echarts"][..], r#"{"series":[]}"#, "ECharts"),
+        (&["--window", "2"][..], "1\n2\n", "--live"),
+    ] {
+        let output = Command::cargo_bin("croft")
+            .unwrap()
+            .args(["plot", "--print-option"])
+            .args(args)
+            .write_stdin(input.as_bytes().to_vec())
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "accepted invalid input for {args:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{:?}",
+            output.stderr
+        );
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn interactive_plot_preserves_tsv_positions_and_ignores_indented_comments() {
+    let data = chart_options(
+        &["--live", "--x", "time", "--y", "api"],
+        "  # latency\r\ntime\tapi\tweb\r\n\t8\t6\r\nnow\t5\t\r\n",
+    );
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[1]["xAxis"]["data"], serde_json::json!(["", "now"]));
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([8., 5.]));
+}
+
+#[test]
+fn interactive_plot_live_headers_may_include_numbers_and_never_rotate_out() {
+    let data = chart_options(
+        &["--live", "--x", "time", "--window", "1"],
+        "time,2020,2021\n1,5,6\n2,7,8\n",
+    );
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[0]["series"][0]["name"], "2020");
+    assert_eq!(data[1]["series"][1]["data"], serde_json::json!([8.]));
+    let data = chart_options(&["--live", "--window", "1"], "name,year\nJan,1\nFeb,2\n");
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[1]["series"][0]["name"], "year");
+    let raw = chart_options(&["--live"], "Jan,10\nFeb,20\n");
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[1]["series"][0]["data"], serde_json::json!([10., 20.]));
+    assert_eq!(
+        chart_options(&["--live"], "only,42\n")[0]["series"][0]["data"],
+        serde_json::json!([42.])
+    );
+}
+
+#[test]
+fn interactive_plot_live_missing_samples_keep_their_column_without_accepting_text() {
+    let args = ["--live", "--x", "time", "--y", "value", "--window", "1"];
+    for input in [
+        "time,value\na,\nb,8\nc,\nd,12",
+        "{\"time\":\"a\",\"value\":null}\n{\"time\":\"b\",\"value\":8}\n{\"time\":\"c\"}\n{\"time\":\"d\",\"value\":12}\n",
+    ] {
+        let data = chart_options(&args, input);
+        assert_eq!(data.len(), 4);
+        for (frame, expected) in data.iter().zip([None, Some(8.), None, Some(12.)]) {
+            assert_eq!(frame["series"][0]["name"], "value");
+            assert_eq!(frame["series"][0]["data"], serde_json::json!([expected]));
+        }
+    }
+    let data = chart_options(&["--live", "--window", "1"], "time,value\na,8\nb,\nc,3\n");
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([null]));
+    assert_eq!(data[2]["series"][0]["data"], serde_json::json!([3.]));
+    for input in [
+        "time,value\na,8\nb,broken\n",
+        "time,other\na,5\n",
+        "{\"time\":\"a\",\"value\":8}\n{invalid}\n",
+    ] {
+        Command::cargo_bin("croft")
+            .unwrap()
+            .args(["plot", "--print-option"])
+            .args(args)
+            .write_stdin(input.as_bytes().to_vec())
+            .assert()
+            .failure();
+    }
+}
+
+#[test]
+fn interactive_plot_sparse_first_row_preserves_the_header_delimiter_and_series() {
+    let data = chart_options(
+        &["--live", "--window", "1", "--x", "time", "--y", "value"],
+        "time,value\nJan\nFeb,10\n",
+    );
+    assert_eq!(data[0]["series"][0]["data"], serde_json::json!([null]));
+    assert_eq!(data[1]["series"][0]["data"], serde_json::json!([10.]));
+    for samples in [
+        "time,api,web\na,,\nb,4,\nc,,9\n",
+        "{\"time\":\"a\",\"api\":null,\"web\":null}\n{\"time\":\"b\",\"api\":4}\n{\"time\":\"c\",\"web\":9}\n",
+    ] {
+        let frames = chart_options(&["--live", "--window", "1", "--x", "time"], samples);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1]["series"][0]["data"], serde_json::json!([4.]));
+        assert_eq!(frames[2]["series"][0]["data"], serde_json::json!([null]));
+        assert_eq!(frames[2]["series"][1]["data"], serde_json::json!([9.]));
+    }
+    // An auto-detected column containing real text is still not a numeric series.
+    let mixed = chart_options(
+        &["--live", "--x", "time"],
+        "time,name,value\n1,blue,9\n2,red,10\n",
+    );
+    assert_eq!(mixed[0]["series"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed[0]["series"][0]["name"], "value");
+}

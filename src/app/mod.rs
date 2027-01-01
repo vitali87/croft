@@ -6720,6 +6720,11 @@ impl App {
         let mut cap = |at: std::time::Instant| {
             deadline = Some(deadline.map_or(at, |cur| cur.min(at)));
         };
+        for preview in &self.web_previews {
+            if let Some(at) = preview.pending_plot_deadline() {
+                cap(at);
+            }
+        }
         if let Some(until) = self.redaction_reveal_until {
             cap(until);
         }

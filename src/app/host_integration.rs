@@ -107,6 +107,7 @@ impl App {
         // buffer is far larger than any legal reply, which is why it is set
         // rather than tested.
         let reply = match crate::view_ipc::read_request(&stream, deadline) {
+            Ok(req) if req.plot => self.open_plot_stream(&stream),
             Ok(req) if req.probe => self.handle_probe_view_request(&req.to_path(), req.pane_uid),
             Ok(req) => {
                 let path = req.to_path();

@@ -171,29 +171,8 @@ pub enum CliCommand {
     /// iTerm2 / Kitty terminals and a braille or block chart anywhere else.
     /// Headers are detected; `--x` names the label column, `--y` the series
     /// (repeatable).
-    Plot {
-        /// Chart shape: line, bar, spark (one row), or hist (histogram of
-        /// the first series).
-        #[arg(long = "type", default_value = "line")]
-        kind: String,
-        /// Column (name or 0-based index) that labels the points.
-        #[arg(long)]
-        x: Option<String>,
-        /// Column(s) to plot; default: every numeric column.
-        #[arg(long)]
-        y: Vec<String>,
-        #[arg(long)]
-        title: Option<String>,
-        /// Width in terminal columns.
-        #[arg(long, default_value_t = 60)]
-        width: u16,
-        /// Height in terminal rows.
-        #[arg(long, default_value_t = 15)]
-        height: u16,
-        /// Always print the text chart, even where an image would render.
-        #[arg(long, default_value_t = false)]
-        text: bool,
-    },
+    /// Use `--interactive` for zoom, hover and streaming with TGK.
+    Plot(PlotArgs),
     // Issue #694.
     /// Internal: hold one terminal pane's shell in a process of its own, so
     /// it outlives croft. croft starts it; not for manual use.

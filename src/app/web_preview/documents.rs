@@ -23,6 +23,16 @@ pub(super) struct Document {
     source: Option<Binding>,
 }
 
+impl Document {
+    pub(super) fn standalone(title: String, spec: Option<Value>) -> Source {
+        Source::Document(Box::new(Self {
+            title,
+            spec: spec.map(Arc::new),
+            source: None,
+        }))
+    }
+}
+
 #[derive(Clone)]
 struct Binding {
     tab_id: u64,
@@ -35,6 +45,7 @@ struct Binding {
 enum Kind {
     Notebook(notebook::Cell),
     Html,
+    Chart,
     Api,
     Markdown,
     Mail,
@@ -67,6 +78,19 @@ impl Kind {
             match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
                 "html" | "htm" => Self::Html,
                 "eml" => Self::Mail,
+                "json"
+                    if path
+                        .file_stem()?
+                        .to_str()?
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|stem| {
+                            stem.eq_ignore_ascii_case("chart")
+                                || stem.eq_ignore_ascii_case("echarts")
+                        }) =>
+                {
+                    Self::Chart
+                }
                 "json" | "yaml" | "yml" | "openapi" => Self::Api,
                 "md" | "markdown" | "mdown" | "mdx" => Self::Markdown,
                 "mmd" | "mermaid" => Self::Mermaid,
@@ -96,7 +120,7 @@ impl App {
             }
             None => {
                 self.status =
-                    "Open Markdown, Mermaid, HTML, email, OpenAPI, SVG, an image or a notebook to preview"
+                    "Open Markdown, Mermaid, HTML, email, OpenAPI, ECharts, SVG, an image or a notebook to preview"
                         .into()
             }
         }
@@ -305,6 +329,7 @@ impl Render {
                     Kind::Markdown => markdown::page(&path, &text, false),
                     Kind::Mermaid => markdown::page(&path, &text, true),
                     Kind::Api => api::page(&text)?,
+                    Kind::Chart => json!({"chart":crate::view_ipc::chart_option(text.as_bytes())?}),
                     Kind::Mail => mail::page(&text)?,
                     Kind::Html => json!({"html":assets::embed(&path,&text)}),
                     Kind::Svg => {
