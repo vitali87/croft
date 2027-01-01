@@ -545,6 +545,7 @@
 542 | NavigatorVisualize | navigator_visualize | Navigator: Visualize Selection or Reply |  | Cmd+K F11 | Ctrl+K F11 |
 543 | OpenExtensionWebview | open_extension_webview | Extensions: Open Webview |  | Cmd+K F4 | Ctrl+K F4 |
 544 | SheetChart | sheet_chart | Sheet: Chart Columns |  | Cmd+K F8 | Ctrl+K F8 |
+545 | GitCompareImage | git_compare_image | Git: Compare Image Versions |  | Cmd+K F3 | Ctrl+K F3 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

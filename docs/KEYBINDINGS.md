@@ -910,6 +910,7 @@ Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords a
 
 Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with Ladybird on the machine running Croft. Put `tg` on PATH or set `CROFT_TG` to its full path. Use the Croft app, Kitty, or an iTerm2 graphics terminal. Nothing starts until you open a preview. Press F5 to refresh, F12 to inspect the page, or Escape to return to the source. Close the tab to stop its renderer.
 
+* `Cmd+K` `F3` or `Ctrl+K` `F3` — Compare Git image versions.
 * `Cmd+K` `F4` or `Ctrl+K` `F4` — Open an extension webview.
 * `Cmd+K` `F8` or `Ctrl+K` `F8` — Chart spreadsheet or table columns.
 * `Cmd+K` `F7` or `Ctrl+K` `F7` — Show interactive output from the selected notebook cell.
@@ -937,6 +938,30 @@ npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-
     mermaid@13.0.0 swagger-ui-dist@5.36.0 \
     plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
+
+### Compare images in Git
+
+Open a tracked raster image or focus its row in the Source Control list.
+Run **Git: Compare Image Versions** (`Cmd+K` `F3` or `Ctrl+K` `F3`).
+
+| Where you run it | First version | Second version |
+|---|---|---|
+| Editor | HEAD | Working tree |
+| Staged Changes | HEAD | Index |
+| Changes | Index | Working tree |
+
+Drag across the image to move the divider. **Blend** varies opacity and
+**Pair** puts both versions alongside each other. In **Difference**, white
+marks changes to any color channel or opacity. Both versions share a scale
+and a top-left origin. The count uses the original pixel grid, even when
+the preview is reduced. F5 reads the same path and pair again.
+
+Each side can be a PNG, JPEG, WebP, GIF, BMP, ICO or TIFF up to 8 MiB.
+Animated files use the first frame. The shared canvas is limited to
+8,192 pixels per side and 16 megapixels. A missing path in a selected
+change appears as **Absent**. Comparisons use the selected path, including
+the destination of a rename. Git objects are read locally without running
+checkout filters or fetching Git LFS content.
 
 ### Explore JSON and HTTP responses
 

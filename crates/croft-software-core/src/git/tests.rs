@@ -4189,3 +4189,52 @@ fn native_discovery_defers_bare_repositories_to_git() {
     assert_eq!(native::current_branch(&bare), None);
     assert_eq!(current_branch(&bare).as_deref(), Some("main"));
 }
+
+#[test]
+fn preview_blob_is_a_bounded_local_read_of_the_exact_head_or_index() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_empty_repo(root);
+    let nested = root.join("art");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("a b.png");
+    std::fs::write(&file, b"old\0").unwrap();
+    git_in(root, &["add", "art"]);
+    git_in(root, &["commit", "-m", "art"]);
+    std::fs::write(&file, b"new\0").unwrap();
+    git_in(root, &["add", "art"]);
+    std::fs::write(&file, b"disk").unwrap();
+    let read = |version, limit| read_preview_blob(&nested, "a b.png", version, limit);
+    assert_eq!(read(BlobRevision::Head, 4).unwrap().unwrap(), b"old\0");
+    assert_eq!(read(BlobRevision::Index, 4).unwrap().unwrap(), b"new\0");
+    assert!(read(BlobRevision::Head, 3).unwrap_err().contains("limit"));
+    assert!(
+        read_preview_blob(root, "missing.png", BlobRevision::Head, 100)
+            .unwrap()
+            .is_none()
+    );
+    for invalid in ["../a b.png", "/tmp/a.png", "a\nHEAD:other.png", ""] {
+        assert!(read_preview_blob(&nested, invalid, BlobRevision::Head, 100).is_err());
+    }
+}
+
+#[test]
+fn preview_blob_skips_checkout_filters_and_never_returns_a_tree() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    init_empty_repo(root);
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(root.join("nested/a.png"), "raw").unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.png filter=demo\n").unwrap();
+    git_in(root, &["add", "."]);
+    git_in(root, &["commit", "-m", "image"]);
+    git_in(
+        root,
+        &["config", "filter.demo.smudge", "sed s/raw/filtered/"],
+    );
+    let bytes = read_preview_blob(root, "nested/a.png", BlobRevision::Head, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, b"raw");
+    assert!(read_preview_blob(root, "nested", BlobRevision::Head, 1000).is_err());
+}

@@ -294,6 +294,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd+K F3",
+                description: "Compare Git image versions in a split",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd+K F4",
                 description: "Open an extension webview",
                 handler: "",
