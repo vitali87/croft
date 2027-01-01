@@ -10196,6 +10196,7 @@ fn end_with_an_unknown_page_count_reports_instead_of_rendering_the_sentinel() {
     e.image = Some(ImageView {
         bytes: Vec::new(),
         format_label: String::from("PDF"),
+        live_header: None,
         pixel_w: 1,
         pixel_h: 1,
         natural_size: None,
@@ -13326,6 +13327,7 @@ fn image_and_non_iterm2_canvases_pick_protocol_appropriate_bg() {
     let image = ImageView {
         bytes: Vec::new(),
         format_label: String::from("png"),
+        live_header: None,
         pixel_w: 4,
         pixel_h: 4,
         natural_size: None,

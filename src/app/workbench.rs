@@ -1384,12 +1384,18 @@ impl App {
     /// shell, which reads a sudo password with echo off. What the shell
     /// does echo is on screen already.
     pub(super) fn screencast_hides_typing(&self) -> bool {
-        self.input_prompt.as_ref().is_some_and(|p| p.masked)
-            || self
-                .connect_dialog
-                .as_ref()
-                .is_some_and(|d| d.input_is_secret())
-            || (self.focus == Pane::Terminal && !self.popup_open())
+        self.input_prompt.as_ref().is_some_and(|p| {
+            p.masked
+                || matches!(
+                    p.purpose,
+                    crate::widgets::input_prompt::InputPurpose::WebDialog { .. }
+                        | crate::widgets::input_prompt::InputPurpose::BrowserAddress { .. }
+                )
+        }) || self
+            .connect_dialog
+            .as_ref()
+            .is_some_and(|d| d.input_is_secret())
+            || ((self.focus == Pane::Terminal || self.web_preview_focused()) && !self.popup_open())
     }
 
     /// Screencast Mode's keys, over everything else, in the workspace above

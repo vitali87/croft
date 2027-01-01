@@ -3111,6 +3111,27 @@ commands! {
         title: "File: Open Recent\u{2026}",
         hint: "Ctrl+R",
     }
+    /// Start a new browser in its own split.
+    BrowserOpen {
+        id: "browser_open",
+        title: "Browser: Open Address in Split",
+        hint: "Cmd+K F6",
+    }
+    BrowserInspect {
+        id: "browser_inspect",
+        title: "Browser: Toggle Page Inspector",
+        hint: "F12",
+    }
+    BrowserConsole {
+        id: "browser_console",
+        title: "Browser: Show Console",
+        hint: "Cmd+K F12",
+    }
+    BrowserSnapshot {
+        id: "browser_snapshot",
+        title: "Browser: Save Snapshot as PNG",
+        hint: "Cmd+K F10",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

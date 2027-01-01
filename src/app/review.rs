@@ -1602,7 +1602,7 @@ impl App {
                     label: String::from("Another pull request by number or URL…"),
                 });
                 self.status.clear();
-                self.list_picker = Some(ListPicker::new(
+                self.replace_list_picker(ListPicker::new(
                     ListPurpose::ReviewPullRequest,
                     String::from("Review Pull Request"),
                     rows,

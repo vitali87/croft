@@ -28,6 +28,10 @@ pub enum TagAction {
 /// Why the picker is open, so the App dispatches the right git op on Enter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListPurpose {
+    /// A page's select menu. The row id identifies a TGK choice.
+    WebMenu {
+        id: u64,
+    },
     /// Source Control: Review Pull Request (#365): the open PRs, `id` the
     /// PR's URL, or [`PR_BY_NUMBER`] for the typed-number prompt.
     ReviewPullRequest,

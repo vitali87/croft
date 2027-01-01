@@ -1,0 +1,857 @@
+//! End-to-end input and lifecycle tests against a recording TGK stand-in.
+use super::*;
+use crate::widgets::ports::PortOrigin;
+use serde_json::Value;
+
+fn preview_app(tmp: &Path, script: &str) -> App {
+    crate::proc::stand_in_script(tmp, "tg", script);
+    let mut app = App::new(tmp.into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(5173, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    draw(&mut app, 150, 45);
+    app
+}
+
+const RECORD: &str = r#"
+    log="$(dirname "$0")/requests"
+    while IFS= read -r request; do
+        printf '%s\n' "$request" >> "$log"
+        case "$request" in
+            *'"op":"credit"'*)
+                echo '{"event":"frame","frame":1,"view":"preview","png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}' ;;
+        esac
+    done
+    touch "$log.closed"
+"#;
+
+fn ready(tmp: &Path) -> App {
+    let mut app = preview_app(tmp, RECORD);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "the preview frame", || {
+        app.poll_web_preview()
+    });
+    draw(&mut app, 150, 45);
+    assert!(app.editor_image_payload(1).is_some());
+    app
+}
+
+fn requests(tmp: &Path) -> Vec<Value> {
+    std::fs::read_to_string(tmp.join("requests"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn closed(app: &mut App, tmp: &Path) {
+    app.poll_web_preview();
+    assert!(
+        app.web_previews.is_empty(),
+        "closing must disconnect the view"
+    );
+    crate::test_budget::await_spawned(Duration::from_secs(2), "TGK EOF", || {
+        tmp.join("requests.closed").exists()
+    });
+}
+
+#[test]
+fn close_shortcut_is_owned_by_the_tab_and_never_sent_to_the_page() {
+    for modifier in [KeyModifiers::CONTROL, KeyModifiers::SUPER] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = ready(tmp.path());
+        app.handle_key(key(KeyCode::Char('w'), modifier)).unwrap();
+        closed(&mut app, tmp.path());
+        assert_eq!(app.editor_layout.leaf_count(), 1);
+        assert!(!requests(tmp.path()).iter().any(|r| r["key"] == "w"));
+    }
+}
+
+#[test]
+fn divider_drag_finishes_over_the_preview_without_clicking_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    let seam = app.editor_seams[0].pos;
+    let row = app.editor_image_payload(1).unwrap().1.cell_y + 2;
+    left_click(&mut app, seam, row);
+    assert!(app.gesture.is_some());
+    app.handle_mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        seam + 8,
+        row,
+    ));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), seam + 8, row));
+    assert!(app.gesture.is_none(), "divider release was lost");
+    draw(&mut app, 150, 45);
+    assert!(app.editor_seams[0].pos > seam);
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(!requests(tmp.path()).iter().any(|r| r["op"] == "pointer"));
+}
+
+#[test]
+fn page_drag_released_outside_the_preview_stays_with_the_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    let frame = app.editor_image_payload(1).unwrap().1;
+    let (x, y) = (frame.cell_x + 3, frame.cell_y + 2);
+    left_click(&mut app, x, y);
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 0, y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0, y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    let pointer: Vec<_> = requests(tmp.path())
+        .into_iter()
+        .filter(|r| r["op"] == "pointer")
+        .collect();
+    assert_eq!(pointer.len(), 3, "{pointer:?}");
+    assert_eq!(pointer[1]["kind"], "move");
+    assert_eq!(pointer[2]["kind"], "release");
+    assert_eq!(pointer[2]["x"], 0.5);
+}
+
+#[test]
+fn a_popup_or_new_press_ends_the_page_press_without_stealing_a_source_drag() {
+    for popup in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = ready(tmp.path());
+        let frame = app.editor_image_payload(1).unwrap().1;
+        let (x, y) = (frame.cell_x + 3, frame.cell_y + 2);
+        left_click(&mut app, x, y);
+        if popup {
+            app.browser_address(Some(app.editor.tab_id));
+            draw(&mut app, 150, 45);
+            assert!(app.input_prompt.is_some());
+            app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+            assert!(app.input_prompt.is_some());
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap();
+        }
+        // A terminal can also drop the release entirely. Either way, the
+        // next gesture belongs to the source pane, including across the seam.
+        let source = app.editor_seams[0].pos - 5;
+        left_click(&mut app, source, y);
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x, y));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        app.web_previews.clear();
+        crate::test_budget::await_spawned(Duration::from_secs(2), "TGK EOF", || {
+            tmp.path().join("requests.closed").exists()
+        });
+        let events: Vec<_> = requests(tmp.path())
+            .into_iter()
+            .filter(|m| m["op"] == "pointer")
+            .map(|m| m["kind"].clone())
+            .collect();
+        assert_eq!(events, ["press", "release"], "popup = {popup}");
+    }
+}
+
+#[test]
+fn closing_a_stalled_renderer_interrupts_a_blocked_paste() {
+    let tmp = tempfile::tempdir().unwrap();
+    let started = tmp.path().join("started");
+    let mut app = preview_app(
+        tmp.path(),
+        r#"
+        while IFS= read -r request; do
+            case "$request" in *'"op":"credit"'*) break ;; esac
+        done
+        dd bs=1 count=1 >/dev/null 2>&1
+        echo "$$" > "$(dirname "$0")/started"
+        exec sleep 12
+    "#,
+    );
+    app.web_preview_paste(&"a".repeat(1024 * 1024));
+    crate::test_budget::await_spawned(
+        Duration::from_secs(2),
+        "TGK began reading the paste",
+        || std::fs::read_to_string(&started).is_ok_and(|s| !s.trim().is_empty()),
+    );
+    let pid: i32 = std::fs::read_to_string(started)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    app.editor.close_active();
+    app.poll_web_preview();
+    assert!(app.web_previews.is_empty());
+    crate::test_budget::await_spawned(
+        Duration::from_secs(2),
+        "stalled renderer to be reaped",
+        || {
+            // SAFETY: signal zero only checks whether our child process exists.
+            unsafe { libc::kill(pid, 0) == -1 }
+        },
+    );
+}
+
+#[test]
+fn ssh_preview_uses_the_session_host_and_never_the_forwarded_port() {
+    for ipv6 in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::proc::stand_in_script(tmp.path(), "tg", RECORD);
+        let mut app = App::new(tmp.path().into()).unwrap();
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+        app.cell_pixel = Some((10, 20));
+        app.session.is_remote = true;
+        if !ipv6 {
+            app.ports.upsert(
+                5173,
+                Some("https://localhost:5173/docs".into()),
+                None,
+                app.port_origin(),
+            );
+        }
+        app.ports
+            .record_forwarded(5173, ipv6, 63111, app.port_origin());
+        app.set_bottom_panel_tab(BottomPanelTab::Ports);
+        app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.web_preview_focused(), "{}", app.status);
+        draw(&mut app, 150, 45);
+        crate::test_budget::await_spawned(Duration::from_secs(2), "the SSH preview", || {
+            app.poll_web_preview()
+        });
+        app.editor.close_active();
+        closed(&mut app, tmp.path());
+        let log = requests(tmp.path());
+        let open = log.iter().find(|r| r["op"] == "open").unwrap();
+        assert_eq!(
+            open["spec"]["url"],
+            if ipv6 {
+                "http://[::1]:5173/"
+            } else {
+                "https://localhost:5173/docs"
+            }
+        );
+        assert_eq!(app.ports.forwarded_local_port_for(5173, ipv6), Some(63111));
+    }
+}
+
+#[test]
+fn ssh_toast_previews_its_own_port_and_refuses_a_local_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", RECORD);
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.session.is_remote = true;
+    app.ports.upsert(3000, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    assert!(app.web_previews.is_empty());
+    app.ports.upsert(5173, None, None, app.port_origin());
+    app.show_port_toast(5173, None);
+    draw(&mut app, 150, 45);
+    let button = app
+        .port_toast
+        .as_ref()
+        .unwrap()
+        .buttons
+        .iter()
+        .find_map(|&(area, action)| (action == super::PortToastAction::Preview).then_some(area))
+        .expect("preview button in an SSH window");
+    left_click(&mut app, button.x + 1, button.y);
+    assert!(app.web_preview_focused());
+    assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:5173"));
+    assert_eq!(app.ports.forwarded_count(), 0);
+}
+
+#[test]
+fn shift_p_keeps_each_page_alive_and_returns_to_its_own_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    let first = app.editor.tab_id;
+    app.ports.upsert(8123, None, None, PortOrigin::Local);
+    app.ports.select_index(1);
+    app.set_bottom_panel_tab(BottomPanelTab::Ports);
+    app.handle_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(app.web_preview_focused(), "Shift+P opens a second tab");
+    assert_ne!(app.editor.tab_id, first);
+    assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:8123"));
+    crate::test_budget::await_spawned(Duration::from_secs(2), "both browser views", || {
+        app.poll_web_preview();
+        requests(tmp.path())
+            .iter()
+            .any(|r| r["activity"] == "hidden")
+            && app
+                .editor
+                .image
+                .as_ref()
+                .is_some_and(|i| !i.bytes.is_empty())
+    });
+    assert!(!tmp.path().join("requests.closed").exists());
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.poll_web_preview();
+    assert_eq!(app.editor.tab_id, first);
+    assert!(app.web_preview_focused());
+    assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:5173"));
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+}
+
+#[test]
+fn browser_location_accepts_only_explicit_web_addresses_and_retains_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    for bad in [
+        "file:///etc/hosts",
+        "javascript:alert(1)",
+        "https://user:pw@example.com/",
+        "data:text/html,hello",
+    ] {
+        app.handle_key(key(KeyCode::Char('l'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(app.input_prompt.is_some(), "address field");
+        app.handle_paste(bad);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.input_prompt.is_none());
+        assert!(app.status.contains("HTTP"), "{}", app.status);
+    }
+    let keys = [
+        (KeyCode::F(6), KeyModifiers::NONE),
+        (KeyCode::Enter, KeyModifiers::NONE),
+        (KeyCode::Left, KeyModifiers::ALT),
+        (KeyCode::Right, KeyModifiers::ALT),
+        (KeyCode::Char('='), KeyModifiers::CONTROL),
+        (KeyCode::Char('0'), KeyModifiers::CONTROL),
+        (KeyCode::Char('-'), KeyModifiers::CONTROL),
+    ];
+    for (code, mods) in keys {
+        app.handle_key(key(code, mods)).unwrap();
+        if code == KeyCode::F(6) {
+            assert!(
+                app.input_prompt
+                    .as_ref()
+                    .is_some_and(|p| p.selected && p.value.contains("5173"))
+            );
+            app.handle_paste("https://example.org/docs?q=private");
+        }
+    }
+    assert!(!draw_screen(&mut app, 150, 45).contains("q=private"));
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    let log = requests(tmp.path());
+    let select = |op: &str, field: &str| {
+        log.iter()
+            .filter(|r| r["op"] == op)
+            .map(|r| r[field].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        select("navigate", "url"),
+        [serde_json::json!("https://example.org/docs?q=private")]
+    );
+    assert_eq!(
+        select("history", "delta"),
+        [serde_json::json!(-1), serde_json::json!(1)]
+    );
+    assert_eq!(
+        select("zoom", "level"),
+        [
+            serde_json::json!(1.1),
+            serde_json::json!(1.0),
+            serde_json::json!(0.9)
+        ]
+    );
+    assert!(!log.iter().any(|r| r["op"] == "text" || r["op"] == "key"));
+}
+
+#[test]
+fn browser_toolbar_picks_the_page_location_and_can_stop_a_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = RECORD.replace("echo '{\"event\":\"frame", r#"echo '{"event":"page","url":"https://example.org/new?q=secret","loading":true,"back":true,"forward":false}'
+                echo '{"event":"frame"#);
+    let mut app = preview_app(tmp.path(), &script);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "page state", || {
+        app.poll_web_preview();
+        app.editor
+            .image
+            .as_ref()
+            .is_some_and(|i| !i.bytes.is_empty())
+    });
+    let screen = draw_screen(&mut app, 150, 45);
+    assert!(screen.contains("example.org/new") && !screen.contains("secret"));
+    let frame = app.editor_image_payload(1).unwrap().1;
+    let (x, y) = (frame.cell_x, frame.cell_y - 1);
+    left_click(&mut app, x + 8, y);
+    left_click(&mut app, x + 17, y);
+    let prompt = app.input_prompt.as_ref().expect("editable address");
+    assert_eq!(prompt.value, "https://example.org/new?q=secret");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(requests(tmp.path()).iter().any(|r| r["op"] == "stop"));
+}
+
+#[test]
+fn browser_palette_requires_an_explicit_url_and_does_not_launch_on_cancel() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", RECORD);
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.cell_pixel = Some((10, 20));
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    let cmd = Command::from_id("browser_open").expect("browser palette command");
+    app.run_command(cmd);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor_layout.is_split());
+    app.run_command(cmd);
+    app.handle_paste("https://example.org/docs");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.web_preview_focused(), "{}", app.status);
+    assert!(draw_screen(&mut app, 150, 45).contains("https://example.org"));
+}
+
+fn with_event(tmp: &Path, event: Value) -> App {
+    let script = RECORD.replace(
+        "echo '{\"event\":\"frame",
+        &format!("echo '{event}'\n                echo '{{\"event\":\"frame"),
+    );
+    let mut app = preview_app(tmp, &script);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "frame after the event", || {
+        app.poll_web_preview();
+        app.editor
+            .image
+            .as_ref()
+            .is_some_and(|i| !i.bytes.is_empty())
+    });
+    draw(&mut app, 150, 45);
+    app
+}
+
+#[test]
+fn page_dialog_responds_once_and_never_looks_like_a_croft_request() {
+    for accept in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = with_event(
+            tmp.path(),
+            serde_json::json!({"event":"dialog", "kind":"prompt","message":"Search","default":"old"}),
+        );
+        let prompt = app.input_prompt.as_ref().expect("page prompt");
+        assert!(prompt.title.contains("127.0.0.1:5173") && prompt.title.contains("Page"));
+        assert!(app.screencast_hides_typing());
+        app.handle_paste("  café  ");
+        app.handle_key(key(
+            if accept { KeyCode::Enter } else { KeyCode::Esc },
+            KeyModifiers::NONE,
+        ))
+        .unwrap();
+        assert!(app.input_prompt.is_none());
+        app.editor.close_active();
+        closed(&mut app, tmp.path());
+        let answers: Vec<_> = requests(tmp.path())
+            .into_iter()
+            .filter(|r| r["op"] == "dialog")
+            .collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["accept"], accept);
+        if accept {
+            assert_eq!(answers[0]["text"], "  café  ");
+        } else {
+            assert!(answers[0]["text"].is_null());
+        }
+    }
+}
+
+#[test]
+fn replacing_a_page_question_cancels_it_once_without_cancelling_the_new_picker() {
+    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+    use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+
+    for dialog in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let event = if dialog {
+            serde_json::json!({"event":"dialog","kind":"confirm","message":"Continue?"})
+        } else {
+            serde_json::json!({"event":"menu","items":[{"label":"Yes","id":11,"enabled":true}]})
+        };
+        let mut app = with_event(tmp.path(), event);
+        if dialog {
+            assert!(matches!(
+                app.input_prompt.as_ref().unwrap().purpose,
+                InputPurpose::WebDialog { .. }
+            ));
+            app.open_input_prompt(InputPrompt::new(
+                InputPurpose::BrowserAddress { tab_id: None },
+                "Address",
+                "",
+            ));
+            assert_eq!(app.input_prompt.as_ref().unwrap().title, "Address");
+            app.close_input_prompt();
+        } else {
+            assert!(matches!(
+                app.list_picker.as_ref().unwrap().purpose,
+                ListPurpose::WebMenu { .. }
+            ));
+            app.open_list_picker(
+                ListPicker::new(ListPurpose::OpenRecent, "Recent", vec![]),
+                "Nothing",
+            );
+            assert!(matches!(
+                app.list_picker.as_ref().unwrap().purpose,
+                ListPurpose::WebMenu { .. }
+            ));
+            app.open_list_picker(
+                ListPicker::new(
+                    ListPurpose::OpenRecent,
+                    "Recent",
+                    vec![ListRow {
+                        id: "0".into(),
+                        label: "Example".into(),
+                    }],
+                ),
+                "Nothing",
+            );
+            assert_eq!(app.list_picker.as_ref().unwrap().title, "Recent");
+            app.dismiss_list_picker();
+        }
+        app.editor.close_active();
+        closed(&mut app, tmp.path());
+        let responses: Vec<_> = requests(tmp.path())
+            .into_iter()
+            .filter(|r| r["op"] == "menu" || r["op"] == "dialog")
+            .collect();
+        assert_eq!(responses.len(), 1, "dialog={dialog}");
+        if dialog {
+            assert_eq!(responses[0]["accept"], false);
+        } else {
+            assert!(responses[0]["item"].is_null());
+        }
+    }
+}
+
+#[test]
+fn page_select_uses_enabled_ids_and_escape_cancels() {
+    for accept in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = with_event(
+            tmp.path(),
+            serde_json::json!({"event":"menu","items":[
+                {"label":"No","id":0,"enabled":false},{"label":"Yes","id":11,"enabled":true},
+                {"label":"Again","id":32,"enabled":true,"selected":true}
+            ]}),
+        );
+        assert_eq!(
+            app.list_picker
+                .as_ref()
+                .expect("HTML select")
+                .selected_row()
+                .unwrap()
+                .id,
+            "32"
+        );
+        app.handle_key(key(KeyCode::Up, KeyModifiers::NONE))
+            .unwrap();
+        app.handle_key(key(KeyCode::Up, KeyModifiers::NONE))
+            .unwrap();
+        assert_ne!(
+            app.list_picker.as_ref().unwrap().selected_row().unwrap().id,
+            "0"
+        );
+        if accept {
+            app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+                .unwrap();
+        }
+        app.handle_key(key(
+            if accept { KeyCode::Enter } else { KeyCode::Esc },
+            KeyModifiers::NONE,
+        ))
+        .unwrap();
+        app.editor.close_active();
+        closed(&mut app, tmp.path());
+        let answers: Vec<_> = requests(tmp.path())
+            .into_iter()
+            .filter(|r| r["op"] == "menu")
+            .collect();
+        assert_eq!(answers.len(), 1);
+        if accept {
+            assert_eq!(answers[0]["item"], 11);
+        } else {
+            assert!(answers[0]["item"].is_null());
+        }
+    }
+}
+
+#[test]
+fn browser_rejects_large_pastes_before_the_transport_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    app.handle_paste(&"b".repeat(1024 * 1024 + 1));
+    assert!(app.status.contains("1 MiB"), "{}", app.status);
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(!requests(tmp.path()).iter().any(|r| r["op"] == "text"));
+}
+
+#[test]
+fn only_an_explicit_copy_delivers_the_page_selection() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = with_event(
+        tmp.path(),
+        serde_json::json!({"event":"selection","text":"selected words"}),
+    );
+    let sent = relay_copied(&mut app, |app| {
+        app.handle_key(key(KeyCode::Char('c'), KeyModifiers::SUPER))
+            .unwrap();
+    });
+    assert_eq!(sent.as_deref(), Some("selected words"));
+    let second = tempfile::tempdir().unwrap();
+    let mut second_app = with_event(
+        second.path(),
+        serde_json::json!({"event":"clipboard","text":"unexpected"}),
+    );
+    let untrusted = relay_copied(&mut second_app, |app| {
+        app.handle_key(key(KeyCode::Char('c'), KeyModifiers::SUPER))
+            .unwrap();
+    });
+    assert!(untrusted.is_none());
+}
+
+#[test]
+fn browser_clipboard_paste_uses_the_text_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    app.clipboard_reader = || Some("two\nlines".into());
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::SUPER))
+        .unwrap();
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(
+        requests(tmp.path())
+            .iter()
+            .any(|r| r["op"] == "text" && r["text"] == "two\nlines")
+    );
+}
+
+#[test]
+fn developer_tools_run_only_the_builtin_inspector_in_the_focused_page() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    assert!(!requests(tmp.path()).iter().any(|r| r["op"] == "navigate"));
+    app.handle_key(key(KeyCode::F(12), KeyModifiers::NONE))
+        .unwrap();
+    let inspector = Command::from_id("browser_inspect").expect("inspector command");
+    app.run_command(inspector);
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    let ops: Vec<_> = requests(tmp.path())
+        .into_iter()
+        .filter(|r| r["op"] == "navigate")
+        .collect();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0], ops[1]);
+    let url = ops[0]["url"].as_str().unwrap();
+    assert!(
+        url.starts_with("javascript:")
+            && url.contains("getEntriesByType")
+            && url.contains("getComputedStyle")
+    );
+    assert!(!url.contains("5173"));
+}
+
+fn preview_chord(app: &mut App, second: u8) {
+    let leader = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
+    app.handle_key(key(KeyCode::Char('k'), leader)).unwrap();
+    app.handle_key(key(KeyCode::F(second), KeyModifiers::NONE))
+        .unwrap();
+}
+
+#[test]
+fn browser_chords_open_address_console_and_snapshot_only_after_the_leader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    assert!(!app.handle_cmd_k_chord(key(KeyCode::F(6), KeyModifiers::ALT)));
+    assert!(app.input_prompt.is_none());
+    preview_chord(&mut app, 6);
+    assert_eq!(
+        app.input_prompt.as_ref().map(|p| p.title.as_str()),
+        Some("Open address")
+    );
+    app.close_input_prompt();
+    preview_chord(&mut app, 10);
+    assert_eq!(
+        app.input_prompt.as_ref().map(|p| p.value.as_str()),
+        Some("page.png")
+    );
+    app.close_input_prompt();
+    preview_chord(&mut app, 12);
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
+}
+
+#[test]
+fn console_view_shows_only_bounded_printable_messages_from_this_tab() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = with_event(
+        tmp.path(),
+        serde_json::json!({"event":"console","level":"error","text":"task unavailable"}),
+    );
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Terminal);
+    let console = Command::from_id("browser_console").expect("browser console command");
+    app.run_command(console);
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
+    let screen = draw_screen(&mut app, 150, 45);
+    assert!(
+        screen.contains("task unavailable") && screen.contains("Browser"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn saving_a_browser_snapshot_is_explicit_and_never_overwrites_a_file() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = RECORD.replace("case \"$request\" in",r#"case "$request" in
+          *'"op":"snapshot"'*)
+             id=$(printf '%s' "$request" | sed -E 's/.*"request":([0-9]+).*/\1/')
+             echo '{"event":"snapshot","request":'"$id"',"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}' ;;"#);
+    let mut app = preview_app(tmp.path(), &script);
+    let cmd = Command::from_id("browser_snapshot").expect("snapshot command");
+    let path = tmp.path().join("page.png");
+    app.run_command(cmd);
+    app.handle_paste(path.to_str().unwrap());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    crate::test_budget::await_spawned(Duration::from_secs(2), "saved PNG", || {
+        app.poll_web_preview();
+        std::fs::read(&path).is_ok_and(|bytes| bytes.starts_with(b"\x89PNG"))
+    });
+    std::fs::write(&path, b"keep").unwrap();
+    app.run_command(cmd);
+    app.handle_paste(path.to_str().unwrap());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    crate::test_budget::await_spawned(Duration::from_secs(2), "existing file refusal", || {
+        app.poll_web_preview();
+        app.status.contains("already exists")
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+}
+
+#[test]
+fn a_nonfatal_poster_error_keeps_the_interactive_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = with_event(
+        tmp.path(),
+        serde_json::json!({"event":"error","fatal":false,"message":"poster write failed"}),
+    );
+    assert!(app.status.contains("poster write failed"), "{}", app.status);
+    app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(
+        requests(tmp.path())
+            .iter()
+            .any(|r| r["op"] == "key" && r["key"] == "q")
+    );
+}
+
+#[test]
+fn paste_command_targets_the_live_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = ready(tmp.path());
+    app.clipboard_reader = || Some("command text".into());
+    app.run_command(crate::widgets::command_palette::Command::EditorPaste);
+    app.editor.close_active();
+    closed(&mut app, tmp.path());
+    assert!(
+        requests(tmp.path())
+            .iter()
+            .any(|r| r["op"] == "text" && r["text"] == "command text")
+    );
+}
+
+#[test]
+fn exit_reaps_visible_and_recently_closed_renderers_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = preview_app(
+        tmp.path(),
+        r#"
+       echo "$$" >> "$(dirname "$0")/pids"
+       exec sleep 15
+    "#,
+    );
+    app.open_selected_port_preview(false);
+    let pids = || {
+        std::fs::read_to_string(tmp.path().join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|s| s.parse::<i32>().ok())
+            .collect::<Vec<_>>()
+    };
+    crate::test_budget::await_spawned(Duration::from_secs(2), "both TGK instances", || {
+        pids().len() == 2
+    });
+    app.editor.close_active();
+    app.poll_web_preview();
+    app.shutdown_web_previews();
+    for pid in pids() {
+        // SAFETY: signal zero only checks for the child we started.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "renderer {pid} survived exit"
+        );
+    }
+}
+
+#[test]
+fn navigated_pages_never_keep_the_previous_origin_in_their_header_or_questions() {
+    for (reported, shown) in [
+        (
+            "https://secret:password@other.example/site",
+            "https://other.example",
+        ),
+        ("data:text/html,secret", "Unverified page"),
+        ("about:blank", "Unverified page"),
+        ("not a URL", "Unverified page"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = RECORD.replace(
+            "echo '{\"event\":\"frame",
+            &format!(
+                r#"echo '{{"event":"page","url":"{reported}"}}'
+                echo '{{"event":"dialog","kind":"confirm","message":"Continue?"}}'
+                echo '{{"event":"frame"#
+            ),
+        );
+        let mut app = preview_app(tmp.path(), &script);
+        crate::test_budget::await_spawned(
+            Duration::from_secs(2),
+            "question after navigation",
+            || {
+                app.poll_web_preview();
+                app.input_prompt.is_some()
+            },
+        );
+        let title = &app.input_prompt.as_ref().unwrap().title;
+        let header = app
+            .editor
+            .image
+            .as_ref()
+            .unwrap()
+            .live_header
+            .as_ref()
+            .unwrap();
+        for text in [title, header] {
+            assert!(text.contains(shown), "{text}");
+            assert!(
+                !text.contains("secret") && !text.contains("127.0.0.1"),
+                "{text}"
+            );
+        }
+    }
+}

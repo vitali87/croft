@@ -212,6 +212,9 @@ editor | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0L#8
 editor | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
 editor | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 editor | ctrl+k f | status="Format on Save: on"
+editor | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+editor | ctrl+k f12 | status="Focus a browser tab to see its console"
+editor | ctrl+k f6 | +input("Open address" "" @0)
 editor | ctrl+k h | status="Call hierarchy: no language server for this file"
 editor | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 editor | ctrl+k k | status="Cleared terminal"
@@ -290,7 +293,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 454 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 458 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -535,6 +538,9 @@ selection | ctrl+k d | tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log text=0
 selection | ctrl+k e | focus=side status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs
 selection | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 selection | ctrl+k f | status="Format on Save: on"
+selection | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+selection | ctrl+k f12 | status="Focus a browser tab to see its console"
+selection | ctrl+k f6 | +input("Open address" "" @0)
 selection | ctrl+k h | status="Call hierarchy: no language server for this file"
 selection | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 selection | ctrl+k k | status="Cleared terminal"
@@ -613,7 +619,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 454 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 458 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -857,6 +863,9 @@ explorer | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollbac
 explorer | ctrl+k e | status="Revealed main.rs in Explorer"
 explorer | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 explorer | ctrl+k f | status="Format on Save: on"
+explorer | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+explorer | ctrl+k f12 | status="Focus a browser tab to see its console"
+explorer | ctrl+k f6 | +input("Open address" "" @0)
 explorer | ctrl+k h | status="Call hierarchy: no language server for this file"
 explorer | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 explorer | ctrl+k k | status="Cleared terminal"
@@ -935,7 +944,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 454 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 458 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -1170,7 +1179,7 @@ terminal | ctrl+k ctrl+s | status="Saved <root>/main.rs" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+\ | typed=0:"\u{b}\u{1c}"
 terminal | ctrl+k ctrl+shift+c | status="Nothing selected: drag to select first" typed=0:"\u{b}"
 terminal | ctrl+k ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" typed=0:"\u{b}" +go_to_symbol("" @0 > "")
-terminal | ctrl+k ctrl+shift+p | status="Command Palette: 454 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
+terminal | ctrl+k ctrl+shift+p | status="Command Palette: 458 commands — Esc to close" typed=0:"\u{b}" +palette("" @0 > "Move Line Up")
 terminal | ctrl+k ctrl+shift+x | focus=side side=Extensions typed=0:"\u{b}"
 terminal | ctrl+k ctrl+t | typed=0:"\u{b}\u{14}"
 terminal | ctrl+k ctrl+u | typed=0:"\u{b}\u{15}"
@@ -1179,6 +1188,9 @@ terminal | ctrl+k d | typed=0:"\u{b}d"
 terminal | ctrl+k e | typed=0:"\u{b}e"
 terminal | ctrl+k enter | typed=0:"\u{b}\r"
 terminal | ctrl+k f | typed=0:"\u{b}f"
+terminal | ctrl+k f10 | typed=0:"\u{b}\u{1b}[21~"
+terminal | ctrl+k f12 | typed=0:"\u{b}\u{1b}[24~"
+terminal | ctrl+k f6 | focus=side typed=0:"\u{b}"
 terminal | ctrl+k h | typed=0:"\u{b}h"
 terminal | ctrl+k i | typed=0:"\u{b}i"
 terminal | ctrl+k k | typed=0:"\u{b}k"
@@ -1257,7 +1269,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 454 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 458 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1502,6 +1514,9 @@ search | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.
 search | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.vscode/,docs/,main.rs > main.rs search="total" hits=4@0
 search | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 search | ctrl+k f | status="Format on Save: on"
+search | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+search | ctrl+k f12 | status="Focus a browser tab to see its console"
+search | ctrl+k f6 | +input("Open address" "" @0)
 search | ctrl+k h | status="Call hierarchy: no language server for this file"
 search | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 search | ctrl+k k | status="Cleared terminal"
@@ -1580,7 +1595,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 454 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 458 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1825,6 +1840,9 @@ scm | ctrl+k d | focus=editor tabs=main.rs,*terminal-<pid>-<pane>-scrollback.log
 scm | ctrl+k e | side=Explorer status="Revealed main.rs in Explorer" tree=./+,.git/,.vscode/,docs/,main.rs,todo.txt > main.rs scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k enter | status="No test runner detected in this workspace (supported: cargo, pytest, vitest, jest, node:test, mocha, go, npm test)"
 scm | ctrl+k f | status="Format on Save: on"
+scm | ctrl+k f10 | status="Focus a live preview to take a snapshot"
+scm | ctrl+k f12 | status="Focus a browser tab to see its console"
+scm | ctrl+k f6 | +input("Open address" "" @0)
 scm | ctrl+k h | status="Call hierarchy: no language server for this file"
 scm | ctrl+k i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 scm | ctrl+k k | status="Cleared terminal"
@@ -1903,7 +1921,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 454 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 458 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -2149,6 +2167,9 @@ palette | ctrl+k d | ~palette("d" @1 > "Delete Line")
 palette | ctrl+k e | ~palette("e" @1 > "Kill to End of Line")
 palette | ctrl+k enter | tabs=*● main.rs text=15L#614ba9a0 caret=3:8 status="" -palette
 palette | ctrl+k f | ~palette("f" @1 > "Quick Fix")
+palette | ctrl+k f10 | -
+palette | ctrl+k f12 | -
+palette | ctrl+k f6 | -
 palette | ctrl+k h | ~palette("h" @1 > "Git: Stage Hunk")
 palette | ctrl+k i | ~palette("i" @1 > "Replace in File")
 palette | ctrl+k k | ~palette("k" @1 > "View: Keep Editor")
@@ -2475,6 +2496,9 @@ confirm | ctrl+k d | +quit -unsaved
 confirm | ctrl+k e | -
 confirm | ctrl+k enter | tabs=*main.rs files=27L#afbd942b +quit -unsaved
 confirm | ctrl+k f | -
+confirm | ctrl+k f10 | -
+confirm | ctrl+k f12 | -
+confirm | ctrl+k f6 | -
 confirm | ctrl+k h | -
 confirm | ctrl+k i | -
 confirm | ctrl+k k | -

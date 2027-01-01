@@ -1616,6 +1616,16 @@ impl App {
     #[cold]
     #[inline(never)]
     pub(super) fn handle_mouse_inner(&mut self, m: MouseEvent) {
+        // A page may open a modal during mousedown. Finish the original
+        // press before the modal takes the release or a new gesture starts.
+        if matches!(
+            m.kind,
+            MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Down(MouseButton::Left)
+        ) && self.end_web_preview_press(m)
+            && matches!(m.kind, MouseEventKind::Up(_))
+        {
+            return;
+        }
         // A press starts a new gesture (#2859). One still live here lost its
         // release (the button let go outside the window, or a terminal that
         // dropped it), so it ends now the way one a pop-up cut short does:
@@ -2090,6 +2100,13 @@ impl App {
             self.editor = self.editor_layout.refocus_to_dfs(current, target);
             self.focus_pane(Pane::Editor);
             self.sync_run_debug_if_file_changed();
+        }
+        if self.gesture.is_none()
+            && !self.web_previews.is_empty()
+            && !self.popup_open()
+            && self.web_preview_mouse(m)
+        {
+            return;
         }
 
         // Hit-test the side panel against the ACTIVE widget's last_area

@@ -88,6 +88,8 @@ pub struct PortHit {
     pub url: Option<String>,
     /// Owning process name when known (socket poll), else `None`.
     pub process: Option<String>,
+    /// The listener's PID, only from the OS. Terminal output cannot set this.
+    pub listener_pid: Option<i32>,
 }
 
 impl PortHit {
@@ -96,6 +98,7 @@ impl PortHit {
             port,
             url: None,
             process: None,
+            listener_pid: None,
         }
     }
 }
@@ -409,6 +412,7 @@ fn scan_with_pos(text: &str) -> Vec<(usize, usize, PortHit)> {
                 port,
                 url: Some(whole),
                 process: None,
+                listener_pid: None,
             },
         ));
     }
@@ -679,6 +683,7 @@ fn parse_lsof(text: &str) -> Vec<PortHit> {
                 port,
                 url: None,
                 process: Some((*cmd).to_string()),
+                listener_pid: fields.get(1).and_then(|pid| pid.parse().ok()),
             });
         }
     }
@@ -715,6 +720,7 @@ fn parse_ss(text: &str, pids: &HashSet<i32>) -> Vec<PortHit> {
                     port,
                     url: None,
                     process: name,
+                    listener_pid: Some(pid),
                 });
             }
             _ => {}
@@ -1139,6 +1145,7 @@ mod tests {
                     ssh 99 me 5u IPv4 0xdef 0t0 TCP 10.0.0.2:22 (LISTEN)\n";
         let hits = parse_lsof(lsof);
         assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].listener_pid, Some(123));
         assert_eq!(
             (hits[0].port, hits[0].process.as_deref()),
             (3000, Some("node"))
@@ -1148,6 +1155,7 @@ mod tests {
                   LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n";
         let hits = parse_ss(ss, &HashSet::from([4242]));
         assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].listener_pid, Some(4242));
         assert_eq!(
             (hits[0].port, hits[0].process.as_deref()),
             (5432, Some("postgres"))

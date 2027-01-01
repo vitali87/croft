@@ -46,7 +46,7 @@ impl App {
             .collect();
         let title = format!("Attach \"{}\" to process", rc.name);
         self.pending_attach = Some((rc, slot));
-        self.list_picker = Some(ListPicker::new(ListPurpose::AttachProcess, title, rows));
+        self.replace_list_picker(ListPicker::new(ListPurpose::AttachProcess, title, rows));
     }
 
     /// The parked attach with its `processId` set to the chosen `pid`, taken

@@ -305,12 +305,19 @@ impl App {
     /// rename, …).
     pub(super) fn open_input_prompt(&mut self, prompt: crate::widgets::input_prompt::InputPrompt) {
         self.close_scm_menus();
-        self.input_prompt = Some(prompt);
+        if let Some(previous) = self.input_prompt.replace(prompt)
+            && let crate::widgets::input_prompt::InputPurpose::WebDialog { id } = previous.purpose
+        {
+            self.answer_page_dialog(id, None);
+        }
         self.overlays.popup_clear.request();
     }
 
     pub(super) fn close_input_prompt(&mut self) {
         if let Some(prompt) = self.input_prompt.take() {
+            if let crate::widgets::input_prompt::InputPurpose::WebDialog { id } = prompt.purpose {
+                self.answer_page_dialog(id, None);
+            }
             // Escape and an outside click both dismiss the prompt. A
             // submitted or finished request has already been retired.
             if let crate::widgets::input_prompt::InputPurpose::NotebookInput { path, cell_id } =
@@ -346,14 +353,27 @@ impl App {
             self.status = empty_msg.to_string();
             return;
         }
-        self.list_picker = Some(picker);
+        self.replace_list_picker(picker);
         self.overlays.popup_clear.request();
+    }
+
+    /// A picker can arrive asynchronously while a page is waiting for
+    /// the answer to its own menu. Cancel that question before moving on.
+    pub(super) fn replace_list_picker(&mut self, picker: crate::widgets::list_picker::ListPicker) {
+        if let Some(previous) = self.list_picker.replace(picker)
+            && let crate::widgets::list_picker::ListPurpose::WebMenu { id } = previous.purpose
+        {
+            self.answer_page_menu(id, None);
+        }
     }
 
     /// The list picker closed with no row chosen (Esc, a click outside).
     pub(super) fn dismiss_list_picker(&mut self) {
         let purpose = self.list_picker.as_ref().map(|p| p.purpose);
         self.close_list_picker();
+        if let Some(crate::widgets::list_picker::ListPurpose::WebMenu { id }) = purpose {
+            self.answer_page_menu(id, None);
+        }
         if purpose == Some(crate::widgets::list_picker::ListPurpose::NotebookSetup) {
             self.notebook_install = None;
         }
@@ -391,6 +411,18 @@ impl App {
         };
         let purpose = prompt.purpose.clone();
         match purpose {
+            InputPurpose::WebDialog { id } => {
+                self.answer_page_dialog(id, Some(&value));
+                self.close_input_prompt();
+            }
+            InputPurpose::BrowserSnapshot { tab_id } => {
+                self.close_input_prompt();
+                self.save_browser_snapshot(tab_id, &value);
+            }
+            InputPurpose::BrowserAddress { tab_id } => {
+                self.close_input_prompt();
+                self.navigate_browser(tab_id, &value);
+            }
             InputPurpose::PythonInterpreterPath => {
                 self.close_input_prompt();
                 let path = self.resolve_entered_python_path(&value);
@@ -1034,6 +1066,7 @@ impl App {
         self.close_list_picker();
         let index = row.id.parse::<usize>().unwrap_or(0);
         match purpose {
+            ListPurpose::WebMenu { id } => self.answer_page_menu(id, row.id.parse().ok()),
             ListPurpose::ServerQuestion => {
                 if let Some(q) = question
                     && let Some(action) = q.actions.get(index).cloned()

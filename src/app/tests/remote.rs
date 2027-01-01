@@ -382,6 +382,7 @@ fn port_polling_recovers_from_crash_backs_off_and_accepts_listeners() {
     let now = std::time::Instant::now();
     let empty = PortPoll {
         scoped_complete: true,
+        preview_servers: vec![],
         hits: Vec::new(),
         listening: Some(std::collections::HashSet::new()),
     };
@@ -426,10 +427,12 @@ fn port_polling_recovers_from_crash_backs_off_and_accepts_listeners() {
         now,
         PortPoll {
             scoped_complete: true,
+            preview_servers: vec![],
             hits: vec![crate::port_detect::PortHit {
                 port: 34567,
                 url: None,
                 process: Some("silent-server".into()),
+                listener_pid: None,
             }],
             listening: Some(std::collections::HashSet::from([34567])),
         },
@@ -596,6 +599,308 @@ fn ports_panel_and_toast_rendering_and_mouse_interactions() {
     assert!(
         app.port_toast.is_none(),
         "clicking dismiss clears the toast"
+    );
+}
+
+#[test]
+fn web_preview_follows_only_a_matching_restart_without_stealing_focus() {
+    use crate::app::web_preview::Server;
+    use crate::widgets::ports::PortOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", "cat >/dev/null");
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.terminals.clear();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(62010, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    let tab = app.editor.tab_id;
+    app.focus_editor_group(true);
+    let source = app.editor.tab_id;
+    let scan = |app: &mut App, servers: Vec<Server>, complete: bool, unknown: Option<u16>| {
+        let mut snapshot = PortPoll {
+            scoped_complete: complete,
+            hits: vec![],
+            listening: Some(servers.iter().map(|s| s.port).collect()),
+            preview_servers: servers,
+        };
+        if let Some(port) = unknown {
+            snapshot.listening.as_mut().unwrap().insert(port);
+            snapshot.include_listener(
+                Some(1),
+                crate::port_detect::PortHit {
+                    port,
+                    url: None,
+                    process: Some("python".into()),
+                    listener_pid: None,
+                },
+            );
+        }
+        app.port_poll = Some(
+            crate::jobs::Job::spawn("port-poll", crate::jobs::Start::Now, move || snapshot)
+                .unwrap(),
+        );
+        crate::test_budget::await_spawned(Duration::from_secs(1), "listener snapshot", || {
+            app.drain_ports_and_poll();
+            app.port_poll.is_none()
+        });
+        draw_screen(app, 150, 45)
+    };
+    let observe = |app: &mut App, servers, complete| scan(app, servers, complete, None);
+    let old = Server {
+        shell: 1,
+        pid: 2,
+        command: 3,
+        port: 62010,
+    };
+    let new = Server {
+        pid: 4,
+        port: 62747,
+        ..old
+    };
+    assert!(observe(&mut app, vec![old], true).contains(":62010"));
+    for candidates in [
+        vec![old, new],
+        vec![Server { shell: 9, ..new }],
+        vec![Server { command: 9, ..new }],
+        vec![new, Server { port: 62748, ..new }],
+        vec![],
+    ] {
+        assert!(observe(&mut app, candidates, true).contains(":62010"));
+    }
+    assert!(observe(&mut app, vec![new], false).contains(":62010"));
+    assert!(
+        scan(&mut app, vec![new], true, Some(62748)).contains(":62010"),
+        "an unidentified second listener could also be a match"
+    );
+    assert!(
+        app.ports
+            .announced_entry(62748, &PortOrigin::Local)
+            .is_some(),
+        "still show its row"
+    );
+    assert!(
+        observe(&mut app, vec![new], true).contains(":62747"),
+        "the open tab should follow a new port"
+    );
+    assert_eq!(app.editor.tab_id, source);
+    app.focus_editor_group(false);
+    assert_eq!(app.editor.tab_id, tab);
+    app.editor.close_active();
+    app.collapse_split_if_empty();
+    app.poll_web_preview();
+    observe(&mut app, vec![old], true);
+    assert!(app.web_previews.is_empty(), "a closed tab must stay closed");
+}
+
+#[test]
+fn web_preview_toast_targets_the_announced_local_port_and_reuses_the_tab() {
+    use crate::widgets::ports::PortOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", "cat >/dev/null");
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(3000, None, None, PortOrigin::Local);
+    app.ports.upsert(
+        5173,
+        Some("http://localhost:5173/demo".into()),
+        None,
+        PortOrigin::Local,
+    );
+    app.show_port_toast(5173, None);
+    let buf = draw_buffer(&mut app, 150, 45);
+    let preview_button = |app: &App| {
+        app.port_toast
+            .as_ref()?
+            .buttons
+            .iter()
+            .find_map(|&(area, action)| (action == super::PortToastAction::Preview).then_some(area))
+    };
+    let button = preview_button(&app).expect("local preview button");
+    let label: String = (button.x..button.right())
+        .map(|x| buf[(x, button.y)].symbol())
+        .collect();
+    assert_eq!(label.trim(), "Preview in split");
+    assert!(
+        app.web_previews.is_empty(),
+        "a banner alone never opens a page"
+    );
+    left_click(&mut app, button.x + 1, button.y);
+    assert!(app.web_preview_focused());
+    let tab = app.editor.tab_id;
+    assert!(draw_screen(&mut app, 150, 45).contains("localhost:5173"));
+    app.preview_selected_port();
+    assert_eq!(app.editor.tab_id, tab);
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+    assert!(draw_screen(&mut app, 150, 45).contains("127.0.0.1:3000"));
+    app.session.is_remote = true;
+    app.show_port_toast(5173, None);
+    draw(&mut app, 150, 45);
+    assert!(preview_button(&app).is_none());
+}
+
+#[test]
+fn web_preview_f5_recovers_after_a_renderer_failure() {
+    use crate::widgets::ports::PortOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(
+        tmp.path(),
+        "tg",
+        r#"
+        echo '{"event":"frame","frame":1,"png":"bm90IHBuZw=="}'
+        # Stay connected until Croft rejects the frame. Closing stdin here
+        # would race the writer's first open request with a broken pipe.
+        cat >/dev/null
+    "#,
+    );
+    let mut app = App::new(tmp.path().into()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(5173, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    let tab = app.editor.tab_id;
+    draw(&mut app, 150, 45);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "rejected invalid PNG", || {
+        app.poll_web_preview()
+    });
+    assert!(app.status.contains("Invalid TGK PNG"), "{}", app.status);
+    assert!(app.editor_image_payload(1).is_none());
+    app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE))
+        .unwrap();
+    assert!(draw_screen(&mut app, 150, 45).contains("Opening http://127.0.0.1:5173"));
+    assert_eq!(app.editor.tab_id, tab);
+}
+
+#[test]
+fn web_preview_routes_input_resizes_and_closes_without_changing_the_source() {
+    use crate::widgets::ports::PortOrigin;
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests");
+    crate::proc::stand_in_script(
+        tmp.path(),
+        "tg",
+        r#"
+        log="$(dirname "$0")/requests"
+        while IFS= read -r request; do
+            echo "$request" >> "$log"
+            case "$request" in
+                *'"op":"credit"'*)
+                    echo '{"event":"frame","frame":1,"view":"preview","png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}' ;;
+            esac
+        done
+        echo closed >> "$log"
+    "#,
+    );
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = Some((10, 20));
+    app.minimap.visible = true;
+    app.editor.lines = vec!["still editing".into()];
+    app.editor.dirty = true;
+    let source = app.editor.tab_id;
+    app.ports.upsert(
+        5173,
+        Some("http://localhost:5173/demo".into()),
+        None,
+        PortOrigin::Local,
+    );
+    app.set_bottom_panel_tab(BottomPanelTab::Ports);
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+    assert!(app.web_preview_focused() && app.editor.scratch);
+    draw(&mut app, 150, 45);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "the first TGK frame", || {
+        app.poll_web_preview()
+    });
+    draw(&mut app, 150, 45);
+    let (bytes, layout) = app
+        .editor_image_payload(1)
+        .expect("preview in the right group");
+    assert!(bytes.contains("iVBORw0K"));
+    let (x, y) = (layout.cell_x, layout.cell_y);
+    let preview_width = layout.cell_w;
+    assert!(app.editor.cursor_screen_pos().is_none());
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_paste("hello");
+    app.handle_key(key(KeyCode::F(5), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.tab_id, source);
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines, ["still editing"]);
+    draw(&mut app, 150, 45);
+    assert_eq!(app.editor_image_payload(1).unwrap().1.cell_w, preview_width);
+    left_click(&mut app, x + 3, y + 2);
+    assert!(app.web_preview_focused());
+    draw(&mut app, 184, 52);
+    app.editor.close_active();
+    app.collapse_split_if_empty();
+    app.poll_web_preview();
+    assert!(app.web_previews.is_empty());
+    assert_eq!(app.editor.tab_id, source);
+    crate::test_budget::await_spawned(Duration::from_secs(2), "tg serve EOF", || {
+        std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with("closed\n"))
+    });
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .take_while(|s| *s != "closed")
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let op = |name: &str| {
+        records
+            .iter()
+            .find(|r| r["op"] == name)
+            .unwrap_or_else(|| panic!("{name} missing in {records:?}"))
+    };
+    assert_eq!(op("frames")["as"], "png");
+    assert_eq!(op("open")["spec"]["url"], "http://localhost:5173/demo");
+    assert_eq!(op("ack")["frame"], 1);
+    assert_eq!(op("key")["key"], "a");
+    assert_eq!(op("text")["text"], "hello");
+    assert_eq!(op("reload")["view"], "preview");
+    assert_eq!(op("pointer")["x"], 3.5);
+    assert_eq!(op("pointer")["y"], 2.5);
+    assert_ne!(op("resize")["cols"], op("open")["cols"]);
+}
+
+#[test]
+fn web_preview_requires_local_loopback_and_an_image_host() {
+    use crate::widgets::ports::PortOrigin;
+    for (origin, url) in [
+        (PortOrigin::Remote("box".into()), "http://localhost:5173/"),
+        (PortOrigin::Local, "http://localhost:5173@example.org/"),
+        (PortOrigin::Local, "http://user@127.0.0.1:5173/"),
+        (PortOrigin::Local, "http://localhost:8000/"),
+        (PortOrigin::Local, "file:///tmp/example"),
+    ] {
+        let mut app = editor_app_with_lines(&["source"]);
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+        app.cell_pixel = Some((10, 20));
+        app.ports.upsert(5173, Some(url.into()), None, origin);
+        app.preview_selected_port();
+        assert!(
+            app.web_previews.is_empty() && !app.editor_layout.is_split(),
+            "{url}"
+        );
+    }
+    let mut app = editor_app_with_lines(&["source"]);
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
+    app.cell_pixel = Some((10, 20));
+    app.ports.upsert(5173, None, None, PortOrigin::Local);
+    app.preview_selected_port();
+    assert!(app.status.contains("images"));
+    assert!(app.web_previews.is_empty());
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    app.cell_pixel = None;
+    app.preview_selected_port();
+    assert!(
+        app.web_previews.is_empty(),
+        "a host without a cell size cannot draw the preview"
     );
 }
 

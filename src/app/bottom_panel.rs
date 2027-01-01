@@ -21,6 +21,7 @@ pub(super) enum PortToastAction {
     ForwardAndOpen,
     ForwardOnly,
     Open,
+    Preview,
     Dismiss,
 }
 
@@ -80,6 +81,27 @@ pub(super) enum ProjectCheckOutcome {
     },
     /// The checker ran, or could not be started.
     Ran(Vec<ProjectCheckToolResult>),
+}
+
+impl PortPoll {
+    pub(super) fn include_listener(
+        &mut self,
+        shell: Option<i32>,
+        hit: crate::port_detect::PortHit,
+    ) {
+        if let Some(shell) = shell {
+            // Still show the port. A missing identity could be a second
+            // match, so this scan must not redirect a preview or become
+            // the baseline for deciding which ports appeared next.
+            match web_preview::Server::observe(shell, &hit) {
+                Some(server) => self.preview_servers.push(server),
+                None => self.scoped_complete = false,
+            }
+        }
+        if !self.hits.iter().any(|h| h.port == hit.port) {
+            self.hits.push(hit);
+        }
+    }
 }
 
 impl App {
@@ -1906,7 +1928,7 @@ impl App {
 
         let accent = self.theme.accent();
         let btn_bg = self.theme.button();
-        let actions: Vec<(String, PortToastAction)> = if origin_remote {
+        let mut actions: Vec<(String, PortToastAction)> = if origin_remote {
             vec![
                 (
                     " Forward & Open ".to_string(),
@@ -1918,9 +1940,21 @@ impl App {
         } else {
             vec![
                 (" Open ".to_string(), PortToastAction::Open),
+                (" Preview in split ".to_string(), PortToastAction::Preview),
                 (" \u{2715} ".to_string(), PortToastAction::Dismiss),
             ]
         };
+        if origin_remote
+            && self
+                .ports
+                .announced_entry(port, &self.port_origin())
+                .is_some()
+        {
+            actions.insert(
+                2,
+                (" Preview in split ".to_string(), PortToastAction::Preview),
+            );
+        }
         let buttons_w: u16 = actions
             .iter()
             .map(|(l, _)| l.chars().count() as u16 + 1)
@@ -2129,7 +2163,7 @@ impl App {
     }
 
     /// Keys while the PORTS tab owns the panel pane. `⏎` opens (forwarding first
-    /// on a remote port), `f` forwards without opening, `c` copies the address,
+    /// on a remote port), `p` previews a local server, `f` forwards without opening, `c` copies the address,
     /// `x` stops watching (and tears the tunnel down), `r` requests an
     /// immediate socket scan.
     pub(super) fn handle_ports_key(&mut self, key: KeyEvent) {
@@ -2145,6 +2179,12 @@ impl App {
             KeyCode::Down => self.ports.move_selection(1),
             KeyCode::Esc => self.focus_pane(Pane::Editor),
             KeyCode::Enter => self.ports_open_selected(),
+            KeyCode::Char('p') if key.modifiers.is_empty() => self.preview_selected_port(),
+            KeyCode::Char('P' | 'p')
+                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() =>
+            {
+                self.open_selected_port_preview(false);
+            }
             KeyCode::Char('f') => self.ports_forward_selected(),
             KeyCode::Char('c') => self.ports_copy_selected(),
             KeyCode::Char('x') => self.ports_stop_selected(),
@@ -2248,6 +2288,7 @@ impl App {
             let unchanged = complete && self.port_poll_previous.as_ref() == Some(&poll);
             self.port_poll_cadence.completed(unchanged);
             if complete {
+                changed |= self.follow_preview_restart(&poll);
                 self.port_poll_previous = Some(poll.clone());
             }
             for hit in poll.hits {
@@ -2279,6 +2320,7 @@ impl App {
             self.port_poll_cadence.started(now);
             if !self.port_poll_pids.is_empty() {
                 let pids = self.port_poll_pids.clone();
+                let track_preview = !self.web_previews.is_empty();
                 // A poll that cannot start is tried again on the next
                 // cadence tick.
                 let job =
@@ -2287,23 +2329,21 @@ impl App {
                         // SURFACE (a system daemon is not the user's dev server);
                         // the unscoped one says what is still UP, which the subtree
                         // cannot answer for a port nobody in it owns.
-                        let mut hits: Vec<crate::port_detect::PortHit> = Vec::new();
-                        let mut scoped_complete = true;
+                        let mut poll = PortPoll {
+                            scoped_complete: true,
+                            hits: Vec::new(),
+                            preview_servers: Vec::new(),
+                            listening: None,
+                        };
                         for pid in pids {
                             let (scoped_hits, complete) = crate::port_detect::poll_listeners(pid);
-                            scoped_complete &= complete;
+                            poll.scoped_complete &= complete;
                             for hit in scoped_hits {
-                                if !hits.iter().any(|h| h.port == hit.port) {
-                                    hits.push(hit);
-                                }
+                                poll.include_listener(track_preview.then_some(pid), hit);
                             }
                         }
-                        let listening = crate::port_detect::poll_all_listening();
-                        PortPoll {
-                            scoped_complete,
-                            hits,
-                            listening,
-                        }
+                        poll.listening = crate::port_detect::poll_all_listening();
+                        poll
                     });
                 if let Ok(job) = job {
                     self.port_poll = Some(job);

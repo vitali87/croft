@@ -535,6 +535,10 @@
 532 | OpenFile | open_file | File: Open File… |  | Cmd+K Cmd+O | Ctrl+K Ctrl+O |
 533 | OpenFolder | open_folder | File: Open Folder… |  | Cmd+K Cmd+Shift+O | Ctrl+K Ctrl+Shift+O |
 534 | OpenRecent | open_recent | File: Open Recent… |  | Ctrl+R | Ctrl+R |
+535 | BrowserOpen | browser_open | Browser: Open Address in Split |  | Cmd+K F6 | Ctrl+K F6 |
+536 | BrowserInspect | browser_inspect | Browser: Toggle Page Inspector |  | F12 | F12 |
+537 | BrowserConsole | browser_console | Browser: Show Console |  | Cmd+K F12 | Ctrl+K F12 |
+538 | BrowserSnapshot | browser_snapshot | Browser: Save Snapshot as PNG |  | Cmd+K F10 | Ctrl+K F10 |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

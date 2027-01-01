@@ -1259,6 +1259,7 @@ impl App {
         match action {
             PortToastAction::ForwardAndOpen => self.request_remote_forward(port, true),
             PortToastAction::ForwardOnly => self.request_remote_forward(port, false),
+            PortToastAction::Preview => self.preview_announced_port(port),
             PortToastAction::Open => match open_url(&format!("http://127.0.0.1:{port}/")) {
                 Ok(()) => self.status = format!("Opened http://localhost:{port}/"),
                 Err(e) => self.status = format!("Open failed: {e}"),

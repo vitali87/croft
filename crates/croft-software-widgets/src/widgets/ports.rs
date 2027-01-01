@@ -2,7 +2,7 @@
 //! croft has detected this session (from the terminal output scrape and the
 //! socket poll in [`crate::port_detect`]). On a remote session a port can be
 //! forwarded home over the live SSH master; on a local session it's already
-//! reachable, so the only action is to open it.
+//! reachable and can also be previewed in an editor group.
 //!
 //! The panel owns the list and the selection; it never performs the actions
 //! (forward, open, copy) itself — those need the relay, the clipboard, and the
@@ -140,6 +140,14 @@ impl PortsPanel {
 
     pub fn selected(&self) -> Option<&PortEntry> {
         self.entries.get(self.selected)
+    }
+
+    /// A notification refers to the detected row, never an extra tunnel
+    /// for the same port number or a different selected row.
+    pub fn announced_entry(&self, port: u16, origin: &PortOrigin) -> Option<&PortEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.port == port && !e.remote_ipv6 && &e.origin == origin)
     }
 
     /// Insert a freshly detected port, or refresh an existing one's metadata.
@@ -543,11 +551,11 @@ impl PortsPanel {
                 .map(|e| e.origin.is_remote() && !e.forwarded)
                 .unwrap_or(false);
             let hint = if forwarded {
-                "  ⏎ open in browser   ·   c copy address   ·   x stop forwarding"
+                "  ⏎ open in browser   ·   p preview in split   ·   c copy address   ·   x stop forwarding"
             } else if remote_pending {
-                "  f forward   ·   c copy address   ·   x dismiss"
+                "  f forward   ·   p preview in split   ·   c copy address   ·   x dismiss"
             } else {
-                "  ⏎ open in browser   ·   c copy address   ·   x dismiss"
+                "  ⏎ open in browser   ·   p preview in split   ·   c copy address   ·   x dismiss"
             };
             buf.set_stringn(
                 area.x,

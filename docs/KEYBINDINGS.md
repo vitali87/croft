@@ -1429,18 +1429,45 @@ The panel's layout survives restarts: the pane arrangement, each pane's director
 
 The PORTS tab in the bottom panel (palette: "View: Show Ports") lists the loopback ports croft has noticed this session, from terminal output and the shell's processes. A newly announced port also raises a click-only toast in the bottom-right corner.
 
-A port drops off the list when it stops listening. On a remote session, forwarding uses the existing SSH connection; on a local session the only action is to open it.
+A port drops off the list when it stops listening. On a remote session, forwarding uses the existing SSH connection.
 
 | Keys | Action |
 |------|--------|
 | `↑` / `↓` | Move the selection |
 | `⏎` | Open the selected port in your browser (forwarding it home first on a remote session) |
+| `p` / `Shift+P` | Preview a trusted server on this host, reusing the quick preview with `p` or opening a separate tab with `Shift+P`. |
 | `f` | Forward the selected remote port without opening |
 | `c` | Copy the selected port's address |
 | `x` | On a forwarded port, stop forwarding it; the row stays. Otherwise dismiss the row, which also stops croft re-detecting that port this session |
 | `r` | Request an immediate socket scan |
 | Click a port row | Select it; **double-click** opens it in your browser, same as `⏎` |
-| Click the toast buttons | `Forward & Open` / `Forward` / `Open` / dismiss, depending on whether the session is remote |
+| Click the toast buttons | Local ports offer `Open` and `Preview in split`. Remote ports offer `Forward & Open`, `Forward` and `Preview in split`. Click the cross to dismiss. |
+
+**Preview in split** uses [TGK 0.2.0](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with its Ladybird runtime. Set `CROFT_TG` to the absolute path of `bin/tg` or put it on your PATH. Open croft in its own window or a terminal with Kitty or iTerm2 images. Install TGK on the machine running Croft. In an SSH window the renderer connects to the server on the remote machine, even when you have forwarded the port to another number at home. The SSH session carries the frames. Previewing leaves existing forwards alone. Only preview servers you trust. A port opens on loopback, but the page runs JavaScript and can navigate or load resources over the network.
+
+* `Cmd+K` `F6` or `Ctrl+K` `F6` — Open a browser address in a new split.
+* `Cmd+K` `F12` or `Ctrl+K` `F12` — Show the focused browser console.
+* `Cmd+K` `F10` or `Ctrl+K` `F10` — Save the focused preview as PNG.
+
+For an address you enter yourself, run **Browser: Open Address in Split** in the command palette. Only HTTP and HTTPS URLs without embedded credentials are accepted. Each tab keeps its own page, history and zoom while hidden. Click or type in the page and drag the divider to resize it. The header hides the query and fragment. Click the address to edit the full URL.
+
+| In a browser tab | Action |
+|---|---|
+| `F6` or `Cmd/Ctrl+L` | Edit the current address |
+| `F12` | Toggle the page inspector, where page scripts are allowed |
+| `Alt+←` / `Alt+→` | Back / forward |
+| `F5` or `Cmd/Ctrl+R` | Reload or retry |
+| `Cmd/Ctrl+.` | Stop loading |
+| `Cmd/Ctrl++` / `Cmd/Ctrl+-` / `Cmd/Ctrl+0` | Zoom in / out / reset |
+| `Esc` / `Cmd/Ctrl+W` | Focus the left editor group / close this tab |
+
+Use **Elements** to filter the DOM or **Pick** to highlight an element and see its box and computed styles. **Network** reads navigation and resource timings. Refresh the list after an interaction. The page may restrict which sizes, timings and statuses are visible. The inspector runs inside the page. It cannot see private request headers or response bodies.
+
+**Browser: Show Console** opens the current tab’s recent console messages in Output and follows new ones. **Browser: Save Snapshot as PNG** saves the rendered view to a new file on the session host, relative to the workspace unless you enter an absolute path. Existing files are left alone.
+
+The browser labels JavaScript questions and HTML dropdowns with their origin. Press `Esc` to cancel. Use `Cmd/Ctrl+C` to copy selected page text or `Cmd/Ctrl+V` to paste up to 1 MiB. Only an explicit copy can write to the clipboard.
+
+Refresh on save depends on your dev server. If the same command restarts in the same terminal and folder, the open tab can follow its new listening port. When croft cannot identify a unique replacement, select the new port and press `p`. Closing the tab stops the renderer and ends automatic reconnection.
 
 * Ports are found from `http://localhost:PORT` banners and `listening on :PORT` lines, and from a periodic poll of each pane's own processes. Quiet socket scans back off from 3 seconds to at most 30 seconds; terminal activity or pressing `r` restores the 3-second cadence. A port outside them (one a container publishes) is found from terminal output only.
 

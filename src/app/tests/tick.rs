@@ -63,6 +63,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_notebook_kernels",
     "app.poll_python_interpreters",
     "app.drain_ports_and_poll",
+    "app.poll_web_preview",
     "app.poll_session_presence",
     "app.poll_session_typing",
     "app.poll_collab",

@@ -365,6 +365,14 @@ impl App {
             self.handle_editor_find_key(key);
             return;
         }
+        if self.web_preview_focused() {
+            if is_close_tab_key(key) {
+                self.request_close_tab(self.editor.active_index());
+            } else {
+                self.web_preview_key(key);
+            }
+            return;
+        }
         // F7 / Shift+F7 in a buffer with merge conflicts: jump between the
         // blocks, the same chord the diff view uses for its hunks (VS Code's
         // "Go to Next/Previous Conflict"). Only claimed while conflicts
@@ -2982,6 +2990,10 @@ impl App {
         // "open + paste a filename" path that the VS Code Quick Open is meant
         // to support unusable.
         if self.paste_into_popup(s) {
+            return false;
+        }
+        if self.web_preview_focused() && self.editor_find.is_none() {
+            self.web_preview_paste(s);
             return false;
         }
         // A Debug Console paste is input for the adapter, even when it

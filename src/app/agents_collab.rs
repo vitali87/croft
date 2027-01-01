@@ -4418,7 +4418,7 @@ impl App {
             self.status = String::from("No agent has changed a file");
             return;
         }
-        self.list_picker = Some(ListPicker::new(
+        self.replace_list_picker(ListPicker::new(
             ListPurpose::AgentLaneFile,
             String::from("Review a file an agent changed"),
             rows,

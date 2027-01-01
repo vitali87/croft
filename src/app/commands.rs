@@ -1541,6 +1541,10 @@ impl App {
             Cmd::CycleLineNumbers => self.cycle_line_numbers(),
             Cmd::ToggleInlineValues => self.toggle_inline_values(),
             Cmd::ToggleInlayHints => self.toggle_inlay_hints(),
+            Cmd::BrowserOpen => self.browser_address(None),
+            Cmd::BrowserInspect => self.inspect_browser(),
+            Cmd::BrowserConsole => self.show_browser_console(),
+            Cmd::BrowserSnapshot => self.prompt_browser_snapshot(),
             Cmd::ToggleMarkdownPreview => self.toggle_markdown_preview(),
             Cmd::OpenMarkdownPreviewToSide => self.open_markdown_preview_to_side(),
             // Cmd+Enter's run from any terminal (#843): the same confirm popup.
@@ -1926,6 +1930,10 @@ impl App {
             Cmd::Undo => self.undo_active_editor(),
             Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
             Cmd::Redo => self.redo_active_editor(),
+            Cmd::EditorCopy | Cmd::EditorPaste if self.web_preview_focused() => {
+                let c = if cmd == Cmd::EditorCopy { 'c' } else { 'v' };
+                self.web_preview_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+            }
             Cmd::EditorCopy => self.copy_editor_selection(),
             Cmd::EditorCut | Cmd::EditorPaste => {
                 if self.editor_blocked_by_history() {
