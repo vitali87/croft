@@ -3,6 +3,7 @@
 //! the latest result while both tabs still exist.
 mod api;
 mod assets;
+mod grid;
 mod libraries;
 mod mail;
 mod markdown;
@@ -37,12 +38,33 @@ impl Document {
 struct Binding {
     tab_id: u64,
     path: PathBuf,
-    revision: u64,
+    revision: Revision,
     kind: Kind,
+}
+
+// Edits to a grid have their own revision. A page turn need not edit text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision {
+    text: u64,
+    sheet: Option<(usize, usize, u64)>,
+}
+
+impl Revision {
+    fn of(editor: &Editor) -> Self {
+        let sheet = editor.sheet.as_ref().and_then(|view| {
+            let data = view.sheets.get(view.current_sheet)?;
+            Some((view.current_sheet, data.row_base, data.revision))
+        });
+        Self {
+            text: editor.edit_seq,
+            sheet,
+        }
+    }
 }
 
 #[derive(Clone)]
 enum Kind {
+    Sheet(grid::Chart),
     Notebook(notebook::Cell),
     Html,
     InlineHtml,
@@ -59,8 +81,8 @@ type Build = Job<Result<(Kind, Value)>>;
 
 #[derive(Default)]
 pub(super) struct Render {
-    job: Option<(u64, Build)>,
-    debounce: Option<(u64, Instant)>,
+    job: Option<(Revision, Build)>,
+    debounce: Option<(Revision, Instant)>,
     pub(super) refresh: bool,
 }
 
@@ -105,6 +127,9 @@ impl Kind {
 
 impl App {
     pub(in crate::app) fn interactive_file(&mut self) {
+        if self.editor.sheet.is_some() {
+            return self.choose_sheet_chart();
+        }
         if self.is_notebook_view() {
             return self.interactive_cell();
         }
@@ -212,13 +237,17 @@ impl App {
                 (kind, format!("Preview · {}", filename(&path)))
             }
         };
+        self.preview_document(path, title, kind);
+    }
+
+    fn preview_document(&mut self, path: PathBuf, title: String, kind: Kind) {
         self.open_web_view(Source::Document(Box::new(Document {
             title,
             spec: None,
             source: Some(Binding {
-                tab_id,
+                tab_id: self.editor.tab_id,
                 path,
-                revision,
+                revision: Revision::of(&self.editor),
                 kind,
             }),
         })));
@@ -262,13 +291,13 @@ impl App {
                     self.status = format!("Preview · {e}");
                     // An invalid initial selection must never transfer trust to a
                     // new occupant of the same index on the next edit.
+                    let grid = matches!(binding.kind, Kind::Sheet(_));
                     if doc.spec.is_none() && matches!(binding.kind, Kind::Notebook(_)) {
                         doc.source = None;
                     }
-                    // Don't leave the initial split on "Opening…" forever.
-                    // Once there is a good frame, keep it through temporary
-                    // syntax errors while the user is editing.
-                    if doc.spec.is_none() {
+                    // Keep a good frame through temporary syntax errors. A chart
+                    // for the previous page would misrepresent the current grid.
+                    if doc.spec.is_none() || grid {
                         let message = escape(&e.to_string());
                         let html = format!(
                             r#"<!doctype html><meta charset="utf-8"><style>body{{font:16px system-ui;background:white;color:#743520;padding:1em}}</style><p>{message}</p>"#
@@ -296,7 +325,7 @@ fn filename(path: &std::path::Path) -> String {
 
 impl Render {
     fn poll(&mut self, source: &mut Binding, editor: &Editor) -> Result<Option<Value>> {
-        let revision = editor.edit_seq;
+        let revision = Revision::of(editor);
         if let Some((seq, job)) = self.job.as_ref() {
             let built = match job.poll() {
                 Poll::Pending => return Ok(None),
@@ -328,6 +357,16 @@ impl Render {
         self.refresh = false;
         self.debounce = None;
         source.revision = revision;
+        if let Kind::Sheet(chart) = source.kind {
+            let snapshot = chart.capture(editor)?;
+            self.job = Some((
+                revision,
+                Job::spawn("chart sheet", Start::Now, move || {
+                    Ok((Kind::Sheet(chart), snapshot.render(chart)?))
+                })?,
+            ));
+            return Ok(None);
+        }
         let mut remaining = MAX_SOURCE;
         for line in &editor.lines {
             remaining = remaining
@@ -342,6 +381,7 @@ impl Render {
             revision,
             Job::spawn("render document", Start::Now, move || {
                 let spec = match &mut kind {
+                    Kind::Sheet(_) => unreachable!("captured from the grid above"),
                     Kind::Notebook(cell) => notebook::output(&text, cell)?,
                     Kind::Markdown => markdown::page(&path, &text, false),
                     Kind::Mermaid => markdown::page(&path, &text, true),

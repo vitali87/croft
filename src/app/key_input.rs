@@ -103,6 +103,10 @@ impl App {
                 self.run_command(crate::command_registry::Command::BrowserSnapshot);
                 true
             }
+            KeyCode::F(8) if key.modifiers.is_empty() => {
+                self.run_command(crate::command_registry::Command::SheetChart);
+                true
+            }
             KeyCode::F(7) if key.modifiers.is_empty() => {
                 self.run_command(crate::command_registry::Command::NotebookInteractive);
                 true

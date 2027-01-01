@@ -911,6 +911,7 @@ Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords a
 Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with Ladybird on the machine running Croft. Put `tg` on PATH or set `CROFT_TG` to its full path. Use the Croft app, Kitty, or an iTerm2 graphics terminal. Nothing starts until you open a preview. Press F5 to refresh, F12 to inspect the page, or Escape to return to the source. Close the tab to stop its renderer.
 
 * `Cmd+K` `F4` or `Ctrl+K` `F4` — Open an extension webview.
+* `Cmd+K` `F8` or `Ctrl+K` `F8` — Chart spreadsheet or table columns.
 * `Cmd+K` `F7` or `Ctrl+K` `F7` — Show interactive output from the selected notebook cell.
 * `Cmd+K` `F5` or `Ctrl+K` `F5` — Preview an interactive file in a split.
 * `Cmd+K` `F9` or `Ctrl+K` `F9` — Browse Storybook components.
@@ -1008,6 +1009,20 @@ JavaScript inline. Croft does not bundle files from the workspace for it.
 Rendering uses the optional TGK setup above, including Mermaid for diagrams.
 
 ### Interactive charts
+
+In a spreadsheet or database grid, move to the column you want to use as
+labels. Run **Sheet: Chart Columns** (`Cmd+K` `F8` or `Ctrl+K` `F8`) and
+pick a chart. **Preview: Open Interactive File** opens the same picker.
+For a table of numbers, plot by row, focus on one column or choose its
+histogram. Line charts leave gaps for blank cells. Mixed text columns are
+skipped. Candlesticks use the open, high, low and close prices.
+
+Press Esc to return to the sheet. The chart follows the same column positions
+through cell edits, worksheet changes and page turns. It uses the current
+page and stored numeric values, including unsaved edits you confirm with
+Enter. It never fetches other pages or recalculates formulas. The grid limit
+is 250,000 cells across at most 1,024 columns. A chart can show 128 series or
+eight dashboard panels. The captured data and chart must each fit in 8 MiB.
 
 Pipe data into `croft plot -i` in the integrated terminal. Hover for values, scroll to zoom or drag the slider. Choose Restore to reset. In Croft the chart stays in a split when the command finishes. From another terminal the same command starts TGK's full-screen chart. The inline chart and `--text` work without TGK.
 

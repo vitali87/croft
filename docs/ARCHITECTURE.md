@@ -197,7 +197,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     ├── web_preview.rs   PORTS and browser views on the session host. Each scratch tab owns its navigation state, input, geometry and optional renderer. The active views follow complete socket snapshots and keep their identity across editor group moves.
     ├── web_preview/
     │   ├── documents.rs   binds a trusted document to its source tab, builds its contents off the UI thread and drops stale results
-    │   ├── documents/     notebook outputs, local assets, Markdown, diagram controls, email, OpenAPI and user-installed browser libraries
+    │   ├── documents/     sheet charts, notebook outputs, local assets, Markdown, diagram controls, email, OpenAPI and user-installed browser libraries
     │   ├── dialogs.rs   page prompts and enabled menu choices, answered once by request id
     │   ├── storybook.rs  fetch a bounded loopback story index and build component URLs from a chosen story ID
     │   ├── tools.rs     per-tab, bounded console history and explicit PNG snapshots
@@ -1963,7 +1963,9 @@ The in-process OUTPUT bus behind the panel group's OUTPUT tab. It holds named ch
 
 **Long series are bucketed to the pixel/dot width.** That keeps 10k rows linear.
 
-**Interactive charts.** `src/cli/plot/options.rs` translates datasets into ECharts options. `live.rs` sends them over the existing view socket after the host accepts a plot request. The renderer receives only chart data. A reader coalesces updates off the UI thread and closes with the tab. The first window opens a chart, subsequent windows merge without resetting zoom, and a full redraw bounds TGK's replay history. Outside Croft, `tg chart` reads the initial option from an owner-only staging file and live updates from a pipe.
+**Interactive charts.** `crates/croft-software-formats/src/plot/interactive.rs` translates datasets into ECharts options for the grid and `src/cli/plot/options.rs`. The grid picker in `src/app/web_preview/documents/grid.rs` binds a choice to the source tab, worksheet, page, revision and column. The editor copies a bounded snapshot of the loaded cells. A render job classifies numeric columns and preserves gaps for null cells. The preview tracks the sheet revision and page offset alongside the editor's edit sequence. A failed render replaces stale numbers with a diagnostic. No file or database is reopened.
+
+**Streaming plots.** `live.rs` sends them over the existing view socket after the host accepts a plot request. The renderer receives only chart data. A reader coalesces updates off the UI thread and closes with the tab. The first window opens a chart, subsequent windows merge without resetting zoom, and a full redraw bounds TGK's replay history. Outside Croft, `tg chart` reads the initial option from an owner-only staging file and live updates from a pipe.
 
 ### prefs.rs
 

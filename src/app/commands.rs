@@ -1547,6 +1547,7 @@ impl App {
             Cmd::BrowserSnapshot => self.prompt_browser_snapshot(),
             Cmd::NotebookInteractive => self.interactive_cell(),
             Cmd::PreviewInteractiveFile => self.interactive_file(),
+            Cmd::SheetChart => self.choose_sheet_chart(),
             Cmd::PreviewStorybook => self.choose_storybook(),
             Cmd::NavigatorVisualize => self.visualize_navigator(),
             Cmd::OpenExtensionWebview => self.choose_extension_webview(),

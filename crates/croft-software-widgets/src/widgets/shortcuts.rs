@@ -269,6 +269,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd+K F8",
+                description: "Chart spreadsheet or table columns in a split",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd+K F7",
                 description: "Show interactive output from the selected notebook cell",
                 handler: "",

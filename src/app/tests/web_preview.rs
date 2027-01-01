@@ -1005,6 +1005,225 @@ fn notebook_charts_are_typed_specs_and_a_changed_cell_cannot_inherit_approval() 
 }
 
 #[test]
+fn sheet_chart_separates_duplicate_headers_and_skips_mixed_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "hours.csv",
+        "Month,Hours,Hours,Tag\nMay,1,2,notify\nJun,3,4,23\n",
+    );
+    preview_chord(&mut app, 8);
+    choose_visual(&mut app, "Line · label");
+    let page = wait_open(&mut app, dir.path(), 1);
+    let series = page["chart"]["series"].as_array().unwrap();
+    assert_eq!(series.len(), 2);
+    assert_eq!(series[0]["name"], "B · Hours");
+    assert_eq!(series[1]["name"], "C · Hours");
+}
+
+#[test]
+fn sheet_chart_uses_the_active_column_and_rejects_a_changed_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(
+        dir.path(),
+        "hours.csv",
+        "Hours,Month,Cost\n1,May,9\n3,Jun,11\n",
+    );
+    app.editor.sheet.as_mut().unwrap().sheets[0].cur_col = 1;
+    preview_chord(&mut app, 8);
+    app.editor.sheet.as_mut().unwrap().sheets[0].row_base = 100;
+    choose_visual(&mut app, "Bar · label by Month");
+    assert!(app.web_previews.is_empty() && app.status.contains("changed"));
+    preview_chord(&mut app, 8);
+    choose_visual(&mut app, "Bar · label by Month");
+    let chart = &wait_open(&mut app, dir.path(), 1)["chart"];
+    assert_eq!(chart["xAxis"]["data"], serde_json::json!(["May", "Jun"]));
+    assert_eq!(chart["series"][1]["data"][0], 9.0);
+}
+
+#[test]
+fn sheet_chart_filters_to_one_column_and_counts_numeric_samples() {
+    for (choice, kind) in [("Histogram", "bar"), ("Line by row · Hours only", "line")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = document_app(
+            dir.path(),
+            "hours.csv",
+            "Month,Hours,Cost\nMay,1,2\nJun,3,4\nJul,,9\nAug,2,6\n",
+        );
+        app.editor.sheet.as_mut().unwrap().sheets[0].cur_col = 1;
+        preview_command(&mut app, "sheet_chart");
+        choose_visual(&mut app, choice);
+        let page = wait_open(&mut app, dir.path(), 1);
+        let series = page["chart"]["series"].as_array().unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0]["type"], kind);
+        assert!(!page.to_string().contains("Cost"));
+        let values = &series[0]["data"];
+        if kind == "line" {
+            assert_eq!(values, &serde_json::json!([1.0, 3.0, null, 2.0]));
+        } else {
+            assert_eq!(
+                values
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_f64().unwrap())
+                    .sum::<f64>(),
+                3.0
+            );
+        }
+    }
+}
+
+#[test]
+fn sheet_chart_bounds_categorical_labels_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "hours.csv", "Name,Cost\nMay,1\n");
+    app.editor.sheet.as_mut().unwrap().sheets[0].rows =
+        vec![vec!["a".repeat(128), "1".into()]; 66_000];
+    preview_chord(&mut app, 8);
+    choose_visual(&mut app, "Line · label");
+    let page = wait_open(&mut app, dir.path(), 1);
+    assert!(
+        page["html"]
+            .as_str()
+            .unwrap()
+            .contains("Chart data is limited")
+    );
+}
+
+#[test]
+fn sheet_chart_tracks_unsaved_cells_and_keeps_gaps_out_of_the_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "Month,North,South,Note\nJan,4,9,blue\nFeb,8,,green\nMar,6,12,pink\n";
+    let mut app = document_app(dir.path(), "orders.csv", source);
+    preview_chord(&mut app, 5);
+    assert!(
+        app.list_picker.is_some(),
+        "chart choices in the grid: {}",
+        app.status
+    );
+    choose_visual(&mut app, "Bar");
+    let chart = &wait_open(&mut app, dir.path(), 1)["chart"];
+    assert_eq!(
+        chart["xAxis"]["data"],
+        serde_json::json!(["Jan", "Feb", "Mar"])
+    );
+    assert_eq!(chart["series"].as_array().unwrap().len(), 2);
+    assert_eq!(chart["series"][0]["type"], "bar");
+    assert_eq!(chart["series"][1]["name"], "South");
+    assert_eq!(
+        chart["series"][1]["data"],
+        serde_json::json!([9.0, null, 12.0])
+    );
+    assert_eq!(chart["tooltip"]["renderMode"], "richText");
+    assert!(!chart.to_string().contains("pink"));
+    app.focus_editor_group(true);
+    let id = app.editor.tab_id;
+    app.editor.sheet.as_mut().unwrap().sheets[0].set_cell(1, 1, "42".into());
+    let changed = wait_open(&mut app, dir.path(), 2);
+    assert_eq!(changed["chart"]["series"][0]["data"][1], 42.0);
+    assert_eq!(app.editor.tab_id, id, "never move focus for an edit");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("orders.csv")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn sheet_chart_rejects_uncommitted_edits_and_stale_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "draft.tsv", "Day\tValue\nMon\t2\nTue\t4\n");
+    app.editor.sheet.as_mut().unwrap().editing = Some(crate::sheet::CellEdit {
+        value: "draft".into(),
+        cursor: 5,
+    });
+    preview_command(&mut app, "preview_interactive_file");
+    assert!(app.status.contains("Finish editing"), "{}", app.status);
+    assert!(app.web_previews.is_empty() && app.list_picker.is_none());
+    app.editor.sheet.as_mut().unwrap().editing = None;
+    preview_chord(&mut app, 5);
+    app.editor.sheet.as_mut().unwrap().sheets[0].set_cell(0, 0, "Fri".into());
+    choose_visual(&mut app, "Line");
+    assert!(app.status.contains("changed"), "{}", app.status);
+    assert!(app.web_previews.is_empty() && requests(dir.path()).is_empty());
+}
+
+#[test]
+fn sheet_chart_does_not_repeat_the_page_summary_or_show_internal_table_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "visits.csv", "Day,North\nMon,7\n");
+    let tables = serde_json::from_value(serde_json::json!({
+        "page_rows": 2,
+        "tables": [{
+            "name": "internal_id",
+            "label": "Visits: weekly",
+            "first": {
+                "columns": ["Day", "North"],
+                "rows": [["Mon", "7"], ["Tue", "9"]],
+                "more": true
+            }
+        }]
+    }))
+    .unwrap();
+    app.editor.sheet = Some(crate::ext_table::view("sample/tables", 0, tables).unwrap());
+    preview_chord(&mut app, 8);
+    choose_visual(&mut app, "Line · label");
+    let page = wait_open(&mut app, dir.path(), 1);
+    assert_eq!(page["chart"]["title"]["text"], "Visits: weekly · rows 1–2");
+}
+
+#[test]
+fn sheet_chart_by_row_uses_stored_numbers_and_updates_on_extension_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "demo.csv", "Rate,Code\n21%,a\n34%,b\n");
+    let view = app.editor.sheet.as_mut().unwrap();
+    view.kind = crate::sheet::SheetKind::Program;
+    let table = &mut view.sheets[0];
+    table.row_base = 500;
+    table.raw_values.insert((0, 0), "0.21".into());
+    table.raw_values.insert((1, 0), "0.34".into());
+    table.null_cells.insert((1, 0));
+    assert!(!app.handle_cmd_k_chord(key(KeyCode::F(8), KeyModifiers::ALT)));
+    preview_chord(&mut app, 8);
+    assert!(
+        app.list_picker.is_some(),
+        "the sheet chart shortcut opens a picker"
+    );
+    choose_visual(&mut app, "Line by row");
+    let chart = &wait_open(&mut app, dir.path(), 1)["chart"];
+    assert_eq!(chart["xAxis"]["data"], serde_json::json!(["501", "502"]));
+    assert_eq!(chart["series"][0]["data"], serde_json::json!([0.21, null]));
+    app.focus_editor_group(true);
+    let table = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+    table.row_base = 1000;
+    table.raw_values.insert((0, 0), "0.92".into());
+    let chart = &wait_open(&mut app, dir.path(), 2)["chart"];
+    assert_eq!(chart["xAxis"]["data"][0], "1001");
+    assert_eq!(chart["series"][0]["data"][0], 0.92);
+}
+
+#[test]
+fn sheet_chart_refuses_text_only_tables_and_excessive_grids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "bad.csv", "Name,Value\nA,NaN\nB,inf\n");
+    preview_chord(&mut app, 5);
+    assert!(app.list_picker.is_some(), "missing chart picker");
+    choose_visual(&mut app, "Line");
+    let page = wait_open(&mut app, dir.path(), 1);
+    assert!(page.get("chart").is_none(), "never draw invented zeroes");
+    assert!(page["html"].as_str().unwrap().contains("numeric"));
+    app.focus_editor_group(true);
+    app.editor.sheet.as_mut().unwrap().sheets[0].rows = vec![vec![]; 125_001];
+    preview_chord(&mut app, 5);
+    assert!(
+        app.status.contains("250,000") && app.list_picker.is_none(),
+        "{}",
+        app.status
+    );
+}
+
+#[test]
 fn interactive_html_uses_unsaved_edits_and_refreshes_without_touching_the_source_file() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = document_app(dir.path(), "demo.html", "<p>saved</p>");
