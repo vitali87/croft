@@ -5572,6 +5572,131 @@ fn real_published_pack_runs_on_the_selected_database() {
     });
 }
 
+/// The real CLI bundles a published pack whose library was never published
+/// itself (#578): `pack create` lays the pack out as the registry would hand
+/// it over, and no workspace is near it when croft sends it.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs the CodeQL CLI and codeql/python-all; set CROFT_TEST_CODEQL"]
+fn real_published_pack_brings_its_unpublished_library_along() {
+    use crate::codeql_variant::{Item, VariantConfig};
+    use base64::Engine;
+    let codeql = PathBuf::from(std::env::var("CROFT_TEST_CODEQL").unwrap());
+    with_codeql_env(|_home, tmp| {
+        let author = tmp.join("author");
+        for (file, text) in [
+            ("codeql-workspace.yml", "provide:\n  - \"*/qlpack.yml\"\n"),
+            (
+                "shared/qlpack.yml",
+                "name: acme/shared\nversion: 0.0.1\nlibrary: true\n",
+            ),
+            (
+                "shared/AcmeShared.qll",
+                "string acmeGreeting() { result = \"hello\" }\n",
+            ),
+            (
+                "app/qlpack.yml",
+                "name: acme/app-queries\nversion: 0.0.1\nextractor: python\ndependencies:\n  acme/shared: \"*\"\n  codeql/python-all: \"*\"\n",
+            ),
+            (
+                "app/Files.ql",
+                "/**\n * @name Files\n * @kind problem\n * @id acme/files\n * @problem.severity warning\n */\nimport python\nimport AcmeShared\n\nfrom Module m\nselect m, acmeGreeting()\n",
+            ),
+        ] {
+            let path = author.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let registry = tmp.join("registry");
+        let app_pack = author.join("app").display().to_string();
+        let output = format!("--output={}", registry.display());
+        for args in [
+            vec!["pack", "install", &app_pack],
+            vec!["pack", "create", &output, &app_pack],
+        ] {
+            let out = std::process::Command::new(&codeql)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::fs::remove_dir_all(&author).unwrap();
+        let published = registry.join("acme/app-queries/0.0.1");
+        assert!(
+            published
+                .join(".codeql/libraries/acme/shared/0.0.1/AcmeShared.qll")
+                .is_file()
+        );
+
+        // The real CLI, but for the two steps that ask the registry by name.
+        let wrapped = write_script(
+            tmp,
+            "codeql",
+            &format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+  "pack download") exit 0 ;;
+  "resolve queries") exec '{codeql}' resolve queries --format=json '{published}' ;;
+esac
+exec '{codeql}' "$@"
+"#,
+                codeql = codeql.display(),
+                published = published.display()
+            ),
+        );
+        let body = tmp.join("body.json");
+        let gh = write_script(
+            tmp,
+            "gh",
+            &format!(
+                r#"#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --input ] && cp "$2" '{}'; shift; done
+echo '{{"id": 7}}'
+"#,
+                body.display()
+            ),
+        );
+        let mut config = VariantConfig::default();
+        config.set_controller("me/ctl").unwrap();
+        config.add_repo(None, "a/b").unwrap();
+        config.select(Item::Repo(None, 0)).unwrap();
+        config.save(&App::codeql_variant_path()).unwrap();
+        std::fs::create_dir(tmp.join("ws")).unwrap();
+        let mut app = codeql_app(tmp.join("ws"));
+        app.gh_program = gh;
+        app.set_codeql_program(wrapped);
+
+        app.run_codeql_variant_pack("acme/app-queries");
+        wait_until(900, 200, "variant submission", || {
+            app.drain_codeql_variant_submit()
+        });
+        assert!(app.status.contains("submitted"), "{}", app.status);
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&body).unwrap()).unwrap();
+        let bundle = tmp.join("sent.tgz");
+        std::fs::write(
+            &bundle,
+            base64::engine::general_purpose::STANDARD
+                .decode(sent["query_pack"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let listing = std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(&bundle)
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        for file in ["Files.ql", "acme/shared/0.0.1/AcmeShared.qll"] {
+            assert!(listing.lines().any(|l| l.ends_with(file)), "{listing}");
+        }
+    });
+}
+
 /// #578's View CFG against the real CLI: the control flow of a Python
 /// function, read with the cursor on its definition.
 #[cfg(unix)]
