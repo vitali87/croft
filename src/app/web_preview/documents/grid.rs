@@ -177,7 +177,7 @@ impl App {
 
 impl Chart {
     pub(super) fn capture(self, editor: &Editor) -> Result<Snapshot> {
-        let (_, sheet) = grid(editor)?;
+        let (view, sheet) = grid(editor)?;
         ensure!(
             self.labels
                 .or(self.only)
@@ -224,9 +224,15 @@ impl Chart {
                 cells: values,
             });
         }
+        // Extension grids already include page information in the sheet name.
+        let name = view
+            .program
+            .as_ref()
+            .and_then(|program| program.labels.get(view.current_sheet))
+            .unwrap_or(&sheet.name);
         let title = format!(
             "{} · rows {}–{}",
-            short(&sheet.name, 24),
+            short(name, 24),
             sheet.row_base.saturating_add(1),
             sheet.row_base.saturating_add(rows)
         );

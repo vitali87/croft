@@ -1150,6 +1150,30 @@ fn sheet_chart_rejects_uncommitted_edits_and_stale_choices() {
 }
 
 #[test]
+fn sheet_chart_does_not_repeat_the_page_summary_or_show_internal_table_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "visits.csv", "Day,North\nMon,7\n");
+    let tables = serde_json::from_value(serde_json::json!({
+        "page_rows": 2,
+        "tables": [{
+            "name": "internal_id",
+            "label": "Visits: weekly",
+            "first": {
+                "columns": ["Day", "North"],
+                "rows": [["Mon", "7"], ["Tue", "9"]],
+                "more": true
+            }
+        }]
+    }))
+    .unwrap();
+    app.editor.sheet = Some(crate::ext_table::view("sample/tables", 0, tables).unwrap());
+    preview_chord(&mut app, 8);
+    choose_visual(&mut app, "Line · label");
+    let page = wait_open(&mut app, dir.path(), 1);
+    assert_eq!(page["chart"]["title"]["text"], "Visits: weekly · rows 1–2");
+}
+
+#[test]
 fn sheet_chart_by_row_uses_stored_numbers_and_updates_on_extension_pages() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = document_app(dir.path(), "demo.csv", "Rate,Code\n21%,a\n34%,b\n");

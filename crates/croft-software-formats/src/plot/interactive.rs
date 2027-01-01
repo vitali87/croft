@@ -89,7 +89,10 @@ pub fn interactive_option(kind: &str, title: Option<&str>, mut data: Dataset) ->
                 option["grid"] = json!({"left":8,"right":8,"top":38,"bottom":8});
                 option["dataZoom"] = json!([{"type":"inside"}]);
             } else if data.series.len() > 1 {
-                option["legend"] = json!({"type":"scroll","top":26});
+                // Keep the legend on its own line above the plot in a narrow split.
+                let top = if title.is_some() { 36 } else { 26 };
+                option["legend"] = json!({"type":"scroll","top":top});
+                option["grid"]["top"] = json!(top + 39);
             }
         }
         _ => anyhow::bail!("Unknown chart type {kind:?}. See croft plot --help"),
@@ -213,6 +216,19 @@ mod tests {
                 })
                 .to_vec(),
         }
+    }
+
+    #[test]
+    fn a_titled_chart_reserves_separate_space_for_its_legend() {
+        let chart = interactive_option("bar", Some("Daily rates"), rates()).unwrap();
+        let legend = chart["legend"]["top"].as_u64().unwrap();
+        let grid = chart["grid"]["top"].as_u64().unwrap();
+        assert!(legend >= 34, "the legend overlaps the chart title");
+        assert!(grid >= legend + 30, "the plot overlaps the legend");
+        let mut one = rates();
+        one.series.truncate(1);
+        let chart = interactive_option("line", Some("Daily rates"), one).unwrap();
+        assert!(chart.get("legend").is_none());
     }
 
     #[test]
