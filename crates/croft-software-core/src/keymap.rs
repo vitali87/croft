@@ -1774,6 +1774,7 @@ mod tests {
     #[test]
     fn browser_function_keys_require_an_unmodified_second_key() {
         for (number, expected) in [
+            (2, Command::PreviewDoctor),
             (3, Command::GitCompareImage),
             (6, Command::BrowserOpen),
             (8, Command::SheetChart),

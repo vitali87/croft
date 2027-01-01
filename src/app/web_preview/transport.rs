@@ -9,6 +9,8 @@ use std::thread;
 
 const MAX_PNG: usize = 2 * 1024 * 1024;
 const MAX_LINE: u64 = 4 * 1024 * 1024;
+pub(super) const UNAVAILABLE: &str =
+    "Cannot start tg serve. Install TGK or set CROFT_TG to its executable";
 
 thread_local! {
     // Each UI loop joins only its own workers, including tabs which closed
@@ -41,14 +43,21 @@ impl Events {
     }
 }
 
+// Resolve on the caller before a background job leaves the current thread.
+pub(super) fn renderer() -> Command {
+    let tg = std::env::var_os("CROFT_TG").unwrap_or_else(|| crate::proc::program("tg"));
+    crate::proc::command_at("tg", tg)
+}
+
 pub(super) fn launch() -> (Transport, mpsc::Receiver<Update>) {
+    launch_with(renderer())
+}
+
+pub(super) fn launch_with(command: Command) -> (Transport, mpsc::Receiver<Update>) {
     let (tx, requests) = mpsc::sync_channel(128);
     let (lifetime, cancelled) = mpsc::channel();
     let (updates, rx) = mpsc::sync_channel(16);
     let updates = Events(updates);
-    let tg = std::env::var_os("CROFT_TG").unwrap_or_else(|| crate::proc::program("tg"));
-    // Resolve on the caller so tests can use a thread-local stand-in.
-    let command = crate::proc::command_at("tg", tg);
     let supervisor = thread::spawn(move || {
         if let Err(e) = serve(command, requests, cancelled, &updates) {
             let _ = updates.send_to_ui(Update::Failed(e.to_string()));
@@ -86,8 +95,10 @@ fn serve(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = crate::proc::spawn_retrying_busy(&mut command)
-        .context("Cannot start tg serve. Install TGK or set CROFT_TG to its executable")?;
+    let Ok(mut child) = crate::proc::spawn_retrying_busy(&mut command) else {
+        let _ = updates.send_to_ui(Update::Unavailable);
+        return Ok(());
+    };
     let output = child.stdout.take().unwrap();
     let mut input = child.stdin.take().unwrap();
     let events = updates.clone();
@@ -161,39 +172,33 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
         );
         anyhow::ensure!(line.ends_with(b"\n"), "Oversized or incomplete TGK event");
         let event: Value = serde_json::from_slice(&line)?;
-        match event["event"].as_str() {
+        let update = match event["event"].as_str() {
+            Some("hello") => {
+                let Some(version) = event["version"].as_str().filter(|v| {
+                    !v.is_empty()
+                        && v.len() <= 32
+                        && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                }) else {
+                    continue;
+                };
+                Update::Hello(version.to_owned())
+            }
             Some("layout") if matches!(event["kind"].as_str(), Some("image" | "svg")) => {
                 let cells = |key: &str| u16::try_from(event[key].as_u64()?).ok();
-                if let (Some(cols), Some(rows)) = (cells("cols"), cells("rows"))
-                    && updates
-                        .send_to_ui(Update::PictureLayout(cols, rows))
-                        .is_err()
-                {
-                    return Ok(());
-                }
+                let (Some(cols), Some(rows)) = (cells("cols"), cells("rows")) else {
+                    continue;
+                };
+                Update::PictureLayout(cols, rows)
             }
-            Some("dialog" | "menu") => {
-                if updates.send_to_ui(Update::Question(event)).is_err() {
-                    return Ok(());
-                }
-            }
+            Some("dialog" | "menu") => Update::Question(event),
             Some("selection") => {
                 let text = event["text"]
                     .as_str()
                     .filter(|text| text.len() <= 1024 * 1024)
                     .unwrap_or_default();
-                if updates
-                    .send_to_ui(Update::Selection(text.to_owned()))
-                    .is_err()
-                {
-                    return Ok(());
-                }
+                Update::Selection(text.to_owned())
             }
-            Some("console" | "notice") => {
-                if updates.send_to_ui(Update::Console(event)).is_err() {
-                    return Ok(());
-                }
-            }
+            Some("console" | "notice") => Update::Console(event),
             Some("snapshot") => {
                 let Some(request) = event["request"].as_u64() else {
                     continue;
@@ -206,15 +211,9 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
                             && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
                             && crate::iterm2_inline::validate_terminal_inline_image(bytes).is_ok()
                     });
-                if updates.send_to_ui(Update::Snapshot(request, png)).is_err() {
-                    return Ok(());
-                }
+                Update::Snapshot(request, png)
             }
-            Some("page") => {
-                if updates.send_to_ui(Update::Page(event)).is_err() {
-                    return Ok(());
-                }
-            }
+            Some("page") => Update::Page(event),
             Some("error") => {
                 let message = event["message"].as_str().unwrap_or("TGK failed");
                 let message = message
@@ -225,9 +224,7 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
                 if event["fatal"] != false {
                     anyhow::bail!("{message}");
                 }
-                if updates.send_to_ui(Update::Warning(message)).is_err() {
-                    return Ok(());
-                }
+                Update::Warning(message)
             }
             Some("frame") => {
                 let id = event["frame"].as_u64().context("Missing frame id")?;
@@ -240,12 +237,13 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
                     "Invalid TGK PNG"
                 );
                 let size = crate::iterm2_inline::validate_terminal_inline_image(&png)?;
-                if updates.send_to_ui(Update::Frame { id, png, size }).is_err() {
-                    return Ok(());
-                }
+                Update::Frame { id, png, size }
             }
             // A page cannot write to the host clipboard. Selection text is copied only by a user shortcut.
-            _ => {}
+            _ => continue,
+        };
+        if updates.send_to_ui(update).is_err() {
+            return Ok(());
         }
     }
 }

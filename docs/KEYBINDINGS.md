@@ -910,6 +910,7 @@ Turn Vim mode off to use the editor’s `Cmd`+`d` `d` and `Cmd`+`g` `g` chords a
 
 Install [TGK](https://github.com/terminal-graphics/tgk/releases/tag/v0.2.0) with Ladybird on the machine running Croft. Put `tg` on PATH or set `CROFT_TG` to its full path. Use the Croft app, Kitty, or an iTerm2 graphics terminal. Nothing starts until you open a preview. Press F5 to refresh, F12 to inspect the page, or Escape to return to the source. Close the tab to stop its renderer.
 
+* `Cmd+K` `F2` or `Ctrl+K` `F2` — Check preview setup and rendering.
 * `Cmd+K` `F3` or `Ctrl+K` `F3` — Compare Git image versions.
 * `Cmd+K` `F4` or `Ctrl+K` `F4` — Open an extension webview.
 * `Cmd+K` `F8` or `Ctrl+K` `F8` — Chart spreadsheet or table columns.
@@ -938,6 +939,30 @@ npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-
     mermaid@13.0.0 swagger-ui-dist@5.36.0 \
     plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
+
+### Check the preview setup
+
+If a split stays blank, run **Preview: Check Setup** from the command
+palette. The **Preview Setup** channel in Output shows whether Croft can
+draw images in this terminal and whether TGK rendered two built-in samples.
+The samples work without a development server. They check HTML with
+JavaScript and an ECharts bar chart on the host where Croft runs.
+
+Use `croft preview doctor` to test the renderer from a shell, or
+`croft preview doctor --json` in a script. The command works without a
+terminal and leaves the split display check to the editor. It exits
+successfully when both samples pass. The JSON result has `ok`, the
+reported `tgk` version when available, `html`, `chart` and `bundles`.
+`unavailable` means Croft could not start TGK. `timed_out` means no image
+arrived. `wrong_frame` means images arrived without the expected colors.
+A sample can also be `passed`, `failed` or `skipped`.
+Use `--timeout` to change the five-second limit per sample (1–30 seconds).
+
+If the renderer fails, check `CROFT_TG` and the Ladybird runtime.
+The file check looks for nonempty bundles within the size limit.
+It never runs or downloads these files. A missing bundle only affects
+the corresponding optional preview. Notebook ECharts files are separate
+from the chart engine built into TGK.
 
 ### Compare images in Git
 

@@ -51,7 +51,7 @@ body{font:15px/1.5 system-ui;color:#273750;background:white;margin:0}
             }
         }
     }
-    match (libraries::asset("swagger-ui-dist/swagger-ui.css"),libraries::scripts(&["swagger-ui-dist/swagger-ui-bundle.js"])) {
+    match (libraries::asset(libraries::SWAGGER_CSS),libraries::scripts(&[libraries::SWAGGER_JS])) {
         (Ok(css),Ok(js))=>{
             let spec=script_value(&Value::String(spec.to_string()));
             write!(page,r##"</div><style>{css}</style>{js}

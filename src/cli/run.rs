@@ -73,6 +73,9 @@ impl Cli {
             Some(CliCommand::Ls) => crate::session_cli::list(),
             Some(CliCommand::Plot(args)) => plot(args),
             Some(CliCommand::Preview {
+                action: PreviewAction::Doctor { json, timeout },
+            }) => crate::app::preview_doctor(json, timeout),
+            Some(CliCommand::Preview {
                 action:
                     PreviewAction::Check {
                         url,

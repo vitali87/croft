@@ -691,6 +691,60 @@ fn browser_chords_open_address_console_and_snapshot_only_after_the_leader() {
 }
 
 #[test]
+fn preview_doctor_uses_plain_f2_only_after_the_leader() {
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(tmp.path(), "tg", "cat >/dev/null");
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.handle_key(key(KeyCode::F(2), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.preview_setup.is_none());
+    for modified in [
+        KeyModifiers::ALT,
+        KeyModifiers::SHIFT,
+        KeyModifiers::CONTROL,
+    ] {
+        assert!(!app.handle_cmd_k_chord(key(KeyCode::F(2), modified)));
+    }
+    assert!(app.preview_setup.is_none());
+    preview_chord(&mut app, 2);
+    assert!(app.preview_setup.is_some());
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
+    app.shutdown_web_previews();
+}
+
+#[test]
+fn preview_doctor_reports_a_missing_display_without_opening_a_tab_or_trusting_renderer_text() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(
+        tmp.path(),
+        "tg",
+        r#"
+        echo '{"event":"error","message":"private text from the renderer"}'
+    "#,
+    );
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    let original = app.editor.tab_id;
+    app.cell_pixel = None;
+    let cmd = Command::from_id("preview_doctor").expect("Preview: Check Setup");
+    app.run_command(cmd);
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
+    crate::test_budget::await_spawned(Duration::from_secs(3), "preview setup report", || {
+        app.poll_web_preview();
+        draw_screen(&mut app, 154, 52).contains("CROFT_TG")
+    });
+    let text = draw_screen(&mut app, 154, 52);
+    assert!(
+        text.contains("Preview Setup") && text.contains("Kitty"),
+        "{text}"
+    );
+    assert!(!text.contains("private text from the renderer"));
+    assert_eq!(app.editor.tab_id, original);
+    assert!(app.web_previews.is_empty());
+}
+
+#[test]
 fn console_view_shows_only_bounded_printable_messages_from_this_tab() {
     use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
@@ -772,6 +826,34 @@ fn paste_command_targets_the_live_page() {
             .iter()
             .any(|r| r["op"] == "text" && r["text"] == "command text")
     );
+}
+
+#[test]
+fn exit_cancels_preview_doctor_and_reaps_its_renderer_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(
+        tmp.path(),
+        "tg",
+        r#"
+        work=$(dirname "$0")
+        printf '%s\n' "$3" > "$work/cache"
+        cat > "$work/requests"
+        touch "$work/closed"
+    "#,
+    );
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    app.check_preview_setup();
+    let requests = || std::fs::read_to_string(tmp.path().join("requests")).unwrap_or_default();
+    crate::test_budget::await_spawned(Duration::from_secs(3), "first setup sample", || {
+        requests().contains("\"html\"")
+    });
+    let cache = std::fs::read_to_string(tmp.path().join("cache")).unwrap();
+    assert!(Path::new(cache.trim()).is_dir());
+    app.shutdown_web_previews();
+    assert!(app.preview_setup.is_none());
+    assert!(tmp.path().join("closed").exists());
+    assert!(!Path::new(cache.trim()).exists());
+    assert!(!requests().contains("\"chart\""));
 }
 
 #[test]
