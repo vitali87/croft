@@ -35,7 +35,7 @@ while read -r ask; do
     *problems/check*) found=$(grep -n 'bad' "$file" | sed 's/:.*//; s/.*/{"line":&,"column":2,"severity":"warning","message":"bad line"}/' | paste -sd, -)
       answer="{\"problems\":[$found]}";;
     *trees/open*) nodes=$(sed 's/ *$//; s/^\( *\)\(.*\)$/\1|\2/' "$file" | while IFS='|' read -r pad name; do
-        case "$name" in *.*) is=true;; *) is=false;; esac
+        case "$name" in (*.*) is=true;; (*) is=false;; esac
         printf '{"id":"%s","label":"%s","detail":"note","depth":%s,"file":%s},' "$name" "$name" "${#pad}" "$is"; done)
       answer="{\"nodes\":[${nodes%,}]}";;
     *trees/save*) node=$(echo "$ask" | sed 's/.*"node":"\([^"]*\)".*/\1/')

@@ -175,6 +175,19 @@ pub struct RuntimeDecl {
     /// grammar, if it has any, color it while the program cannot.
     #[serde(default)]
     pub syntax: Vec<String>,
+    /// Panels opened explicitly from the extension webview picker.
+    #[serde(default)]
+    pub webviews: Vec<WebviewDecl>,
+}
+
+/// A named webview served by the extension program.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WebviewDecl {
+    pub id: String,
+    pub title: String,
+    /// Allow JSON messages between this panel and this program.
+    #[serde(default)]
+    pub messages: bool,
 }
 
 /// The first `api_version` whose manifests may name a program to run.
@@ -870,6 +883,24 @@ fn parse_uncached(src: &str) -> Result<ExtensionManifest, toml::de::Error> {
         )));
     }
     if let Some(runtime) = &m.runtime {
+        let mut panels = std::collections::BTreeSet::new();
+        for panel in &runtime.webviews {
+            if !id_is_sound(&panel.id)
+                || panel.id.len() > 64
+                || !panel
+                    .id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                || !panels.insert(&panel.id)
+                || panel.title.trim().is_empty()
+                || panel.title.chars().count() > 80
+                || panel.title.chars().any(char::is_control)
+            {
+                return Err(serde::de::Error::custom(
+                    "a webview needs a unique panel id and a single-line title",
+                ));
+            }
+        }
         let why = if !provisioned_path_stays_in_store(&runtime.program) {
             "its program must be a path inside the payload"
         } else if m.version.is_none() {
@@ -1176,6 +1207,23 @@ pub fn read_extension_sources_with_dirs(dir: &Path) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_webview_needs_a_unique_local_name_and_a_readable_title() {
+        let base = "id='builds'\nname='Builds'\nversion='1.0'\napi_version=2\n[runtime]\nprogram='bin/run'\n";
+        let first = "[[runtime.webviews]]\nid='main.2'\ntitle='Build history'\n";
+        assert!(parse(&format!("{base}{first}")).is_ok());
+        for bad in [
+            first,
+            "[[runtime.webviews]]\nid='../shell'\ntitle='Other'",
+            "[[runtime.webviews]]\nid='no name'\ntitle='Space'",
+            "[[runtime.webviews]]\nid='other'\ntitle='   '",
+            "[[runtime.webviews]]\nid='other'\ntitle=\"Build\\nHistory\"",
+            "[[runtime.webviews]]\nid='other'\ntitle='Label'\nmessages='yes'",
+        ] {
+            assert!(parse(&format!("{base}{first}{bad}")).is_err(), "{bad}");
+        }
+    }
 
     const PYTHON: &str = include_str!("../assets/extensions/lsp-python/extension.toml");
 

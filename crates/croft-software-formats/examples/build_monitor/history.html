@@ -1,0 +1,78 @@
+<title>Build history</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f5f6f0; color: #172f2a; font: 16px system-ui, sans-serif; }
+  main { max-width: 600px; margin: auto; padding: 6%; }
+  header, .stage, .stat { display: flex; align-items: center; justify-content: space-between; }
+  header { color: #48665c; font: bold 12px monospace; letter-spacing: 1px; }
+  h1 { font-size: 32px; letter-spacing: -1px; margin: 24px 0 18px; }
+  nav { display: flex; gap: 8px; }
+  button { flex: 1; background: white; border: 1px solid #ccd9d2; padding: 12px 4px;
+    color: #234339; font: bold 16px monospace; border-radius: 8px; cursor: pointer; }
+  button:hover, button:focus { outline: 2px solid #32785c; }
+  button[aria-pressed=true] { background: #153f34; border-color: #153f34; color: white; }
+  article { margin-top: 20px; background: white; border-radius: 14px; padding: 6%; }
+  .stat { margin: 12px 0 22px; }
+  strong { font-size: 41px; letter-spacing: -1px; }
+  small { background: #dbf5e5; color: #086641; font-weight: bold; padding: 6px 10px; border-radius: 24px; }
+  .stage { margin-bottom: 6px; font-size: 15px; }
+  .track { height: 12px; border-radius: 4px; background: #ebefed; margin-bottom: 17px; }
+  .bar { height: 100%; border-radius: 4px; background: #139367; }
+  footer { margin-top: 18px; font-size: 14px; color: #48665c; }
+</style>
+<main>
+  <header>BUILD MONITOR <span>SAMPLE DATA</span></header>
+  <h1>Build history</h1>
+  <nav aria-label="Build number">
+    <button>#818</button><button>#819</button><button>#820</button>
+  </nav>
+  <article aria-live="polite">
+    <div id="summary">Loading build…</div>
+    <div class="stat"><strong></strong><small hidden>Passed</small></div>
+    <div id="chart"></div>
+  </article>
+  <footer>Choose a run to compare build times.</footer>
+</main>
+<script>
+  const buttons = [...document.querySelectorAll('button')];
+  const summary = document.getElementById('summary');
+  const chart = document.getElementById('chart');
+  async function show(number) {
+    const total = document.querySelector('strong');
+    const status = document.querySelector('small');
+    try {
+      const result = await window.croft.postMessage(number);
+      for (const button of buttons) {
+        button.setAttribute('aria-pressed', button.textContent === '#' + number);
+      }
+      summary.textContent = result.summary;
+      const seconds = result.seconds.reduce((a, b) => a + b);
+      total.textContent = Math.floor(seconds / 60) + 'm ' + seconds % 60 + 's';
+      status.hidden = false;
+      const names = ['Compile', 'Tests', 'Package'];
+      chart.replaceChildren();
+      result.seconds.forEach((time, i) => {
+        const row = document.createElement('div');
+        row.className = 'stage';
+        row.textContent = names[i];
+        const value = document.createElement('span');
+        value.textContent = time + 's';
+        row.append(value);
+        const track = document.createElement('div');
+        track.className = 'track';
+        const bar = document.createElement('div');
+        bar.className = 'bar';
+        bar.style.width = (time / 120 * 100) + '%';
+        track.append(bar);
+        chart.append(row, track);
+      });
+    } catch (error) {
+      summary.textContent = error.message;
+      status.hidden = true;
+      total.textContent = '';
+      chart.replaceChildren();
+    }
+  }
+  buttons.forEach((button, i) => button.addEventListener('click', () => show(818 + i)));
+  show(818);
+</script>

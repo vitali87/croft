@@ -3152,6 +3152,11 @@ commands! {
         title: "Navigator: Visualize Selection or Reply",
         hint: "Cmd+K F11",
     }
+    OpenExtensionWebview {
+        id: "open_extension_webview",
+        title: "Extensions: Open Webview",
+        hint: "Cmd+K F4",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,
