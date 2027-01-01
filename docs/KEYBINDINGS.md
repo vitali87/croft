@@ -938,6 +938,25 @@ npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-
     plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
 
+### Explore JSON and HTTP responses
+
+Run **Preview: Open Interactive File** (`Cmd+K` `F5` or `Ctrl+K` `F5`) on
+`.json`, `.jsonc`, `.jsonl` or `.ndjson`. The preview follows unsaved edits.
+JSON files can also contain OpenAPI or ECharts documents, so review the
+trust prompt for those files. JSONC and JSON Lines open as data.
+
+After sending a request from a `.http` or `.rest` file, use the same command
+in the JSON response tab. Croft passes the body to the viewer and leaves
+out the commented request line and headers. F5 rereads the tab without
+repeating the request. Sensitive values in the body remain visible.
+
+Click a field to inspect it and see its JSON Pointer. Click a breadcrumb
+to go back. Search finds keys and values throughout the document. Choose
+**Table** on an array of objects with up to 24 distinct fields. JSON Lines
+appear as a single array. The viewer shows 50 results per page and accepts
+up to 30,000 values and 64 levels of nesting. Duplicate keys are rejected.
+The source and generated preview must each fit in 8 MiB.
+
 ### Check a local app from a script or agent
 
 Run `croft preview check http://127.0.0.1:3000/` to print a JSON report.
