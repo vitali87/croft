@@ -183,12 +183,12 @@ fn copy_pack(dir: &Path, file: &Path, queries: &[PathBuf], pack: &Path) -> Resul
 /// Lay out in `dest` the pack that runs the alert queries of a downloaded
 /// pack (#578), given the JSON array `codeql resolve queries` printed for it.
 /// Queries of other kinds, such as the metrics in GitHub's own packs, are
-/// left out. Returns the pack's folder and the language it is for, when its
-/// pack file names one.
+/// left out. Returns the pack's folder, the language it is for, when its
+/// pack file names one, and the folders of the libraries it came with.
 pub fn prepare_published_pack(
     resolved: &str,
     dest: &Path,
-) -> Result<(PathBuf, Option<String>), String> {
+) -> Result<(PathBuf, Option<String>, Vec<PathBuf>), String> {
     let mut queries: Vec<PathBuf> = serde_json::from_str(resolved)
         .map_err(|e| format!("could not read the pack's queries: {e}"))?;
     queries.retain(|query| {
@@ -202,7 +202,38 @@ pub fn prepare_published_pack(
     let language = std::fs::read_to_string(&file)
         .ok()
         .and_then(|text| crate::codeql_query::pack_language(&text));
-    Ok((pack, language))
+    Ok((pack, language, bundled_libraries(&dir)))
+}
+
+/// The library packs a published pack in `dir` brings along, each a
+/// `.codeql/libraries/<scope>/<name>/<version>` folder. Some may exist only
+/// there, when the author's workspace held a library that was never published.
+fn bundled_libraries(dir: &Path) -> Vec<PathBuf> {
+    let mut level = vec![dir.join(".codeql").join("libraries")];
+    for _ in 0..3 {
+        level = level
+            .iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+            .collect();
+    }
+    level.retain(|dir| pack_file_in(dir).is_some());
+    level.sort();
+    level
+}
+
+/// The `codeql` arguments that make `pack install` and `pack bundle` take
+/// the packs in `libraries` before asking the registry. None without any.
+pub fn library_args(libraries: &[PathBuf]) -> Result<Vec<String>, String> {
+    if libraries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = std::env::join_paths(libraries)
+        .map_err(|e| format!("could not name the pack's libraries: {e}"))?;
+    Ok(vec![format!(
+        "--additional-packs={}",
+        list.to_string_lossy()
+    )])
 }
 
 /// Lay out in `dest` (created, and expected empty) the pack that runs
@@ -995,7 +1026,9 @@ mod tests {
         let resolved = |paths: &[PathBuf]| serde_json::to_string(paths).unwrap();
 
         let out = tmp.path().join("out");
-        let (sent, language) = prepare_published_pack(&resolved(&paths), &out).unwrap();
+        let (sent, language, libraries) = prepare_published_pack(&resolved(&paths), &out).unwrap();
+        assert!(libraries.is_empty());
+        assert!(library_args(&libraries).unwrap().is_empty());
         assert_eq!(language.as_deref(), Some("go"));
         assert_eq!(
             std::fs::read_to_string(sent.join("qlpack.yml")).unwrap(),
@@ -1003,6 +1036,23 @@ mod tests {
         );
         assert!(sent.join("Security/B.ql").is_file());
         assert!(!sent.join("Security/A.qlx").exists());
+
+        // The libraries it was published with, one of them from nowhere else.
+        let bundled = pack.join(".codeql/libraries");
+        for library in ["acme/shared/0.0.1", "codeql/go-all/2.0.0"] {
+            std::fs::create_dir_all(bundled.join(library)).unwrap();
+            std::fs::write(bundled.join(library).join("qlpack.yml"), "library: true").unwrap();
+        }
+        std::fs::create_dir_all(bundled.join("acme/empty/1.0.0")).unwrap();
+        let again = tmp.path().join("again");
+        let (_, _, libraries) = prepare_published_pack(&resolved(&paths), &again).unwrap();
+        let folders = ["acme/shared/0.0.1", "codeql/go-all/2.0.0"].map(|l| bundled.join(l));
+        assert_eq!(libraries, folders);
+        let joined = std::env::join_paths(&folders).unwrap();
+        assert_eq!(
+            library_args(&libraries).unwrap(),
+            [format!("--additional-packs={}", joined.to_str().unwrap())]
+        );
 
         let other = tmp.path().join("out2");
         let none = prepare_published_pack(&resolved(&paths[1..2]), &other).unwrap_err();

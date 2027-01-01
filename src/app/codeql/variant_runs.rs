@@ -605,7 +605,11 @@ impl App {
             return;
         };
         self.submit_codeql_variant(query.clone(), controller, targets, move |_, work| {
-            Ok((cs::prepare_pack(&query, &language, work)?, language))
+            Ok((
+                cs::prepare_pack(&query, &language, work)?,
+                language,
+                Vec::new(),
+            ))
         });
     }
 
@@ -650,11 +654,12 @@ impl App {
                 .map_err(|e| format!("downloading the pack failed: {e}"))?;
             let resolved = Self::codeql_output(program, &cq::resolve_suite_args(&query))
                 .map_err(|e| format!("finding the pack's queries failed: {e}"))?;
-            let (pack, language) = crate::codeql_submit::prepare_published_pack(&resolved, work)?;
+            let (pack, language, libraries) =
+                crate::codeql_submit::prepare_published_pack(&resolved, work)?;
             let language = language
                 .or_else(|| picked.map(str::to_string))
                 .ok_or("the pack names no language: pick one in the CodeQL side bar")?;
-            Ok((pack, language))
+            Ok((pack, language, libraries))
         });
     }
 
@@ -686,14 +691,17 @@ impl App {
 
     /// Bundle and post a variant analysis on a worker thread. `prepare` lays
     /// out the pack to send in the folder it is given, with the `codeql` it is
-    /// given, and returns the pack's folder and language. `query` is what the
-    /// run is remembered by.
+    /// given, and returns the pack's folder, its language, and the folders of
+    /// libraries to take before the registry's. `query` is what the run is
+    /// remembered by.
     fn submit_codeql_variant(
         &mut self,
         query: PathBuf,
         controller: String,
         targets: crate::codeql_submit::Targets,
-        prepare: impl FnOnce(&Path, &Path) -> Result<(PathBuf, String), String> + Send + 'static,
+        prepare: impl FnOnce(&Path, &Path) -> Result<(PathBuf, String, Vec<PathBuf>), String>
+        + Send
+        + 'static,
     ) {
         use crate::codeql_submit as cs;
         let submitted_at = std::time::SystemTime::now()
@@ -724,8 +732,13 @@ impl App {
         std::thread::spawn(move || {
             let outcome = (|| {
                 let _ = std::fs::remove_dir_all(&work);
-                let (pack, language) = prepare(&program, &work)?;
-                let run = |args: Vec<String>| Self::codeql_command(&program, &args);
+                let (pack, language, libraries) = prepare(&program, &work)?;
+                let libraries = cs::library_args(&libraries)?;
+                let run = |mut args: Vec<String>| {
+                    // After `pack install` or `pack bundle`.
+                    args.splice(2..2, libraries.iter().cloned());
+                    Self::codeql_command(&program, &args)
+                };
                 run(crate::codeql_query::pack_install_args(&pack))
                     .map_err(|e| format!("installing the pack's dependencies failed: {e}"))?;
                 let bundle = work.join("pack.tgz");

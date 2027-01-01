@@ -5037,6 +5037,10 @@ fn codeql_run_variant_analysis_with_a_published_pack_posts_its_alert_queries() {
         ] {
             std::fs::write(pack.join(name), format!("/**\n * @kind {kind}\n */")).unwrap();
         }
+        // A library the pack brings along, which the registry may not have.
+        let library = pack.join(".codeql/libraries/acme/shared/0.0.1");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("qlpack.yml"), "library: true").unwrap();
         let queries =
             serde_json::to_string(&[pack.join("Security/Inject.ql"), pack.join("Lines.ql")])
                 .unwrap();
@@ -5050,7 +5054,7 @@ echo "codeql $*" >> '{log}'
 case "$1 $2 $3" in
   "pack download acme/missing") echo "A fatal error occurred: no such pack" >&2; exit 2 ;;
   "resolve queries"*) echo '{queries}' ;;
-  "pack bundle"*) cp "$5/qlpack.yml" "${{3#--output=}}" ;;
+  "pack bundle"*) cp "$6/qlpack.yml" "${{4#--output=}}" ;;
 esac
 "#,
                 log = log.display()
@@ -5138,6 +5142,13 @@ echo '{{"id": 7}}'
             "codeql resolve queries --format=json codeql/python-queries@1.8.11:Security\n",
         ] {
             assert!(asked.contains(call), "{asked}");
+        }
+        for step in ["install", "bundle"] {
+            let call = format!(
+                "codeql pack {step} --additional-packs={} ",
+                library.display()
+            );
+            assert!(asked.contains(&call), "{asked}");
         }
         let sent: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&body).unwrap()).unwrap();
