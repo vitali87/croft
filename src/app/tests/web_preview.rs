@@ -1414,6 +1414,89 @@ fn unsupported_active_content_never_launches_a_renderer() {
     );
 }
 
+fn interactive_guide(text: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = document_app(dir.path(), "guide.md", text);
+    preview_command(&mut app, "preview_interactive_file");
+    assert!(requests(dir.path()).is_empty());
+    confirm_preview(&mut app);
+    wait_open(&mut app, dir.path(), 1)["html"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn markdown_fragments_cannot_navigate_the_split_to_a_blank_document() {
+    let page = interactive_guide(
+        "[Skip](#review) [Elsewhere](https://example.org/help#review) [^1]\n\n## Review {#review}\n\n[^1]: Notes",
+    );
+    // Without a local base Ladybird resolves a fragment against about:blank.
+    let base = page
+        .find(r#"<base href="about:srcdoc">"#)
+        .expect("keep fragment navigation on the approved page");
+    assert!(base < page.find(r##"href="#review""##).unwrap());
+    assert!(page.contains(r#"href="https://example.org/help#review""#));
+    assert!(page.contains(r##"href="#1""##));
+    assert!(!page.contains("<script"));
+}
+
+#[test]
+fn markdown_fragment_default_does_not_override_a_base_supplied_by_the_author() {
+    let page = interactive_guide(
+        "<BASE href=\"https://example.org/guide/\">\n\n[Chapter](part#start)\n\n## Start",
+    );
+    assert!(!page.contains(r#"<base href="about:srcdoc">"#));
+    assert!(page.contains("https://example.org/guide/"));
+    assert!(page.contains(r#"href="part#start""#));
+}
+
+#[test]
+fn markdown_heading_links_never_steal_explicit_ids_or_numbered_headings() {
+    let page = interactive_guide(concat!(
+        "[Topics](#preview-shortcuts) [Next](#reset-3)\n\n",
+        "## Preview **Shortcuts!**\n\n",
+        "## Reset\n\n## Reset-2\n\n## Reset\n\n",
+        "## Other {#reset .topic}\n\n",
+        "Run `Δ_1` & **Café**\n--------------------\n\n",
+        "## !!!\n\n`## Reset`",
+    ));
+    for id in [
+        "preview-shortcuts",
+        "reset-1",
+        "reset-2",
+        "reset-3",
+        "reset",
+        "run-δ_1--café",
+    ] {
+        let attr = format!(r#" id="{id}""#);
+        assert_eq!(page.matches(&attr).count(), 1, "missing or duplicate {id}");
+    }
+    assert!(page.contains(r#"<h2 id="reset" class="topic">Other</h2>"#));
+    assert!(page.contains("Preview <strong>Shortcuts!</strong>"));
+    assert!(!page.contains(r#" id="""#));
+    assert!(!page.contains("reset-4"));
+}
+
+#[test]
+fn markdown_heading_links_cannot_shadow_footnotes_or_html_anchors() {
+    let page = interactive_guide(concat!(
+        "[Notes](#notes) [Part](#part) Note[^1]\n\n",
+        "## 1\n\n## Notes\n\n## Part\n\n",
+        "<span id=\"notes\">Edited by hand</span>\n\n",
+        "<a name=\"part\"></a>\n\n",
+        "[^1]: Original note",
+    ));
+    for name in ["1", "notes", "part"] {
+        assert!(
+            page.contains(&format!(r#"<h2 id="{name}-1">"#)),
+            "shadowed {name}"
+        );
+    }
+    assert!(page.contains(r##"href="#1""##));
+    assert_eq!(page.matches(r#"id="1""#).count(), 1);
+}
+
 #[test]
 fn styled_markdown_keeps_a_mermaid_source_fallback_and_does_not_execute_other_fences() {
     let dir = tempfile::tempdir().unwrap();
@@ -1427,7 +1510,9 @@ fn styled_markdown_keeps_a_mermaid_source_fallback_and_does_not_execute_other_fe
     let spec = wait_open(&mut app, dir.path(), 1);
     let html = spec["html"].as_str().unwrap();
     assert!(
-        html.contains("<h1>Build</h1>") && html.contains("<table>") && html.contains("color: teal")
+        html.contains(r#"<h1 id="build">Build</h1>"#)
+            && html.contains("<table>")
+            && html.contains("color: teal")
     );
     assert!(html.contains("flowchart LR") && html.contains("mermaid"));
     assert!(html.contains("&lt;script") && !html.contains("<script>example()"));
