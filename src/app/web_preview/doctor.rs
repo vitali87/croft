@@ -14,10 +14,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-const CHANNEL: &str = "Preview Setup";
 const RED: [u8; 3] = [220, 48, 48];
 const GREEN: [u8; 3] = [32, 196, 80];
 const BLUE: [u8; 3] = [40, 86, 224];
+
+/// The OUTPUT channel the report goes to.
+#[cfg(not(test))]
+fn channel() -> String {
+    String::from("Preview Setup")
+}
+
+/// Every test has a channel of its own: they share one process, and a check
+/// that starts clears its channel, so one test could wipe another's report.
+#[cfg(test)]
+fn channel() -> String {
+    format!("Preview Setup {:?}", std::thread::current().id())
+}
 
 pub(in crate::app) type Check = Job<Report>;
 
@@ -246,9 +258,9 @@ pub(crate) fn run(json: bool, timeout: u16) -> Result<()> {
 impl App {
     pub(in crate::app) fn check_preview_setup(&mut self) {
         if self.preview_setup.is_none() {
-            output::clear(CHANNEL);
+            output::clear(&channel());
             output::push(
-                CHANNEL,
+                &channel(),
                 Level::Info,
                 "Checking two built-in samples on this host…",
             );
@@ -257,11 +269,15 @@ impl App {
                 inspect(command, 5, stop)
             }) {
                 Ok(job) => self.preview_setup = Some(job),
-                Err(_) => output::push(CHANNEL, Level::Error, "Could not start the preview check"),
+                Err(_) => output::push(
+                    &channel(),
+                    Level::Error,
+                    "Could not start the preview check",
+                ),
             }
         }
         self.output.sync();
-        self.output.select_by_name(CHANNEL);
+        self.output.select_by_name(&channel());
         self.set_bottom_panel_tab(BottomPanelTab::Output);
     }
 
@@ -271,24 +287,24 @@ impl App {
         };
         match job.poll() {
             Poll::Pending => return false,
-            Poll::Died => output::push(CHANNEL, Level::Error, "Preview check stopped"),
+            Poll::Died => output::push(&channel(), Level::Error, "Preview check stopped"),
             Poll::Done(report) => {
-                output::clear(CHANNEL);
+                output::clear(&channel());
                 if self.supports_web_preview() {
                     output::push(
-                        CHANNEL,
+                        &channel(),
                         Level::Info,
                         "This terminal supports split previews.",
                     );
                 } else {
                     output::push(
-                        CHANNEL,
+                        &channel(),
                         Level::Warn,
                         "Split previews need Croft.app, Kitty graphics or iTerm2 images and a known cell size.",
                     );
                 }
                 for (level, line) in report.lines() {
-                    output::push(CHANNEL, level, &line);
+                    output::push(&channel(), level, &line);
                 }
             }
         }

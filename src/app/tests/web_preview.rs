@@ -14,13 +14,6 @@ fn preview_app(tmp: &Path, script: &str) -> App {
     app
 }
 
-/// Tests that run a setup check take turns: its report goes to an OUTPUT
-/// channel that the whole process shares, and each check clears it first.
-fn setup_check_turn() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 const RECORD: &str = r#"
     log="$(dirname "$0")/requests"
     while IFS= read -r request; do
@@ -699,7 +692,6 @@ fn browser_chords_open_address_console_and_snapshot_only_after_the_leader() {
 
 #[test]
 fn preview_doctor_uses_plain_f2_only_after_the_leader() {
-    let _turn = setup_check_turn();
     let tmp = tempfile::tempdir().unwrap();
     crate::proc::stand_in_script(tmp.path(), "tg", "cat >/dev/null");
     let mut app = App::new(tmp.path().to_owned()).unwrap();
@@ -723,7 +715,6 @@ fn preview_doctor_uses_plain_f2_only_after_the_leader() {
 
 #[test]
 fn preview_doctor_reports_a_missing_display_without_opening_a_tab_or_trusting_renderer_text() {
-    let _turn = setup_check_turn();
     use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
     crate::proc::stand_in_script(
@@ -839,7 +830,6 @@ fn paste_command_targets_the_live_page() {
 
 #[test]
 fn exit_cancels_preview_doctor_and_reaps_its_renderer_before_returning() {
-    let _turn = setup_check_turn();
     let tmp = tempfile::tempdir().unwrap();
     crate::proc::stand_in_script(
         tmp.path(),
