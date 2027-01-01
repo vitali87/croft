@@ -381,6 +381,10 @@ impl App {
         if self.quick_input_owns_caret() {
             return self.quick_input_caret().is_some();
         }
+        // A Find bar lends the terminal's caret to its field.
+        if self.find_bar_has_keys() {
+            return self.find_bar_caret().is_some();
+        }
         // Any other pop-up has the keys: a pane's caret behind it would only
         // point at text it is not about to edit (#2669).
         if self.popup_open() || self.thinking_popup.is_some() {
@@ -413,6 +417,24 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// Whether an editor or terminal Find bar is open and focused: it takes
+    /// the keys and the terminal's caret, so no pane's caret may show.
+    pub(super) fn find_bar_has_keys(&self) -> bool {
+        (self.focus == Pane::Editor && self.editor_find.is_some())
+            || (self.focus == Pane::Terminal && self.terminal_find.is_some())
+    }
+
+    /// Where the terminal's caret goes while a Find bar has the keys: its
+    /// field's caret cell, as the bar's last render placed it.
+    pub(super) fn find_bar_caret(&self) -> Option<(u16, u16)> {
+        let bar = match self.focus {
+            Pane::Editor => self.editor_find.as_ref(),
+            Pane::Terminal => self.terminal_find.as_ref(),
+            _ => None,
+        };
+        bar.and_then(|f| f.last_caret)
     }
 
     /// Whether a quick input (the Command Palette, Go to File, a list
@@ -1319,7 +1341,7 @@ impl App {
             // The panel's views draw with this frame's pointer, so the row
             // under the mouse lights up on every move and goes dark when the
             // pointer leaves (#2068), and with the panel's focus.
-            let panel_cx = self.view_cx(self.focus == Pane::Terminal);
+            let panel_cx = self.view_cx(self.focus == Pane::Terminal && !self.find_bar_has_keys());
             match self.bottom_panel_tab {
                 BottomPanelTab::Terminal => {
                     let n = self.terminals.len().max(1);
@@ -2572,6 +2594,19 @@ impl App {
             self.set_frame_cursor(frame, (cx, cy));
         }
 
+        // A Find bar paints no caret of its own: it has the terminal's, on the
+        // cell where its typing lands, as a block (see `sync_caret_style_to`).
+        if self.find_bar_has_keys()
+            && self.context_menu.is_none()
+            && self.prompt.is_none()
+            && !self.popup_open()
+            && self.thinking_popup.is_none()
+            && self.cursor_visible_phase()
+            && let Some((cx, cy)) = self.find_bar_caret()
+        {
+            self.set_frame_cursor(frame, (cx, cy));
+        }
+
         // A pane's caret shows only while no pop-up or right-click menu is
         // open: an open one has the keys, and a caret blinking through it
         // would point at text it is not about to edit (#2669). The quick
@@ -2579,6 +2614,7 @@ impl App {
         let pane_caret = self.context_menu.is_none()
             && !self.popup_open()
             && self.thinking_popup.is_none()
+            && !self.find_bar_has_keys()
             && self.cursor_visible_phase();
 
         // Show the host terminal's hardware caret when the editor is focused.
