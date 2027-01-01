@@ -1109,6 +1109,7 @@ impl App {
             ListPurpose::NavigatorVisualizations => self.choose_visualization(&row.id),
             ListPurpose::ExtensionWebview => self.ask_extension_webview(&row.id),
             ListPurpose::Storybook => self.open_story(&row.id),
+            ListPurpose::SheetChart { .. } => self.open_sheet_chart(purpose, &row.id),
             ListPurpose::WebMenu { id } => self.answer_page_menu(id, row.id.parse().ok()),
             ListPurpose::ServerQuestion => {
                 if let Some(q) = question

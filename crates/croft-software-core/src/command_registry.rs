@@ -3157,6 +3157,11 @@ commands! {
         title: "Extensions: Open Webview",
         hint: "Cmd+K F4",
     }
+    SheetChart {
+        id: "sheet_chart",
+        title: "Sheet: Chart Columns",
+        hint: "Cmd+K F8",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

@@ -36,6 +36,15 @@ pub enum ListPurpose {
     NavigatorVisualizations,
     /// A panel declared in an enabled extension manifest.
     ExtensionWebview,
+    /// Chart the same sheet and column the picker described.
+    SheetChart {
+        tab_id: u64,
+        edit_seq: u64,
+        sheet: usize,
+        row_base: usize,
+        revision: u64,
+        column: usize,
+    },
     /// Components from one user-chosen Storybook index.
     Storybook,
     /// Source Control: Review Pull Request (#365): the open PRs, `id` the

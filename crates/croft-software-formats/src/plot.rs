@@ -13,6 +13,9 @@
 //! without them every numeric column is a series and the first non-numeric
 //! column, if any, labels the points.
 
+mod interactive;
+pub use interactive::interactive_option;
+
 use std::fmt::Write as _;
 
 /// One plotted series.
