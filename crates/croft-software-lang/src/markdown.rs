@@ -1318,7 +1318,7 @@ pub struct MdLinks {
 
 /// GitHub's heading anchor: lowercased, spaces to hyphens, punctuation
 /// other than `-` and `_` dropped.
-fn heading_slug(text: &str) -> String {
+pub fn heading_slug(text: &str) -> String {
     let kept = |c: &char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_');
     let slug = text.to_lowercase().chars().filter(kept).collect::<String>();
     slug.replace(' ', "-")
