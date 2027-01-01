@@ -84,6 +84,10 @@ pub struct EditorFind {
     pub query: String,
     pub opts: SearchOpts,
     pub last_rect: Rect,
+    /// Where the terminal's own caret goes while this bar has the keys: the
+    /// focused field's caret cell as the last render placed it. `None` while
+    /// the bar is not drawn or a selected query has no caret to show.
+    pub last_caret: Option<(u16, u16)>,
     pub match_count: usize,
     pub match_index: Option<usize>,
     /// Set when `match_count` covers only part of the searched content, so
@@ -361,6 +365,7 @@ pub fn render_editor_find(
 ) {
     if editor_area.width < 30 || editor_area.height < 3 {
         state.last_rect = Rect::default();
+        state.last_caret = None;
         return;
     }
     let width = 48u16.min(editor_area.width.saturating_sub(2));
@@ -380,6 +385,7 @@ pub fn render_editor_find(
         height,
     };
     state.last_rect = rect;
+    state.last_caret = None;
 
     Widget::render(Clear, rect, buf);
     let max_title_cells = rect.width.saturating_sub(2) as usize;
@@ -448,7 +454,9 @@ pub fn render_editor_find(
     // sits (#1729) rather than always after the last character. A query wider
     // than the row scrolls so the caret stays in view; the chip strip stays
     // free at the right.
-    let input_row = |marker: &str,
+    let caret_cell = std::cell::Cell::new(None);
+    let input_row = |row: u16,
+                     marker: &str,
                      text: &str,
                      focused: bool,
                      selected: bool,
@@ -464,10 +472,6 @@ pub fn render_editor_find(
                 .fg(theme.ui(Color::Rgb(0xec, 0xef, 0xf4)))
                 .add_modifier(Modifier::BOLD)
         };
-        let cursor_style = Style::default()
-            .fg(theme.ui(Color::Rgb(0x16, 0x18, 0x1f)))
-            .bg(theme.ui(Color::Rgb(0xec, 0xef, 0xf4)))
-            .add_modifier(Modifier::SLOW_BLINK);
         let mut spans = vec![Span::styled(
             marker.to_string(),
             Style::default().fg(theme.ui(Color::Rgb(0x88, 0xc0, 0xd0))),
@@ -477,17 +481,20 @@ pub fn render_editor_find(
         let win = crate::widgets::line_edit::window(text, caret, avail);
         let caret = crate::widgets::line_edit::clamp(text, caret);
         let before: String = chars[win.start..caret].iter().collect();
+        let before_text = before.clone();
         if !before.is_empty() {
             spans.push(Span::styled(before, text_style));
         }
         let mut drawn = caret;
-        // A selected query paints as one band, so its caret is not drawn.
+        // The terminal's own caret goes on the cell where the typing lands
+        // (a selected query paints as one band, so it has none).
         if focused && !selected {
+            let x =
+                inner.x + Span::raw(marker).width() as u16 + Span::raw(before_text).width() as u16;
+            caret_cell.set(Some((x, inner.y + row)));
             if caret < win.end {
-                spans.push(Span::styled(chars[caret].to_string(), cursor_style));
+                spans.push(Span::styled(chars[caret].to_string(), text_style));
                 drawn = caret + 1;
-            } else if caret >= chars.len() {
-                spans.push(Span::styled("_", cursor_style));
             }
         }
         let tail: String = chars[drawn.min(win.end)..win.end].iter().collect();
@@ -538,6 +545,7 @@ pub fn render_editor_find(
         let replace_caret = state.replace_caret();
         let rows = vec![
             input_row(
+                0,
                 "> ",
                 &state.query,
                 state.focus == FindField::Query,
@@ -546,6 +554,7 @@ pub fn render_editor_find(
                 chips.query_reserve,
             ),
             input_row(
+                1,
                 "⤷ ",
                 &state.replace,
                 state.focus == FindField::Replace,
@@ -558,6 +567,7 @@ pub fn render_editor_find(
     } else {
         let query_caret = state.caret();
         let prompt = input_row(
+            0,
             "> ",
             &state.query,
             state.focus == FindField::Query,
@@ -568,4 +578,5 @@ pub fn render_editor_find(
         Widget::render(Paragraph::new(prompt), inner, buf);
     }
     paint_chips(buf);
+    state.last_caret = caret_cell.get();
 }

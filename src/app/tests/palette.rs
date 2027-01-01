@@ -1279,6 +1279,30 @@ fn quick_open_theme_and_scrim_rendering() {
     }
 }
 
+/// The Find bar's caret waits while a pop-up covers it, and the pictures'
+/// caret rule agrees with the frame's.
+#[test]
+fn no_find_bar_caret_blinks_through_a_popup() {
+    use crate::app::popups::Popup;
+    for p in Popup::ALL {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_with_open_file(tmp.path(), "a.txt", "one\ntwo\n");
+        app.focus_pane(Pane::Editor);
+        app.open_editor_find();
+        app.editor_find.as_mut().unwrap().query_selected = false;
+        app.cursor_blink.poke();
+        draw(&mut app, 120, 40);
+        let find_caret = app.find_bar_caret().expect("the bar has the caret");
+        assert!(app.cursor_should_be_visible(), "no pop-up is open yet");
+        let _hook = super::popups::open(&mut app, p);
+        app.cursor_blink.poke();
+        draw(&mut app, 120, 40);
+        let shown = app.last_frame_cursor.map(|at| (at.x, at.y));
+        assert_ne!(shown, Some(find_caret), "{p:?}");
+        assert_eq!(app.cursor_should_be_visible(), shown.is_some(), "{p:?}");
+    }
+}
+
 /// #2669: no pane caret blinks through any pop-up on boxed or Loch themes,
 /// `cursor_should_be_visible` agrees with the frame, and the ConnectDialog
 /// password prompt keeps its own caret in its field.
