@@ -79,6 +79,7 @@ mod vim_repeat;
 mod wanted_viewers;
 mod web_preview;
 pub(crate) use web_preview::check::run as check_preview;
+pub(crate) use web_preview::doctor::run as preview_doctor;
 mod welcome;
 mod welcome_screen;
 mod workbench;
@@ -2746,6 +2747,7 @@ pub struct App {
     /// Each optional renderer follows its scratch tab across editor groups.
     web_previews: Vec<web_preview::WebPreview>,
     storybook: Option<web_preview::StoryIndex>,
+    preview_setup: Option<web_preview::doctor::Check>,
     /// The CAPTURES view: output lines collected by `capture` triggers
     /// (iTerm2's Capture Output); Enter / click jumps back to the line.
     pub captures: crate::widgets::captures::CapturesPanel,
@@ -4657,6 +4659,7 @@ impl App {
             ports: crate::widgets::ports::PortsPanel::new(),
             web_previews: Vec::new(),
             storybook: None,
+            preview_setup: None,
             captures: crate::widgets::captures::CapturesPanel::new(),
             port_toast: None,
             port_poll_cadence: crate::port_detect::PollCadence::new(std::time::Instant::now()),

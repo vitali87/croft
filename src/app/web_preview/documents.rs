@@ -7,6 +7,7 @@ mod compare;
 mod data;
 mod grid;
 mod libraries;
+pub(super) use libraries::bundle_files;
 mod mail;
 mod markdown;
 mod notebook;

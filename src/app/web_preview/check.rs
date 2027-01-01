@@ -228,6 +228,7 @@ impl Driver {
                     }
                     return Ok(event);
                 }
+                Update::Unavailable => bail!(transport::UNAVAILABLE),
                 Update::Failed(reason) => bail!("TGK preview failed. {reason}"),
                 Update::Question(_) => {
                     bail!("Preview needs user input. Open the page interactively to answer it")

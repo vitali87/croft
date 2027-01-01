@@ -3168,6 +3168,11 @@ commands! {
         title: "Git: Compare Image Versions",
         hint: "Cmd+K F3",
     }
+    PreviewDoctor {
+        id: "preview_doctor",
+        title: "Preview: Check Setup",
+        hint: "",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

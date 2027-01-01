@@ -691,6 +691,37 @@ fn browser_chords_open_address_console_and_snapshot_only_after_the_leader() {
 }
 
 #[test]
+fn preview_doctor_reports_a_missing_display_without_opening_a_tab_or_trusting_renderer_text() {
+    use crate::widgets::command_palette::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::proc::stand_in_script(
+        tmp.path(),
+        "tg",
+        r#"
+        echo '{"event":"error","message":"private text from the renderer"}'
+    "#,
+    );
+    let mut app = App::new(tmp.path().to_owned()).unwrap();
+    let original = app.editor.tab_id;
+    app.cell_pixel = None;
+    let cmd = Command::from_id("preview_doctor").expect("Preview: Check Setup");
+    app.run_command(cmd);
+    assert_eq!(app.bottom_panel_tab, BottomPanelTab::Output);
+    crate::test_budget::await_spawned(Duration::from_secs(3), "preview setup report", || {
+        app.poll_web_preview();
+        draw_screen(&mut app, 154, 52).contains("CROFT_TG")
+    });
+    let text = draw_screen(&mut app, 154, 52);
+    assert!(
+        text.contains("Preview Setup") && text.contains("Kitty"),
+        "{text}"
+    );
+    assert!(!text.contains("private text from the renderer"));
+    assert_eq!(app.editor.tab_id, original);
+    assert!(app.web_previews.is_empty());
+}
+
+#[test]
 fn console_view_shows_only_bounded_printable_messages_from_this_tab() {
     use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();

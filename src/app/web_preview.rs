@@ -3,6 +3,7 @@
 mod artifacts;
 pub(super) mod check;
 mod dialogs;
+pub(super) mod doctor;
 mod documents;
 mod messages;
 mod panel;
@@ -125,6 +126,8 @@ fn reported_address(value: &Value) -> Option<url::Url> {
 }
 
 enum Update {
+    Hello(String),
+    Unavailable,
     Frame {
         id: u64,
         png: Vec<u8>,
@@ -337,14 +340,17 @@ impl App {
         self.editor.select(at);
     }
 
-    fn open_web_view(&mut self, source: Source) -> bool {
-        if self.cell_pixel.is_none()
-            || !matches!(
+    fn supports_web_preview(&self) -> bool {
+        self.cell_pixel.is_some()
+            && matches!(
                 self.inline_protocol,
                 crate::iterm2_inline::InlineImageProtocol::Kitty
                     | crate::iterm2_inline::InlineImageProtocol::ITerm2
             )
-        {
+    }
+
+    fn open_web_view(&mut self, source: Source) -> bool {
+        if !self.supports_web_preview() {
             self.status = "Web preview needs Croft.app, Kitty graphics or iTerm2 images".into();
             return false;
         }
@@ -409,6 +415,7 @@ impl App {
 
     pub(super) fn poll_web_preview(&mut self) -> bool {
         let mut changed = self.poll_storybook();
+        changed |= self.poll_preview_setup();
         if self.web_previews.is_empty() {
             return changed;
         }
@@ -755,6 +762,7 @@ impl WebPreview {
                 self.rx.try_recv()
             };
             let error = match next {
+                Ok(Update::Hello(_)) => continue,
                 Ok(Update::Frame { id, png, size }) => {
                     tab.show_live_frame(self.header(), png, size);
                     self.send(
@@ -821,6 +829,7 @@ impl WebPreview {
                     }
                     continue;
                 }
+                Ok(Update::Unavailable) => transport::UNAVAILABLE.into(),
                 Ok(Update::Failed(e)) => e,
                 Err(mpsc::TryRecvError::Empty) => return changed,
                 Err(mpsc::TryRecvError::Disconnected) => "TGK stopped".into(),

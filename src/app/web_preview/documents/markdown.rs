@@ -35,7 +35,7 @@ pub(super) fn page(path: &std::path::Path, text: &str, diagram: bool) -> Value {
     }
     let mut page = format!("<!doctype html>{STYLE}<main>{body}</main>");
     if body.contains("language-mermaid") {
-        match libraries::scripts(&["mermaid/dist/mermaid.min.js"]) {
+        match libraries::scripts(libraries::MERMAID) {
             Ok(scripts) => {
                 page.push_str(&scripts);
                 page.push_str("<script>");

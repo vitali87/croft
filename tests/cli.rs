@@ -2985,6 +2985,110 @@ for raw in sys.stdin:
     path
 }
 
+fn doctor_renderer(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let encode = |left: [u8; 3], right: [u8; 3]| {
+        let image =
+            image::RgbImage::from_fn(40, 20, |x, _| image::Rgb(if x < 20 { left } else { right }));
+        let mut data = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut data, image::ImageFormat::Png).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(data.into_inner())
+    };
+    let tg = dir.join("tg");
+    let script = r#"#!/usr/bin/env python3
+import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+assert sys.argv[1]=='serve'
+mode = 'MODE'
+def emit(event, **fields):
+    print(json.dumps(dict(event=event,view='preview',**fields)),flush=True)
+emit('hello',version='0.2.0',protocol='1.3')
+for line in sys.stdin:
+    req = json.loads(line)
+    with (root/'trace').open('a') as out:
+        out.write(line)
+    if req['op']!='open' or mode=='silent': continue
+    spec = req['spec']
+    chart = 'chart' in spec
+    assert chart or 'html' in spec
+    if mode=='bad':
+        emit('frame',frame=1,png='not a png')
+        continue
+    emit('frame',frame=2 if chart else 1,png='CHART_PNG' if chart and mode!='stale' else 'HTML_PNG')
+"#;
+    let script = script
+        .replace("MODE", mode)
+        .replace("HTML_PNG", &encode([220, 48, 48], [32, 196, 80]))
+        .replace("CHART_PNG", &encode([32, 196, 80], [40, 86, 224]));
+    std::fs::write(&tg, script).unwrap();
+    std::fs::set_permissions(&tg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    tg
+}
+
+#[test]
+fn preview_doctor_renders_both_samples_offline_and_treats_bundles_as_optional() {
+    let dir = tempfile::tempdir().unwrap();
+    let tg = doctor_renderer(dir.path(), "ok");
+    let libs = dir.path().join("libs");
+    std::fs::create_dir_all(libs.join("mermaid/dist")).unwrap();
+    std::fs::write(libs.join("mermaid/dist/mermaid.min.js"), "/* test */").unwrap();
+    let out = Command::cargo_bin("croft")
+        .unwrap()
+        .args(["preview", "doctor", "--json"])
+        .env("CROFT_TG", tg)
+        .env("CROFT_PREVIEW_LIBS", libs)
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["html"], "passed");
+    assert_eq!(report["tgk"], "0.2.0");
+    assert_eq!(report["chart"], "passed");
+    assert_eq!(report["bundles"]["Mermaid"], true);
+    assert_eq!(report["bundles"]["Vega-Lite"], false);
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    assert!(trace.contains("<script>") && trace.contains("\"chart\""));
+    assert!(!trace.contains("\"url\"") && !trace.contains("/* test */"));
+}
+
+#[test]
+fn preview_doctor_rejects_missing_broken_silent_and_stale_renderers() {
+    let mut outcomes = Vec::new();
+    for mode in ["missing", "bad", "silent", "stale"] {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = if mode == "missing" {
+            dir.path().join("absent")
+        } else {
+            doctor_renderer(dir.path(), mode)
+        };
+        let out = Command::cargo_bin("croft")
+            .unwrap()
+            .args(["preview", "doctor", "--json", "--timeout", "1"])
+            .env("CROFT_TG", tg)
+            .assert()
+            .failure();
+        let report: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(report["ok"], false, "{mode}");
+        outcomes.push((report["html"].clone(), report["chart"].clone()));
+        assert!(
+            !report
+                .to_string()
+                .contains(dir.path().to_string_lossy().as_ref())
+        );
+    }
+    assert_eq!(
+        serde_json::json!(outcomes),
+        serde_json::json!([
+            ["unavailable", "skipped"],
+            ["failed", "skipped"],
+            ["timed_out", "timed_out"],
+            ["passed", "wrong_frame"]
+        ])
+    );
+}
+
 #[test]
 fn preview_check_reports_interactions_and_creates_a_private_png() {
     use std::os::unix::fs::PermissionsExt;

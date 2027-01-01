@@ -199,6 +199,7 @@ src/                     root `croft-software` binary crate (app, cli, remote, c
     │   ├── documents.rs   binds a trusted document to its source tab, builds its contents off the UI thread and drops stale results
     │   ├── documents/     sheet charts, JSON explorer, image comparisons, notebook outputs, local assets, Markdown, diagram controls, email, OpenAPI and user-installed browser libraries
     │   ├── dialogs.rs   page prompts and enabled menu choices, answered once by request id
+    │   ├── doctor.rs    check terminal support in the app and verify HTML and chart pixels in a one-shot TGK session
     │   ├── storybook.rs  fetch a bounded loopback story index and build component URLs from a chosen story ID
     │   ├── tools.rs     per-tab, bounded console history and explicit PNG snapshots
     │   ├── inspector.js DOM picker and Resource Timing panel run inside the page on F12

@@ -939,6 +939,30 @@ npm install --prefix "${XDG_CONFIG_HOME:-$HOME/.config}/croft/preview" --ignore-
     plotly.js-dist-min@4.4.0 echarts@6.1.0 vega@6.5.0 vega-lite@6.6.0 vega-embed@8.0.2
 ```
 
+### Check the preview setup
+
+If a split stays blank, run **Preview: Check Setup** from the command
+palette. The **Preview Setup** channel in Output shows whether Croft can
+draw images in this terminal and whether TGK rendered two built-in samples.
+The samples work without a development server. They check HTML with
+JavaScript and an ECharts bar chart on the host where Croft runs.
+
+Use `croft preview doctor` to test the renderer from a shell, or
+`croft preview doctor --json` in a script. The command works without a
+terminal and leaves the split display check to the editor. It exits
+successfully when both samples pass. The JSON result has `ok`, the
+reported `tgk` version when available, `html`, `chart` and `bundles`.
+`unavailable` means Croft could not start TGK. `timed_out` means no image
+arrived. `wrong_frame` means images arrived without the expected colors.
+A sample can also be `passed`, `failed` or `skipped`.
+Use `--timeout` to change the five-second limit per sample (1–30 seconds).
+
+If the renderer fails, check `CROFT_TG` and the Ladybird runtime.
+The file check looks for nonempty bundles within the size limit.
+It never runs or downloads these files. A missing bundle only affects
+the corresponding optional preview. Notebook ECharts files are separate
+from the chart engine built into TGK.
+
 ### Compare images in Git
 
 Open a tracked raster image or focus its row in the Source Control list.

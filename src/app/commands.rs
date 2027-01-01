@@ -1544,6 +1544,7 @@ impl App {
             Cmd::BrowserOpen => self.browser_address(None),
             Cmd::BrowserInspect => self.inspect_browser(),
             Cmd::BrowserConsole => self.show_browser_console(),
+            Cmd::PreviewDoctor => self.check_preview_setup(),
             Cmd::BrowserSnapshot => self.prompt_browser_snapshot(),
             Cmd::NotebookInteractive => self.interactive_cell(),
             Cmd::PreviewInteractiveFile => self.interactive_file(),

@@ -9,6 +9,8 @@ use std::thread;
 
 const MAX_PNG: usize = 2 * 1024 * 1024;
 const MAX_LINE: u64 = 4 * 1024 * 1024;
+pub(super) const UNAVAILABLE: &str =
+    "Cannot start tg serve. Install TGK or set CROFT_TG to its executable";
 
 thread_local! {
     // Each UI loop joins only its own workers, including tabs which closed
@@ -41,14 +43,21 @@ impl Events {
     }
 }
 
+// Resolve on the caller before a background job leaves the current thread.
+pub(super) fn renderer() -> Command {
+    let tg = std::env::var_os("CROFT_TG").unwrap_or_else(|| crate::proc::program("tg"));
+    crate::proc::command_at("tg", tg)
+}
+
 pub(super) fn launch() -> (Transport, mpsc::Receiver<Update>) {
+    launch_with(renderer())
+}
+
+pub(super) fn launch_with(command: Command) -> (Transport, mpsc::Receiver<Update>) {
     let (tx, requests) = mpsc::sync_channel(128);
     let (lifetime, cancelled) = mpsc::channel();
     let (updates, rx) = mpsc::sync_channel(16);
     let updates = Events(updates);
-    let tg = std::env::var_os("CROFT_TG").unwrap_or_else(|| crate::proc::program("tg"));
-    // Resolve on the caller so tests can use a thread-local stand-in.
-    let command = crate::proc::command_at("tg", tg);
     let supervisor = thread::spawn(move || {
         if let Err(e) = serve(command, requests, cancelled, &updates) {
             let _ = updates.send_to_ui(Update::Failed(e.to_string()));
@@ -86,8 +95,10 @@ fn serve(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = crate::proc::spawn_retrying_busy(&mut command)
-        .context("Cannot start tg serve. Install TGK or set CROFT_TG to its executable")?;
+    let Ok(mut child) = crate::proc::spawn_retrying_busy(&mut command) else {
+        let _ = updates.send_to_ui(Update::Unavailable);
+        return Ok(());
+    };
     let output = child.stdout.take().unwrap();
     let mut input = child.stdin.take().unwrap();
     let events = updates.clone();
@@ -162,6 +173,16 @@ fn read_events(output: impl Read, updates: &Events) -> Result<()> {
         anyhow::ensure!(line.ends_with(b"\n"), "Oversized or incomplete TGK event");
         let event: Value = serde_json::from_slice(&line)?;
         match event["event"].as_str() {
+            Some("hello") => {
+                if let Some(v) = event["version"].as_str()
+                    && v.len() <= 32
+                    && !v.is_empty()
+                    && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && updates.send_to_ui(Update::Hello(v.to_owned())).is_err()
+                {
+                    return Ok(());
+                }
+            }
             Some("layout") if matches!(event["kind"].as_str(), Some("image" | "svg")) => {
                 let cells = |key: &str| u16::try_from(event[key].as_u64()?).ok();
                 if let (Some(cols), Some(rows)) = (cells("cols"), cells("rows"))

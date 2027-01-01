@@ -6,6 +6,15 @@ use super::*;
 /// Non-interactive preview tools for developers and agents.
 #[derive(Subcommand, Debug)]
 pub enum PreviewAction {
+    /// Check local TGK rendering with two built-in samples, without a server.
+    Doctor {
+        /// Print one machine-readable result even if a sample fails.
+        #[arg(long)]
+        json: bool,
+        /// Maximum seconds to wait for each sample.
+        #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u16).range(1..=30))]
+        timeout: u16,
+    },
     /// Inspect a trusted local app through TGK. Emits a JSON report.
     Check {
         /// HTTP or HTTPS loopback page. Its scripts can make network requests.

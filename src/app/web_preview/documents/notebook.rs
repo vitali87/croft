@@ -64,7 +64,7 @@ fn chart(data: &Value) -> Option<Chart<'_>> {
     if let Some(options) = data.get("application/vnd.plotly.v1+json") {
         return Some((
             "Plotly",
-            &["plotly.js-dist-min/plotly.min.js"],
+            libraries::PLOTLY,
             options,
             "Plotly.newPlot(el,spec.data,spec.layout,{...spec.config,responsive:true})",
         ));
@@ -72,7 +72,7 @@ fn chart(data: &Value) -> Option<Chart<'_>> {
     if let Some(options) = data.get("application/vnd.echarts+json") {
         return Some((
             "ECharts",
-            &["echarts/dist/echarts.min.js"],
+            libraries::ECHARTS,
             options,
             "const c=echarts.init(el);c.setOption(spec);addEventListener('resize',()=>c.resize())",
         ));
@@ -83,11 +83,7 @@ fn chart(data: &Value) -> Option<Chart<'_>> {
     })?;
     Some((
         "Vega",
-        &[
-            "vega/build/vega.min.js",
-            "vega-lite/build/vega-lite.min.js",
-            "vega-embed/build/vega-embed.min.js",
-        ],
+        libraries::VEGA,
         options,
         "vegaEmbed(el,spec,{actions:false})",
     ))
