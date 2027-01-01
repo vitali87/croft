@@ -84,9 +84,7 @@ pub fn enclosing_pack(query: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// `text`, a pack file, with any top-level `defaultSuite` or
 /// `defaultSuiteFile` (and the lines nested under it) replaced by one naming
-/// only `queries`, paths relative to the pack. `buildMetadata` goes too: it
-/// marks a published pack as compiled, and the CLI then refuses to install
-/// the dependencies of a copy of its sources. A line scan, like the other
+/// only `queries`, paths relative to the pack. A line scan, like the other
 /// pack-file readers: top-level keys start in column 0.
 pub fn with_default_suite(text: &str, queries: &[String]) -> String {
     let mut out = String::new();
@@ -95,7 +93,7 @@ pub fn with_default_suite(text: &str, queries: &[String]) -> String {
         let top_level = !line.starts_with([' ', '\t', '-', '#']) && !line.trim().is_empty();
         if top_level {
             let key = line.split(':').next().unwrap_or("").trim();
-            skipping = matches!(key, "defaultSuite" | "defaultSuiteFile" | "buildMetadata");
+            skipping = key == "defaultSuite" || key == "defaultSuiteFile";
         }
         if !skipping {
             out.push_str(line);
@@ -176,6 +174,13 @@ fn copy_pack(dir: &Path, file: &Path, queries: &[PathBuf], pack: &Path) -> Resul
         })
         .collect::<Result<Vec<String>, String>>()?;
     copy_pack_sources(dir, pack, &mut 0)?;
+    // The lock file of a published pack says that it is compiled. Left so,
+    // the CLI refuses to install what this copy of its sources depends on.
+    let lock = pack.join("codeql-pack.lock.yml");
+    if let Ok(text) = std::fs::read_to_string(&lock) {
+        let sources = text.replace("compiled: true", "compiled: false");
+        std::fs::write(&lock, sources).map_err(|e| format!("{}: {e}", lock.display()))?;
+    }
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let name = file.file_name().unwrap_or_default();
     std::fs::write(pack.join(name), with_default_suite(&text, &inside))
@@ -1011,7 +1016,7 @@ mod tests {
     fn a_published_pack_is_sent_with_its_alert_queries() {
         let tmp = tempfile::tempdir().unwrap();
         let pack = tmp.path().join("packages/codeql/go-queries/1.0.0");
-        let file = "name: codeql/go-queries\nextractor: go\ndefaultSuiteFile: suites/go.qls\nbuildMetadata:\n  sha: abc\n  cliVersion: 2.27.7\n";
+        let file = "name: codeql/go-queries\nextractor: go\ndefaultSuiteFile: suites/go.qls\n";
         let mut paths = Vec::new();
         std::fs::create_dir_all(pack.join("Security")).unwrap();
         std::fs::write(pack.join("qlpack.yml"), file).unwrap();
@@ -1025,6 +1030,12 @@ mod tests {
             paths.push(pack.join(name));
         }
         std::fs::write(pack.join("Security/A.qlx"), "compiled").unwrap();
+        let lock = "lockVersion: 1.0.0\ndependencies:\n  codeql/go-all:\n    version: 2.0.0\n";
+        std::fs::write(
+            pack.join("codeql-pack.lock.yml"),
+            format!("{lock}compiled: true\n"),
+        )
+        .unwrap();
         let resolved = |paths: &[PathBuf]| serde_json::to_string(paths).unwrap();
 
         let out = tmp.path().join("out");
@@ -1038,6 +1049,10 @@ mod tests {
         );
         assert!(sent.join("Security/B.ql").is_file());
         assert!(!sent.join("Security/A.qlx").exists());
+        assert_eq!(
+            std::fs::read_to_string(sent.join("codeql-pack.lock.yml")).unwrap(),
+            format!("{lock}compiled: false\n")
+        );
 
         // The libraries it was published with, one of them from nowhere else.
         let bundled = pack.join(".codeql/libraries");
