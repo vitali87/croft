@@ -22,9 +22,26 @@ pub enum Output {
     Table,
 }
 
+/// `source` from its first QLDoc comment or code on, past a byte order mark
+/// and the plain comments of, say, a license header. `/**/` is such a plain
+/// comment too.
+fn past_header(source: &str) -> &str {
+    let mut rest = source.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let after = if let Some(line) = rest.strip_prefix("//") {
+            line.split_once('\n').map(|(_, after)| after)
+        } else if rest.starts_with("/*") && (!rest.starts_with("/**") || rest.starts_with("/**/")) {
+            rest[2..].split_once("*/").map(|(_, after)| after)
+        } else {
+            return rest;
+        };
+        rest = after.unwrap_or("").trim_start();
+    }
+}
+
 /// The `@kind` in a query's leading QLDoc comment, if it has one.
 pub fn query_kind(source: &str) -> Option<String> {
-    let doc = source.trim_start().strip_prefix("/**")?;
+    let doc = past_header(source).strip_prefix("/**")?;
     let doc = &doc[..doc.find("*/")?];
     let after = &doc[doc.find("@kind")? + "@kind".len()..];
     after
@@ -1623,6 +1640,20 @@ mod tests {
                 Some("graph"),
                 Output::Table,
             ),
+            (
+                "after a license header",
+                "\u{feff}// Copyright\n// @kind table\n\n/* MIT\n * /** */\n/**/\n/** @kind problem */ select 1",
+                Some("problem"),
+                Output::Sarif,
+            ),
+            (
+                "only plain comments",
+                "// @kind problem\n/* @kind problem */\nselect 1",
+                None,
+                Output::Table,
+            ),
+            ("unclosed header", "/* @kind problem", None, Output::Table),
+            ("one line", "// @kind problem", None, Output::Table),
             ("no doc", "import rust\nselect 1", None, Output::Table),
             (
                 "non-leading doc",

@@ -6,10 +6,12 @@
 //! a pack travels with that pack's own sources and dependencies; one outside
 //! any pack gets a generated pack depending on `codeql/<language>-all`.
 //! Either way the pack's `defaultSuite` names the one query, so the run
-//! evaluates that query and nothing else in the pack.
+//! evaluates that query and nothing else in the pack. A published pack is
+//! downloaded and sent with the suite naming its alert queries.
 
 use std::path::{Path, PathBuf};
 
+use crate::codeql_query::{Output, output_for};
 use crate::codeql_variant::{Selection, VariantConfig};
 
 /// What a run targets, in the request's own terms. A user-defined list is
@@ -82,9 +84,9 @@ pub fn enclosing_pack(query: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// `text`, a pack file, with any top-level `defaultSuite` or
 /// `defaultSuiteFile` (and the lines nested under it) replaced by one naming
-/// only `query`, a path relative to the pack. A line scan, like the other
+/// only `queries`, paths relative to the pack. A line scan, like the other
 /// pack-file readers: top-level keys start in column 0.
-pub fn with_default_suite(text: &str, query: &str) -> String {
+pub fn with_default_suite(text: &str, queries: &[String]) -> String {
     let mut out = String::new();
     let mut skipping = false;
     for line in text.lines() {
@@ -98,10 +100,10 @@ pub fn with_default_suite(text: &str, query: &str) -> String {
             out.push('\n');
         }
     }
-    out.push_str(&format!(
-        "defaultSuite:\n  - query: {}\n",
-        yaml_string(query)
-    ));
+    out.push_str("defaultSuite:\n");
+    for query in queries {
+        out.push_str(&format!("  - query: {}\n", yaml_string(query)));
+    }
     out
 }
 
@@ -130,7 +132,15 @@ fn is_pack_source(path: &Path) -> bool {
 /// inside a huge checkout cannot fill the disk.
 pub const PACK_FILE_CAP: usize = 20_000;
 
-fn copy_pack_sources(from: &Path, to: &Path, copied: &mut usize) -> Result<(), String> {
+/// Copy the pack sources under `from` to `to`. Of the queries only those in
+/// `queries` go along: no other file can use one, and the CLI compiles every
+/// query of a pack it bundles, which takes very long for GitHub's own packs.
+fn copy_pack_sources(
+    from: &Path,
+    to: &Path,
+    queries: &[PathBuf],
+    copied: &mut usize,
+) -> Result<(), String> {
     let entries = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -144,7 +154,9 @@ fn copy_pack_sources(from: &Path, to: &Path, copied: &mut usize) -> Result<(), S
             continue;
         };
         if kind.is_dir() {
-            copy_pack_sources(&path, &to.join(&name), copied)?;
+            copy_pack_sources(&path, &to.join(&name), queries, copied)?;
+        } else if path.extension().is_some_and(|e| e == "ql") && !queries.contains(&path) {
+            continue;
         } else if kind.is_file() && is_pack_source(&path) {
             *copied += 1;
             if *copied > PACK_FILE_CAP {
@@ -159,6 +171,88 @@ fn copy_pack_sources(from: &Path, to: &Path, copied: &mut usize) -> Result<(), S
     Ok(())
 }
 
+/// Copy the sources of the pack in `dir`, whose pack file is `file`, to
+/// `pack`, with the default suite pointed at `queries`, all in that pack.
+fn copy_pack(dir: &Path, file: &Path, queries: &[PathBuf], pack: &Path) -> Result<(), String> {
+    let inside = queries
+        .iter()
+        .map(|query| {
+            query
+                .strip_prefix(dir)
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .map_err(|_| format!("{} is outside its pack", query.display()))
+        })
+        .collect::<Result<Vec<String>, String>>()?;
+    copy_pack_sources(dir, pack, queries, &mut 0)?;
+    // The lock file of a published pack says that it is compiled. Left so,
+    // the CLI refuses to install what this copy of its sources depends on.
+    let lock = pack.join("codeql-pack.lock.yml");
+    if let Ok(text) = std::fs::read_to_string(&lock) {
+        let sources = text.replace("compiled: true", "compiled: false");
+        std::fs::write(&lock, sources).map_err(|e| format!("{}: {e}", lock.display()))?;
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let name = file.file_name().unwrap_or_default();
+    std::fs::write(pack.join(name), with_default_suite(&text, &inside))
+        .map_err(|e| format!("{}: {e}", pack.display()))
+}
+
+/// Lay out in `dest` the pack that runs the alert queries of a downloaded
+/// pack (#578), given the JSON array `codeql resolve queries` printed for it.
+/// Queries of other kinds, such as the metrics in GitHub's own packs, are
+/// left out. Returns the pack's folder, the language it is for, when its
+/// pack file names one, and the folders of the libraries it came with.
+pub fn prepare_published_pack(
+    resolved: &str,
+    dest: &Path,
+) -> Result<(PathBuf, Option<String>, Vec<PathBuf>), String> {
+    let mut queries: Vec<PathBuf> = serde_json::from_str(resolved)
+        .map_err(|e| format!("could not read the pack's queries: {e}"))?;
+    queries.retain(|query| {
+        std::fs::read_to_string(query).is_ok_and(|text| output_for(&text) == Output::Sarif)
+    });
+    let first = queries.first().ok_or("it has no alert queries")?;
+    let (dir, file) =
+        enclosing_pack(first).ok_or_else(|| format!("{} is in no pack", first.display()))?;
+    let pack = dest.join("pack");
+    copy_pack(&dir, &file, &queries, &pack)?;
+    let language = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| crate::codeql_query::pack_language(&text));
+    Ok((pack, language, bundled_libraries(&dir)))
+}
+
+/// The library packs a published pack in `dir` brings along, each a
+/// `.codeql/libraries/<scope>/<name>/<version>` folder. Some may exist only
+/// there, when the author's workspace held a library that was never published.
+fn bundled_libraries(dir: &Path) -> Vec<PathBuf> {
+    let mut level = vec![dir.join(".codeql").join("libraries")];
+    for _ in 0..3 {
+        level = level
+            .iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+            .collect();
+    }
+    level.retain(|dir| pack_file_in(dir).is_some());
+    level.sort();
+    level
+}
+
+/// The `codeql` arguments that make `pack install` and `pack bundle` take
+/// the packs in `libraries` before asking the registry. None without any.
+pub fn library_args(libraries: &[PathBuf]) -> Result<Vec<String>, String> {
+    if libraries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = std::env::join_paths(libraries)
+        .map_err(|e| format!("could not name the pack's libraries: {e}"))?;
+    Ok(vec![format!(
+        "--additional-packs={}",
+        list.to_string_lossy()
+    )])
+}
+
 /// Lay out in `dest` (created, and expected empty) the pack that runs
 /// `query`: a copy of its own pack's sources with the default suite pointed
 /// at it, or a generated pack for `language` when it is in none. Returns
@@ -166,18 +260,7 @@ fn copy_pack_sources(from: &Path, to: &Path, copied: &mut usize) -> Result<(), S
 pub fn prepare_pack(query: &Path, language: &str, dest: &Path) -> Result<PathBuf, String> {
     let pack = dest.join("pack");
     match enclosing_pack(query) {
-        Some((dir, file)) => {
-            let rel = query
-                .strip_prefix(&dir)
-                .map_err(|_| format!("{} is outside its pack", query.display()))?;
-            copy_pack_sources(&dir, &pack, &mut 0)?;
-            let text =
-                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-            let rel = rel.to_string_lossy().replace('\\', "/");
-            let name = file.file_name().unwrap_or_default();
-            std::fs::write(pack.join(name), with_default_suite(&text, &rel))
-                .map_err(|e| format!("{}: {e}", pack.display()))?;
-        }
+        Some((dir, file)) => copy_pack(&dir, &file, &[query.to_path_buf()], &pack)?,
         None => {
             let name = query
                 .file_name()
@@ -195,11 +278,13 @@ pub fn prepare_pack(query: &Path, language: &str, dest: &Path) -> Result<PathBuf
     Ok(pack)
 }
 
-/// `codeql` arguments bundling the pack in `dir` into the archive `out`.
+/// `codeql` arguments bundling the pack in `dir` into the archive `out`,
+/// compiling its queries on every core.
 pub fn pack_bundle_args(dir: &Path, out: &Path) -> Vec<String> {
     vec![
         String::from("pack"),
         String::from("bundle"),
+        String::from("--threads=0"),
         format!("--output={}", out.display()),
         String::from("--"),
         dir.display().to_string(),
@@ -240,6 +325,7 @@ pub fn submit_args(controller: &str, body_file: &Path) -> Vec<String> {
 pub struct Submitted {
     pub id: u64,
     pub controller: String,
+    /// The query file, or the reference of a published pack.
     pub query: PathBuf,
     pub language: String,
     /// The Actions run that does the work, once GitHub has started it.
@@ -355,7 +441,7 @@ pub fn parse_progress(json: &str) -> Result<RunProgress, String> {
 
 /// The side bar's line for `run`.
 pub fn run_label(run: &Submitted) -> String {
-    let name = run.query.file_name().unwrap_or_default().to_string_lossy();
+    let name = run.name();
     match &run.progress {
         None => format!("{name} · submitted"),
         Some(p) => {
@@ -375,7 +461,7 @@ pub fn run_label(run: &Submitted) -> String {
 /// A Markdown report of `run`: its status, then a row per repository with
 /// its status, result count and any failure, each repository linked.
 pub fn run_report(run: &Submitted) -> String {
-    let name = run.query.file_name().unwrap_or_default().to_string_lossy();
+    let name = run.name();
     let mut out = format!(
         "# Variant analysis {} of {name}\n\nController: {}  \nLanguage: {}  \nRun: {}\n\n",
         run.id,
@@ -697,12 +783,7 @@ pub fn export_markdown(
             repos[i].count += 1;
         }
     }
-    let name = run
-        .query
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    let name = run.name();
     let file_of = |nwo: &str| format!("{}.md", nwo.replace('/', "-"));
     let total: usize = repos.iter().map(|r| r.count).sum();
     let mut summary = format!(
@@ -764,6 +845,14 @@ pub fn update_submitted(path: &Path, run: &Submitted) -> std::io::Result<()> {
 }
 
 impl Submitted {
+    /// What the run is called: its query's file name, or the published pack.
+    pub fn name(&self) -> String {
+        match self.query.file_name() {
+            Some(file) if self.query.is_absolute() => file.to_string_lossy().into_owned(),
+            _ => self.query.to_string_lossy().into_owned(),
+        }
+    }
+
     /// Where to watch the run on GitHub: its Actions run when known, else
     /// the controller's Actions page.
     pub fn url(&self) -> String {
@@ -887,7 +976,7 @@ mod tests {
     #[test]
     fn the_default_suite_is_replaced_by_the_one_query() {
         let text = "name: me/q\ndefaultSuiteFile: suites/all.qls\ndependencies:\n  codeql/python-all: \"*\"\ndefaultSuite:\n  - queries: .\n  - exclude:\n      kind: diagnostic\nversion: 1.0.0\n";
-        let out = with_default_suite(text, "src/Find Me.ql");
+        let out = with_default_suite(text, &[String::from("src/Find Me.ql")]);
         assert_eq!(
             out,
             "name: me/q\ndependencies:\n  codeql/python-all: \"*\"\nversion: 1.0.0\ndefaultSuite:\n  - query: \"src/Find Me.ql\"\n"
@@ -933,6 +1022,72 @@ mod tests {
         let file = std::fs::read_to_string(pack.join("qlpack.yml")).unwrap();
         assert!(file.contains("codeql/go-all: \"*\""), "{file}");
         assert!(file.contains("- query: \"Loose.ql\""), "{file}");
+    }
+
+    #[test]
+    fn a_published_pack_is_sent_with_its_alert_queries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = tmp.path().join("packages/codeql/go-queries/1.0.0");
+        let file = "name: codeql/go-queries\nextractor: go\ndefaultSuiteFile: suites/go.qls\n";
+        let mut paths = Vec::new();
+        std::fs::create_dir_all(pack.join("Security")).unwrap();
+        std::fs::write(pack.join("qlpack.yml"), file).unwrap();
+        for (name, kind) in [
+            ("Security/A.ql", "problem"),
+            ("Lines.ql", "metric"),
+            ("Security/B.ql", "path-problem"),
+        ] {
+            let text = format!("/**\n * @kind {kind}\n */\nselect 1");
+            std::fs::write(pack.join(name), text).unwrap();
+            paths.push(pack.join(name));
+        }
+        std::fs::write(pack.join("Security/A.qlx"), "compiled").unwrap();
+        let lock = "lockVersion: 1.0.0\ndependencies:\n  codeql/go-all:\n    version: 2.0.0\n";
+        std::fs::write(
+            pack.join("codeql-pack.lock.yml"),
+            format!("{lock}compiled: true\n"),
+        )
+        .unwrap();
+        let resolved = |paths: &[PathBuf]| serde_json::to_string(paths).unwrap();
+
+        let out = tmp.path().join("out");
+        let (sent, language, libraries) = prepare_published_pack(&resolved(&paths), &out).unwrap();
+        assert!(libraries.is_empty());
+        assert!(library_args(&libraries).unwrap().is_empty());
+        assert_eq!(language.as_deref(), Some("go"));
+        assert_eq!(
+            std::fs::read_to_string(sent.join("qlpack.yml")).unwrap(),
+            "name: codeql/go-queries\nextractor: go\ndefaultSuite:\n  - query: \"Security/A.ql\"\n  - query: \"Security/B.ql\"\n"
+        );
+        assert!(sent.join("Security/B.ql").is_file());
+        assert!(!sent.join("Lines.ql").exists());
+        assert!(!sent.join("Security/A.qlx").exists());
+        assert_eq!(
+            std::fs::read_to_string(sent.join("codeql-pack.lock.yml")).unwrap(),
+            format!("{lock}compiled: false\n")
+        );
+
+        // The libraries it was published with, one of them from nowhere else.
+        let bundled = pack.join(".codeql/libraries");
+        for library in ["acme/shared/0.0.1", "codeql/go-all/2.0.0"] {
+            std::fs::create_dir_all(bundled.join(library)).unwrap();
+            std::fs::write(bundled.join(library).join("qlpack.yml"), "library: true").unwrap();
+        }
+        std::fs::create_dir_all(bundled.join("acme/empty/1.0.0")).unwrap();
+        let again = tmp.path().join("again");
+        let (_, _, libraries) = prepare_published_pack(&resolved(&paths), &again).unwrap();
+        let folders = ["acme/shared/0.0.1", "codeql/go-all/2.0.0"].map(|l| bundled.join(l));
+        assert_eq!(libraries, folders);
+        let joined = std::env::join_paths(&folders).unwrap();
+        assert_eq!(
+            library_args(&libraries).unwrap(),
+            [format!("--additional-packs={}", joined.to_str().unwrap())]
+        );
+
+        let other = tmp.path().join("out2");
+        let none = prepare_published_pack(&resolved(&paths[1..2]), &other).unwrap_err();
+        assert_eq!(none, "it has no alert queries");
+        assert!(prepare_published_pack("nonsense", &other).is_err());
     }
 
     #[test]

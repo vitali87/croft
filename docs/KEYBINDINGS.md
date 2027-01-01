@@ -249,6 +249,8 @@ Per platform:
 
 * `Cmd+K` `Shift+U` / `Shift+D` need a language server with type hierarchy (clangd, gopls, jdtls and others).
 
+* `Cmd+K` `Shift+Y` or `Ctrl+K` `Shift+Y` runs a CodeQL variant analysis with a published pack (docs/SETTINGS.md, "The CodeQL CLI"). It needs the CodeQL extension.
+
 * The Keyboard Shortcuts editor shows each command's shortcut and which command would lose it. Enter confirms the change and Esc cancels it. Changes take effect immediately and keep your comments in `keybindings.json`.
 * To record a sequence, press Cmd+K (Ctrl+K on Linux), then the second key. For example, `mod+k mod+x` in `keybindings.json` uses the platform modifier for each key.
 * Delete on a `(yours)` row removes the displayed binding and restores any default. Backspace also resets the row when the search box is empty.

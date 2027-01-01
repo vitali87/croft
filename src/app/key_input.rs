@@ -371,6 +371,12 @@ impl App {
                 self.open_ask_navigator(range, selection);
                 true
             }
+            // Cmd+K Shift+Y: run a CodeQL variant analysis with a published
+            // pack (#578). Before the Y arm below, which ignores Shift.
+            KeyCode::Char(c) if shifted && plain && c.eq_ignore_ascii_case(&'y') => {
+                self.run_command(crate::command_registry::Command::CodeqlRunVariantPack);
+                true
+            }
             // Cmd+K Y: yield the turn — the navigator reviews the active
             // file comment-only; its say lands as gutter diamonds and
             // OUTPUT commentary, never as edits.

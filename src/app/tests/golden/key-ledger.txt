@@ -264,6 +264,7 @@ editor | ctrl+k shift+up | status="Move: the editor is already a single group"
 editor | ctrl+k shift+v | tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab"
 editor | ctrl+k shift+w | status="No closed tabs to reopen"
 editor | ctrl+k shift+x | status="No other tabs to close"
+editor | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 editor | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 saved tab"
 editor | ctrl+k v | status="Live Run runs Python files (.py)"
 editor | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 tab"
@@ -598,6 +599,7 @@ selection | ctrl+k shift+up | status="Move: the editor is already a single group
 selection | ctrl+k shift+v | tabs=main.rs,*main · main.rs sel=- scroll=3:0 status="Opened main as its own tab"
 selection | ctrl+k shift+w | status="No closed tabs to reopen"
 selection | ctrl+k shift+x | status="No other tabs to close"
+selection | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 selection | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 sel=- status="Closed 1 saved tab"
 selection | ctrl+k v | status="Live Run runs Python files (.py)"
 selection | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 sel=- status="Closed 1 tab"
@@ -931,6 +933,7 @@ explorer | ctrl+k shift+up | status="Move: the editor is already a single group"
 explorer | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab"
 explorer | ctrl+k shift+w | status="No closed tabs to reopen"
 explorer | ctrl+k shift+x | status="No other tabs to close"
+explorer | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 explorer | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 saved tab"
 explorer | ctrl+k v | status="Live Run runs Python files (.py)"
 explorer | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 tab"
@@ -1264,6 +1267,7 @@ terminal | ctrl+k shift+up | typed=0:"\u{b}\u{1b}[1;2A"
 terminal | ctrl+k shift+v | typed=0:"\u{b}V"
 terminal | ctrl+k shift+w | typed=0:"\u{b}W"
 terminal | ctrl+k shift+x | typed=0:"\u{b}X"
+terminal | ctrl+k shift+y | typed=0:"\u{b}Y"
 terminal | ctrl+k u | typed=0:"\u{b}u"
 terminal | ctrl+k v | typed=0:"\u{b}v"
 terminal | ctrl+k w | typed=0:"\u{b}w"
@@ -1598,6 +1602,7 @@ search | ctrl+k shift+up | status="Move: the editor is already a single group"
 search | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab" search="total" hits=4@0
 search | ctrl+k shift+w | status="No closed tabs to reopen"
 search | ctrl+k shift+x | status="No other tabs to close"
+search | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 search | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 saved tab"
 search | ctrl+k v | status="Live Run runs Python files (.py)"
 search | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 tab"
@@ -1932,6 +1937,7 @@ scm | ctrl+k shift+up | status="Move: the editor is already a single group"
 scm | ctrl+k shift+v | focus=editor tabs=main.rs,*main · main.rs scroll=3:0 status="Opened main as its own tab" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k shift+w | status="No closed tabs to reopen"
 scm | ctrl+k shift+x | status="No other tabs to close"
+scm | ctrl+k shift+y | status="CodeQL is not installed - add it from the Extensions view"
 scm | ctrl+k u | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 saved tab"
 scm | ctrl+k v | status="Live Run runs Python files (.py)"
 scm | ctrl+k w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed 1 tab"
@@ -2268,6 +2274,7 @@ palette | ctrl+k shift+up | -
 palette | ctrl+k shift+v | ~palette("V" @1 > "Toggle Vim Mode")
 palette | ctrl+k shift+w | ~palette("W" @1 > "File: Save with Sudo")
 palette | ctrl+k shift+x | ~palette("X" @1 > "Quick Fix")
+palette | ctrl+k shift+y | ~palette("Y" @1 > "View: Toggle Primary Side Bar")
 palette | ctrl+k u | ~palette("u" @1 > "Undo")
 palette | ctrl+k v | ~palette("v" @1 > "Toggle Vim Mode")
 palette | ctrl+k w | ~palette("w" @1 > "File: Save with Sudo")
@@ -2605,6 +2612,7 @@ confirm | ctrl+k shift+up | -
 confirm | ctrl+k shift+v | -
 confirm | ctrl+k shift+w | -
 confirm | ctrl+k shift+x | -
+confirm | ctrl+k shift+y | -
 confirm | ctrl+k u | -
 confirm | ctrl+k v | -
 confirm | ctrl+k w | -

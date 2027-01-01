@@ -444,10 +444,16 @@ impl App {
     /// Run `codeql` with `args` and wait. A failure is the reason and the
     /// fix the CLI printed on stderr ([`crate::codeql_query::failure_reason`]).
     pub(in crate::app) fn codeql_command(program: &Path, args: &[String]) -> Result<(), String> {
+        Self::codeql_output(program, args).map(|_| ())
+    }
+
+    /// Run `codeql` with `args` and return what it printed, or its own
+    /// explanation on failure.
+    pub(in crate::app) fn codeql_output(program: &Path, args: &[String]) -> Result<String, String> {
         let out = crate::proc::output_retrying_busy(std::process::Command::new(program).args(args))
             .map_err(|e| format!("could not run codeql: {e}"))?;
         if out.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
         Err(crate::codeql_query::failure_reason(
             &String::from_utf8_lossy(&out.stderr),

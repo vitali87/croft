@@ -751,6 +751,11 @@ Commands:
   `codeql_cli_path` is set: that one always wins.
 - **CodeQL: Check for CLI Updates** compares the latest release with the CLI
   in use; a newer one is what the next download installs.
+- **CodeQL: Run Variant Analysis with Published Pack** (`Cmd+K` `Shift+Y` or
+  `Ctrl+K` `Shift+Y`) runs the alert queries of a pack from the registry on
+  the repositories selected in the side bar.
+  `codeql/python-queries` runs the pack's default suite, and
+  `codeql/python-queries:Security/CWE-078` only the queries in that folder.
 
 User config only: it names a program to run.
 
