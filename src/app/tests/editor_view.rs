@@ -1543,6 +1543,31 @@ fn build_sticky_lines_pins_enclosing_and_decorated_headers() {
     assert!(app.build_sticky_lines().is_empty());
 }
 
+/// A header on a row the band covers is pinned too: with the class pinned, the
+/// method whose name line is the top row would otherwise vanish under the band.
+#[test]
+fn build_sticky_lines_pins_a_header_hidden_under_the_band() {
+    use crate::lsp::manager::OutlineKind;
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("m.rs");
+    std::fs::write(&f, "x\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&f).unwrap();
+    app.outline.set_symbols(
+        f,
+        vec![
+            sym("Widget", OutlineKind::Class, 0, 0, 40),
+            sym("build", OutlineKind::Method, 1, 10, 30),
+        ],
+    );
+    app.editor.scroll = 10;
+    assert_eq!(app.build_sticky_lines(), [0, 10], "the top row is a header");
+    app.editor.scroll = 11;
+    assert_eq!(app.build_sticky_lines(), [0, 10]);
+    app.editor.scroll = 5;
+    assert_eq!(app.build_sticky_lines(), [0]);
+}
+
 /// #1486: dropping onto a pinned row in the Explorer sticky band targets the
 /// pinned ancestor directory rather than the scrolled row covered behind it.
 #[test]

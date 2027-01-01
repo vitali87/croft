@@ -332,12 +332,26 @@ impl App {
             return Vec::new();
         }
         let symbols = self.outline.symbols();
-        breadcrumb_symbol_chain(symbols, top, 0)
-            .into_iter()
-            .map(|i| symbols[i].line)
-            .filter(|&l| l < top)
-            .take(STICKY_SCROLL_MAX)
-            .collect()
+        // The band covers the top rows of the view, so a header sitting on
+        // one of them is hidden too and has to be pinned itself: measure the
+        // chain from the first row the band leaves visible, until the band
+        // and that row agree.
+        let mut lines: Vec<u32> = Vec::new();
+        for _ in 0..=STICKY_SCROLL_MAX {
+            let first = top + lines.len() as u32;
+            let next: Vec<u32> = breadcrumb_symbol_chain(symbols, first, 0)
+                .into_iter()
+                .map(|i| symbols[i].line)
+                .filter(|&l| l < first)
+                .take(STICKY_SCROLL_MAX)
+                .collect();
+            let settled = next.len() == lines.len();
+            lines = next;
+            if settled {
+                break;
+            }
+        }
+        lines
     }
 
     /// Refresh `self.editor.breadcrumbs` and `self.editor.sticky_lines` only
