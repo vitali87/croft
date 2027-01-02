@@ -16977,6 +16977,38 @@ fn sticky_scroll_pins_clicks_wheel_scroll_and_empty_state() {
     assert_eq!(none.sticky_line_at(5, none.last_inner.y), None);
 }
 
+/// The pinned headers do not inherit the bold and italic of the text they
+/// overpaint: a modifier on the content row under the band must not show
+/// through the header at the same columns.
+#[test]
+fn sticky_scroll_header_does_not_show_the_styles_of_the_text_under_it() {
+    use ratatui::style::Modifier;
+    let text = (0..60)
+        .map(|i| format!("line number {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut e = editor_with(&text);
+    e.focused = true;
+    e.scroll = 20;
+    e.cursor_row = 30;
+    e.sticky_lines = vec![0];
+    // The line painted under the band (the top content row) is bold italic.
+    let loud = Style::default().add_modifier(Modifier::BOLD | Modifier::ITALIC);
+    e.highlights.resize(60, Vec::new());
+    e.highlights[20] = vec![HiSpan::new(0, 15, loud)];
+    let buf = guide_buf(&mut e, 40, 15);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let y = e.last_inner.y;
+    assert_eq!(e.sticky_line_at(5, y), Some(0), "the band is there");
+    for dx in 0..14 {
+        let m = buf[(text_x + dx, y)].modifier;
+        assert!(
+            !m.intersects(Modifier::BOLD | Modifier::ITALIC),
+            "column {dx} of the header kept a modifier: {m:?}"
+        );
+    }
+}
+
 /// Sticky scroll never paints over the caret row (even with a collapsed fold
 /// between viewport top and caret) and erases merge accept spans it covers.
 #[test]

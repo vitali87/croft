@@ -1395,7 +1395,11 @@ impl Widget for &mut Editor {
                 let line = self.sticky_lines[i];
                 let y = inner.y + i as u16;
                 for x in inner.x..inner.x + inner.width {
-                    buf[(x, y)].set_symbol(" ");
+                    // A reset, not a patch: the content row underneath keeps
+                    // its bold and italic otherwise, which then show through
+                    // the header at the columns the text below happens to
+                    // have them.
+                    buf[(x, y)].reset();
                     buf[(x, y)].set_style(Style::default().bg(bg));
                 }
                 paint_gutter_number(
@@ -1410,12 +1414,14 @@ impl Widget for &mut Editor {
                 self.paint_highlighted_line(buf, text_x, y, text_w, line as usize);
                 self.sticky_click_rows.push((y, line));
             }
-            // The band just overpainted those rows, so any [Accept …] span
-            // recorded there no longer matches what is on screen — a click
-            // on a sticky header must never resolve an unseen conflict.
+            // The band just overpainted those rows, so any [Accept …] or code
+            // lens span recorded there no longer matches what is on screen: a
+            // click on a sticky header must never resolve an unseen conflict
+            // or run an unseen command.
             let band_end = inner.y + sticky_count as u16;
             self.merge_action_spans
                 .retain(|(y, _, _, _)| *y >= band_end);
+            self.code_lens_spans.retain(|(y, _, _)| *y >= band_end);
         }
 
         if let Some(metrics) = scrollbar_metrics {

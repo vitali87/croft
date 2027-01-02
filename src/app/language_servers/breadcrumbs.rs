@@ -332,17 +332,38 @@ impl App {
             return Vec::new();
         }
         let symbols = self.outline.symbols();
-        breadcrumb_symbol_chain(symbols, top, 0)
-            .into_iter()
-            .map(|i| symbols[i].line)
-            .filter(|&l| l < top)
-            .take(STICKY_SCROLL_MAX)
-            .collect()
+        // The band covers the top rows of the view, so a header sitting on
+        // one of them is hidden too and has to be pinned itself: measure the
+        // chain from the first row the band leaves visible, until the band
+        // and that row agree.
+        let mut lines: Vec<u32> = Vec::new();
+        for _ in 0..=STICKY_SCROLL_MAX {
+            // A row is the next line no fold hides, not the next buffer line.
+            let first = self.editor.line_painted_at_row(top as usize, lines.len()) as u32;
+            let next: Vec<u32> = breadcrumb_symbol_chain(symbols, first, 0)
+                .into_iter()
+                .map(|i| symbols[i].line)
+                .filter(|&l| l < first)
+                .take(STICKY_SCROLL_MAX)
+                .collect();
+            // Measured lower, a chain can lose scopes that end under the band.
+            // They are still in view, so keep them instead of flipping between
+            // the two bands.
+            if next.len() < lines.len() {
+                break;
+            }
+            let settled = next.len() == lines.len();
+            lines = next;
+            if settled {
+                break;
+            }
+        }
+        lines
     }
 
     /// Refresh `self.editor.breadcrumbs` and `self.editor.sticky_lines` only
     /// when their inputs (active tab, path, owning root, view mode, outline
-    /// revision, caret/scroll) changed, avoiding per-frame path/symbol
+    /// revision, caret/scroll, folds) changed, avoiding per-frame path/symbol
     /// allocations and O(symbols) scans (#2062).
     pub(in crate::app) fn sync_breadcrumbs_and_sticky(&mut self) {
         let tab_id = self.editor.tab_id;
@@ -391,6 +412,7 @@ impl App {
             self.editor.breadcrumbs = self.build_breadcrumbs();
         }
         let scroll = self.editor.scroll as u32;
+        let folds = self.editor.wrap_fold_sig();
         let st_fresh = {
             let path = self.editor.path.as_deref();
             self.sticky_cache.as_ref().is_some_and(|k| {
@@ -399,6 +421,7 @@ impl App {
                     && k.non_text == non_text
                     && k.outline_rev == outline_rev
                     && k.scroll == scroll
+                    && k.folds == folds
             })
         };
         if !st_fresh {
@@ -408,6 +431,7 @@ impl App {
                 non_text,
                 outline_rev,
                 scroll,
+                folds,
             });
             self.editor.sticky_lines = self.build_sticky_lines();
         }
@@ -432,6 +456,7 @@ pub(in crate::app) struct StickyCacheKey {
     non_text: bool,
     outline_rev: Option<u64>,
     scroll: u32,
+    folds: u64,
 }
 
 /// The breadcrumb scope chain for the caret at (`line`, `col`): the indices

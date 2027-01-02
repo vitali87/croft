@@ -466,6 +466,17 @@ impl Editor {
         self.rebuild_hidden_ranges();
     }
 
+    /// The buffer line painted `row` rows below the view's top line `top`:
+    /// each row is the next line no collapsed fold hides. Past the end of the
+    /// buffer the rows count on one line apiece.
+    pub fn line_painted_at_row(&self, top: usize, row: usize) -> usize {
+        let mut line = self.next_visible_line(top).unwrap_or(top);
+        for _ in 0..row {
+            line = self.next_visible_line(line + 1).unwrap_or(line + 1);
+        }
+        line
+    }
+
     /// Next visible line at or after `line`, walking out of any collapsed
     /// region. `None` past the end of the buffer.
     pub(super) fn next_visible_line(&self, line: usize) -> Option<usize> {
